@@ -8,6 +8,7 @@
 
 #include "inkling_graph.hpp"
 
+#include "cache/suffix_automaton.hpp"
 #include "inkling2_state_codec.hpp"
 #include "kernels/attn_dispatch.hpp"
 #include "kernels/moe_dispatch.hpp"
@@ -8280,10 +8281,11 @@ void InklingEngine::ensure_sam_ingested_locked(ActiveSequence& seq) {
     if (!seq.pending_sam_ingest) return;
     seq.pending_sam_ingest = false;
     if (!seq.sam) {
-        seq.sam = SuffixAutomaton::create(cfg_.spec.suffix_min_ngram,
-                                          cfg_.spec.suffix_confident_match,
-                                          cfg_.spec.suffix_max_k,
-                                          cfg_.spec.suffix_cooldown_steps);
+        seq.sam = cache::create_suffix_automaton(cfg_.spec.suffix_min_ngram,
+                                                 cfg_.spec.suffix_confident_match,
+                                                 cfg_.spec.suffix_max_k,
+                                                 cfg_.spec.suffix_cooldown_steps,
+                                                 {kTokEos});
         seq.sam->ingest(seq.item.req.prompt_tokens.data(), seq.item.req.prompt_tokens.size());
         seq.sam->ingest(&seq.sam_first_tok, 1u);
     }
@@ -8435,10 +8437,11 @@ void InklingEngine::step_prefill_seq(std::vector<ActiveSequence>& active,
             seq.pending_sam_ingest = true;
             seq.sam_first_tok      = first_tok;
         } else {
-            seq.sam = SuffixAutomaton::create(cfg_.spec.suffix_min_ngram,
-                                              cfg_.spec.suffix_confident_match,
-                                              cfg_.spec.suffix_max_k,
-                                              cfg_.spec.suffix_cooldown_steps);
+            seq.sam = cache::create_suffix_automaton(cfg_.spec.suffix_min_ngram,
+                                                     cfg_.spec.suffix_confident_match,
+                                                     cfg_.spec.suffix_max_k,
+                                                     cfg_.spec.suffix_cooldown_steps,
+                                                     {kTokEos});
             seq.sam->ingest(req.prompt_tokens.data(), req.prompt_tokens.size());
             seq.sam->ingest(&first_tok, 1u);
         }
@@ -8597,10 +8600,11 @@ void InklingEngine::step_prefill_packed(std::vector<ActiveSequence>& active,
                               (!done_finished[di] && !graph_->dflash_only() &&
                                (cfg_.spec.mode == SpecMode::SuffixOnly || cfg_.spec.mode == SpecMode::Cascade));
         if (need_sam) {
-            seq.sam = SuffixAutomaton::create(cfg_.spec.suffix_min_ngram,
-                                              cfg_.spec.suffix_confident_match,
-                                              cfg_.spec.suffix_max_k,
-                                              cfg_.spec.suffix_cooldown_steps);
+            seq.sam = cache::create_suffix_automaton(cfg_.spec.suffix_min_ngram,
+                                                     cfg_.spec.suffix_confident_match,
+                                                     cfg_.spec.suffix_max_k,
+                                                     cfg_.spec.suffix_cooldown_steps,
+                                                     {kTokEos});
             seq.sam->ingest(req.prompt_tokens.data(), req.prompt_tokens.size());
             seq.sam->ingest(&first_tok, 1u);
         }

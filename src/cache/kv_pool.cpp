@@ -1223,18 +1223,25 @@ Status KVCacheManager::create(MetalDevice& device,
 }
 
 const KVPoolGeometry& kv_pool_geometry(const KVCacheManager& mgr) noexcept {
-    return static_cast<const cache::KVCacheManagerImpl&>(mgr).geometry();
+    static const KVPoolGeometry kEmptyGeom{};
+    const auto* impl = dynamic_cast<const cache::KVCacheManagerImpl*>(&mgr);
+    return impl ? impl->geometry() : kEmptyGeom;
 }
 
 FullLayerKVViews get_full_layer_kv_views(const KVCacheManager& mgr, const SequenceKVState& slot, uint32_t layer) {
     FullLayerKVViews v{};
-    const auto& impl = static_cast<const cache::KVCacheManagerImpl&>(mgr);
-    const KVPoolGeometry& g = impl.geometry();
+    const auto* impl = dynamic_cast<const cache::KVCacheManagerImpl*>(&mgr);
+    if (!impl) {
+        v.kv_hot_bf16 = slot.full_hot_bf16;
+        v.page_table = slot.full_page_table_gpu;
+        return v;
+    }
+    const KVPoolGeometry& g = impl->geometry();
     if (layer >= g.spec.num_full_layers) return v;
 
-    const cache::KVPlaneLayout& L = impl.plane_layout();
-    const MetalBuffer& slab = impl.full_pool_slab();
-    const uint64_t npages = impl.pages_total();
+    const cache::KVPlaneLayout& L = impl->plane_layout();
+    const MetalBuffer& slab = impl->full_pool_slab();
+    const uint64_t npages = impl->pages_total();
     if (slab.valid()) {
         BufferView* planes[cache::kNumKVPlanes] = {&v.kv_cache_k, &v.kv_cache_v, &v.kv_scales_k, &v.kv_scales_v,
                                                    &v.index_keys};

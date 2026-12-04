@@ -173,9 +173,12 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_bench.cpp")
     add_executable(dynamo-bench src/main_bench.cpp)
-    target_link_libraries(dynamo-bench PRIVATE dynamo_headers
-        $<TARGET_NAME_IF_EXISTS:dynamo_models>
-        $<TARGET_NAME_IF_EXISTS:dynamo_tokenizer>)
+    if(TARGET dynamo_models)
+        target_link_libraries(dynamo-bench PRIVATE dynamo_headers dynamo_models)
+    else()
+        target_link_libraries(dynamo-bench PRIVATE dynamo_headers
+            $<TARGET_NAME_IF_EXISTS:dynamo_tokenizer>)
+    endif()
     target_include_directories(dynamo-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     if(DYNAMO_METALLIB_TARGETS)
         add_dependencies(dynamo-bench ${DYNAMO_METALLIB_TARGETS})
@@ -196,6 +199,7 @@ if(DYNAMO_BUILD_TESTS)
     set(DYNAMO_TEST_DEPS_test_tokenizer       dynamo_tokenizer)
     set(DYNAMO_TEST_DEPS_test_server_contract dynamo_server dynamo_tokenizer)
     set(DYNAMO_TEST_DEPS_test_registry        dynamo_models)
+    set(DYNAMO_TEST_DEPS_test_model_forward   dynamo_models)
 
     dynamo_add_family_tests(
         FAMILY common

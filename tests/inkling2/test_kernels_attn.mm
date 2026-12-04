@@ -22281,16 +22281,23 @@ bool test_1m_context_needle(std::mt19937& /*rng*/, MetalDevice& dev, MetalComman
 }
 
 std::string resolve_metallib(int argc, char** argv) {
-    if (argc > 1 && std::filesystem::exists(argv[1])) return argv[1];
+    if (argc > 1 && argv[1][0] != '-' && std::filesystem::exists(argv[1])) return argv[1];
+    std::string resolved;
+    if (resolve_metallib_path(EngineConfig{}, "inkling2.metallib", &resolved).ok()) {
+        return resolved;
+    }
     const char* candidates[] = {
+        "./build/metallib/inkling2.metallib",
+        "./metallib/inkling2.metallib",
+        "../metallib/inkling2.metallib",
+        "../../metallib/inkling2.metallib",
         "./dynamo.metallib",
         "./build/dynamo.metallib",
-        "../dynamo.metallib",
     };
     for (const char* p : candidates) {
         if (std::filesystem::exists(p)) return p;
     }
-    return "./build/dynamo.metallib";
+    return "./build/metallib/inkling2.metallib";
 }
 
 } // namespace

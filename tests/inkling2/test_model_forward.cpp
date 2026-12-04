@@ -10,6 +10,7 @@
 #include "dynamo/tokenizer.hpp"
 #include "dynamo/types.hpp"
 
+#include "cache/suffix_automaton.hpp"
 #include "../../src/models/inkling2/dspark_drafter.hpp"
 #include "../../src/models/inkling2/inkling2_backend.hpp"
 #include "../../src/models/inkling2/inkling2_config.hpp"
@@ -1020,8 +1021,9 @@ int test_48_visit_graph_and_open_verify(const std::string& tmp_dir) {
 // Test 3: Stage-0 Suffix Automaton (<5 us Latency, Longest Match, EOS Stop & Hysteresis)
 // ============================================================================
 int test_suffix_automaton() {
-    auto sam = SuffixAutomaton::create(/*min_ngram=*/6, /*confident_match=*/24,
-                                       /*max_copy_k=*/16, /*cooldown_steps=*/4);
+    auto sam = cache::create_suffix_automaton(/*min_ngram=*/6, /*confident_match=*/24,
+                                              /*max_copy_k=*/16, /*cooldown_steps=*/4,
+                                              {kTokEos});
 
     // Build a prompt with a repeated structured pattern + EOS guard
     std::vector<int32_t> hist = {
@@ -22652,7 +22654,7 @@ int test_v016_http_ttft(const std::string& metallib_path) {
             for (uint32_t j = 0u; j < 10u; ++j) seq[N - 10u + j] = seq[200u + j];
             double best_ms = 1e9;
             for (int rep = 0; rep < 3; ++rep) {
-                auto sam = SuffixAutomaton::create(3u, 6u, 12u, 4u);
+                auto sam = cache::create_suffix_automaton(3u, 6u, 12u, 4u, {kTokEos});
                 const auto t0 = std::chrono::steady_clock::now();
                 sam->ingest(seq.data(), seq.size());
                 const auto t1 = std::chrono::steady_clock::now();

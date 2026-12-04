@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include "../../src/models/inkling2/kernels/moe_dispatch.hpp"
+#include "dynamo/kernels.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -20404,11 +20405,20 @@ int main(int argc, char** argv) {
             }
         }
         if (metallib_path == "dynamo.metallib") {
-            // Auto-locate `dynamo.metallib` next to test binary or in current working directory
-            NSString* exe_dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
-            NSString* cand = [exe_dir stringByAppendingPathComponent:@"dynamo.metallib"];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
-                metallib_path = [cand UTF8String];
+            std::string resolved;
+            if (resolve_metallib_path(EngineConfig{}, "inkling2.metallib", &resolved).ok()) {
+                metallib_path = resolved;
+            } else {
+                NSString* exe_dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+                NSString* cand = [exe_dir stringByAppendingPathComponent:@"../../metallib/inkling2.metallib"];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+                    metallib_path = [cand UTF8String];
+                } else {
+                    cand = [exe_dir stringByAppendingPathComponent:@"dynamo.metallib"];
+                    if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+                        metallib_path = [cand UTF8String];
+                    }
+                }
             }
         }
 
