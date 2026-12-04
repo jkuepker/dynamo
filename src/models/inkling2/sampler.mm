@@ -12,7 +12,7 @@
 #include <sstream>
 #include <vector>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 namespace {
 
@@ -1646,4 +1646,4 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
 
 } // namespace sampler_ref
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

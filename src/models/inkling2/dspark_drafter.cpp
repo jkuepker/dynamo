@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace dynamo {
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/dispatch-order changes).
+// `AdaptiveSpecState` is a public `dynamo::` type (include/dynamo/engine.hpp) and stays in `namespace dynamo`.
+namespace dynamo::inkling2 {
 
 namespace {
 
@@ -243,6 +245,10 @@ inline uint32_t ceil_div(uint32_t a, uint32_t b) noexcept {
 
 } // namespace
 
+} // namespace dynamo::inkling2
+
+namespace dynamo {
+
 // ============================================================================
 // AdaptiveSpecState (`include/dynamo/engine.hpp`) — RowCost cut(r) = clamp(1.34*sqrt(r), 0.30, 0.80)
 // ============================================================================
@@ -291,6 +297,10 @@ float AdaptiveSpecState::recommended_cut(const SpecConfig& cfg) const noexcept {
         static_cast<float>(1.34 * std::sqrt(std::max(row_slope_r, 0.0))),
         0.30f, 0.80f);
 }
+
+} // namespace dynamo
+
+namespace dynamo::inkling2 {
 
 // ============================================================================
 // DSparkDrafter Implementation
@@ -1676,4 +1686,4 @@ void DSparkDrafter::encode_dspark_draft_batched(MetalCommandStream& s, const DSp
     }
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

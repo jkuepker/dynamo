@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 namespace {
 
@@ -5776,4 +5776,4 @@ void MoeDispatcher::encode_lm_head_full(MetalCommandStream& s, const LmHeadFullD
     }
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

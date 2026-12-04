@@ -1,7 +1,16 @@
-// src/model/inkling_graph.cpp — Complete 48-Visit `inkling2_loop` Forward Graph,
+// src/models/inkling2/inkling_graph.cpp — Complete 48-Visit `inkling2_loop` Forward Graph,
 // Composite KernelRegistry, Stage-0 Suffix Automaton + Stage-1 DSpark Cascade, and InklingEngine.
+//
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/algorithmic/threshold or
+// dispatch-order changes). The v0.18.0 integrated-branch wiring (`DYNAMO_HAS_* == 1`) is now unconditional;
+// SWA/conv/DSpark ring views come from the family `InklingSlotState` (inkling2_state_codec.hpp) and the
+// DSpark L1 growth formerly inside `KVCacheManager::ensure_capacity` runs through `InklingStateCodec`.
 
 #include "inkling_graph.hpp"
+
+#include "inkling2_state_codec.hpp"
+#include "kernels/attn_dispatch.hpp"
+#include "kernels/moe_dispatch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,32 +18,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <unistd.h>
 
-// Auto-wire Worker 2 (`kernels-moe-gemm`), Worker 3 (`kernels-attn-loop`),
-// and Worker 5 (`kv-ssd-cache`) when present on integrated branches!
-#if __has_include("../kernels/moe_dispatch.hpp")
-#include "../kernels/moe_dispatch.hpp"
 #define DYNAMO_HAS_MOE_DISPATCHER 1
-#else
-#define DYNAMO_HAS_MOE_DISPATCHER 0
-#endif
-
-#if __has_include("../kernels/attn_dispatch.hpp")
-#include "../kernels/attn_dispatch.hpp"
 #define DYNAMO_HAS_ATTN_DISPATCHER 1
-#else
-#define DYNAMO_HAS_ATTN_DISPATCHER 0
-#endif
 
-#if __has_include("../cache/kv_pool_views.hpp")
-#include "../cache/kv_pool_views.hpp"
-#define DYNAMO_HAS_KV_POOL_VIEWS 1
-#else
-#define DYNAMO_HAS_KV_POOL_VIEWS 0
-#endif
+namespace dynamo::inkling2 {
 
-namespace dynamo {
+static_assert(std::is_final_v<InklingEngine>, "InklingEngine must stay final (monomorphic hot loops)");
+static_assert(std::is_final_v<CompositeKernelRegistry>, "CompositeKernelRegistry must stay final");
 
 namespace {
 
@@ -56,78 +49,6 @@ struct RmsNormParamsLocal {
     uint32_t pad;
 };
 
-// Local exact #46 fallback when `src/cache/kv_pool_views.hpp` is absent in standalone worktree.
-#if !DYNAMO_HAS_KV_POOL_VIEWS
-struct VisitKVViews {
-    BufferView kv_cache_k, kv_cache_v;
-    BufferView kv_scales_k, kv_scales_v;
-    BufferView kv_hot_bf16;
-    BufferView page_table;
-    BufferView conv_ring_k, conv_ring_v;
-    BufferView conv_ring_attn, conv_ring_mlp;
-};
-
-struct DSparkKVViews {
-    BufferView kv_k[kDsparkNumLayers];
-    BufferView kv_v[kDsparkNumLayers];
-    BufferView f_rnn_ring;
-};
-
-VisitKVViews resolve_visit_kv_views(const KVCacheManager& /*mgr*/,
-                                    const SequenceKVState& slot,
-                                    uint32_t visit_idx) {
-    VisitKVViews v{};
-    const uint32_t conv_rows = kSConvHistory + kRingMargin; // 19
-    const uint64_t k_conv_b    = static_cast<uint64_t>(conv_rows) * kKVDim * 2ULL;      // 38,912 B
-    const uint64_t v_conv_b    = static_cast<uint64_t>(conv_rows) * kKVDim * 2ULL;      // 38,912 B
-    const uint64_t attn_conv_b = static_cast<uint64_t>(conv_rows) * kHiddenSize * 2ULL; // 87,552 B
-    const uint64_t mlp_conv_b  = static_cast<uint64_t>(conv_rows) * kHiddenSize * 2ULL; // 87,552 B
-    const uint64_t visit_conv_b = k_conv_b + v_conv_b + attn_conv_b + mlp_conv_b;       // 252,928 B
-
-    if (slot.conv_rings.size >= static_cast<uint64_t>(visit_idx + 1u) * visit_conv_b) {
-        const uint64_t base = static_cast<uint64_t>(visit_idx) * visit_conv_b;
-        v.conv_ring_k    = slot.conv_rings.slice(base, k_conv_b);
-        v.conv_ring_v    = slot.conv_rings.slice(base + k_conv_b, v_conv_b);
-        v.conv_ring_attn = slot.conv_rings.slice(base + k_conv_b + v_conv_b, attn_conv_b);
-        v.conv_ring_mlp  = slot.conv_rings.slice(base + k_conv_b + v_conv_b + attn_conv_b, mlp_conv_b);
-    }
-
-    if (is_full_visit(visit_idx)) {
-        const uint32_t fv = full_visit_index(visit_idx);
-        v.page_table = slot.full_page_table_gpu;
-        const uint64_t hot_per_visit =
-            static_cast<uint64_t>(kSinkAnchorTokens + kHotTailTokens) * 2ULL * kNumKVHeads * kHeadDim * 2ULL;
-        if (slot.full_hot_bf16.size >= static_cast<uint64_t>(fv + 1u) * hot_per_visit) {
-            v.kv_hot_bf16 = slot.full_hot_bf16.slice(static_cast<uint64_t>(fv) * hot_per_visit, hot_per_visit);
-        }
-    } else {
-        const uint32_t lv = local_visit_index(visit_idx);
-        const uint64_t ring_cap = kSlidingWindow + kRingMargin; // 1040
-        const uint64_t half_visit_bytes = static_cast<uint64_t>(kNumKVHeads) * ring_cap * kHeadDim * 2ULL;
-        const uint64_t visit_bytes = 2ULL * half_visit_bytes;
-        if (slot.swa_kv_rings.size >= static_cast<uint64_t>(lv + 1u) * visit_bytes) {
-            const uint64_t base = static_cast<uint64_t>(lv) * visit_bytes;
-            v.kv_cache_k = slot.swa_kv_rings.slice(base, half_visit_bytes);
-            v.kv_cache_v = slot.swa_kv_rings.slice(base + half_visit_bytes, half_visit_bytes);
-        }
-    }
-    return v;
-}
-
-DSparkKVViews resolve_dspark_kv_views(const SequenceKVState& slot) {
-    DSparkKVViews d{};
-    d.f_rnn_ring = slot.dspark_f_rnn_ring;
-    if (slot.dspark_kv_rings.size > 0) {
-        const uint64_t per_layer = slot.dspark_kv_rings.size / kDsparkNumLayers;
-        const uint64_t half = per_layer / 2ULL;
-        for (uint32_t i = 0; i < kDsparkNumLayers; ++i) {
-            d.kv_k[i] = slot.dspark_kv_rings.slice(i * per_layer, half);
-            d.kv_v[i] = slot.dspark_kv_rings.slice(i * per_layer + half, half);
-        }
-    }
-    return d;
-}
-#else
 VisitKVViews resolve_visit_kv_views(const KVCacheManager& mgr,
                                     const SequenceKVState& slot,
                                     uint32_t visit_idx) {
@@ -137,7 +58,6 @@ VisitKVViews resolve_visit_kv_views(const KVCacheManager& mgr,
 DSparkKVViews resolve_dspark_kv_views(const SequenceKVState& slot) {
     return get_dspark_kv_views(slot);
 }
-#endif
 
 bool is_stop_token(int32_t tok, const SamplingParams& sp, uint32_t generated_after) noexcept {
     if (sp.ignore_eos || generated_after <= sp.min_tokens) return false;
@@ -489,7 +409,8 @@ InklingGraph::InklingGraph(const EngineConfig& cfg,
                            MetalCommandStream& stream,
                            KernelRegistry& kernels,
                            KVCacheManager& kv_mgr,
-                           MemoryArena& arena)
+                           MemoryArena& arena,
+                           InklingStateCodec* codec)
     : cfg_(cfg),
       weights_(weights),
       device_(device),
@@ -497,6 +418,7 @@ InklingGraph::InklingGraph(const EngineConfig& cfg,
       kernels_(kernels),
       kv_mgr_(kv_mgr),
       arena_(arena),
+      codec_(codec),
       head_screen_enabled_(cfg.spec.enable_head_screen),
       max_chunk_rows_([]() {
           if (const char* s = std::getenv("DYNAMO_MAX_CHUNK_ROWS")) {
@@ -512,6 +434,25 @@ InklingGraph::InklingGraph(const EngineConfig& cfg,
                                            ? (cfg.prefill_chunk + 128u)
                                            : std::max<uint32_t>(cfg.prefill_chunk + 128u, 4864u))
                                     : ((cfg.prefill_chunk >= 2048u) ? 2080u : 64u)})) {}
+
+Status InklingGraph::ensure_kv_capacity(SequenceKVState& slot, uint32_t target_len) {
+    if (codec_ != nullptr && slot.family == nullptr) {
+        // Engine admission attaches right after acquire_slot; direct graph users get it here (step boundary).
+        Status ast = codec_->attach(slot);
+        if (!ast.ok()) return ast;
+    }
+    KVCacheManager& mgr = kv_mgr_;
+    Status st = mgr.ensure_capacity(slot, target_len);
+    if (!st.ok() || codec_ == nullptr) return st;
+    return codec_->ensure_dspark_capacity(slot, target_len);
+}
+
+Status InklingGraph::open_kv_verify(SequenceKVState& slot, uint32_t candidate_rows) {
+    KVCacheManager& mgr = kv_mgr_;
+    Status st = mgr.open_verify(slot, candidate_rows);
+    if (!st.ok() || codec_ == nullptr) return st;
+    return codec_->ensure_dspark_capacity(slot, slot.seq_len + candidate_rows);
+}
 
 Status InklingGraph::init() {
     comp_kernels_ = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
@@ -2327,7 +2268,7 @@ Status InklingGraph::run_prefill_step(SequenceKVState& slot,
     const uint32_t df_win_start = (use_dflash_ && total_len > 2048u) ? (total_len - 2048u) : 0u;
     const bool use_dspark = base_dspark && (!use_dflash_ || (pos + chunk > df_win_start));
 
-    Status st = kv_mgr_.ensure_capacity(slot, is_last_chunk ? total_len : (pos + chunk));
+    Status st = ensure_kv_capacity(slot, is_last_chunk ? total_len : (pos + chunk));
     if (!st.ok()) return st;
 
     st = stream_.begin_frame();
@@ -2450,7 +2391,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 any_export_dspark = true;
             }
         }
-        Status st = kv_mgr_.ensure_capacity(*slots[b], is_last[b] ? total_lens[b] : (positions[b] + chunk_lens[b]));
+        Status st = ensure_kv_capacity(*slots[b], is_last[b] ? total_lens[b] : (positions[b] + chunk_lens[b]));
         if (!st.ok()) return st;
     }
     if (total_rows == 0u || total_rows > max_chunk_rows_) {
@@ -4288,7 +4229,7 @@ Status InklingGraph::run_chunked_prefill(SequenceKVState& slot,
         return Status::Err(ErrorCode::InvalidArgument, "Invalid chunked prefill bounds");
     }
 
-    Status st = kv_mgr_.ensure_capacity(slot, total_len);
+    Status st = ensure_kv_capacity(slot, total_len);
     if (!st.ok()) return st;
 
     const uint32_t chunk_cap = std::max<uint32_t>(1u, std::min(cfg_.prefill_chunk, max_chunk_rows_));
@@ -4318,7 +4259,7 @@ Status InklingGraph::run_decode_step(SequenceKVState& slot,
                                      ForwardTraceStats* out_trace,
                                      bool capture_dspark_taps,
                                      std::function<void()> on_gpu_in_flight) {
-    Status st = kv_mgr_.ensure_capacity(slot, pos + 1u);
+    Status st = ensure_kv_capacity(slot, pos + 1u);
     if (!st.ok()) return st;
 
     st = stream_.begin_frame();
@@ -4432,14 +4373,14 @@ Status InklingGraph::run_spec_verify_step(SequenceKVState& slot,
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    Status st = kv_mgr_.ensure_capacity(slot, pos0 + R);
+    Status st = ensure_kv_capacity(slot, pos0 + R);
     if (!st.ok()) return st;
 
     // Open-Verify zero-rollback cursor: reserves [pos0 .. pos0+R) within kRingMargin=16
     // WITHOUT mutating committed cursors!
     const bool use_open = cfg_.spec.use_open_verify;
     if (use_open) {
-        st = kv_mgr_.open_verify(slot, R);
+        st = open_kv_verify(slot, R);
         if (!st.ok()) return st;
     }
 
@@ -4644,12 +4585,12 @@ Status InklingGraph::run_tree_verify_step(SequenceKVState& slot,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    Status st = kv_mgr_.ensure_capacity(slot, pos0 + R);
+    Status st = ensure_kv_capacity(slot, pos0 + R);
     if (!st.ok()) return st;
 
     const bool use_open = cfg_.spec.use_open_verify;
     if (use_open) {
-        st = kv_mgr_.open_verify(slot, R);
+        st = open_kv_verify(slot, R);
         if (!st.ok()) return st;
     }
 
@@ -4959,13 +4900,13 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
         }
     };
     for (uint32_t b = 0u; b < num_streams; ++b) {
-        Status st = kv_mgr_.ensure_capacity(*slots[b], positions[b] + row_counts[b]);
+        Status st = ensure_kv_capacity(*slots[b], positions[b] + row_counts[b]);
         if (!st.ok()) {
             rollback_open_verify();
             return st;
         }
         if (use_open_verify) {
-            st = kv_mgr_.open_verify(*slots[b], row_counts[b]);
+            st = open_kv_verify(*slots[b], row_counts[b]);
             if (!st.ok()) {
                 rollback_open_verify();
                 return st;
@@ -7855,7 +7796,7 @@ Status InklingGraph::eval_prompt_logprobs(SequenceKVState& slot,
     const uint32_t K = std::min<uint32_t>(top_k, 64u);
     const uint32_t D = weights_.config().dims.hidden_size;
 
-    Status st = kv_mgr_.ensure_capacity(slot, N);
+    Status st = ensure_kv_capacity(slot, N);
     if (!st.ok()) return st;
 
     out->prompt_token_ids = prompt_tokens;
@@ -7996,7 +7937,7 @@ Status InklingEngine::init() {
 
     graph_ = std::make_unique<InklingGraph>(
         cfg_, *deps_.weights, *deps_.device, *deps_.stream,
-        *deps_.kernels, *deps_.kv_mgr, *deps_.arena);
+        *deps_.kernels, *deps_.kv_mgr, *deps_.arena, deps_.codec.get());
     Status st = graph_->init();
     if (!st.ok()) return st;
 
@@ -8077,7 +8018,8 @@ Status InklingEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_to
     SequenceKVState* slot = nullptr;
     Status st = deps_.kv_mgr->acquire_slot(free_slot_id, &slot);
     if (st.ok()) {
-        st = graph_->eval_prompt_logprobs(*slot, prompt_tokens, top_k, out);
+        if (deps_.codec) st = deps_.codec->attach(*slot);
+        if (st.ok()) st = graph_->eval_prompt_logprobs(*slot, prompt_tokens, top_k, out);
         deps_.kv_mgr->release_slot(free_slot_id);
     }
     {
@@ -8269,6 +8211,9 @@ void InklingEngine::admit_requests(std::vector<ActiveSequence>& active,
         {
             std::lock_guard<std::mutex> exec_lk(exec_mu_);
             st = deps_.kv_mgr->acquire_slot(slot_idx, &seq.kv_slot);
+            if (st.ok() && deps_.codec) {
+                st = deps_.codec->attach(*seq.kv_slot);
+            }
             if (st.ok() && cfg_.enable_prefix_cache) {
                 st = deps_.kv_mgr->lookup_and_restore(
                     *seq.kv_slot, *deps_.stream,
@@ -9933,4 +9878,4 @@ void InklingEngine::worker_loop() {
     }
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

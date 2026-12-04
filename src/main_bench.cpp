@@ -51,22 +51,45 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+// Bench-local mirrors of Inkling2 bundle wire values (dynamo-bench never includes family headers;
+// values are the frozen `.dynamo` v1 header encodings, family-scoped via BundleInfo::family).
+namespace bench_wire {
+constexpr int32_t  kTokMsgUser          = 200000; // Inkling2 <|message_user|>
+constexpr int32_t  kTokContentText      = 200004; // Inkling2 <|content_text|>
+constexpr uint32_t kFlagHasHeadScreen   = 1u << 2;
+constexpr uint32_t kFlagHasDSpark       = 1u << 3;
+constexpr uint32_t kFlagHasFoldedMarkov = 1u << 4;
+constexpr uint32_t kFlagLagMajorSConv   = 1u << 11;
+constexpr uint32_t kMaxDraftK           = dynamo::kMaxTokensPerStep - 1u; // == Inkling2 kDsparkMaxDraft (7)
+} // namespace bench_wire
+
 const char* weight_tier_name(uint8_t t) {
-    switch (static_cast<dynamo::WeightTier>(t)) {
-        case dynamo::WeightTier::Native: return "native";
-        case dynamo::WeightTier::P12: return "p12";
-        case dynamo::WeightTier::FP8Attn: return "fp8_attn";
-        case dynamo::WeightTier::Turbo: return "turbo";
-        case dynamo::WeightTier::EXL3: return "exl3";
+    switch (t) {
+        case 0: return "native";
+        case 1: return "p12";
+        case 2: return "fp8_attn";
+        case 3: return "turbo";
+        case 4: return "exl3";
+        default: break;
     }
     return "unknown";
 }
 
 const char* draft_tier_name(uint8_t t) {
-    switch (static_cast<dynamo::DraftWeightTier>(t)) {
-        case dynamo::DraftWeightTier::BF16: return "bf16";
-        case dynamo::DraftWeightTier::FP8: return "fp8";
-        case dynamo::DraftWeightTier::NVFP4_Sidecar: return "nvfp4_sidecar";
+    switch (t) {
+        case 0: return "bf16";
+        case 1: return "fp8";
+        case 2: return "nvfp4_sidecar";
+        default: break;
+    }
+    return "unknown";
+}
+
+const char* family_name(dynamo::ModelFamily f) {
+    switch (f) {
+        case dynamo::ModelFamily::Inkling2: return "inkling2";
+        case dynamo::ModelFamily::Qwen4: return "qwen4";
+        case dynamo::ModelFamily::Unknown: return "unknown";
     }
     return "unknown";
 }
@@ -107,10 +130,10 @@ dynamo::SpecMode parse_spec_mode(const std::string& s,
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
-dynamo::DraftWeightTier parse_draft_tier(const std::string& s) {
-    if (s == "bf16") return dynamo::DraftWeightTier::BF16;
-    if (s == "fp8") return dynamo::DraftWeightTier::FP8;
-    if (s == "nvfp4_sidecar") return dynamo::DraftWeightTier::NVFP4_Sidecar;
+uint8_t parse_draft_tier(const std::string& s) {
+    if (s == "bf16") return 0u;          // Inkling2 DraftWeightTier::BF16
+    if (s == "fp8") return 1u;           // Inkling2 DraftWeightTier::FP8
+    if (s == "nvfp4_sidecar") return 2u; // Inkling2 DraftWeightTier::NVFP4_Sidecar
     throw std::invalid_argument("Unknown --draft-tier: " + s);
 }
 
@@ -141,8 +164,8 @@ std::vector<int32_t> parse_i32_list(const std::string& csv) {
 std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed) {
     std::vector<int32_t> ids;
     ids.reserve(n_tokens);
-    ids.push_back(dynamo::kTokMsgUser);
-    ids.push_back(dynamo::kTokContentText);
+    ids.push_back(bench_wire::kTokMsgUser);
+    ids.push_back(bench_wire::kTokContentText);
     uint64_t x = seed * 6364136223846793005ULL + 1442695040888963407ULL;
     for (uint32_t i = 2; i < n_tokens; ++i) {
         x = x * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -327,7 +350,8 @@ int run_info_mode(const std::string& model_path) {
     }
     dynamo::DynamoHeader hdr{};
     in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!in || !dynamo::validate_dynamo_header(hdr)) {
+    dynamo::BundleInfo binfo;
+    if (!in || !dynamo::decode_bundle_header(hdr, &binfo).ok()) {
         std::cerr << "Invalid .dynamo header in " << model_path << "\n";
         return 3;
     }
@@ -372,13 +396,17 @@ int run_info_mode(const std::string& model_path) {
               << "  draft_tier:   " << draft_tier_name(hdr.draft_tier) << "\n"
               << "  tensors:      " << aligned_ok << " / " << hdr.num_tensors << " aligned\n"
               << "  flags:        0x" << std::hex << hdr.flags << std::dec
-              << " [head_screen=" << ((hdr.flags & dynamo::kFlagHasHeadScreen) ? 1 : 0)
-              << " dspark=" << ((hdr.flags & dynamo::kFlagHasDSpark) ? 1 : 0)
-              << " folded_markov=" << ((hdr.flags & dynamo::kFlagHasFoldedMarkov) ? 1 : 0)
-              << " lag_major_sconv=" << ((hdr.flags & dynamo::kFlagLagMajorSConv) ? 1 : 0) << "]\n"
+              << " [head_screen=" << ((hdr.flags & bench_wire::kFlagHasHeadScreen) ? 1 : 0)
+              << " dspark=" << ((hdr.flags & bench_wire::kFlagHasDSpark) ? 1 : 0)
+              << " folded_markov=" << ((hdr.flags & bench_wire::kFlagHasFoldedMarkov) ? 1 : 0)
+              << " lag_major_sconv=" << ((hdr.flags & bench_wire::kFlagLagMajorSConv) ? 1 : 0) << "]\n"
               << "  dims:         D=" << h_d << " L=" << h_l
               << " passes=" << h_p << " experts=" << h_e
-              << " topk=" << h_k << " vocab=" << h_v << "\n";
+              << " topk=" << h_k << " vocab=" << h_v << "\n"
+              << "  family:       " << family_name(binfo.family) << "\n"
+              << "  format:       v" << binfo.format_version << "\n"
+              << "  wired_bytes:  " << binfo.wired_data_bytes << "\n"
+              << "  unwired_bytes: " << binfo.unwired_data_bytes << "\n";
     return 0;
 }
 
@@ -489,7 +517,7 @@ BenchCli parse_cli(int argc, char** argv) {
             if (c.dflash_k == 0 || c.dflash_k > 16u) {
                 throw std::invalid_argument("--dflash-k must be in 1..16");
             }
-            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(c.dflash_k, dynamo::kDsparkMaxDraft);
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(c.dflash_k, bench_wire::kMaxDraftK);
         } else if (a == "--dflash-prec") {
             c.dflash_prec = need(i, "--dflash-prec");
             if (c.dflash_prec != "bf16" && c.dflash_prec != "int8" &&
@@ -505,7 +533,7 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
         } else if (a == "--spec-k") {
             uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, "--spec-k")));
-            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, dynamo::kDsparkMaxDraft);
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, bench_wire::kMaxDraftK);
             if (c.dflash_k == 0) c.dflash_k = sk;
         } else if (a == "--cut") {
             c.engine_cfg.spec.fixed_cut = std::stof(need(i, "--cut"));

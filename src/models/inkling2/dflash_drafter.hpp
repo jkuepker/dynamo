@@ -18,7 +18,10 @@
 #include <string>
 #include <vector>
 
-namespace dynamo {
+#include "kernels/inkling2_kernels.hpp"
+
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/dispatch-order changes).
+namespace dynamo::inkling2 {
 
 struct DFlashConfig {
     uint32_t hidden_size        = 2304;
@@ -665,4 +668,4 @@ private:
     MetalBuffer scratch_draft_cum_;      // [16, 16] F32 (F_{s-1}-measurable running cum_conf per stream/step)
 };
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

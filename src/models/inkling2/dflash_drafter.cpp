@@ -18,7 +18,7 @@
 #include <thread>
 #include <unordered_map>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 namespace {
 
@@ -4713,4 +4713,4 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
     }
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

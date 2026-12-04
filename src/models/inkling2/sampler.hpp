@@ -12,7 +12,10 @@
 #include <cstdint>
 #include <string>
 
-namespace dynamo {
+#include "kernels/inkling2_kernels.hpp"
+
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric changes).
+namespace dynamo::inkling2 {
 
 // Exact POD matching Metal `DynamoTreeVerifyMeta`.
 struct TreeVerifyMeta {
@@ -201,4 +204,4 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path);
 
 } // namespace sampler_ref
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

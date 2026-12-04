@@ -11,7 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "../src/kernels/moe_dispatch.hpp"
+#include "../../src/models/inkling2/kernels/moe_dispatch.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -26,11 +26,12 @@
 #include <string>
 #include <vector>
 
-#define DYNAMO_TEST_HAS_METAL_RUNTIME __has_include("../src/metal/metal_internal.hpp")
+#define DYNAMO_TEST_HAS_METAL_RUNTIME __has_include("../../src/metal/metal_internal.hpp")
 
 namespace {
 
 using namespace dynamo;
+using namespace dynamo::inkling2;
 
 #if !DYNAMO_TEST_HAS_METAL_RUNTIME
 // ============================================================================
