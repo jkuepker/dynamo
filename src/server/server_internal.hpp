@@ -29,8 +29,15 @@ struct ServerLaunchMeta {
     std::string dflash_prec;
     int         dflash_tree     = -1; // -1 = auto/env, 0 = chain, 1 = tree
     std::string metal_toolchain = "metal4.0";
-    std::string build_info      = "inkling-2-mini-dynamo C++20/Metal4";
+    std::string build_info      = "dynamo v2 C++20/Metal4";   // dynamo-serve appends " (<family>)"
+    // v2 (roadmap §8.2): fallbacks when Engine::server_info() leaves them empty / 0.
+    std::string model_family;               // "inkling2" | "qwen4" (ModelBackend::family_name())
+    uint32_t    bundle_format_version = 0;  // `.dynamo` header format_version (1 | 2)
 };
+
+// Creates the per-request streaming parser at admission (`starts_in_reasoning` from
+// ChatTemplateRenderer::encode_chat). Typically wraps ModelBackend::create_reasoning_parser.
+using ParserFactory = std::function<std::unique_ptr<ReasoningStreamParser>(bool starts_in_reasoning)>;
 
 struct HttpRequest {
     std::string method;
@@ -135,11 +142,21 @@ private:
 // Omits `vllm:spec_decode_*` completely when `snap.spec_enabled == false` (localeval `absent_is_off`).
 std::string format_prometheus_metrics(const PrometheusSnapshot& snap);
 
+// Same as above, plus the v2 info gauge `dynamo_model_info{family="<family>",format="v<N>"} 1` appended last
+// (`family` empty => "unknown").
+std::string format_prometheus_metrics(const PrometheusSnapshot& snap,
+                                      std::string_view model_family,
+                                      uint32_t bundle_format_version);
+
 // OpenAI & localeval-compliant HTTP/SSE API router.
 class OpenAiApiHandler {
 public:
+    // `tokenizer` and `chat_template` must outlive the handler. An empty `parser_factory` (or one returning
+    // nullptr) falls back to `ReasoningStreamParser::create(tokenizer, starts_in_reasoning)`.
     OpenAiApiHandler(Engine& engine,
                      const Tokenizer& tokenizer,
+                     const ChatTemplateRenderer& chat_template,
+                     ParserFactory parser_factory,
                      ServerLaunchMeta launch_meta = {});
 
     void set_active_connections_source(std::function<uint32_t()> fn) {
@@ -170,9 +187,15 @@ private:
                             HttpResponse* resp,
                             bool* handled_via_writer);
 
-    Engine&               engine_;
-    const Tokenizer&      tokenizer_;
-    ServerLaunchMeta      launch_meta_;
+    std::unique_ptr<ReasoningStreamParser> make_parser(bool starts_in_reasoning) const;
+    std::string   resolved_model_family(const ServerInfo& info) const;
+    uint32_t      resolved_bundle_format_version(const ServerInfo& info) const;
+
+    Engine&                     engine_;
+    const Tokenizer&            tokenizer_;
+    const ChatTemplateRenderer& chat_template_;
+    ParserFactory               parser_factory_;
+    ServerLaunchMeta            launch_meta_;
     std::atomic<uint64_t> next_req_id_{1};
     int64_t               created_epoch_ = 0;
 

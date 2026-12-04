@@ -161,6 +161,7 @@ void append_usage_and_timings_fields(std::string* out,
 // Parse common OpenAI sampling fields from request object.
 Status parse_sampling_params(simdjson::dom::object root,
                              uint32_t max_model_len,
+                             uint32_t vocab_size_real,
                              SamplingParams* out,
                              std::vector<std::string>* out_stop_strings) {
     simdjson::dom::element el;
@@ -273,7 +274,7 @@ Status parse_sampling_params(simdjson::dom::object root,
             if (!get_number_as_double(kv.value, &bias)) {
                 return Status::Err(ErrorCode::InvalidArgument, "logit_bias value must be numeric");
             }
-            if (tid >= 0 && static_cast<uint32_t>(tid) < kVocabSizeReal) {
+            if (tid >= 0 && static_cast<uint32_t>(tid) < vocab_size_real) {
                 out->logit_bias.emplace_back(tid, static_cast<float>(bias));
             }
         }
@@ -389,9 +390,10 @@ Status parse_thinking_options(simdjson::dom::object root, ChatRenderOptions* opt
         }
     }
 
-    if (!has_explicit_effort && enable_thinking.has_value() && !*enable_thinking) {
-        opts->reasoning_effort_str = "none";
-    }
+    // v2: forwarded to the family template. Inkling maps `false` without an explicit effort to "none"
+    // (v0.18.0 behaviour, now in templates/inkling2_template.cpp); Qwen4 reads it via THINKING_MAPPING.
+    (void)has_explicit_effort;
+    opts->enable_thinking = enable_thinking;
     return Status::Ok();
 }
 
@@ -601,11 +603,34 @@ struct StopSequenceFilter {
 
 OpenAiApiHandler::OpenAiApiHandler(Engine& engine,
                                    const Tokenizer& tokenizer,
+                                   const ChatTemplateRenderer& chat_template,
+                                   ParserFactory parser_factory,
                                    ServerLaunchMeta launch_meta)
     : engine_(engine),
       tokenizer_(tokenizer),
+      chat_template_(chat_template),
+      parser_factory_(std::move(parser_factory)),
       launch_meta_(std::move(launch_meta)),
       created_epoch_(current_unix_seconds()) {}
+
+std::unique_ptr<ReasoningStreamParser> OpenAiApiHandler::make_parser(bool starts_in_reasoning) const {
+    std::unique_ptr<ReasoningStreamParser> p;
+    if (parser_factory_) {
+        p = parser_factory_(starts_in_reasoning);
+    }
+    if (!p) {
+        p = ReasoningStreamParser::create(tokenizer_, starts_in_reasoning);
+    }
+    return p;
+}
+
+std::string OpenAiApiHandler::resolved_model_family(const ServerInfo& info) const {
+    return !info.model_family.empty() ? info.model_family : launch_meta_.model_family;
+}
+
+uint32_t OpenAiApiHandler::resolved_bundle_format_version(const ServerInfo& info) const {
+    return info.bundle_format_version != 0 ? info.bundle_format_version : launch_meta_.bundle_format_version;
+}
 
 void OpenAiApiHandler::handle(const HttpRequest& req,
                               SseWriter* writer,
@@ -691,9 +716,11 @@ void OpenAiApiHandler::handle_models(HttpResponse* resp) {
 
 void OpenAiApiHandler::handle_metrics(HttpResponse* resp) {
     PrometheusSnapshot snap = engine_.metrics_snapshot();
+    const ServerInfo info = engine_.server_info();
     resp->status = 200;
     resp->content_type = "text/plain; version=0.0.4; charset=utf-8";
-    resp->body = format_prometheus_metrics(snap);
+    resp->body = format_prometheus_metrics(snap, resolved_model_family(info),
+                                           resolved_bundle_format_version(info));
 }
 
 void OpenAiApiHandler::handle_slots(HttpResponse* resp) {
@@ -808,6 +835,10 @@ void OpenAiApiHandler::handle_server_info(HttpResponse* resp) {
     detail::append_json_string(info.system_fingerprint, &out);
     out.append(",\"metal_toolchain\":");
     detail::append_json_string(launch_meta_.metal_toolchain, &out);
+    out.append(",\"model_family\":");
+    detail::append_json_string(resolved_model_family(info), &out);
+    out.append(",\"bundle_format_version\":");
+    out.append(std::to_string(resolved_bundle_format_version(info)));
     out.push_back('}');
 
     resp->status = 200;
@@ -827,6 +858,10 @@ void OpenAiApiHandler::handle_props(HttpResponse* resp) {
     detail::append_json_string(info.model_root, &out);
     out.append(",\"build_info\":");
     detail::append_json_string(launch_meta_.build_info, &out);
+    out.append(",\"model_family\":");
+    detail::append_json_string(resolved_model_family(info), &out);
+    out.append(",\"bundle_format_version\":");
+    out.append(std::to_string(resolved_bundle_format_version(info)));
     out.append(",\"modalities\":{\"vision\":false,\"audio\":false}}");
 
     resp->status = 200;
@@ -1015,7 +1050,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     gen_req.cancel_flag = writer->cancel_flag();
 
     std::vector<std::string> stop_strings;
-    st = parse_sampling_params(root, info.max_model_len, &gen_req.sampling, &stop_strings);
+    st = parse_sampling_params(root, info.max_model_len, tokenizer_.vocab_size_real(),
+                               &gen_req.sampling, &stop_strings);
     if (!st.ok()) {
         set_error(resp, 400, "invalid_request_error", st.message);
         return;
@@ -1043,8 +1079,10 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     }
     gen_req.stream = stream;
 
-    // Encode chat messages using injection-safe Inkling framing (matches HF AutoTokenizer 100% on normal text).
-    st = detail::encode_chat_messages(tokenizer_, messages, render_opts, &gen_req.prompt_tokens);
+    // Encode chat messages with the family template (segment-level, injection-safe; v0.18.0 Inkling framing
+    // matches HF AutoTokenizer 100% on normal text).
+    bool starts_in_reasoning = false;
+    st = chat_template_.encode_chat(messages, render_opts, &gen_req.prompt_tokens, &starts_in_reasoning);
     if (!st.ok()) {
         set_error(resp, 400, "invalid_request_error", st.message);
         return;
@@ -1090,17 +1128,17 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         std::unique_ptr<ReasoningStreamParser> stream_parser;
         StopSequenceFilter                     stop_filter;
 
-        SharedState(const Tokenizer& tok, std::vector<std::string> stops)
+        SharedState(std::unique_ptr<ReasoningStreamParser> parser, std::vector<std::string> stops)
             : t_start(Clock::now()),
               t_first_tok(t_start),
               t_end(t_start),
-              stream_parser(ReasoningStreamParser::create(tok)),
+              stream_parser(std::move(parser)),
               stop_filter(std::move(stops)) {
             pending_tokens.reserve(64);
         }
     };
 
-    auto state = std::make_shared<SharedState>(tokenizer_, std::move(stop_strings));
+    auto state = std::make_shared<SharedState>(make_parser(starts_in_reasoning), std::move(stop_strings));
 
     // v0.15.0: Pre-format constant SSE chunk prefix once per request & reuse scratch payload/text buffers
     // to eliminate ~256+ per-chunk JSON escapes & heap allocations along the streaming hot path.
@@ -1546,7 +1584,8 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
 
     SamplingParams sampling;
     std::vector<std::string> stop_strings;
-    Status st = parse_sampling_params(root, info.max_model_len, &sampling, &stop_strings);
+    Status st = parse_sampling_params(root, info.max_model_len, tokenizer_.vocab_size_real(),
+                                      &sampling, &stop_strings);
     if (!st.ok()) {
         set_error(resp, 400, "invalid_request_error", st.message);
         return;

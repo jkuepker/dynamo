@@ -10,6 +10,7 @@
 //             `vllm:spec_decode_num_accepted_tokens_total`,
 //             `vllm:spec_decode_num_drafts_total`.
 //   - Always: `dynamo_*` telemetry (never collides with `localeval` ENGINES prefixes).
+//   - v2: `dynamo_model_info{family="inkling2|qwen4",format="v1|v2"} 1` (appended last).
 
 #include "server_internal.hpp"
 
@@ -117,6 +118,24 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
                       "Total GPU execution steps completed.",
                       snap.gpu_step_count);
 
+    return out;
+}
+
+std::string format_prometheus_metrics(const PrometheusSnapshot& snap,
+                                      std::string_view model_family,
+                                      uint32_t bundle_format_version) {
+    std::string out = format_prometheus_metrics(snap);
+    // v2 additive info gauge (roadmap §8.2), appended last so every v0.18.0 line keeps its order.
+    // Label values are backend family names / small integers: no escaping needed beyond the guard below.
+    std::string family(model_family.empty() ? std::string_view("unknown") : model_family);
+    for (char& c : family) {
+        if (c == '"' || c == '\\' || c == '\n') c = '_';
+    }
+    fmt::format_to(std::back_inserter(out),
+                   "# HELP dynamo_model_info Served model family and .dynamo bundle format version.\n"
+                   "# TYPE dynamo_model_info gauge\n"
+                   "dynamo_model_info{{family=\"{}\",format=\"v{}\"}} 1\n",
+                   family, bundle_format_version);
     return out;
 }
 
