@@ -1,24 +1,29 @@
 #pragma once
 
-// include/dynamo/tokenizer.hpp — Frozen Step-0 Native Tiktoken, Inkling Chat Template,
-// Streaming Reasoning/Tool Parser & JSON-Schema Grammar Contract
+// include/dynamo/tokenizer.hpp — Frozen v2 multi-backend tokenizer, chat-template renderer, streaming
+// reasoning/tool parser & JSON-Schema grammar contract (roadmap §7).
 //
-// Owned by Step-0; implemented by Worker 6 (`src/tokenizer/`).
+// Implemented in `src/tokenizer/` (`dynamo_tokenizer`):
+//   - Backends by TokenizerKind: `InklingTiktokenO200k` (200,058 real ids; specials split out of ranks; no
+//     auto-BOS/EOS), `Qwen4Tiktoken` (canonical, 248,320 ids), `Qwen4HfTokenizerJson` (compatibility).
+//   - Templates: `templates/inkling2_template.cpp` (v0.18.0 verbatim), `templates/qwen4_template.cpp` (ChatML).
+//   - Parsers:   `parsers/inkling2_parser.cpp` (v0.18.0 verbatim), `parsers/qwen4_parser.cpp` (<think>/<tool_call>).
 //
-// CRITICAL INKLING-2-MINI TOKENIZER & TEMPLATE INVARIANTS (verified from snapshot b85c3cfa):
-//   1. Real vocab is `200,058` ids: `0..199997` BPE + 60 specials `199998..200057`.
-//      Ids `200058..201023` are pure padding; NO auto-BOS or auto-EOS is added.
-//      `tiktoken/tokenizer.model` lists specials as ordinary ranks — loader MUST split them out!
-//   2. `chat_template.jinja` emits NO generation prompt (model emits `<|message_model|>` itself).
-//      EOS is ONLY `200006` (`<|content_model_end_sampling|>`); `200010` (`<|end_message|>`) is a block delimiter!
-//   3. Effort map: {"none":0.0, "minimal":0.1, "low":0.2, "medium":0.7, "high":0.9, "xhigh":0.99, "max":0.99},
-//      default `0.9`. Emitted once before first non-system message as:
-//      `<|message_system|><|content_text|>Thinking effort level: <num><|end_message|>`
-//      where `0.0` formats as `"0"` and floats preserve exact Python/Jinja repr (NEVER truncate `0.125` -> `"0.12"`!).
-//   4. Tool declarations and invocations sort JSON keys with compact separators `( ",", ":" )`.
+// INVARIANTS:
+//   1. `encode(text, allow_special = false)` == tiktoken `encode_ordinary`: special-token LITERALS inside the
+//      text are encoded as plain BPE.
+//   2. `ChatTemplateRenderer::encode_chat` is injection-safe and segment-level: control segments (framing
+//      specials) are emitted as ids; data segments (user/tool/model text) are encoded independently with
+//      `encode_ordinary`; no cross-segment merges.
+//   3. Parser boundaries are decided BY TOKEN ID (from `special_ids()`), never by re-encoded text; incomplete
+//      UTF-8 is buffered and empty SSE deltas are never emitted.
+//   4. Family-specific ids (EOS, think/tool delimiters, turn boundaries) are only reachable via
+//      `Tokenizer::special_ids()` / `special_token_id()` — shared code never hard-codes them.
 
+#include "dynamo/format.hpp"
 #include "dynamo/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -35,7 +40,7 @@ struct ToolCallSpec {
 };
 
 struct ChatMessage {
-    std::string               role;              // "system" | "user" | "assistant" | "tool"
+    std::string               role;              // "system" | "developer" | "user" | "assistant" | "tool"
     std::string               content;
     std::string               reasoning_content; // Optional assistant reasoning history
     std::string               name;              // Optional tool or assistant name
@@ -50,26 +55,36 @@ struct ToolDeclaration {
     std::string parameters_json; // JSON object string
 };
 
-struct ChatRenderOptions {
-    // Either named string ("none","minimal","low","medium","high","xhigh","max") or float in [0.0, 0.99].
-    std::optional<std::string> reasoning_effort_str;
-    std::optional<double>      reasoning_effort_num;
-    std::vector<ToolDeclaration> tools;
+// Family special-token ids resolved by the tokenizer backend at load (-1 = not present).
+struct SpecialTokenIds {
+    int32_t bos = -1, eos = -1, pad = -1;
+    std::vector<int32_t> stop_ids;                     // any => FinishReason::Stop
+    int32_t think_begin = -1, think_end = -1;          // Qwen4 <think> 248068, </think> 248069
+    int32_t tool_call_begin = -1, tool_call_end = -1;  // Qwen4 <tool_call> 248058, </tool_call> 248059
+    std::vector<int32_t> turn_boundary_ids;            // fed to RecurrentStateCodec
 };
 
-// Native C++20 byte-level BPE tokenizer (`o200k`-style regex + 60 Inkling special tokens).
+struct TokenizerLoadSpec {
+    TokenizerKind kind = TokenizerKind::Unknown;
+    std::string   dir;  // tokenizer directory (backend-specific files: tiktoken/, tiktoken.model, tokenizer.json, ...)
+};
+
+// Native C++20 byte-level BPE tokenizer (hand-written pre-tokenizers; no regex engine in the hot path).
 class Tokenizer {
 public:
     virtual ~Tokenizer() = default;
 
-    // Loads from checkpoint directory (`tokenizer.json` and/or `tiktoken/tokenizer.model` + `tokenizer_config.json`).
-    static Status load(const std::string& tokenizer_dir, std::unique_ptr<Tokenizer>* out);
+    // Construct the backend selected by `spec.kind` from `spec.dir`.
+    static Status load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>* out);
 
-    virtual uint32_t vocab_size_real() const noexcept = 0;   // 200058
-    virtual int32_t  eos_token_id() const noexcept = 0;      // 200006
-    virtual int32_t  pad_token_id() const noexcept = 0;      // 199999
+    virtual TokenizerKind          kind() const noexcept = 0;
+    virtual uint32_t               vocab_size_real() const noexcept = 0;   // 200058 | 248320 (248,044 BPE + 276 special/reserved)
+    virtual const SpecialTokenIds& special_ids() const noexcept = 0;
+    virtual int32_t                eos_token_id() const noexcept = 0;      // kept for v0.18.0 call sites
+    virtual int32_t                pad_token_id() const noexcept = 0;
 
-    // Encode text (`allow_special == true` recognizes `<|...|>` control tokens from chat template).
+    // allow_special=false == tiktoken encode_ordinary: special-token LITERALS in the text are plain BPE.
+    // allow_special=true recognizes `<|...|>` / added-token literals as their control ids.
     virtual Status encode(std::string_view text,
                           bool allow_special,
                           std::vector<int32_t>* out_ids) const = 0;
@@ -80,32 +95,65 @@ public:
     // Decode a single token piece (used for `/v1/completions` `prompt_logprobs.decoded_token` and streaming).
     virtual std::string token_piece(int32_t token_id) const = 0;
 
-    // Exact Inkling `chat_template.jinja` renderer (must match HuggingFace AutoTokenizer 100% token-for-token).
-    virtual Status render_chat_template(const std::vector<ChatMessage>& messages,
-                                        const ChatRenderOptions& opts,
-                                        std::string* out_rendered) const = 0;
+    // Exact id of a special/added-token literal (e.g. "<think>"), or nullopt if not a special token.
+    virtual std::optional<int32_t> special_token_id(std::string_view literal) const = 0;
 };
 
-// Streaming state machine splitting Inkling's control tokens into OpenAI SSE delta channels.
+struct ChatRenderOptions {                                // superset of v0.18.0
+    // Inkling: named string ("none","minimal","low","medium","high","xhigh","max") or float in [0.0, 0.99].
+    // Qwen4: reads reasoning_effort_str (off|low|medium|high|...) through THINKING_MAPPING.
+    std::optional<std::string>   reasoning_effort_str;
+    std::optional<double>        reasoning_effort_num;
+    std::optional<bool>          enable_thinking;          // Qwen4: (None, None) effort => "high"; false == "off"
+    bool                         add_generation_prompt = true; // Inkling template ignores (emits none)
+    std::vector<ToolDeclaration> tools;
+};
+
+// Family chat template (created by ModelBackend::create_chat_template; bound to one Tokenizer).
+class ChatTemplateRenderer {
+public:
+    virtual ~ChatTemplateRenderer() = default;
+
+    // Render the prompt text exactly as the reference template would.
+    virtual Status render(const std::vector<ChatMessage>& messages,
+                          const ChatRenderOptions& opts,
+                          std::string* out_rendered) const = 0;
+
+    // Injection-safe, segment-level: control segments (framing specials) emitted as ids; data segments
+    // (user/tool/model text) encoded independently with encode_ordinary (allow_special=false); no
+    // cross-segment merges. `out_starts_in_reasoning` reports whether the generation prompt leaves the model
+    // inside a reasoning block (Qwen4 thinking on: true).
+    virtual Status encode_chat(const std::vector<ChatMessage>& messages,
+                               const ChatRenderOptions& opts,
+                               std::vector<int32_t>* out_ids,
+                               bool* out_starts_in_reasoning) const = 0;
+};
+
+// Streaming output channels for OpenAI SSE deltas.
 enum class DeltaChannel : uint8_t {
     None      = 0, // Control token swallowed (do NOT emit empty SSE chunk!)
-    Reasoning = 1, // delta.reasoning_content (`<|content_thinking|>...<|end_message|>`)
-    Content   = 2, // delta.content (`<|content_text|>...<|end_message|>`)
-    ToolCall  = 3, // delta.tool_calls (`<|content_invoke_tool_json|>...<|end_message|>`)
+    Reasoning = 1, // delta.reasoning_content
+    Content   = 2, // delta.content
+    ToolCall  = 3, // delta.tool_calls
 };
 
 struct ParsedStreamDelta {
     DeltaChannel channel = DeltaChannel::None;
     std::string  text;           // Valid UTF-8 piece (buffers incomplete multi-byte UTF-8 sequences!)
-    ToolCallSpec tool_call;      // Populated when channel == ToolCall (complete JSON invocation)
+    ToolCallSpec tool_call;      // Populated when channel == ToolCall (complete invocation)
     bool         is_reasoning_token = false;
 };
 
+// Streaming state machine splitting family control tokens into SSE delta channels.
+// Created once per request at admission (ModelBackend::create_reasoning_parser or the default factory).
 class ReasoningStreamParser {
 public:
     virtual ~ReasoningStreamParser() = default;
 
-    static std::unique_ptr<ReasoningStreamParser> create(const Tokenizer& tokenizer);
+    // Selects the parser for `tokenizer.kind()`. `starts_in_reasoning` is the initial state reported by
+    // ChatTemplateRenderer::encode_chat (Qwen4 prompt prefills `<think>`).
+    static std::unique_ptr<ReasoningStreamParser> create(const Tokenizer& tokenizer,
+                                                         bool starts_in_reasoning = false);
 
     virtual void reset() = 0;
 
@@ -125,7 +173,7 @@ public:
                           std::string_view json_schema,
                           std::unique_ptr<JsonSchemaGrammar>* out);
 
-    // Fill bitset of length `ceil(kVocabSizeReal / 32)` uint32_t words (1 = allowed, 0 = masked -inf).
+    // Fill bitset of `ceil(tokenizer.vocab_size_real() / 32)` uint32_t words (1 = allowed, 0 = masked -inf).
     virtual void compute_allowed_mask(uint32_t* out_bitset, size_t num_words) const = 0;
 
     // Advance grammar state after a token is sampled (only on content channel, NOT inside thinking block!).

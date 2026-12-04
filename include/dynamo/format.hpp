@@ -1,51 +1,62 @@
 #pragma once
 
-// include/dynamo/format.hpp — Frozen Step-0 `.dynamo` v1 Binary Mmap Weight Bundle Specification
+// include/dynamo/format.hpp — Frozen `.dynamo` v1/v2 Binary Mmap Weight Bundle Specification
+// (roadmap §4.1, §5). Family identity + byte-frozen on-disk structs, family-agnostic.
 //
-// Designed for zero-copy `mmap` + Metal `newBufferWithBytesNoCopy` on Apple M5 Max:
-//   - File layout (all little-endian):
-//       [0 .. 4095]                        DynamoHeader (4096 B)
-//       [table_offset .. +table_bytes]     DynamoTensorDesc[num_tensors] (256 B each)
-//       [json_meta_offset .. +json_bytes]  Optional UTF-8 JSON metadata (config, calibration, perms)
-//       [data_offset .. total_file_bytes]  16 KiB-aligned payload; every tensor 128 B-aligned
-//   - Supports ALL 4 weight tiers (`Native`, `P12`, `FP8Attn`, `Turbo`) and ALL 3 DSpark tiers
-//     (`BF16`, `FP8`, `NVFP4_Sidecar`), plus exact FP8 `HeadScreen`, pre-deinterleaved `w13`,
-//     pre-transposed `rel_proj_t`, and pre-folded DSpark Markov head.
+// File layout (all little-endian):
+//   [0 .. 4095]                              DynamoHeader (4096 B)
+//   [table_offset .. +table_bytes]           DynamoTensorDesc[num_tensors] (256 B each)
+//   [json_meta_offset .. +json_meta_bytes]   UTF-8 JSON metadata (structured "dynamo.bundle/v2" in v2)
+//   [data_offset .. +data_bytes]             WIRED slab   (16 KiB aligned; tensors 128 B aligned)
+//   [unwired_data_offset .. +unwired_bytes]  UNWIRED slab (v2 only; 16 KiB aligned; after wired slab)
 //
-// Python packer (`tools/pack_weights.py`) MUST match these exact structs, offsets, and tensor names.
+// Compatibility (AGENTS.md §2.4): magic stays "DYNAMO01"; `format_version` discriminates. Every v1
+// bundle decodes as ModelFamily::Inkling2 with unwired_data_bytes = 0 and is NEVER repacked. v2 only
+// claims v1 reserved/padding bytes, proven below by static_assert(sizeof) + static_assert(offsetof).
+//
+// Family-scoped values (weight_tier, draft_tier, flags, DynamoModelDims contents, tensor names) are
+// interpreted only by the owning backend (`src/models/<family>/`), e.g. `inkling2_constants.hpp`
+// (WeightTier, DraftWeightTier, DynamoBundleFlags) and `inkling2_tensor_names.hpp`.
+//
+// Python packer (`tools/common/dynamo_format.py`) MUST match these exact structs and offsets.
 
-#include "dynamo/types.hpp"
+#include "dynamo/types.hpp"  // Status, Hash256, ModelFamily (re-exported here, roadmap §4.1)
 
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <string>
 
 namespace dynamo {
 
-inline constexpr char     kDynamoMagic[8]      = {'D', 'Y', 'N', 'A', 'M', 'O', '0', '1'};
-inline constexpr uint32_t kDynamoFormatVersion = 1;
-inline constexpr uint64_t kDynamoHeaderBytes   = 4096;
-inline constexpr uint64_t kDynamoPageAlign     = 16384; // 16 KiB Apple Silicon vm_page_size
-inline constexpr uint64_t kDynamoTensorAlign   = 128;   // 128 B Metal cacheline / uint4 / NAX alignment
-inline constexpr size_t   kDynamoNameMax       = 128;
+// ============================================================================
+// Family identity (roadmap §4.1)
+// ============================================================================
+// `enum class ModelFamily : uint16_t { Unknown = 0, Inkling2 = 1, Qwen4 = 2 }` is defined in
+// `dynamo/types.hpp` (so `EngineConfig::family` can default to Unknown) and re-exported here.
+static_assert(sizeof(ModelFamily) == 2, "ModelFamily occupies DynamoHeader bytes 18..19");
 
-// Feature flags in DynamoHeader::flags
-enum DynamoBundleFlags : uint32_t {
-    kFlagNone               = 0,
-    kFlagDeinterleavedW13   = 1u << 0, // w13 stored [E, 2304, ...] with [0..1152)=gate, [1152..2304)=up
-    kFlagTransposedRelProj  = 1u << 1, // rel_proj_t stored [1024, 16] BF16 (coalesced 32 B/dist load)
-    kFlagHasHeadScreen      = 1u << 2, // unembed.screen_fp8 + screen_scale + screen_err_l2 present
-    kFlagHasDSpark          = 1u << 3, // mtp.* tensors packed in bundle
-    kFlagHasFoldedMarkov    = 1u << 4, // mtp.markov.fold_w [200058,256] + fold_b [200058] pre-computed
-    kFlagHotExpertSorted    = 1u << 5, // expert indices 0..127 permuted by frequency (router+w13+w2 together)
-    kFlagAwqFoldedIntoNorm  = 1u << 6, // Tier 2b: AWQ smooth scales folded offline into attn_norm
-    kFlagNaxHalfReady       = 1u << 7, // FP4/FP8 tensors satisfy Metal 4 NAX `half` operand tile constraints
-    kFlagPreScaledQueries   = 1u << 8, // AttnRes & cross-pass queries pre-multiplied by D^(-0.5)
-    kFlagSplitSensitiveAttn = 1u << 9, // Tier 2a/2b: in_proj split into in_proj_main [8192] + wr_du/sink/kv_taps
-    kFlagCodaNvfp4          = 1u << 10,// Tier 2b+: L20-23 coda experts quantized to calibrated NVFP4
-    kFlagLagMajorSConv      = 1u << 11,// All sconv weights stored lag-major [4, C] (lag 0 = current) for coalesced loads
+enum class TokenizerKind : uint8_t {
+    Unknown              = 0,
+    InklingTiktokenO200k = 1,  // tiktoken/tokenizer.model, o200k regex + 60 specials split out
+    Qwen4Tiktoken        = 2,  // tiktoken.model
+    Qwen4HfTokenizerJson = 3,  // tokenizer-compat/tokenizer.json (BPE merges + added_tokens)
 };
 
-// Per-tensor quantization descriptor in DynamoTensorDesc::quant_kind
+// ============================================================================
+// Header constants
+// ============================================================================
+inline constexpr char     kDynamoMagic[8]        = {'D', 'Y', 'N', 'A', 'M', 'O', '0', '1'}; // unchanged in v2
+inline constexpr uint32_t kDynamoFormatVersionV1 = 1;
+inline constexpr uint32_t kDynamoFormatVersionV2 = 2;
+inline constexpr uint64_t kDynamoHeaderBytes     = 4096;
+inline constexpr uint64_t kDynamoTensorDescBytes = 256;
+inline constexpr uint64_t kDynamoPageAlign       = 16384; // 16 KiB Apple Silicon vm_page_size
+inline constexpr uint64_t kDynamoTensorAlign     = 128;   // 128 B Metal cacheline / uint4 / NAX alignment
+inline constexpr size_t   kDynamoNameMax         = 128;
+
+// ============================================================================
+// Per-tensor quantization descriptor in DynamoTensorDesc::quant_kind (0..10 unchanged from v1)
+// ============================================================================
 enum class QuantKind : uint16_t {
     None             = 0,  // Dense F32 / BF16 / F16
     NVFP4_G16        = 1,  // 2x E2M1 per U8 + F8_E4M3 1x16 scales + F32 amax (eff scale: (amax*2688/den)/2688)
@@ -58,6 +69,13 @@ enum class QuantKind : uint16_t {
     Affine8_G64      = 8,  // Compat: MLX/oQ4e 8-bit affine g64 (if imported)
     EXL3_MCG_K2      = 9,  // EXL3 2-bpw single-codebook mcg trellis (16x16 tiles, 64 B/tile, H128 suh/svh)
     EXL3_MCG_K3      = 10, // EXL3 3-bpw single-codebook mcg trellis (16x16 tiles, 96 B/tile, H128 suh/svh)
+    FP8_Block128     = 11, // data F8_E4M3 [N, K]; aux F32 weight_scale_inv [N/128, K/128] (multiplicative);
+                           // w[n,k] = float(fp8[n,k]) * scale_inv[n/128, k/128]   (group_size = 128)
+                           // Qwen4: ROUTED MoE EXPERTS ONLY (trunk + mtp.layers.0). N % 128 == K % 128 == 0
+                           // is asserted (gate/up [512,2048] -> aux [4,16]; down [2048,512] -> aux [16,4]).
+    FP8_Embedding    = 12, // data F8_E4M3 [rows, dim]; ONE per-tensor scalar scale in scalar_scale; aux_bytes = 0
+                           // E[r, d] = bf16_rne(float(fp8[r, d]) * scalar_scale); gathered, never GEMM'd
+                           // Qwen4 PLE: [160,003,584, 128], scalar_scale = 0.005126953125f (BF16 0x3BA8)
 };
 
 // Layout flags in DynamoTensorDesc::layout_flags
@@ -69,8 +87,20 @@ enum TensorLayoutFlags : uint8_t {
     kLayoutNaxTileSwizzled  = 1u << 3, // Swizzled for Metal 4 mpp::tensor_ops::matmul2d (half x fp4/fp8)
 };
 
+// Per-tensor flags in DynamoTensorDesc::tensor_flags (v2 only; forced to 0 when format_version == 1).
+enum TensorFlags : uint32_t {
+    kTensorNone      = 0,
+    kTensorUnwired   = 1u << 0,  // data_offset/aux_offset relative to unwired_data_offset (not data_offset)
+    kTensorMtpModule = 1u << 1,  // belongs to the built-in MTP drafter (resolved only if spec == Mtp)
+    // bits 2..31 reserved (0)
+};
+
 #pragma pack(push, 1)
 
+// 192 B model-dimension block embedded in DynamoHeader at offset 152.
+// INKLING2 DIMS BLOCK: written by the Inkling2 packers (values in comments are Inkling-2-Mini's) and
+// interpreted only by `src/models/inkling2/`. Every other family writes ALL-ZERO bytes here and reads
+// its dims from the bundle JSON metadata (roadmap §5.6–§5.7).
 struct DynamoModelDims {
     uint32_t vocab_size_padded;    // 201024
     uint32_t vocab_size_real;      // 200058
@@ -91,9 +121,9 @@ struct DynamoModelDims {
     uint32_t top_k_experts;        // 8
     uint32_t intermediate_size;    // 1152
     uint32_t gate_rank;            // 64
-    uint32_t local_layer_mask;     // kLocalLayerMask
-    uint32_t nvfp4_layer_mask;     // kNvfp4LayerMask (or all 24 if kFlagCodaNvfp4)
-    uint32_t mxfp8_layer_mask;     // kMxfp8LayerMask (or 0 if kFlagCodaNvfp4)
+    uint32_t local_layer_mask;     // inkling2::kLocalLayerMask
+    uint32_t nvfp4_layer_mask;     // inkling2::kNvfp4LayerMask (or all 24 if kFlagCodaNvfp4)
+    uint32_t mxfp8_layer_mask;     // inkling2::kMxfp8LayerMask (or 0 if kFlagCodaNvfp4)
     uint32_t dspark_num_layers;    // 3
     uint32_t dspark_intermediate;  // 9216
     uint32_t dspark_markov_rank;   // 256
@@ -111,145 +141,125 @@ struct DynamoModelDims {
     float    dspark_rope_theta;    // 1e6
     uint32_t reserved[8];
 };
-static_assert(sizeof(DynamoModelDims) == 192, "DynamoModelDims size frozen at 192 B");
 
-struct DynamoHeader {
-    char            magic[8];              // "DYNAMO01"
-    uint32_t        format_version;        // kDynamoFormatVersion (1)
-    uint32_t        header_size;           // 4096
-    uint8_t         weight_tier;           // WeightTier
-    uint8_t         draft_tier;            // DraftWeightTier
-    uint16_t        reserved_u16;
-    uint32_t        flags;                 // DynamoBundleFlags bitmask
-    uint32_t        num_tensors;           // Count of DynamoTensorDesc entries
-    uint32_t        tensor_desc_size;      // 256
-    uint64_t        table_offset;          // 4096
-    uint64_t        table_bytes;           // num_tensors * 256
-    uint64_t        json_meta_offset;      // Offset of optional UTF-8 JSON metadata
-    uint64_t        json_meta_bytes;       // Length of JSON metadata (0 if none)
-    uint64_t        data_offset;           // Aligned to kDynamoPageAlign (16384)
-    uint64_t        data_bytes;            // Aligned to kDynamoPageAlign (16384)
-    uint64_t        total_file_bytes;      // data_offset + data_bytes
-    uint8_t         model_fp_blake3[32];   // Fingerprint salting SSD KV cache keys
-    uint8_t         source_sha256[32];     // Source safetensors / snapshot hash
-    DynamoModelDims dims;                  // 192 B
-    uint8_t         padding[4096 - (8 + 4 + 4 + 1 + 1 + 2 + 4 + 4 + 4 + 8*7 + 32 + 32 + 192)];
+struct DynamoHeader {                        // offset  v1 meaning             v2 meaning
+    char            magic[8];                //    0    "DYNAMO01"             same
+    uint32_t        format_version;          //    8    1                      2
+    uint32_t        header_size;             //   12    4096                   same
+    uint8_t         weight_tier;             //   16    WeightTier             family-scoped tier
+    uint8_t         draft_tier;              //   17    DraftWeightTier        family-scoped tier
+    uint16_t        model_family;            //   18    reserved_u16 (IGNORED) ModelFamily (!= 0)
+    uint32_t        flags;                   //   20    DynamoBundleFlags      family-scoped flags
+    uint32_t        num_tensors;             //   24
+    uint32_t        tensor_desc_size;        //   28    256
+    uint64_t        table_offset;            //   32
+    uint64_t        table_bytes;             //   40
+    uint64_t        json_meta_offset;        //   48
+    uint64_t        json_meta_bytes;         //   56
+    uint64_t        data_offset;             //   64    payload                WIRED slab offset
+    uint64_t        data_bytes;              //   72    payload                WIRED slab bytes
+    uint64_t        total_file_bytes;        //   80
+    uint8_t         model_fp_blake3[32];     //   88
+    uint8_t         source_sha256[32];       //  120
+    DynamoModelDims dims;                    //  152..343  Inkling2 dims       Inkling2 dims; ALL-ZERO otherwise
+    // ---- v2 fields carved from v1 padding. NEVER read when format_version == 1. ----
+    uint64_t        unwired_data_offset;     //  344    (padding)              UNWIRED slab offset (0 if none)
+    uint64_t        unwired_data_bytes;      //  352    (padding)              UNWIRED slab bytes  (0 if none)
+    uint8_t         tokenizer_kind;          //  360    (padding)              TokenizerKind (!= 0)
+    uint8_t         v2_reserved[7];          //  361    (padding)              must be 0
+    uint8_t         padding[4096 - 368];     //  368..4095                     must be 0
 };
-static_assert(sizeof(DynamoHeader) == 4096, "DynamoHeader size frozen at 4096 B");
+// v1 padding was 4096 - (8+4+4+1+1+2+4+4+4+8*7+32+32+192) = 4096 - 344 = 3752 B starting at 344.
+// v2 consumes 8+8+1+7 = 24 B, leaving 4096 - 368 = 3728 B starting at 368. Both sum to 4096.
+static_assert(sizeof(DynamoModelDims) == 192,                     "dims frozen");
+static_assert(sizeof(DynamoHeader) == 4096,                       "header frozen at 4096 B");
+static_assert(sizeof(DynamoHeader) == kDynamoHeaderBytes,         "header frozen at 4096 B");
+static_assert(offsetof(DynamoHeader, format_version)      ==   8, "v1 layout");
+static_assert(offsetof(DynamoHeader, header_size)         ==  12, "v1 layout");
+static_assert(offsetof(DynamoHeader, weight_tier)         ==  16, "v1 layout");
+static_assert(offsetof(DynamoHeader, draft_tier)          ==  17, "v1 layout");
+static_assert(offsetof(DynamoHeader, model_family)        ==  18, "v1 reserved_u16 slot");
+static_assert(offsetof(DynamoHeader, flags)               ==  20, "v1 layout");
+static_assert(offsetof(DynamoHeader, num_tensors)         ==  24, "v1 layout");
+static_assert(offsetof(DynamoHeader, tensor_desc_size)    ==  28, "v1 layout");
+static_assert(offsetof(DynamoHeader, table_offset)        ==  32, "v1 layout");
+static_assert(offsetof(DynamoHeader, json_meta_offset)    ==  48, "v1 layout");
+static_assert(offsetof(DynamoHeader, data_offset)         ==  64, "v1 layout");
+static_assert(offsetof(DynamoHeader, data_bytes)          ==  72, "v1 layout");
+static_assert(offsetof(DynamoHeader, total_file_bytes)    ==  80, "v1 layout");
+static_assert(offsetof(DynamoHeader, model_fp_blake3)     ==  88, "v1 layout");
+static_assert(offsetof(DynamoHeader, source_sha256)       == 120, "v1 layout");
+static_assert(offsetof(DynamoHeader, dims)                == 152, "v1 layout");
+static_assert(offsetof(DynamoHeader, unwired_data_offset) == 344, "v2 field in v1 padding");
+static_assert(offsetof(DynamoHeader, unwired_data_bytes)  == 352, "v2 field in v1 padding");
+static_assert(offsetof(DynamoHeader, tokenizer_kind)      == 360, "v2 field in v1 padding");
+static_assert(offsetof(DynamoHeader, v2_reserved)         == 361, "v2 field in v1 padding");
+static_assert(offsetof(DynamoHeader, padding)             == 368, "v2 padding start");
 
-struct DynamoTensorDesc {
-    char     name[kDynamoNameMax]; // NUL-terminated canonical tensor name
-    uint16_t dtype;                // DType
-    uint16_t quant_kind;           // QuantKind
-    uint8_t  ndim;                 // 1..4
-    uint8_t  layout_flags;         // TensorLayoutFlags
-    uint16_t group_size;           // 0, 16, 32, or 64
-    uint64_t shape[4];             // Logical/storage dimensions; unused dims = 0
-    uint64_t data_offset;          // Byte offset relative to DynamoHeader::data_offset (% 128 == 0)
-    uint64_t byte_length;          // Exact payload byte length
-    uint64_t aux_offset;           // Optional companion offset relative to data_offset (0 if unused)
-    uint64_t aux_bytes;            // Companion length (0 if unused; e.g. P12 aux or scales)
-    float    scalar_scale;         // e.g. outer_scale_denom = 2688.0f (or 1.0f)
-    uint32_t reserved_u32;
-    uint64_t checksum_xxh64;       // Optional XXH64 over payload (0 if unchecked)
-    uint8_t  reserved[40];
+struct DynamoTensorDesc {        // offset
+    char     name[kDynamoNameMax]; //   0  NUL-terminated canonical tensor name
+    uint16_t dtype;              // 128  DType
+    uint16_t quant_kind;         // 130  QuantKind
+    uint8_t  ndim;               // 132  1..4
+    uint8_t  layout_flags;       // 133  TensorLayoutFlags
+    uint16_t group_size;         // 134  0/16/32/64; 128 for FP8_Block128
+    uint64_t shape[4];           // 136  Logical/storage dimensions; unused dims = 0
+    uint64_t data_offset;        // 168  relative to the tensor's slab (128 B aligned)
+    uint64_t byte_length;        // 176  Exact payload byte length
+    uint64_t aux_offset;         // 184  same slab as data (0 if unused)
+    uint64_t aux_bytes;          // 192  0 => no companion (e.g. P12 aux or scales)
+    float    scalar_scale;       // 200  e.g. NVFP4 outer_scale_denom = 2688.0f, FP8_Embedding scale (or 1.0f)
+    uint32_t tensor_flags;       // 204  v1: reserved_u32 (IGNORED); v2: TensorFlags
+    uint64_t checksum_xxh64;     // 208  Optional XXH64 over payload (0 if unchecked)
+    uint8_t  reserved[40];       // 216
 };
-static_assert(sizeof(DynamoTensorDesc) == 256, "DynamoTensorDesc size frozen at 256 B");
+static_assert(sizeof(DynamoTensorDesc) == 256,                    "descriptor frozen");
+static_assert(sizeof(DynamoTensorDesc) == kDynamoTensorDescBytes, "descriptor frozen");
+static_assert(offsetof(DynamoTensorDesc, dtype)          == 128,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, quant_kind)     == 130,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, ndim)           == 132,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, group_size)     == 134,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, shape)          == 136,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, data_offset)    == 168,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, byte_length)    == 176,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, aux_offset)     == 184,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, aux_bytes)      == 192,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, scalar_scale)   == 200,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, tensor_flags)   == 204,  "v1 reserved_u32 slot");
+static_assert(offsetof(DynamoTensorDesc, checksum_xxh64) == 208,  "v1 layout");
+static_assert(offsetof(DynamoTensorDesc, reserved)       == 216,  "v1 layout");
 
 #pragma pack(pop)
 
 // ============================================================================
-// Canonical Tensor Names inside `.dynamo` Bundles
+// Decoded bundle identity (roadmap §4.2). Decoded once from the 4096 B header (+ JSON meta).
 // ============================================================================
-// Global / Embeddings / Output:
-//   "embed.weight"                         [200058, 2304] BF16 (padding trimmed)
-//   "embed_norm.weight"                    [2304] BF16
-//   "norm.weight"                          [2304] BF16
-//   "unembed.weight"                       [200058, 2304] BF16 | P12_CODES (aux=P12_AUX) | FP8_E4M3 (aux=F32[V] scales)
-//   "unembed.screen_fp8"                   [200058, 2304] FP8_E4M3 (when kFlagHasHeadScreen)
-//   "unembed.screen_scale"                 [200058] F32
-//   "unembed.screen_err_l2"                [200058] F32 (rigorous Cauchy-Schwarz + ULP error bound)
-//
-// AttnRes & Cross-Pass Queries (pre-scaled by D^(-0.5) when kFlagPreScaledQueries):
-//   "attn_res.attn_queries.{0..22}"        [1, 2304] (local) or [3, 2304] (full idx 4,10,16,22) F32
-//   "attn_res.mlp_queries.{0..23}"         [2304] F32
-//   "attn_res.output_query"                [2304] F32
-//   "layers.{6..17}.loop_msg_queries"      [4, 2304] F32 (order: attn/q, k, v, mlp)
-//
-// Per-Layer Attention (L in 0..23):
-//   Native / P12 tiers (unified stacked in_proj in vLLM order q|r|gate|sink|k|v[|k_taps|v_taps]):
-//     "layers.{L}.attn.in_proj.weight"     [8600|8664, 2304] BF16 | P12_CODES (aux=P12_AUX)
-//   FP8Attn / Turbo tiers (kFlagSplitSensitiveAttn — independent scales, no shared-scale collapse):
-//     "layers.{L}.attn.in_proj_main.weight"[8192, 2304] (q|gate|k|v) FP8_PerRow | NVFP4_AWQ_GPTQ
-//     "layers.{L}.attn.in_proj_main.scale" [8192] F32 (FP8) or [8192, 144] FP8_E4M3 (NVFP4)
-//     "layers.{L}.attn.in_proj_main.amax"  [4] F32 (NVFP4 subtensor amax for q,gate,k,v)
-//     "layers.{L}.attn.wr_du.weight"       [384, 2304] FP8_PerRow | P12_CODES | BF16
-//     "layers.{L}.attn.sink_proj.weight"   [24, 2304]  FP8_PerRow | P12_CODES | BF16
-//     "layers.{F}.attn.kv_taps.weight"     [64, 2304]  BF16 | P12_CODES | FP8_PerRow (k_taps[32]|v_taps[32])
-//   Shared across all tiers:
-//     "layers.{L}.attn.wo_ud.weight"       [2304, 3072] BF16 | P12_CODES | FP8_PerRow | NVFP4_AWQ_GPTQ
-//     "layers.{L}.attn.wo_ud.scale"        (companion scale if FP8/NVFP4)
-//     "layers.{L}.attn.wo_ud.amax"         (companion F32 amax if NVFP4)
-//     "layers.{L}.attn.q_l2_clip"          [24, 128] BF16
-//     "layers.{L}.attn.rel_l2_clip"        [24, 16]  BF16
-//     "layers.{L}.attn.rel_proj_t"         [1024, 16] BF16 (transposed from [16, 1024]!)
-//     "layers.{S}.attn.norm"               [2304] BF16 (AWQ scales folded when kFlagAwqFoldedIntoNorm)
-//     "layers.{F}.attn.{q,k,v}_norm"       [2304] BF16
-//     "layers.{S}.attn.{k,v}_sconv"        [4, 1024] BF16 lag-major (lag 0 = current; reversed from checkpoint tap 3)
-//     "layers.{F}.attn.{k,v}_sconv_static" [4, 1024] BF16 lag-major (lag 0 = current)
-//     "layers.{L}.attn_sconv"              [4, 2304] BF16 lag-major (lag 0 = current; reversed from checkpoint tap 3)
-//     "layers.{L}.mlp_sconv"               [4, 2304] BF16 lag-major (lag 0 = current; reversed from checkpoint tap 3)
-//     "layers.{L}.mlp_norm"                [2304] BF16
-//
-// Loop Controllers (L in 6..17, s in {attn, k, v, mlp}):
-//   "layers.{L}.ctrl.{s}.down"             [64, 4608]   BF16 | P12_CODES | FP8_PerRow
-//   "layers.{L}.ctrl.{s}.gain"             [2304, 64]   BF16 | P12_CODES | FP8_PerRow
-//   "layers.{L}.ctrl.{s}.forget"           [2304, 64]   BF16 | P12_CODES | FP8_PerRow
-//
-// MoE Router & Pre-Deinterleaved Experts (L in 0..23):
-//   "layers.{L}.mlp.router.weight"         [128, 2304] BF16 (never 4-bit!)
-//   "layers.{L}.mlp.router.bias"           [128] F32 (selection-only)
-//   "layers.{L}.mlp.expert_perm"           [128] U32 (optional, when kFlagHotExpertSorted)
-//   NVFP4 layers (L0-19, or L0-23 when kFlagCodaNvfp4):
-//     "layers.{L}.mlp.w13.weight"          [128, 2304, 1152] FP4_E2M1_PACKED (de-interleaved gate|up)
-//     "layers.{L}.mlp.w13.scale"           [128, 2304, 144]  FP8_E4M3
-//     "layers.{L}.mlp.w13.amax"            [128] F32 (scalar_scale = 2688.0f)
-//     "layers.{L}.mlp.w2.weight"           [128, 2304, 576]  FP4_E2M1_PACKED
-//     "layers.{L}.mlp.w2.scale"            [128, 2304, 72]   FP8_E4M3
-//     "layers.{L}.mlp.w2.amax"             [128] F32 (scalar_scale = 2688.0f)
-//   MXFP8 layers (L20-23 default):
-//     "layers.{L}.mlp.w13.weight"          [128, 2304, 2304] FP8_E4M3 (de-interleaved gate|up)
-//     "layers.{L}.mlp.w13.scale"           [128, 2304, 72]   UE8M0
-//     "layers.{L}.mlp.w2.weight"           [128, 2304, 1152] FP8_E4M3
-//     "layers.{L}.mlp.w2.scale"            [128, 2304, 36]   UE8M0
-//
-// DSpark MTP7 Drafter (when kFlagHasDSpark):
-//   "mtp.fuse_alpha"                       [4, 4] F32 (softmaxed fuse_weight)
-//   "mtp.mask_embed"                       [2304] BF16
-//   "mtp.norm"                             [2304] BF16
-//   "mtp.layers.{0..2}.{input_norm,post_attn_norm,dflare_norm}" [2304] BF16
-//   "mtp.layers.{0..2}.attn.{q_norm,k_norm,k_norm_ctx}"         [128] BF16
-//   "mtp.layers.{0..2}.attn.{qkv,ctx_kv,o_proj}.weight"         (BF16 | FP8_PerRow | NVFP4_AWQ_GPTQ per draft_tier)
-//   "mtp.layers.{0..2}.mlp.{gate_up,down}.weight"               (BF16 | FP8_PerRow | NVFP4_AWQ_GPTQ per draft_tier)
-//   "mtp.markov.dflare_norm"               [2304] BF16
-//   "mtp.markov.w1"                        [200058, 256] BF16
-//   "mtp.markov.rnn_proj.weight"           [768, 5120] BF16 (cols: state[256]|w1[256]|h[2304]|f_rnn[2304])
-//   "mtp.markov.rnn_proj.bias"             [768] BF16
-//   "mtp.markov.fold_w"                    [200058, 256] BF16 (unembed @ hidden_out.weight, when kFlagHasFoldedMarkov)
-//   "mtp.markov.fold_b"                    [200058] F32       (unembed @ hidden_out.bias, when kFlagHasFoldedMarkov)
-//   Optional sub-1ms Q4/NVFP4 draft lm_head sidecar (draft_tier == NVFP4_Sidecar):
-//     "mtp.draft_unembed.weight"           [200058, 1152] FP4_E2M1_PACKED
-//     "mtp.draft_unembed.scale"            [200058, 144]  FP8_E4M3
-//     "mtp.draft_unembed.amax"             [200058] F32 (or [1] F32; scalar_scale = 2688.0f)
+struct BundleInfo {
+    std::string   path;
+    ModelFamily   family              = ModelFamily::Unknown;
+    uint32_t      format_version      = 0;  // 1 | 2
+    TokenizerKind tokenizer_kind      = TokenizerKind::Unknown;
+    uint8_t       weight_tier         = 0;  // family-scoped enum value
+    uint8_t       draft_tier          = 0;  // family-scoped enum value
+    uint32_t      flags               = 0;  // family-scoped bundle flags
+    uint64_t      wired_data_offset   = 0, wired_data_bytes = 0;
+    uint64_t      unwired_data_offset = 0, unwired_data_bytes = 0;
+    uint64_t      total_file_bytes    = 0;
+    Hash256       model_fp{};
+    std::string   json_meta;                // UTF-8 (may be empty for v1)
+};
 
-inline bool validate_dynamo_header(const DynamoHeader& h) noexcept {
-    if (std::memcmp(h.magic, kDynamoMagic, sizeof(kDynamoMagic)) != 0) return false;
-    if (h.format_version != kDynamoFormatVersion) return false;
-    if (h.header_size != kDynamoHeaderBytes) return false;
-    if (h.tensor_desc_size != sizeof(DynamoTensorDesc)) return false;
-    if ((h.data_offset % kDynamoPageAlign) != 0) return false;
-    if (h.total_file_bytes < h.data_offset + h.data_bytes) return false;
-    return true;
-}
+// Validate a raw header and decode its family identity + slab geometry (roadmap §5.5).
+// Implemented in `src/format/bundle_header.cpp`.
+//   - Common checks (exactly the v1 validator, never stricter for v1): magic, header_size == 4096,
+//     tensor_desc_size == 256, data_offset % 16 KiB == 0, total_file_bytes >= data_offset + data_bytes.
+//   - v1: family = Inkling2, tokenizer_kind = InklingTiktokenO200k, unwired slab = {0, 0};
+//     bytes 18..19 and 344..4095 are ignored.
+//   - v2: model_family != 0, tokenizer_kind != 0, wired size 16 KiB aligned, unwired slab aligned,
+//     non-overlapping (after the wired slab) and in bounds.
+//   - Any other format_version => ErrorCode::Unsupported.
+// On success fills every BundleInfo field except `path` and `json_meta` (set by the caller, e.g.
+// ModelRegistry::peek_bundle, which reads the JSON meta separately).
+Status decode_bundle_header(const DynamoHeader& h, BundleInfo* out);
 
 } // namespace dynamo

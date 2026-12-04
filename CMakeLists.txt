@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-# Resolve Xcode macOS SDK before project() probes compilers.
+# Resolve the Xcode macOS SDK BEFORE project() probes compilers (never bare `xcrun --show-sdk-*`).
 execute_process(
     COMMAND xcrun --sdk macosx --show-sdk-path
     OUTPUT_VARIABLE _DYNAMO_PRE_SDK
@@ -9,10 +9,12 @@ execute_process(
 )
 if(_DYNAMO_PRE_SDK_RC EQUAL 0 AND EXISTS "${_DYNAMO_PRE_SDK}")
     set(CMAKE_OSX_SYSROOT "${_DYNAMO_PRE_SDK}" CACHE PATH "macOS SDK" FORCE)
+else()
+    message(FATAL_ERROR "Failed to locate macOS SDK via `xcrun --sdk macosx --show-sdk-path`.")
 endif()
 set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Apple Silicon arm64" FORCE)
 
-project(inkling-2-mini-dynamo VERSION 0.18.0 LANGUAGES C CXX OBJCXX)
+project(dynamo VERSION 2.0.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 20)
@@ -22,29 +24,37 @@ set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-include(Metal4)
-include(CTest)
-
 option(DYNAMO_USE_HOMEBREW_DEPS "Use Homebrew simdjson/llhttp/fmt when installed" ON)
 option(DYNAMO_BUILD_TESTS "Build unit tests under tests/" ON)
+option(DYNAMO_WERROR "Treat compiler and Metal warnings as errors (CI gate)" OFF)
+option(DYNAMO_GPU_TESTS "Register weight-dependent `--gpu` ctest variants (exit 77 when bundles absent)" OFF)
 
-# Common compiler flags
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(Metal4)
+include(DynamoModules)
+include(CTest)
+
+# -----------------------------------------------------------------------------
+# Common compiler flags & public headers
+# -----------------------------------------------------------------------------
 add_library(dynamo_compile_opts INTERFACE)
 target_compile_options(dynamo_compile_opts INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer>
     $<$<COMPILE_LANGUAGE:OBJCXX>:-Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer>
     $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX,OBJCXX>>:-O3 -mcpu=native>
 )
+if(DYNAMO_WERROR)
+    target_compile_options(dynamo_compile_opts INTERFACE $<$<COMPILE_LANGUAGE:C,CXX,OBJCXX>:-Werror>)
+endif()
 
-# Public frozen Step-0 header interface
+# Public, family-agnostic frozen contracts (include/dynamo/)
 add_library(dynamo_headers INTERFACE)
-target_include_directories(dynamo_headers INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-)
+target_include_directories(dynamo_headers INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(dynamo_headers INTERFACE dynamo_compile_opts)
 
+# -----------------------------------------------------------------------------
 # Optional Homebrew C/C++ dependencies (simdjson, llhttp, fmt)
+# -----------------------------------------------------------------------------
 function(_dynamo_find_brew_lib NAME PKG HEADER LIBNAME)
     if(NOT DYNAMO_USE_HOMEBREW_DEPS)
         return()
@@ -75,138 +85,132 @@ target_link_libraries(dynamo_metal_frameworks INTERFACE
 )
 
 # -----------------------------------------------------------------------------
-# Offline Metal 4.0 Shader Compilation (shaders/*.metal -> dynamo.metallib)
-# Shaders named *nax*.metal or *prefill*.metal or *screen*.metal compile with
-# -ffast-math; all rows-exact decode/verify/sampler kernels compile IEEE-strict.
+# Offline Metal 4.0 shader compilation: one .metallib per family (roadmap §3.3)
+#   <family>.metallib = shaders/common AIR (compiled once, air/common/) + shaders/<family> AIR (air/<family>/)
+#   *{nax,prefill,screen}*.metal => -ffast-math; everything else IEEE-strict -fno-fast-math.
 # -----------------------------------------------------------------------------
-file(GLOB _ALL_METAL_SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.metal")
-set(_MTL_FAST "")
-set(_MTL_STRICT "")
-foreach(_s IN LISTS _ALL_METAL_SHADERS)
-    get_filename_component(_fname "${_s}" NAME)
-    if(_fname STREQUAL "common.metal")
-        continue()
-    elseif(_fname MATCHES "(nax|prefill|screen)")
-        list(APPEND _MTL_FAST "${_s}")
-    else()
-        list(APPEND _MTL_STRICT "${_s}")
-    endif()
-endforeach()
+set(DYNAMO_METALLIB_DIR "${CMAKE_BINARY_DIR}/metallib")
+set(DYNAMO_MODEL_FAMILIES inkling2 qwen4)
 
-set(DYNAMO_METALLIB_PATH "${CMAKE_CURRENT_BINARY_DIR}/dynamo.metallib")
-if(_MTL_FAST OR _MTL_STRICT)
+file(GLOB _dyn_common_metal CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/*.metal")
+dynamo_add_common_air(
+    TARGET dynamo_air_common
+    INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    SOURCES ${_dyn_common_metal}
+)
+
+set(DYNAMO_METALLIB_TARGETS "")
+foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
+    file(GLOB _dyn_fam_metal CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_fam}/*.metal")
+    if(NOT _dyn_fam_metal)
+        continue()  # e.g. shaders/qwen4/ before M2: no dynamo_metallib_qwen4 target
+    endif()
     dynamo_add_metallib(
-        TARGET dynamo_metallib
-        OUTPUT "${DYNAMO_METALLIB_PATH}"
-        INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        FAST_MATH_SOURCES ${_MTL_FAST}
-        IEEE_STRICT_SOURCES ${_MTL_STRICT}
+        TARGET dynamo_metallib_${_fam}
+        FAMILY ${_fam}
+        OUTPUT "${DYNAMO_METALLIB_DIR}/${_fam}.metallib"
+        INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_fam}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        SOURCES ${_dyn_fam_metal}
+        COMMON_TARGET dynamo_air_common
     )
-endif()
-
-# -----------------------------------------------------------------------------
-# Modular Phase 2 Libraries (auto-enabled as workers populate src/<module>/)
-# Zero Phase 2 workers need to edit CMakeLists.txt!
-# -----------------------------------------------------------------------------
-function(_dynamo_add_module TARGET_NAME SRC_DIR)
-    file(GLOB _srcs CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/${SRC_DIR}/*.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/${SRC_DIR}/*.mm"
-        "${CMAKE_CURRENT_SOURCE_DIR}/${SRC_DIR}/*.c"
-    )
-    if(_srcs)
-        add_library(${TARGET_NAME} STATIC ${_srcs})
-        target_link_libraries(${TARGET_NAME} PUBLIC dynamo_headers ${ARGN})
-        set(DYNAMO_HAS_MOD_${TARGET_NAME} TRUE PARENT_SCOPE)
-    endif()
-endfunction()
-
-# Worker 1: Metal 4 runtime
-_dynamo_add_module(dynamo_metal src/metal dynamo_metal_frameworks)
-if(TARGET dynamo_metal AND TARGET dynamo_metallib)
-    add_dependencies(dynamo_metal dynamo_metallib)
-    target_compile_definitions(dynamo_metal PRIVATE DYNAMO_DEFAULT_METALLIB="${DYNAMO_METALLIB_PATH}")
-endif()
-
-# Workers 2 & 3: Kernel dispatch wrappers (MoE/GEMM + Attn/Loop)
-set(_kernel_deps dynamo_metal_frameworks)
-if(TARGET dynamo_metal)
-    list(APPEND _kernel_deps dynamo_metal)
-endif()
-_dynamo_add_module(dynamo_kernels src/kernels ${_kernel_deps})
-
-# Worker 5: KV pool, ring snapshots, SSD radix cache, scheduler
-set(_cache_deps "")
-if(TARGET dynamo_metal)
-    list(APPEND _cache_deps dynamo_metal)
-endif()
-_dynamo_add_module(dynamo_cache src/cache ${_cache_deps})
-
-# Worker 4: Inkling-2-Mini forward graph, weights mmap, DSpark drafter, sampler
-set(_model_deps dynamo_metal_frameworks)
-foreach(_m IN ITEMS dynamo_metal dynamo_kernels dynamo_cache)
-    if(TARGET ${_m})
-        list(APPEND _model_deps ${_m})
+    if(TARGET dynamo_metallib_${_fam})
+        list(APPEND DYNAMO_METALLIB_TARGETS dynamo_metallib_${_fam})
     endif()
 endforeach()
-_dynamo_add_module(dynamo_model src/model ${_model_deps})
+message(STATUS "Dynamo metallibs:      ${DYNAMO_METALLIB_TARGETS} -> ${DYNAMO_METALLIB_DIR}")
 
-# Worker 6a: Tokenizer, Inkling chat template, reasoning parser, JSON grammar
-set(_tok_deps "")
-if(TARGET dynamo::SIMDJSON)
-    list(APPEND _tok_deps dynamo::SIMDJSON)
+# -----------------------------------------------------------------------------
+# Modular static libraries (roadmap §3.2). Empty module dir => no target; missing deps are skipped.
+# Layering: metal <- format, kernels_common, cache <- model_<family> <- models (registry) <- executables.
+# -----------------------------------------------------------------------------
+dynamo_add_module(dynamo_metal src/metal DEPS dynamo_metal_frameworks)
+if(TARGET dynamo_metal)
+    # M1 compat: v0.18.0 device.mm autoloads DYNAMO_DEFAULT_METALLIB when load_metallib("") is called.
+    # Points at the Inkling2 family library so Inkling behaviour is unchanged (string only; no build dependency).
+    target_compile_definitions(dynamo_metal PRIVATE
+        DYNAMO_DEFAULT_METALLIB="${DYNAMO_METALLIB_DIR}/inkling2.metallib")
 endif()
-_dynamo_add_module(dynamo_tokenizer src/tokenizer ${_tok_deps})
 
-# Worker 6b: Native HTTP/SSE OpenAI server & Prometheus /metrics
-set(_srv_deps "")
-foreach(_d IN ITEMS dynamo_tokenizer dynamo_model dynamo_cache dynamo_metal dynamo::SIMDJSON dynamo::LLHTTP dynamo::FMT)
-    if(TARGET ${_d})
-        list(APPEND _srv_deps ${_d})
-    endif()
+dynamo_add_module(dynamo_format src/format
+    DEPS dynamo_metal
+    PRIVATE_DEPS dynamo::SIMDJSON)
+
+dynamo_add_module(dynamo_kernels_common src/kernels
+    DEPS dynamo_metal
+    DEFINITIONS DYNAMO_DEFAULT_METALLIB_DIR="${DYNAMO_METALLIB_DIR}")
+
+dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal)
+
+dynamo_add_module(dynamo_tokenizer src/tokenizer RECURSE PRIVATE_DEPS dynamo::SIMDJSON)
+
+foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
+    dynamo_add_module(dynamo_model_${_fam} src/models/${_fam} RECURSE
+        DEPS dynamo_format dynamo_kernels_common dynamo_cache dynamo_tokenizer dynamo_metal)
 endforeach()
-_dynamo_add_module(dynamo_server src/server ${_srv_deps})
 
-# Executables
+# Registry: src/models/*.cpp only (NON-recursive; family sources belong to dynamo_model_<family>).
+dynamo_add_module(dynamo_models src/models
+    DEPS dynamo_model_inkling2 dynamo_model_qwen4)
+
+# Server depends on tokenizer + public engine/model_registry headers; it does NOT link model libraries.
+dynamo_add_module(dynamo_server src/server
+    DEPS dynamo_tokenizer dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
+
+# -----------------------------------------------------------------------------
+# Executables (link only targets that exist; depend on every family metallib)
+# -----------------------------------------------------------------------------
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_serve.cpp" AND TARGET dynamo_server)
     add_executable(dynamo-serve src/main_serve.cpp)
-    target_link_libraries(dynamo-serve PRIVATE dynamo_server)
-    if(TARGET dynamo_metallib)
-        add_dependencies(dynamo-serve dynamo_metallib)
+    target_link_libraries(dynamo-serve PRIVATE dynamo_headers dynamo_server
+        $<TARGET_NAME_IF_EXISTS:dynamo_models>)
+    target_include_directories(dynamo-serve PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(DYNAMO_METALLIB_TARGETS)
+        add_dependencies(dynamo-serve ${DYNAMO_METALLIB_TARGETS})
     endif()
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_bench.cpp" AND TARGET dynamo_model)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main_bench.cpp")
     add_executable(dynamo-bench src/main_bench.cpp)
-    target_link_libraries(dynamo-bench PRIVATE dynamo_model)
-    if(TARGET dynamo_tokenizer)
-        target_link_libraries(dynamo-bench PRIVATE dynamo_tokenizer)
-    endif()
-    if(TARGET dynamo_metallib)
-        add_dependencies(dynamo-bench dynamo_metallib)
+    target_link_libraries(dynamo-bench PRIVATE dynamo_headers
+        $<TARGET_NAME_IF_EXISTS:dynamo_models>
+        $<TARGET_NAME_IF_EXISTS:dynamo_tokenizer>)
+    target_include_directories(dynamo-bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(DYNAMO_METALLIB_TARGETS)
+        add_dependencies(dynamo-bench ${DYNAMO_METALLIB_TARGETS})
     endif()
 endif()
 
 # -----------------------------------------------------------------------------
-# Per-Module Unit Tests (tests/test_*.cpp and tests/test_*.mm)
+# ctest suite (roadmap §3.4)
+#   tests/test_*.{cpp,mm}          label `common`, link only the common libraries they need
+#   tests/<family>/test_*.{cpp,mm} label `<family>`, link dynamo_model_<family>
 # -----------------------------------------------------------------------------
 if(DYNAMO_BUILD_TESTS)
-    file(GLOB _test_srcs CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.mm"
+    # Per-test link map for common suites (unknown new common tests fall back to all common libraries).
+    set(DYNAMO_TEST_DEPS_test_metal_runtime   dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_format          dynamo_format dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_kernels_common  dynamo_kernels_common dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_cache           dynamo_cache dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_tokenizer       dynamo_tokenizer)
+    set(DYNAMO_TEST_DEPS_test_server_contract dynamo_server dynamo_tokenizer)
+    set(DYNAMO_TEST_DEPS_test_registry        dynamo_models)
+
+    dynamo_add_family_tests(
+        FAMILY common
+        DIR tests
+        DEPS dynamo_metal dynamo_format dynamo_kernels_common dynamo_cache dynamo_tokenizer
+        METALLIB_TARGETS ${DYNAMO_METALLIB_TARGETS}
     )
-    foreach(_ts IN LISTS _test_srcs)
-        get_filename_component(_tname "${_ts}" NAME_WE)
-        add_executable(${_tname} "${_ts}")
-        target_link_libraries(${_tname} PRIVATE dynamo_headers dynamo_metal_frameworks)
-        foreach(_m IN ITEMS dynamo_server dynamo_tokenizer dynamo_model dynamo_cache dynamo_kernels dynamo_metal dynamo::SIMDJSON dynamo::LLHTTP dynamo::FMT)
-            if(TARGET ${_m})
-                target_link_libraries(${_tname} PRIVATE ${_m})
-            endif()
-        endforeach()
-        if(TARGET dynamo_metallib)
-            add_dependencies(${_tname} dynamo_metallib)
-        endif()
-        add_test(NAME ${_tname} COMMAND ${_tname})
+
+    foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
+        dynamo_add_family_tests(
+            FAMILY ${_fam}
+            DIR tests/${_fam}
+            DEPS dynamo_model_${_fam}
+            METALLIB_TARGETS dynamo_metallib_${_fam}
+            GPU_TESTS test_model_forward test_${_fam}_forward
+        )
     endforeach()
 endif()
