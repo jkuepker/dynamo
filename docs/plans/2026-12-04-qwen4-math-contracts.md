@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B-FP8 Dynamo: Bit-Exact Metal 4 Kernel Math Contracts & Tensor Inventory
 
 Owner: `arch-spec` (`dynamo` v2, branch `phase0-qwen4-math-spec`). Date: 2026-12-04.
-Style/normative template: `inkling-2-mini-dynamo/docs/plans/kernel-math-contracts.md` (same G0–G3 gate structure, same Metal 4 NAX operand rules).
+Style/normative template: `inkling-2-mini-dynamo/docs/plans/kernel-math-contracts.md` (same Metal 4 NAX operand rules).
+Reconciled with: `docs/plans/2026-12-04-dynamo-v2-roadmap.md` and `AGENTS.md` — `.dynamo` v2 single-bundle format (wired slab + unwired slab), `kMaxTokensPerStep = 8`, GDN commit-by-replay, unwired demand-paged KV/QSA pool, repo-wide G0–G3 gate definitions, golden fixtures under `tools/eval/golden/qwen4/`.
 
 **Purpose.** Single authoritative shader-implementation bible for the Phase 1–3 Metal 4.0 kernel engineers bringing up `Qwen/Qwen4-35B-A3B-FP8` (text trunk + built-in MTP head) on Apple M5 Max (40 GPU cores, Metal 4 NAX `mpp::tensor_ops`, 614 GB/s). Every equation, tensor key, shape, dtype, epsilon, cast/rounding point, NAX operand rule, memory budget and G0–G3 threshold below is normative. Where an upstream detail is **not** specified by Hugging Face `transformers`, it is marked **⚠ UNVERIFIED-UPSTREAM** and is gated on Milestone 2/3 golden-logit verification against HF/vLLM/SGLang.
 
@@ -9,7 +10,7 @@ Style/normative template: `inkling-2-mini-dynamo/docs/plans/kernel-math-contract
 
 | Tag | Source | What it pins |
 |---|---|---|
-| `[HF-M]` | `transformers@main` `src/transformers/models/qwen4_moe/modeling_qwen4_moe.py` (2,760 lines) | All trunk equations (line refs `[HF-M:Lnnn]`) |
+| `[HF-M]` | `transformers@main` `src/transformers/models/qwen4_moe/modeling_qwen4_moe.py` (2,779 lines) | All trunk equations (line refs `[HF-M:Lnnn]`) |
 | `[HF-C]` | `transformers@main` `.../qwen4_moe/configuration_qwen4_moe.py` (generated from `modular_qwen4_moe.py`, which subclasses `Qwen4Exp*`) | Class defaults, validation |
 | `[HF-MU]` | `transformers@main` `src/transformers/masking_utils.py` L1521–1700 | `create_compression_mask`, `build_attention_mask_from_topk` |
 | `[HF-FP8]` | `transformers@main` `src/transformers/integrations/finegrained_fp8.py` | `FP8Linear` block dequant, `FP8Embedding` (L449–470) |
@@ -29,14 +30,14 @@ Style/normative template: `inkling-2-mini-dynamo/docs/plans/kernel-math-contract
 1. **Activation dtype & rounding (`rA`):** Activation dtype `A = bfloat` (BF16, `[CFG] text_config.dtype = "bfloat16"`). `rA(x)` = IEEE RNE to BF16. HF runs every `nn.Linear`, elementwise op and residual add in BF16 tensors (PyTorch computes each BF16 op in FP32 and rounds once), so each `rA(·)` written below marks a **reference rounding point**. Dynamo kernels MAY fuse adjacent ops and skip intermediate rounding **only** where the G0 table (§10.1) permits; rows-exactness (below) is never relaxed.
 2. **FP32 everywhere it matters:** all dot-product accumulations, reductions, norms, softmaxes, gated-delta state updates, conv sums, router math and hyper-connection mixes accumulate in `float`. Never accumulate in `half`/`bfloat`. Use `precise::{exp, log, sqrt, rsqrt, divide, tanh}` on norms, `softplus`, sigmoid, softmax denominators, L2-norms and decays (`-ffast-math` forbidden on these paths).
 3. **Epsilons:** `rms_norm_eps = 1e-6` (all `Qwen4MoeTextRMSNorm`, `RMSNormGated`, grouped HC norms, PLE norms, QSA q/k layernorms, MTP pre-fc norms); `l2norm eps = 1e-6` **inside** `rsqrt(Σx² + eps)` (FLA convention, `[HF-M:L236-239]`); PLE gate clamp `1e-6` (inside `sqrt(max(|g|,1e-6))`).
-4. **Strict rows-exact mode (G0/G1/debug):** row `r` of an `R`-row call (`R = 1..16`, decode / MTP verify) MUST be bit-identical to the `R = 1` call at `pos[r]` after rows `0..r-1` were committed. This forces: GatedDeltaNet verify rows run the **recurrent** rule token-by-token (never the chunked WY path, §4.4); fixed FMA chains and `simd_shuffle_xor` trees independent of `R`/`pos0`; MoE expert-sum order independent of `R` (§7.4). Prefill (`T > 16`) may use chunked/NAX paths within G0 tolerances.
+4. **Strict rows-exact mode (G1 / debug):** row `r` of an `R`-row call (`R = 1..8`, `kMaxTokensPerStep = 8`; decode / MTP verify) MUST be bit-identical to the `R = 1` call at `pos[r]` after rows `0..r-1` were committed. This forces: GatedDeltaNet verify rows run the **recurrent** rule token-by-token (never the chunked WY path, §4.4) and commit by replay (§4.4.1); fixed FMA chains and `simd_shuffle_xor` trees independent of `R`/`pos0`; MoE expert-sum order independent of `R` (§7.4). Prefill (`T > 8`) may use chunked/NAX paths within G0 tolerances.
 5. **Metal 4 NAX (`mpp::tensor_ops::matmul2d`) operand rules** (`MacOSX27.2.sdk/MPPTensorOpsMatMul2dImpl.h`):
    - Supported operand types: `half`, `bfloat`, `int8/uint8`, `int4b/uint4b`, `int2b/uint2b`, `metal_fp4_e2m1_format`, `metal_fp8_e4m3_format`, `metal_fp8_e5m2_format`.
    - **Hard asymmetry:** `bfloat` pairs with `bfloat/int8/int4/int2` only — **never** with `fp8_e4m3` (which pairs with `half`, `fp8`, `fp4`). Therefore every FP8 expert GEMM is either (a) `half × metal_fp8_e4m3_format → float` with a `bfloat→half` activation cast under the §7.3 range guard, or (b) raw-E4M3 → `threadgroup bfloat` decode (exact) + `matmul2d<bfloat,bfloat,float>`; the FP32 `weight_scale_inv` is **always** applied in the FP32 `cooperative_tensor` epilogue per 128-K block (never folded into the BF16/half tile: an arbitrary FP32 scale times E4M3 is not BF16-representable).
    - **Never** NAX `float × float` (silently TF32, ~1e-3 error). GatedDeltaNet FP32 state products stay SIMT unless the §4.4 split-precision rule is used.
-   - Decode & verify (`M = 1..16`): barrier-free SIMT GEMVs (`uint4` loads, simd-shuffle reductions). Prefill (`T > 16`) & batched (`B ≥ 16`): NAX.
-6. **Metal 4 encoder/residency contract** (unchanged from template §0.4): one `MTL4ComputeCommandEncoder` per forward step, explicit `barrierAfterEncoderStages:` only at true data edges, `MTL4ArgumentTable` with raw GPU addresses, ring of 3 `MTL4CommandAllocator`s, in-stream `MTLSharedEvent` token ring. **Residency:** wired `MTLResidencySet` holds the trunk + MTP weights + static arena + KV/indexer/recurrent state (§1.6); the 19.07 GiB PLE n-gram table is **never** added to any residency set (§5.6).
-7. **Alignment:** `.dynamo` bundles align every tensor to 128 B and sections to 16 KiB (`kDynamoTensorAlign = 128`, `kDynamoPageAlign = 16384`). The PLE table is repacked into one contiguous 16 KiB-aligned file region (§5.6).
+   - Decode & verify (`M = 1..8`): barrier-free SIMT GEMVs (`uint4` loads, simd-shuffle reductions). Prefill (`T > 8`) & batched (`B ≥ 16`): NAX.
+6. **Metal 4 encoder/residency contract** (unchanged from template §0.4): one `MTL4ComputeCommandEncoder` per forward step, explicit `barrierAfterEncoderStages:` only at true data edges, `MTL4ArgumentTable` with raw GPU addresses, ring of 3 `MTL4CommandAllocator`s, in-stream `MTLSharedEvent` token ring. **Residency (`.dynamo` v2, matching `v0.18.0`):** the wired `MTLResidencySet` holds **only** the wired weight slab (trunk + MTP, 36.119 GiB) + the static arena + the small wired recurrent/conv/PLE-conv state and scratch (§1.5–1.6). The full-attention KV pool and QSA compressed-key pool are **unwired demand-paged** (`alloc_unwired_shared`), and the 19.074 GiB PLE n-gram table lives in the bundle's **unwired slab** (`kTensorUnwired`, §5.6); neither is ever added to any residency set.
+7. **Alignment & I/O (`.dynamo` v2):** bundles align every tensor to 128 B and sections to 16 KiB (`kDynamoTensorAlign = 128`, `kDynamoPageAlign = 16384`). One bundle file, two slabs: the **wired slab** is read through a file descriptor with `F_NOCACHE` + `F_RDAHEAD = 0` (16 KiB-aligned offset/length/destination); the **unwired slab** (`unwired_data_offset` / `unwired_data_bytes`) is mapped through a **second file descriptor opened without `F_NOCACHE`** so the unified-memory page cache keeps hot n-gram pages (§5.6). There is no standalone `ple_table.bin`.
 
 ---
 
@@ -144,31 +145,37 @@ Prefix `LM = model.language_model.`; `ℓ` = layer, `e` = expert. "Bytes" = tota
 | **Wired text trunk (Σ above)** | **37,870,823,962** | **35.270** | wired |
 | MTP head (BF16 106,636,800 + FP8 experts 805,502,976) | 912,139,776 | 0.849 | wired |
 | **Wired trunk + MTP** | **38,782,963,738** | **36.119** | wired |
-| PLE n-gram table FP8 (128 shards) | 20,480,458,752 | 19.074 | **unwired mmap** |
+| PLE n-gram table FP8 (128 shards → one tensor) | 20,480,458,752 | 19.074 | **unwired slab** (`kTensorUnwired`, 2nd fd without `F_NOCACHE`, page cache) |
 | `model.visual.*` | 893,142,496 | 0.832 | not loaded |
 
 ### 1.5 Per-token dynamic state
 
-| State | Shape (per sequence) | Dtype | Bytes |
-|---|---|---|---:|
-| GDN recurrent state | `[30, 32, 128, 128]` (`[layer, v_head, d_k, d_v]`) | **F32** | 62,914,560 (60 MiB) |
-| GDN conv state | `[30, 3, 8192]` (last `K−1 = 3` pre-conv `mixed_qkv` rows) | BF16 | 1,474,560 |
-| PLE short-conv state | `[9, 8192]` (`(K−1)·dilation = 3·3` rows of `gated_value_normed`) | BF16 | 147,456 |
-| PLE n-gram context | `[2]` token ids (`ngram_size − 1`) | I32 | 8 |
-| Full-attn KV | `[10, 2 (K,V), T, 2, 256]` | BF16 | **2,048 B/token/layer** → 20,480 B/token |
-| QSA compressed keys | `[10, ⌈T/4⌉, 128]` (+ tail `[10, 4, 128 + 64 + 64]`) | BF16 | 64 B/token/layer → 640 B/token |
-| MTP KV + QSA (1 extra full layer) | as above, 1 layer | BF16 | 2,112 B/token |
+| State | Shape (per sequence) | Dtype | Bytes | Residency |
+|---|---|---|---:|---|
+| GDN recurrent state, ping-pong `gdn_state[2]` | `2 × [30, 32, 128, 128]` (`[layer, v_head, d_k, d_v]`; committed + working) | **F32** | 2 × 62,914,560 = 125,829,120 (2 × 60 MiB) | wired |
+| GDN replay tape (§4.4.1) | `[R−1 = 7 rows, 30 layers]` × {`k` 2048, `v` 4096 BF16; `g`, `β` 32 F32; pre-conv `mixed_qkv` 8192 BF16} = 28,928 B/row/layer | mixed | 6,074,880 (≈ 5.8 MiB) | wired |
+| GDN conv state (ping-pong) | `2 × [30, 3, 8192]` (last `K−1 = 3` pre-conv `mixed_qkv` rows) | BF16 | 2 × 1,474,560 | wired |
+| PLE short-conv state (+ 7-row `Gn` tape) | `[9, 8192]` (`(K−1)·dilation = 3·3` rows of `gated_value_normed`) | BF16 | 147,456 (+ 114,688) | wired |
+| PLE n-gram context | `[2]` token ids (`ngram_size − 1`) | I32 | 8 | wired |
+| Full-attn KV pool | `[10, 2 (K,V), T, 2, 256]` | BF16 | **2,048 B/token/layer** → 20,480 B/token (20 KiB) | **unwired** (`alloc_unwired_shared`) |
+| QSA compressed keys | `[10, ⌈T/4⌉, 128]` (+ 4-row tail `[10, 4, 128 + 64 + 64]`) | BF16 | 64 B/token/layer → 640 B/token | **unwired** |
+| MTP QSA compressed keys | `[1, ⌈T/4⌉, 128]` (+ tail) | BF16 | 64 B/token | **unwired** |
+| MTP KV | `[1, 2, T, 2, 256]` | BF16 | 2,048 B/token | **unwired** (see note) |
 
-### 1.6 RAM budget vs context (batch 1, wired unless noted; GiB = 2^30)
+### 1.6 RAM budget vs context (batch 1, `.dynamo` v2 residency, matching `v0.18.0`; GiB = 2^30)
 
-| Context `T` | Trunk KV | QSA keys | +MTP KV/QSA | GDN/PLE state | Wired total (36.119 + KV + QSA + MTP + state + ~0.5 scratch) | + PLE mmap (unwired, page cache) |
+**Wired GPU residency is context-independent: ≈ 36.12 GiB of weights** (35.270 GiB trunk slab + 0.849 GiB MTP) **+ ~0.13 GiB** wired recurrent ping-pong / replay tape / conv state (§1.5) + the static scratch arena — well under macOS wired limits. Everything that grows with context is unwired and demand-paged in unified RAM:
+
+| Context `T` | Trunk KV | Trunk QSA keys | MTP QSA keys | PLE slab (page cache, max) | **Unwired max (KV + QSA + MTP-QSA + PLE)** | MTP KV (if MTP spans full context) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 4,096 | 0.078 | 0.002 | 0.008 | 0.063 | ≈ 36.77 | + ≤ 19.07 |
-| 32,768 | 0.625 | 0.020 | 0.064 | 0.063 | ≈ 37.39 | + ≤ 19.07 |
-| 131,072 | 2.500 | 0.078 | 0.258 | 0.063 | ≈ 39.52 | + ≤ 19.07 |
-| 262,144 | 5.000 | 0.156 | 0.516 | 0.063 | ≈ 42.35 | + ≤ 19.07 |
-| 524,288 | 10.000 | 0.313 | 1.031 | 0.063 | ≈ 48.03 | + ≤ 19.07 |
-| 1,048,576 | 20.000 | 0.625 | 2.063 | 0.063 | **≈ 59.37** | **+ ≤ 19.07 → ≤ 78.4 GiB** |
+| 4,096 | 0.078 | 0.002 | 0.0002 | 19.074 | 19.15 | 0.008 |
+| 32,768 | 0.625 | 0.020 | 0.002 | 19.074 | 19.72 | 0.063 |
+| 131,072 | 2.500 | 0.078 | 0.008 | 19.074 | 21.66 | 0.250 |
+| 262,144 | 5.000 | 0.156 | 0.016 | 19.074 | 24.25 | 0.500 |
+| 524,288 | 10.000 | 0.313 | 0.031 | 19.074 | 29.42 | 1.000 |
+| 1,048,576 | **20.000** | **0.625** | **0.0625** | **19.074** | **≈ 39.76** | 2.000 |
+
+Total unified-RAM high-water at 1M ≈ 36.12 (wired) + 39.76 (unwired) ≈ **75.9 GiB** (+ 2.0 GiB if the MTP layer keeps a full-length KV cache — ⚠ the roadmap's `~39.76 GiB` figure counts MTP QSA keys but not MTP KV; reconcile at M2 once MTP KV retention policy is fixed). The unwired pools are page-cache/VM backed: KV/QSA pages are touched only up to the live context, and PLE pages are reclaimable under memory pressure.
 
 Decode weight traffic (batch 1, every wired dense weight + 8 routed + shared experts per layer + PLE gather): **5,637,036,032 B/token ≈ 5.25 GiB** → 9.18 ms/token floor at 614 GB/s (≈ 109 tok/s). Per layer: experts 25,171,968 B, GDN 67,371,008 B, full attn 57,147,392 B, shared+router 7,344,128 B, HC 16,908,288 B. MTP draft step: 1,148,856,320 B (≈ 1.87 ms, dominated by the shared 1.017 GB `lm_head`). At `T = 1M` add 64 MiB/layer of QSA key scan (640 MiB/token) + sparse KV 4 MiB/layer — the **indexer scan, not attention, dominates long-context decode**.
 
@@ -255,7 +262,7 @@ There is **no** pre-norm other than `hc_norm` and **no** post-norm.
 `h = hyper_connection_mixer(X)` (same as §3.2, `use_combine = False` → returns `x_in` only) → `logits = lm_head · h` (BF16 weight; dynamo accumulates FP32 and emits FP32 logits). **No final RMSNorm after mixing** — `h` is a convex-ish mean of normalised streams. The pre-mixer `X` after layer 39 is the MTP `stream_prev` (§8).
 
 ### 3.5 Kernel contract
-- `HcRead` = grouped-RMS (4 simdgroups, one per stream) + `W_dn` GEMV (256 rows × 8192) + `W_up` GEMV (8192 × 256) + mix + inject GEMV (4 × 8192) — one launch for `R ≤ 16`; `W_dn`/`W_inj` share the `N` read.
+- `HcRead` = grouped-RMS (4 simdgroups, one per stream) + `W_dn` GEMV (256 rows × 8192) + `W_up` GEMV (8192 × 256) + mix + inject GEMV (4 × 8192) — one launch for `R ≤ 8`; `W_dn`/`W_inj` share the `N` read.
 - `HcWrite` is fused into the epilogue of `out_proj`/`o_proj` (attention) and the MoE combine (§7.4): `X_s ← rA(X_s + rA(y·inj_s))`.
 - G0: §10.1 row "HC".
 
@@ -301,7 +308,21 @@ S   ← S + k̂_t ⊗ δ                    // S[k,v] += k̂[k] δ[v]
 o_t = S^T q̂_t                        // o[v] = Σ_k S[k,v] q̂[k];   output rA(o_t)
 ```
 Equivalent closed form: `S_t = (I − β_t k̂_t k̂_tᵀ) e^{g_t} S_{t−1} + β_t k̂_t v̂_tᵀ`.
-Metal mapping: one threadgroup per `(v_head, 32-col slice of d_v)`, state slice in registers (128 × 32 × 4 B = 16 KiB/TG), `k̂`/`q̂` broadcast from threadgroup memory, reductions over `k` by fixed `simd_shuffle_xor` tree. **Multi-row verify (`R = 2..16`) iterates rows sequentially inside the kernel** and writes every intermediate state `S^{(r)}` to the rollback ring (HF keeps `num_intermediate_recurrent_states` for the same purpose, `[HF-M:L577-635]`); commit selects `S^{(accepted)}` by pointer swap.
+Metal mapping: one threadgroup per `(v_head, 32-col slice of d_v)`, state slice in registers (128 × 32 × 4 B = 16 KiB/TG), `k̂`/`q̂` broadcast from threadgroup memory, reductions over `k` by fixed `simd_shuffle_xor` tree. **Multi-row verify (`R = 2..8`) iterates rows `r = 0..R−1` sequentially inside the kernel** and rolls back by **commit-by-replay** (§4.4.1). Per-row snapshots of `S^{(r)}` are **not** stored: HF keeps `num_intermediate_recurrent_states` full states for rollback (`[HF-M:L577-635]`), which would cost `8 × 60 MiB = 480 MiB` at `R = 8`.
+
+#### 4.4.1 Speculative rollback: commit-by-replay (roadmap contract)
+Buffers: `gdn_state[2]` (ping-pong, each `[30, 32, 128, 128]` F32 = 60 MiB; index `c` = committed), conv state ping-pong `[2][30, 3, 8192]` BF16, and a per-step **replay tape** recorded during verify. The tape holds the roadmap's `(q, k, v, g, β)` + conv inputs, minus `q̂`: the state update never reads `q̂`, and replay never re-emits outputs. Per row and GDN layer it stores post-conv `k` (2048 BF16), `v` (4096 BF16), `g` (32 F32), `β` (32 F32, the BF16-rounded value) and pre-conv `mixed_qkv` (8192 BF16, the conv input). That is 28,928 B/row/layer. Only rows `0..R−2` can ever need replay, so `7 × 30 × 28,928 = 6,074,880 B ≈ 5.8 MiB` at `R = 8`. The PLE short-conv input `Gn` uses the same scheme (+112 KiB).
+```
+verify(R):   for r = 0..R−1 (sequential, same kernel code as R = 1 decode):
+                 S_work = (r == 0 ? gdn_state[c] : S_work) advanced by row r      // written to gdn_state[1−c]
+                 append (k_r, v_r, g_r, β_r, mixed_qkv_r) to tape (r ≤ R−2)
+             gdn_state[c] is read-only during verify
+commit(j):   j = index of the last accepted row (0 ≤ j ≤ R−1; row 0 = the anchor token)
+             if j == R−1:  c ← 1−c                       // all rows accepted: the working state IS S^{(R−1)}; zero copy
+             else:         gdn_state[1−c] ← replay rows 0..j from gdn_state[c] using the tape; c ← 1−c
+             conv_state[c] ← last 3 rows of ( conv_state[old c] ‖ tape.mixed_qkv[0..j] )
+```
+Replay runs the **identical** recurrent FMA chain and reduction tree as decode (it reads the recorded inputs and does not recompute projections). So `S^{(j)}` is bit-identical to `j+1` sequential `R = 1` decode steps (G1). Cost: one pass of 60 MiB read + 60 MiB write + `(j+1)` tape rows, ≈ 0.2 ms at 614 GB/s, paid only on partial acceptance. Plain decode (`R = 1`, `j = 0 = R−1`) is always a pure flip.
 
 ### 4.5 Chunked WY/UT rule (`torch_chunk_gated_delta_rule`, `[HF-M:L243-381]`) — prefill only, chunk `C = 64`
 Pad `T` to a multiple of 64 (padded `g = β = 0`, `q = k = v = 0`). Per chunk, per v head, with in-chunk positions `i, j ∈ [0, 64)`:
@@ -390,11 +411,11 @@ X ← rA(X + PLE(X))                 // then attn_hyper_connection (§3.3)
 ```
 Conv state holds the last 9 rows of `Gn` (rows before sequence start = 0). `ple.conv1d` is zero-initialised in `_init_weights` but the checkpoint holds trained values (mean −0.0018, range [−0.318, 0.054]) — never skip it.
 
-### 5.6 Unwired demand-paged `mmap` contract
-- Repack the 128 shards into one contiguous `ple_table.bin` (`[160,003,584, 128]` E4M3, row = 128 B, 16 KiB-aligned base) + `scale = 0x3BA8`. Never `MTLResidencySet`-wire it; never `F_NOCACHE` it (we *want* the page cache).
-- `mmap(PROT_READ, MAP_PRIVATE)` + `madvise(MADV_RANDOM)`; per token gather 16 rows × 128 B = **2 KiB** from up to 16 distinct 16 KiB pages (≤ 256 KiB cold page-in/token).
-- CPU gather + §5.4 dequant → wired BF16 staging ring `[R_max, 2048]` (ring index `pos % 64`), consumed by the layer-1 kernel. Ids for position `t` depend only on `ids[t−2..t]`, so the gather for draft/verify rows is issued as soon as tokens are known, overlapping layers 0.
-- Resident set budget: 0 B minimum, ≤ 19.07 GiB maximum (page cache), outside `iogpu.wired_limit_mb`.
+### 5.6 `.dynamo` v2 unwired-slab, demand-paged contract
+- **Packing:** the converter concatenates the 128 shards (in shard order `0..127`) into **one** tensor `[160,003,584, 128]` E4M3 (row = 128 B) stored in the bundle's **unwired slab** (`unwired_data_offset` / `unwired_data_bytes`, slab base 16 KiB-aligned), with tensor flag `kTensorUnwired`. The per-tensor scale is stored in `DynamoTensorDesc::scalar_scale` as FP32 `0.005126953125f` (exactly the BF16 `0x3BA8` value, so §5.4 stays bit-exact). The I64 buffers (`layer_multipliers`, `ngram_heads_offsets`, `ngram_heads_vocab_sizes`) stay in the wired slab as small tensors and are asserted against §5.1 at load. There is no standalone `ple_table.bin`.
+- **Mapping:** the loader opens a **second file descriptor on the same bundle without `F_NOCACHE`** (and without `F_RDAHEAD = 0`). It maps the unwired slab `PROT_READ, MAP_SHARED`, applies `madvise(MADV_RANDOM)`, and exposes it through `wrap_mmap_readonly`. That buffer is **excluded from every `MTLResidencySet`**. The wired trunk slab keeps its own `F_NOCACHE` descriptor (§0.7), so the two access patterns never share page-cache policy. The macOS unified-memory page cache therefore retains hot n-gram pages across requests.
+- **Gather:** per token, 16 rows × 128 B = **2 KiB** from up to 16 distinct 16 KiB pages (≤ 256 KiB cold page-in per token). The rows go through §5.4 dequant into a wired BF16 staging ring `[kMaxTokensPerStep = 8, 2048]` (ring index `pos % 64`), which the layer-1 kernel consumes. Ids for position `t` depend only on `ids[t−2..t]`, so the gather for draft/verify rows is issued as soon as tokens are known and overlaps layer 0.
+- **Budget:** 0 B minimum, ≤ 19.074 GiB maximum (page cache, reclaimable), never counted against `iogpu.wired_limit_mb`.
 
 ---
 
@@ -458,7 +479,7 @@ E4M3 decode is the template's zero-LUT bit-trick (`value·2^-8` via `half`, guar
 ### 7.2 Reference semantics vs HF GPU path
 HF's GPU path (`FP8Linear`/grouped experts → Triton `finegrained_fp8.matmul`, `activation_scheme = "dynamic"`) quantises activations per (token, 128-col) block to E4M3 (W8A8). Dynamo's canonical numerics are **W8A16** (exact dequantised weight × BF16/half activation, FP32 accumulate) — strictly closer to the BF16 model. G2 goldens are therefore generated with HF **dequantised-weight eager experts** (BF16 math); W8A8 parity against vLLM/SGLang is a G3 tolerance, not a bitwise goal.
 
-### 7.3 Metal 4 NAX expert GEMM (prefill `T > 16`, batched `B ≥ 16`)
+### 7.3 Metal 4 NAX expert GEMM (prefill `T > 8`, batched `B ≥ 16`)
 - **Path A (default, zero-staging):** `matmul2d<half, metal_fp8_e4m3_format, float>`. Activations `bfloat → half` conversion is exact iff `2^-17 ≤ |x| ≤ 65504` (BF16 8 significant bits fit half's 11; below `2^-17` half subnormals drop bits, below `2^-25` flush) — sub-`2^-17` rounding is permitted within G0. **Range guard:** per input tile compute `amax` in the staging pass; if `amax > 65504` (or non-finite) the tile falls back to Path B. Gate/up inputs are `x_in` from the HC mixer (bounded by `max_s |N_s| ≤ √2048·max|1+w|`, ≈ 633 worst case on this checkpoint — guard never trips in practice); the down-proj input `h = silu(g)⊙u` is **not** statically bounded → guard mandatory.
 - **Path B (exact fallback):** decode raw E4M3 (no scale) to `threadgroup bfloat` (exact: 4 significant bits) → `matmul2d<bfloat, bfloat, float>`.
 - Both paths: tile `tilek = 128` (or a divisor) so each MMA chunk lies in one scale block; apply `S[n_blk, k_blk]` to the FP32 `cooperative_tensor` partial before accumulating. Never pass unscaled sums > 65504 through `half`; never fold `S` into `half/bfloat` tiles.
@@ -479,7 +500,7 @@ out = rA( Σ_experts y_e + rA(σs · s) )
 ```
 - **Expert-sum order:** HF eager `index_add_` adds experts in **ascending expert id** into a BF16 buffer (rounding after each add). Dynamo canonical: accumulate the 8 BF16 `y_e` in FP32 in ascending expert-id order (independent of slot order and of `R`), add `rA(σs·s)` last, round once; this differs from HF by ≤ a few BF16 ULP and is covered by G0. An opt-in `--hf-bitwise-moe` mode reproduces the per-add rounding.
 - `w_k` is applied **after** `down_proj` (unlike Inkling's γ-before-w2).
-- Multi-row verify uses the template's union-bucketed indirect dispatch (`ink_moe_verify_union` pattern) with identical per-(token, expert) FMA chains ⇒ rows-exact.
+- Multi-row verify (`R = 2..8`) uses the template's union-bucketed indirect dispatch (`ink_moe_verify_union` pattern) with identical per-(token, expert) FMA chains ⇒ rows-exact.
 - Edge cases: NaN logits lose to every finite value; all-equal probabilities pick ids 0..7.
 
 ---
@@ -510,7 +531,7 @@ draft_logits(p+2) = lm_head · h                                // trunk lm_head
 - ⚠ SGLang names the head `model.shared_head.head`; no such tensor exists ⇒ it must resolve to `lm_head.weight` (verify at M2 by comparing MTP logits with both candidates: only `lm_head` exists).
 
 ### 8.4 `T = 0` draft/verify contract (0-bit diff)
-Draft `d_1..d_K` (`K ≤ 4` default, ≤ 7 max) with MTP; verify rows `[a, d_1..d_K]` at `P..P+K` through the trunk in **strict rows-exact mode** (§0.4: recurrent GDN with per-row state snapshots, QSA scoring per row with groups completed by earlier verify rows, rows-exact MoE union). Accept the longest prefix with `d_{r+1} == argmax_r` (ties → lowest id), emit bonus token, commit GDN state `S^{(j)}`, conv/PLE rings, KV and QSA groups to `P + j + 1`. **Contract: greedy output with MTP on is bit-identical to MTP off**, independent of MTP numerics (MTP quality only affects acceptance rate).
+Draft `d_1..d_K` (`K ≤ 4` default, `K ≤ 7 = kMaxTokensPerStep − 1` max) with MTP; verify rows `[a, d_1..d_K]` (`R = K + 1 ≤ 8`) at `P..P+K` through the trunk in **strict rows-exact mode** (§0.4). That mode means: sequential recurrent GDN into the working state plus a replay tape; QSA scoring per row, with groups completed by earlier verify rows; and the rows-exact MoE union. Accept the longest prefix with `d_{r+1} == argmax_r` (ties → lowest id), emit the bonus token, and commit to `P + j + 1`. GDN state commits by flip-or-replay (§4.4.1), the conv/PLE rings by tape tail, and KV and QSA groups by advancing `committed_len` (unwired pools, no copy). **Contract (G1): greedy output with MTP on is bit-identical to MTP off**, independent of MTP numerics; MTP quality only affects the acceptance rate.
 
 ---
 
@@ -562,19 +583,28 @@ Control ids: `<think> 248068`, `</think> 248069`, `<tool_call> 248058`, `</tool_
 
 ## 10. G0–G3 Verification & Acceptance Gates
 
-Fixtures live read-only under `reference-impl/golden/qwen4/` (generated in M2 from `[HF-M]` with dequantised-weight eager experts, FP64 oracles for G0).
+Gate definitions are repo-wide (`AGENTS.md`, roadmap):
 
-### 10.1 G0: per-kernel numerical & rows-exact unit tests
-Pass per output tensor: `rel_l2 ≤ tol.rel_l2` AND `max_abs ≤ tol.max_abs · max(1, max|ref|)` vs FP64 oracle, **plus** bitwise rows-exact (`R ∈ {1,2,3,4,5,8,16}` row `r` == 1-row call) on every decode/verify kernel.
+| Gate | Definition | Runner |
+|---|---|---|
+| **G0** | Per-kernel unit oracle against FP32/FP64 reference math | `ctest` |
+| **G1** | Engine determinism: 0-bit diff across runs; `T = 0` spec off == spec on (0-bit diff); rows-exact `R = 1` sequential vs `R = 1..8` batched verify; tiny synthetic FP32/BF16 fixtures | `ctest` + `tools/eval` |
+| **G2** | Full-model golden-logit parity (KL21, top-1 match, max logit diff) against Hugging Face `transformers` BF16-activation eager math, with `FP8_Block128` experts and the `FP8_Embedding` PLE dequantised on the fly | `tools/eval` |
+| **G3** | External serving-engine parity against SGLang (`qwen4_exp.py` / `qwen4_exp_mtp.py`, including MTP draft/verify logits), plus `localeval` quality/throughput gates | `tools/eval`, `localeval` |
+
+All golden fixtures live read-only under **`tools/eval/golden/qwen4/`**. They are generated at M2 from `[HF-M]` with dequantised-weight eager experts and from SGLang for G3.
+
+### 10.1 G0: per-kernel unit oracle (`ctest`)
+Pass per output tensor: `rel_l2 ≤ tol.rel_l2` AND `max_abs ≤ tol.max_abs · max(1, max|ref|)` against the FP32/FP64 reference math (FP64 unless stated). Bitwise rows-exact checks belong to G1 (§10.2).
 
 | Kernel family | Out dtype | `tol.max_abs` | `tol.rel_l2` | Mandatory edge cases |
 |---|---|---:|---:|---|
 | Embedding gather, argmax, top-k/top-p sampler, tokenizer | I32/BF16 | **0 (exact)** | **0** | ties → lowest id, NaN logits, all 33 specials, data-vs-control `<think>` encoding, README id dump reproduced |
 | PLE hash (`splitmix64`, primes, ids) | I64 | **0 (exact)** | **0** | constants == checkpoint buffers; EOS-split histories (`[eos,eos|5,7,eos,9,11]`); first-token; padding→EOS; decode ctx carry-over == full recompute |
-| PLE FP8 dequant | BF16 | **0 vs `rA(e4m3·0x3BA8)`** | 0 | all 254 finite E4M3 codes; shard-boundary rows `1250027/1250028` |
+| PLE FP8 dequant (unwired slab) | BF16 | **0 vs `rA(e4m3·0x3BA8)`** | 0 | all 254 finite E4M3 codes; former shard-boundary rows `1250027/1250028` in the concatenated slab; `scalar_scale == 0.005126953125f` |
 | `Qwen4MoeTextRMSNorm` (plain/grouped), `RMSNormGated` | BF16 | **0 vs HF-rounding twin** / `8e-3` vs FP64 | `4e-3` | `1+w` in FP32; zero rows (`r = 1e3`); grouped vs global; gated 3-rounding chain; sigmoid (not SiLU) |
 | HC read/write + mixer | BF16 | `1.5e-2` | `6e-3` | `/4` placement, `2·sigmoid`, ascending-stream mean, identical-stream init, fused `HcWrite` == unfused |
-| GDN conv + gates + L2 + recurrent | BF16 out / F32 state | `1.5e-2` (out) / `1e-4` (state rel) | `6e-3` / `1e-5` | `repeat_interleave` head map, softplus threshold 20, `A_log` extremes (`g ≪ 0`), `pos < 3` zero pad, verify intermediate-state ring == sequential decode (bitwise) |
+| GDN conv + gates + L2 + recurrent | BF16 out / F32 state | `1.5e-2` (out) / `1e-4` (state rel) | `6e-3` / `1e-5` | `repeat_interleave` head map, softplus threshold 20, `A_log` extremes (`g ≪ 0`), `pos < 3` zero pad, commit-by-replay `S^{(j)}` for every `j ∈ 0..R−1` == `j+1` sequential decode steps (bitwise), all-accepted flip == replay, tape layout 28,928 B/row/layer |
 | GDN chunked (prefill, C=64) | BF16 / F32 | `2e-2` / state `5e-4` | `8e-3` / `1e-4` | `T ∈ {1, 63, 64, 65, 4096}`, chunk + carried state, split-precision NAX vs SIMT, prefill → decode continuation |
 | Full attention + mRoPE + gate | BF16 | `1.5e-2` | `6e-3` | interleaved-section map, FP32 `θ` at `p ∈ {0, 2^16, 2^20−1}`, BF16 cos/sin, per-head Q/gate interleave, GQA `h/8` |
 | QSA indexer score/select | F32 scores / I32 idx | `1e-3` (scores) / **exact set** | `2e-4` | dense boundary `t = 2050/2051`, `(t+1) mod 4 = 0` self-exclusion, ties → lower `g`, group-start RoPE, mean-before-norm, tail tokens |
@@ -582,17 +612,33 @@ Pass per output tensor: `rel_l2 ≤ tol.rel_l2` AND `max_abs ≤ tol.max_abs · 
 | FP8 experts (SIMT GEMV, NAX A/B) + shared + combine | BF16 | `1.5e-2` | `2e-3` | 128-K block scale split, range-guard fallback (`amax = 65504, 65520, Inf`), `0x7F` NaN, W8A16 vs FP64, ascending-expert FP32 sum, `--hf-bitwise-moe` == HF eager bitwise |
 | MTP fusion + layer + mixer | BF16 / F32 logits | `1.5e-2` / `1e-3` | `6e-3` / `2e-4` | global (not grouped) 8192 RMS, broadcast `ê`, positions `p+1`, own KV/QSA cache, chained stream feed |
 
-### 10.2 G1–G3 and system gates
+### 10.2 G1: engine determinism (`ctest` + `tools/eval`)
 
-| Gate | Fixture | Pass criteria |
+| Check | Fixture (`tools/eval/golden/qwen4/…`) | Pass criteria |
 |---|---|---|
-| **G1(a) Tiny FP32** | `qwen4-tiny/` (random weights, `D=64`, 8 layers = 6 GDN + 2 full, `hc=4`, PLE on layer 1 with tiny primes, `E=8,k=2`, QSA budget 8 / ratio 4, `T=48` so the sparse regime is exercised) | 48/48 top-1 identical; `max_abs ≤ 1e-2` vs FP64 HF; prefill == chunked == decode on rows-exact kernels |
-| **G1(b) Tiny BF16 teacher-forced** | same + per-layer dumps (`X`, `x_in`, `inj`, GDN state, QSA indices) | every dumped tensor `rel_err ≤ max(2·oracle_err, 1e-3)`; **identical QSA selected sets** and top-k expert sets on margin rows |
-| **G2 Real-model oracle (primary)** | `qwen4-35b-a3b-hf-{short,long,32k,256k}-top20.safetensors` (HF BF16 math, dequantised experts) | mean **KL21 ≤ 4.0e-3 (short), ≤ 6.0e-3 (long ≤ 8K), ≤ 8.0e-3 (32K), ≤ 1.0e-2 (256K, sparse QSA)**; confident misses (`p1 − p2 ≥ 0.5`) ≤ 1 / 2 / 3 / 5; raw top-1 ≥ 97% (≥ 95% at 256K). Thresholds re-baselined at M2 as `max(stated, 2× HF-fp32-vs-HF-bf16 self-noise)` and frozen thereafter |
-| **G3 Serving-engine parity** | SGLang (`qwen4_exp`) FP8 W8A8 top-20 on the same prompts | mean KL21 ≤ 1.4e-2 (short/long), confident misses ≤ 2; QSA selected-set Jaccard ≥ 0.98 at 32K |
-| **MTP** | `qwen4-mtp-{short,long}.safetensors` (SGLang draft logits; `[MLXS]` fixture format "stream rows 0..T−2 + tokens 1..T−1 → logits 2..T") | draft KL21 vs SGLang ≤ 1e-2; position-1 greedy acceptance within 1.5 pp of SGLang; **T=0 spec-on == spec-off: 100% bitwise token ids over 256 tokens at 143 / 2K / 2,051 / 32K / 256K contexts** |
-| **Long-context** | needle/RULER-style 128K & 1M prompts | no NaN/Inf; 1M decode completes within the §1.6 budget; QSA dense/sparse switch at `t = 2051` bit-matches G1 semantics |
-| **Memory residency** | runtime telemetry | wired ≤ 36.2 GiB (weights) + KV/QSA/state per §1.6 (±1%); PLE table **never** in a residency set (`MTLResidencySet` audit = 0 B); PLE RSS bounded by page cache and reclaimable under pressure; no `IOGPUMemory` wired-limit faults at 1M |
-| **Throughput (informative)** | M5 Max, batch 1 | decode ≥ 85% of 614 GB/s roofline on weights (≤ 10.8 ms/token at 4K) |
+| **Run-to-run** | any prompt set, real model | **0-bit diff** in logits and token ids across 3 runs and across process restarts |
+| **Rows-exact verify** | real model + `tiny/` | for every `R ∈ {1, …, 8}` (`kMaxTokensPerStep = 8`), row `r` of the `R`-row verify == the `R = 1` sequential call at `pos[r]` (**0-bit diff**) on every decode/verify kernel (GDN replay, QSA, MoE union, HC, attention) |
+| **Spec parity (`T = 0`)** | `greedy-prompts.json` | **spec on == spec off: 100% bitwise token ids** over 256 tokens at 143 / 2K / 2,051 / 32K / 256K contexts; commit-by-replay at every `j ∈ 0..R−1` |
+| **Tiny FP32** | `tiny/` (random weights, `D=64`, 8 layers = 6 GDN + 2 full, `hc=4`, PLE on layer 1 with tiny primes, `E=8,k=2`, QSA budget 8 / ratio 4, `T=48` so the sparse regime is exercised) | 48/48 top-1 identical; `max_abs ≤ 1e-2` vs FP64 HF; prefill == chunked == decode on rows-exact kernels; QSA dense/sparse switch bit-matches §6.5 |
+| **Tiny BF16 teacher-forced** | `tiny/` + per-layer dumps (`X`, `x_in`, `inj`, GDN state, QSA indices) | every dumped tensor `rel_err ≤ max(2·oracle_err, 1e-3)`; **identical QSA selected sets** and top-k expert sets on margin rows |
 
-*Interpretation:* G0 + G1 + G2 catch implementation bugs; G3 + MTP + long-context qualify serving. Every ⚠ item above (MTP fusion norm, MTP positions/head sharing, multi-step chain, QSA tie policy, reasoning-effort system merge) must be closed by a recorded G2/MTP fixture before Milestone 3 sign-off.
+### 10.3 G2: full-model golden-logit parity vs HF `transformers` (`tools/eval`)
+
+Reference: `[HF-M]` eager math with BF16 activations, `FP8_Block128` experts and the `FP8_Embedding` PLE dequantised on the fly (§5.4, §7.1).
+
+| Fixture (`tools/eval/golden/qwen4/…`) | Pass criteria |
+|---|---|
+| `hf-{short,long,32k,256k}-top20.safetensors` | mean **KL21 ≤ 4.0e-3 (short), ≤ 6.0e-3 (long ≤ 8K), ≤ 8.0e-3 (32K), ≤ 1.0e-2 (256K, sparse QSA)**; confident misses (`p1 − p2 ≥ 0.5`) ≤ 1 / 2 / 3 / 5; top-1 match ≥ 97% (≥ 95% at 256K); max \|logit diff\| reported per row and bounded by the M2 baseline. Thresholds are re-baselined at M2 as `max(stated, 2× HF-fp32-vs-HF-bf16 self-noise)` and frozen thereafter |
+| `hf-mtp-reconstructed.safetensors` (MTP head per §8.3 run in HF eager math) | closes the ⚠ MTP items: global 8192 RMS, positions `p+1`, `lm_head` sharing |
+
+### 10.4 G3: serving-engine parity vs SGLang + `localeval` (`tools/eval`, `localeval`)
+
+| Check | Fixture / source | Pass criteria |
+|---|---|---|
+| **Trunk logits** | `sglang-{short,long}-top20.safetensors` (SGLang `qwen4_exp.py`, FP8 W8A8) | mean KL21 ≤ 1.4e-2, confident misses ≤ 2; QSA selected-set Jaccard ≥ 0.98 at 32K |
+| **MTP draft/verify logits** | `sglang-mtp-{short,long}.safetensors` (`qwen4_exp_mtp.py`; `[MLXS]` fixture format "stream rows 0..T−2 + tokens 1..T−1 → logits 2..T") | draft KL21 vs SGLang ≤ 1e-2; position-1 greedy acceptance within 1.5 pp of SGLang |
+| **`localeval` quality** | needle/RULER-style 128K & 1M prompts + task suite | no NaN/Inf; 1M decode completes; no quality regression vs SGLang beyond `localeval` thresholds |
+| **`localeval` throughput** | M5 Max, batch 1 | decode ≥ 85% of the 614 GB/s weight roofline (≤ 10.8 ms/token at 4K) |
+| **Residency** | runtime telemetry | wired ≈ 36.12 GiB weights + ≤ 0.2 GiB state/scratch, **independent of context**; KV pool, QSA keys and PLE unwired slab **never** in any `MTLResidencySet` (audit = 0 B); unwired high-water ≤ §1.6 (≈ 39.76 GiB at 1M, ±1%); PLE pages reclaimable under pressure; no `IOGPUMemory` wired-limit faults at 1M |
+
+*Interpretation:* G0 + G1 + G2 catch implementation bugs; G3 qualifies serving. Every ⚠ item above (MTP fusion norm, MTP positions/head sharing, multi-step chain, MTP KV retention, QSA tie policy, reasoning-effort system merge) must be closed by a recorded G2/G3 fixture before Milestone 3 sign-off.
