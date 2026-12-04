@@ -1,30 +1,33 @@
 #pragma once
 
-// src/model/weights_mmap.hpp — Zero-copy mmap `.dynamo` v1 Weight Bundle Loader.
-// Supports all 4 target weight tiers (Native, P12, FP8Attn, Turbo) and all 3 DSpark tiers
-// (BF16, FP8, NVFP4_Sidecar), 16 KiB-aligned mmap + F_NOCACHE + <=24 sharded MTLResidencySet wiring.
+// src/models/inkling2/inkling2_weights.hpp — Inkling2 weight resolution over the generic `.dynamo` loader.
+//
+// Migrated from v0.18.0 `src/model/weights_mmap.{hpp,mm}` (roadmap Appendix B): the generic F_NOCACHE mmap,
+// <=20 residency shards, warmup touch, descriptor validation and XXH64 verification now live in
+// `src/format/bundle_mmap` (`BundleMmap`); this file keeps every Inkling tensor lookup, tier detection,
+// scale/aux binding, loop-msg packing and DSpark weight view byte-for-byte, resolving them ONCE at load into
+// POD structs (never looked up in the hot path). Every existing v1 bundle loads with zero repacking.
+//
+// INTERNAL to `src/models/inkling2/` (+ `tests/inkling2/`).
+
+#include "inkling2_config.hpp"
+#include "inkling2_constants.hpp"
+
+#include "format/bundle_mmap.hpp"
 
 #include "dynamo/format.hpp"
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
-#include "model_config.hpp"
 
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
-namespace dynamo {
-
-struct TensorEntry {
-    DynamoTensorDesc desc = {};
-    BufferView       data;
-    BufferView       aux;
-};
+namespace dynamo::inkling2 {
 
 struct LoopControllerWeights {
     QuantWeightView down;   // [64, 4608]
@@ -136,69 +139,56 @@ struct WeightLoadOptions {
     bool require_complete_graph      = true;  // True requires all mandatory tensors to exist
 };
 
-// Owns the read-only F_NOCACHE mmap slab, sharded MetalBuffer wrappers, and resolved tensor views.
-class DynamoWeights {
+// Owns the generic `BundleMmap` (wired slab shards) plus Inkling2's resolved POD weight views.
+class Inkling2Weights {
 public:
-    DynamoWeights() = default;
-    ~DynamoWeights();
+    Inkling2Weights() = default;
+    ~Inkling2Weights();
 
-    DynamoWeights(const DynamoWeights&) = delete;
-    DynamoWeights& operator=(const DynamoWeights&) = delete;
-    DynamoWeights(DynamoWeights&&) noexcept;
-    DynamoWeights& operator=(DynamoWeights&&) noexcept;
+    Inkling2Weights(const Inkling2Weights&) = delete;
+    Inkling2Weights& operator=(const Inkling2Weights&) = delete;
+    Inkling2Weights(Inkling2Weights&&) noexcept;
+    Inkling2Weights& operator=(Inkling2Weights&&) noexcept;
 
-    // Load `.dynamo` v1 bundle. `device` may be nullptr for CPU-only / unit-test inspection.
+    // Load a `.dynamo` v1 (or Inkling2-family v2) bundle. `device` may be nullptr for CPU-only inspection.
     static Status load(const std::string& path,
                        MetalDevice* device,
                        const WeightLoadOptions& opts,
-                       std::unique_ptr<DynamoWeights>* out);
+                       std::unique_ptr<Inkling2Weights>* out);
 
-    const DynamoHeader&              header() const noexcept { return header_; }
+    const DynamoHeader&              header() const noexcept { return bundle_->header(); }
+    const BundleInfo&                info() const noexcept { return bundle_->info(); }
+    const BundleMmap&                bundle() const noexcept { return *bundle_; }
     const ModelConfig&               config() const noexcept { return config_; }
     const GlobalWeights&             globals() const noexcept { return globals_; }
     const std::vector<LayerWeights>& layers() const noexcept { return layers_; }
     const DSparkWeights&             dspark() const noexcept { return dspark_; }
-    std::string_view                 json_metadata() const noexcept { return json_meta_; }
+    std::string_view                 json_metadata() const noexcept { return bundle_->json_metadata(); }
     uint32_t                         residency_shard_count() const noexcept {
-        return static_cast<uint32_t>(slab_buffers_.size());
+        return static_cast<uint32_t>(bundle_->residency_shard_count());
     }
-    uint64_t                         mapped_data_bytes() const noexcept { return mmap_len_; }
-    const void*                      mapped_data_ptr() const noexcept { return mmap_ptr_; }
+    uint64_t                         wired_mapped_bytes() const noexcept { return bundle_->wired_mapped_bytes(); }
+    uint64_t                         unwired_mapped_bytes() const noexcept { return bundle_->unwired_mapped_bytes(); }
 
     const TensorEntry* find_tensor(std::string_view name) const noexcept;
 
 private:
-    struct ShardSpan {
-        uint64_t    start = 0; // Relative to data_offset, 16 KiB aligned
-        uint64_t    end   = 0; // Relative to data_offset, 16 KiB aligned
-        MetalBuffer buffer;
-    };
-
     void release() noexcept;
-    Status build_buffer_shards(MetalDevice* device, const WeightLoadOptions& opts);
-    BufferView slice_data_range(uint64_t rel_offset, uint64_t byte_len) const noexcept;
     Status resolve_all_tensors(MetalDevice* device, const WeightLoadOptions& opts);
     bool resolve_quant_weight(const std::string& stem, QuantWeightView* out) const;
 
-    DynamoHeader header_ = {};
-    ModelConfig  config_ = {};
-    std::string  json_meta_;
+    ModelConfig                 config_ = {};
+    std::unique_ptr<BundleMmap> bundle_;
 
-    int      fd_       = -1;
-    void*    mmap_ptr_ = nullptr;
-    uint64_t mmap_len_ = 0;
-
-    std::vector<ShardSpan>      shards_;
-    std::vector<MetalBuffer>    slab_buffers_;
     MetalBuffer                 loop_msg_packed_buf_; // Owned if loop_msg_queries needed packing
     std::vector<uint8_t>        loop_msg_packed_cpu_; // CPU backing when device == nullptr
-
-    std::vector<TensorEntry>                   tensors_;
-    std::unordered_map<std::string, size_t>    tensor_index_;
 
     GlobalWeights             globals_ = {};
     std::vector<LayerWeights> layers_;
     DSparkWeights             dspark_  = {};
 };
 
-} // namespace dynamo
+// v0.18.0 name kept so every graph/drafter/test call site is unchanged.
+using DynamoWeights = Inkling2Weights;
+
+} // namespace dynamo::inkling2

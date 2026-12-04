@@ -10,12 +10,14 @@
 #include "dynamo/tokenizer.hpp"
 #include "dynamo/types.hpp"
 
-#include "../src/kernels/attn_dispatch.hpp"
-#include "../src/model/dspark_drafter.hpp"
-#include "../src/model/inkling_graph.hpp"
-#include "../src/model/model_config.hpp"
-#include "../src/model/sampler.hpp"
-#include "../src/model/weights_mmap.hpp"
+#include "../../src/models/inkling2/dspark_drafter.hpp"
+#include "../../src/models/inkling2/inkling2_backend.hpp"
+#include "../../src/models/inkling2/inkling2_config.hpp"
+#include "../../src/models/inkling2/inkling2_state_codec.hpp"
+#include "../../src/models/inkling2/inkling2_weights.hpp"
+#include "../../src/models/inkling2/inkling_graph.hpp"
+#include "../../src/models/inkling2/kernels/attn_dispatch.hpp"
+#include "../../src/models/inkling2/sampler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +37,7 @@
 namespace {
 
 using namespace dynamo;
+using namespace dynamo::inkling2;
 
 #define CHECK(cond)                                                                              \
     do {                                                                                         \
@@ -273,7 +276,7 @@ static bool write_synthetic_bundle(const std::string& path,
 
     DynamoHeader hdr{};
     std::memcpy(hdr.magic, kDynamoMagic, sizeof(kDynamoMagic));
-    hdr.format_version   = kDynamoFormatVersion;
+    hdr.format_version   = kDynamoFormatVersionV1; // Inkling packers keep emitting v1
     hdr.header_size      = kDynamoHeaderBytes;
     hdr.weight_tier      = static_cast<uint8_t>(wtier);
     hdr.draft_tier       = static_cast<uint8_t>(dtier);
@@ -474,10 +477,13 @@ public:
             (void)dev_.alloc_shared(16 * 1024, 128, &dummy_buf_);
             slots_[i].full_page_table_gpu = dummy_buf_.view();
             slots_[i].full_hot_bf16       = dummy_buf_.view();
-            slots_[i].swa_kv_rings        = dummy_buf_.view();
-            slots_[i].conv_rings          = dummy_buf_.view();
-            slots_[i].dspark_kv_rings     = dummy_buf_.view();
-            slots_[i].dspark_f_rnn_ring   = dummy_buf_.view();
+            // v2: SWA / conv / DSpark rings live in the family-owned InklingSlotState.
+            family_[i].seq_id            = i;
+            family_[i].swa_kv_rings      = dummy_buf_.view();
+            family_[i].conv_rings        = dummy_buf_.view();
+            family_[i].dspark_kv_rings   = dummy_buf_.view();
+            family_[i].dspark_f_rnn_ring = dummy_buf_.view();
+            slots_[i].family             = &family_[i];
         }
     }
 
@@ -526,6 +532,7 @@ public:
 private:
     MockMetalDevice&             dev_;
     MetalBuffer                  dummy_buf_;
+    std::array<InklingSlotState, 16> family_{};
     std::vector<SequenceKVState> slots_;
     uint32_t                     open_pending_rows_     = 0;
     uint32_t                     committed_before_open_ = 0;
@@ -17393,7 +17400,8 @@ int test_v010_lane3(const std::string& metallib_path) {
             std::unique_ptr<MetalCommandStream> gstream;
             std::unique_ptr<MemoryArena> arena;
             std::unique_ptr<DynamoWeights> weights;
-            std::unique_ptr<KVCacheManager> kv_mgr;
+            std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
+        std::unique_ptr<KVCacheManager> kv_mgr;
             CHECK(MetalDevice::create(&gdev).ok());
             CHECK(gdev->load_metallib(metallib_path).ok());
             CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
@@ -17402,10 +17410,10 @@ int test_v010_lane3(const std::string& metallib_path) {
             wopts.wire_weights_on_start = false;
             CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
             const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-            CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+            CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
             auto kernels = std::make_unique<CompositeKernelRegistry>();
             CHECK(kernels->init(*gdev).ok());
-            auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+            auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
             CHECK(graph->init().ok());
 
             SamplingParams greedy{};
@@ -18186,6 +18194,7 @@ int test_v010_goldmine3_kernels(const std::string& metallib_path) {
         std::unique_ptr<MetalCommandStream> gstream;
         std::unique_ptr<MemoryArena> arena;
         std::unique_ptr<DynamoWeights> weights;
+        std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
         std::unique_ptr<KVCacheManager> kv_mgr;
         CHECK(MetalDevice::create(&gdev).ok());
         CHECK(gdev->load_metallib(metallib_path).ok());
@@ -18195,10 +18204,10 @@ int test_v010_goldmine3_kernels(const std::string& metallib_path) {
         wopts.wire_weights_on_start = false;
         CHECK(DynamoWeights::load(kModels[mi].path, gdev.get(), wopts, &weights).ok());
         const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-        CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+        CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
         auto kernels = std::make_unique<CompositeKernelRegistry>();
         CHECK(kernels->init(*gdev).ok());
-        auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+        auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
         CHECK(graph->init().ok());
 
         SamplingParams greedy{};
@@ -18471,6 +18480,7 @@ int test_v011_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -18480,10 +18490,10 @@ int test_v011_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -18644,6 +18654,7 @@ int test_v011_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -18653,10 +18664,10 @@ int test_v011_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -18790,6 +18801,7 @@ int test_v011_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -18799,10 +18811,10 @@ int test_v011_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -18902,6 +18914,7 @@ int test_v011_c1_opt(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -18911,10 +18924,10 @@ int test_v011_c1_opt(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SequenceKVState* slot = nullptr;
@@ -19028,6 +19041,7 @@ int test_v012_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -19037,10 +19051,10 @@ int test_v012_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -19322,6 +19336,7 @@ int test_v012_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -19331,10 +19346,10 @@ int test_v012_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -19482,6 +19497,7 @@ int test_v012_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -19491,10 +19507,10 @@ int test_v012_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -19824,6 +19840,7 @@ int test_v012_packed_prefill(const std::string& metallib_path) {
         deps.stream  = std::move(gstream);
         deps.arena   = std::move(arena);
         deps.weights = std::move(weights);
+        deps.codec   = std::move(kv_codec);
         deps.kv_mgr  = std::move(kv_mgr);
         deps.kernels = std::move(kernels);
         InklingEngine eng(ecfg, std::move(deps));
@@ -19939,6 +19956,7 @@ int test_v013_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -19948,10 +19966,10 @@ int test_v013_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -20081,6 +20099,7 @@ int test_v013_r8_loop(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20090,10 +20109,10 @@ int test_v013_r8_loop(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SequenceKVState* slot_ref = nullptr;
@@ -20242,6 +20261,7 @@ int test_v013_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20251,10 +20271,10 @@ int test_v013_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -20365,6 +20385,7 @@ int test_v013_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20374,10 +20395,10 @@ int test_v013_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -20532,6 +20553,7 @@ int test_v014_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20541,10 +20563,10 @@ int test_v014_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -20655,6 +20677,7 @@ int test_v014_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20664,10 +20687,10 @@ int test_v014_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -20798,6 +20821,7 @@ int test_v014_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -20807,10 +20831,10 @@ int test_v014_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -21712,6 +21736,7 @@ int test_v015_r8_wo_route(const std::string& metallib_path) {
         std::unique_ptr<MetalCommandStream> gstream;
         std::unique_ptr<MemoryArena> arena;
         std::unique_ptr<DynamoWeights> weights;
+        std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
         std::unique_ptr<KVCacheManager> kv_mgr;
         CHECK(MetalDevice::create(&gdev).ok());
         CHECK(gdev->load_metallib(metallib_path).ok());
@@ -21721,10 +21746,10 @@ int test_v015_r8_wo_route(const std::string& metallib_path) {
         wopts.wire_weights_on_start = false;
         CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
         const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-        CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+        CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
         auto kernels = std::make_unique<CompositeKernelRegistry>();
         CHECK(kernels->init(*gdev).ok());
-        auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+        auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
         CHECK(graph->init().ok());
 
         SequenceKVState* slot_ref = nullptr;
@@ -21853,6 +21878,7 @@ int test_v015_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -21862,10 +21888,10 @@ int test_v015_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -21987,6 +22013,7 @@ int test_v015_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -21996,10 +22023,10 @@ int test_v015_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -22104,6 +22131,7 @@ int test_v016_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -22113,10 +22141,10 @@ int test_v016_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -22220,6 +22248,7 @@ int test_v015_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -22229,10 +22258,10 @@ int test_v015_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -22342,6 +22371,7 @@ int test_v016_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -22351,10 +22381,10 @@ int test_v016_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -22491,6 +22521,7 @@ int test_v016_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -22500,10 +22531,10 @@ int test_v016_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -22786,7 +22817,10 @@ int test_v016_spec_sched(const std::string& metallib_path) {
     }
 
     std::unique_ptr<Tokenizer> tok;
-    CHECK(Tokenizer::load(tok_dir, &tok).ok());
+    CHECK(Tokenizer::load(TokenizerLoadSpec{TokenizerKind::InklingTiktokenO200k, tok_dir}, &tok).ok());
+    std::unique_ptr<ChatTemplateRenderer> chat_tmpl;
+    CHECK(tok != nullptr && inkling2::backend().create_chat_template(*tok, BundleInfo{}, &chat_tmpl).ok());
+    if (!tok || !chat_tmpl) return 1;
 
     struct PromptItem { const char* tag; const char* user; const char* effort; uint32_t max_toks; };
     const PromptItem items[] = {
@@ -22803,7 +22837,7 @@ int test_v016_spec_sched(const std::string& metallib_path) {
         ChatRenderOptions opts{};
         opts.reasoning_effort_num = std::stod(it.effort);
         std::string rendered;
-        CHECK(tok->render_chat_template({m}, opts, &rendered).ok());
+        CHECK(chat_tmpl->render({m}, opts, &rendered).ok());
         std::vector<int32_t> ids;
         CHECK(tok->encode(rendered, true, &ids).ok());
         prompts.push_back(std::move(ids));
@@ -23117,7 +23151,10 @@ int test_v017_batch_spec(const std::string& metallib_path) {
 
     // 2. End-to-end Engine B=4 & B=16 exact parity (`off == dflash`) & paired ABBA (`v016` vs `v017`)!
     std::unique_ptr<Tokenizer> tok;
-    CHECK(Tokenizer::load(tok_dir, &tok).ok());
+    CHECK(Tokenizer::load(TokenizerLoadSpec{TokenizerKind::InklingTiktokenO200k, tok_dir}, &tok).ok());
+    std::unique_ptr<ChatTemplateRenderer> chat_tmpl;
+    CHECK(tok != nullptr && inkling2::backend().create_chat_template(*tok, BundleInfo{}, &chat_tmpl).ok());
+    if (!tok || !chat_tmpl) return 1;
 
     const char* base_prompts[4] = {
         "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market? Solve step by step.",
@@ -23165,7 +23202,7 @@ int test_v017_batch_spec(const std::string& metallib_path) {
         m.content = "[nonce-" + std::to_string(900001u + i * 7919u) + "] " + fill_body;
         ChatRenderOptions opts{};
         std::string rendered;
-        CHECK(tok->render_chat_template({m}, opts, &rendered).ok());
+        CHECK(chat_tmpl->render({m}, opts, &rendered).ok());
         std::vector<int32_t> ids;
         CHECK(tok->encode(rendered, true, &ids).ok());
         prompts16_fill.push_back(std::move(ids));
@@ -23185,7 +23222,7 @@ int test_v017_batch_spec(const std::string& metallib_path) {
         ChatRenderOptions opts{};
         opts.reasoning_effort_num = (i & 1u) ? 0.9 : 0.3;
         std::string rendered;
-        CHECK(tok->render_chat_template({m}, opts, &rendered).ok());
+        CHECK(chat_tmpl->render({m}, opts, &rendered).ok());
         std::vector<int32_t> ids;
         CHECK(tok->encode(rendered, true, &ids).ok());
         prompts16_mix.push_back(std::move(ids));
@@ -23414,6 +23451,7 @@ int test_v017_fast_batch(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -23423,10 +23461,10 @@ int test_v017_fast_batch(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -23557,6 +23595,7 @@ int test_v017_dflash(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -23566,10 +23605,10 @@ int test_v017_dflash(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
     CHECK(graph->has_dflash());
 
@@ -23681,6 +23720,7 @@ int test_v017_packed_prefill(const std::string& metallib_path) {
     std::unique_ptr<MetalCommandStream> gstream;
     std::unique_ptr<MemoryArena> arena;
     std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<InklingStateCodec> kv_codec; // family ring state; declared first => outlives kv_mgr
     std::unique_ptr<KVCacheManager> kv_mgr;
     CHECK(MetalDevice::create(&gdev).ok());
     CHECK(gdev->load_metallib(metallib_path).ok());
@@ -23690,10 +23730,10 @@ int test_v017_packed_prefill(const std::string& metallib_path) {
     wopts.wire_weights_on_start = false;
     CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
     const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
-    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    CHECK(create_inkling_kv_cache(*gdev, ecfg, bfp, &kv_codec, &kv_mgr).ok());
     auto kernels = std::make_unique<CompositeKernelRegistry>();
     CHECK(kernels->init(*gdev).ok());
-    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena, kv_codec.get());
     CHECK(graph->init().ok());
 
     SamplingParams greedy{};
@@ -23781,26 +23821,31 @@ int test_v017_http_ttft(const std::string& metallib_path) {
         scfg.enable_ring_snapshots = true;
         std::unique_ptr<MetalDevice> sdev;
         std::unique_ptr<MetalCommandStream> sstream;
+        std::unique_ptr<InklingStateCodec> scodec; // declared first => outlives skv
         std::unique_ptr<KVCacheManager> skv;
         CHECK(MetalDevice::create(&sdev).ok());
         CHECK(MetalCommandStream::create(*sdev, kMaxArgTableSlots, &sstream).ok());
         Hash256 bfp{};
         bfp[0] = 0x17u;
-        CHECK(KVCacheManager::create(*sdev, scfg, bfp, &skv).ok());
+        CHECK(create_inkling_kv_cache(*sdev, scfg, bfp, &scodec, &skv).ok());
         SequenceKVState* s0 = nullptr;
         SequenceKVState* s1 = nullptr;
         CHECK(skv->acquire_slot(0u, &s0).ok());
         CHECK(skv->acquire_slot(1u, &s1).ok());
+        CHECK(scodec->attach(*s0).ok());
+        CHECK(scodec->attach(*s1).ok());
+        InklingSlotState* const r0 = slot_state(*s0);
+        InklingSlotState* const r1 = slot_state(*s1);
         // Fill s0's rings with deterministic non-zero bytes
         auto fill_pat = [](const BufferView& buf, uint8_t seed) {
             if (!buf.host_ptr || buf.size == 0u) return;
             auto* p = static_cast<uint8_t*>(buf.host_ptr);
             for (uint64_t i = 0u; i < buf.size; i += 64u) p[i] = static_cast<uint8_t>((i >> 6) ^ seed);
         };
-        fill_pat(s0->swa_kv_rings, 0x3Au);
-        fill_pat(s0->conv_rings, 0x5Bu);
-        fill_pat(s0->dspark_kv_rings, 0x7Cu);
-        fill_pat(s0->dspark_f_rnn_ring, 0x9Du);
+        fill_pat(r0->swa_kv_rings, 0x3Au);
+        fill_pat(r0->conv_rings, 0x5Bu);
+        fill_pat(r0->dspark_kv_rings, 0x7Cu);
+        fill_pat(r0->dspark_f_rnn_ring, 0x9Du);
         fill_pat(s0->full_hot_bf16, 0xAFu);
 
         const uint32_t plen = 3924u;
@@ -23827,25 +23872,25 @@ int test_v017_http_ttft(const std::string& metallib_path) {
         CHECK(skv->capture_prompt_snapshot(*s0, *sstream, ptoks_b.data(), plen).ok());
 
         PrefixMatch pm_a{}, pm_b{};
-        std::memset(s1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(s1->swa_kv_rings.size));
-        std::memset(s1->conv_rings.host_ptr, 0, static_cast<size_t>(s1->conv_rings.size));
-        std::memset(s1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(s1->dspark_kv_rings.size));
+        std::memset(r1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(r1->swa_kv_rings.size));
+        std::memset(r1->conv_rings.host_ptr, 0, static_cast<size_t>(r1->conv_rings.size));
+        std::memset(r1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(r1->dspark_kv_rings.size));
         CHECK(skv->lookup_and_restore(*s1, *sstream, qtoks_a.data(), static_cast<uint32_t>(qtoks_a.size()), &pm_a).ok());
         CHECK(pm_a.matched_tokens == plen);
-        std::vector<uint8_t> ref_swa(static_cast<const uint8_t*>(s1->swa_kv_rings.host_ptr),
-                                     static_cast<const uint8_t*>(s1->swa_kv_rings.host_ptr) + s1->swa_kv_rings.size);
-        std::vector<uint8_t> ref_conv(static_cast<const uint8_t*>(s1->conv_rings.host_ptr),
-                                      static_cast<const uint8_t*>(s1->conv_rings.host_ptr) + s1->conv_rings.size);
-        std::vector<uint8_t> ref_dsp(static_cast<const uint8_t*>(s1->dspark_kv_rings.host_ptr),
-                                     static_cast<const uint8_t*>(s1->dspark_kv_rings.host_ptr) + s1->dspark_kv_rings.size);
-        std::memset(s1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(s1->swa_kv_rings.size));
-        std::memset(s1->conv_rings.host_ptr, 0, static_cast<size_t>(s1->conv_rings.size));
-        std::memset(s1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(s1->dspark_kv_rings.size));
+        std::vector<uint8_t> ref_swa(static_cast<const uint8_t*>(r1->swa_kv_rings.host_ptr),
+                                     static_cast<const uint8_t*>(r1->swa_kv_rings.host_ptr) + r1->swa_kv_rings.size);
+        std::vector<uint8_t> ref_conv(static_cast<const uint8_t*>(r1->conv_rings.host_ptr),
+                                      static_cast<const uint8_t*>(r1->conv_rings.host_ptr) + r1->conv_rings.size);
+        std::vector<uint8_t> ref_dsp(static_cast<const uint8_t*>(r1->dspark_kv_rings.host_ptr),
+                                     static_cast<const uint8_t*>(r1->dspark_kv_rings.host_ptr) + r1->dspark_kv_rings.size);
+        std::memset(r1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(r1->swa_kv_rings.size));
+        std::memset(r1->conv_rings.host_ptr, 0, static_cast<size_t>(r1->conv_rings.size));
+        std::memset(r1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(r1->dspark_kv_rings.size));
         CHECK(skv->lookup_and_restore(*s1, *sstream, qtoks_b.data(), static_cast<uint32_t>(qtoks_b.size()), &pm_b).ok());
         CHECK(pm_b.matched_tokens == pm_a.matched_tokens);
-        CHECK(std::memcmp(ref_swa.data(), s1->swa_kv_rings.host_ptr, ref_swa.size()) == 0);
-        CHECK(std::memcmp(ref_conv.data(), s1->conv_rings.host_ptr, ref_conv.size()) == 0);
-        CHECK(std::memcmp(ref_dsp.data(), s1->dspark_kv_rings.host_ptr, ref_dsp.size()) == 0);
+        CHECK(std::memcmp(ref_swa.data(), r1->swa_kv_rings.host_ptr, ref_swa.size()) == 0);
+        CHECK(std::memcmp(ref_conv.data(), r1->conv_rings.host_ptr, ref_conv.size()) == 0);
+        CHECK(std::memcmp(ref_dsp.data(), r1->dspark_kv_rings.host_ptr, ref_dsp.size()) == 0);
 
         auto run_snap = [&](bool v17, uint32_t seq_tag) -> double {
             if (v17) ::unsetenv("DYNAMO_NO_V017_HTTP_OPT");
@@ -24100,9 +24145,37 @@ int main(int argc, char** argv) {
                           only_v015_ingest || only_v015_http || only_v015_r8 || only_v015_batch || only_v015_df || only_v015_pk ||
                           only_v016_ingest || only_v016_df || only_v016_batch || only_v016_http || only_v016_spec || only_v016_packed ||
                           only_v017_spec || only_v017_batch || only_v017_df || only_v017_http || only_v017_packed;
-    for (int i = 1; i + 1 < argc; ++i) {
+    // `--gpu <metallib>` or bare `--gpu` (ctest `test_model_forward_gpu`: $DYNAMO_METALLIB_DIR/inkling2.metallib).
+    // The GPU suites need the reference Inkling-2-Mini bundles: exit 77 (ctest SKIP) when they are absent.
+    bool        gpu_requested = false;
+    std::string gpu_metallib;
+    for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--gpu") {
-            const std::string metallib = argv[i + 1];
+            gpu_requested = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') gpu_metallib = argv[i + 1];
+        }
+    }
+    if (gpu_requested) {
+        if (gpu_metallib.empty()) {
+            if (const char* d = std::getenv("DYNAMO_METALLIB_DIR"); d != nullptr && d[0] != '\0') {
+                gpu_metallib = std::string(d) + "/inkling2.metallib";
+            }
+        }
+        if (gpu_metallib.empty() || !std::filesystem::exists(gpu_metallib)) {
+            std::cout << "[SKIP] test_model_forward --gpu: inkling2.metallib not found (pass --gpu <path> or set "
+                         "DYNAMO_METALLIB_DIR)\n";
+            return 77;
+        }
+        constexpr const char* kInklingWeightsDir = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights";
+        if (!std::filesystem::exists(kInklingWeightsDir)) {
+            std::cout << "[SKIP] test_model_forward --gpu: Inkling-2-Mini reference weights not found at "
+                      << kInklingWeightsDir << "\n";
+            return 77;
+        }
+    }
+    if (gpu_requested) {
+        {
+            const std::string metallib = gpu_metallib;
             if (!any_only) {
                 Status st = sampler_ref::run_gpu_kernel_selftests(metallib);
                 if (!st.ok()) {

@@ -1,9 +1,11 @@
 #pragma once
 
-// src/kernels/attn_dispatch.hpp — Internal Worker 3 Dispatcher & Shared Kernel ABI
+// src/models/inkling2/kernels/attn_dispatch.hpp — Internal Worker 3 Dispatcher & Shared Kernel ABI
 //
-// Exposes `dynamo::AttnDispatcher` for composition inside Worker 4's concrete `KernelRegistry`
-// while letting `src/kernels/attn_dispatch.mm` build cleanly standalone in this worktree.
+// Exposes `dynamo::inkling2::AttnDispatcher` for composition inside the Inkling2 `KernelRegistry`.
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/dispatch-order changes).
+
+#include "inkling2_kernels.hpp"
 
 #include "dynamo/kernels.hpp"
 #include "dynamo/kv_cache.hpp"
@@ -12,7 +14,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 namespace attn_abi {
 
@@ -1064,4 +1066,4 @@ private:
     bool     v018_prefill_opt_          = true;
 };
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

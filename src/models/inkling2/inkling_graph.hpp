@@ -1,7 +1,9 @@
 #pragma once
 
-// src/model/inkling_graph.hpp — Exact 48-Visit `inkling2_loop` Forward Graph,
+// src/models/inkling2/inkling_graph.hpp — Exact 48-Visit `inkling2_loop` Forward Graph,
 // Composite KernelRegistry (auto-wiring Workers 2, 3, and 4), and InklingEngine Facade.
+// M1: moved verbatim into `namespace dynamo::inkling2`; `InklingEngine` is `final` and reports
+// `ModelFamily::Inkling2`. INTERNAL to `src/models/inkling2/` (+ `tests/inkling2/`).
 
 #include "dynamo/engine.hpp"
 #include "dynamo/kernels.hpp"
@@ -10,9 +12,11 @@
 #include "dynamo/types.hpp"
 #include "dflash_drafter.hpp"
 #include "dspark_drafter.hpp"
-#include "model_config.hpp"
+#include "inkling2_config.hpp"
+#include "inkling2_state_codec.hpp"
+#include "inkling2_weights.hpp"
+#include "kernels/inkling2_kernels.hpp"
 #include "sampler.hpp"
-#include "weights_mmap.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -24,7 +28,7 @@
 #include <thread>
 #include <vector>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 struct BatchAttnDecodeDispatch;
 struct BatchAttnPrefillDispatch;
@@ -133,7 +137,8 @@ public:
                  MetalCommandStream& stream,
                  KernelRegistry& kernels,
                  KVCacheManager& kv_mgr,
-                 MemoryArena& arena);
+                 MemoryArena& arena,
+                 InklingStateCodec* codec = nullptr);
     ~InklingGraph() = default;
 
     Status init();
@@ -418,6 +423,12 @@ private:
     KernelRegistry&      kernels_;
     KVCacheManager&      kv_mgr_;
     MemoryArena&         arena_;
+    InklingStateCodec*   codec_ = nullptr; // family ring state (DSpark L1 growth); nullptr => none
+
+    // v0.18.0 `KVCacheManager::ensure_capacity` / `open_verify` semantics: generic pages, then the family's
+    // DSpark L1 growth (formerly inside the cache).
+    Status ensure_kv_capacity(SequenceKVState& slot, uint32_t target_len);
+    Status open_kv_verify(SequenceKVState& slot, uint32_t candidate_rows);
 
     bool          initialized_         = false;
     bool          head_screen_enabled_ = true;
@@ -684,11 +695,13 @@ private:
 // Concrete Engine implementation connecting InklingGraph + SuffixAutomaton + DSpark cascade + KVCacheManager.
 class InklingEngine final : public Engine {
 public:
+    // Member order == destruction order (reverse): kernels, kv_mgr, codec (outlives kv_mgr), weights, ...
     struct OwnedDeps {
         std::unique_ptr<MetalDevice>        device;
         std::unique_ptr<MetalCommandStream> stream;
         std::unique_ptr<MemoryArena>        arena;
         std::unique_ptr<DynamoWeights>      weights;
+        std::unique_ptr<InklingStateCodec>  codec;   // family ring state; must outlive kv_mgr
         std::unique_ptr<KVCacheManager>     kv_mgr;
         std::unique_ptr<KernelRegistry>     kernels;
     };
@@ -697,6 +710,8 @@ public:
     ~InklingEngine() override;
 
     Status init();
+
+    ModelFamily family() const noexcept override { return ModelFamily::Inkling2; }
 
     Status start() override;
     void   stop() override;
@@ -807,4 +822,4 @@ uint32_t next_adaptive_draft_k(float* k_ema,
                                uint32_t k_min,
                                uint32_t k_max) noexcept;
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

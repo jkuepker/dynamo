@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 #define ATTN_TRY(expr) do { Status _st = (expr); if (!_st.ok()) return _st; } while (0)
 namespace {
 
@@ -6515,4 +6515,4 @@ void AttnDispatcher::encode_conv_next_mix_fused(MetalCommandStream& s, const Con
     }
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

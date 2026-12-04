@@ -1,307 +1,45 @@
-// src/model/config.cpp — ModelConfig validation, 48-visit schedule generation,
-// build fingerprint salting, and self-contained BLAKE3-256 / XXH64.
+// src/models/inkling2/inkling2_config.cpp — ModelConfig validation, 48-visit schedule generation,
+// family/format/layout-salted build fingerprint (migrated from v0.18.0 `src/model/config.cpp`).
+//
+// The visit-schedule generator and dims validation are moved verbatim; BLAKE3/XXH64 now come from
+// `src/format/hash.hpp` (byte-identical algorithms, roadmap Appendix B).
 
-#include "model_config.hpp"
+#include "inkling2_config.hpp"
+
+#include "format/hash.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <sstream>
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 namespace model_detail {
 
-namespace {
-
-inline constexpr uint32_t kBlake3IV[8] = {
-    0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
-    0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
-};
-
-inline constexpr uint8_t kBlake3MsgPerm[16] = {
-    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
-};
-
-inline constexpr uint32_t kChunkStart = 1u << 0;
-inline constexpr uint32_t kChunkEnd   = 1u << 1;
-inline constexpr uint32_t kParent     = 1u << 2;
-inline constexpr uint32_t kRoot       = 1u << 3;
-inline constexpr size_t   kBlockLen   = 64;
-inline constexpr size_t   kChunkLen   = 1024;
-
-inline uint32_t rotr32(uint32_t x, uint32_t n) noexcept {
-    return (x >> n) | (x << (32u - n));
-}
-
-inline uint32_t load_le32(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0])
-         | (static_cast<uint32_t>(p[1]) << 8)
-         | (static_cast<uint32_t>(p[2]) << 16)
-         | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-inline void store_le32(uint8_t* p, uint32_t v) noexcept {
-    p[0] = static_cast<uint8_t>(v & 0xFFu);
-    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
-    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
-    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
-}
-
-inline void g_round(uint32_t s[16], size_t a, size_t b, size_t c, size_t d,
-                    uint32_t mx, uint32_t my) noexcept {
-    s[a] = s[a] + s[b] + mx;
-    s[d] = rotr32(s[d] ^ s[a], 16);
-    s[c] = s[c] + s[d];
-    s[b] = rotr32(s[b] ^ s[c], 12);
-    s[a] = s[a] + s[b] + my;
-    s[d] = rotr32(s[d] ^ s[a], 8);
-    s[c] = s[c] + s[d];
-    s[b] = rotr32(s[b] ^ s[c], 7);
-}
-
-inline void blake3_round(uint32_t s[16], const uint32_t m[16]) noexcept {
-    g_round(s, 0, 4, 8,  12, m[0],  m[1]);
-    g_round(s, 1, 5, 9,  13, m[2],  m[3]);
-    g_round(s, 2, 6, 10, 14, m[4],  m[5]);
-    g_round(s, 3, 7, 11, 15, m[6],  m[7]);
-    g_round(s, 0, 5, 10, 15, m[8],  m[9]);
-    g_round(s, 1, 6, 11, 12, m[10], m[11]);
-    g_round(s, 2, 7, 8,  13, m[12], m[13]);
-    g_round(s, 3, 4, 9,  14, m[14], m[15]);
-}
-
-inline void blake3_compress(const uint32_t cv[8],
-                            const uint32_t block_words[16],
-                            uint64_t counter,
-                            uint32_t block_len,
-                            uint32_t flags,
-                            uint32_t out[16]) noexcept {
-    uint32_t s[16] = {
-        cv[0], cv[1], cv[2], cv[3],
-        cv[4], cv[5], cv[6], cv[7],
-        kBlake3IV[0], kBlake3IV[1], kBlake3IV[2], kBlake3IV[3],
-        static_cast<uint32_t>(counter),
-        static_cast<uint32_t>(counter >> 32),
-        block_len,
-        flags,
-    };
-    uint32_t m[16];
-    std::memcpy(m, block_words, sizeof(m));
-
-    for (int r = 0; r < 7; ++r) {
-        blake3_round(s, m);
-        if (r < 6) {
-            uint32_t next_m[16];
-            for (int i = 0; i < 16; ++i) {
-                next_m[i] = m[kBlake3MsgPerm[i]];
-            }
-            std::memcpy(m, next_m, sizeof(m));
-        }
-    }
-
-    for (int i = 0; i < 8; ++i) {
-        out[i]     = s[i] ^ s[i + 8];
-        out[i + 8] = s[i + 8] ^ cv[i];
-    }
-}
-
-struct Blake3Output {
-    uint32_t input_cv[8];
-    uint32_t block_words[16];
-    uint64_t counter;
-    uint32_t block_len;
-    uint32_t flags;
-
-    void chaining_value(uint32_t out[8]) const noexcept {
-        uint32_t full[16];
-        blake3_compress(input_cv, block_words, counter, block_len, flags, full);
-        std::memcpy(out, full, 8 * sizeof(uint32_t));
-    }
-
-    Hash256 root_hash() const noexcept {
-        uint32_t full[16];
-        blake3_compress(input_cv, block_words, 0, block_len, flags | kRoot, full);
-        Hash256 h{};
-        for (int i = 0; i < 8; ++i) {
-            store_le32(&h[static_cast<size_t>(i) * 4], full[i]);
-        }
-        return h;
-    }
-};
-
-inline Blake3Output parent_output(const uint32_t left[8], const uint32_t right[8]) noexcept {
-    Blake3Output out{};
-    std::memcpy(out.input_cv, kBlake3IV, sizeof(out.input_cv));
-    std::memcpy(out.block_words, left, 8 * sizeof(uint32_t));
-    std::memcpy(out.block_words + 8, right, 8 * sizeof(uint32_t));
-    out.counter   = 0;
-    out.block_len = kBlockLen;
-    out.flags     = kParent;
-    return out;
-}
-
-inline Blake3Output chunk_output(const uint8_t* chunk, size_t len, uint64_t chunk_counter) noexcept {
-    uint32_t cv[8];
-    std::memcpy(cv, kBlake3IV, sizeof(cv));
-    uint32_t blocks_compressed = 0;
-
-    size_t pos = 0;
-    while (len - pos > kBlockLen) {
-        uint32_t words[16];
-        for (int i = 0; i < 16; ++i) {
-            words[i] = load_le32(chunk + pos + static_cast<size_t>(i) * 4);
-        }
-        uint32_t fl = (blocks_compressed == 0) ? kChunkStart : 0u;
-        uint32_t out16[16];
-        blake3_compress(cv, words, chunk_counter, kBlockLen, fl, out16);
-        std::memcpy(cv, out16, 8 * sizeof(uint32_t));
-        ++blocks_compressed;
-        pos += kBlockLen;
-    }
-
-    uint8_t tail[kBlockLen] = {};
-    const size_t rem = len - pos;
-    if (rem > 0) {
-        std::memcpy(tail, chunk + pos, rem);
-    }
-    Blake3Output out{};
-    std::memcpy(out.input_cv, cv, sizeof(cv));
-    for (int i = 0; i < 16; ++i) {
-        out.block_words[i] = load_le32(tail + static_cast<size_t>(i) * 4);
-    }
-    out.counter   = chunk_counter;
-    out.block_len = static_cast<uint32_t>(rem);
-    out.flags     = ((blocks_compressed == 0) ? kChunkStart : 0u) | kChunkEnd;
-    return out;
-}
-
-inline uint64_t rotl64(uint64_t x, int r) noexcept {
-    return (x << r) | (x >> (64 - r));
-}
-
-inline uint64_t load_le64(const uint8_t* p) noexcept {
-    uint64_t v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-inline constexpr uint64_t kXxhPrime1 = 11400714785074694791ULL;
-inline constexpr uint64_t kXxhPrime2 = 14029467366897019727ULL;
-inline constexpr uint64_t kXxhPrime3 = 1609587929392839161ULL;
-inline constexpr uint64_t kXxhPrime4 = 9650029242287828579ULL;
-inline constexpr uint64_t kXxhPrime5 = 2870177450012600261ULL;
-
-inline uint64_t xxh_round(uint64_t acc, uint64_t input) noexcept {
-    acc += input * kXxhPrime2;
-    acc = rotl64(acc, 31);
-    acc *= kXxhPrime1;
-    return acc;
-}
-
-inline uint64_t xxh_merge_round(uint64_t acc, uint64_t val) noexcept {
-    val = xxh_round(0, val);
-    acc ^= val;
-    acc = acc * kXxhPrime1 + kXxhPrime4;
-    return acc;
-}
-
-} // namespace
-
 Hash256 blake3_hash(const void* data, size_t len) noexcept {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    if (len <= kChunkLen) {
-        return chunk_output(bytes, len, 0).root_hash();
-    }
-
-    std::array<std::array<uint32_t, 8>, 54> cv_stack{};
-    size_t stack_len = 0;
-    uint64_t chunk_counter = 0;
-    size_t offset = 0;
-
-    while (len - offset > kChunkLen) {
-        Blake3Output co = chunk_output(bytes + offset, kChunkLen, chunk_counter);
-        std::array<uint32_t, 8> new_cv{};
-        co.chaining_value(new_cv.data());
-        ++chunk_counter;
-        offset += kChunkLen;
-
-        uint64_t total_chunks = chunk_counter;
-        while ((total_chunks & 1ULL) == 0ULL) {
-            Blake3Output po = parent_output(cv_stack[stack_len - 1].data(), new_cv.data());
-            --stack_len;
-            po.chaining_value(new_cv.data());
-            total_chunks >>= 1;
-        }
-        cv_stack[stack_len++] = new_cv;
-    }
-
-    Blake3Output out = chunk_output(bytes + offset, len - offset, chunk_counter);
-    while (stack_len > 0) {
-        std::array<uint32_t, 8> right_cv{};
-        out.chaining_value(right_cv.data());
-        out = parent_output(cv_stack[stack_len - 1].data(), right_cv.data());
-        --stack_len;
-    }
-    return out.root_hash();
+    return format::blake3_hash(data, len);
 }
 
 uint64_t xxh64_hash(const void* data, size_t len, uint64_t seed) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    const uint8_t* const end = p + len;
-    uint64_t h64 = 0;
-
-    if (len >= 32) {
-        const uint8_t* const limit = end - 32;
-        uint64_t v1 = seed + kXxhPrime1 + kXxhPrime2;
-        uint64_t v2 = seed + kXxhPrime2;
-        uint64_t v3 = seed + 0;
-        uint64_t v4 = seed - kXxhPrime1;
-        do {
-            v1 = xxh_round(v1, load_le64(p));      p += 8;
-            v2 = xxh_round(v2, load_le64(p));      p += 8;
-            v3 = xxh_round(v3, load_le64(p));      p += 8;
-            v4 = xxh_round(v4, load_le64(p));      p += 8;
-        } while (p <= limit);
-
-        h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
-        h64 = xxh_merge_round(h64, v1);
-        h64 = xxh_merge_round(h64, v2);
-        h64 = xxh_merge_round(h64, v3);
-        h64 = xxh_merge_round(h64, v4);
-    } else {
-        h64 = seed + kXxhPrime5;
-    }
-
-    h64 += static_cast<uint64_t>(len);
-
-    while (p + 8 <= end) {
-        uint64_t k1 = xxh_round(0, load_le64(p));
-        p += 8;
-        h64 ^= k1;
-        h64 = rotl64(h64, 27) * kXxhPrime1 + kXxhPrime4;
-    }
-    if (p + 4 <= end) {
-        uint32_t v = 0;
-        std::memcpy(&v, p, sizeof(v));
-        h64 ^= static_cast<uint64_t>(v) * kXxhPrime1;
-        h64 = rotl64(h64, 23) * kXxhPrime2 + kXxhPrime3;
-        p += 4;
-    }
-    while (p < end) {
-        h64 ^= static_cast<uint64_t>(*p++) * kXxhPrime5;
-        h64 = rotl64(h64, 11) * kXxhPrime1;
-    }
-
-    h64 ^= h64 >> 33;
-    h64 *= kXxhPrime2;
-    h64 ^= h64 >> 29;
-    h64 *= kXxhPrime3;
-    h64 ^= h64 >> 32;
-    return h64;
+    return format::xxh64_hash(data, len, seed);
 }
 
 } // namespace model_detail
+
+bool is_valid_inkling2_header(const DynamoHeader& h) noexcept {
+    if (std::memcmp(h.magic, kDynamoMagic, sizeof(kDynamoMagic)) != 0) return false;
+    if (h.format_version == kDynamoFormatVersionV2) {
+        if (h.model_family != static_cast<uint16_t>(ModelFamily::Inkling2)) return false;
+    } else if (h.format_version != kDynamoFormatVersionV1) {
+        return false;
+    }
+    if (h.header_size != kDynamoHeaderBytes) return false;
+    if (h.tensor_desc_size != sizeof(DynamoTensorDesc)) return false;
+    if ((h.data_offset % kDynamoPageAlign) != 0) return false;
+    if (h.total_file_bytes < h.data_offset + h.data_bytes) return false;
+    return true;
+}
 
 DynamoModelDims ModelConfig::default_inkling2_dims() noexcept {
     DynamoModelDims d{};
@@ -353,7 +91,7 @@ Status ModelConfig::from_header(const DynamoHeader& hdr,
     if (!out) {
         return Status::Err(ErrorCode::InvalidArgument, "ModelConfig::from_header: null out pointer");
     }
-    if (!validate_dynamo_header(hdr)) {
+    if (!is_valid_inkling2_header(hdr)) {
         return Status::Err(ErrorCode::FormatError, "Invalid DynamoHeader magic/version/alignment");
     }
     if (hdr.weight_tier > static_cast<uint8_t>(WeightTier::EXL3)) {
@@ -415,10 +153,11 @@ Status ModelConfig::from_header(const DynamoHeader& hdr,
     }
 
     ModelConfig cfg{};
-    cfg.dims         = d;
-    cfg.weight_tier  = static_cast<WeightTier>(hdr.weight_tier);
-    cfg.draft_tier   = static_cast<DraftWeightTier>(hdr.draft_tier);
-    cfg.bundle_flags = hdr.flags;
+    cfg.dims           = d;
+    cfg.weight_tier    = static_cast<WeightTier>(hdr.weight_tier);
+    cfg.draft_tier     = static_cast<DraftWeightTier>(hdr.draft_tier);
+    cfg.bundle_flags   = hdr.flags;
+    cfg.format_version = hdr.format_version;
     std::memcpy(cfg.model_fp.data(), hdr.model_fp_blake3, cfg.model_fp.size());
     std::memcpy(cfg.source_sha256.data(), hdr.source_sha256, cfg.source_sha256.size());
     cfg.gqa_ratio = d.num_q_heads / d.num_kv_heads;
@@ -531,41 +270,46 @@ const char* spec_mode_name(SpecMode mode) noexcept {
         case SpecMode::SuffixOnly: return "suffix";
         case SpecMode::DSpark:     return "dspark";
         case SpecMode::Cascade:    return "cascade";
+        case SpecMode::Mtp:        return "mtp";
     }
     return "unknown";
 }
 
 Hash256 compute_build_fingerprint(const ModelConfig& model_cfg, const EngineConfig& eng_cfg) noexcept {
+#pragma pack(push, 1)
     struct BuildFpInput {
         uint8_t  model_fp[32];
-        uint32_t bundle_flags;
+        uint16_t model_family;     // v2 salt: ModelFamily::Inkling2
+        uint32_t format_version;   // v2 salt: bundle `.dynamo` format_version
         uint8_t  weight_tier;
         uint8_t  draft_tier;
         uint8_t  kv_dtype;
         uint8_t  int8_qk;
         uint32_t prefill_chunk;
         uint32_t kv_page_tokens;
+        uint32_t bundle_flags;
+        uint16_t layout_version;   // v2 salt: snapshot codec layout version
+        uint8_t  mtp_kv_paged;     // v2 salt: always 0 for Inkling2
     } in{};
+#pragma pack(pop)
+    static_assert(sizeof(BuildFpInput) == 32 + 2 + 4 + 4 + 4 + 4 + 4 + 2 + 1, "packed fingerprint input");
     std::memcpy(in.model_fp, model_cfg.model_fp.data(), 32);
-    in.bundle_flags   = model_cfg.bundle_flags;
+    in.model_family   = static_cast<uint16_t>(ModelFamily::Inkling2);
+    in.format_version = model_cfg.format_version;
     in.weight_tier    = static_cast<uint8_t>(model_cfg.weight_tier);
     in.draft_tier     = static_cast<uint8_t>(model_cfg.draft_tier);
     in.kv_dtype       = static_cast<uint8_t>(eng_cfg.kv_dtype);
     in.int8_qk        = eng_cfg.enable_int8_qk_prefill ? 1u : 0u;
     in.prefill_chunk  = eng_cfg.prefill_chunk;
     in.kv_page_tokens = eng_cfg.kv_page_tokens;
-    return model_detail::blake3_hash(&in, sizeof(in));
+    in.bundle_flags   = model_cfg.bundle_flags;
+    in.layout_version = kSnapshotLayoutVersion;
+    in.mtp_kv_paged   = 0u;
+    return format::blake3_hash(&in, sizeof(in));
 }
 
 std::string hex_encode(const uint8_t* data, size_t len) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.resize(len * 2);
-    for (size_t i = 0; i < len; ++i) {
-        out[i * 2]     = kHex[data[i] >> 4];
-        out[i * 2 + 1] = kHex[data[i] & 0x0Fu];
-    }
-    return out;
+    return format::hex_encode(data, len);
 }
 
 std::string build_system_fingerprint(const ModelConfig& model_cfg,
@@ -579,4 +323,4 @@ std::string build_system_fingerprint(const ModelConfig& model_cfg,
     return oss.str();
 }
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

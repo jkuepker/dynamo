@@ -7,11 +7,13 @@
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
-#include "weights_mmap.hpp"
+#include "inkling2_weights.hpp"
+#include "kernels/inkling2_kernels.hpp"
 
 #include <cstdint>
 
-namespace dynamo {
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/dispatch-order changes).
+namespace dynamo::inkling2 {
 
 struct DSparkBatchedDraftDispatch {
     uint32_t        B = 0;                 // 1..4 concurrent streams
@@ -212,4 +214,4 @@ private:
     MetalBuffer fold_meta_;
 };
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

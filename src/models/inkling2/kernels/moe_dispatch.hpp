@@ -1,12 +1,15 @@
 #pragma once
 
-// src/kernels/moe_dispatch.hpp — Module 2 (`kernels-moe-gemm`) Pure-C++20 Dispatcher
+// src/models/inkling2/kernels/moe_dispatch.hpp — Module 2 (`kernels-moe-gemm`) Pure-C++20 Dispatcher
 // Composed into the concrete `KernelRegistry` by Worker 4 (`model-and-dspark`) per #37.
 // Zero Objective-C leakage: safe to include from pure `.cpp` translation units.
+// M1: moved verbatim into `namespace dynamo::inkling2` (pure move; no numeric/dispatch-order changes).
+
+#include "inkling2_kernels.hpp"
 
 #include "dynamo/kernels.hpp"
 
-namespace dynamo {
+namespace dynamo::inkling2 {
 
 class MoeDispatcher {
 public:
@@ -605,4 +608,4 @@ private:
     int             v015_combine_ov_   = -1; // -1=auto, 0=legacy, 1=v015 96T coalesced
 };
 
-} // namespace dynamo
+} // namespace dynamo::inkling2

@@ -6,7 +6,7 @@
 
 #import <Foundation/Foundation.h>
 
-#include "../src/kernels/attn_dispatch.hpp"
+#include "../../src/models/inkling2/kernels/attn_dispatch.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/kernels.hpp"
 #include "dynamo/kv_cache.hpp"
@@ -30,6 +30,7 @@
 namespace {
 
 using namespace dynamo;
+using namespace dynamo::inkling2;
 
 
 // ============================================================================
