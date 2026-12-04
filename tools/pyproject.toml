@@ -1,0 +1,16 @@
+[project]
+name = "dynamo-tools"
+version = "0.7.0"
+description = "Offline weight packing, quantization, calibration, and golden verification toolkit for inkling-2-mini-dynamo"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2.0",
+  "safetensors>=0.4.5",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.32.4"]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

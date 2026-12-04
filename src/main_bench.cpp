@@ -1,0 +1,1315 @@
+// src/main_bench.cpp — `dynamo-bench` CLI for info, speed sweeps, paired ABBA A/Bs,
+// KL21 golden logit dumps, SSD prefix cache microbenchmarks & G0 smoke verification.
+
+#include "dynamo/engine.hpp"
+#include "dynamo/format.hpp"
+#include "dynamo/types.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+const char* weight_tier_name(uint8_t t) {
+    switch (static_cast<dynamo::WeightTier>(t)) {
+        case dynamo::WeightTier::Native: return "native";
+        case dynamo::WeightTier::P12: return "p12";
+        case dynamo::WeightTier::FP8Attn: return "fp8_attn";
+        case dynamo::WeightTier::Turbo: return "turbo";
+        case dynamo::WeightTier::EXL3: return "exl3";
+    }
+    return "unknown";
+}
+
+const char* draft_tier_name(uint8_t t) {
+    switch (static_cast<dynamo::DraftWeightTier>(t)) {
+        case dynamo::DraftWeightTier::BF16: return "bf16";
+        case dynamo::DraftWeightTier::FP8: return "fp8";
+        case dynamo::DraftWeightTier::NVFP4_Sidecar: return "nvfp4_sidecar";
+    }
+    return "unknown";
+}
+
+dynamo::KVDtype parse_kv_dtype(const std::string& s) {
+    if (s == "bf16") return dynamo::KVDtype::BF16;
+    if (s == "q8" || s == "q8_b32") return dynamo::KVDtype::Q8_B32;
+    if (s == "wht_q8" || s == "wht-q8" || s == "wht_kq8b16_vq8b32") return dynamo::KVDtype::WHT_KQ8B16_VQ8B32;
+    if (s == "wht_q4" || s == "wht-q4" || s == "wht_q8_q4" || s == "wht-q8-q4" ||
+        s == "wht128" || s == "wht-128" || s == "wht_kq8b16_vq4b32") {
+        return dynamo::KVDtype::WHT_KQ8B16_VQ4B32;
+    }
+    throw std::invalid_argument("Unknown --kv-dtype: " + s);
+}
+
+dynamo::SpecMode parse_spec_mode(const std::string& s,
+                                 bool* out_is_dflash = nullptr,
+                                 int* out_dflash_tree = nullptr) {
+    if (out_is_dflash) *out_is_dflash = false;
+    if (s == "off" || s == "none") return dynamo::SpecMode::Off;
+    if (s == "suffix" || s == "suffix-only") return dynamo::SpecMode::SuffixOnly;
+    if (s == "dspark") return dynamo::SpecMode::DSpark;
+    if (s == "cascade") return dynamo::SpecMode::Cascade;
+    if (s == "dflash" || s == "dflash2" || s == "dflash-cascade") {
+        if (out_is_dflash) *out_is_dflash = true;
+        return dynamo::SpecMode::Cascade;
+    }
+    if (s == "dflash-tree" || s == "dflash2-tree" || s == "tree") {
+        if (out_is_dflash) *out_is_dflash = true;
+        if (out_dflash_tree) *out_dflash_tree = 1;
+        return dynamo::SpecMode::Cascade;
+    }
+    if (s == "dflash-chain" || s == "dflash2-chain") {
+        if (out_is_dflash) *out_is_dflash = true;
+        if (out_dflash_tree) *out_dflash_tree = 0;
+        return dynamo::SpecMode::Cascade;
+    }
+    throw std::invalid_argument("Unknown --spec: " + s);
+}
+
+dynamo::DraftWeightTier parse_draft_tier(const std::string& s) {
+    if (s == "bf16") return dynamo::DraftWeightTier::BF16;
+    if (s == "fp8") return dynamo::DraftWeightTier::FP8;
+    if (s == "nvfp4_sidecar") return dynamo::DraftWeightTier::NVFP4_Sidecar;
+    throw std::invalid_argument("Unknown --draft-tier: " + s);
+}
+
+std::vector<uint32_t> parse_u32_list(const std::string& csv) {
+    std::vector<uint32_t> out;
+    std::stringstream ss(csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            out.push_back(static_cast<uint32_t>(std::stoul(item)));
+        }
+    }
+    return out;
+}
+
+std::vector<int32_t> parse_i32_list(const std::string& csv) {
+    std::vector<int32_t> out;
+    std::stringstream ss(csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            out.push_back(static_cast<int32_t>(std::stol(item)));
+        }
+    }
+    return out;
+}
+
+std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed) {
+    std::vector<int32_t> ids;
+    ids.reserve(n_tokens);
+    ids.push_back(dynamo::kTokMsgUser);
+    ids.push_back(dynamo::kTokContentText);
+    uint64_t x = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    for (uint32_t i = 2; i < n_tokens; ++i) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int32_t tok = static_cast<int32_t>(100 + ((x >> 32) % 50000ULL));
+        ids.push_back(tok);
+    }
+    return ids;
+}
+
+// Minimal pure-C++20 `.safetensors` reader extracting `ids_0`, `ids_1`, ... (I32) from golden bundles.
+std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("Failed to open golden safetensors: " + path);
+    }
+    uint64_t hlen = 0;
+    in.read(reinterpret_cast<char*>(&hlen), sizeof(hlen));
+    if (!in || hlen == 0 || hlen > (64ULL << 20)) {
+        throw std::runtime_error("Invalid safetensors header length in " + path);
+    }
+    std::string hdr(static_cast<size_t>(hlen), '\0');
+    in.read(hdr.data(), static_cast<std::streamsize>(hlen));
+    if (!in) {
+        throw std::runtime_error("Truncated safetensors header in " + path);
+    }
+    const uint64_t base = sizeof(hlen) + hlen;
+
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint32_t idx = 0;; ++idx) {
+        const std::string key = "\"ids_" + std::to_string(idx) + "\"";
+        const size_t kpos = hdr.find(key);
+        if (kpos == std::string::npos) {
+            break;
+        }
+        const size_t opos = hdr.find("\"data_offsets\"", kpos);
+        const size_t br_open = hdr.find('[', opos);
+        const size_t comma = hdr.find(',', br_open);
+        const size_t br_close = hdr.find(']', comma);
+        if (opos == std::string::npos || br_open == std::string::npos ||
+            comma == std::string::npos || br_close == std::string::npos) {
+            throw std::runtime_error("Malformed data_offsets for " + key);
+        }
+        const uint64_t a = std::stoull(hdr.substr(br_open + 1, comma - br_open - 1));
+        const uint64_t b = std::stoull(hdr.substr(comma + 1, br_close - comma - 1));
+        const size_t count = static_cast<size_t>((b - a) / sizeof(int32_t));
+        std::vector<int32_t> ids(count);
+        in.seekg(static_cast<std::streamoff>(base + a));
+        in.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(b - a));
+        if (!in) {
+            throw std::runtime_error("Truncated tensor payload for " + key);
+        }
+        prompts.push_back(std::move(ids));
+    }
+    if (prompts.empty()) {
+        throw std::runtime_error("No ids_0.. tensors found in " + path);
+    }
+    return prompts;
+}
+
+struct RunOutcome {
+    dynamo::RequestMetrics metrics{};
+    double ttft_ms = 0.0;
+    double total_ms = 0.0;
+    double prefill_tok_s = 0.0;
+    double decode_tok_s = 0.0;
+    uint32_t generated_tokens = 0;
+    std::vector<int32_t> token_ids;
+    dynamo::FinishReason finish = dynamo::FinishReason::None;
+    std::string error;
+};
+
+struct SpecTelemetry {
+    uint32_t spec_proposed = 0;
+    uint32_t spec_accepted = 0;
+    uint32_t spec_steps = 0;
+    double avg_draft_k = 0.0;
+    double avg_accept = 0.0;
+    double effective_tok_per_step = 1.0;
+};
+
+SpecTelemetry compute_spec_telemetry(uint32_t proposed, uint32_t accepted, uint32_t steps) {
+    SpecTelemetry st;
+    st.spec_proposed = proposed;
+    st.spec_accepted = accepted;
+    st.spec_steps = steps;
+    if (steps > 0) {
+        st.avg_draft_k = static_cast<double>(proposed) / static_cast<double>(steps);
+        st.avg_accept = static_cast<double>(accepted) / static_cast<double>(steps);
+        st.effective_tok_per_step =
+            static_cast<double>(accepted + steps) / static_cast<double>(steps);
+    }
+    return st;
+}
+
+RunOutcome run_sync_request(dynamo::Engine& engine,
+                            uint64_t req_id,
+                            std::vector<int32_t> prompt_tokens,
+                            const dynamo::SamplingParams& sampling) {
+    dynamo::GenerationRequest req;
+    req.request_id = req_id;
+    req.prompt_tokens = std::move(prompt_tokens);
+    req.sampling = sampling;
+    req.stream = true;
+
+    std::promise<RunOutcome> done_promise;
+    auto done_future = done_promise.get_future();
+
+    const auto t_start = Clock::now();
+    std::atomic<bool> saw_first{false};
+    auto ttft_ms = std::make_shared<std::atomic<double>>(0.0);
+    auto gen_cnt = std::make_shared<std::atomic<uint32_t>>(0);
+    auto completed = std::make_shared<std::atomic<bool>>(false);
+    auto tok_mu = std::make_shared<std::mutex>();
+    auto collected_tokens = std::make_shared<std::vector<int32_t>>();
+
+    const dynamo::Status st = engine.submit(
+        std::move(req),
+        [&, t_start, ttft_ms, gen_cnt, completed, tok_mu, collected_tokens](
+            const dynamo::TokenStreamEvent& ev) {
+            if (!ev.token_ids.empty()) {
+                bool expected = false;
+                if (saw_first.compare_exchange_strong(expected, true)) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                    ttft_ms->store(ms);
+                }
+                gen_cnt->fetch_add(static_cast<uint32_t>(ev.token_ids.size()));
+                std::lock_guard<std::mutex> lk(*tok_mu);
+                collected_tokens->insert(collected_tokens->end(), ev.token_ids.begin(), ev.token_ids.end());
+            }
+            if (ev.finish_reason != dynamo::FinishReason::None) {
+                bool was_done = completed->exchange(true);
+                if (!was_done) {
+                    RunOutcome out;
+                    out.metrics = ev.metrics;
+                    out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                    out.ttft_ms = saw_first.load() ? ttft_ms->load() : out.total_ms;
+                    out.generated_tokens = std::max(ev.metrics.completion_tokens, gen_cnt->load());
+                    {
+                        std::lock_guard<std::mutex> lk(*tok_mu);
+                        out.token_ids = *collected_tokens;
+                    }
+                    const double p_ms = (ev.metrics.prompt_ms > 0.0) ? ev.metrics.prompt_ms : out.ttft_ms;
+                    const double d_ms = (ev.metrics.decode_ms > 0.0)
+                                            ? ev.metrics.decode_ms
+                                            : std::max(0.0, out.total_ms - out.ttft_ms);
+                    const uint32_t new_prompt =
+                        (ev.metrics.prompt_tokens > ev.metrics.cached_tokens)
+                            ? (ev.metrics.prompt_tokens - ev.metrics.cached_tokens)
+                            : static_cast<uint32_t>(0);
+                    out.prefill_tok_s = (p_ms > 0.0 && new_prompt > 0) ? (1000.0 * new_prompt / p_ms) : 0.0;
+                    out.decode_tok_s = (d_ms > 0.0 && out.generated_tokens > 1)
+                                           ? (1000.0 * static_cast<double>(out.generated_tokens - 1) / d_ms)
+                                           : (out.total_ms > 0.0 && out.generated_tokens > 0
+                                                  ? 1000.0 * out.generated_tokens / out.total_ms
+                                                  : 0.0);
+                    out.finish = ev.finish_reason;
+                    out.error = ev.error_message;
+                    done_promise.set_value(std::move(out));
+                }
+            }
+        });
+
+    if (!st.ok()) {
+        RunOutcome fail;
+        fail.finish = dynamo::FinishReason::Error;
+        fail.error = st.message;
+        return fail;
+    }
+    return done_future.get();
+}
+
+int run_info_mode(const std::string& model_path) {
+    if (!std::filesystem::exists(model_path)) {
+        std::cerr << "Model file not found: " << model_path << "\n";
+        return 2;
+    }
+    const uint64_t fsize = std::filesystem::file_size(model_path);
+    std::ifstream in(model_path, std::ios::binary);
+    if (!in) {
+        std::cerr << "Cannot open " << model_path << "\n";
+        return 2;
+    }
+    dynamo::DynamoHeader hdr{};
+    in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!in || !dynamo::validate_dynamo_header(hdr)) {
+        std::cerr << "Invalid .dynamo header in " << model_path << "\n";
+        return 3;
+    }
+    if (hdr.total_file_bytes != fsize) {
+        std::cerr << "Size mismatch: header=" << hdr.total_file_bytes << " actual=" << fsize << "\n";
+        return 3;
+    }
+
+    std::vector<dynamo::DynamoTensorDesc> descs(hdr.num_tensors);
+    in.seekg(static_cast<std::streamoff>(hdr.table_offset));
+    in.read(reinterpret_cast<char*>(descs.data()),
+            static_cast<std::streamsize>(hdr.num_tensors * sizeof(dynamo::DynamoTensorDesc)));
+    if (!in) {
+        std::cerr << "Failed reading tensor descriptor table\n";
+        return 3;
+    }
+
+    uint64_t aligned_ok = 0;
+    for (const auto& d : descs) {
+        if ((d.data_offset % dynamo::kDynamoTensorAlign) != 0 ||
+            (hdr.data_offset + d.data_offset + d.byte_length > fsize)) {
+            std::cerr << "Invalid tensor offset/bounds: " << d.name << "\n";
+            return 3;
+        }
+        if (d.aux_bytes > 0 && ((d.aux_offset % dynamo::kDynamoTensorAlign) != 0 ||
+                                (hdr.data_offset + d.aux_offset + d.aux_bytes > fsize))) {
+            std::cerr << "Invalid aux offset/bounds: " << d.name << "\n";
+            return 3;
+        }
+        ++aligned_ok;
+    }
+
+    const uint32_t h_d = hdr.dims.hidden_size;
+    const uint32_t h_l = hdr.dims.num_layers;
+    const uint32_t h_p = hdr.dims.num_passes;
+    const uint32_t h_e = hdr.dims.num_experts;
+    const uint32_t h_k = hdr.dims.top_k_experts;
+    const uint32_t h_v = hdr.dims.vocab_size_real;
+    std::cout << "DYNAMO INFO PASS\n"
+              << "  file:         " << model_path << " (" << (static_cast<double>(fsize) / 1e9) << " GB)\n"
+              << "  weight_tier:  " << weight_tier_name(hdr.weight_tier) << "\n"
+              << "  draft_tier:   " << draft_tier_name(hdr.draft_tier) << "\n"
+              << "  tensors:      " << aligned_ok << " / " << hdr.num_tensors << " aligned\n"
+              << "  flags:        0x" << std::hex << hdr.flags << std::dec
+              << " [head_screen=" << ((hdr.flags & dynamo::kFlagHasHeadScreen) ? 1 : 0)
+              << " dspark=" << ((hdr.flags & dynamo::kFlagHasDSpark) ? 1 : 0)
+              << " folded_markov=" << ((hdr.flags & dynamo::kFlagHasFoldedMarkov) ? 1 : 0)
+              << " lag_major_sconv=" << ((hdr.flags & dynamo::kFlagLagMajorSConv) ? 1 : 0) << "]\n"
+              << "  dims:         D=" << h_d << " L=" << h_l
+              << " passes=" << h_p << " experts=" << h_e
+              << " topk=" << h_k << " vocab=" << h_v << "\n";
+    return 0;
+}
+
+struct BenchCli {
+    std::string mode = "speed";
+    dynamo::EngineConfig engine_cfg{};
+    bool dflash_requested = false;
+    std::string dflash_model;
+    uint32_t dflash_k = 0;
+    std::string dflash_prec;
+    int dflash_tree = -1; // -1 = auto/env, 0 = chain, 1 = tree
+    std::vector<uint32_t> sizes = {128, 1024, 4096, 16384};
+    bool sizes_explicit = false;
+    std::vector<uint32_t> concurrency = {1};
+    uint32_t gen_tokens = 128;
+    uint32_t reps = 3;
+    bool abba = false;
+    uint32_t cycles = 6;
+    uint32_t abba_prompt_tokens = 512;
+    bool arm_a_spec = false;
+    bool arm_b_spec = true;
+    bool arm_a_screen = true;
+    bool arm_b_screen = true;
+    float arm_a_cut = 0.50f;
+    float arm_b_cut = 0.50f;
+    float temperature = 0.0f;
+    uint64_t seed = 42;
+    std::string golden_path;
+    std::string prompt_ids_csv;
+    uint32_t top_k = 20;
+    std::string json_out;
+};
+
+void print_usage() {
+    std::cout << "Usage: dynamo-bench --model <path.dynamo> [options]\n"
+              << "  --mode info|speed|golden-dump|ssd-bench|g0   (default: speed)\n"
+              << "  --tokenizer-dir <dir>  --metallib <path>  --ssd-cache-dir <dir>\n"
+              << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade\n"
+              << "  --draft-tier bf16|fp8|nvfp4_sidecar  --cut <f>  --no-adaptive-cut\n"
+              << "  --sizes 128,1024,4096,16384  --concurrency 1,4,16  --gen 128  --reps 3  --temp 0.0  --seed 42\n"
+              << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1 --arm-b-spec 0|1\n"
+              << "  --arm-a-screen 0|1 --arm-b-screen 0|1 --arm-a-cut <f> --arm-b-cut <f>\n"
+              << "  --golden <top20.safetensors> --prompt-ids 1,2,3 --top-k 20\n"
+              << "  --int8-qk  --no-macro-fused  --strict-rows-exact  --json-out <file.json>\n";
+}
+
+bool parse_bool_arg(const std::string& v) {
+    return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+BenchCli parse_cli(int argc, char** argv) {
+    BenchCli c;
+    auto need = [&](int& i, const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            throw std::invalid_argument(std::string("Missing value for ") + flag);
+        }
+        return argv[++i];
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            print_usage();
+            std::exit(0);
+        } else if (a == "--model") {
+            c.engine_cfg.model_path = need(i, "--model");
+        } else if (a == "--mode") {
+            c.mode = need(i, "--mode");
+        } else if (a == "--tokenizer-dir") {
+            c.engine_cfg.tokenizer_dir = need(i, "--tokenizer-dir");
+        } else if (a == "--metallib") {
+            c.engine_cfg.metallib_path = need(i, "--metallib");
+        } else if (a == "--ssd-cache-dir") {
+            c.engine_cfg.ssd_cache_dir = need(i, "--ssd-cache-dir");
+        } else if (a == "--ssd-cache-gb") {
+            c.engine_cfg.ssd_cache_max_bytes = static_cast<uint64_t>(std::stod(need(i, "--ssd-cache-gb")) * (1ULL << 30));
+        } else if (a == "--kv-dtype") {
+            c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
+        } else if (a == "--spec") {
+            bool is_df = false;
+            c.engine_cfg.spec.mode = parse_spec_mode(need(i, "--spec"), &is_df, &c.dflash_tree);
+            c.dflash_requested = is_df;
+        } else if (a == "--dflash-tree") {
+            std::string tval = "1";
+            if (i + 1 < argc) {
+                const std::string peek = argv[i + 1];
+                if (peek == "0" || peek == "1" || peek == "true" || peek == "false" ||
+                    peek == "on" || peek == "off" || peek == "yes" || peek == "no") {
+                    tval = argv[++i];
+                }
+            }
+            c.dflash_tree = parse_bool_arg(tval) ? 1 : 0;
+            if (c.dflash_tree == 1) {
+                c.dflash_requested = true;
+                if (c.engine_cfg.spec.mode == dynamo::SpecMode::Off) {
+                    c.engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
+                }
+            }
+        } else if (a == "--no-dflash-tree") {
+            c.dflash_tree = 0;
+        } else if (a == "--dflash-model") {
+            c.dflash_model = need(i, "--dflash-model");
+            c.dflash_requested = true;
+            if (c.engine_cfg.spec.mode == dynamo::SpecMode::Off) {
+                c.engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
+            }
+        } else if (a == "--dflash-k") {
+            c.dflash_k = static_cast<uint32_t>(std::stoul(need(i, "--dflash-k")));
+            if (c.dflash_k == 0 || c.dflash_k > 16u) {
+                throw std::invalid_argument("--dflash-k must be in 1..16");
+            }
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(c.dflash_k, dynamo::kDsparkMaxDraft);
+        } else if (a == "--dflash-prec") {
+            c.dflash_prec = need(i, "--dflash-prec");
+            if (c.dflash_prec != "bf16" && c.dflash_prec != "int8" &&
+                c.dflash_prec != "mixed" && c.dflash_prec != "mixed32" &&
+                c.dflash_prec != "int4" && c.dflash_prec != "int4_g64" &&
+                c.dflash_prec != "int4_g32" && c.dflash_prec != "int4_g32_kp8" &&
+                c.dflash_prec != "int4_perrow" && c.dflash_prec != "nvfp4" &&
+                c.dflash_prec != "nvfp4_g16") {
+                throw std::invalid_argument(
+                    "--dflash-prec must be bf16|int8|mixed|mixed32|int4|int4_g64|int4_g32|int4_g32_kp8|int4_perrow|nvfp4|nvfp4_g16");
+            }
+        } else if (a == "--draft-tier") {
+            c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
+        } else if (a == "--spec-k") {
+            uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, "--spec-k")));
+            c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, dynamo::kDsparkMaxDraft);
+            if (c.dflash_k == 0) c.dflash_k = sk;
+        } else if (a == "--cut") {
+            c.engine_cfg.spec.fixed_cut = std::stof(need(i, "--cut"));
+        } else if (a == "--no-adaptive-cut") {
+            c.engine_cfg.spec.adaptive_cut = false;
+        } else if (a == "--per-step-tau") {
+            c.engine_cfg.spec.per_step_tau = std::stof(need(i, "--per-step-tau"));
+        } else if (a == "--prefill-chunk") {
+            c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
+        } else if (a == "--busy-chunk") {
+            c.engine_cfg.busy_chunk = static_cast<uint32_t>(std::stoul(need(i, "--busy-chunk")));
+        } else if (a == "--max-model-len") {
+            c.engine_cfg.max_model_len = static_cast<uint32_t>(std::stoul(need(i, "--max-model-len")));
+        } else if (a == "--max-num-seqs") {
+            c.engine_cfg.max_num_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-num-seqs")));
+        } else if (a == "--int8-qk") {
+            c.engine_cfg.enable_int8_qk_prefill = true;
+        } else if (a == "--no-macro-fused") {
+            c.engine_cfg.enable_macro_fused = false;
+        } else if (a == "--strict-rows-exact") {
+            c.engine_cfg.strict_rows_exact = true;
+        } else if (a == "--no-wire") {
+            c.engine_cfg.wire_weights_on_start = false;
+        } else if (a == "--no-prefix-cache") {
+            c.engine_cfg.enable_prefix_cache = false;
+        } else if (a == "--no-head-screen") {
+            c.engine_cfg.spec.enable_head_screen = false;
+        } else if (a == "--sizes") {
+            c.sizes = parse_u32_list(need(i, "--sizes"));
+            c.sizes_explicit = true;
+        } else if (a == "--concurrency") {
+            c.concurrency = parse_u32_list(need(i, "--concurrency"));
+            if (c.concurrency.empty()) {
+                c.concurrency = {1};
+            }
+        } else if (a == "--gen") {
+            c.gen_tokens = static_cast<uint32_t>(std::stoul(need(i, "--gen")));
+        } else if (a == "--reps") {
+            c.reps = static_cast<uint32_t>(std::stoul(need(i, "--reps")));
+        } else if (a == "--temp") {
+            c.temperature = std::stof(need(i, "--temp"));
+        } else if (a == "--seed") {
+            c.seed = std::stoull(need(i, "--seed"));
+        } else if (a == "--abba") {
+            c.abba = true;
+        } else if (a == "--cycles") {
+            c.cycles = static_cast<uint32_t>(std::stoul(need(i, "--cycles")));
+        } else if (a == "--abba-prompt") {
+            c.abba_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--abba-prompt")));
+        } else if (a == "--arm-a-spec") {
+            c.arm_a_spec = parse_bool_arg(need(i, "--arm-a-spec"));
+        } else if (a == "--arm-b-spec") {
+            c.arm_b_spec = parse_bool_arg(need(i, "--arm-b-spec"));
+        } else if (a == "--arm-a-screen") {
+            c.arm_a_screen = parse_bool_arg(need(i, "--arm-a-screen"));
+        } else if (a == "--arm-b-screen") {
+            c.arm_b_screen = parse_bool_arg(need(i, "--arm-b-screen"));
+        } else if (a == "--arm-a-cut") {
+            c.arm_a_cut = std::stof(need(i, "--arm-a-cut"));
+        } else if (a == "--arm-b-cut") {
+            c.arm_b_cut = std::stof(need(i, "--arm-b-cut"));
+        } else if (a == "--golden") {
+            c.golden_path = need(i, "--golden");
+        } else if (a == "--prompt-ids") {
+            c.prompt_ids_csv = need(i, "--prompt-ids");
+        } else if (a == "--top-k") {
+            c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
+        } else if (a == "--json-out") {
+            c.json_out = need(i, "--json-out");
+        } else {
+            throw std::invalid_argument("Unknown flag: " + a);
+        }
+    }
+    if (c.engine_cfg.model_path.empty()) {
+        throw std::invalid_argument("--model is required");
+    }
+    if (c.dflash_requested) {
+        ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
+        if (c.dflash_model.empty()) {
+            const char* existing_dir = std::getenv("DYNAMO_DFLASH_DIR");
+            if (existing_dir && existing_dir[0] != '\0') {
+                c.dflash_model = existing_dir;
+            } else {
+                const std::filesystem::path model_parent =
+                    std::filesystem::path(c.engine_cfg.model_path).parent_path();
+                const std::filesystem::path sibling_prequant = model_parent / "dflash2-prequant";
+                const char* kPrequantDirs[] = {
+                    "weights/dflash2-prequant",
+                    ".worktrees/weights/dflash2-prequant",
+                };
+                if (!model_parent.empty() &&
+                    std::filesystem::exists(sibling_prequant / "model.safetensors") &&
+                    std::filesystem::exists(sibling_prequant / "config.json")) {
+                    c.dflash_model = sibling_prequant.string();
+                } else {
+                    for (const char* pq : kPrequantDirs) {
+                        std::filesystem::path p(pq);
+                        if (std::filesystem::exists(p / "model.safetensors") &&
+                            std::filesystem::exists(p / "config.json")) {
+                            c.dflash_model = p.string();
+                            break;
+                        }
+                    }
+                }
+                if (c.dflash_model.empty()) {
+                    std::filesystem::path hf_hub;
+                    if (const char* hub = std::getenv("HF_HUB_CACHE"); hub && hub[0] != '\0') {
+                        hf_hub = hub;
+                    } else if (const char* hf_home = std::getenv("HF_HOME"); hf_home && hf_home[0] != '\0') {
+                        hf_hub = std::filesystem::path(hf_home) / "hub";
+                    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+                        hf_hub = std::filesystem::path(home) / ".cache" / "huggingface" / "hub";
+                    }
+                    const std::filesystem::path default_df = hf_hub / "models--incoai--Inkling-2-Mini-DFlash2";
+                    if (!hf_hub.empty() && std::filesystem::exists(default_df)) {
+                        c.dflash_model = default_df.string();
+                    }
+                }
+            }
+        }
+        if (!c.dflash_model.empty()) {
+            ::setenv("DYNAMO_DFLASH_DIR", c.dflash_model.c_str(), 1);
+        }
+        if (c.dflash_k > 0) {
+            std::string ks = std::to_string(c.dflash_k);
+            ::setenv("DYNAMO_DFLASH_K", ks.c_str(), 1);
+        }
+        if (!c.dflash_prec.empty()) {
+            ::setenv("DYNAMO_DFLASH_PREC", c.dflash_prec.c_str(), 1);
+        }
+        if (c.dflash_tree == 1) {
+            ::setenv("DYNAMO_DFLASH_TREE", "1", 1);
+        } else if (c.dflash_tree == 0) {
+            ::setenv("DYNAMO_DFLASH_TREE", "0", 1);
+        }
+    } else {
+        ::unsetenv("DYNAMO_DFLASH_MODE");
+        if (c.dflash_tree == 0) {
+            ::setenv("DYNAMO_DFLASH_TREE", "0", 1);
+        }
+    }
+    uint32_t max_conc = 1u;
+    for (uint32_t conc : c.concurrency) {
+        if (conc > c.engine_cfg.max_num_seqs) {
+            c.engine_cfg.max_num_seqs = conc;
+        }
+        max_conc = std::max(max_conc, conc);
+    }
+    if (c.mode == "ssd-bench") {
+        if (!c.sizes_explicit) {
+            c.sizes = {16384};
+        }
+        if (c.engine_cfg.ssd_cache_dir.empty()) {
+            c.engine_cfg.ssd_cache_dir = ".worktrees/ssd-bench-cache";
+        }
+    }
+    uint32_t max_sz = 0u;
+    for (uint32_t sz : c.sizes) {
+        max_sz = std::max(max_sz, sz);
+    }
+    if (max_sz > 0u) {
+        const uint32_t needed_ctx = ((max_sz + c.gen_tokens + 255u) / 256u) * 256u + 256u;
+        if (needed_ctx > c.engine_cfg.max_model_len) {
+            c.engine_cfg.max_model_len = needed_ctx;
+        }
+        const uint32_t page_toks = std::max<uint32_t>(64u, c.engine_cfg.kv_page_tokens);
+        const uint64_t pages_per_seq = (static_cast<uint64_t>(needed_ctx) + page_toks - 1ULL) / page_toks;
+        const uint64_t min_pages = pages_per_seq * static_cast<uint64_t>(max_conc) + 16ULL;
+        const uint64_t approx_page_bytes = static_cast<uint64_t>(page_toks) * 32768ULL; // 8 MiB at 256 toks BF16
+        const uint64_t min_ram_bytes = min_pages * approx_page_bytes;
+        if (c.engine_cfg.ram_cache_max_bytes < min_ram_bytes) {
+            c.engine_cfg.ram_cache_max_bytes = min_ram_bytes;
+        }
+    }
+    return c;
+}
+
+void write_json_file(const std::string& path, const std::string& body) {
+    if (path.empty()) return;
+    std::filesystem::path p(path);
+    if (p.has_parent_path()) {
+        std::filesystem::create_directories(p.parent_path());
+    }
+    std::ofstream out(p);
+    if (!out) {
+        throw std::runtime_error("Cannot open output JSON path: " + path);
+    }
+    out << body;
+}
+
+int run_speed_abba(dynamo::Engine& engine, const BenchCli& cli) {
+    dynamo::SamplingParams sp;
+    sp.temperature = cli.temperature;
+    sp.seed = cli.seed;
+    sp.has_seed = true;
+    sp.max_tokens = cli.gen_tokens;
+    sp.min_tokens = cli.gen_tokens;
+    sp.ignore_eos = true;
+
+    std::ostringstream json;
+    json << "{\n  \"mode\": \"abba\",\n  \"abba_records\": [\n";
+    uint64_t req_id = 1;
+    bool first = true;
+
+    const char arms[4] = {'A', 'B', 'B', 'A'};
+    for (uint32_t cyc = 0; cyc < cli.cycles; ++cyc) {
+        for (uint32_t slot = 0; slot < 4; ++slot) {
+            const char arm = arms[slot];
+            const bool spec_on = (arm == 'A') ? cli.arm_a_spec : cli.arm_b_spec;
+            const bool screen_on = (arm == 'A') ? cli.arm_a_screen : cli.arm_b_screen;
+            const float cut_val = (arm == 'A') ? cli.arm_a_cut : cli.arm_b_cut;
+
+            const dynamo::Status flag_st = engine.set_runtime_ab_flags(spec_on, screen_on, cut_val);
+            if (!flag_st.ok()) {
+                std::cerr << "set_runtime_ab_flags failed: " << flag_st.message << "\n";
+                return 4;
+            }
+            // Fresh token salt per call keeps prefix cache misses uniform across A and B unless tested explicitly.
+            auto prompt = make_synthetic_prompt(cli.abba_prompt_tokens, cli.seed + req_id * 17ULL);
+            const RunOutcome r = run_sync_request(engine, req_id++, std::move(prompt), sp);
+            if (r.finish == dynamo::FinishReason::Error) {
+                std::cerr << "ABBA request failed: " << r.error << "\n";
+                return 5;
+            }
+            const SpecTelemetry st = compute_spec_telemetry(
+                r.metrics.spec_proposed, r.metrics.spec_accepted, r.metrics.spec_steps);
+            std::cout << "cycle=" << cyc << (cyc == 0 ? " (warmup)" : "")
+                      << " arm=" << arm
+                      << " ttft=" << std::fixed << std::setprecision(2) << r.ttft_ms << "ms"
+                      << " prefill=" << std::setprecision(1) << r.prefill_tok_s << "tok/s"
+                      << " decode=" << r.decode_tok_s << "tok/s"
+                      << " spec_proposed=" << st.spec_proposed
+                      << " spec_accepted=" << st.spec_accepted
+                      << " spec_steps=" << st.spec_steps
+                      << " avg_draft_k=" << std::setprecision(2) << st.avg_draft_k
+                      << " avg_accept=" << st.avg_accept
+                      << " effective_tok_per_step=" << st.effective_tok_per_step
+                      << " accept_len=" << st.effective_tok_per_step << "\n";
+
+            if (!first) json << ",\n";
+            first = false;
+            json << "    {\"cycle\":" << cyc
+                 << ",\"arm\":\"" << arm << "\""
+                 << ",\"regime\":\"" << (cyc == 0 ? "burst" : "sustained") << "\""
+                 << ",\"ttft_ms\":" << r.ttft_ms
+                 << ",\"decode_ms\":" << r.metrics.decode_ms
+                 << ",\"prefill_tok_s\":" << r.prefill_tok_s
+                 << ",\"decode_tok_s\":" << r.decode_tok_s
+                 << ",\"generated_tokens\":" << r.generated_tokens
+                 << ",\"spec_proposed\":" << st.spec_proposed
+                 << ",\"spec_accepted\":" << st.spec_accepted
+                 << ",\"spec_steps\":" << st.spec_steps
+                 << ",\"avg_draft_k\":" << st.avg_draft_k
+                 << ",\"avg_accept\":" << st.avg_accept
+                 << ",\"effective_tok_per_step\":" << st.effective_tok_per_step
+                 << ",\"accept_len\":" << st.effective_tok_per_step << "}";
+        }
+    }
+    json << "\n  ]\n}\n";
+    write_json_file(cli.json_out, json.str());
+    return 0;
+}
+
+int run_speed_sweep(dynamo::Engine& engine, const BenchCli& cli) {
+    dynamo::SamplingParams sp;
+    sp.temperature = cli.temperature;
+    sp.seed = cli.seed;
+    sp.has_seed = true;
+    sp.max_tokens = cli.gen_tokens;
+    sp.min_tokens = cli.gen_tokens;
+    sp.ignore_eos = true;
+
+    std::ostringstream json;
+    json << "{\n  \"mode\": \"speed\",\n  \"runs\": [\n";
+    std::ostringstream summary_json;
+    summary_json << "  \"burst_vs_sustained\": [\n";
+    std::ostringstream conc_json;
+    conc_json << "  \"concurrency_runs\": [\n";
+
+    uint64_t req_id = 1;
+    bool first = true;
+    bool first_sum = true;
+    bool first_conc = true;
+
+    const bool run_single =
+        std::find(cli.concurrency.begin(), cli.concurrency.end(), 1u) != cli.concurrency.end();
+
+    if (run_single) {
+        for (const uint32_t sz : cli.sizes) {
+            if (sz >= cli.engine_cfg.max_model_len) continue;
+            double burst_ttft_ms = 0.0;
+            double burst_prefill_tok_s = 0.0;
+            double burst_decode_tok_s = 0.0;
+            double sust_ttft_sum = 0.0;
+            double sust_prefill_sum = 0.0;
+            double sust_decode_sum = 0.0;
+            uint32_t sust_cnt = 0;
+            uint64_t tot_proposed = 0;
+            uint64_t tot_accepted = 0;
+            uint64_t tot_steps = 0;
+
+            // Run 1 warmup + `reps` measured trials; trial 1 captures burst, trials >= 2 track sustained.
+            for (uint32_t rep = 0; rep <= cli.reps; ++rep) {
+                auto prompt = make_synthetic_prompt(sz, cli.seed + req_id * 101ULL);
+                const RunOutcome r = run_sync_request(engine, req_id++, std::move(prompt), sp);
+                if (r.finish == dynamo::FinishReason::Error) {
+                    std::cerr << "Speed request failed (size=" << sz << "): " << r.error << "\n";
+                    return 5;
+                }
+                const bool is_warmup = (rep == 0);
+                const char* regime = (rep <= 1) ? "burst" : "sustained";
+                const SpecTelemetry st = compute_spec_telemetry(
+                    r.metrics.spec_proposed, r.metrics.spec_accepted, r.metrics.spec_steps);
+
+                std::cout << "size=" << sz << " rep=" << rep << (is_warmup ? " (warmup)" : "")
+                          << " [" << regime << "]"
+                          << " ttft=" << std::fixed << std::setprecision(2) << r.ttft_ms << "ms"
+                          << " prefill=" << std::setprecision(1) << r.prefill_tok_s << "tok/s"
+                          << " decode=" << r.decode_tok_s << "tok/s"
+                          << " spec_acc=" << st.spec_accepted << "/" << st.spec_proposed
+                          << " spec_steps=" << st.spec_steps
+                          << " avg_draft_k=" << std::setprecision(2) << st.avg_draft_k
+                          << " avg_accept=" << st.avg_accept
+                          << " effective_tok_per_step=" << st.effective_tok_per_step << "\n";
+
+                if (!is_warmup) {
+                    if (rep == 1) {
+                        burst_ttft_ms = r.ttft_ms;
+                        burst_prefill_tok_s = r.prefill_tok_s;
+                        burst_decode_tok_s = r.decode_tok_s;
+                    } else {
+                        sust_ttft_sum += r.ttft_ms;
+                        sust_prefill_sum += r.prefill_tok_s;
+                        sust_decode_sum += r.decode_tok_s;
+                        ++sust_cnt;
+                    }
+                    tot_proposed += st.spec_proposed;
+                    tot_accepted += st.spec_accepted;
+                    tot_steps += st.spec_steps;
+
+                    if (!first) json << ",\n";
+                    first = false;
+                    json << "    {\"prompt_tokens\":" << sz
+                         << ",\"concurrency\":1"
+                         << ",\"rep\":" << rep
+                         << ",\"regime\":\"" << regime << "\""
+                         << ",\"ttft_ms\":" << r.ttft_ms
+                         << ",\"prefill_tok_s\":" << r.prefill_tok_s
+                         << ",\"decode_tok_s\":" << r.decode_tok_s
+                         << ",\"generated_tokens\":" << r.generated_tokens
+                         << ",\"spec_proposed\":" << st.spec_proposed
+                         << ",\"spec_accepted\":" << st.spec_accepted
+                         << ",\"spec_steps\":" << st.spec_steps
+                         << ",\"avg_draft_k\":" << st.avg_draft_k
+                         << ",\"avg_accept\":" << st.avg_accept
+                         << ",\"effective_tok_per_step\":" << st.effective_tok_per_step << "}";
+                }
+            }
+
+            const double sust_ttft_ms = (sust_cnt > 0) ? (sust_ttft_sum / sust_cnt) : burst_ttft_ms;
+            const double sust_prefill_tok_s =
+                (sust_cnt > 0) ? (sust_prefill_sum / sust_cnt) : burst_prefill_tok_s;
+            const double sust_decode_tok_s =
+                (sust_cnt > 0) ? (sust_decode_sum / sust_cnt) : burst_decode_tok_s;
+            const SpecTelemetry agg_st = compute_spec_telemetry(
+                static_cast<uint32_t>(tot_proposed),
+                static_cast<uint32_t>(tot_accepted),
+                static_cast<uint32_t>(tot_steps));
+
+            std::cout << "SUMMARY size=" << sz
+                      << " burst_ttft=" << std::fixed << std::setprecision(2) << burst_ttft_ms << "ms"
+                      << " sustained_ttft=" << sust_ttft_ms << "ms"
+                      << " burst_prefill=" << std::setprecision(1) << burst_prefill_tok_s << "tok/s"
+                      << " sustained_prefill=" << sust_prefill_tok_s << "tok/s"
+                      << " burst_decode=" << burst_decode_tok_s << "tok/s"
+                      << " sustained_decode=" << sust_decode_tok_s << "tok/s"
+                      << " avg_draft_k=" << std::setprecision(2) << agg_st.avg_draft_k
+                      << " avg_accept=" << agg_st.avg_accept
+                      << " effective_tok_per_step=" << agg_st.effective_tok_per_step << "\n";
+
+            if (!first_sum) summary_json << ",\n";
+            first_sum = false;
+            summary_json << "    {\"prompt_tokens\":" << sz
+                         << ",\"burst_ttft_ms\":" << burst_ttft_ms
+                         << ",\"sustained_ttft_ms\":" << sust_ttft_ms
+                         << ",\"burst_prefill_tok_s\":" << burst_prefill_tok_s
+                         << ",\"sustained_prefill_tok_s\":" << sust_prefill_tok_s
+                         << ",\"burst_decode_tok_s\":" << burst_decode_tok_s
+                         << ",\"sustained_decode_tok_s\":" << sust_decode_tok_s
+                         << ",\"spec_proposed\":" << agg_st.spec_proposed
+                         << ",\"spec_accepted\":" << agg_st.spec_accepted
+                         << ",\"spec_steps\":" << agg_st.spec_steps
+                         << ",\"avg_draft_k\":" << agg_st.avg_draft_k
+                         << ",\"avg_accept\":" << agg_st.avg_accept
+                         << ",\"effective_tok_per_step\":" << agg_st.effective_tok_per_step << "}";
+        }
+    }
+
+    // Concurrent sweeps for c > 1 (e.g., --concurrency 1,4,16).
+    for (const uint32_t conc : cli.concurrency) {
+        if (conc <= 1) continue;
+        for (const uint32_t sz : cli.sizes) {
+            if (sz >= cli.engine_cfg.max_model_len) continue;
+            for (uint32_t rep = 1; rep <= cli.reps; ++rep) {
+                std::vector<std::future<RunOutcome>> futs;
+                futs.reserve(conc);
+                const auto batch_t0 = Clock::now();
+                for (uint32_t s = 0; s < conc; ++s) {
+                    const uint64_t rid = req_id++;
+                    auto prompt = make_synthetic_prompt(sz, cli.seed + rid * 131ULL);
+                    futs.push_back(std::async(std::launch::async, [&engine, rid, prompt = std::move(prompt), sp]() mutable {
+                        return run_sync_request(engine, rid, std::move(prompt), sp);
+                    }));
+                }
+                double sum_ttft_ms = 0.0;
+                double max_ttft_ms = 0.0;
+                double sum_stream_decode_tok_s = 0.0;
+                uint64_t total_gen_tokens = 0;
+                uint64_t total_proposed = 0;
+                uint64_t total_accepted = 0;
+                uint64_t total_steps = 0;
+                for (auto& f : futs) {
+                    const RunOutcome r = f.get();
+                    if (r.finish == dynamo::FinishReason::Error) {
+                        std::cerr << "Concurrent speed request failed (conc=" << conc << " size=" << sz
+                                  << "): " << r.error << "\n";
+                        return 5;
+                    }
+                    sum_ttft_ms += r.ttft_ms;
+                    max_ttft_ms = std::max(max_ttft_ms, r.ttft_ms);
+                    sum_stream_decode_tok_s += r.decode_tok_s;
+                    total_gen_tokens += r.generated_tokens;
+                    total_proposed += r.metrics.spec_proposed;
+                    total_accepted += r.metrics.spec_accepted;
+                    total_steps += r.metrics.spec_steps;
+                }
+                const double wall_ms =
+                    std::chrono::duration<double, std::milli>(Clock::now() - batch_t0).count();
+                const double mean_ttft_ms = sum_ttft_ms / static_cast<double>(conc);
+                const double mean_stream_decode = sum_stream_decode_tok_s / static_cast<double>(conc);
+                const double agg_throughput_tok_s =
+                    (wall_ms > 0.0) ? (1000.0 * static_cast<double>(total_gen_tokens) / wall_ms) : 0.0;
+                const SpecTelemetry cst = compute_spec_telemetry(
+                    static_cast<uint32_t>(total_proposed),
+                    static_cast<uint32_t>(total_accepted),
+                    static_cast<uint32_t>(total_steps));
+
+                std::cout << "concurrency=" << conc << " size=" << sz << " rep=" << rep
+                          << " mean_ttft=" << std::fixed << std::setprecision(2) << mean_ttft_ms << "ms"
+                          << " max_ttft=" << max_ttft_ms << "ms"
+                          << " stream_decode=" << std::setprecision(1) << mean_stream_decode << "tok/s"
+                          << " agg_decode=" << agg_throughput_tok_s << "tok/s"
+                          << " spec_acc=" << cst.spec_accepted << "/" << cst.spec_proposed
+                          << " spec_steps=" << cst.spec_steps
+                          << " avg_draft_k=" << std::setprecision(2) << cst.avg_draft_k
+                          << " avg_accept=" << cst.avg_accept
+                          << " effective_tok_per_step=" << cst.effective_tok_per_step << "\n";
+
+                if (!first_conc) conc_json << ",\n";
+                first_conc = false;
+                conc_json << "    {\"concurrency\":" << conc
+                          << ",\"prompt_tokens\":" << sz
+                          << ",\"rep\":" << rep
+                          << ",\"wall_ms\":" << wall_ms
+                          << ",\"mean_ttft_ms\":" << mean_ttft_ms
+                          << ",\"max_ttft_ms\":" << max_ttft_ms
+                          << ",\"mean_stream_decode_tok_s\":" << mean_stream_decode
+                          << ",\"agg_decode_tok_s\":" << agg_throughput_tok_s
+                          << ",\"total_generated_tokens\":" << total_gen_tokens
+                          << ",\"spec_proposed\":" << cst.spec_proposed
+                          << ",\"spec_accepted\":" << cst.spec_accepted
+                          << ",\"spec_steps\":" << cst.spec_steps
+                          << ",\"avg_draft_k\":" << cst.avg_draft_k
+                          << ",\"avg_accept\":" << cst.avg_accept
+                          << ",\"effective_tok_per_step\":" << cst.effective_tok_per_step << "}";
+            }
+        }
+    }
+
+    summary_json << "\n  ]";
+    conc_json << "\n  ]";
+    json << "\n  ],\n" << summary_json.str() << ",\n" << conc_json.str() << "\n}\n";
+    write_json_file(cli.json_out, json.str());
+    return 0;
+}
+
+int run_golden_dump(dynamo::Engine& engine, const BenchCli& cli) {
+    std::vector<std::vector<int32_t>> prompts;
+    if (!cli.golden_path.empty()) {
+        prompts = read_golden_prompt_ids(cli.golden_path);
+    } else if (!cli.prompt_ids_csv.empty()) {
+        prompts.push_back(parse_i32_list(cli.prompt_ids_csv));
+    } else {
+        std::cerr << "Specify --golden <path> or --prompt-ids 1,2,3 for golden-dump\n";
+        return 2;
+    }
+
+    std::ostringstream json;
+    json << "{\n  \"golden\": \"" << json_escape(cli.golden_path) << "\",\n  \"prompts\": [\n";
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        dynamo::PromptLogprobsResult res;
+        const dynamo::Status st = engine.eval_prompt_logprobs(prompts[i], cli.top_k, &res);
+        if (!st.ok()) {
+            std::cerr << "eval_prompt_logprobs failed on prompt " << i << ": " << st.message << "\n";
+            return 5;
+        }
+        std::cout << "prompt_" << i << " tokens=" << res.prompt_token_ids.size()
+                  << " eval_ms=" << std::fixed << std::setprecision(2) << res.eval_ms << "\n";
+
+        if (i > 0) json << ",\n";
+        json << "    {\"name\":\"prompt_" << i << "\",\"row_offset\":1,\"eval_ms\":" << res.eval_ms
+             << ",\"rows\":[\n";
+        for (size_t r = 0; r < res.rows.size(); ++r) {
+            if (r > 0) json << ",\n";
+            if (res.rows[r].empty()) {
+                json << "      null";
+            } else {
+                json << "      {";
+                for (size_t k = 0; k < res.rows[r].size(); ++k) {
+                    if (k > 0) json << ",";
+                    json << "\"" << res.rows[r][k].token_id << "\":" << std::setprecision(7)
+                         << res.rows[r][k].logprob;
+                }
+                json << "}";
+            }
+        }
+        json << "\n    ]}";
+    }
+    json << "\n  ]\n}\n";
+    write_json_file(cli.json_out, json.str());
+    return 0;
+}
+
+int run_ssd_bench(std::unique_ptr<dynamo::Engine>& engine, const BenchCli& cli) {
+    dynamo::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 16;
+    sp.min_tokens = 16;
+    sp.ignore_eos = true;
+
+    const std::vector<uint32_t> bench_sizes =
+        cli.sizes.empty() ? std::vector<uint32_t>{16384u} : cli.sizes;
+
+    std::ostringstream json;
+    json << "{\n  \"mode\": \"ssd-bench\",\n  \"ssd_cache_dir\": \""
+         << json_escape(cli.engine_cfg.ssd_cache_dir) << "\",\n  \"records\": [\n";
+    bool first_rec = true;
+
+    for (size_t idx = 0; idx < bench_sizes.size(); ++idx) {
+        const uint32_t plen = bench_sizes[idx];
+
+        // Start from a clean SSD cache directory and a fresh Engine so Pass (a) is 100% cold (L1 + L2 empty).
+        if (engine) {
+            engine->stop();
+            engine.reset();
+        }
+        if (!cli.engine_cfg.ssd_cache_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(cli.engine_cfg.ssd_cache_dir, ec);
+            std::filesystem::create_directories(cli.engine_cfg.ssd_cache_dir, ec);
+        }
+        {
+            const dynamo::Status c_st = dynamo::Engine::create(cli.engine_cfg, &engine);
+            if (!c_st.ok() || !engine) {
+                std::cerr << "SSD bench Engine::create (cold) failed: " << c_st.message << "\n";
+                return 4;
+            }
+            const dynamo::Status s_st = engine->start();
+            if (!s_st.ok()) {
+                std::cerr << "SSD bench Engine::start (cold) failed: " << s_st.message << "\n";
+                return 4;
+            }
+            // Warm up Metal PSOs and scratch arena via a 2-token logprobs pass (does not touch Radix or SSD cache).
+            dynamo::PromptLogprobsResult warmup_plp;
+            (void)engine->eval_prompt_logprobs({1, 2}, 1, &warmup_plp);
+        }
+
+        auto prompt = make_synthetic_prompt(plen, cli.seed + 99991ULL + idx * 7919ULL);
+
+        // (a) Cold prefill TTFT (empty L1 RAM, empty L2 NVMe SSD).
+        const RunOutcome cold = run_sync_request(*engine, 1, prompt, sp);
+        if (cold.finish == dynamo::FinishReason::Error || cold.token_ids.size() < 2) {
+            std::cerr << "SSD bench cold pass failed: " << cold.error
+                      << " (tokens=" << cold.token_ids.size() << ")\n";
+            return 5;
+        }
+
+        // Form continuation prompt = exact `plen` prefix + greedy first token from cold pass (`plen + 1` tokens).
+        // Under greedy decoding (`temperature = 0`), the first generated token for `warm_prompt` at position
+        // `plen + 1` must bitwise-equal `cold.token_ids[1]`.
+        std::vector<int32_t> warm_prompt = prompt;
+        warm_prompt.push_back(cold.token_ids[0]);
+
+        // (b) L1 RAM warm TTFT (same Engine instance -> hits L1 RAM prefix + ring snapshot).
+        const RunOutcome l1_warm = run_sync_request(*engine, 2, warm_prompt, sp);
+        if (l1_warm.finish == dynamo::FinishReason::Error || l1_warm.token_ids.empty()) {
+            std::cerr << "SSD bench L1 RAM warm pass failed: " << l1_warm.error << "\n";
+            return 5;
+        }
+
+        // (c) L2 NVMe SSD warm TTFT: destroy & recreate a fresh Engine pointing at the same `--ssd-cache-dir`
+        // so L1 RAM is 100% empty and it MUST reload the 256-tok Global Pages (`.ips`) + 174 MiB Leaf Ring
+        // Snapshot (`.idt`) from disk via `F_NOCACHE + F_RDAHEAD=0` `pread`!
+        engine->stop();
+        engine.reset();
+
+        const dynamo::Status c2_st = dynamo::Engine::create(cli.engine_cfg, &engine);
+        if (!c2_st.ok() || !engine) {
+            std::cerr << "SSD bench Engine::create (L2 SSD restart) failed: " << c2_st.message << "\n";
+            return 4;
+        }
+        const dynamo::Status s2_st = engine->start();
+        if (!s2_st.ok()) {
+            std::cerr << "SSD bench Engine::start (L2 SSD restart) failed: " << s2_st.message << "\n";
+            return 4;
+        }
+        {
+            // Warm up Metal PSOs and scratch arena on the fresh Engine without touching Radix/L1 prefix cache.
+            dynamo::PromptLogprobsResult warmup_plp;
+            (void)engine->eval_prompt_logprobs({1, 2}, 1, &warmup_plp);
+        }
+
+        const RunOutcome l2_warm = run_sync_request(*engine, 1, warm_prompt, sp);
+        if (l2_warm.finish == dynamo::FinishReason::Error || l2_warm.token_ids.empty()) {
+            std::cerr << "SSD bench L2 NVMe SSD warm pass failed: " << l2_warm.error << "\n";
+            return 5;
+        }
+
+        const auto snap = engine->metrics_snapshot();
+        const double gb_s = (l2_warm.metrics.ssd_load_ms > 0.0 && l2_warm.metrics.ssd_read_bytes > 0)
+                                ? (static_cast<double>(l2_warm.metrics.ssd_read_bytes) / 1e9) /
+                                      (l2_warm.metrics.ssd_load_ms / 1e3)
+                                : 0.0;
+
+        const int32_t expected_tok = cold.token_ids[1];
+        const int32_t l1_first_tok = l1_warm.token_ids[0];
+        const int32_t l2_first_tok = l2_warm.token_ids[0];
+        const bool first_tok_match = (expected_tok == l1_first_tok) && (expected_tok == l2_first_tok);
+        const bool full_seq_match = (l1_warm.token_ids == l2_warm.token_ids);
+
+        // (d) Cold prefill baseline with `--ssd-cache-dir ""` to measure async SSD write overhead (< 2%).
+        engine->stop();
+        engine.reset();
+        dynamo::EngineConfig nossd_cfg = cli.engine_cfg;
+        nossd_cfg.ssd_cache_dir.clear();
+        const dynamo::Status c3_st = dynamo::Engine::create(nossd_cfg, &engine);
+        if (!c3_st.ok() || !engine) {
+            std::cerr << "SSD bench Engine::create (no-ssd baseline) failed: " << c3_st.message << "\n";
+            return 4;
+        }
+        const dynamo::Status s3_st = engine->start();
+        if (!s3_st.ok()) {
+            std::cerr << "SSD bench Engine::start (no-ssd baseline) failed: " << s3_st.message << "\n";
+            return 4;
+        }
+        {
+            dynamo::PromptLogprobsResult warmup_plp;
+            (void)engine->eval_prompt_logprobs({1, 2}, 1, &warmup_plp);
+        }
+        const RunOutcome cold_nossd = run_sync_request(*engine, 1, prompt, sp);
+        if (cold_nossd.finish == dynamo::FinishReason::Error || cold_nossd.token_ids.empty()) {
+            std::cerr << "SSD bench cold no-ssd baseline failed: " << cold_nossd.error << "\n";
+            return 5;
+        }
+
+        const double cold_snapshot_ms = std::max(0.0, cold.ttft_ms - cold.metrics.prompt_ms);
+        const double cold_nossd_snapshot_ms = std::max(0.0, cold_nossd.ttft_ms - cold_nossd.metrics.prompt_ms);
+        const double async_ssd_stage_delta_ms = cold_snapshot_ms - cold_nossd_snapshot_ms;
+        const double async_ssd_stage_overhead_pct =
+            (cold.ttft_ms > 0.0) ? (100.0 * std::max(0.0, async_ssd_stage_delta_ms) / cold.ttft_ms) : 0.0;
+        const double cold_vs_nossd_overhead_pct =
+            (cold_nossd.ttft_ms > 0.0) ? (100.0 * (cold.ttft_ms - cold_nossd.ttft_ms) / cold_nossd.ttft_ms) : 0.0;
+
+        std::cout << "SSD BENCH [Tier Summary] tokens=" << plen
+                  << " (a) cold_ttft=" << std::fixed << std::setprecision(2) << cold.ttft_ms << "ms"
+                  << " (cold_nossd_ttft=" << cold_nossd.ttft_ms << "ms"
+                  << ", ssd_overhead=" << std::setprecision(2) << cold_vs_nossd_overhead_pct << "%"
+                  << ", stage_tax=" << std::setprecision(3) << async_ssd_stage_overhead_pct << "%)"
+                  << " (b) l1_ram_warm_ttft=" << std::setprecision(2) << l1_warm.ttft_ms
+                  << "ms (l1_cached=" << l1_warm.metrics.cached_tokens << ")"
+                  << " (c) l2_ssd_warm_ttft=" << l2_warm.ttft_ms
+                  << "ms (l2_cached=" << l2_warm.metrics.cached_tokens << ")\n";
+
+        std::cout << "SSD BENCH tokens=" << plen
+                  << " cold_ttft=" << std::fixed << std::setprecision(2) << cold.ttft_ms << "ms"
+                  << " cold_nossd_ttft=" << cold_nossd.ttft_ms << "ms"
+                  << " cold_ssd_overhead_pct=" << cold_vs_nossd_overhead_pct << "%"
+                  << " async_stage_tax_pct=" << std::setprecision(3) << async_ssd_stage_overhead_pct << "%"
+                  << " l1_warm_ttft=" << std::setprecision(2) << l1_warm.ttft_ms << "ms"
+                  << " warm_ttft=" << l2_warm.ttft_ms << "ms"
+                  << " cached_tokens=" << l2_warm.metrics.cached_tokens
+                  << " ssd_load_ms=" << l2_warm.metrics.ssd_load_ms
+                  << " ssd_bytes=" << l2_warm.metrics.ssd_read_bytes
+                  << " ssd_gb_s=" << gb_s
+                  << " total_ssd_hits=" << snap.ssd_cache_hits_total
+                  << " cold_tok1=" << expected_tok
+                  << " l1_tok0=" << l1_first_tok
+                  << " l2_tok0=" << l2_first_tok
+                  << " greedy_match=" << (first_tok_match ? 1 : 0)
+                  << " seq_match=" << (full_seq_match ? 1 : 0) << "\n";
+
+        if (!first_rec) json << ",\n";
+        first_rec = false;
+        json << "    {\"prompt_tokens\":" << plen
+             << ",\"cold_ttft_ms\":" << cold.ttft_ms
+             << ",\"cold_nossd_ttft_ms\":" << cold_nossd.ttft_ms
+             << ",\"cold_prompt_gpu_ms\":" << cold.metrics.prompt_ms
+             << ",\"cold_snapshot_stage_ms\":" << cold_snapshot_ms
+             << ",\"cold_ssd_overhead_pct\":" << cold_vs_nossd_overhead_pct
+             << ",\"async_ssd_stage_tax_pct\":" << async_ssd_stage_overhead_pct
+             << ",\"l1_ram_warm_ttft_ms\":" << l1_warm.ttft_ms
+             << ",\"l1_cached_tokens\":" << l1_warm.metrics.cached_tokens
+             << ",\"l2_ssd_warm_ttft_ms\":" << l2_warm.ttft_ms
+             << ",\"l2_cached_tokens\":" << l2_warm.metrics.cached_tokens
+             << ",\"ssd_load_ms\":" << l2_warm.metrics.ssd_load_ms
+             << ",\"ssd_bytes\":" << l2_warm.metrics.ssd_read_bytes
+             << ",\"ssd_gb_s\":" << gb_s
+             << ",\"total_ssd_hits\":" << snap.ssd_cache_hits_total
+             << ",\"expected_first_token\":" << expected_tok
+             << ",\"l1_first_token\":" << l1_first_tok
+             << ",\"l2_first_token\":" << l2_first_tok
+             << ",\"greedy_first_token_match\":" << (first_tok_match ? "true" : "false")
+             << ",\"full_sequence_match\":" << (full_seq_match ? "true" : "false") << "}";
+
+        if (l2_warm.metrics.cached_tokens == 0 ||
+            l2_warm.metrics.ssd_read_bytes == 0 ||
+            l2_warm.metrics.ssd_load_ms <= 0.0 ||
+            snap.ssd_cache_hits_total == 0 ||
+            !first_tok_match) {
+            std::cerr << "SSD BENCH VERIFICATION FAILED: cached_tokens=" << l2_warm.metrics.cached_tokens
+                      << " ssd_bytes=" << l2_warm.metrics.ssd_read_bytes
+                      << " ssd_load_ms=" << l2_warm.metrics.ssd_load_ms
+                      << " total_ssd_hits=" << snap.ssd_cache_hits_total
+                      << " first_tok_match=" << (first_tok_match ? 1 : 0) << "\n";
+            return 6;
+        }
+    }
+    json << "\n  ]\n}\n";
+    write_json_file(cli.json_out, json.str());
+    return 0;
+}
+
+int run_g0_smoke(dynamo::Engine& engine) {
+    dynamo::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 16;
+    sp.min_tokens = 1;
+    auto prompt = make_synthetic_prompt(32, 7);
+    const RunOutcome r = run_sync_request(engine, 1, std::move(prompt), sp);
+    if (r.finish == dynamo::FinishReason::Error || r.generated_tokens == 0) {
+        std::cerr << "G0 smoke generation failed: " << r.error << "\n";
+        return 5;
+    }
+    const auto info = engine.server_info();
+    const auto snap = engine.metrics_snapshot();
+    std::cout << "G0 SMOKE PASS model=" << info.model_id
+              << " tier=" << info.weight_tier
+              << " draft=" << info.draft_tier
+              << " gen=" << r.generated_tokens
+              << " decode_tok_s=" << std::fixed << std::setprecision(1) << r.decode_tok_s
+              << " gpu_steps=" << snap.gpu_step_count << "\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        BenchCli cli = parse_cli(argc, argv);
+        if (cli.mode == "info") {
+            return run_info_mode(cli.engine_cfg.model_path);
+        }
+
+        std::unique_ptr<dynamo::Engine> engine;
+        const dynamo::Status c_st = dynamo::Engine::create(cli.engine_cfg, &engine);
+        if (!c_st.ok() || !engine) {
+            std::cerr << "Engine::create failed: " << c_st.message << "\n";
+            return 4;
+        }
+        const dynamo::Status s_st = engine->start();
+        if (!s_st.ok()) {
+            std::cerr << "Engine::start failed: " << s_st.message << "\n";
+            return 4;
+        }
+
+        int rc = 0;
+        if (cli.mode == "speed") {
+            rc = cli.abba ? run_speed_abba(*engine, cli) : run_speed_sweep(*engine, cli);
+        } else if (cli.mode == "golden-dump") {
+            rc = run_golden_dump(*engine, cli);
+        } else if (cli.mode == "ssd-bench") {
+            rc = run_ssd_bench(engine, cli);
+        } else if (cli.mode == "g0") {
+            rc = run_g0_smoke(*engine);
+        } else {
+            std::cerr << "Unknown --mode: " << cli.mode << "\n";
+            rc = 2;
+        }
+        if (engine) {
+            engine->stop();
+        }
+        return rc;
+    } catch (const std::exception& ex) {
+        std::cerr << "dynamo-bench error: " << ex.what() << "\n";
+        return 2;
+    }
+}

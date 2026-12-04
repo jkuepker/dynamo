@@ -1,0 +1,610 @@
+// tests/test_metal_runtime.mm — Comprehensive compile-time & M5 Max GPU verification suite
+// for Module 1 (`dynamo_metal`: MetalDevice, ResidencyManager, MemoryArena, MetalCommandStream).
+
+#import <Foundation/Foundation.h>
+
+#include "dynamo/format.hpp"
+#include "dynamo/metal_ctx.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+#define CHECK_TRUE(cond, msg)                                                                  \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));             \
+            return false;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+#define CHECK_STATUS(st)                                                                       \
+    do {                                                                                       \
+        const ::dynamo::Status _s = (st);                                                      \
+        if (!_s.ok()) {                                                                        \
+            std::fprintf(stderr, "[FAIL] %s:%d: Status(%d): %s\n", __FILE__, __LINE__,         \
+                         static_cast<int>(_s.code), _s.message.c_str());                       \
+            return false;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+struct ScaleBiasParams {
+    float    scale;
+    float    bias;
+    uint32_t count;
+    uint32_t has_bonus;
+};
+
+struct IndirectGridParams {
+    uint32_t gx;
+    uint32_t gy;
+    uint32_t gz;
+    uint32_t add_val;
+};
+
+struct FeedbackParams {
+    uint32_t step;
+    uint32_t seq_id;
+    int32_t  base_tok;
+    uint32_t num_emitted;
+};
+
+constexpr const char* kTestMetalShaderSrc = R"METAL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+
+struct ScaleBiasParams {
+    float    scale;
+    float    bias;
+    uint     count;
+    uint     has_bonus;
+};
+
+struct IndirectGridParams {
+    uint gx;
+    uint gy;
+    uint gz;
+    uint add_val;
+};
+
+struct alignas(64) TokenFeedbackSlotGPU {
+    int   token_ids[8];
+    uint  num_emitted;
+    uint  seq_id;
+    uint  step_index;
+    uint  flags;
+    ulong gpu_timestamp_ns;
+    ulong _pad_to_64b;
+};
+static_assert(sizeof(TokenFeedbackSlotGPU) == 64, "TokenFeedbackSlotGPU must match C++ alignas(64) stride");
+
+struct FeedbackParams {
+    uint step;
+    uint seq_id;
+    int  base_tok;
+    uint num_emitted;
+};
+
+// Tests ABI Rules #1-#4:
+//   buffer(0) = src, buffer(1) = optional bonus (may be invalid -> dummy zero buffer),
+//   buffer(2) = dst, buffer(3) = inline_params, threadgroup(0) = dynamic TG SRAM.
+kernel void k_scale_bias_tg(
+    device const float*       src        [[buffer(0)]],
+    device const float*       opt_bonus  [[buffer(1)]],
+    device float*             dst        [[buffer(2)]],
+    constant ScaleBiasParams& p          [[buffer(3)]],
+    threadgroup float*        tg_scratch [[threadgroup(0)]],
+    uint                      tid        [[thread_position_in_grid]],
+    uint                      lid        [[thread_position_in_threadgroup]])
+{
+    // Unconditional read of opt_bonus[0] when has_bonus == 0 verifies that invalid BufferViews
+    // safely bind to the resident zeroed dummy guard buffer without faulting!
+    const float bonus = (p.has_bonus != 0u) ? opt_bonus[tid] : opt_bonus[0];
+    if (tid < p.count) {
+        tg_scratch[lid] = src[tid] * p.scale + p.bias + bonus;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < p.count) {
+        dst[tid] = tg_scratch[lid];
+    }
+}
+
+kernel void k_write_indirect_grid(
+    device uint*                 indirect_grid [[buffer(0)]],
+    constant IndirectGridParams& p             [[buffer(1)]],
+    uint                         tid           [[thread_position_in_grid]])
+{
+    if (tid == 0u) {
+        indirect_grid[0] = p.gx;
+        indirect_grid[1] = p.gy;
+        indirect_grid[2] = p.gz;
+    }
+}
+
+kernel void k_indirect_accumulate(
+    device atomic_uint*          counter [[buffer(0)]],
+    constant IndirectGridParams& p       [[buffer(1)]],
+    uint                         tgid    [[threadgroup_position_in_grid]],
+    uint                         lid     [[thread_position_in_threadgroup]])
+{
+    if (lid == 0u) {
+        atomic_fetch_add_explicit(counter, p.add_val + tgid, memory_order_relaxed);
+    }
+}
+
+kernel void k_emit_token_feedback(
+    device TokenFeedbackSlotGPU* ring [[buffer(0)]],
+    constant FeedbackParams&     p    [[buffer(1)]],
+    uint                         tid  [[thread_position_in_grid]])
+{
+    if (tid == 0u) {
+        device TokenFeedbackSlotGPU& slot = ring[p.step];
+        for (uint i = 0; i < 8u; ++i) {
+            slot.token_ids[i] = (i < p.num_emitted) ? (p.base_tok + int(i)) : -1;
+        }
+        slot.num_emitted = p.num_emitted;
+        slot.seq_id = p.seq_id;
+        slot.step_index = p.step;
+        slot.flags = 0x2u;
+        slot.gpu_timestamp_ns = ulong(p.step + 1u) * 1000ul;
+    }
+}
+
+// M5 Max Metal 4 NAX 64x32x64 bfloat*bfloat -> float smoke kernel.
+// tensor<device T, dextents<int32_t, 2>> order: extent(0) = contiguous inner dim, extent(1) = outer dim.
+// C[m, n] = sum_k A[m, k] * B[n, k] (A is [M=64, K=64] row-major, B is [N=32, K=64] row-major, transpose_right=true).
+kernel void k_nax_bf16_64x32x64(
+    device bfloat* A_ptr [[buffer(0)]],
+    device bfloat* B_ptr [[buffer(1)]],
+    device float*  C_ptr [[buffer(2)]],
+    uint2          tgid  [[threadgroup_position_in_grid]])
+{
+    if (tgid.x > 0u || tgid.y > 0u) return;
+
+    auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(A_ptr, dextents<int32_t, 2>(64, 64));
+    auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(B_ptr, dextents<int32_t, 2>(64, 32));
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        64,  // M
+        32,  // N
+        64,  // K
+        false, // transpose_left
+        true,  // transpose_right (B has K=64 contiguous)
+        false  // relaxed_precision = false (FP32 accumulate)
+    );
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto c_coop = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) {
+            c_coop[i] = 0.0f;
+        }
+    }
+    op.run(tA, tB, c_coop);
+
+    auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(C_ptr, dextents<int32_t, 2>(32, 64));
+    c_coop.store(tC);
+}
+)METAL";
+
+std::string run_capture(const std::string& cmd) {
+    std::string out;
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) return out;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+        out += buf;
+    }
+    pclose(pipe);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool compile_test_metallib(const std::filesystem::path& dir, std::string* out_metallib_path) {
+    std::filesystem::create_directories(dir);
+    const auto metal_src = dir / "test_runtime_kernels.metal";
+    const auto air_path  = dir / "test_runtime_kernels.air";
+    const auto lib_path  = dir / "test_runtime_kernels.metallib";
+
+    {
+        std::ofstream ofs(metal_src, std::ios::binary | std::ios::trunc);
+        CHECK_TRUE(ofs.good(), "Failed to write test_runtime_kernels.metal");
+        ofs.write(kTestMetalShaderSrc, static_cast<std::streamsize>(std::strlen(kTestMetalShaderSrc)));
+    }
+
+    const std::string sdk     = run_capture("xcrun --sdk macosx --show-sdk-path");
+    const std::string metalc  = run_capture("xcrun --sdk macosx -f metal");
+    const std::string mtllib  = run_capture("xcrun --sdk macosx -f metallib");
+    CHECK_TRUE(!sdk.empty() && !metalc.empty() && !mtllib.empty(),
+               "xcrun --sdk macosx failed to locate SDK / metal / metallib");
+
+    const std::string cmd_air = "\"" + metalc + "\" -std=metal4.0 -isysroot \"" + sdk +
+                                "\" -O3 -fno-fast-math -c \"" + metal_src.string() +
+                                "\" -o \"" + air_path.string() + "\"";
+    CHECK_TRUE(std::system(cmd_air.c_str()) == 0, "Metal 4.0 offline .air compile failed");
+
+    const std::string cmd_lib = "\"" + mtllib + "\" \"" + air_path.string() +
+                                "\" -o \"" + lib_path.string() + "\"";
+    CHECK_TRUE(std::system(cmd_lib.c_str()) == 0, "metallib offline link failed");
+
+    *out_metallib_path = lib_path.string();
+    return true;
+}
+
+uint16_t float_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_float(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+bool test_device_and_residency(dynamo::MetalDevice& dev) {
+    const auto& caps = dev.caps();
+    std::printf("[INFO] MetalDevice: '%s' | recWorkingSet=%.2f GiB | maxBuf=%.2f GiB | wiredBudget=%.2f GiB | "
+                "metal4=%d | nax=%d | bf16=%d\n",
+                caps.name.c_str(),
+                static_cast<double>(caps.recommended_working_set_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(caps.max_buffer_length) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(dev.wired_budget_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<int>(caps.supports_metal4),
+                static_cast<int>(caps.supports_nax),
+                static_cast<int>(caps.supports_bfloat16));
+
+    CHECK_TRUE(caps.supports_metal4, "M5 Max must support Metal 4");
+    CHECK_TRUE(caps.supports_bfloat16, "M5 Max must support BF16");
+    CHECK_TRUE(caps.supports_nax, "M5 Max must support NAX Neural Accelerators");
+    CHECK_TRUE(dev.wired_budget_bytes() > 0, "wired_budget_bytes() must be positive");
+
+    // Shared buffer alignment & sharded residency checks
+    dynamo::MetalBuffer shared_page;
+    CHECK_STATUS(dev.alloc_shared(20000, dynamo::kDynamoPageAlign, &shared_page));
+    CHECK_TRUE(shared_page.valid(), "shared_page valid");
+    CHECK_TRUE((reinterpret_cast<uintptr_t>(shared_page.host_ptr) % dynamo::kDynamoPageAlign) == 0,
+               "16 KiB host_ptr alignment");
+    CHECK_TRUE((shared_page.gpu_addr % dynamo::kDynamoPageAlign) == 0, "16 KiB gpu_addr alignment");
+
+    CHECK_STATUS(dev.add_to_residency_shard(2, shared_page));
+    // Idempotent re-add to same shard must succeed
+    CHECK_STATUS(dev.add_to_residency_shard(2, shared_page));
+    // Re-add to a different shard must fail cleanly
+    CHECK_TRUE(!dev.add_to_residency_shard(3, shared_page).ok(), "Duplicate cross-shard add rejected");
+    // Out-of-range shard >= 24 must fail cleanly
+    dynamo::MetalBuffer tmp_buf;
+    CHECK_STATUS(dev.alloc_shared(4096, 128, &tmp_buf));
+    CHECK_TRUE(!dev.add_to_residency_shard(dynamo::kMaxResidencyShards, tmp_buf).ok(),
+               "Shard >= kMaxResidencyShards rejected");
+    CHECK_STATUS(dev.commit_residency_shards());
+
+    // Unwired buffer guardrail: must be 16 KiB aligned for F_NOCACHE pread and FORBIDDEN in wired shards!
+    dynamo::MetalBuffer unwired;
+    CHECK_STATUS(dev.alloc_unwired_shared(32768, &unwired));
+    CHECK_TRUE(unwired.valid(), "unwired valid");
+    CHECK_TRUE((reinterpret_cast<uintptr_t>(unwired.host_ptr) % dynamo::kDynamoPageAlign) == 0,
+               "unwired 16 KiB host_ptr aligned");
+    CHECK_TRUE(!dev.add_to_residency_shard(1, unwired).ok(),
+               "alloc_unwired_shared must be rejected from wired residency shards");
+
+    CHECK_TRUE(dev.current_allocated_bytes() > 0, "current_allocated_bytes() tracks live allocations");
+    return true;
+}
+
+bool test_arena(dynamo::MetalDevice& dev) {
+    std::unique_ptr<dynamo::MemoryArena> arena;
+    CHECK_STATUS(dynamo::MemoryArena::create(dev, 1024 * 1024, &arena));
+    CHECK_TRUE(arena->capacity_bytes() == 1024 * 1024, "Arena capacity matches");
+    CHECK_TRUE(arena->used_bytes() == 0, "Arena starts empty");
+
+    dynamo::BufferView a, b, c;
+    CHECK_STATUS(arena->alloc(100, 128, &a));
+    CHECK_STATUS(arena->alloc(300, 256, &b));
+    CHECK_STATUS(arena->alloc(512, 4096, &c));
+    CHECK_TRUE(a.valid() && b.valid() && c.valid(), "Arena views valid");
+    CHECK_TRUE((a.gpu_addr % 128) == 0, "Arena 128 B align");
+    CHECK_TRUE((b.gpu_addr % 256) == 0 && b.offset >= 256, "Arena 256 B align");
+    CHECK_TRUE((c.gpu_addr % 4096) == 0 && c.offset >= 4096, "Arena 4096 B align");
+
+    dynamo::BufferView sub = c.slice(128, 256);
+    CHECK_TRUE(sub.gpu_addr == c.gpu_addr + 128 && sub.size == 256, "BufferView::slice exact");
+
+    // Exhaustion check
+    dynamo::BufferView huge;
+    CHECK_TRUE(arena->alloc(2 * 1024 * 1024, 128, &huge).code == dynamo::ErrorCode::OutOfMemory,
+               "Arena overflow returns OutOfMemory");
+
+    arena->reset();
+    CHECK_TRUE(arena->used_bytes() == 0, "Arena reset restores offset to 0");
+    return true;
+}
+
+bool test_mmap_and_unified_stream(dynamo::MetalDevice& dev, const std::filesystem::path& tmp_dir) {
+    // 1. Create a 64 KiB F_NOCACHE file, mmap read-only, wrap zero-copy, and run warmup_wire_buffer.
+    constexpr uint64_t kMmapBytes = 4 * dynamo::kDynamoPageAlign; // 64 KiB
+    constexpr uint32_t kNumFloats = 1024;
+    const auto bin_path = tmp_dir / "weights_nocache_test.bin";
+
+    {
+        std::vector<float> init_data(kMmapBytes / sizeof(float), 0.0f);
+        for (uint32_t i = 0; i < kNumFloats; ++i) {
+            init_data[i] = static_cast<float>(i) * 0.5f - 10.0f;
+        }
+        std::ofstream ofs(bin_path, std::ios::binary | std::ios::trunc);
+        CHECK_TRUE(ofs.good(), "Create mmap test file");
+        ofs.write(reinterpret_cast<const char*>(init_data.data()), static_cast<std::streamsize>(kMmapBytes));
+    }
+
+    const int fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+    CHECK_TRUE(fd >= 0, "open mmap test file");
+    (void)::fcntl(fd, F_NOCACHE, 1);
+    (void)::fcntl(fd, F_RDAHEAD, 0);
+
+    void* mapped = ::mmap(nullptr, static_cast<size_t>(kMmapBytes), PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    CHECK_TRUE(mapped != MAP_FAILED, "mmap succeeded");
+
+    // Verify unaligned pointer & unaligned size are rejected
+    dynamo::MetalBuffer bad_mmap;
+    CHECK_TRUE(!dev.wrap_mmap_readonly(static_cast<uint8_t*>(mapped) + 128, kMmapBytes, &bad_mmap).ok(),
+               "Unaligned mmap pointer rejected");
+    CHECK_TRUE(!dev.wrap_mmap_readonly(mapped, kMmapBytes - 128, &bad_mmap).ok(),
+               "Non-page-multiple mmap length rejected");
+
+    dynamo::MetalBuffer mmap_buf;
+    CHECK_STATUS(dev.wrap_mmap_readonly(mapped, kMmapBytes, &mmap_buf));
+    CHECK_STATUS(dev.add_to_residency_shard(4, mmap_buf));
+    CHECK_STATUS(dev.warmup_wire_buffer(mmap_buf.view()));
+
+    // 2. Load pipelines (including cache hit check)
+    dynamo::MetalPipeline p_scale, p_scale_cached, p_ind_write, p_ind_acc, p_feedback, p_nax;
+    CHECK_STATUS(dev.get_pipeline("k_scale_bias_tg", &p_scale));
+    CHECK_STATUS(dev.get_pipeline("k_scale_bias_tg", &p_scale_cached));
+    CHECK_TRUE(p_scale.impl == p_scale_cached.impl && p_scale.thread_execution_width == 32,
+               "Pipeline cache hit & SIMD width == 32");
+    CHECK_STATUS(dev.get_pipeline("k_write_indirect_grid", &p_ind_write));
+    CHECK_STATUS(dev.get_pipeline("k_indirect_accumulate", &p_ind_acc));
+    CHECK_STATUS(dev.get_pipeline("k_emit_token_feedback", &p_feedback));
+    CHECK_STATUS(dev.get_pipeline("k_nax_bf16_64x32x64", &p_nax));
+
+    // 3. Create unified MetalCommandStream + Arena + Private + Unwired buffers
+    std::unique_ptr<dynamo::MetalCommandStream> stream;
+    CHECK_STATUS(dynamo::MetalCommandStream::create(dev, dynamo::kMaxArgTableSlots, &stream));
+
+    std::unique_ptr<dynamo::MemoryArena> arena;
+    CHECK_STATUS(dynamo::MemoryArena::create(dev, 2 * 1024 * 1024, &arena));
+
+    dynamo::MetalBuffer priv_src, unwired_dst;
+    CHECK_STATUS(dev.alloc_private(kNumFloats * sizeof(float), 256, &priv_src));
+    CHECK_STATUS(dev.alloc_unwired_shared(dynamo::kDynamoPageAlign, &unwired_dst));
+
+    dynamo::BufferView out_a, out_b, bonus_buf, indirect_args, indirect_counter;
+    CHECK_STATUS(arena->alloc(kNumFloats * sizeof(float), 256, &out_a));
+    CHECK_STATUS(arena->alloc(kNumFloats * sizeof(float), 256, &out_b));
+    CHECK_STATUS(arena->alloc(kNumFloats * sizeof(float), 256, &bonus_buf));
+    CHECK_STATUS(arena->alloc(32, 128, &indirect_args));
+    CHECK_STATUS(arena->alloc(16, 128, &indirect_counter));
+
+    float* bonus_ptr = static_cast<float*>(bonus_buf.host_ptr);
+    for (uint32_t i = 0; i < kNumFloats; ++i) {
+        bonus_ptr[i] = 1.25f;
+    }
+
+    // 4. Execute a SINGLE unified Metal 4 frame mixing:
+    //    fill_buffer + copy_buffer (mmap -> private) + BlitToDispatch barrier
+    //    + 2 back-to-back compute dispatches with distinct inline_params (and invalid BufferView{})
+    //    + GPU-generated indirect grid + DispatchToDispatch barrier + dispatch_threadgroups_indirect
+    //    + DispatchToBlit barrier + copy_buffer (arena -> unwired_dst)!
+    CHECK_STATUS(stream->begin_frame());
+
+    stream->fill_buffer(indirect_counter, 16, 0x00);
+    stream->copy_buffer(mmap_buf.view(0, kNumFloats * sizeof(float)), priv_src.view(),
+                        kNumFloats * sizeof(float));
+    stream->stage_barrier(dynamo::StageBarrier::BlitToDispatch);
+
+    // Dispatch 1: opt_bonus is INVALID BufferView{} -> must bind zeroed dummy buffer cleanly!
+    const ScaleBiasParams params1{2.0f, 3.0f, kNumFloats, 0u};
+    const dynamo::BufferView bufs1[3] = {priv_src.view(), dynamo::BufferView{}, out_a};
+    stream->dispatch_threadgroups(p_scale, 4, 1, 1, 256, 1, 1,
+                                  bufs1, 3, &params1, sizeof(params1), 256 * sizeof(float));
+
+    // Intra-pass barrier before Dispatch 2 reads out_a and applies DIFFERENT inline_params + valid bonus!
+    stream->stage_barrier(dynamo::StageBarrier::DispatchToDispatch);
+    const ScaleBiasParams params2{0.5f, -1.0f, kNumFloats, 1u};
+    const dynamo::BufferView bufs2[3] = {out_a, bonus_buf, out_b};
+    stream->dispatch_threadgroups(p_scale, 4, 1, 1, 256, 1, 1,
+                                  bufs2, 3, &params2, sizeof(params2), 256 * sizeof(float));
+
+    // GPU-driven Indirect Dispatch inside the SAME encoder:
+    const IndirectGridParams ind_p{5u, 1u, 1u, 10u};
+    const dynamo::BufferView ind_w_bufs[1] = {indirect_args};
+    stream->dispatch_threadgroups(p_ind_write, 1, 1, 1, 32, 1, 1,
+                                  ind_w_bufs, 1, &ind_p, sizeof(ind_p), 0);
+
+    stream->stage_barrier(dynamo::StageBarrier::DispatchToDispatch);
+
+    const dynamo::BufferView ind_acc_bufs[1] = {indirect_counter};
+    stream->dispatch_threadgroups_indirect(p_ind_acc, indirect_args.gpu_addr, 64, 1, 1,
+                                           ind_acc_bufs, 1, &ind_p, sizeof(ind_p), 0);
+
+    // Copy final compute result into unwired L1/SSD-style buffer without switching encoders!
+    stream->stage_barrier(dynamo::StageBarrier::DispatchToBlit);
+    stream->copy_buffer(out_b, unwired_dst.view(0, kNumFloats * sizeof(float)),
+                        kNumFloats * sizeof(float));
+
+    CHECK_TRUE(stream->dispatches_in_current_frame() == 4u, "4 compute dispatches recorded in frame");
+
+    uint64_t sig = 0;
+    CHECK_STATUS(stream->commit(&sig));
+    CHECK_TRUE(sig == 1u, "First frame signals event value 1");
+    CHECK_STATUS(stream->wait_event(sig));
+    CHECK_TRUE(stream->completed_event_value() >= sig, "completed_event_value() reflects signaled frame");
+
+    // Verify numerical outputs of chained unified-encoder operations:
+    const float* got = static_cast<const float*>(unwired_dst.host_ptr);
+    for (uint32_t i = 0; i < kNumFloats; ++i) {
+        const float x   = static_cast<float>(i) * 0.5f - 10.0f;
+        const float y1  = x * 2.0f + 3.0f;
+        const float exp = y1 * 0.5f - 1.0f + 1.25f;
+        if (std::fabs(got[i] - exp) > 1e-5f) {
+            std::fprintf(stderr, "[FAIL] Mismatch at i=%u: got=%f expected=%f\n", i, got[i], exp);
+            mmap_buf = dynamo::MetalBuffer{};
+            ::munmap(mapped, static_cast<size_t>(kMmapBytes));
+            return false;
+        }
+    }
+
+    // Expected indirect sum over tgid=0..4: (10+0) + (10+1) + (10+2) + (10+3) + (10+4) = 60
+    const uint32_t ind_sum = *static_cast<const uint32_t*>(indirect_counter.host_ptr);
+    CHECK_TRUE(ind_sum == 60u, "GPU indirect dispatch executed exact dynamic grid (sum == 60)");
+
+    // 5. Test Triple MTL4CommandAllocator Ring Wrap-Around (10 back-to-back pipelined frames)
+    //    + Lock-free TokenFeedbackSlot ring + Async IO MTLSharedEvent wait!
+    constexpr uint32_t kTotalSteps = 10;
+    dynamo::BufferView feedback_ring;
+    CHECK_STATUS(arena->alloc(kTotalSteps * sizeof(dynamo::TokenFeedbackSlot), 128, &feedback_ring));
+    std::memset(feedback_ring.host_ptr, 0, kTotalSteps * sizeof(dynamo::TokenFeedbackSlot));
+
+    // Launch background thread simulating NVMe pread worker signaling IO event after 15 ms
+    std::thread io_worker([&stream]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        stream->signal_io_event_from_cpu(42);
+    });
+
+    uint64_t last_sig = 0;
+    for (uint32_t step = 0; step < kTotalSteps; ++step) {
+        CHECK_STATUS(stream->begin_frame());
+        if (step == 0) {
+            stream->wait_io_event_on_gpu(42);
+        }
+        const FeedbackParams fp{step, 7u, static_cast<int32_t>(1000 + step * 10), 4u};
+        const dynamo::BufferView fbufs[1] = {feedback_ring};
+        stream->dispatch_threadgroups(p_feedback, 1, 1, 1, 32, 1, 1,
+                                      fbufs, 1, &fp, sizeof(fp), 0);
+        CHECK_STATUS(stream->commit(&last_sig));
+    }
+
+    io_worker.join();
+    CHECK_STATUS(stream->wait_event(last_sig));
+    CHECK_TRUE(stream->completed_event_value() == last_sig, "All 10 pipelined frames signaled");
+
+    const auto* slots = static_cast<const dynamo::TokenFeedbackSlot*>(feedback_ring.host_ptr);
+    for (uint32_t step = 0; step < kTotalSteps; ++step) {
+        CHECK_TRUE(slots[step].num_emitted == 4u && slots[step].seq_id == 7u && slots[step].step_index == step,
+                   "TokenFeedbackSlot metadata intact across allocator ring wrap-around");
+        CHECK_TRUE(slots[step].token_ids[0] == static_cast<int32_t>(1000 + step * 10) &&
+                       slots[step].token_ids[3] == static_cast<int32_t>(1000 + step * 10 + 3),
+                   "TokenFeedbackSlot token_ids intact");
+    }
+
+    // 6. Test M5 Max Metal 4 NAX `mpp::tensor_ops::matmul2d` (64x64 * 32x64^T -> 64x32 float)
+    dynamo::BufferView nax_a, nax_b, nax_c;
+    CHECK_STATUS(arena->alloc(64 * 64 * sizeof(uint16_t), 256, &nax_a));
+    CHECK_STATUS(arena->alloc(32 * 64 * sizeof(uint16_t), 256, &nax_b));
+    CHECK_STATUS(arena->alloc(64 * 32 * sizeof(float),    256, &nax_c));
+
+    auto* a_bf16 = static_cast<uint16_t*>(nax_a.host_ptr);
+    auto* b_bf16 = static_cast<uint16_t*>(nax_b.host_ptr);
+    for (int m = 0; m < 64; ++m) {
+        for (int k = 0; k < 64; ++k) {
+            a_bf16[m * 64 + k] = float_to_bf16_rne(0.125f * static_cast<float>((m + k) % 13 - 6));
+        }
+    }
+    for (int n = 0; n < 32; ++n) {
+        for (int k = 0; k < 64; ++k) {
+            b_bf16[n * 64 + k] = float_to_bf16_rne(0.25f * static_cast<float>((n * 3 + k) % 11 - 5));
+        }
+    }
+
+    CHECK_STATUS(stream->begin_frame());
+    stream->fill_buffer(nax_c, 64 * 32 * sizeof(float), 0);
+    stream->stage_barrier(dynamo::StageBarrier::BlitToDispatch);
+    const dynamo::BufferView nax_bufs[3] = {nax_a, nax_b, nax_c};
+    stream->dispatch_threadgroups(p_nax, 1, 1, 1, 128, 1, 1, nax_bufs, 3, nullptr, 0, 0);
+    CHECK_STATUS(stream->commit(&last_sig));
+    CHECK_STATUS(stream->wait_event(last_sig));
+
+    const float* c_out = static_cast<const float*>(nax_c.host_ptr);
+    float max_err = 0.0f;
+    for (int m = 0; m < 64; ++m) {
+        for (int n = 0; n < 32; ++n) {
+            float ref = 0.0f;
+            for (int k = 0; k < 64; ++k) {
+                ref += bf16_to_float(a_bf16[m * 64 + k]) * bf16_to_float(b_bf16[n * 64 + k]);
+            }
+            const float diff = std::fabs(c_out[m * 32 + n] - ref);
+            if (diff > max_err) max_err = diff;
+        }
+    }
+    std::printf("[INFO] NAX 64x32x64 bfloat->float max_err = %.6g | last_gpu_duration_us = %.2f us\n",
+                static_cast<double>(max_err), stream->last_gpu_duration_us());
+    CHECK_TRUE(max_err == 0.0f || max_err < 1e-5f, "M5 Max NAX matmul2d matches exact BF16->FP32 reference");
+
+    // Release MetalBuffer wrapping mmap BEFORE munmap!
+    mmap_buf = dynamo::MetalBuffer{};
+    ::munmap(mapped, static_cast<size_t>(kMmapBytes));
+    return true;
+}
+
+} // namespace
+
+int main() {
+    @autoreleasepool {
+        std::unique_ptr<dynamo::MetalDevice> dev;
+        const dynamo::Status st = dynamo::MetalDevice::create(&dev);
+        if (!st.ok()) {
+            std::fprintf(stderr, "[FAIL] MetalDevice::create failed (%d): %s\n",
+                         static_cast<int>(st.code), st.message.c_str());
+            return 1;
+        }
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             ("dynamo_metal_runtime_test_" + std::to_string(::getpid()));
+        std::string metallib_path;
+        if (!compile_test_metallib(tmp_dir, &metallib_path)) {
+            std::filesystem::remove_all(tmp_dir);
+            return 1;
+        }
+
+        const dynamo::Status lib_st = dev->load_metallib(metallib_path);
+        if (!lib_st.ok()) {
+            std::fprintf(stderr, "[FAIL] load_metallib failed: %s\n", lib_st.message.c_str());
+            std::filesystem::remove_all(tmp_dir);
+            return 1;
+        }
+
+        const bool ok = test_device_and_residency(*dev) &&
+                        test_arena(*dev) &&
+                        test_mmap_and_unified_stream(*dev, tmp_dir);
+
+        std::filesystem::remove_all(tmp_dir);
+        if (!ok) {
+            return 1;
+        }
+        std::printf("[PASS] All dynamo_metal Metal 4 + NAX runtime tests passed!\n");
+        return 0;
+    }
+}
