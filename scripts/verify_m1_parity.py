@@ -317,39 +317,50 @@ def check_t0_parity(args, bundles, tok, logdir):
         raise GateFailure(f"strict T=0 parity requires 9/9 (3 tiers x 3 prompts), got {match}/{total}")
 
 
-# --------------------------------------------------------------------------- gate 2: --test-1m
-def find_test_binary(args):
-    if args.test_model_forward:
-        return args.test_model_forward
+# --------------------------------------------------------------------------- gate 2: --test-1m & --forward-gpu
+def find_inkling_test_binary(args, name):
     b = Path(args.build_dir)
-    for cand in (b / "tests" / "inkling2" / "test_model_forward", b / "test_model_forward"):
+    for cand in (b / "tests" / "inkling2" / name, b / name):
         if cand.exists():
             return str(cand)
-    return str(b / "tests" / "inkling2" / "test_model_forward")
+    return str(b / "tests" / "inkling2" / name)
 
 
 def check_test_1m(args):
-    print("\n=== TEST_MODEL_FORWARD --gpu --test-1m ===", flush=True)
-    rc, out = run([find_test_binary(args), "--gpu", args.new_metallib, "--test-1m"], check=True, capture=True)
+    print("\n=== TEST_KERNELS_ATTN --test-1m ===", flush=True)
+    bin_path = args.test_kernels_attn or find_inkling_test_binary(args, "test_kernels_attn")
+    rc, out = run([bin_path, args.new_metallib, "--test-1m"], check=True, capture=True)
     if _dry:
         return
     low = out.lower()
     problems = []
     bf16 = re.findall(r"bf16[^\n]*?cos\s*[=:]\s*([0-9.]+)", low)
     wht = re.findall(r"wht[^\n]*?cos\s*[=:]\s*([0-9.]+)", low)
-    if bf16 and min(float(x) for x in bf16) < 1.0 - 5e-6:
+    if not bf16:
+        problems.append("missing BF16 1M cos in test_kernels_attn --test-1m output")
+    elif min(float(x) for x in bf16) < 1.0 - 5e-6:
         problems.append(f"BF16 cos {bf16} != 1.00000")
-    if wht and min(float(x) for x in wht) < WHT_COS_MIN:
+    if not wht:
+        problems.append("missing WHT-Q4 1M cos in test_kernels_attn --test-1m output")
+    elif min(float(x) for x in wht) < WHT_COS_MIN:
         problems.append(f"WHT-Q4 cos {wht} < {WHT_COS_MIN}")
     for m in re.findall(r"non-?finite[^\n]*?[=:]\s*(\d+)", low):
         if int(m) != 0:
             problems.append(f"non-finite count {m}")
     if "fail" in low.replace("0 fail", ""):
         problems.append("output contains FAIL")
-    if not (bf16 and wht):
-        print("  WARNING: could not parse BF16/WHT-Q4 cos from output; relying on exit code + FAIL scan", flush=True)
     if problems:
         raise GateFailure("--test-1m: " + "; ".join(problems))
+
+
+def check_forward_gpu(args):
+    print("\n=== TEST_MODEL_FORWARD --gpu ===", flush=True)
+    bin_path = args.test_model_forward or find_inkling_test_binary(args, "test_model_forward")
+    rc, out = run([bin_path, "--gpu", args.new_metallib], check=True, capture=True)
+    if _dry:
+        return
+    if "fail" in out.lower().replace("0 fail", ""):
+        raise GateFailure("--forward-gpu: output contains FAIL")
 
 
 # --------------------------------------------------------------------------- main
@@ -360,7 +371,8 @@ def build_parser():
     g.add_argument("--golden-cmp", action="store_true", help="old vs new dynamo-bench golden-dump cmp (gate 3)")
     g.add_argument("--kl21", action="store_true", help="KL21 baselines via tools.eval.verify_golden (gate 3)")
     g.add_argument("--t0-parity", action="store_true", help="live T=0 off == dflash, 9/9 (gate 4)")
-    g.add_argument("--test-1m", action="store_true", help="test_model_forward --gpu --test-1m (gate 2)")
+    g.add_argument("--test-1m", action="store_true", help="test_kernels_attn <metallib> --test-1m (gate 2)")
+    g.add_argument("--forward-gpu", action="store_true", help="test_model_forward --gpu <metallib> (gate 2)")
     g.add_argument("--bundle-sha", action="store_true", help="bundle sha256 unchanged vs manifest (gate 5)")
     g.add_argument("--sha-record", action="store_true", help="write the bundle sha256 manifest and exit")
     p.add_argument("--tiers", nargs="+", default=list(BUNDLE_FILES), help="bundle tiers (default: turbo-v5 p12 exl3)")
@@ -375,6 +387,7 @@ def build_parser():
     pa.add_argument("--old-bench", default=os.environ.get("OLD_DYNAMO_BENCH"), help="v0.18.0 (664c957) dynamo-bench")
     pa.add_argument("--old-metallib", default=os.environ.get("OLD_DYNAMO_METALLIB"), help="v0.18.0 dynamo.metallib")
     pa.add_argument("--test-model-forward", default=None)
+    pa.add_argument("--test-kernels-attn", default=None)
     pa.add_argument("--weights-dir", default=None)
     pa.add_argument("--tokenizer-dir", default=None)
     pa.add_argument("--golden", default=os.environ.get("DYNAMO_GOLDEN", "/opt/code/intarsiaml/golden/inkling2-mini-vllm-short-top20.safetensors"))
@@ -401,8 +414,8 @@ def main(argv=None):
     args.sha_manifest = args.sha_manifest or f"{logdir}/bundle_sha256.json"
     args._dumps = {}
     if args.all:
-        args.golden_cmp = args.kl21 = args.t0_parity = args.test_1m = args.bundle_sha = True
-    if not (args.golden_cmp or args.kl21 or args.t0_parity or args.test_1m or args.bundle_sha or args.sha_record):
+        args.golden_cmp = args.kl21 = args.t0_parity = args.test_1m = args.forward_gpu = args.bundle_sha = True
+    if not (args.golden_cmp or args.kl21 or args.t0_parity or args.test_1m or args.forward_gpu or args.bundle_sha or args.sha_record):
         build_parser().error("select at least one check (or --all)")
     if not _dry:
         os.makedirs(logdir, exist_ok=True)
@@ -417,6 +430,7 @@ def main(argv=None):
             return 0
 
     steps = [
+        ("forward-gpu", args.forward_gpu, lambda: check_forward_gpu(args)),
         ("test-1m", args.test_1m, lambda: check_test_1m(args)),
         ("golden-cmp", args.golden_cmp, lambda: check_golden_cmp(args, bundles, tok, logdir)),
         ("kl21", args.kl21, lambda: check_kl21(args, bundles, tok, logdir)),
