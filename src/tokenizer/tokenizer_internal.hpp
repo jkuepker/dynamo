@@ -1,16 +1,52 @@
 #pragma once
 
-// Internal declarations shared within src/tokenizer/ and src/server/openai_api.cpp.
-// Not part of the frozen public Step-0 headers in include/dynamo/.
+// src/tokenizer/tokenizer_internal.hpp — Internal declarations shared within `src/tokenizer/`, with
+// `src/server/` (JSON/UTF-8 helpers) and with family backends (`src/models/<family>/*_backend.cpp`, which
+// construct their tokenizer / chat template / reasoning parser through the factories below).
+//
+// Not part of the frozen public headers in `include/dynamo/`. Pure C++20 and simdjson-free so tests and
+// model backends can include it without inheriting `dynamo_tokenizer`'s private dependencies.
+//
+// FAMILY ISOLATION (AGENTS.md §2.3): no family constant appears here. Family-specific ids are resolved by
+// the family loader/template/parser files from the bound `Tokenizer`.
 
 #include "dynamo/tokenizer.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-namespace dynamo::detail {
+namespace dynamo {
+
+// ============================================================================
+// Family factories (called by ModelBackend implementations at startup / admission only)
+// ============================================================================
+
+// Inkling2 (`TokenizerKind::InklingTiktokenO200k`): loads `<dir>/tiktoken/tokenizer.model` (or
+// `<dir>/tokenizer.model`) + `tokenizer_config.json`, falling back to `<dir>/tokenizer.json`. `dir` may
+// also point directly at a `tokenizer.model` / `tokenizer.json` file. Specials are split out of the BPE
+// ranks; no auto-BOS/EOS. Equivalent to `Tokenizer::load({InklingTiktokenO200k, dir}, out)`.
+Status load_inkling2_tokenizer(const std::string& tokenizer_dir, std::unique_ptr<Tokenizer>* out);
+
+// Inkling2 `chat_template.jinja` renderer (v0.18.0 verbatim) bound to `tokenizer` (which must outlive the
+// renderer). Resolves every Inkling framing id by literal from `tokenizer.special_token_id()`; fails with
+// InvalidArgument if one is missing.
+Status create_inkling2_chat_template(const Tokenizer& tokenizer, std::unique_ptr<ChatTemplateRenderer>* out);
+
+// Inkling2 streaming reasoning / tool-call parser (v0.18.0 DeltaChannel behaviour) bound to `tokenizer`
+// (which must outlive the parser). `starts_in_reasoning` is always false for the Inkling template but is
+// honoured (initial state = thinking block) for API symmetry. Never returns nullptr.
+std::unique_ptr<ReasoningStreamParser> create_inkling2_reasoning_parser(const Tokenizer& tokenizer,
+                                                                        bool starts_in_reasoning);
+
+namespace detail {
+
+// ============================================================================
+// JSON / UTF-8 helpers (src/tokenizer/text_util.cpp; family-agnostic)
+// ============================================================================
 
 // Format a double using Python/Jinja str(float) rules:
 //   - For `thinking_effort`: callers handle 0.0 -> "0" explicitly.
@@ -25,6 +61,10 @@ void append_json_string(std::string_view s, std::string* out);
 // Replace any invalid UTF-8 byte sequences with U+FFFD (\xEF\xBF\xBD).
 std::string sanitize_utf8(std::string_view s);
 
+// Extract the maximal emit-ready UTF-8 prefix of `*buf`, leaving only an incomplete-but-valid UTF-8 tail in
+// `*buf` (unless `final_flush`, in which case invalid / truncated trailing bytes become U+FFFD).
+std::string drain_utf8_buffer(std::string* buf, bool final_flush);
+
 // Parse raw JSON and re-serialize compactly (separators=(",",":"), ensure_ascii=false).
 // If `sort_keys_recursive` is true, sorts object keys at every depth (matching Jinja `tojson(sort_keys=true)`).
 Status canonicalize_json(std::string_view raw_json,
@@ -36,24 +76,21 @@ Status canonicalize_json(std::string_view raw_json,
 Status canonicalize_tool_args_json(std::string_view raw_json,
                                    std::string* out_json);
 
-// Exact Inkling-2-Mini `chat_template.jinja` string renderer.
-Status render_chat_template_impl(const std::vector<ChatMessage>& messages,
-                                 const ChatRenderOptions& opts,
-                                 std::string* out_rendered);
-
-// Safe prompt-injection-proof Inkling chat encoder: emits framing special token IDs directly
-// and encodes message body text with `allow_special = false` (matching vLLM render_inkling2_messages
-// and HF AutoTokenizer token-for-token on all non-adversarial prompts).
-Status encode_chat_messages(const Tokenizer& tokenizer,
-                            const std::vector<ChatMessage>& messages,
-                            const ChatRenderOptions& opts,
-                            std::vector<int32_t>* out_ids);
-
-// Optional fast-path interface exposed by TiktokenTokenizer for JsonSchemaGrammar.
+// ============================================================================
+// Optional fast-path interface implemented by native BPE backends (`dynamic_cast` from `Tokenizer`).
+// Used by JsonSchemaGrammar and the parsers; every consumer has a slow generic fallback.
+// ============================================================================
 struct VocabFastView {
     virtual ~VocabFastView() = default;
+    // Number of non-special, non-empty (mergeable) ids.
     virtual uint32_t num_bpe_tokens() const noexcept = 0;
+    // Raw bytes of any id (special ids return their literal); empty view if out of range / unused.
     virtual std::string_view raw_token_bytes(int32_t id) const noexcept = 0;
+    // True for special / added / control ids (split out of the BPE ranks).
+    virtual bool is_special_token(int32_t id) const noexcept = 0;
+    // Family ids allowed once a constrained JSON value is complete (Inkling2: {<|end_message|>, EOS}).
+    virtual std::span<const int32_t> grammar_terminator_ids() const noexcept = 0;
 };
 
-} // namespace dynamo::detail
+} // namespace detail
+} // namespace dynamo

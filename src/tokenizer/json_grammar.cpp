@@ -5,7 +5,10 @@
 //     string (minLength, maxLength, full RFC 8259 escapes + UTF-8 validation), integer, number,
 //     boolean, null, enum, const, anyOf / oneOf / type arrays, local $defs / definitions / $ref.
 //   - Precomputes first-byte token buckets and plain-string / whitespace bitsets for sub-millisecond
-//     mask generation across all 200,058 Inkling-2-Mini tokens.
+//     mask generation across the whole vocab.
+//   - Family-agnostic (AGENTS.md §2.3): mask size is `ceil(tokenizer.vocab_size_real() / 32)` words and the
+//     "value complete" terminator ids come from the tokenizer (`VocabFastView::grammar_terminator_ids()`,
+//     else EOS + `special_ids().stop_ids`). No family constant appears here.
 
 #include "dynamo/tokenizer.hpp"
 #include "tokenizer_internal.hpp"
@@ -19,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,7 +34,6 @@ namespace {
 
 constexpr uint32_t kMaxActiveStates = 48;
 constexpr uint32_t kNoMaxLimit      = std::numeric_limits<uint32_t>::max();
-constexpr size_t   kVocabWords      = (kVocabSizeReal + 31u) / 32u;
 
 inline bool is_json_ws(uint8_t b) noexcept {
     return b == ' ' || b == '\t' || b == '\n' || b == '\r';
@@ -1105,17 +1108,22 @@ bool accepts_bytes_from(const CompiledSchema& schema,
 // ============================================================================
 struct VocabIndex {
     uint32_t vocab_size = 0;
-    uint32_t num_bpe    = 0;
-    int32_t  eos_id     = kTokEos;
+    uint32_t num_bpe    = 0;   // id bound for grammar-visible (non-special) tokens: ids < num_bpe
+    int32_t  eos_id     = -1;
+    std::vector<int32_t> terminators; // allowed once the root JSON value is complete
 
     // Owned byte copies (used if Tokenizer does not implement VocabFastView).
     std::string byte_arena;
     std::vector<std::pair<uint32_t, uint32_t>> slices;
 
     std::array<std::vector<int32_t>, 256> first_byte_buckets;
-    std::array<uint32_t, kVocabWords>     plain_str_mask{};
-    std::array<uint32_t, kVocabWords>     ws_only_mask{};
+    std::vector<uint32_t>                 plain_str_mask;   // ceil(vocab_size / 32) words
+    std::vector<uint32_t>                 ws_only_mask;     // ceil(vocab_size / 32) words
     std::vector<int32_t>                  str_special_tokens;
+
+    bool is_terminator(int32_t id) const noexcept {
+        return std::find(terminators.begin(), terminators.end(), id) != terminators.end();
+    }
 
     std::string_view token_bytes(int32_t id) const noexcept {
         if (id < 0 || static_cast<size_t>(id) >= slices.size()) return {};
@@ -1171,13 +1179,37 @@ bool is_ws_only_piece(std::string_view sv) noexcept {
 
 std::shared_ptr<const VocabIndex> build_vocab_index(const Tokenizer& tokenizer) {
     auto idx = std::make_shared<VocabIndex>();
-    idx->vocab_size = std::min<uint32_t>(tokenizer.vocab_size_real(), kVocabSizeReal);
+    idx->vocab_size = tokenizer.vocab_size_real();
     idx->eos_id = tokenizer.eos_token_id();
+    const size_t vocab_words = (static_cast<size_t>(idx->vocab_size) + 31u) / 32u;
+    idx->plain_str_mask.assign(vocab_words, 0u);
+    idx->ws_only_mask.assign(vocab_words, 0u);
 
     const auto* fast = dynamic_cast<const detail::VocabFastView*>(&tokenizer);
-    idx->num_bpe = fast ? fast->num_bpe_tokens() : std::min<uint32_t>(199998u, idx->vocab_size);
+
+    // Terminators: family-provided (Inkling2: {<|end_message|>, EOS}) else EOS + stop ids.
+    auto add_terminator = [&](int32_t id) {
+        if (id >= 0 && static_cast<uint32_t>(id) < idx->vocab_size && !idx->is_terminator(id)) {
+            idx->terminators.push_back(id);
+        }
+    };
+    if (fast && !fast->grammar_terminator_ids().empty()) {
+        for (int32_t id : fast->grammar_terminator_ids()) add_terminator(id);
+    } else {
+        add_terminator(tokenizer.eos_token_id());
+        for (int32_t id : tokenizer.special_ids().stop_ids) add_terminator(id);
+    }
+    add_terminator(tokenizer.eos_token_id());
+
+    // Grammar-visible tokens: every non-special, non-empty id (special / control ids never match JSON bytes).
+    auto is_special_id = [&](int32_t id, std::string_view piece) -> bool {
+        if (fast) return fast->is_special_token(id);
+        std::optional<int32_t> sid = tokenizer.special_token_id(piece);
+        return sid.has_value() && *sid == id;
+    };
+    idx->num_bpe = idx->vocab_size;
     idx->slices.assign(idx->num_bpe, {0u, 0u});
-    idx->byte_arena.reserve(2u * 1024u * 1024u);
+    idx->byte_arena.reserve(fast ? 2u * 1024u * 1024u : 64u * 1024u);
 
     std::string tmp;
     for (uint32_t id = 0; id < idx->num_bpe; ++id) {
@@ -1188,7 +1220,7 @@ std::shared_ptr<const VocabIndex> build_vocab_index(const Tokenizer& tokenizer) 
             tmp = tokenizer.token_piece(static_cast<int32_t>(id));
             sv = tmp;
         }
-        if (sv.empty()) continue;
+        if (sv.empty() || is_special_id(static_cast<int32_t>(id), sv)) continue;
         uint32_t off = static_cast<uint32_t>(idx->byte_arena.size());
         idx->byte_arena.append(sv);
         idx->slices[id] = {off, static_cast<uint32_t>(sv.size())};
@@ -1316,12 +1348,10 @@ public:
             }
         }
 
-        // When root JSON value is complete, allow Inkling's message-end & EOS tokens.
+        // When root JSON value is complete, allow the family terminators (Inkling2: message-end & EOS).
         if (is_terminated()) {
-            set_bit(out_bitset, num_words, static_cast<uint32_t>(kTokEndMessage));
-            set_bit(out_bitset, num_words, static_cast<uint32_t>(kTokEos));
-            if (vocab_->eos_id >= 0 && static_cast<uint32_t>(vocab_->eos_id) < kVocabSizeReal) {
-                set_bit(out_bitset, num_words, static_cast<uint32_t>(vocab_->eos_id));
+            for (int32_t tid : vocab_->terminators) {
+                set_bit(out_bitset, num_words, static_cast<uint32_t>(tid));
             }
         }
 
@@ -1334,13 +1364,14 @@ public:
             }
         }
         if (!any_allowed) {
-            set_bit(out_bitset, num_words, static_cast<uint32_t>(kTokEndMessage));
-            set_bit(out_bitset, num_words, static_cast<uint32_t>(kTokEos));
+            for (int32_t tid : vocab_->terminators) {
+                set_bit(out_bitset, num_words, static_cast<uint32_t>(tid));
+            }
         }
     }
 
     void advance(int32_t token_id) override {
-        if (token_id == kTokEndMessage || token_id == kTokEos || token_id == vocab_->eos_id) {
+        if (token_id == vocab_->eos_id || vocab_->is_terminator(token_id)) {
             return;
         }
         if (token_id < 0 || static_cast<uint32_t>(token_id) >= vocab_->num_bpe) {
@@ -1381,7 +1412,8 @@ std::shared_ptr<const VocabIndex> get_or_build_vocab_index(const Tokenizer& toke
     uint64_t fp = static_cast<uint64_t>(tokenizer.vocab_size_real()) * 0x9e3779b97f4a7c15ULL ^
                   static_cast<uint64_t>(static_cast<uint32_t>(tokenizer.eos_token_id()));
     const uint32_t vreal = tokenizer.vocab_size_real();
-    for (uint32_t probe : {0u, 1u, 15u, 64u, 255u, 1024u, 50000u, 199997u}) {
+    const uint32_t last = vreal > 0u ? vreal - 1u : 0u;
+    for (uint32_t probe : {0u, 1u, 15u, 64u, 255u, 1024u, vreal / 4u, vreal / 2u, last}) {
         if (probe < vreal) {
             std::string p = tokenizer.token_piece(static_cast<int32_t>(probe));
             for (char c : p) {
