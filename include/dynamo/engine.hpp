@@ -105,6 +105,8 @@ struct ServerInfo {
     std::string kv_dtype;
     std::string spec_mode;
     std::string dflash_prec;
+    std::string model_family;               // v2: "inkling2" | "qwen4" (ModelBackend::family_name())
+    uint32_t    bundle_format_version = 0;  // v2: `.dynamo` header format_version (1 | 2)
     uint32_t    max_model_len  = 65536;
     uint32_t    max_num_seqs   = 16;
     uint32_t    prefill_chunk  = 2048;
@@ -150,7 +152,12 @@ class Engine {
 public:
     virtual ~Engine() = default;
 
+    // v0.18.0 compatibility shim (src/models/registry.cpp): ModelRegistry::resolve(cfg.model_path, cfg.family)
+    // -> ModelBackend::create_engine(cfg, info, out).
     static Status create(const EngineConfig& cfg, std::unique_ptr<Engine>* out);
+
+    // Model family served by this engine (concrete engines are `final`; never called in hot loops).
+    virtual ModelFamily family() const noexcept = 0;
 
     // Start / stop background GPU scheduler thread.
     virtual Status start() = 0;

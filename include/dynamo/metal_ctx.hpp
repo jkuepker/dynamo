@@ -205,7 +205,7 @@ public:
 
 // Lock-free unified-memory token feedback ring buffer (GPU writes verified token IDs, CPU streams SSE).
 struct alignas(64) TokenFeedbackSlot {
-    int32_t  token_ids[kDsparkMaxDraft + 1]; // Up to 8 accepted+bonus tokens per verify step
+    int32_t  token_ids[kMaxTokensPerStep];   // Up to 8 accepted+bonus tokens per verify step
     uint32_t num_emitted;                    // 1..8
     uint32_t seq_id;
     uint32_t step_index;
