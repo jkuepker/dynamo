@@ -5,10 +5,19 @@ families from one native runtime:
 
 - **`Inkling2`** — `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`), migrated verbatim from
   `inkling-2-mini-dynamo` `v0.18.0` (`664c957`). Existing `.dynamo` v1 bundles load with zero repacking.
-- **`Qwen4`** — `Qwen4-35B-A3B-FP8` (hybrid Gated-DeltaNet + gated full attention, MoE, built-in MTP,
-  N-gram PLE), served from `.dynamo` v2 bundles.
+- **`Qwen4`** — `Qwen/Qwen4-35B-A3B-FP8`, served from `.dynamo` v2 bundles:
+  - 40 layers: 30 Gated-DeltaNet + 10 gated full attention with a **Sparse QSA indexer** (`budget = 2048`,
+    `compress_ratio = 4`)
+  - **4-stream Hyper-Connections** (`hc_count = 4`, `hc_lowrank = 256`, final `hyper_connection_mixer`, no `model.norm`)
+  - MoE: 256 experts, top-8, plus a shared expert
+  - Layer-1 N-gram PLE
+  - built-in 1-layer MTP
+  - Weights: BF16 dense, with FP8 only on the routed experts (`FP8_Block128`) and the PLE table (`FP8_Embedding`).
 
-Blueprint & roadmap: `docs/plans/2026-12-04-dynamo-v2-roadmap.md`. Live state: `STATE.md`.
+Blueprint & roadmap: `docs/plans/2026-12-04-dynamo-v2-roadmap.md`. **Authoritative Qwen4 math contract:**
+`docs/plans/2026-12-04-qwen4-math-contracts.md`, which lands via the `phase0-qwen4-math-spec` merge. It is
+verified against the HF safetensors and `modeling_qwen4_moe.py`; ⚠ marks only the MTP / QSA-tie /
+system-merge items still awaiting golden logits. Live state: `STATE.md`.
 
 ## 1. Architecture & Build Rules
 
@@ -28,7 +37,9 @@ Blueprint & roadmap: `docs/plans/2026-12-04-dynamo-v2-roadmap.md`. Live state: `
 4. **Metal 4 NAX operand rule (`MPPTensorOpsMatMul2d.h`):** `bfloat` pairs only with
    `bfloat`/`int8`/`int4`/`int2`. `fp4_e2m1`/`fp8_e4m3` pair **only** with `half`/`fp4`/`fp8`. Any
    activation cast to `half` for an FP4/FP8 NAX matmul MUST carry a range guard (`|x| <= 65504`, clamp or
-   prescale + exact rescale); accumulate in `float`, store `bfloat`.
+   prescale + exact rescale; Qwen4 FP8 experts fall back to an exact E4M3→`bfloat` decode path), and its
+   block scales are applied in the FP32 epilogue. Accumulate in `float`, store `bfloat`. Qwen4 dense BF16
+   uses `bfloat × bfloat` NAX. Never NAX `float × float` (TF32).
 5. **Shader math split (enforced by CMake filename rule):** `shaders/<family>/*{nax,prefill,screen}*.metal`
    compile with `-ffast-math`; **everything else** (rows-exact decode, verify, sampler, recurrence,
    DeltaNet, conv) compiles IEEE-strict `-fno-fast-math`. Choose file names deliberately — renaming a
@@ -53,8 +64,14 @@ Blueprint & roadmap: `docs/plans/2026-12-04-dynamo-v2-roadmap.md`. Live state: `
 4. **`.dynamo` compatibility:** v1 (`DYNAMO01`, `format_version == 1`) decodes as `ModelFamily::Inkling2`
    with `unwired_data_bytes = 0` — **never** require repacking an existing Inkling bundle. Header (4096 B)
    and tensor descriptor (256 B) byte layouts are frozen; v2 only claims reserved/padding bytes, proven
-   by `static_assert(sizeof)` + `static_assert(offsetof)`. Unwired slabs (e.g. Qwen4 PLE) are never
-   added to wired `MTLResidencySet` shards (`<= 24` shards).
+   by `static_assert(sizeof)` + `static_assert(offsetof)`. Unwired slabs (e.g. Qwen4 PLE, 19.074 GiB) are
+   never added to wired `MTLResidencySet` shards (`<= 24` shards). The two slabs use different fds:
+   - the wired slab's fd keeps `F_NOCACHE`
+   - the unwired slab is `mmap`ed from a **second fd opened without `F_NOCACHE`**, so the macOS page cache
+     retains hot n-gram pages
+
+   KV pools, including Qwen4's QSA compressed keys, are unwired and demand-paged (`alloc_unwired_shared`).
+   Wired residency is therefore weights + per-slot state: Qwen4 is ≈ 35.27 GiB, or ≈ 36.12 GiB with MTP.
 5. **Cache fingerprints** salt `model_family`, bundle `format_version`, weight tier, KV dtype, chunk
    size and snapshot `layout_version` — two families can never share an SSD cache entry.
 6. **Inkling parity is sacred:** any change touching shared code must keep Inkling `golden-dump`
@@ -86,10 +103,20 @@ executables `dynamo-serve`, `dynamo-bench`, and the `ctest` suite (labels `commo
 ## 4. Numerics Invariants
 
 - **Rows-exact (G0):** with `exact_rows = true`, row `t` of an `R`-row verify pass is bit-identical to a
-  1-row decode at `pos0 + t` (Inkling P12 active up to `R = 8`; Qwen4 FP8-Block128 GEMV and DeltaNet
-  recurrence `R = 1..8`).
+  1-row decode at `pos0 + t`.
+  - The max is **`R = 1..8`** (`kMaxTokensPerStep = 8`) everywhere. That covers Inkling P12, and for Qwen4
+    BF16 dense GEMV, FP8-Block128 expert GEMV, DeltaNet recurrence, QSA and attention decode, and MoE.
+  - The only exception is Inkling's migrated `R = 12` tree verify.
+- **Qwen4 precision split:**
+  - Only routed MoE experts (`FP8_Block128`, multiplicative `weight_scale_inv` 128×128 blocks) and the PLE
+    table (`FP8_Embedding`, one scalar `weight_scale` in `scalar_scale`) are FP8. All other weights are BF16.
+  - `Qwen4MoeTextRMSNorm` computes `(1.0f + float(w))` in FP32, and packers **never** fold it into BF16.
+  - `RMSNormGated` uses plain `w` and a **sigmoid** gate.
+  - Contract §0–§7 pins every rounding point.
 - **`T = 0` spec parity:** greedy output with spec **off** must be **0-bit-diff identical** to spec **on**
   (Inkling DSpark / DFlash2 cascade & tree; Qwen4 MTP). Spec is a speed feature, never a quality knob.
+  Qwen4 DeltaNet rollback is **commit-by-replay**: `gdn_state[2]` ping-pong plus a ~5.8 MiB input tape,
+  with no per-row state checkpoints.
 - **Zero-bias Mode B sampling (`T > 0`):** exact rejection sampling; on reject, resample from the
   residual `norm(max(0, p - q))`. Philox4x32-10 seeded; never a biased approximation.
 - **Inkling softcap:** `30 * tanh(x / 30)` is mandatory before any `T > 0` sampling/verify and in
@@ -101,14 +128,26 @@ executables `dynamo-serve`, `dynamo-bench`, and the `ctest` suite (labels `commo
 
 ## 5. Verification Gates (every merge to `main`)
 
-- **G0 (rows-exact kernel unit tests):** bitwise P12 (`R=1..8`), exact NVFP4 ULP, exact FP8 HeadScreen,
-  softcap-before-sampling, Mode B residual, `0`-bit-diff tree verification (`R = 12`), `min_pass_rows`
-  backoff; Qwen4: FP8-Block128 `R=1..8`, DeltaNet recurrence `R=1..8`, chunk-grid resume.
-- **G1 (determinism):** `dynamo-bench golden-dump` repeated `>= 3×` per tier is 100% bit-identical; live
-  HTTP `T = 0` strict spec parity (Inkling `9/9` `off == dflash`; Qwen4 `off == mtp`).
-- **G2 / G3 (accuracy vs reference top-20 golden logits):** Inkling `G2`: short `<= 4e-3`, long `<= 6e-3`;
-  `G3`: short `<= 1.05e-2`, long `<= 1.65e-2`. Qwen4 thresholds are **provisional** until calibrated in
-  M2 (report-only before that).
+Golden fixtures live in `tools/eval/golden/inkling2/` and `tools/eval/golden/qwen4/`.
+
+- **G0 (per-kernel FP32/FP64 unit oracle, `ctest`):** tolerance vs oracle plus bitwise rows-exact `R=1..8`.
+  - Inkling: P12, exact NVFP4 ULP, exact FP8 HeadScreen, softcap-before-sampling, Mode B residual, `0`-bit
+    tree verification (`R = 12`), `min_pass_rows` backoff.
+  - Qwen4: the contract §10.1 table. That includes BF16 dense / FP8-Block128 GEMV, DeltaNet recurrence,
+    `(1 + w)` FP32 norms, HC, the QSA `t = 2050/2051` boundary, exact PLE ids, and chunk-grid resume.
+- **G1 (determinism):**
+  - `dynamo-bench golden-dump` repeated `>= 3×` per tier is 100% bit-identical.
+  - `T = 0` spec **off == on** with a `0`-bit diff (Inkling `9/9` `off == dflash`; Qwen4 `off == mtp`).
+  - Tiny synthetic fixture parity (Qwen4 `qwen4_tiny.py`).
+- **G2 (full-model golden logits vs reference eager, KL21 suite):**
+  - Inkling: short `<= 4e-3`, long `<= 6e-3`.
+  - Qwen4: the reference is HF `modeling_qwen4_moe.py` BF16-activation eager with dequantized FP8 experts.
+    Provisional thresholds are `4e-3` short, `6e-3` long, `8e-3` at 32K, `1e-2` at 256K.
+  - Qwen4 thresholds are re-baselined at M2 as `max(stated, 2× HF-FP32-vs-BF16 self-noise)` and are
+    report-only until then.
+- **G3 (serving-engine parity):**
+  - Inkling vs its reference engine: short `<= 1.05e-2`, long `<= 1.65e-2`.
+  - Qwen4 vs SGLang (FP8 W8A8): provisional `<= 1.4e-2`, re-baselined at M2.
 - **KL21:** teacher-forced `prompt_logprobs` KL vs reference. Inkling baselines (v0.18.0): `turbo-v5`
   `0.008687` (`0/364`), `p12` `0.006295` (`top1 = 97.68%`, `0/364`), `exl3` `0.053865`. Any regression
   blocks merge.
