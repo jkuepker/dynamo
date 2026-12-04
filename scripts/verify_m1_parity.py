@@ -334,8 +334,8 @@ def check_test_1m(args):
         return
     low = out.lower()
     problems = []
-    bf16 = re.findall(r"bf16[^\n]*?cos\s*[=:]\s*([0-9.]+)", low)
-    wht = re.findall(r"wht[^\n]*?cos\s*[=:]\s*([0-9.]+)", low)
+    bf16 = re.findall(r"bf16[^\n]*?cos(?:@[0-9a-z]+)?\s*[=:]\s*([0-9.]+)", low)
+    wht = re.findall(r"wht[^\n]*?cos(?:@[0-9a-z]+)?\s*[=:]\s*([0-9.]+)", low)
     if not bf16:
         problems.append("missing BF16 1M cos in test_kernels_attn --test-1m output")
     elif min(float(x) for x in bf16) < 1.0 - 5e-6:
