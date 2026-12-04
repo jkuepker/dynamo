@@ -1,8 +1,8 @@
 import unittest
 import numpy as np
 
-from tools.dtypes import f32_to_fp4_e2m1, fp4_e2m1_to_f32, quantize_nvfp4, dequant_nvfp4, quantize_fp8_per_row
-from tools.nvfp4_repack import (
+from tools.common.dtypes import f32_to_fp4_e2m1, fp4_e2m1_to_f32, quantize_nvfp4, dequant_nvfp4, quantize_fp8_per_row
+from tools.packers.inkling2.nvfp4_repack import (
     align_k_pad,
     deinterleave_w13,
     dequant_mxfp8_expert,

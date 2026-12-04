@@ -1,8 +1,8 @@
 import unittest
 import numpy as np
 
-from tools.dtypes import f32_to_bf16_u16
-from tools.p12_codec import pack_p12, unpack_p12
+from tools.common.dtypes import f32_to_bf16_u16
+from tools.packers.inkling2.p12_codec import pack_p12, unpack_p12
 
 
 class TestP12Codec(unittest.TestCase):

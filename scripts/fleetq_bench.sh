@@ -8,7 +8,7 @@
 #   build                 Configure + build Release binaries in `build/`
 #   g0                    Run G0 unit tests (`test_metal_runtime`, `test_kernels_*`, `test_model_forward`, `test_cache`, `test_server_contract`)
 #   bench [MODEL_PATH]    Run `dynamo-bench` paired ABBA & burst/sustained prefill sweep + optional `macmon`
-#   accuracy [MODEL] [g2|g3|all] Launch `dynamo-serve` and run `tools/verify_golden.py` (`g2` short/long, `g3` short/long/4k)
+#   accuracy [MODEL] [g2|g3|all] Launch `dynamo-serve` and run `tools/eval/verify_golden.py` (`g2` short/long, `g3` short/long/4k)
 #   localeval [CELL]      Launch `dynamo-serve` and run `localeval` (`speed`, `quality`, `suite`, `accuracy`)
 #
 # Environment overrides:
@@ -18,6 +18,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DYNAMO_ROOT="${DYNAMO_ROOT:-/opt/code/dynamo}"  # main checkout; shared weights/logs live under it
 PY_TOOLS="${PY_TOOLS:-$(command -v python3 || echo python3)}"
 LOCALEVAL_BIN="${LOCALEVAL_BIN:-$(command -v localeval || echo localeval)}"
 HF_HUB="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
@@ -30,10 +31,11 @@ if [[ -z "${HF_SNAPSHOT:-}" ]]; then
   done
 fi
 DEFAULT_BUNDLE="${DEFAULT_BUNDLE:-${REPO_ROOT}/weights/inkling2-p12.dynamo}"
-if [[ ! -f "${DEFAULT_BUNDLE}" && -f "${REPO_ROOT}/.worktrees/weights/inkling2-p12.dynamo" ]]; then
-  DEFAULT_BUNDLE="${REPO_ROOT}/.worktrees/weights/inkling2-p12.dynamo"
+if [[ ! -f "${DEFAULT_BUNDLE}" && -f "${DYNAMO_ROOT}/.worktrees/weights/inkling2-p12.dynamo" ]]; then
+  DEFAULT_BUNDLE="${DYNAMO_ROOT}/.worktrees/weights/inkling2-p12.dynamo"
 fi
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
+METALLIB="${METALLIB:-${BUILD_DIR}/metallib/inkling2.metallib}"  # one metallib per family
 LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs}"
 PORT="${DYNAMO_PORT:-8090}"
 HOST="${DYNAMO_HOST:-127.0.0.1}"
@@ -106,14 +108,14 @@ case "${CMD}" in
       set -euo pipefail
       export PATH=\"\${HOME}/bin:\$PATH\"
       export PYTHONPATH='${REPO_ROOT}'
-      '${PY_TOOLS}' -m tools.bench_ab \
+      '${PY_TOOLS}' -m tools.eval.bench_ab \
         --bench-bin '${BUILD_DIR}/dynamo-bench' \
         --model '${MODEL_PATH}' \
         --cycles 6 \
         --burst-idle-gap 45 \
         --macmon-log '${MAC_OUT}' \
         --json-out '${AB_OUT}' \
-        -- --tokenizer-dir '${HF_SNAPSHOT}' --metallib '${BUILD_DIR}/dynamo.metallib'
+        -- --tokenizer-dir '${HF_SNAPSHOT}' --metallib '${METALLIB}'
     "
     ;;
 
@@ -131,7 +133,7 @@ case "${CMD}" in
       '${BUILD_DIR}/dynamo-serve' \
         --model '${MODEL_PATH}' \
         --tokenizer-dir '${HF_SNAPSHOT}' \
-        --metallib '${BUILD_DIR}/dynamo.metallib' \
+        --metallib '${METALLIB}' \
         --host '${HOST}' --port '${PORT}' \
         --served-model-name thinkingmachines/Inkling-2-Mini \
         --spec off > '${LOG_DIR}/serve-acc-${STAMP}.log' 2>&1 &
@@ -145,7 +147,7 @@ case "${CMD}" in
         local g=\"\$1\"
         shift
         for pset in \"\$@\"; do
-          '${PY_TOOLS}' -m tools.verify_golden \
+          '${PY_TOOLS}' -m tools.eval.verify_golden \
             --prompt-set \"\${pset}\" \
             --url \"http://${HOST}:${PORT}/v1\" \
             --model thinkingmachines/Inkling-2-Mini \
@@ -178,7 +180,7 @@ case "${CMD}" in
       '${BUILD_DIR}/dynamo-serve' \
         --model '${MODEL_PATH}' \
         --tokenizer-dir '${HF_SNAPSHOT}' \
-        --metallib '${BUILD_DIR}/dynamo.metallib' \
+        --metallib '${METALLIB}' \
         --host '${HOST}' --port '${PORT}' \
         --served-model-name thinkingmachines/Inkling-2-Mini \
         --spec '${SPEC_MODE}' > '${LOG_DIR}/serve-localeval-${STAMP}.log' 2>&1 &

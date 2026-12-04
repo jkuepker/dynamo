@@ -5,8 +5,8 @@ import unittest
 
 import numpy as np
 
-from tools.dtypes import bf16_u16_to_f32, f32_to_bf16_u16
-from tools.pack_dflash import (
+from tools.common.dtypes import bf16_u16_to_f32, f32_to_bf16_u16
+from tools.packers.inkling2.pack_dflash import (
     dequantize_int4_grouped_rows,
     dequantize_int4_rows,
     dequantize_int8_rows,
@@ -17,7 +17,7 @@ from tools.pack_dflash import (
     quantize_bf16_rows_to_int8,
     write_safetensors_file,
 )
-from tools.pack_weights import SafeTensorReader
+from tools.packers.inkling2.pack_weights import SafeTensorReader
 
 
 class TestPackDFlash(unittest.TestCase):

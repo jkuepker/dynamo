@@ -1,4 +1,4 @@
-"""Offline pre-quantized DFlash2 weight packer (`tools/pack_dflash.py`).
+"""Offline pre-quantized DFlash2 weight packer (`tools/packers/inkling2/pack_dflash.py`).
 
 Pre-quantizes `incoai/Inkling-2-Mini-DFlash2` (`model.safetensors` + `config.json`)
 linear projections (`fc`, per-layer fused `qkv_proj`/`o_proj`, fused `gu_proj`/`down_proj`,
@@ -20,8 +20,8 @@ from typing import Any
 
 import numpy as np
 
-from tools.dtypes import bf16_u16_to_f32
-from tools.pack_weights import SafeTensorReader
+from tools.common.dtypes import bf16_u16_to_f32
+from tools.packers.inkling2.pack_weights import SafeTensorReader
 
 
 def quantize_bf16_rows_to_int8(src_u16: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

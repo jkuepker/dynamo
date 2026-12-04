@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # scripts/run_final_localeval.sh — Automated thermally-fair benchmark + G2/G3 KL21
-# & L2 NVMe SSD cache suite across `p12`, `fp8attn`, and `turbo` tiers for `inkling-2-mini-dynamo`.
+# & L2 NVMe SSD cache suite across `p12`, `fp8attn`, and `turbo` tiers for `dynamo` (Inkling2).
 #
 # Usage:
 #   scripts/run_final_localeval.sh [--dry-run] [--tiers p12,fp8attn,turbo-v4,turbo-v5] [--spec dflash,dflash-tree] \
 #     [--dflash-model <dir>] [--dflash-k <N>] [--cooldown 45] [--kv-dtype bf16] [--long-context] [--skip-quality]
 #
 # Thermal-Fair Execution Order (direct local execution by default; set USE_FLEETQ=1 to wrap with fleetq):
-#   1. Full G2/G3 KL21 verification (`tools.verify_golden` short & long) + 3-tier L1/L2 NVMe SSD 16K TTFT
+#   1. Full G2/G3 KL21 verification (`tools.eval.verify_golden` short & long) + 3-tier L1/L2 NVMe SSD 16K TTFT
 #      (including async SSD cold-prefill tax < 2% and WHT-128 KV reload) + 32K/64K WHT-128 long-context sweep
 #      + optional `macmon` power summary across tiers.
 #   2. PHASE 2A (ALL SPEED SWEEPS FIRST, WITH 45s IDLE COOLDOWN BETWEEN TIERS/SPECS):
@@ -20,6 +20,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DYNAMO_ROOT="${DYNAMO_ROOT:-/opt/code/dynamo}"  # main checkout; shared weights/logs live under it
 PY_TOOLS="${PY_TOOLS:-$(command -v python3 || echo python3)}"
 LOCALEVAL_BIN="${LOCALEVAL_BIN:-$(command -v localeval || echo localeval)}"
 HF_HUB="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
@@ -36,7 +37,7 @@ if [[ -z "${WEIGHTS_DIR:-}" ]]; then
   if [[ -d "${REPO_ROOT}/weights" ]]; then
     WEIGHTS_DIR="${REPO_ROOT}/weights"
   else
-    WEIGHTS_DIR="${REPO_ROOT}/.worktrees/weights"
+    WEIGHTS_DIR="${DYNAMO_ROOT}/.worktrees/weights"
   fi
 fi
 if [[ -z "${DFLASH_MODEL:-}" ]]; then
@@ -52,8 +53,9 @@ DFLASH_K="${DFLASH_K:-}"
 DFLASH_PREC="${DFLASH_PREC:-}"
 DFLASH_TREE="${DFLASH_TREE:-}"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
-LOG_DIR="${LOG_DIR:-${REPO_ROOT}/.worktrees/logs/final-localeval}"
-SSD_CACHE_DIR="${SSD_CACHE_DIR:-${REPO_ROOT}/.worktrees/ssd-bench-cache}"
+METALLIB="${METALLIB:-${BUILD_DIR}/metallib/inkling2.metallib}"  # one metallib per family
+LOG_DIR="${LOG_DIR:-${DYNAMO_ROOT}/.worktrees/logs/final-localeval}"
+SSD_CACHE_DIR="${SSD_CACHE_DIR:-${DYNAMO_ROOT}/.worktrees/ssd-bench-cache}"
 PORT="${DYNAMO_PORT:-18090}"
 HOST="${DYNAMO_HOST:-127.0.0.1}"
 
@@ -263,7 +265,7 @@ for TIER in "${TIERS[@]}"; do
       --mode ssd-bench \
       --model '${BUNDLE}' \
       --tokenizer-dir '${HF_SNAPSHOT}' \
-      --metallib '${BUILD_DIR}/dynamo.metallib' \
+      --metallib '${METALLIB}' \
       --ssd-cache-dir '${SSD_CACHE_DIR}' \
       --kv-dtype '${KV_DTYPE}' \
       --spec off \
@@ -274,7 +276,7 @@ for TIER in "${TIERS[@]}"; do
       --mode ssd-bench \
       --model '${BUNDLE}' \
       --tokenizer-dir '${HF_SNAPSHOT}' \
-      --metallib '${BUILD_DIR}/dynamo.metallib' \
+      --metallib '${METALLIB}' \
       --ssd-cache-dir '${SSD_CACHE_DIR}' \
       --kv-dtype wht_q8_q4 \
       --spec off \
@@ -284,17 +286,17 @@ for TIER in "${TIERS[@]}"; do
     # 1b. G2 & G3 KL21 Verification (short + long prompt sets via golden-dump + verify_golden)
     for PSET in short long; do
       for G in g2 g3; do
-        GOLDEN_PATH=\"\$('${PY_TOOLS}' -c \"from pathlib import Path; from tools.verify_golden import resolve_golden_path; print(resolve_golden_path(None, '\${PSET}', Path('${GOLDEN_DIR}'), gate='\${G}'))\")\"
+        GOLDEN_PATH=\"\$('${PY_TOOLS}' -c \"from pathlib import Path; from tools.eval.verify_golden import resolve_golden_path; print(resolve_golden_path(None, '\${PSET}', Path('${GOLDEN_DIR}'), gate='\${G}'))\")\"
         DUMP_JSON=\"${LOG_DIR}/dump-${TIER}-\${G}-\${PSET}-${STAMP}.json\"
         '${BUILD_DIR}/dynamo-bench' \
           --mode golden-dump \
           --model '${BUNDLE}' \
           --tokenizer-dir '${HF_SNAPSHOT}' \
-          --metallib '${BUILD_DIR}/dynamo.metallib' \
+          --metallib '${METALLIB}' \
           --golden \"\${GOLDEN_PATH}\" \
           --top-k 20 \
           --json-out \"\${DUMP_JSON}\"
-        '${PY_TOOLS}' -m tools.verify_golden \
+        '${PY_TOOLS}' -m tools.eval.verify_golden \
           --prompt-set \"\${PSET}\" \
           --dump \"\${DUMP_JSON}\" \
           --gate \"\${G}\" \
@@ -307,7 +309,7 @@ for TIER in "${TIERS[@]}"; do
       --mode speed \
       --model '${BUNDLE}' \
       --tokenizer-dir '${HF_SNAPSHOT}' \
-      --metallib '${BUILD_DIR}/dynamo.metallib' \
+      --metallib '${METALLIB}' \
       --kv-dtype '${KV_DTYPE}' \
       --spec '${SPEC_MODE}' ${BENCH_DFLASH_ARGS} \
       --sizes 128,1024,4096,16384 \
@@ -320,7 +322,7 @@ for TIER in "${TIERS[@]}"; do
       --mode speed \
       --model '${BUNDLE}' \
       --tokenizer-dir '${HF_SNAPSHOT}' \
-      --metallib '${BUILD_DIR}/dynamo.metallib' \
+      --metallib '${METALLIB}' \
       --kv-dtype '${KV_DTYPE}' \
       --spec '${SPEC_MODE}' ${BENCH_DFLASH_ARGS} \
       --sizes 128,1024 \
@@ -336,7 +338,7 @@ for TIER in "${TIERS[@]}"; do
         --mode speed \
         --model '${BUNDLE}' \
         --tokenizer-dir '${HF_SNAPSHOT}' \
-        --metallib '${BUILD_DIR}/dynamo.metallib' \
+        --metallib '${METALLIB}' \
         --kv-dtype wht_q8_q4 \
         --spec '${SPEC_MODE}' ${BENCH_DFLASH_ARGS} \
         --sizes 32768,65536 \
@@ -421,7 +423,7 @@ for PRIMARY_TIER in "${TIERS[@]}"; do
       '${BUILD_DIR}/dynamo-serve' \
         --model '${PRIMARY_BUNDLE}' \
         --tokenizer-dir '${HF_SNAPSHOT}' \
-        --metallib '${BUILD_DIR}/dynamo.metallib' \
+        --metallib '${METALLIB}' \
         --ssd-cache-dir '${SSD_CACHE_DIR}' \
         --kv-dtype '${SERVE_KV_DTYPE}' \
         --host '${HOST}' --port '${PORT}' \
@@ -435,7 +437,7 @@ for PRIMARY_TIER in "${TIERS[@]}"; do
         sleep 1
       done
 
-      RECIPE_STR=\"${BUILD_DIR}/dynamo-serve --model ${PRIMARY_BUNDLE} --tokenizer-dir ${HF_SNAPSHOT} --metallib ${BUILD_DIR}/dynamo.metallib --ssd-cache-dir ${SSD_CACHE_DIR} --kv-dtype ${SERVE_KV_DTYPE} --spec ${CUR_SPEC} ${DFLASH_ARGS}  # inkling-2-mini-dynamo C++20/Metal4 NAX (${PRIMARY_TIER}, ${CUR_SPEC})\"
+      RECIPE_STR=\"${BUILD_DIR}/dynamo-serve --model ${PRIMARY_BUNDLE} --tokenizer-dir ${HF_SNAPSHOT} --metallib ${METALLIB} --ssd-cache-dir ${SSD_CACHE_DIR} --kv-dtype ${SERVE_KV_DTYPE} --spec ${CUR_SPEC} ${DFLASH_ARGS}  # dynamo C++20/Metal4 NAX (inkling2) (${PRIMARY_TIER}, ${CUR_SPEC})\"
 
       # 2a. localeval probe
       '${LOCALEVAL_BIN}' probe \
@@ -513,7 +515,7 @@ if [[ "${SKIP_QUALITY}" -eq 0 ]]; then
       '${BUILD_DIR}/dynamo-serve' \
         --model '${PRIMARY_BUNDLE}' \
         --tokenizer-dir '${HF_SNAPSHOT}' \
-        --metallib '${BUILD_DIR}/dynamo.metallib' \
+        --metallib '${METALLIB}' \
         --ssd-cache-dir '${SSD_CACHE_DIR}' \
         --kv-dtype '${SERVE_KV_DTYPE}' \
         --host '${HOST}' --port '${PORT}' \
@@ -527,7 +529,7 @@ if [[ "${SKIP_QUALITY}" -eq 0 ]]; then
         sleep 1
       done
 
-      RECIPE_STR=\"${BUILD_DIR}/dynamo-serve --model ${PRIMARY_BUNDLE} --tokenizer-dir ${HF_SNAPSHOT} --metallib ${BUILD_DIR}/dynamo.metallib --ssd-cache-dir ${SSD_CACHE_DIR} --kv-dtype ${SERVE_KV_DTYPE} --spec ${SPEC_MODE} ${DFLASH_ARGS}  # inkling-2-mini-dynamo C++20/Metal4 NAX (${PRIMARY_TIER}, ${SPEC_MODE})\"
+      RECIPE_STR=\"${BUILD_DIR}/dynamo-serve --model ${PRIMARY_BUNDLE} --tokenizer-dir ${HF_SNAPSHOT} --metallib ${METALLIB} --ssd-cache-dir ${SSD_CACHE_DIR} --kv-dtype ${SERVE_KV_DTYPE} --spec ${SPEC_MODE} ${DFLASH_ARGS}  # dynamo C++20/Metal4 NAX (inkling2) (${PRIMARY_TIER}, ${SPEC_MODE})\"
 
       '${LOCALEVAL_BIN}' quality \
         --url \"http://${HOST}:${PORT}/v1\" \
