@@ -1,5 +1,6 @@
-// src/cache/radix_tree.cpp — Content-Addressed BLAKE3 Radix Prefix Tree
-// with Inkling Turn-Boundary Checkpoints, Ref-Counting, and Two-Tier RAM/SSD LRU Eviction.
+// src/cache/radix_tree.cpp — Content-Addressed BLAKE3 Radix Prefix Tree with codec-defined snapshot
+// boundaries, codec-parameterized resume alignment (roadmap §6.5), Ref-Counting, and Two-Tier RAM/SSD LRU
+// Eviction. Leaf entries hold opaque `RecurrentStateSnapshot`s.
 
 #include "cache_internal.hpp"
 
@@ -72,7 +73,7 @@ void RadixPrefixTree::insert_pages(const int32_t* token_ids,
 
 namespace {
 
-inline uint64_t snapshot_ram_charge(const std::shared_ptr<LeafRingSnapshotData>& snap) noexcept {
+inline uint64_t snapshot_ram_charge(const std::shared_ptr<RecurrentStateSnapshot>& snap) noexcept {
     if (snap == nullptr || !snap->payload.valid()) return 0ULL;
     if (v010_snap_opt_enabled() && snap->payload.capacity >= AlignedBuffer::kPoolMinBytes) {
         return std::max(snap->payload.size, snap->payload.capacity);
@@ -90,7 +91,7 @@ void RadixPrefixTree::evict_ram_snapshots_for_incoming(uint64_t incoming_bytes) 
 
 void RadixPrefixTree::insert_leaf_snapshot(const int32_t* token_ids,
                                            uint32_t prompt_len,
-                                           std::shared_ptr<LeafRingSnapshotData> ram_snap,
+                                           std::shared_ptr<RecurrentStateSnapshot> ram_snap,
                                            bool on_ssd) {
     if (token_ids == nullptr || prompt_len == 0) return;
     std::lock_guard<std::mutex> lock(mu_);
@@ -150,7 +151,7 @@ void RadixPrefixTree::insert_leaf_snapshot(const int32_t* token_ids,
     leaves_by_len_[prompt_len].push_back(eh);
 }
 
-std::shared_ptr<LeafRingSnapshotData> RadixPrefixTree::get_ram_leaf_snapshot(const Hash256& entry_hash) {
+std::shared_ptr<RecurrentStateSnapshot> RadixPrefixTree::get_ram_leaf_snapshot(const Hash256& entry_hash) {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = leaf_snapshots_.find(entry_hash);
     if (it == leaf_snapshots_.end()) return nullptr;
@@ -229,13 +230,29 @@ bool RadixPrefixTree::select_evictable_ram_page(Hash256* out_page_hash, int32_t*
     return true;
 }
 
+std::vector<uint32_t> find_snapshot_boundaries(const int32_t* token_ids, uint32_t num_tokens,
+                                               const ResumePolicy& policy) {
+    std::vector<uint32_t> boundaries;
+    if (token_ids == nullptr || num_tokens == 0 || policy.codec == nullptr) return boundaries;
+    for (uint32_t i = 0; i < num_tokens; ++i) {
+        if (policy.is_boundary(token_ids[i])) {
+            const uint32_t b = policy.floor_to_grid(i + 1u);
+            if (b > 0 && (boundaries.empty() || boundaries.back() != b)) {
+                boundaries.push_back(b);
+            }
+        }
+    }
+    return boundaries;
+}
+
 RadixLookupResult RadixPrefixTree::lookup(const int32_t* token_ids,
                                           uint32_t num_tokens,
                                           const SsdStore* ssd,
-                                          bool require_ring_snapshot) const {
+                                          bool require_snapshot,
+                                          const ResumePolicy& policy) const {
     queries_total_.fetch_add(1, std::memory_order_relaxed);
     RadixLookupResult res{};
-    if (token_ids == nullptr || num_tokens <= kMinPrefillPassRows) {
+    if (token_ids == nullptr || num_tokens == 0 || num_tokens <= policy.min_pass_rows) {
         return res;
     }
 
@@ -282,39 +299,36 @@ RadixLookupResult RadixPrefixTree::lookup(const int32_t* token_ids,
         parent_hash = ph;
     }
 
-    // 2. Find longest matching Leaf Ring Snapshot whose global pages are also available
-    uint32_t max_covered_len = res.matched_full_pages * page_tokens_ + (page_tokens_ - 1u);
+    // 2. Find longest matching leaf snapshot whose global pages are also available
+    const uint32_t max_covered_len = res.matched_full_pages * page_tokens_ + (page_tokens_ - 1u);
     uint32_t best_snap_len   = 0;
     uint32_t best_resume     = 0;
     Hash256  best_leaf_hash{};
     bool     best_leaf_ram   = false;
     bool     best_leaf_ssd   = false;
 
-    // Collect candidate snapshot lengths <= min(num_tokens, max_covered_len) in descending order
+    // Candidate snapshot lengths <= min(num_tokens, max_covered_len), on the codec resume grid.
+    auto usable_len = [&](uint32_t slen) noexcept {
+        return slen > 0 && slen <= num_tokens && slen <= max_covered_len &&
+               (slen / page_tokens_) <= res.matched_full_pages && policy.floor_to_grid(slen) == slen;
+    };
     std::vector<uint32_t> cand_lengths;
     cand_lengths.reserve(leaves_by_len_.size() + 8);
     for (const auto& kv : leaves_by_len_) {
-        if (kv.first <= num_tokens && (kv.first / page_tokens_) <= res.matched_full_pages) {
-            cand_lengths.push_back(kv.first);
-        }
+        if (usable_len(kv.first)) cand_lengths.push_back(kv.first);
     }
     // Hydrate candidate snapshot lengths from persisted L2 SSD .idt leaf tails across fresh Engine restarts
     if (ssd != nullptr && ssd->is_enabled()) {
         for (uint32_t slen : ssd->tail_prompt_lengths()) {
-            if (slen <= num_tokens && (slen / page_tokens_) <= res.matched_full_pages) {
-                cand_lengths.push_back(slen);
-            }
+            if (usable_len(slen)) cand_lengths.push_back(slen);
         }
     }
-    // Also check exact prompt length and Inkling turn boundaries on SSD even if evicted from RAM index
-    if ((num_tokens / page_tokens_) <= res.matched_full_pages) {
-        cand_lengths.push_back(num_tokens);
+    // Also probe the (grid-floored) full prompt and codec snapshot boundaries even if evicted from RAM index
+    if (usable_len(policy.floor_to_grid(num_tokens))) {
+        cand_lengths.push_back(policy.floor_to_grid(num_tokens));
     }
-    auto turn_bounds = find_inkling_turn_boundaries(token_ids, num_tokens);
-    for (uint32_t tb : turn_bounds) {
-        if (tb <= max_covered_len && (tb / page_tokens_) <= res.matched_full_pages) {
-            cand_lengths.push_back(tb);
-        }
+    for (uint32_t tb : find_snapshot_boundaries(token_ids, num_tokens, policy)) {
+        if (usable_len(tb)) cand_lengths.push_back(tb);
     }
 
     std::sort(cand_lengths.begin(), cand_lengths.end(), std::greater<uint32_t>());
@@ -342,8 +356,9 @@ RadixLookupResult RadixPrefixTree::lookup(const int32_t* token_ids,
         }
         if (!in_ram && !on_ssd) continue;
 
-        // Compute bitwise-safe resume cursor enforcing kMinPrefillPassRows = 17 within kRingMargin = 16.
-        uint32_t aligned = align_resume_len_bitwise(num_tokens, slen, slen);
+        // Bitwise-safe resume cursor (codec min_pass_rows backoff within codec max_resume_backoff).
+        const uint32_t aligned = align_resume_len_bitwise(num_tokens, slen, slen, policy.max_backoff,
+                                                          policy.min_pass_rows);
         if (aligned > 0) {
             best_snap_len  = slen;
             best_resume    = aligned;
@@ -369,11 +384,12 @@ RadixLookupResult RadixPrefixTree::lookup(const int32_t* token_ids,
         return res;
     }
 
-    // 3. Fallback when ring snapshots are disabled (`require_ring_snapshot == false`):
-    //    match pure full-attention pages at page_tokens_ granularity.
-    if (!require_ring_snapshot && res.matched_full_pages > 0) {
-        uint32_t raw_toks = res.matched_full_pages * page_tokens_;
-        uint32_t aligned  = align_resume_len_bitwise(num_tokens, raw_toks, 0);
+    // 3. Fallback when no recurrent/ring snapshot is required (`require_snapshot == false`):
+    //    match pure full-attention pages at page_tokens_ granularity (floored to the codec grid).
+    if (!require_snapshot && res.matched_full_pages > 0) {
+        const uint32_t raw_toks = res.matched_full_pages * page_tokens_;
+        const uint32_t aligned  = policy.floor_to_grid(
+            align_resume_len_bitwise(num_tokens, raw_toks, 0, policy.max_backoff, policy.min_pass_rows));
         if (aligned > 0) {
             res.raw_matched_tokens = raw_toks;
             res.effective_resume   = aligned;

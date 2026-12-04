@@ -1,11 +1,16 @@
 #pragma once
 
-// src/cache/cache_internal.hpp — Internal structures & interfaces connecting
-// kv_pool.cpp, ring_snapshot.cpp, radix_tree.cpp, and ssd_store.cpp.
+// src/cache/cache_internal.hpp — Internal family-agnostic structures connecting kv_pool.cpp,
+// snapshot_store.cpp, radix_tree.cpp, and ssd_store.cpp (roadmap §6).
+//
+// FAMILY ISOLATION: this tree never sees a model family's constants, token ids, or ring layouts.
+// Geometry arrives through `KVPoolGeometry` (backend `KVGeometrySpec`), recurrent / ring state through the
+// family's `RecurrentStateCodec` as an opaque, sectioned `RecurrentStateSnapshot`.
 
 #include "blake3.hpp"
 #include "dynamo/kv_cache.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -17,7 +22,6 @@
 #include <list>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -49,233 +53,99 @@ inline bool v010_snap_opt_enabled() noexcept {
     return !kDisabled;
 }
 
-// RAII 16 KiB-aligned unwired memory buffer (`posix_memalign(16384, ...)`).
-// Mandatory for macOS XNU F_NOCACHE + F_RDAHEAD=0 and to avoid IOGPUMemory wired panics.
-// Pools pre-faulted large buffers (>= 1 MiB) so F_NOCACHE pread & ring snapshots never trigger
-// XNU vm_map_lock page-fault storms.
-struct AlignedBuffer {
-    uint8_t* ptr      = nullptr;
-    uint64_t size     = 0; // Logical aligned size for current request (multiple of kSsdFileAlign = 16384)
-    uint64_t capacity = 0; // Actual posix_memalign allocated capacity (>= size)
+// ============================================================================
+// KV row / plane byte layout (derived from KVPoolGeometry; roadmap §6.1)
+// ============================================================================
+constexpr bool is_wht_kv_dtype(KVDtype dt) noexcept {
+    return dt == KVDtype::WHT_KQ8B16_VQ8B32 || dt == KVDtype::WHT_KQ8B16_VQ4B32;
+}
 
-    AlignedBuffer() noexcept = default;
-
-    static constexpr uint64_t kPoolMinBytes   = 1ULL * 1024 * 1024;
-    static constexpr uint64_t kPoolMaxTotal   = 3072ULL * 1024 * 1024;
-    static constexpr size_t   kPoolMaxEntries = 128;
-
-    struct PoolState {
-        std::mutex mu;
-        std::vector<std::pair<uint8_t*, uint64_t>> free_bufs;
-        uint64_t total_bytes = 0;
-
-        ~PoolState() {
-            for (auto& kv : free_bufs) {
-                std::free(kv.first);
-            }
-            free_bufs.clear();
-            total_bytes = 0;
-        }
-    };
-
-    static PoolState& pool() noexcept {
-        static PoolState s_pool;
-        return s_pool;
-    }
-
-    // Canonical slab capacity bucket for a logical byte size so pooled buffers reuse cleanly
-    // across short prompts (<= 64 MiB), full 1040-row SWA rings (<= 192 MiB), and DSpark (> 192 MiB).
-    static uint64_t bucket_capacity(uint64_t bytes) noexcept {
-        if (bytes == 0) return 0;
-        const uint64_t aligned = align_up(bytes, kSsdFileAlign);
-        if (!v010_snap_opt_enabled()) {
-            if (aligned > (16ULL * 1024 * 1024)) {
-                return std::max<uint64_t>(align_up(aligned, 64ULL * 1024 * 1024),
-                                          256ULL * 1024 * 1024);
-            }
-            return aligned;
-        }
-        // Keep <= 8 MiB exact (2 MiB / 3.54 MiB / 8 MiB SSD global pages).
-        if (aligned <= (8ULL * 1024 * 1024)) return aligned;
-        if (aligned <= (64ULL * 1024 * 1024)) return 64ULL * 1024 * 1024;
-        if (aligned <= (192ULL * 1024 * 1024)) return 192ULL * 1024 * 1024;
-        return align_up(aligned, 64ULL * 1024 * 1024);
-    }
-
-    static Status allocate(uint64_t bytes, AlignedBuffer* out) noexcept {
-        if (out == nullptr) {
-            return Status::Err(ErrorCode::InvalidArgument, "AlignedBuffer::allocate null out");
-        }
-        out->reset();
-        if (bytes == 0) return Status::Ok();
-        const uint64_t aligned   = align_up(bytes, kSsdFileAlign);
-        const uint64_t alloc_cap = bucket_capacity(bytes);
-        const bool     snap_opt  = v010_snap_opt_enabled();
-
-        if (aligned >= kPoolMinBytes) {
-            PoolState& p = pool();
-            std::lock_guard<std::mutex> lk(p.mu);
-            size_t   best_idx = SIZE_MAX;
-            uint64_t best_sz  = UINT64_MAX;
-            // Scan LIFO (MRU first) so recycled slabs stay hottest in CPU TLB & SLC!
-            for (size_t ri = p.free_bufs.size(); ri > 0; --ri) {
-                const size_t   i  = ri - 1u;
-                const uint64_t sz = p.free_bufs[i].second;
-                if (sz >= aligned && sz <= alloc_cap + (64ULL * 1024 * 1024) && sz < best_sz) {
-                    best_sz  = sz;
-                    best_idx = i;
-                    if (sz == alloc_cap || sz == aligned) break;
-                }
-            }
-            // Fallback for snapshots (> 8 MiB): reuse any larger idle pre-faulted slab rather
-            // than calling posix_memalign and incurring a multi-millisecond kernel page-fault storm.
-            if (best_idx == SIZE_MAX && snap_opt && aligned > (8ULL * 1024 * 1024)) {
-                for (size_t ri = p.free_bufs.size(); ri > 0; --ri) {
-                    const size_t   i  = ri - 1u;
-                    const uint64_t sz = p.free_bufs[i].second;
-                    if (sz >= aligned && sz < best_sz) {
-                        best_sz  = sz;
-                        best_idx = i;
-                    }
-                }
-            }
-            if (best_idx != SIZE_MAX) {
-                uint8_t* reused = p.free_bufs[best_idx].first;
-                p.total_bytes -= best_sz;
-                p.free_bufs[best_idx] = p.free_bufs.back();
-                p.free_bufs.pop_back();
-                if (aligned > bytes) {
-                    std::memset(reused + bytes, 0, static_cast<size_t>(aligned - bytes));
-                }
-                out->ptr      = reused;
-                out->size     = aligned;
-                out->capacity = best_sz;
-                return Status::Ok();
-            }
-        }
-
-        void* raw = nullptr;
-        int rc = ::posix_memalign(&raw, static_cast<size_t>(kSsdFileAlign), static_cast<size_t>(alloc_cap));
-        if (rc != 0 || raw == nullptr) {
-            return Status::Err(ErrorCode::OutOfMemory, "posix_memalign(16384) failed");
-        }
-        if (aligned > bytes) {
-            std::memset(static_cast<uint8_t*>(raw) + bytes, 0, static_cast<size_t>(aligned - bytes));
-        }
-        out->ptr      = static_cast<uint8_t*>(raw);
-        out->size     = aligned;
-        out->capacity = alloc_cap;
-        return Status::Ok();
-    }
-
-    static void prewarm(uint64_t bytes, uint32_t count) noexcept {
-        if (bytes == 0 || count == 0) return;
-        const bool snap_opt = v010_snap_opt_enabled();
-        std::vector<AlignedBuffer> tmp(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (allocate(bytes, &tmp[i]).ok() && tmp[i].ptr != nullptr) {
-                // Touch the FULL slab capacity (1 non-zero byte per 16 KiB hardware page) so XNU
-                // maps real physical pages (never zero-compressed) and recycling triggers 0 faults.
-                const uint64_t touch_bytes = snap_opt ? tmp[i].capacity : tmp[i].size;
-                auto* vp = reinterpret_cast<volatile uint8_t*>(tmp[i].ptr);
-                const uint8_t mark = snap_opt ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
-                for (uint64_t off = 0; off < touch_bytes; off += kSsdFileAlign) {
-                    vp[off] = mark;
-                }
-            }
-        }
-    }
-
-    static size_t pooled_entry_count() noexcept {
-        PoolState& p = pool();
-        std::lock_guard<std::mutex> lk(p.mu);
-        return p.free_bufs.size();
-    }
-
-    ~AlignedBuffer() noexcept { reset(); }
-
-    AlignedBuffer(const AlignedBuffer&) = delete;
-    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
-
-    AlignedBuffer(AlignedBuffer&& other) noexcept
-        : ptr(other.ptr), size(other.size), capacity(other.capacity) {
-        other.ptr      = nullptr;
-        other.size     = 0;
-        other.capacity = 0;
-    }
-
-    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr            = other.ptr;
-            size           = other.size;
-            capacity       = other.capacity;
-            other.ptr      = nullptr;
-            other.size     = 0;
-            other.capacity = 0;
-        }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (ptr != nullptr) {
-            uint64_t cap = (capacity >= size) ? capacity : size;
-            if (cap >= kPoolMinBytes) {
-                PoolState& p = pool();
-                std::lock_guard<std::mutex> lk(p.mu);
-                if (p.free_bufs.size() < kPoolMaxEntries && (p.total_bytes + cap) <= kPoolMaxTotal) {
-                    p.free_bufs.emplace_back(ptr, cap);
-                    p.total_bytes += cap;
-                    ptr      = nullptr;
-                    size     = 0;
-                    capacity = 0;
-                    return;
-                }
-            }
-            std::free(ptr);
-            ptr      = nullptr;
-            size     = 0;
-            capacity = 0;
-        }
-    }
-
-    bool valid() const noexcept { return ptr != nullptr && size > 0; }
+// Per-token bytes of one full-attention layer's K / V row of `E = num_kv_heads * head_dim` elements.
+struct KVRowBytes {
+    uint64_t k_data  = 0;
+    uint64_t v_data  = 0;
+    uint64_t k_scale = 0;
+    uint64_t v_scale = 0;
+    uint64_t total() const noexcept { return k_data + v_data + k_scale + v_scale; }
 };
 
-// ============================================================================
-// Exact KV Geometry & Byte Sizing Across All 4 KVDtypes
-// ============================================================================
-struct KVPoolGeometry {
-    KVDtype  kv_dtype         = KVDtype::BF16;
-    uint32_t page_tokens      = kDefaultGlobalPageTokens; // 64 or 256
-    uint32_t swa_ring_cap     = kSlidingWindow + kRingMargin; // 1040
-    uint32_t conv_ring_rows   = kSConvHistory + kRingMargin;  // 19
-    uint32_t conv_row_elems   = kKVDim + kKVDim + kHiddenSize + kHiddenSize; // 6656
+// Returns false for an unknown dtype. Scale blocks are FP16:
+//   BF16: K,V 2E | Q8_B32: K,V E + E/32*2 | WHT-Q8: K E + E/16*2, V E + E/32*2 | WHT-Q4: K E + E/16*2, V E/2 + E/32*2
+constexpr bool kv_row_bytes(KVDtype dt, uint64_t elems, KVRowBytes* out) noexcept {
+    KVRowBytes r{};
+    switch (dt) {
+        case KVDtype::BF16:
+            r.k_data = elems * 2ULL;
+            r.v_data = elems * 2ULL;
+            break;
+        case KVDtype::Q8_B32:
+            r.k_data  = elems;
+            r.v_data  = elems;
+            r.k_scale = (elems / 32ULL) * 2ULL;
+            r.v_scale = (elems / 32ULL) * 2ULL;
+            break;
+        case KVDtype::WHT_KQ8B16_VQ8B32:
+            r.k_data  = elems;
+            r.v_data  = elems;
+            r.k_scale = (elems / 16ULL) * 2ULL;
+            r.v_scale = (elems / 32ULL) * 2ULL;
+            break;
+        case KVDtype::WHT_KQ8B16_VQ4B32:
+            r.k_data  = elems;
+            r.v_data  = elems / 2ULL;
+            r.k_scale = (elems / 16ULL) * 2ULL;
+            r.v_scale = (elems / 32ULL) * 2ULL;
+            break;
+        default:
+            return false;
+    }
+    if (out != nullptr) *out = r;
+    return true;
+}
 
-    // Per-token per-visit plane sizes (8 KV heads x 128 head_dim = 1024 elems)
-    uint64_t k_data_tok_bytes       = 0;
-    uint64_t v_data_tok_bytes       = 0;
-    uint64_t k_scale_tok_bytes      = 0;
-    uint64_t v_scale_tok_bytes      = 0;
+// Paged pool plane order inside one full layer: [K | V | K scales | V scales | QSA compressed index keys].
+enum KVPlane : uint32_t {
+    kPlaneK      = 0,
+    kPlaneV      = 1,
+    kPlaneKScale = 2,
+    kPlaneVScale = 3,
+    kPlaneIndex  = 4,
+    kNumKVPlanes = 5,
+};
 
-    // Per-token per-visit K+V bytes (including scales when quantized)
-    uint64_t visit_token_bytes      = 0;
-    // Per-token bytes across all 8 full-attention visits
-    uint64_t full_token_bytes       = 0;
-    // Exact byte size of one Global Page (8 full visits x page_tokens)
-    uint64_t global_page_bytes      = 0;
-    uint64_t global_page_disk_bytes = 0; // Padded to kSsdFileAlign (16384)
+// Pool slab layout (layer-major, plane-major, page-major):
+//   slab[layer][plane][page] -> `plane_page_bytes[plane]` contiguous bytes
+// Per-page planes of every layer, concatenated in (layer, plane) order, form the contiguous `.ips` payload.
+struct KVPlaneLayout {
+    std::array<uint64_t, kNumKVPlanes> plane_page_bytes{};  // bytes of one page of one plane (0 = absent)
+    uint64_t layer_page_bytes = 0;                           // sum of plane_page_bytes (one page, one layer)
+    uint32_t num_layers       = 0;
 
-    // Per-sequence-slot ring sizes
-    uint32_t dspark_l1_init_cap     = 4096 + kRingMargin; // Growable up to max_model_len + kRingMargin for linear L1!
-    uint64_t swa_rings_bytes        = 0; // 40 visits x 1040 rows (162.5 MiB BF16)
-    uint64_t conv_rings_bytes       = 0; // 48 visits x 19 rows x 6656 x 2 B (11.58 MiB)
-    uint64_t dspark_kv_rings_bytes  = 0; // L0,L2 (2 x 1040 rows) + L1 (linear dspark_l1_init_cap rows) x 4096 B
-    uint64_t dspark_f_rnn_bytes     = 0; // 64 rows x 2304 x 2 B
-    uint64_t full_hot_bf16_bytes    = 0; // 8 visits x (4 + 64) rows x 4096 B
-    uint64_t max_snapshot_bytes     = 0; // Total prompt-boundary Leaf Ring Snapshot capacity
+    static KVPlaneLayout from(const KVPoolGeometry& g) noexcept {
+        KVPlaneLayout L{};
+        KVRowBytes rb{};
+        const uint64_t elems = static_cast<uint64_t>(g.spec.num_kv_heads) * g.spec.head_dim;
+        (void)kv_row_bytes(g.kv_dtype, elems, &rb);
+        const uint64_t pt = g.page_tokens;
+        L.plane_page_bytes[kPlaneK]      = pt * rb.k_data;
+        L.plane_page_bytes[kPlaneV]      = pt * rb.v_data;
+        L.plane_page_bytes[kPlaneKScale] = pt * rb.k_scale;
+        L.plane_page_bytes[kPlaneVScale] = pt * rb.v_scale;
+        if (g.spec.index_key_dim > 0 && g.spec.index_compress_ratio > 0) {
+            L.plane_page_bytes[kPlaneIndex] = (pt / g.spec.index_compress_ratio) *
+                                              static_cast<uint64_t>(g.spec.index_key_dim) * 2ULL;
+        }
+        for (uint64_t b : L.plane_page_bytes) L.layer_page_bytes += b;
+        L.num_layers = g.spec.num_full_layers;
+        return L;
+    }
 
-    static KVPoolGeometry compute(KVDtype dtype, uint32_t page_toks) noexcept;
+    // Byte offset of plane `p` of page `pid` of layer `layer` within a slab of `num_pages` pages.
+    uint64_t offset(uint32_t layer, uint32_t p, uint64_t pid, uint64_t num_pages) const noexcept {
+        uint64_t off = static_cast<uint64_t>(layer) * num_pages * layer_page_bytes;
+        for (uint32_t q = 0; q < p; ++q) off += num_pages * plane_page_bytes[q];
+        return off + pid * plane_page_bytes[p];
+    }
 };
 
 // ============================================================================
@@ -284,8 +154,7 @@ struct KVPoolGeometry {
 namespace quant {
 
 // Fast in-place normalized 128-point Walsh-Hadamard Transform: y = (1/sqrt(128)) * H_128 * x.
-// Self-inverse orthogonal transform: wht128_inplace(wht128_inplace(x)) == x, and
-// dot(wht128(q), wht128(k)) == dot(q, k).
+// Self-inverse orthogonal transform: wht128_inplace(wht128_inplace(x)) == x, dot(Hq, Hk) == dot(q, k).
 void wht128_inplace(float x[128]) noexcept;
 
 // BF16 <-> FP32 conversion helpers (round-to-nearest-even).
@@ -296,77 +165,76 @@ float    bf16_to_fp32(uint16_t b) noexcept;
 uint16_t fp32_to_fp16(float f) noexcept;
 float    fp16_to_fp32(uint16_t h) noexcept;
 
-// Quantize / dequantize one 1024-dim (8 heads x 128 dim) K or V vector according to KVDtype.
-// `is_key == true` applies WHT-128 before Q8_b16 quantization when dtype is WHT_KQ8B16_*.
-void quantize_kv_row(const float in_f32[kKVDim],
-                     KVDtype dtype,
-                     bool is_key,
-                     uint8_t* out_packed) noexcept;
+// Packed bytes of one K (`is_key`) or V row of `elems` elements: codes followed by FP16 block scales.
+uint64_t kv_row_packed_bytes(uint32_t elems, KVDtype dtype, bool is_key) noexcept;
 
-void dequantize_kv_row(const uint8_t* in_packed,
-                       KVDtype dtype,
-                       bool is_key,
-                       float out_f32[kKVDim]) noexcept;
+// Quantize / dequantize one K or V row of `elems` elements (`elems % 32 == 0`; WHT dtypes need
+// `elems % 128 == 0`). `is_key == true` applies WHT-128 per 128-element head before Q8_b16 for WHT dtypes.
+void quantize_kv_row(const float* in_f32, uint32_t elems, KVDtype dtype, bool is_key,
+                     uint8_t* out_packed) noexcept;
+void dequantize_kv_row(const uint8_t* in_packed, uint32_t elems, KVDtype dtype, bool is_key,
+                       float* out_f32) noexcept;
 
 } // namespace quant
 
 // ============================================================================
-// Canonicalized Prompt-Boundary Leaf Ring Snapshot (src/cache/ring_snapshot.cpp)
+// Opaque sectioned snapshot helpers (src/cache/snapshot_store.cpp)
 // ============================================================================
-struct LeafRingSnapshotData {
-    Hash256       entry_hash{};
-    Hash256       build_fp{};
-    uint32_t      prompt_len       = 0;
-    uint32_t      swa_rows         = 0; // min(prompt_len, 1040) unrolled rows
-    uint32_t      dspark_ctx_rows  = 0; // min(prompt_len, 1040) unrolled rows
-    KVDtype       kv_dtype         = KVDtype::BF16;
-    bool          has_dspark_state = true;
-    uint64_t      swa_bytes        = 0;
-    uint64_t      conv_bytes       = 0;
-    uint64_t      dspark_bytes     = 0;
-    uint64_t      hot_bf16_bytes   = 0;
-    AlignedBuffer payload;              // 16 KiB-aligned contiguous payload for RAM & F_NOCACHE SSD
+// Lay out `count` sections (`tag`, `flags`, `bytes` taken from `descs`; offsets ignored) at 16 KiB-aligned
+// offsets, allocate a pooled pre-faulted payload, and fill `out->num_sections` / `out->sections`.
+// Identity fields (hashes, prompt_len, family, layout_version) are left to the caller.
+Status layout_snapshot_sections(const SnapshotSectionDesc* descs, uint32_t count, RecurrentStateSnapshot* out);
 
-    uint64_t total_payload_bytes() const noexcept {
-        return swa_bytes + conv_bytes + dspark_bytes + hot_bf16_bytes;
+// Returns the section with `tag` (nullptr if absent).
+const SnapshotSectionDesc* find_snapshot_section(const RecurrentStateSnapshot& snap, uint32_t tag) noexcept;
+
+// Validates section bounds against the allocated payload (count <= kMaxSnapshotSections, 16 KiB-aligned
+// offsets, in-bounds byte ranges).
+bool snapshot_sections_valid(const RecurrentStateSnapshot& snap) noexcept;
+
+// ============================================================================
+// Codec-parameterized resume policy (roadmap §6.3, §6.5, §6.6)
+// ============================================================================
+struct ResumePolicy {
+    uint32_t granularity   = 1;  // codec resume_granularity() (absolute resume grid; 1 = any position)
+    uint32_t max_backoff   = 0;  // codec max_resume_backoff()
+    uint32_t min_pass_rows = 0;  // codec min_pass_rows()
+    const RecurrentStateCodec* codec = nullptr; // snapshot boundary oracle (nullable)
+
+    static ResumePolicy from(const RecurrentStateCodec* c) noexcept {
+        ResumePolicy p{};
+        if (c != nullptr) {
+            p.granularity   = c->resume_granularity() > 0 ? c->resume_granularity() : 1u;
+            p.max_backoff   = c->max_resume_backoff();
+            p.min_pass_rows = c->min_pass_rows();
+            p.codec         = c;
+        }
+        return p;
+    }
+
+    uint32_t floor_to_grid(uint32_t n) const noexcept {
+        return (granularity <= 1u) ? n : (n / granularity) * granularity;
+    }
+
+    bool is_boundary(int32_t tok) const noexcept {
+        return codec != nullptr && codec->is_snapshot_boundary(tok);
     }
 };
 
-// Compute exact unaligned payload bytes required for `capture_leaf_ring_snapshot` at `prompt_len`.
-uint64_t compute_leaf_ring_snapshot_bytes(const SequenceKVState& slot,
-                                          const KVPoolGeometry& geom,
-                                          uint32_t prompt_len) noexcept;
-
-// Capture canonical unrolled state from `slot` at `prompt_len` into `out_snap` (and `slot.swa_ring_snapshot`).
-Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
-                                  const KVPoolGeometry& geom,
-                                  MetalCommandStream& stream,
-                                  const int32_t* token_ids,
-                                  uint32_t prompt_len,
-                                  const Hash256& build_fp,
-                                  LeafRingSnapshotData* out_snap);
-
-// Restore canonical unrolled state from `snap` into `slot` at `resume_len` (after min_pass_rows>=17 backoff).
-Status restore_leaf_ring_snapshot(SequenceKVState& slot,
-                                  const KVPoolGeometry& geom,
-                                  MetalCommandStream& stream,
-                                  const LeafRingSnapshotData& snap,
-                                  uint32_t resume_len);
-
-// Returns true if `token_id` is an Inkling turn/message boundary delimiter where an intermediate
-// checkpoint snapshot is advantageous (`<|end_message|>` 200010, `<|message_user|>` 200000, etc.).
-constexpr bool is_inkling_turn_boundary_token(int32_t token_id) noexcept {
-    return token_id == kTokEndMessage || token_id == kTokEos ||
-           token_id == kTokMsgUser || token_id == kTokMsgModel ||
-           token_id == kTokMsgSystem || token_id == kTokMsgTool;
-}
-
-// Find all turn-aligned prefix lengths in `token_ids[0..num_tokens)`.
-std::vector<uint32_t> find_inkling_turn_boundaries(const int32_t* token_ids, uint32_t num_tokens);
+// Grid-floored candidate snapshot lengths just past every codec boundary token in `token_ids[0..n)`.
+std::vector<uint32_t> find_snapshot_boundaries(const int32_t* token_ids, uint32_t num_tokens,
+                                               const ResumePolicy& policy);
 
 // ============================================================================
-// Persistent NVMe SSD F_NOCACHE + F_RDAHEAD=0 Store (src/cache/ssd_store.cpp)
+// Persistent NVMe SSD F_NOCACHE + F_RDAHEAD=0 Store v2 (src/cache/ssd_store.cpp)
 // ============================================================================
+// Identity salted into every `.ips` / `.idt` header; mismatching files are cache MISSES.
+struct SsdStoreIdentity {
+    ModelFamily    family         = ModelFamily::Unknown;
+    uint16_t       layout_version = 0;   // RecurrentStateCodec::layout_version()
+    KVGeometrySpec spec{};               // num_full_layers / num_kv_heads / head_dim written to `.ips`
+};
+
 class SsdStore {
 public:
     SsdStore() = default;
@@ -378,23 +246,25 @@ public:
     Status init(const std::string& cache_dir,
                 const Hash256& build_fp,
                 uint64_t max_bytes,
-                uint32_t io_threads);
+                uint32_t io_threads,
+                const SsdStoreIdentity& identity);
 
     void shutdown();
 
     bool is_enabled() const noexcept { return enabled_; }
+    const SsdStoreIdentity& identity() const noexcept { return identity_; }
 
-    // Synchronous or thread-pool batched 16 KiB-aligned F_NOCACHE pread of Global Pages (.ips).
+    // 16 KiB-aligned F_NOCACHE `.ips` global pages (SsdGlobalPageHeader v2).
     bool has_global_page(const Hash256& page_hash) const;
     Status write_global_page(const Hash256& page_hash,
                              uint32_t page_tokens,
                              KVDtype kv_dtype,
-                             const void* payload_16k_aligned,
+                             const void* payload,
                              uint64_t payload_bytes);
     Status read_global_page(const Hash256& page_hash,
                             uint32_t expected_page_tokens,
                             KVDtype expected_dtype,
-                            void* dst_16k_aligned,
+                            void* dst,
                             uint64_t expected_payload_bytes,
                             uint64_t* out_bytes_read = nullptr,
                             double* out_elapsed_ms = nullptr);
@@ -403,20 +273,20 @@ public:
     Status read_global_pages_batch(const std::vector<Hash256>& page_hashes,
                                    uint32_t expected_page_tokens,
                                    KVDtype expected_dtype,
-                                   const std::vector<void*>& dst_ptrs_16k_aligned,
+                                   const std::vector<void*>& dst_ptrs,
                                    uint64_t expected_page_bytes,
                                    uint64_t* out_total_bytes_read,
                                    double* out_elapsed_ms);
 
-    // 16 KiB-aligned F_NOCACHE read/write of canonicalized Leaf Tail Snapshots (.idt).
+    // 16 KiB-aligned F_NOCACHE `.idt` sectioned snapshots (SsdLeafTailHeaderV2).
     bool has_leaf_tail(const Hash256& entry_hash) const;
     std::vector<uint32_t> tail_prompt_lengths() const;
     bool try_claim_async_write(const Hash256& key);
     void release_async_write_claim(const Hash256& key);
-    Status write_leaf_tail(const LeafRingSnapshotData& snap);
+    Status write_leaf_tail(const RecurrentStateSnapshot& snap);
+    // Rejects format_version != 2 and model_family / layout_version mismatches (FormatError == cache miss).
     Status read_leaf_tail(const Hash256& entry_hash,
-                          KVDtype expected_dtype,
-                          LeafRingSnapshotData* out_snap,
+                          RecurrentStateSnapshot* out_snap,
                           uint64_t* out_bytes_read = nullptr,
                           double* out_elapsed_ms = nullptr);
 
@@ -475,16 +345,17 @@ private:
     Status pread_striped_aligned(int fd, void* dst, uint64_t aligned_bytes, uint64_t file_offset);
     Status pwrite_striped_aligned(int fd, const void* src, uint64_t aligned_bytes, uint64_t file_offset);
 
-    bool        enabled_ = false;
-    std::string base_dir_;
-    std::string fp_dir_;
-    std::string pages_dir_;
-    std::string tails_dir_;
-    Hash256     build_fp_{};
-    uint64_t    max_bytes_ = 0;
+    bool             enabled_ = false;
+    std::string      base_dir_;
+    std::string      fp_dir_;
+    std::string      pages_dir_;
+    std::string      tails_dir_;
+    Hash256          build_fp_{};
+    uint64_t         max_bytes_ = 0;
+    SsdStoreIdentity identity_{};
 
     mutable std::mutex                                                  mu_;
-    std::list<Hash256>                                                  lru_list_; // front = most recent, back = oldest
+    std::list<Hash256>                                                  lru_list_; // front = most recent
     std::unordered_map<Hash256, std::pair<DiskEntry, std::list<Hash256>::iterator>, Hash256Hasher> entries_;
     std::unordered_set<Hash256, Hash256Hasher>                          pending_writes_;
     std::atomic<uint64_t>                                               current_bytes_{0};
@@ -498,7 +369,7 @@ private:
     uint32_t                          active_tasks_ = 0;
     bool                              stop_workers_ = false;
 
-    // Bounded background async writer thread pool (2-4 threads, 2 GiB memory cap)
+    // Bounded background async writer thread pool (3 threads, 2 GiB memory cap)
     std::vector<std::thread>          write_workers_;
     mutable std::mutex                write_mu_;
     std::condition_variable           write_cv_;
@@ -524,8 +395,8 @@ private:
 // ============================================================================
 struct RadixLookupResult {
     uint32_t             matched_full_pages = 0;     // Number of full pages matched from start
-    uint32_t             raw_matched_tokens = 0;     // Raw matched token length before bitwise backoff
-    uint32_t             effective_resume   = 0;     // Resume cursor AFTER align_resume_len_bitwise()
+    uint32_t             raw_matched_tokens = 0;     // Raw matched token length before alignment
+    uint32_t             effective_resume   = 0;     // Resume cursor AFTER codec-parameterized alignment
     uint32_t             snapshot_len       = 0;     // Snapshot prompt_len if leaf snapshot matched
     bool                 all_pages_in_ram   = false;
     bool                 any_from_ram       = false;
@@ -549,10 +420,10 @@ public:
                       bool on_ssd,
                       std::vector<Hash256>* out_page_hashes = nullptr);
 
-    // Register a prompt-boundary Leaf Ring Snapshot at `prompt_len` in L1 RAM (and optionally L2 SSD).
+    // Register a prompt-boundary RecurrentStateSnapshot at `prompt_len` in L1 RAM (and optionally L2 SSD).
     void insert_leaf_snapshot(const int32_t* token_ids,
                               uint32_t prompt_len,
-                              std::shared_ptr<LeafRingSnapshotData> ram_snap,
+                              std::shared_ptr<RecurrentStateSnapshot> ram_snap,
                               bool on_ssd);
 
     // Pre-evict LRU RAM snapshots to make room for an incoming snapshot BEFORE allocating its buffer,
@@ -560,7 +431,7 @@ public:
     void evict_ram_snapshots_for_incoming(uint64_t incoming_bytes);
 
     // Retrieve an L1 RAM leaf snapshot by its entry_hash (nullptr if evicted or SSD-only).
-    std::shared_ptr<LeafRingSnapshotData> get_ram_leaf_snapshot(const Hash256& entry_hash);
+    std::shared_ptr<RecurrentStateSnapshot> get_ram_leaf_snapshot(const Hash256& entry_hash);
 
     // Mark a page as evicted from RAM (ram_page_id -> -1) or present on SSD.
     void mark_page_evicted_from_ram(const Hash256& page_hash);
@@ -573,14 +444,16 @@ public:
     void release_page_ref(const Hash256& page_hash);
 
     // Pick lowest-LRU unreferenced (ref_count == 0) RAM page to evict when pool is full.
-    // Returns true and outputs (page_hash, physical_page_id) if an evictable page was found.
     bool select_evictable_ram_page(Hash256* out_page_hash, int32_t* out_physical_page_id);
 
-    // Lookup longest usable prefix across L1 RAM and L2 SSD, enforcing `align_resume_len_bitwise`.
+    // Lookup longest usable prefix across L1 RAM and L2 SSD. Snapshot candidates (registered leaves, SSD
+    // tails, the full prompt, codec boundaries) are floored to `policy.granularity`; the resume cursor is
+    // `align_resume_len_bitwise(num_tokens, slen, slen, policy.max_backoff, policy.min_pass_rows)`.
     RadixLookupResult lookup(const int32_t* token_ids,
                              uint32_t num_tokens,
                              const SsdStore* ssd,
-                             bool require_ring_snapshot) const;
+                             bool require_snapshot,
+                             const ResumePolicy& policy) const;
 
     uint64_t ram_snapshot_bytes_used() const noexcept;
     uint32_t cached_ram_pages_count() const noexcept;
@@ -600,12 +473,12 @@ private:
     };
 
     struct LeafEntry {
-        Hash256                               entry_hash{};
-        uint32_t                              prompt_len = 0;
-        std::vector<int32_t>                  prefix_tokens;
-        std::shared_ptr<LeafRingSnapshotData> ram_snap;
-        bool                                  on_ssd = false;
-        mutable uint64_t                      last_access_tick = 0;
+        Hash256                                 entry_hash{};
+        uint32_t                                prompt_len = 0;
+        std::vector<int32_t>                    prefix_tokens;
+        std::shared_ptr<RecurrentStateSnapshot> ram_snap;
+        bool                                    on_ssd = false;
+        mutable uint64_t                        last_access_tick = 0;
     };
 
     void evict_ram_snapshots_to_budget_locked(uint64_t incoming_bytes);

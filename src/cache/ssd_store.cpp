@@ -1,9 +1,16 @@
-// src/cache/ssd_store.cpp — Persistent NVMe SSD Store with Strict 16 KiB (kSsdFileAlign)
+// src/cache/ssd_store.cpp — Persistent NVMe SSD Store v2 (roadmap §6.4) with Strict 16 KiB (kSsdFileAlign)
 // F_NOCACHE + F_RDAHEAD=0 I/O, Multi-Threaded Parallel pread/pwrite, BLAKE3 Checksums,
 // Atomic Temp+Rename Writes, LRU Quota Eviction, and Prometheus Telemetry.
+//
+// `.ips` = SsdGlobalPageHeader (format_version 2, generic geometry + model_family) + contiguous page payload.
+// `.idt` = SsdLeafTailHeaderV2 (model_family, codec layout_version, section table) + opaque snapshot payload.
+// Both headers keep a BLAKE3 payload checksum in padding[0..32). Readers reject any format_version != 2 and
+// any model_family / layout_version / geometry mismatch as a cache MISS.
 
 #include "cache_internal.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -16,8 +23,25 @@ namespace dynamo::cache {
 
 namespace {
 
-inline constexpr uint16_t kChecksumTag = 0xB301u;
+inline constexpr uint32_t kTailChecksumTag = 0xB3010002u; // SsdLeafTailHeaderV2::reserved_u32
 thread_local bool g_in_ssd_worker = false;
+
+bool leaf_tail_header_ok(const SsdLeafTailHeaderV2& h, const Hash256& build_fp, const SsdStoreIdentity& id) noexcept {
+    if (std::memcmp(h.magic, kSsdLeafTailMagic, 4) != 0) return false;
+    if (h.format_version != kSsdFormatVersionV2) return false;
+    if (h.prompt_len == 0) return false;
+    if (h.model_family != static_cast<uint16_t>(id.family)) return false;
+    if (h.layout_version != id.layout_version) return false;
+    if (h.num_sections > kMaxSnapshotSections) return false;
+    if ((h.payload_bytes % kSsdFileAlign) != 0) return false;
+    if (std::memcmp(h.build_fp, build_fp.data(), 32) != 0) return false;
+    for (uint32_t i = 0; i < h.num_sections; ++i) {
+        const SnapshotSectionDesc& d = h.sections[i];
+        if ((d.offset % kSsdFileAlign) != 0) return false;
+        if (d.offset > h.payload_bytes || d.bytes > h.payload_bytes - d.offset) return false;
+    }
+    return true;
+}
 
 void configure_fd_nocache(int fd) noexcept {
 #ifdef F_NOCACHE
@@ -78,7 +102,8 @@ SsdStore::~SsdStore() {
 Status SsdStore::init(const std::string& cache_dir,
                       const Hash256& build_fp,
                       uint64_t max_bytes,
-                      uint32_t io_threads) {
+                      uint32_t io_threads,
+                      const SsdStoreIdentity& identity) {
     shutdown();
     if (cache_dir.empty() || max_bytes == 0) {
         enabled_ = false;
@@ -88,6 +113,7 @@ Status SsdStore::init(const std::string& cache_dir,
     base_dir_  = cache_dir;
     build_fp_  = build_fp;
     max_bytes_ = max_bytes;
+    identity_  = identity;
     fp_dir_    = base_dir_ + "/" + hash_to_hex(build_fp_).substr(0, 16);
     pages_dir_ = fp_dir_ + "/pages";
     tails_dir_ = fp_dir_ + "/tails";
@@ -120,14 +146,13 @@ Status SsdStore::init(const std::string& cache_dir,
                 if (is_tail) {
                     int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
                     if (fd < 0) continue;
-                    SsdLeafTailHeader thdr{};
+                    // Only advertise tails this store can actually restore (v2, same family & layout).
+                    SsdLeafTailHeaderV2 thdr{};
                     ssize_t nr = ::pread(fd, &thdr, sizeof(thdr), 0);
                     ::close(fd);
                     if (nr != static_cast<ssize_t>(sizeof(thdr)) ||
-                        std::memcmp(thdr.magic, kSsdLeafTailMagic, 4) != 0 ||
-                        thdr.format_version != 1 ||
-                        thdr.prompt_len == 0 ||
-                        std::memcmp(thdr.build_fp, build_fp_.data(), 32) != 0) {
+                        !leaf_tail_header_ok(thdr, build_fp_, identity_) ||
+                        fsize != kSsdFileAlign + thdr.payload_bytes) {
                         continue;
                     }
                     plen = thdr.prompt_len;
@@ -411,13 +436,13 @@ Status SsdStore::write_global_page(const Hash256& page_hash,
     auto* hdr = reinterpret_cast<SsdGlobalPageHeader*>(hdr_buf.ptr);
     std::memset(hdr, 0, sizeof(SsdGlobalPageHeader));
     std::memcpy(hdr->magic, kSsdGlobalPageMagic, 4);
-    hdr->format_version  = 1;
+    hdr->format_version  = kSsdFormatVersionV2;
     hdr->page_tokens     = page_tokens;
     hdr->kv_dtype        = static_cast<uint8_t>(kv_dtype);
-    hdr->num_full_visits = static_cast<uint8_t>(kNumFullVisits);
-    hdr->reserved_u16    = kChecksumTag;
-    hdr->kv_heads        = kNumKVHeads;
-    hdr->head_dim        = kHeadDim;
+    hdr->num_full_layers = static_cast<uint8_t>(identity_.spec.num_full_layers);
+    hdr->model_family    = static_cast<uint16_t>(identity_.family);
+    hdr->kv_heads        = identity_.spec.num_kv_heads;
+    hdr->head_dim        = identity_.spec.head_dim;
     hdr->payload_bytes   = aligned_payload_bytes;
     std::memcpy(hdr->build_fp, build_fp_.data(), 32);
     std::memcpy(hdr->prefix_hash, page_hash.data(), 32);
@@ -504,12 +529,13 @@ Status SsdStore::read_global_page(const Hash256& page_hash,
     const uint64_t aligned_expected = align_up(expected_payload_bytes, kSsdFileAlign);
 
     if (std::memcmp(hdr->magic, kSsdGlobalPageMagic, 4) != 0 ||
-        hdr->format_version != 1 ||
+        hdr->format_version != kSsdFormatVersionV2 ||
         hdr->page_tokens != expected_page_tokens ||
         hdr->kv_dtype != static_cast<uint8_t>(expected_dtype) ||
-        hdr->num_full_visits != kNumFullVisits ||
-        hdr->kv_heads != kNumKVHeads ||
-        hdr->head_dim != kHeadDim ||
+        hdr->num_full_layers != identity_.spec.num_full_layers ||
+        hdr->model_family != static_cast<uint16_t>(identity_.family) ||
+        hdr->kv_heads != identity_.spec.num_kv_heads ||
+        hdr->head_dim != identity_.spec.head_dim ||
         hdr->payload_bytes != aligned_expected ||
         std::memcmp(hdr->build_fp, build_fp_.data(), 32) != 0 ||
         std::memcmp(hdr->prefix_hash, page_hash.data(), 32) != 0) {
@@ -532,9 +558,9 @@ Status SsdStore::read_global_page(const Hash256& page_hash,
     ::close(fd);
     if (!st.ok()) return st;
 
-    // Verify BLAKE3 payload checksum if present
-    if (hdr->reserved_u16 == kChecksumTag) {
-        Hash256 actual_csum = blake3_ssd_payload_checksum(read_target, aligned_expected);
+    // v2 pages always carry the BLAKE3 payload checksum in padding[0..32).
+    {
+        const Hash256 actual_csum = blake3_ssd_payload_checksum(read_target, aligned_expected);
         if (std::memcmp(actual_csum.data(), hdr->padding, 32) != 0) {
             return Status::Err(ErrorCode::FormatError, "SsdGlobalPage payload BLAKE3 checksum mismatch");
         }
@@ -645,15 +671,15 @@ Status SsdStore::read_global_pages_batch(const std::vector<Hash256>& page_hashes
     return Status::Ok();
 }
 
-Status SsdStore::write_leaf_tail(const LeafRingSnapshotData& snap) {
+Status SsdStore::write_leaf_tail(const RecurrentStateSnapshot& snap) {
     if (!enabled_) {
         return Status::Err(ErrorCode::Unsupported, "SSD store is not enabled");
     }
-    if (!snap.payload.valid() || snap.prompt_len == 0) {
+    if (!snap.payload.valid() || snap.prompt_len == 0 || !snapshot_sections_valid(snap)) {
         return Status::Err(ErrorCode::InvalidArgument, "write_leaf_tail: invalid snapshot");
     }
 
-    const uint64_t raw_payload_bytes     = snap.total_payload_bytes();
+    const uint64_t raw_payload_bytes     = std::max<uint64_t>(snap.payload_bytes(), 1ULL);
     const uint64_t aligned_payload_bytes = align_up(raw_payload_bytes, kSsdFileAlign);
     const uint64_t total_file_bytes      = kSsdFileAlign + aligned_payload_bytes;
 
@@ -670,20 +696,19 @@ Status SsdStore::write_leaf_tail(const LeafRingSnapshotData& snap) {
     Status st = AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf);
     if (!st.ok()) return st;
 
-    auto* hdr = reinterpret_cast<SsdLeafTailHeader*>(hdr_buf.ptr);
-    std::memset(hdr, 0, sizeof(SsdLeafTailHeader));
+    auto* hdr = reinterpret_cast<SsdLeafTailHeaderV2*>(hdr_buf.ptr);
+    std::memset(hdr, 0, sizeof(SsdLeafTailHeaderV2));
     std::memcpy(hdr->magic, kSsdLeafTailMagic, 4);
-    hdr->format_version   = 1;
-    hdr->prompt_len       = snap.prompt_len;
-    hdr->swa_rows         = snap.swa_rows;
-    hdr->dspark_ctx_rows  = snap.dspark_ctx_rows;
-    hdr->kv_dtype         = static_cast<uint8_t>(snap.kv_dtype);
-    hdr->has_dspark_state = snap.has_dspark_state ? 1u : 0u;
-    hdr->reserved_u16     = kChecksumTag;
-    hdr->swa_bytes        = snap.swa_bytes;
-    hdr->conv_bytes       = snap.conv_bytes;
-    hdr->dspark_bytes     = snap.dspark_bytes;
-    hdr->hot_bf16_bytes   = snap.hot_bf16_bytes;
+    hdr->format_version = kSsdFormatVersionV2;
+    hdr->prompt_len     = snap.prompt_len;
+    hdr->model_family   = static_cast<uint16_t>(snap.family);
+    hdr->layout_version = snap.layout_version;
+    hdr->num_sections   = snap.num_sections;
+    hdr->reserved_u32   = kTailChecksumTag;
+    hdr->payload_bytes  = aligned_payload_bytes;
+    for (uint32_t i = 0; i < snap.num_sections; ++i) {
+        hdr->sections[i] = snap.sections[i];
+    }
     std::memcpy(hdr->build_fp, build_fp_.data(), 32);
     std::memcpy(hdr->entry_hash, snap.entry_hash.data(), 32);
 
@@ -725,8 +750,7 @@ Status SsdStore::write_leaf_tail(const LeafRingSnapshotData& snap) {
 }
 
 Status SsdStore::read_leaf_tail(const Hash256& entry_hash,
-                                KVDtype expected_dtype,
-                                LeafRingSnapshotData* out_snap,
+                                RecurrentStateSnapshot* out_snap,
                                 uint64_t* out_bytes_read,
                                 double* out_elapsed_ms) {
     if (!enabled_) {
@@ -752,31 +776,29 @@ Status SsdStore::read_leaf_tail(const Hash256& entry_hash,
         return st;
     }
 
-    const auto* hdr = reinterpret_cast<const SsdLeafTailHeader*>(tl_idt_hdr);
-    if (std::memcmp(hdr->magic, kSsdLeafTailMagic, 4) != 0 ||
-        hdr->format_version != 1 ||
-        hdr->prompt_len == 0 ||
-        hdr->kv_dtype != static_cast<uint8_t>(expected_dtype) ||
-        std::memcmp(hdr->build_fp, build_fp_.data(), 32) != 0 ||
+    const auto* hdr = reinterpret_cast<const SsdLeafTailHeaderV2*>(tl_idt_hdr);
+    if (!leaf_tail_header_ok(*hdr, build_fp_, identity_) ||
+        hdr->payload_bytes == 0 ||
         std::memcmp(hdr->entry_hash, entry_hash.data(), 32) != 0) {
         ::close(fd);
-        return Status::Err(ErrorCode::FormatError, "SsdLeafTailHeader validation failed");
+        return Status::Err(ErrorCode::FormatError, "SsdLeafTailHeaderV2 validation failed (cache miss)");
     }
 
-    uint64_t raw_payload = hdr->swa_bytes + hdr->conv_bytes + hdr->dspark_bytes + hdr->hot_bf16_bytes;
-    uint64_t aligned_payload = align_up(raw_payload, kSsdFileAlign);
-
-    out_snap->entry_hash       = entry_hash;
-    out_snap->build_fp         = build_fp_;
-    out_snap->prompt_len       = hdr->prompt_len;
-    out_snap->swa_rows         = hdr->swa_rows;
-    out_snap->dspark_ctx_rows  = hdr->dspark_ctx_rows;
-    out_snap->kv_dtype         = expected_dtype;
-    out_snap->has_dspark_state = (hdr->has_dspark_state != 0);
-    out_snap->swa_bytes        = hdr->swa_bytes;
-    out_snap->conv_bytes       = hdr->conv_bytes;
-    out_snap->dspark_bytes     = hdr->dspark_bytes;
-    out_snap->hot_bf16_bytes   = hdr->hot_bf16_bytes;
+    const uint64_t aligned_payload = hdr->payload_bytes;
+    out_snap->payload.reset();
+    out_snap->entry_hash     = entry_hash;
+    out_snap->build_fp       = build_fp_;
+    out_snap->prompt_len     = hdr->prompt_len;
+    out_snap->family         = static_cast<ModelFamily>(hdr->model_family);
+    out_snap->layout_version = hdr->layout_version;
+    out_snap->num_sections   = hdr->num_sections;
+    out_snap->sections       = {};
+    for (uint32_t i = 0; i < hdr->num_sections; ++i) {
+        out_snap->sections[i] = hdr->sections[i];
+    }
+    const uint32_t checksum_tag = hdr->reserved_u32;
+    Hash256 stored_csum{};
+    std::memcpy(stored_csum.data(), hdr->padding, 32);
 
     st = AlignedBuffer::allocate(aligned_payload, &out_snap->payload);
     if (!st.ok()) {
@@ -786,11 +808,14 @@ Status SsdStore::read_leaf_tail(const Hash256& entry_hash,
 
     st = pread_striped_aligned(fd, out_snap->payload.ptr, aligned_payload, kSsdFileAlign);
     ::close(fd);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        out_snap->payload.reset();
+        return st;
+    }
 
-    if (hdr->reserved_u16 == kChecksumTag) {
-        Hash256 actual_csum = blake3_ssd_payload_checksum(out_snap->payload.ptr, aligned_payload);
-        if (std::memcmp(actual_csum.data(), hdr->padding, 32) != 0) {
+    if (checksum_tag == kTailChecksumTag) {
+        const Hash256 actual_csum = blake3_ssd_payload_checksum(out_snap->payload.ptr, aligned_payload);
+        if (actual_csum != stored_csum) {
             out_snap->payload.reset();
             return Status::Err(ErrorCode::FormatError, "SsdLeafTail payload BLAKE3 checksum mismatch");
         }

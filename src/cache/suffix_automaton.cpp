@@ -1,8 +1,8 @@
-// src/model/suffix_automaton.cpp — Stage-0 <5 us Online Suffix Automaton Prompt-Lookup Drafter
-// Implements `dynamo::SuffixAutomaton` from include/dynamo/engine.hpp.
-// Zero GPU overhead; seamlessly cascades into Stage-1 DSpark MTP7 on miss or hysteresis cooldown.
+// src/cache/suffix_automaton.cpp — Stage-0 <5 us Online Suffix Automaton Prompt-Lookup Drafter
+// Implements `dynamo::SuffixAutomaton` from include/dynamo/engine.hpp (family-agnostic token-history drafter).
+// Zero GPU overhead; cascades into the family's learned drafter on miss or hysteresis cooldown.
 
-#include "dynamo/engine.hpp"
+#include "suffix_automaton.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,11 +21,13 @@ public:
     SuffixAutomatonImpl(uint32_t min_ngram,
                         uint32_t confident_match,
                         uint32_t max_copy_k,
-                        uint32_t cooldown_steps)
+                        uint32_t cooldown_steps,
+                        std::vector<int32_t> stop_token_ids)
         : min_ngram_(std::max<uint32_t>(1u, min_ngram)),
           confident_match_(std::max(min_ngram_, confident_match)),
           max_copy_k_(std::max<uint32_t>(1u, max_copy_k)),
-          cooldown_steps_(cooldown_steps) {
+          cooldown_steps_(cooldown_steps),
+          stop_token_ids_(std::move(stop_token_ids)) {
         reset();
     }
 
@@ -85,8 +87,8 @@ public:
         uint32_t emitted = 0;
         for (uint32_t i = 0; i < limit; ++i) {
             const int32_t tok = tokens_[start + i];
-            // Always truncate strictly before EOS token (200006)
-            if (tok == kTokEos) {
+            // Always truncate strictly before a family stop / EOS token.
+            if (std::find(stop_token_ids_.begin(), stop_token_ids_.end(), tok) != stop_token_ids_.end()) {
                 break;
             }
             out_draft_ids[emitted++] = tok;
@@ -260,6 +262,7 @@ private:
     uint32_t confident_match_;
     uint32_t max_copy_k_;
     uint32_t cooldown_steps_;
+    std::vector<int32_t> stop_token_ids_;
 
     std::vector<int32_t> tokens_;
     std::vector<State>   states_;
@@ -275,7 +278,20 @@ std::unique_ptr<SuffixAutomaton> SuffixAutomaton::create(uint32_t min_ngram,
                                                          uint32_t confident_match,
                                                          uint32_t max_copy_k,
                                                          uint32_t cooldown_steps) {
-    return std::make_unique<SuffixAutomatonImpl>(min_ngram, confident_match, max_copy_k, cooldown_steps);
+    return cache::create_suffix_automaton(min_ngram, confident_match, max_copy_k, cooldown_steps, {});
 }
+
+namespace cache {
+
+std::unique_ptr<SuffixAutomaton> create_suffix_automaton(uint32_t min_ngram,
+                                                         uint32_t confident_match,
+                                                         uint32_t max_copy_k,
+                                                         uint32_t cooldown_steps,
+                                                         std::vector<int32_t> stop_token_ids) {
+    return std::make_unique<SuffixAutomatonImpl>(min_ngram, confident_match, max_copy_k, cooldown_steps,
+                                                 std::move(stop_token_ids));
+}
+
+} // namespace cache
 
 } // namespace dynamo

@@ -7,6 +7,7 @@
 #include "dynamo/engine.hpp"
 #include "dynamo/kv_cache.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -15,6 +16,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace dynamo::cache {
@@ -61,11 +64,30 @@ struct SchedulerStepPlan {
     }
 };
 
+// Family-supplied scheduling parameters (the scheduler itself knows no family token ids or geometry).
+struct SchedulerFamilyHooks {
+    std::vector<int32_t> eos_token_ids;      // finish with FinishReason::Stop (unless ignore_eos / min_tokens)
+    uint32_t             min_pass_rows = 0;  // never leave a non-final prefill remainder in [1, min_pass_rows)
+    uint32_t             resume_granularity = 1; // non-final prefill chunks end on this absolute grid
+
+    // Resume parameters from the family codec (nullable) plus the tokenizer's EOS ids.
+    static SchedulerFamilyHooks from_codec(const RecurrentStateCodec* codec, std::vector<int32_t> eos_ids) {
+        SchedulerFamilyHooks h{};
+        h.eos_token_ids = std::move(eos_ids);
+        if (codec != nullptr) {
+            h.min_pass_rows      = codec->min_pass_rows();
+            h.resume_granularity = std::max<uint32_t>(1u, codec->resume_granularity());
+        }
+        return h;
+    }
+};
+
 class ContinuousBatchScheduler {
 public:
     ContinuousBatchScheduler(const EngineConfig& cfg,
                              KVCacheManager& kv_mgr,
-                             MetalCommandStream& stream);
+                             MetalCommandStream& stream,
+                             SchedulerFamilyHooks hooks = {});
     ~ContinuousBatchScheduler() = default;
 
     ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
@@ -80,7 +102,7 @@ public:
     Status schedule_next_step(SchedulerStepPlan* out_plan);
 
     // Record completion of a prefill chunk (`chunk_tokens` processed).
-    // When `chunk_start + chunk_tokens == prompt_len`, captures prompt-boundary Ring Snapshot.
+    // When `chunk_start + chunk_tokens == prompt_len`, captures the prompt-boundary snapshot (via the KV manager's codec).
     // If `first_sampled_token >= 0`, immediately emits token 1 and transitions to Decoding (or finishes if max_tokens==1).
     Status complete_prefill_chunk(uint32_t slot_id,
                                   uint32_t chunk_tokens,
@@ -131,9 +153,10 @@ private:
     bool is_stop_token(const SamplingParams& sp, int32_t tok, uint32_t cur_gen_len) const noexcept;
     void finish_slot_locked(ActiveSlot& s, FinishReason reason, const std::string& err_msg = "");
 
-    EngineConfig        cfg_;
-    KVCacheManager&     kv_mgr_;
-    MetalCommandStream& stream_;
+    EngineConfig         cfg_;
+    KVCacheManager&      kv_mgr_;
+    MetalCommandStream&  stream_;
+    SchedulerFamilyHooks hooks_;
 
     mutable std::mutex         mu_;
     std::vector<ActiveSlot>    slots_;
