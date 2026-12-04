@@ -75,7 +75,10 @@ public:
         if (info.family != ModelFamily::Inkling2) {
             return Status::Err(ErrorCode::InvalidArgument, "inkling2::defaults: bundle is not an Inkling2 bundle");
         }
-        const EngineConfig v018{}; // v0.18.0 dynamo-serve defaults == EngineConfig defaults
+        // v0.18.0 `dynamo-serve` defaults: EngineConfig defaults except `prefill_chunk = 4096`
+        // (src/main_serve.cpp v0.18.0 set it explicitly before parsing flags).
+        EngineConfig v018{};
+        v018.prefill_chunk = 4096u;
         ModelDefaults d;
         d.served_model_name = "inkling-2-mini";
         d.metallib_name     = kMetallibName;
@@ -94,7 +97,7 @@ public:
                                 (1u << static_cast<uint32_t>(KVDtype::WHT_KQ8B16_VQ4B32));
         d.default_max_model_len = v018.max_model_len;  // 65536
         d.max_model_len_cap     = 1048576u;
-        d.default_prefill_chunk = v018.prefill_chunk;  // 2048
+        d.default_prefill_chunk = v018.prefill_chunk;  // 4096 (v0.18.0 dynamo-serve)
         d.default_busy_chunk    = v018.busy_chunk;     // 2048
         *out = std::move(d);
         return Status::Ok();

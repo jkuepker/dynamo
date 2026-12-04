@@ -10,6 +10,8 @@
 
 #include "inkling2_state_codec.hpp"
 
+#include "inkling2_config.hpp"
+
 #include "cache/kv_pool_views.hpp"
 
 #include <algorithm>
@@ -20,6 +22,11 @@
 #endif
 
 namespace dynamo::inkling2 {
+
+// The build fingerprint salts `kSnapshotLayoutVersion`; the codec reports `kStateCodecLayoutVersion`.
+// They must move together so a layout bump always invalidates SSD leaf snapshots.
+static_assert(kStateCodecLayoutVersion == kSnapshotLayoutVersion,
+              "codec layout_version must equal the fingerprint-salted snapshot layout version");
 
 namespace {
 
@@ -267,7 +274,7 @@ VisitKVViews get_visit_kv_views(const KVCacheManager& mgr,
     } else {
         uint32_t lv = local_visit_index(visit_idx);
         if (rs != nullptr && rs->swa_kv_rings.valid() && lv < kNumLocalVisits) {
-            const InklingRingGeometry g = InklingRingGeometry::compute(slot.kv_dtype);
+            const InklingRingGeometry g = InklingRingGeometry::compute(rs->kv_dtype);
             uint64_t cap      = g.swa_ring_cap;
             uint64_t k_bytes  = cap * g.k_data_tok_bytes;
             uint64_t v_bytes  = cap * g.v_data_tok_bytes;
@@ -349,6 +356,7 @@ InklingSlotState* InklingStateCodec::state_for_locked(uint32_t seq_id) {
 
 Status InklingStateCodec::allocate_buffers(InklingSlotState& s) {
     if (s.buffers_allocated) return Status::Ok();
+    s.kv_dtype = geom_.kv_dtype;
 
     Status st = device_.alloc_shared(geom_.swa_rings_bytes, 128ULL, &s.swa_rings_buf);
     if (!st.ok()) return st;

@@ -59,6 +59,7 @@ struct InklingRingGeometry {
 // Family-owned per-slot ring state (bound to `SequenceKVState::family`; static_cast by the engine).
 struct InklingSlotState final : FamilySlotState {
     uint32_t seq_id            = 0;
+    KVDtype  kv_dtype          = KVDtype::BF16; // dtype the SWA rings were sized for (codec EngineConfig)
     bool     buffers_allocated = false;
     uint32_t dspark_l1_cap     = 0;   // 0 => no DSpark rings (DFlash2 / no DSpark spec mode)
 
