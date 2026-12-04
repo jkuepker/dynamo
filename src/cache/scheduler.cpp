@@ -4,13 +4,16 @@
 #include "scheduler.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace dynamo::cache {
 
 ContinuousBatchScheduler::ContinuousBatchScheduler(const EngineConfig& cfg,
                                                    KVCacheManager& kv_mgr,
-                                                   MetalCommandStream& stream)
-    : cfg_(cfg), kv_mgr_(kv_mgr), stream_(stream) {
+                                                   MetalCommandStream& stream,
+                                                   SchedulerFamilyHooks hooks)
+    : cfg_(cfg), kv_mgr_(kv_mgr), stream_(stream), hooks_(std::move(hooks)) {
+    hooks_.resume_granularity = std::max<uint32_t>(1u, hooks_.resume_granularity);
     uint32_t max_seqs = std::max<uint32_t>(1u, cfg_.max_num_seqs);
     slots_.resize(max_seqs);
     for (uint32_t i = 0; i < max_seqs; ++i) {
@@ -182,10 +185,17 @@ Status ContinuousBatchScheduler::schedule_next_step(SchedulerStepPlan* out_plan)
             if (rem == 0) continue;
 
             uint32_t chunk = std::min({rem, max_chunk_per_slot, remaining_busy_budget});
-            // Ensure we don't leave a remainder in [1, kMinPrefillPassRows - 1] on non-final chunk
-            if (rem > chunk && (rem - chunk) < kMinPrefillPassRows) {
-                if (chunk > kMinPrefillPassRows) {
-                    uint32_t adjust = kMinPrefillPassRows - (rem - chunk);
+            if (rem > chunk) {
+                // Non-final chunks end on the family's absolute resume grid (e.g. 64-token DeltaNet chunks).
+                const uint32_t g = hooks_.resume_granularity;
+                if (g > 1u) {
+                    const uint32_t end_g = ((s.prefill_cursor + chunk) / g) * g;
+                    if (end_g > s.prefill_cursor) chunk = end_g - s.prefill_cursor;
+                }
+                // Never leave a remainder in [1, min_pass_rows - 1] on a non-final chunk.
+                const uint32_t mp = hooks_.min_pass_rows;
+                if (mp > 0 && (rem - chunk) < mp && chunk > mp) {
+                    const uint32_t adjust = mp - (rem - chunk);
                     if (chunk > adjust) chunk -= adjust;
                 }
             }
@@ -466,8 +476,8 @@ bool ContinuousBatchScheduler::is_stop_token(const SamplingParams& sp,
     if (sp.ignore_eos || cur_gen_len < sp.min_tokens) {
         return false;
     }
-    if (tok == kTokEos) {
-        return true;
+    for (int32_t eos_id : hooks_.eos_token_ids) {
+        if (tok == eos_id) return true;
     }
     for (int32_t stop_id : sp.stop_token_ids) {
         if (tok == stop_id) return true;
