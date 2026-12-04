@@ -1,7 +1,7 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
 **Last Updated:** 2026-12-04
-**Branch:** `phase0-arch-blueprint` (worktree `.worktrees/arch-blueprint`)
+**Branch:** `main` (commit `bbf8d01` + Phase 0 merge)
 
 ## Current Focus
 
@@ -18,7 +18,7 @@ No implementation code (C++ / Metal / CMake / Python) exists yet. Phase 0 delive
    - the parameterized `KVPoolGeometry` and the opaque `RecurrentStateSnapshot` codec
    - multi-backend tokenizer, template and reasoning-parser support
    - `dynamo-serve` auto-detection
-3. **Qwen4 math contracts:** the authoritative source is `docs/plans/2026-12-04-qwen4-math-contracts.md`, which lands via the `phase0-qwen4-math-spec` merge. It is verified against all 33 HF safetensors headers, `config.json` and `modeling_qwen4_moe.py`.
+3. **Qwen4 math contracts:** `docs/plans/2026-12-04-qwen4-math-contracts.md` (merged to `main` via `bbf8d01`). Verified against all 33 HF safetensors headers, `config.json` and `modeling_qwen4_moe.py`.
    - Roadmap §9 summarizes it and lists the intentional deviations (§9.0):
      - rows-exact `R = 1..8`
      - fixtures in `tools/eval/golden/qwen4/`
@@ -45,7 +45,7 @@ No implementation code (C++ / Metal / CMake / Python) exists yet. Phase 0 delive
 
 ## Next Steps
 
-1. **User approval** of the blueprint and Qwen4 math contracts. Merge `phase0-arch-blueprint` and `phase0-qwen4-math-spec` into `main`.
+1. **User approval** of the blueprint and Qwen4 math contracts (both merged into `main`).
 2. **M1: Inkling `v0.18.0` migration & parity gate.**
    - Scaffold the tree and CMake targets.
    - Import Inkling at `664c957`.
