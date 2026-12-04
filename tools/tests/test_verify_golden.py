@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from safetensors.numpy import save_file
 
-from tools.verify_golden import (
+from tools.eval.verify_golden import (
     DEFAULT_GOLDEN_DIR,
     check_gate,
     compare_topk_to_full_logits,

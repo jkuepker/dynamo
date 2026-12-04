@@ -1,4 +1,4 @@
-"""Phase 6 Calibration Tool for Tier-2b `inkling2-turbo-v2.dynamo` (`tools/calibrate_turbo.py`).
+"""Phase 6 Calibration Tool for Tier-2b `inkling2-turbo-v2.dynamo` (`tools/packers/inkling2/calibrate_turbo.py`).
 
 Collects real multi-domain activation RMS and 3-pass pooled block-16 Hessian statistics
 (`H_q`, `H_k`, `H_v` entering `in_proj_main` and `H_wo` entering `wo_ud`) across the
@@ -24,7 +24,7 @@ from pathlib import Path
 import time
 import numpy as np
 
-from .dtypes import bf16_u16_to_f32, dequant_nvfp4
+from tools.common.dtypes import bf16_u16_to_f32, dequant_nvfp4
 from .nvfp4_repack import deinterleave_w13, dequant_mxfp8_expert, dequant_nvfp4_expert
 from .pack_weights import SafeTensorReader
 from .quant_attn import quantize_nvfp4_gptq

@@ -25,7 +25,7 @@ import urllib.request
 import mmap
 import numpy as np
 
-from .dtypes import bf16_u16_to_f32
+from tools.common.dtypes import bf16_u16_to_f32
 
 CONFIDENT_MARGIN = 0.5
 EPS = 1e-12

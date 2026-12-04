@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
-from .dtypes import (
+from tools.common.dtypes import (
     FP8_E4M3_MAX,
     bf16_u16_to_f32,
     f32_to_fp8_e4m3,

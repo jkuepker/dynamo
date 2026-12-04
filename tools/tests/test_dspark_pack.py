@@ -1,14 +1,14 @@
 import unittest
 import numpy as np
 
-from tools.dspark_pack import (
+from tools.packers.inkling2.dspark_pack import (
     eval_draft_head_agreement,
     fold_markov_head,
     markov_rollout_reference,
     pack_dspark_quantized,
     softcap_logits,
 )
-from tools.dtypes import bf16_u16_to_f32, f32_to_bf16_u16
+from tools.common.dtypes import bf16_u16_to_f32, f32_to_bf16_u16
 
 
 class TestDSparkPack(unittest.TestCase):

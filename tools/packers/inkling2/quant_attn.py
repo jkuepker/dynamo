@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
-from .dtypes import (
+from tools.common.dtypes import (
     NVFP4_GROUP,
     NVFP4_OUTER_DEN,
     bf16_u16_to_f32,

@@ -1,8 +1,8 @@
 import unittest
 import numpy as np
 
-from tools.dtypes import bf16_u16_to_f32, dequant_fp8_per_row, dequant_nvfp4, f32_to_bf16_u16, quantize_fp8_per_row, quantize_nvfp4
-from tools.quant_attn import (
+from tools.common.dtypes import bf16_u16_to_f32, dequant_fp8_per_row, dequant_nvfp4, f32_to_bf16_u16, quantize_fp8_per_row, quantize_nvfp4
+from tools.packers.inkling2.quant_attn import (
     Nvfp4LinearTensor,
     PerRowFp8Tensor,
     _block_hessian_loss,

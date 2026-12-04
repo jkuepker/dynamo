@@ -30,7 +30,7 @@ import mmap
 import numpy as np
 
 from .dspark_pack import fold_markov_head
-from .dtypes import (
+from tools.common.dtypes import (
     bf16_u16_to_f32,
     f32_to_bf16_u16,
     fp8_e4m3_to_f32,
@@ -1497,7 +1497,7 @@ def main(argv: list[str] | None = None) -> int:
         "--calib",
         type=Path,
         default=None,
-        help="Optional calibration .npz path from tools/calibrate_turbo.py (auto-detected for turbo tier)",
+        help="Optional calibration .npz path from tools/packers/inkling2/calibrate_turbo.py (auto-detected for turbo tier)",
     )
     parser.add_argument(
         "--turbo-fp8-inproj-layers",

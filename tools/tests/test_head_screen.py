@@ -1,8 +1,8 @@
 import unittest
 import numpy as np
 
-from tools.dtypes import bf16_u16_to_f32, f32_to_bf16_u16, f32_to_fp8_e4m3, fp8_e4m3_to_f32
-from tools.head_screen import (
+from tools.common.dtypes import bf16_u16_to_f32, f32_to_bf16_u16, f32_to_fp8_e4m3, fp8_e4m3_to_f32
+from tools.packers.inkling2.head_screen import (
     NONFINITE_CNT,
     build_head_screen,
     lo_hi,

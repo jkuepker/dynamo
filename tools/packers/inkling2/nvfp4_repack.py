@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .dtypes import (
+from tools.common.dtypes import (
     MXFP8_GROUP,
     NVFP4_GROUP,
     NVFP4_OUTER_DEN,

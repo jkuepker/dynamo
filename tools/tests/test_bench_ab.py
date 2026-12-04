@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tools.bench_ab import (
+from tools.eval.bench_ab import (
     analyze_paired_abba,
     classify_prefill_regimes,
     parse_macmon_jsonl,
@@ -66,7 +66,7 @@ class TestBenchAB(unittest.TestCase):
         self.assertAlmostEqual(reg["sustained_prefill_tok_s"], 2450.0)
 
     def test_cli_input_mode_writes_json(self) -> None:
-        from tools.bench_ab import main as ab_main
+        from tools.eval.bench_ab import main as ab_main
 
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)

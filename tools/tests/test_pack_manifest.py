@@ -7,8 +7,8 @@ import unittest
 import numpy as np
 from safetensors.numpy import save_file
 
-from tools.dtypes import bf16_u16_to_f32, dequant_fp8_per_row, f32_to_bf16_u16
-from tools.pack_weights import (
+from tools.common.dtypes import bf16_u16_to_f32, dequant_fp8_per_row, f32_to_bf16_u16
+from tools.packers.inkling2.pack_weights import (
     DYNAMO_HEADER_BYTES,
     DYNAMO_MAGIC,
     DYNAMO_NAME_MAX,
