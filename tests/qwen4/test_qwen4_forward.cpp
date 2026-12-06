@@ -42,6 +42,20 @@
 //   19. sampled_spec = false: T > 0 -> no spec steps (== Off), T == 0 still speculative; branched page-aligned
 //       resume P1 = 256 -> P2 = 520: COW'd page 0 gets the MTP QSA index mirror (content match), trunk mirror only
 //       on owned pages, 0-bit vs Off incl. the continuation resumed at 512.
+// M4 Stage 4B (seeded randomized properties; every M4 fast path is also proven engaged via debug_m4_counters, and
+// the counters invert under DYNAMO_NO_M4_NAX_ALL / DYNAMO_NO_M4_FAST_MTP / DYNAMO_NO_M4_BATCH_CONV):
+//   20. (a) concurrent multi-chunk prefills + early finishes (max_tokens / stop ids / EOS / cancel, logit_bias) ==
+//       each request's solo run (tokens + finish reason), Off + MTP; engine idle (0 KV pages, no busy slot) after.
+//   21. (b) Commit + Next-Draft fusion / cached drafts / HeadScreen drafts (D = 128 argmax, D = 512 HeadScreen):
+//       T = 0 Off == Mtp over varied prompts, max_tokens, stops / min_tokens, oracle-forced accepts, prefix resumes
+//       (192 / 256 COW), B = 1 -> 2 -> 1 transitions, mid-sequence cut overrides (cached-k mismatch), tight
+//       max_model_len.
+//   22. (c) B = 1..16 lockstep batched decode (batched GDN / PLE conv + KV append) 0-bit vs the M3 per-slot B = 1
+//       path (engine opened with DYNAMO_NO_M4_BATCH_CONV=1), dense / sparse QSA, page crossings; live submit B = 16.
+//   23. (d) NAX prompt coverage incl. hc_read / PLE / MTP layer vs IEEE (trunk + MTP logits), seeded 64-grid
+//       resumes (suffix < 16, == 16, >= 16, crossing capture points): cold Off == resumed Mtp 0-bit.
+//   24. fast MTP drafts (fused commit, cached drafts, HeadScreen picks) == M3 drafts on every spec step (draft ids,
+//       committed rows, tokens, logits), natural + oracle-forced multi-row commits, D = 128 and D = 512.
 
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
@@ -66,11 +80,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <mutex>
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2274,6 +2290,582 @@ void test_nax_prefill(const fs::path& fx) {
     }
 }
 
+// =========================================================================================================
+// M4 Stage 4B: seeded randomized property tests (NAX prompt coverage, fast MTP pipeline, batched conv / KV).
+// Each fast path is also proven ENGAGED through Qwen4Engine::debug_m4_counters (inverted under its rollback flag).
+// =========================================================================================================
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// Sets an env var for the lifetime of the object (engine rollback flags are read once in create).
+struct ScopedEnv {
+    std::string name, old;
+    bool had = false;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* o = std::getenv(n)) {
+            had = true;
+            old = o;
+        }
+        ::setenv(n, v, 1);
+    }
+    ~ScopedEnv() {
+        if (had) ::setenv(name.c_str(), old.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+};
+
+// Collector with an optional cancel: the request's cancel flag is raised from the callback of token `cancel_at`.
+struct RunCollector {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<int32_t> toks;
+    FinishReason fr = FinishReason::None;
+    RequestMetrics metrics;
+    std::string err;
+    bool done = false;
+    int32_t cancel_at = -1;
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+    // Test hook run on the worker thread after every event (between engine steps => deterministic interleavings).
+    std::function<void(size_t)> on_tok;
+    TokenCallback cb() {
+        return [this](const TokenStreamEvent& ev) {
+            std::lock_guard<std::mutex> lk(m);
+            toks.insert(toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (cancel_at >= 0 && toks.size() >= size_t(cancel_at) + 1u) cancel->store(true);
+            if (on_tok) on_tok(toks.size());
+            if (ev.finish_reason != FinishReason::None) {
+                fr = ev.finish_reason;
+                metrics = ev.metrics;
+                err = ev.error_message;
+                done = true;
+                cv.notify_all();
+            }
+        };
+    }
+    bool wait() {
+        std::unique_lock<std::mutex> lk(m);
+        return cv.wait_for(lk, std::chrono::seconds(120), [&] { return done; });
+    }
+};
+
+void submit_req(Engine& e, const std::vector<int32_t>& ids, const SamplingParams& sp, uint64_t id, RunCollector* c) {
+    GenerationRequest r;
+    r.request_id = id;
+    r.prompt_tokens = ids;
+    r.sampling = sp;
+    if (c->cancel_at >= 0) r.cancel_flag = c->cancel;
+    CHECK_OK(e.submit(r, c->cb()));
+}
+
+struct RunOut {
+    std::vector<int32_t> toks;
+    FinishReason fr = FinishReason::None;
+    RequestMetrics m;
+};
+
+RunOut run_one(Engine& e, const std::vector<int32_t>& ids, const SamplingParams& sp, uint64_t id) {
+    RunCollector c;
+    submit_req(e, ids, sp, id, &c);
+    CHECK(c.wait());
+    CHECK(c.err.empty());
+    return RunOut{c.toks, c.fr, c.metrics};
+}
+
+bool engine_idle(Qwen4Engine& e) {
+    bool idle = e.metrics_snapshot().kv_pages_used == 0;
+    for (const SlotStatus& s : e.slots_status()) idle = idle && !s.is_processing;
+    return idle;
+}
+
+// 20. (a) Randomized Active lifetimes: concurrent multi-chunk prefills + decodes with requests finishing early
+// (max_tokens / stop ids / EOS / cancel) -> every request == its solo run (tokens + finish reason), engine idle after.
+void test_m4_lifetime_random(const fs::path& fx) {
+    std::printf("[TEST] 20. (a) randomized Active lifetimes: concurrent multi-chunk prefill + early finish == solo (Off + MTP)\n");
+    for (const bool with_mtp : {false, true}) {
+        EngineConfig cfg = with_mtp ? make_mtp_cfg(fx / "tiny.dynamo", 64, false) : make_cfg(fx / "tiny.dynamo", 64, false);
+        cfg.max_num_seqs = 8;
+        cfg.busy_chunk = 64;
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(cfg, &e));
+        if (!e) return;
+        const int32_t eos = e->config().eos_id;
+        CHECK_OK(e->start());
+        uint32_t ok_total = 0, n_total = 0, cancelled = 0, stopped = 0;
+        uint64_t id = 1;
+        for (uint32_t wave = 0; wave < 3; ++wave) {
+            const uint32_t seed = 2000u + wave * 7u + (with_mtp ? 1u : 0u);
+            std::mt19937 rng(seed);
+            const uint32_t n = 4u + rng() % 4u;
+            std::vector<std::vector<int32_t>> ids(n);
+            std::vector<SamplingParams> sps(n);
+            std::vector<int32_t> cancel_at(n, -1);
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool lng = (rng() % 2u) == 0;
+                const uint32_t len = lng ? 130u + rng() % 290u : 5u + rng() % 40u;
+                ids[i] = make_ids(len, seed * 31u + i, eos, {len / 2u});
+                SamplingParams& sp = sps[i];
+                sp.temperature = 0.0f;
+                const uint32_t mt[] = {1, 2, 3, 5, 12, 30};
+                sp.max_tokens = lng ? 12u + rng() % 24u : mt[rng() % 6u];
+                sp.ignore_eos = (rng() % 2u) == 0;
+                if (rng() % 3u == 0) sp.min_tokens = 2;
+                if (rng() % 3u == 0) sp.stop_token_ids = {int32_t(rng() % uint32_t(eos)), int32_t(rng() % uint32_t(eos))};
+                if (rng() % 3u == 0) sp.logit_bias = {{int32_t(rng() % uint32_t(eos)), 2.0f}, {int32_t(rng() % 64u), -0.5f}};
+                if (rng() % 5u == 0) cancel_at[i] = int32_t(rng() % 3u);
+            }
+            std::vector<std::unique_ptr<RunCollector>> cols;
+            for (uint32_t i = 0; i < n; ++i) {
+                cols.push_back(std::make_unique<RunCollector>());
+                cols.back()->cancel_at = cancel_at[i];
+                submit_req(*e, ids[i], sps[i], id++, cols.back().get());
+            }
+            for (auto& c : cols) CHECK(c->wait());
+            CHECK(engine_idle(*e));
+            for (uint32_t i = 0; i < n; ++i) {
+                const RunOut solo = run_one(*e, ids[i], sps[i], id++);
+                const RunCollector& c = *cols[i];
+                bool ok = c.err.empty();
+                if (cancel_at[i] < 0 || solo.toks.size() <= size_t(cancel_at[i]) + 1u) {
+                    ok = ok && c.toks == solo.toks && c.fr == solo.fr;
+                } else {
+                    // Cancel raised after token cancel_at: the request ends at that token (worker-loop check) or the
+                    // next one (emit check inside a multi-token spec step); a stop on that next token wins.
+                    const size_t c1 = size_t(cancel_at[i]) + 1u;
+                    const bool pref = (c.toks.size() == c1 || c.toks.size() == c1 + 1u) &&
+                                      std::equal(c.toks.begin(), c.toks.end(), solo.toks.begin());
+                    const bool stop_next = c.toks.size() == c1 + 1u && solo.toks.size() == c1 + 1u &&
+                                           solo.fr == FinishReason::Stop;
+                    ok = ok && pref && (c.fr == FinishReason::Cancelled || (stop_next && c.fr == FinishReason::Stop));
+                    cancelled += c.fr == FinishReason::Cancelled ? 1u : 0u;
+                }
+                stopped += solo.fr == FinishReason::Stop ? 1u : 0u;
+                if (!ok) {
+                    std::fprintf(stderr, "  [lifetime%s seed=%u req %u] P=%zu max=%u: %zu tokens fr=%d vs solo %zu fr=%d\n",
+                                 with_mtp ? " mtp" : "", seed, i, ids[i].size(), sps[i].max_tokens, c.toks.size(),
+                                 int(c.fr), solo.toks.size(), int(solo.fr));
+                }
+                CHECK(ok);
+                ok_total += ok ? 1u : 0u;
+                ++n_total;
+            }
+            CHECK(engine_idle(*e));
+        }
+        std::printf("  [lifetime%s] 3 seeded waves: %u/%u requests == solo (stop-finished %u, cancelled %u), idle after: %s\n",
+                    with_mtp ? " mtp" : "", ok_total, n_total, stopped, cancelled, engine_idle(*e) ? "yes" : "NO");
+        e->stop();
+    }
+}
+
+// 21. (b) Randomized Commit + Next-Draft fusion / cached drafts / HeadScreen drafts: T = 0 Off == Mtp tokens + finish.
+void test_m4_fusion_random(const fs::path& fx) {
+    std::printf("[TEST] 21. (b) randomized Commit+Draft fusion: Off == Mtp tokens + finish (D = 128 argmax / D = 512 HeadScreen)\n");
+    const bool no_fast = env_on("DYNAMO_NO_M4_FAST_MTP");
+    for (const char* bundle : {"tiny.dynamo", "tiny-d512.dynamo"}) {
+        const bool d512 = std::strcmp(bundle, "tiny-d512.dynamo") == 0;
+        std::unique_ptr<Qwen4Engine> off, mtp;
+        CHECK_OK(open_engine(make_cfg(fx / bundle, 64, true), &off));
+        CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, true), &mtp));
+        if (!off || !mtp) return;
+        const int32_t eos = off->config().eos_id;
+        CHECK_OK(off->start());
+        CHECK_OK(mtp->start());
+        mtp->debug_reset_m4_counters();
+        const uint32_t seed = d512 ? 3107u : 3100u;
+        std::mt19937 rng(seed);
+        uint64_t id = 1;
+        uint32_t ok_n = 0, n_cases = 0, stops = 0;
+        auto cmp = [&](const char* tag, uint32_t c, const RunOut& a, const RunOut& b) {
+            const bool ok = a.toks == b.toks && a.fr == b.fr;
+            if (!ok) {
+                std::fprintf(stderr, "  [fusion %s %s seed=%u case %u] off %zu tokens fr=%d / mtp %zu tokens fr=%d\n", bundle,
+                             tag, seed, c, a.toks.size(), int(a.fr), b.toks.size(), int(b.fr));
+            }
+            CHECK(ok);
+            ok_n += ok ? 1u : 0u;
+            ++n_cases;
+            stops += a.fr == FinishReason::Stop ? 1u : 0u;
+        };
+        // 1. single requests: prompt length / max_tokens / stops / min_tokens / oracle-forced accepts.
+        const uint32_t lens[] = {5, 13, 16, 40, 64, 128, 200, 256, 300, 11};
+        const uint32_t maxt[] = {1, 2, 3, 5, 17, 35};
+        const uint32_t fas[] = {0xFFFFFFFFu, 0u, 1u, 2u, 4u, 7u};
+        for (uint32_t c = 0; c < 18; ++c) {
+            const uint32_t len = c < 10 ? lens[c] : 11u + rng() % 330u;
+            const auto ids = make_ids(len, seed + 17u * c, eos, {len / 3u});
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = maxt[rng() % 6u];
+            sp.ignore_eos = (rng() % 2u) == 0;
+            if (rng() % 3u == 0) sp.min_tokens = 1u + rng() % 3u;
+            const uint32_t fa = fas[rng() % 6u];
+            SamplingParams full = sp;
+            full.max_tokens = 48;
+            full.stop_token_ids.clear();
+            full.ignore_eos = true;
+            const RunOut stream = run_one(*off, ids, full, id++);
+            if (rng() % 2u == 0 && stream.toks.size() > 4) sp.stop_token_ids = {stream.toks[2u + rng() % (stream.toks.size() - 3u)]};
+            const RunOut a = run_one(*off, ids, sp, id++);
+            mtp->debug_set_spec_oracle(fa == 0xFFFFFFFFu ? std::vector<int32_t>{} : stream.toks, fa);
+            const RunOut b = run_one(*mtp, ids, sp, id++);
+            mtp->debug_set_spec_oracle({}, 0xFFFFFFFFu);
+            cmp("single", c, a, b);
+        }
+        // 2. prefix-cache resumes: 64-grid non-page-aligned (192) and page-aligned COW (256) snapshots.
+        for (const uint32_t p1 : {192u, 256u}) {
+            const auto a1 = make_ids(p1, seed + p1, eos, {p1 / 2u});
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 20;
+            sp.ignore_eos = true;
+            (void)run_one(*off, a1, sp, id++);
+            (void)run_one(*mtp, a1, sp, id++);
+            auto a2 = a1;
+            const auto sfx = make_ids(37u + p1 % 7u, seed + p1 + 1u, eos, {});
+            a2.insert(a2.end(), sfx.begin(), sfx.end());
+            for (const uint32_t fa : {0xFFFFFFFFu, 4u}) {
+                const RunOut ra = run_one(*off, a2, sp, id++);
+                mtp->debug_set_spec_oracle(fa == 0xFFFFFFFFu ? std::vector<int32_t>{} : ra.toks, fa);
+                const RunOut rb = run_one(*mtp, a2, sp, id++);
+                mtp->debug_set_spec_oracle({}, 0xFFFFFFFFu);
+                CHECK(rb.m.cached_tokens >= p1);
+                cmp("resume", p1, ra, rb);
+            }
+        }
+        // 3. mid-run B = 1 -> B = 2 -> B = 1: request A (alone: fused drafts cached), B joins (batched decode
+        //    invalidates), B finishes early, A finishes on the plain decode path.
+        {
+            const auto pa = make_ids(100, seed + 501u, eos, {}), pb = make_ids(30, seed + 502u, eos, {});
+            SamplingParams sa, sb;
+            sa.temperature = sb.temperature = 0.0f;
+            sa.ignore_eos = sb.ignore_eos = true;
+            sa.max_tokens = 60;
+            sb.max_tokens = 6;
+            const RunOut oa = run_one(*off, pa, sa, id++), ob = run_one(*off, pb, sb, id++);
+            RunCollector ca, cb;
+            const uint64_t idb = id++;
+            bool sent = false;
+            ca.on_tok = [&](size_t n) { // B joins once A has decoded 10 tokens alone (spec + cached drafts)
+                if (n >= 10 && !sent) {
+                    sent = true;
+                    submit_req(*mtp, pb, sb, idb, &cb);
+                }
+            };
+            submit_req(*mtp, pa, sa, id++, &ca);
+            CHECK(ca.wait());
+            CHECK(sent && cb.wait());
+            cmp("B1->B2->B1 A", 0, oa, RunOut{ca.toks, ca.fr, ca.metrics});
+            cmp("B1->B2->B1 B", 1, ob, RunOut{cb.toks, cb.fr, cb.metrics});
+        }
+        // 4. runtime cut override changes mid-sequence (cached k no longer matches -> clean fallback).
+        {
+            const auto pc = make_ids(90, seed + 601u, eos, {});
+            SamplingParams sc;
+            sc.temperature = 0.0f;
+            sc.ignore_eos = true;
+            sc.max_tokens = 70;
+            const RunOut oc = run_one(*off, pc, sc, id++);
+            RunCollector cc;
+            uint32_t phase = 0;
+            // Pinned k 7 -> pinned k 2 between two steps guarantees a cached-k mismatch (fused drafts discarded).
+            cc.on_tok = [&](size_t n) {
+                const size_t at[3] = {12, 30, 45};
+                const float cut[3] = {7.0f, 2.0f, -1.0f};
+                if (phase < 3 && n >= at[phase]) {
+                    CHECK_OK(mtp->set_runtime_ab_flags(true, true, cut[phase]));
+                    ++phase;
+                }
+            };
+            submit_req(*mtp, pc, sc, id++, &cc);
+            CHECK(cc.wait());
+            CHECK(phase == 3);
+            CHECK_OK(mtp->set_runtime_ab_flags(true, true, -1.0f));
+            cmp("cut change", 0, oc, RunOut{cc.toks, cc.fr, cc.metrics});
+        }
+        const M4DebugCounters k = mtp->debug_m4_counters();
+        off->stop();
+        mtp->stop();
+        // 5. tight max_model_len: P + max_tokens beyond the context (Length at P + gen == max_model_len).
+        {
+            const uint32_t ML = 160;
+            EngineConfig co = make_cfg(fx / bundle, 64, false), cm = make_mtp_cfg(fx / bundle, 64, false);
+            co.max_model_len = cm.max_model_len = ML;
+            std::unique_ptr<Qwen4Engine> o2, m2;
+            CHECK_OK(open_engine(co, &o2));
+            CHECK_OK(open_engine(cm, &m2));
+            if (!o2 || !m2) return;
+            CHECK_OK(o2->start());
+            CHECK_OK(m2->start());
+            for (const uint32_t back : {3u, 9u, 20u, 40u}) {
+                const auto ids = make_ids(ML - back, seed + 700u + back, eos, {});
+                SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.ignore_eos = true;
+                sp.max_tokens = 35;
+                const RunOut ra = run_one(*o2, ids, sp, id++);
+                for (const uint32_t fa : {0xFFFFFFFFu, 7u, 2u}) {
+                    m2->debug_set_spec_oracle(fa == 0xFFFFFFFFu ? std::vector<int32_t>{} : ra.toks, fa);
+                    const RunOut rb = run_one(*m2, ids, sp, id++);
+                    cmp("ctx limit", back, ra, rb);
+                }
+                m2->debug_set_spec_oracle({}, 0xFFFFFFFFu);
+                CHECK(ids.size() + ra.toks.size() == ML || ra.toks.size() == 35u);
+            }
+            o2->stop();
+            m2->stop();
+        }
+        std::printf("  [fusion %s] %u/%u cases Off == Mtp (stop-finished %u) | fused frames=%llu cached hits=%llu misses=%llu "
+                    "screened drafts=%llu\n", bundle, ok_n, n_cases, stops, (unsigned long long)k.fused_frames,
+                    (unsigned long long)k.cached_hits, (unsigned long long)k.cached_misses,
+                    (unsigned long long)k.screened_drafts);
+        if (no_fast) {
+            CHECK(k.fused_frames == 0 && k.cached_hits == 0 && k.screened_drafts == 0);
+        } else {
+            CHECK(k.fused_frames > 0 && k.cached_hits > 0 && k.cached_misses > 0);
+            CHECK(d512 ? k.screened_drafts > 0 : k.screened_drafts == 0);
+        }
+    }
+}
+
+// 22. (c) Randomized B = 1..16 lockstep batched decode (M4 batched GDN / PLE conv + KV append) == B = 1 decode of an
+// engine on the M3 per-slot loops (DYNAMO_NO_M4_BATCH_CONV=1), 0-bit on every logit; live submit at B = 16.
+void test_m4_batch_random(const fs::path& fx) {
+    std::printf("[TEST] 22. (c) randomized B = 1..16 lockstep batched decode (batched conv / KV append) 0-bit == M3 B = 1\n");
+    EngineConfig cfg = make_cfg(fx / "tiny.dynamo", 64, false);
+    cfg.max_num_seqs = 16;
+    cfg.busy_chunk = 64;
+    std::unique_ptr<Qwen4Engine> e, ref;
+    CHECK_OK(open_engine(cfg, &e));
+    {
+        ScopedEnv rb("DYNAMO_NO_M4_BATCH_CONV", "1");
+        CHECK_OK(open_engine(cfg, &ref));
+    }
+    if (!e || !ref) return;
+    const Qwen4Config& c = e->config();
+    const uint32_t V = c.vocab, steps = 12;
+    // Dense (t <= 10) and sparse QSA rows; 250..255 cross the 256-token KV page inside the 12 steps.
+    const uint32_t lens[16] = {3, 7, 9, 20, 45, 64, 100, 130, 200, 250, 252, 255, 260, 300, 70, 33};
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<DebugForwardResult> refs;
+    for (uint32_t i = 0; i < 16; ++i) {
+        prompts.push_back(make_ids(lens[i], 4200u + i, c.eos_id, {lens[i] / 2u}));
+        DebugForwardOptions o;
+        o.greedy_tokens = steps;
+        DebugForwardResult r;
+        CHECK_OK(ref->debug_forward(prompts.back(), o, &r));
+        refs.push_back(std::move(r));
+    }
+    e->debug_reset_m4_counters();
+    std::mt19937 rng(4242);
+    std::vector<uint32_t> Bs = {1, 2, 3, 5, 7, 9, 12, 16};
+    for (int i = 0; i < 3; ++i) Bs.push_back(1u + rng() % 16u);
+    uint32_t slots_ok = 0, slots = 0;
+    size_t bits = 0;
+    for (const uint32_t B : Bs) {
+        std::vector<uint32_t> idx(16);
+        for (uint32_t i = 0; i < 16; ++i) idx[i] = i;
+        std::shuffle(idx.begin(), idx.end(), rng);
+        std::vector<std::vector<int32_t>> ps;
+        for (uint32_t b = 0; b < B; ++b) ps.push_back(prompts[idx[b]]);
+        std::vector<DebugForwardResult> bo;
+        CHECK_OK(e->debug_decode_batch(ps, steps, &bo));
+        for (uint32_t b = 0; b < B && bo.size() == B; ++b) {
+            const DebugForwardResult& r = refs[idx[b]];
+            const size_t d = bit_diff(r.gen_logits, bo[b].gen_logits);
+            bits += d;
+            const bool ok = d == 0 && bo[b].gen_tokens == r.gen_tokens && bo[b].gen_logits.size() == size_t(steps) * V;
+            if (!ok) std::fprintf(stderr, "  [batch seed=4242 B=%u slot %u (P=%u)] logit bit diff=%zu\n", B, b, lens[idx[b]], d);
+            slots_ok += ok ? 1u : 0u;
+            ++slots;
+        }
+    }
+    const M4DebugCounters k = e->debug_m4_counters();
+    std::printf("  [lockstep] %zu batch sizes, %u/%u slots 0-bit vs M3 B = 1 (logit bit diff=%zu), batched-conv frames=%llu\n",
+                Bs.size(), slots_ok, slots, bits, (unsigned long long)k.batch_conv_frames);
+    CHECK(slots_ok == slots && bits == 0);
+    CHECK(env_on("DYNAMO_NO_M4_BATCH_CONV") ? k.batch_conv_frames == 0 : k.batch_conv_frames > 0);
+    // Live serving at B = 16 (one-chunk prompts, so every request is decoding before the first one finishes).
+    std::vector<std::vector<int32_t>> lp, lr;
+    for (uint32_t i = 0; i < 16; ++i) {
+        lp.push_back(make_ids(20u + 3u * i, 4300u + i, c.eos_id, {}));
+        DebugForwardOptions o;
+        o.greedy_tokens = 39;
+        DebugForwardResult r;
+        CHECK_OK(ref->debug_forward(lp.back(), o, &r));
+        lr.push_back(r.gen_tokens);
+    }
+    e->debug_reset_max_decode_batch();
+    CHECK_OK(e->start());
+    std::vector<std::unique_ptr<RunCollector>> cols;
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 40;
+    sp.ignore_eos = true;
+    for (uint32_t i = 0; i < 16; ++i) {
+        cols.push_back(std::make_unique<RunCollector>());
+        submit_req(*e, lp[i], sp, 900u + i, cols.back().get());
+    }
+    uint32_t match = 0;
+    for (uint32_t i = 0; i < 16; ++i) {
+        CHECK(cols[i]->wait());
+        match += (cols[i]->fr == FinishReason::Length && cols[i]->toks == lr[i]) ? 1u : 0u;
+    }
+    std::printf("  [live B=16] %u/16 requests == B = 1 greedy, max decode batch=%u\n", match, e->debug_max_decode_batch());
+    CHECK(match == 16 && e->debug_max_decode_batch() == 16);
+    e->stop();
+}
+
+// 23. (d) M4 NAX prompt coverage (hc_read / PLE projections / MTP layer) vs the IEEE path WITH MTP active, and
+// seeded 64-grid bitwise resume: resumed Mtp (spec on) == cold Off on prompt logits + generated logits / tokens.
+void test_m4_nax_mtp(const fs::path& fx) {
+    std::printf("[TEST] 23. (d) NAX prompt coverage incl. MTP layer: parity vs IEEE + randomized 64-grid resume (cold Off == resumed Mtp)\n");
+    std::unique_ptr<Qwen4Engine> off, mtp;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny.dynamo", 64, true), &off));
+    CHECK_OK(open_engine(make_mtp_cfg(fx / "tiny.dynamo", 64, true), &mtp));
+    if (!off || !mtp) return;
+    const Qwen4Config& c = mtp->config();
+    const uint32_t V = c.vocab;
+    const bool m4_nax = mtp->nax_available() && !env_on("DYNAMO_NO_M4_NAX_ALL");
+    const auto long_ids = read_bin<int32_t>(fx / "golden" / "long_ids.i32");
+    const uint32_t T = static_cast<uint32_t>(long_ids.size());
+    DebugForwardOptions o;
+    o.all_logits = true;
+    o.collect_mtp = true;
+    o.greedy_tokens = 8;
+    DebugForwardResult rn, ri;
+    mtp->debug_reset_m4_counters();
+    CHECK_OK(mtp->debug_forward(long_ids, o, &rn));
+    const M4DebugCounters k = mtp->debug_m4_counters();
+    mtp->debug_set_nax_enabled(false);
+    CHECK_OK(mtp->debug_forward(long_ids, o, &ri));
+    mtp->debug_set_nax_enabled(true);
+    RowStats st{}, sm{};
+    if (rn.logits.size() == ri.logits.size() && rn.logits.size() == size_t(T) * V) st = row_stats(rn.logits.data(), ri.logits.data(), T, V);
+    if (rn.mtp_logits.size() == ri.mtp_logits.size() && rn.mtp_logits.size() == size_t(T - 1) * V) {
+        sm = row_stats(rn.mtp_logits.data(), ri.mtp_logits.data(), T - 1, V);
+    }
+    std::printf("  [nax vs ieee mtp engine long330] trunk max_abs=%.3e median=%.3e top1 %u/%u | mtp max_abs=%.3e median=%.3e "
+                "top1 %u/%u | M4 NAX passes=%llu\n", st.max_abs, st.median, st.top1, T, sm.max_abs, sm.median, sm.top1,
+                T - 1, (unsigned long long)k.nax_m4_passes);
+    CHECK(st.rows == T && st.median <= 1e-2 && st.top1 + (T + 19u) / 20u >= T);
+    CHECK(sm.rows == T - 1 && sm.median <= 2e-2 && sm.top1 + (T + 9u) / 10u >= T - 1);
+    CHECK(m4_nax ? k.nax_m4_passes > 0 : k.nax_m4_passes == 0);
+    // Seeded resume cases: P1 on the 64 grid, suffix < 16 (IEEE tail pass), == 16 and >= 16 (NAX pass), P2 crossing
+    // further capture points (the warm run's capture pass carries the extra MTP row).
+    std::mt19937 rng(5300);
+    struct Case { uint32_t p1, sfx; };
+    std::vector<Case> cases;
+    for (const uint32_t p1 : {64u, 128u, 192u, 256u, 320u}) {
+        cases.push_back({p1, 1u + rng() % 15u});
+        cases.push_back({p1, (rng() % 2u) ? 16u : 17u + rng() % 74u});
+    }
+    cases.push_back({128u, 150u});
+    cases.push_back({192u, 200u});
+    uint32_t ok_n = 0, i = 0;
+    for (const Case& cs : cases) {
+        const uint32_t sd = 5400u + 13u * i++;
+        const auto p1 = make_ids(cs.p1, sd, c.eos_id, {cs.p1 / 3u});
+        auto p2 = p1;
+        const auto s = make_ids(cs.sfx, sd + 1u, c.eos_id, {});
+        p2.insert(p2.end(), s.begin(), s.end());
+        DebugForwardOptions cap;
+        cap.use_prefix_cache = true;
+        DebugForwardResult r0, ra, rb;
+        CHECK_OK(mtp->debug_forward(p1, cap, &r0));
+        DebugForwardOptions cold;
+        cold.all_logits = true;
+        cold.greedy_tokens = 10;
+        CHECK_OK(off->debug_forward(p2, cold, &ra));
+        DebugForwardOptions warm = cold;
+        warm.use_prefix_cache = true;
+        warm.spec = true;
+        warm.spec_k = 1u + rng() % 7u;
+        CHECK_OK(mtp->debug_forward(p2, warm, &rb));
+        const ResumeOutcome r = compare_runs(ra, rb, V, cs.p1);
+        const bool ok = r.cached == cs.p1 && r.prompt_bits == 0 && r.gen_bits == 0 && r.token_mismatch == 0 && rb.spec_steps > 0;
+        if (!ok) {
+            std::fprintf(stderr, "  [nax resume seed=%u P1=%u P2=%zu k=%u] cached=%u prompt bits=%zu gen bits=%zu token mismatch=%zu\n",
+                         sd, cs.p1, p2.size(), warm.spec_k, r.cached, r.prompt_bits, r.gen_bits, r.token_mismatch);
+        }
+        CHECK(ok);
+        ok_n += ok ? 1u : 0u;
+    }
+    std::printf("  [nax mtp resume] %u/%zu seeded (P1, suffix) cases: cold Off == resumed Mtp, 0-bit prompt + decode logits\n",
+                ok_n, cases.size());
+}
+
+// 24. Fast MTP drafts == M3 drafts (T = 0 verify masks wrong drafts, so Off == Mtp alone cannot see a broken fused
+// state or screened pick): every spec step's draft ids, committed rows and tokens of an M4 engine (fused commit +
+// cached drafts + HeadScreen drafts on D = 512) == an engine opened with DYNAMO_NO_M4_FAST_MTP=1; oracle-forced
+// accepts drive multi-row (m > 1) fused commits.
+void test_m4_draft_equivalence(const fs::path& fx) {
+    std::printf("[TEST] 24. fast MTP drafts (fused commit / cached / HeadScreen) == M3 drafts, every spec step\n");
+    const bool no_fast = env_on("DYNAMO_NO_M4_FAST_MTP");
+    for (const char* bundle : {"tiny.dynamo", "tiny-d512.dynamo"}) {
+        const bool d512 = std::strcmp(bundle, "tiny-d512.dynamo") == 0;
+        std::unique_ptr<Qwen4Engine> a, b, off;
+        CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, false), &a));
+        {
+            ScopedEnv rb("DYNAMO_NO_M4_FAST_MTP", "1");
+            CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, false), &b));
+        }
+        CHECK_OK(open_engine(make_cfg(fx / bundle, 64, false), &off));
+        if (!a || !b || !off) return;
+        const int32_t eos = a->config().eos_id;
+        a->debug_reset_m4_counters();
+        uint32_t ok_n = 0, n = 0;
+        size_t drafts = 0;
+        const uint32_t G = 30;
+        for (const uint32_t len : {37u, 140u, 263u}) {
+            const auto ids = make_ids(len, 6100u + len, eos, {len / 2u});
+            DebugForwardOptions ro;
+            ro.greedy_tokens = G + 8u;
+            DebugForwardResult rf;
+            CHECK_OK(off->debug_forward(ids, ro, &rf));
+            for (const uint32_t k : {2u, 4u, 7u}) {
+                for (const uint32_t fa : {0xFFFFFFFFu, 1u, 3u, 7u}) {
+                    DebugForwardOptions o;
+                    o.greedy_tokens = G;
+                    o.spec = true;
+                    o.spec_k = k;
+                    if (fa != 0xFFFFFFFFu) {
+                        o.oracle = rf.gen_tokens;
+                        o.force_accept = fa;
+                    }
+                    DebugForwardResult ra, rb;
+                    CHECK_OK(a->debug_forward(ids, o, &ra));
+                    CHECK_OK(b->debug_forward(ids, o, &rb));
+                    const bool ok = !ra.spec_drafts.empty() && ra.spec_drafts == rb.spec_drafts && ra.spec_m == rb.spec_m &&
+                                    ra.gen_tokens == rb.gen_tokens && ra.gen_logits.size() == rb.gen_logits.size() &&
+                                    bit_diff(ra.gen_logits, rb.gen_logits) == 0;
+                    if (!ok) {
+                        size_t first = 0;
+                        while (first < ra.spec_drafts.size() && first < rb.spec_drafts.size() &&
+                               ra.spec_drafts[first] == rb.spec_drafts[first]) ++first;
+                        std::fprintf(stderr, "  [drafts %s P=%u k=%u fa=%d] drafts %zu vs %zu (first diff at %zu), steps %u/%u\n",
+                                     bundle, len, k, int(fa), ra.spec_drafts.size(), rb.spec_drafts.size(), first,
+                                     ra.spec_steps, rb.spec_steps);
+                    }
+                    CHECK(ok);
+                    ok_n += ok ? 1u : 0u;
+                    ++n;
+                    drafts += ra.spec_drafts.size();
+                }
+            }
+        }
+        const M4DebugCounters c = a->debug_m4_counters();
+        std::printf("  [drafts %s] %u/%u runs: %zu draft ids, spec_m, tokens, logits == M3 | fused=%llu cached hits=%llu "
+                    "screened=%llu\n", bundle, ok_n, n, drafts, (unsigned long long)c.fused_frames,
+                    (unsigned long long)c.cached_hits, (unsigned long long)c.screened_drafts);
+        if (no_fast) {
+            CHECK(c.fused_frames == 0 && c.cached_hits == 0 && c.screened_drafts == 0);
+        } else {
+            CHECK(c.fused_frames > 0 && c.cached_hits > 0 && (d512 ? c.screened_drafts > 0 : c.screened_drafts == 0));
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2339,6 +2931,11 @@ int main(int argc, char** argv) {
     test_active_lifetime(scratch);
     test_spec_context_limit(scratch);
     test_sampled_spec_and_branch(scratch);
+    test_m4_lifetime_random(scratch);
+    test_m4_fusion_random(scratch);
+    test_m4_batch_random(scratch);
+    test_m4_nax_mtp(scratch);
+    test_m4_draft_equivalence(scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
     return g_fail ? 1 : 0;

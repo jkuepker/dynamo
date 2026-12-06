@@ -86,6 +86,11 @@ void Qwen4SlotState::reset(int32_t eos) noexcept {
     std::memset(qsa_tail.host_ptr, 0, static_cast<size_t>(qsa_tail.size));
     if (mtp_last_x.host_ptr != nullptr) std::memset(mtp_last_x.host_ptr, 0, static_cast<size_t>(mtp_last_x.size));
     mtp_ready = false;
+    cached_mtp_valid = false;
+    cached_S = 0;
+    cached_t0 = -1;
+    cached_k = 0;
+    cached_drafts.fill(0);
     gdn_cur = conv_cur = ple_cur = 0;
     ple_ctx[0] = ple_ctx[1] = eos;
     // qsa_keys rows are always written (compress) before they are read (score), so they need no clearing.
@@ -273,6 +278,7 @@ Status Qwen4StateCodec::restore(SequenceKVState& slot, MetalCommandStream&, cons
     }
     auto* st = static_cast<Qwen4SlotState*>(slot.family);
     if (st->with_mtp != with_mtp_) return cerr("restore: slot / codec MTP layout mismatch");
+    st->cached_mtp_valid = false; // snapshots never carry speculative (unverified) drafts
     const Layout L = layout_for(resume_len);
     if (snap.num_sections != L.n || !snap.payload.valid()) return cerr("restore: bad section count");
     for (uint32_t i = 0; i < L.n; ++i) {

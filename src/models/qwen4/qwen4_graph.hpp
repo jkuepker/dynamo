@@ -75,6 +75,7 @@ struct DebugForwardResult {
     std::vector<float>    mtp_logits;        // [warm rows, V] MTP logits of prompt rows c = first..P-2 (collect_mtp)
     std::vector<int32_t>  mtp_chain_ids;     // draft ids of the first spec step
     std::vector<float>    mtp_chain_logits;  // [k, V] MTP step logits of the first spec step
+    std::vector<int32_t>  spec_drafts;       // MTP draft ids of every spec step (before any oracle override)
 };
 
 // CPU sampling-filter scratch: sized to the vocabulary once per engine (no per-step heap allocation).
@@ -106,6 +107,17 @@ struct EngineMemoryReport {
     uint32_t pass_rows           = 0;
     uint32_t slots               = 0;
     uint32_t page_tokens         = 0; // KV page tokens (radix sharing granularity)
+};
+
+// M4 engagement counters (tests): prove each M4 fast path actually ran (parity alone cannot tell a working path
+// from one that silently fell back). Every counter stays 0 under its DYNAMO_NO_M4_* rollback flag.
+struct M4DebugCounters {
+    uint64_t nax_m4_passes     = 0; // prompt passes (trunk or MTP) with M4 NAX coverage (hc_read / PLE / MTP)
+    uint64_t batch_conv_frames = 0; // decode_batch frames using batched GDN / PLE conv + KV append
+    uint64_t screened_drafts   = 0; // MTP draft picks through HeadScreen (greedy)
+    uint64_t fused_frames      = 0; // Commit + Next-Draft fused frames
+    uint64_t cached_hits       = 0; // spec steps that consumed cached drafts (draft frame skipped)
+    uint64_t cached_misses     = 0; // cached drafts discarded (S / t0 / k mismatch, non-greedy, chain capture)
 };
 
 class Qwen4Engine final : public Engine {
@@ -149,6 +161,9 @@ public:
     bool               head_screen_available() const noexcept;
     uint32_t           debug_max_decode_batch() const noexcept;
     void               debug_reset_max_decode_batch() noexcept;
+    // M4: engagement counters of the M4 fast paths (see M4DebugCounters).
+    M4DebugCounters    debug_m4_counters() const noexcept;
+    void               debug_reset_m4_counters() noexcept;
 
     struct Impl;
 
