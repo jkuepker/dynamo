@@ -136,6 +136,7 @@ enum class Kernel : uint32_t {
     HeadArgmax,
     Bf16GemvRfR4N1,
     Bf16GemvRfR8N1,
+    MtpQsaCompress,     // M3 MTP layer (qw4_norm_hc.metal)
     Count
 };
 
@@ -167,6 +168,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_head_screen_collect",    "qw4_head_screen_compact",
     "qw4_head_gather",            "qw4_head_argmax",
     "qw4_bf16_gemv_rf_r4n1",      "qw4_bf16_gemv_rf_r8n1",
+    "qw4_mtp_qsa_compress",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -919,6 +921,9 @@ public:
     Status gdn_recurrent_batch(MetalCommandStream& s, const GdnRecurrentBatchArgs& a) const;
     Status head_quantize_fp8(MetalCommandStream& s, const HeadQuantArgs& a) const;
     Status head_screen_argmax(MetalCommandStream& s, const HeadScreenArgs& a) const;
+    // MTP layer QSA compression: groups over the cache index (a.pos0 = cache row of k_rows[0]), compressed key
+    // roped at 4g + rope_offset. a.pos_offset must be 0.
+    Status mtp_qsa_compress(MetalCommandStream& s, const QsaCompressArgs& a, uint32_t rope_offset) const;
 
 private:
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;

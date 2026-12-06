@@ -1,7 +1,7 @@
 // src/models/qwen4/qwen4_backend.cpp — Qwen4 `ModelBackend` (roadmap §4.2 / §8.1 / §8.2).
 //
-// M2: engine (Qwen4Engine, spec off), tokenizer (canonical Qwen4Tiktoken with Qwen4HfTokenizerJson fallback),
-// ChatML template and the <think>/<tool_call> streaming parser. MTP speculative decoding lands in M3.
+// Engine (Qwen4Engine: batched decode, NAX prefill, MTP speculative decoding when `--spec mtp`), tokenizer (canonical
+// Qwen4Tiktoken with Qwen4HfTokenizerJson fallback), ChatML template and the <think>/<tool_call> streaming parser.
 
 #include "qwen4_config.hpp"
 #include "qwen4_graph.hpp"
@@ -14,6 +14,7 @@
 #include "dynamo/model_registry.hpp"
 #include "dynamo/tokenizer.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -48,7 +49,9 @@ public:
         d.served_model_name        = "qwen4-35b-a3b";
         d.metallib_name            = "qwen4.metallib";
         d.tokenizer_dir_candidates = {".", "tokenizer", "Qwen/Qwen4-35B-A3B-FP8"};
-        d.default_spec             = SpecMode::Off; // M2: off; M3: mtp
+        // MTP speculative decoding by default (the engine downgrades to Off when the bundle has no MTP module or
+        // DYNAMO_NO_M3_MTP is set); `--spec off` disables it.
+        d.default_spec             = SpecMode::Mtp;
         d.supported_spec_mask      = (1u << static_cast<uint32_t>(SpecMode::Off)) |
                                      (1u << static_cast<uint32_t>(SpecMode::SuffixOnly)) |
                                      (1u << static_cast<uint32_t>(SpecMode::Mtp));
@@ -73,7 +76,11 @@ public:
         if (info.family != ModelFamily::Qwen4) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4::kv_geometry_spec: bundle is not a Qwen4 bundle");
         }
-        const uint32_t mtp = cfg.spec.mode == SpecMode::Mtp ? 1u : 0u;
+        // +1 paged plane for the MTP layer only when MTP is explicitly requested AND usable (bundle without JSON
+        // metadata: assume the canonical bundle, which carries the MTP module). Mirrors Qwen4Engine::create.
+        const char* no_mtp_env = std::getenv("DYNAMO_NO_M3_MTP");
+        const bool  no_mtp = no_mtp_env != nullptr && no_mtp_env[0] != '\0' && std::string_view(no_mtp_env) != "0";
+        uint32_t mtp = (cfg.spec.mode == SpecMode::Mtp && !no_mtp) ? 1u : 0u;
         KVGeometrySpec s{};
         s.num_full_layers      = 10u + mtp; // 35B: 10 full-attn layers (+1 MTP)
         s.num_kv_heads         = 2;
@@ -85,6 +92,7 @@ public:
         // Config-driven geometry when the bundle carries v2 JSON metadata (e.g. tiny fixtures).
         Qwen4Config c;
         if (!info.json_meta.empty() && parse_qwen4_config(info, &c).ok()) {
+            if (!(c.mtp_included && c.mtp_layers == 1)) mtp = 0;
             s.num_full_layers = c.num_full() + mtp;
             s.num_kv_heads    = c.num_kv_heads;
             s.head_dim        = c.head_dim;

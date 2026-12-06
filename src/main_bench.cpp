@@ -3,6 +3,7 @@
 
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
+#include "dynamo/model_registry.hpp"
 #include "dynamo/types.hpp"
 
 #include <algorithm>
@@ -425,6 +426,7 @@ struct BenchCli {
     std::string mode = "speed";
     dynamo::EngineConfig engine_cfg{};
     bool dflash_requested = false;
+    bool spec_explicit = false; // --spec / --dflash-tree / --dflash-model given (else the backend's default_spec)
     std::string dflash_model;
     uint32_t dflash_k = 0;
     std::string dflash_prec;
@@ -509,7 +511,9 @@ BenchCli parse_cli(int argc, char** argv) {
             bool is_df = false;
             c.engine_cfg.spec.mode = parse_spec_mode(need(i, "--spec"), &is_df, &c.dflash_tree);
             c.dflash_requested = is_df;
+            c.spec_explicit = true;
         } else if (a == "--dflash-tree") {
+            c.spec_explicit = true;
             std::string tval = "1";
             if (i + 1 < argc) {
                 const std::string peek = argv[i + 1];
@@ -530,6 +534,7 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--dflash-model") {
             c.dflash_model = need(i, "--dflash-model");
             c.dflash_requested = true;
+            c.spec_explicit = true;
             if (c.engine_cfg.spec.mode == dynamo::SpecMode::Off) {
                 c.engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
             }
@@ -1326,6 +1331,16 @@ int main(int argc, char** argv) {
         BenchCli cli = parse_cli(argc, argv);
         if (cli.mode == "info") {
             return run_info_mode(cli.engine_cfg.model_path);
+        }
+        if (!cli.spec_explicit) {
+            // Same resolution as dynamo-serve (main_serve.cpp): the backend's default_spec when no spec flag was
+            // given (Inkling2: Cascade == the EngineConfig default; Qwen4: Mtp).
+            dynamo::BundleInfo binfo;
+            if (dynamo::ModelRegistry::peek_bundle(cli.engine_cfg.model_path, &binfo).ok()) {
+                const dynamo::ModelBackend* be = dynamo::ModelRegistry::find(binfo.family);
+                dynamo::ModelDefaults defs;
+                if (be != nullptr && be->defaults(binfo, &defs).ok()) cli.engine_cfg.spec.mode = defs.default_spec;
+            }
         }
 
         std::unique_ptr<dynamo::Engine> engine;

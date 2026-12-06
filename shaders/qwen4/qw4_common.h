@@ -307,6 +307,20 @@ struct Qw4QsaCompressParams {
     qw4_u32 _pad2;
 };
 
+// qw4_mtp_qsa_compress (M3 MTP layer, contract §8.3): groups by CACHE index c (pos0 = first cache row, no
+// pos_offset), but the compressed key is roped at the group's first MTP position 4g + rope_offset (= 4g + 1:
+// MTP cache row c sits at position c + 1). Everything else is bit-identical to qw4_qsa_compress.
+struct Qw4MtpQsaCompressParams {
+    qw4_u32 pos0;           // cache index of row 0
+    qw4_u32 rows;
+    qw4_u32 g_lo;           // first group completing in this step (= pos0 / 4)
+    qw4_u32 k_stride;       // elements between raw-k rows
+    qw4_f32 eps;
+    qw4_u32 rope_offset;    // RoPE position of group g = 4g + rope_offset
+    qw4_u32 _pad1;
+    qw4_u32 _pad2;
+};
+
 // qw4_qsa_tail_commit: tail[p % 4] = raw k of the accepted rows (in order), p = pos0 + pos_offset + i
 struct Qw4QsaTailParams {
     qw4_u32 pos0;
@@ -594,6 +608,7 @@ static_assert(sizeof(Qw4GdnGatesParams) == 16, "Qw4GdnGatesParams layout");
 static_assert(sizeof(Qw4GdnParams) == 32, "Qw4GdnParams layout");
 static_assert(sizeof(Qw4GdnChunkParams) == 32, "Qw4GdnChunkParams layout");
 static_assert(sizeof(Qw4QsaCompressParams) == 32, "Qw4QsaCompressParams layout");
+static_assert(sizeof(Qw4MtpQsaCompressParams) == 32, "Qw4MtpQsaCompressParams layout");
 static_assert(sizeof(Qw4QsaTailParams) == 16, "Qw4QsaTailParams layout");
 static_assert(sizeof(Qw4QsaScoreParams) == 32, "Qw4QsaScoreParams layout");
 static_assert(sizeof(Qw4QsaTopkParams) == 32, "Qw4QsaTopkParams layout");
