@@ -185,6 +185,31 @@ Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const SequenceKVState& slot, uin
     return Status::Ok();
 }
 
+Status Qwen4StateCodec::mirror_mtp_qsa_keys_page(const SequenceKVState& slot, uint32_t page_index,
+                                                  std::vector<int32_t>* written) const {
+    if (written != nullptr) written->clear();
+    if (!with_mtp_) return cerr("mirror_mtp: codec without the MTP layer");
+    if (mgr_ == nullptr || slot.family == nullptr) return cerr("mirror_mtp: codec not bound");
+    const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
+    const uint32_t f = cfg_.num_full(); // f_mtp
+    if (!st->with_mtp || st->qsa_keys.size() <= f) return cerr("mirror_mtp: slot without the MTP layer");
+    if (page_index >= slot.full_page_ids.size()) return cerr("mirror_mtp: page index beyond the slot");
+    const int32_t pid = slot.full_page_ids[page_index];
+    if (pid < 0) return cerr("mirror_mtp: bad page id");
+    const uint64_t page_key_bytes = uint64_t(page_tokens() / QW4_QSA_RATIO) * kKeyRowBytes;
+    const FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, f);
+    if (v.index_keys.host_ptr == nullptr) return cerr("mirror_mtp: pool index plane not host visible");
+    if (uint64_t(pid + 1) * page_key_bytes > v.index_keys.size ||
+        uint64_t(page_index + 1) * page_key_bytes > st->qsa_keys[f].size) {
+        return cerr("mirror_mtp: bad page id");
+    }
+    std::memcpy(static_cast<uint8_t*>(v.index_keys.host_ptr) + uint64_t(pid) * page_key_bytes,
+                static_cast<const uint8_t*>(st->qsa_keys[f].host_ptr) + uint64_t(page_index) * page_key_bytes,
+                page_key_bytes);
+    if (written != nullptr) written->push_back(pid);
+    return Status::Ok();
+}
+
 Status Qwen4StateCodec::capture(const SequenceKVState& slot, MetalCommandStream&, uint32_t prompt_len,
                                 RecurrentStateSnapshot* out) {
     if (out == nullptr || slot.family == nullptr || mgr_ == nullptr) return cerr("capture: codec/slot not bound");

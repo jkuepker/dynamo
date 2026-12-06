@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <limits>
 #include <mutex>
 #include <random>
@@ -96,6 +97,7 @@ struct PassReq {
 
 struct MtpRun {
     uint32_t c0 = 0, n = 0;  // MTP cache rows warmed by the pass
+    int32_t  cow_page = -1;  // page index (< pos0 / pt) copy-on-written so MTP row pos0 - 1 could be rewritten
 };
 
 struct BSlot {
@@ -294,6 +296,7 @@ struct Qwen4Engine::Impl {
         uint64_t seed = 0;
         int32_t  tok = 0;
         uint32_t mtp_logged = 0;          // next MTP row whose debug logits are recorded
+        int32_t  mtp_cow_page = -1;       // page < start / pt copy-on-written for MTP row start - 1 (private)
         DebugForwardResult* dbg = nullptr;
     };
 
@@ -324,7 +327,9 @@ struct Qwen4Engine::Impl {
     mutable std::mutex      queue_mu;
     std::condition_variable queue_cv;
     std::deque<Pending>     pending;
-    std::deque<Active>      active;    // worker thread only (deque: stable addresses across push_back)
+    // Worker thread only. std::list: erasing finished requests never moves live entries (PrefillJob holds pointers
+    // into its Active's request: ids / sampling).
+    std::list<Active>       active;
     std::thread             worker;
     bool                    stop_req = false;
     std::atomic<bool>       running{false};
@@ -335,6 +340,9 @@ struct Qwen4Engine::Impl {
     std::vector<SlotStatus> status;
     std::atomic<uint64_t>   ple_gather_ns{0};
     std::atomic<bool>       fail_next_acquire{false}; // test fault injection (debug_fail_next_acquire)
+    std::vector<int32_t>    dbg_oracle;               // test draft oracle for serving spec steps (state_mu)
+    uint32_t                dbg_force_accept = UINT32_MAX;
+    std::vector<int32_t>    dbg_oracle_view;          // worker-thread copy
 
     bool nax_enabled() const noexcept { return nax_ready && !no_nax && nax_on.load(std::memory_order_relaxed); }
 
@@ -780,7 +788,11 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.qsa_index(*stream, qx));
                 barrier(); // qsa_topk's internal candidate ring has 2 slots
             }
-            if (k.opts().split_kv) {
+            // Batched split-KV only under Qwen4Kernels::split_ok's preconditions (<= 16 heads, 16 B aligned q / pools,
+            // head_dim % 8): otherwise attn_decode would take its non-split path and B > 1 would not be 0-bit == B = 1.
+            const bool batch_split = k.opts().split_kv && Hq <= 16u && (hd % 8u) == 0 && a16(sc.q.view()) &&
+                                     a16(kv.kv_cache_k) && a16(kv.kv_cache_v);
+            if (batch_split) {
                 AttnBatchArgs ab{};
                 ab.q = sc.q.view(); ab.gate = sc.qg.view(uint64_t(hd) * 2u); ab.k_pool = kv.kv_cache_k;
                 ab.v_pool = kv.kv_cache_v; ab.slots = sc.attn_slots.view(); ab.out = sc.attn_out.view(); ab.batch = rows;
@@ -1114,7 +1126,16 @@ struct Qwen4Engine::Impl {
         const uint32_t c0 = p.pos0 > 0 ? p.pos0 - 1u : 0u;
         const uint32_t c_end = p.pos0 + p.rows - 1u + (p.mtp_next_tok >= 0 ? 1u : 0u);
         const uint32_t mn = mtp ? c_end - c0 : 0u;
+        // Page-aligned resume: MTP row pos0 - 1 lives in the page BELOW the trunk's write cursor; ensure_cap COWs it
+        // if it is shared / in the radix tree. Track that page so its MTP QSA index plane is mirrored at capture.
+        const bool below = mtp && p.pos0 > 0 && (c0 / pt) < (p.pos0 / pt) && (c0 / pt) < p.kv->full_page_ids.size();
+        const int32_t old_pid = below ? p.kv->full_page_ids[c0 / pt] : -1;
         Q4_TRY(ensure_cap(*p.kv, p.pos0 + p.rows, mtp ? c0 : p.kv->seq_len));
+        int32_t cow_page = -1;
+        if (below && old_pid >= 0) {
+            const int32_t new_pid = p.kv->full_page_ids[c0 / pt];
+            if (new_pid >= 0 && new_pid != old_pid) cow_page = static_cast<int32_t>(c0 / pt);
+        }
         refresh_kv_views(*p.kv);
         std::memcpy(sc.ids.host_ptr, p.ids, size_t(p.rows) * 4u);
         set_positions(sc.pos, 0, p.rows, p.pos0);
@@ -1180,7 +1201,7 @@ struct Qwen4Engine::Impl {
         if (mc.ple.present) st.ple_cur ^= 1u;
         advance_ple_ctx(st, p.ids, p.rows);
         if (st.with_mtp) st.mtp_ready = mtp;
-        if (mr != nullptr) *mr = MtpRun{c0, mn};
+        if (mr != nullptr) *mr = MtpRun{c0, mn, cow_page};
         if (out_tok != nullptr && p.head == Head::Last && p.pick != Pick::None) {
             *out_tok = static_cast<const int32_t*>(sc.am_ids.host_ptr)[0];
         }
@@ -1418,7 +1439,9 @@ struct Qwen4Engine::Impl {
     bool spec_feasible(const SequenceKVState& kv, const Qwen4SlotState& st, const SamplingParams* sp) const {
         if (!mtp_active || !rt_spec.load(std::memory_order_relaxed) || !st.with_mtp || !st.mtp_ready) return false;
         if (kv.seq_len == 0 || kv.seq_len + 2u > cfg.max_model_len) return false;
-        return sp == nullptr || !needs_cpu_pick(*sp);
+        if (sp == nullptr) return true;
+        // T > 0 speculation (exact Mode B) only when sampled_spec is enabled; filters / bias need the CPU pick.
+        return !needs_cpu_pick(*sp) && (sp->temperature <= 0.0f || cfg.spec.sampled_spec);
     }
 
     uint32_t spec_k(uint32_t adaptive, const SequenceKVState& kv) const {
@@ -1814,6 +1837,7 @@ struct Qwen4Engine::Impl {
             } else {
                 Q4_TRY(run_pass(p, nullptr, &mr));
             }
+            if (mr.cow_page >= 0) j.mtp_cow_page = mr.cow_page;
             if (j.collect_mtp && j.dbg != nullptr && mr.n > 0) {
                 // MTP warm-row logits (debug): rows c >= mtp_logged (a capture extension row is recomputed once).
                 for (uint32_t r0 = 0; r0 < mr.n; r0 += kLogitRowBlock) {
@@ -1847,6 +1871,12 @@ struct Qwen4Engine::Impl {
                 // below start / pt are shared radix pages restored by the lookup and must never be written.
                 Q4_TRY(codec->mirror_qsa_keys_to_pool(*j.kv, j.start, j.cap_at,
                                                       j.dbg != nullptr ? &j.dbg->mirrored_page_ids : nullptr));
+                // The page below start / pt that this job copy-on-wrote (MTP row start - 1 rewritten) is private to
+                // the slot: mirror its MTP-layer QSA keys too, so its KV and index planes agree once inserted.
+                if (j.mtp_cow_page >= 0 && uint32_t(j.mtp_cow_page) < j.start / pt && codec->with_mtp()) {
+                    Q4_TRY(codec->mirror_mtp_qsa_keys_page(*j.kv, uint32_t(j.mtp_cow_page),
+                                                           j.dbg != nullptr ? &j.dbg->mtp_cow_mirrored_page_ids : nullptr));
+                }
                 Q4_TRY(mgr->capture_prompt_snapshot(*j.kv, *stream, j.ids, j.cap_at));
             }
             j.pos = end;
@@ -1911,7 +1941,13 @@ struct Qwen4Engine::Impl {
         FinishReason fr = FinishReason::None;
         if (is_stop(tok, a.req.sampling, a.gen)) fr = FinishReason::Stop;
         else if (cancelled) fr = FinishReason::Cancelled;
-        else if (a.gen >= a.req.sampling.max_tokens || a.kv->seq_len + 1u >= cfg.max_model_len) fr = FinishReason::Length;
+        else {
+            // Context limit per EMITTED token (not kv->seq_len: a spec step commits m rows before its m tokens are
+            // emitted): this token sits at position prompt_len + gen - 1, so the sequence is full once
+            // prompt_len + gen == max_model_len -- the same token for spec Off and Mtp.
+            const uint32_t trunk_len = a.prompt_len + a.gen - 1u;
+            if (a.gen >= a.req.sampling.max_tokens || trunk_len + 1u >= cfg.max_model_len) fr = FinishReason::Length;
+        }
         if (fr != FinishReason::None) {
             finish(a, fr, {tok});
             return true;
@@ -1976,6 +2012,9 @@ struct Qwen4Engine::Impl {
             finish(a, FinishReason::Cancelled, {});
             return;
         }
+        // Defensive: the job's views always point into THIS Active's request.
+        a.pj.sp = &a.req.sampling;
+        a.pj.ids = a.req.prompt_tokens.data();
         Status st = prefill_run(a.pj, budget, [](uint32_t, uint32_t, const float*) {});
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
@@ -1993,7 +2032,24 @@ struct Qwen4Engine::Impl {
     void spec_decode(Active& a) {
         SpecOut so;
         const uint32_t kk = spec_k(a.k, *a.kv);
-        Status st = spec_step(a.kv, a.st, a.toks.back(), &a.req.sampling, a.seed, kk, &so);
+        // Test hook (debug_set_spec_oracle): drafts follow the oracle (indexed by generated-token count).
+        SpecDebug sd{};
+        const SpecDebug* sdp = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            if (!dbg_oracle.empty()) dbg_oracle_view = dbg_oracle;
+            else dbg_oracle_view.clear();
+            sd.force_accept = dbg_force_accept;
+        }
+        if (!dbg_oracle_view.empty()) {
+            const uint32_t g = a.gen;
+            sd.oracle = g < dbg_oracle_view.size() ? dbg_oracle_view.data() + g : nullptr;
+            sd.oracle_n = g < dbg_oracle_view.size() ? static_cast<uint32_t>(dbg_oracle_view.size()) - g : 0u;
+            static const int32_t kNone = 0;
+            if (sd.oracle == nullptr) sd.oracle = &kNone; // exhausted: every draft is wrong
+            sdp = &sd;
+        }
+        Status st = spec_step(a.kv, a.st, a.toks.back(), &a.req.sampling, a.seed, kk, &so, sdp);
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
             return;
@@ -2083,8 +2139,7 @@ struct Qwen4Engine::Impl {
                 prefill_step(*pre, budget);
             }
             decode_step(dec);
-            active.erase(std::remove_if(active.begin(), active.end(), [](const Active& a) { return a.done; }),
-                         active.end());
+            active.remove_if([](const Active& a) { return a.done; }); // node-based: live entries never move
         }
         // Shutdown: cancel everything still queued or running.
         std::lock_guard<std::mutex> ex(exec_mu);
@@ -2130,7 +2185,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_nax    = env_flag("DYNAMO_NO_M3_NAX_PREFILL");
     I.no_batch  = env_flag("DYNAMO_NO_M3_BATCH_DECODE");
     I.no_screen = env_flag("DYNAMO_NO_M3_HEAD_SCREEN") || !I.cfg.spec.enable_head_screen;
-    I.no_mtp    = env_flag("DYNAMO_NO_M3_MTP");    Q4_TRY(parse_qwen4_config(info, &I.mc));
+    I.no_mtp    = env_flag("DYNAMO_NO_M3_MTP");
+    Q4_TRY(parse_qwen4_config(info, &I.mc));
     const Qwen4Config& mc = I.mc;
     I.V = mc.vocab; I.D = mc.hidden; I.HC = mc.hc_count; I.W = mc.hc_width();
     for (uint32_t b = 0; b < 256; ++b) I.e4m3_lut[b] = e4m3_to_f32(static_cast<uint8_t>(b));
@@ -2425,6 +2481,20 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
             }
         }
         if (kv != nullptr) out->final_page_ids = kv->full_page_ids;
+        if (s.ok() && kv != nullptr && I.mtp_active && !out->mtp_cow_mirrored_page_ids.empty()) {
+            // Content check of the COW'd page's MTP index plane vs the slot's MTP QSA keys (page index of that pid).
+            const uint32_t f = I.mc.num_full();
+            const uint64_t pkb = uint64_t(I.pt / QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
+            const int32_t pid = out->mtp_cow_mirrored_page_ids.back();
+            const FullLayerKVViews v = get_full_layer_kv_views(*I.mgr, *kv, f);
+            bool match = false;
+            for (size_t i = 0; i < kv->full_page_ids.size(); ++i) {
+                if (kv->full_page_ids[i] != pid || v.index_keys.host_ptr == nullptr) continue;
+                match = std::memcmp(static_cast<const uint8_t*>(v.index_keys.host_ptr) + uint64_t(pid) * pkb,
+                                    static_cast<const uint8_t*>(st->qsa_keys[f].host_ptr) + uint64_t(i) * pkb, pkb) == 0;
+            }
+            out->mtp_cow_index_match = match;
+        }
     }
     I.mgr->release_slot(seq);
     return s;
@@ -2497,6 +2567,12 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
 void Qwen4Engine::debug_fail_next_acquire() noexcept { impl_->fail_next_acquire.store(true); }
 
 void Qwen4Engine::debug_set_nax_enabled(bool on) noexcept { impl_->nax_on.store(on); }
+
+void Qwen4Engine::debug_set_spec_oracle(std::vector<int32_t> oracle, uint32_t force_accept) {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->dbg_oracle = std::move(oracle);
+    impl_->dbg_force_accept = force_accept;
+}
 
 bool Qwen4Engine::nax_available() const noexcept { return impl_->nax_ready && !impl_->no_nax; }
 

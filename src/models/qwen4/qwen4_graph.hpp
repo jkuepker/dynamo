@@ -62,6 +62,8 @@ struct DebugForwardResult {
     std::vector<uint16_t> ple_x;             // [rows, hc * D] BF16 stream right after the PLE block (collect_layers)
     std::vector<int32_t>  shared_page_ids;   // radix-shared full pages restored by the lookup ([0, cached / pt))
     std::vector<int32_t>  mirrored_page_ids; // pool pages whose QSA index plane this prompt wrote at capture
+    std::vector<int32_t>  mtp_cow_mirrored_page_ids; // COW'd page below the resume cursor: MTP-layer index mirrored
+    bool                  mtp_cow_index_match = false; // its pool MTP index plane == the slot's MTP QSA keys (end)
     std::vector<int32_t>  resume_page_ids;   // every slot page right after the lookup (incl. the resume page)
     std::vector<int32_t>  final_page_ids;    // every slot page at the end (after copy-on-write of shared pages)
     uint32_t              lookup_requeries = 0; // lookups repeated to get an exclusive (non-radix) resume page
@@ -139,6 +141,9 @@ public:
     void               debug_fail_next_acquire() noexcept;
     // M3: NAX prefill toggle (parity tests), availability of NAX / MTP / HeadScreen, largest decode batch seen.
     void               debug_set_nax_enabled(bool on) noexcept;
+    // Serving-path draft oracle (tests): spec steps draft oracle[gen + j - 1] for j <= force_accept, wrong tokens
+    // after (oracle = the expected generated tokens incl. the first). Empty oracle disables it.
+    void               debug_set_spec_oracle(std::vector<int32_t> oracle, uint32_t force_accept);
     bool               nax_available() const noexcept;
     bool               mtp_active() const noexcept;
     bool               head_screen_available() const noexcept;

@@ -95,6 +95,13 @@ public:
     Status mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t first_token, uint32_t n_tokens,
                                    std::vector<int32_t>* written = nullptr) const;
 
+    // MTP only: copy the MTP layer's (f_mtp = num_full) QSA keys of the single full page `page_index` into the pool
+    // index plane of slot.full_page_ids[page_index]. Used for the page below the resume cursor that the engine
+    // copy-on-wrote to rewrite MTP row resume - 1 (a page-aligned resume): that page is private to the slot (never
+    // a shared radix page), and its trunk planes are untouched. `written` (optional) receives the page id.
+    Status mirror_mtp_qsa_keys_page(const SequenceKVState& slot, uint32_t page_index,
+                                    std::vector<int32_t>* written = nullptr) const;
+
 private:
     static constexpr uint32_t kMaxSections = 6;
     struct Layout {

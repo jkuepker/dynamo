@@ -35,6 +35,13 @@
 //       serving with prefill chunk interleaving == B = 1 greedy; MTP engine mix.
 //   15. (f) HeadScreen (D = 512 bundle) greedy == full lm_head greedy (debug + serving runtime flag).
 //   16. (g) NAX prefill vs IEEE path parity + 64-grid bitwise resume at P1 = 192 / 320.
+//   17. scheduler lifetime: a request finishing during another's interleaved chunked prefill (logit_bias /
+//       stop_token_ids) leaves the latter 0-bit identical to running alone (Off + MTP engines).
+//   18. MTP at max_model_len: boundary spec steps (natural / oracle accept-all / accept-2) emit exactly Off's tokens
+//       and stop with Length at P + gen == max_model_len.
+//   19. sampled_spec = false: T > 0 -> no spec steps (== Off), T == 0 still speculative; branched page-aligned
+//       resume P1 = 256 -> P2 = 520: COW'd page 0 gets the MTP QSA index mirror (content match), trunk mirror only
+//       on owned pages, 0-bit vs Off incl. the continuation resumed at 512.
 
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
@@ -2027,6 +2034,195 @@ void test_head_screen(const fs::path& fx) {
     CHECK(t && !t->head_screen_available()); // D = 128: no screen kernel, full lm_head path
 }
 
+// 17. Scheduler lifetime regression: a short request finishes (removed from the active set) while a second request
+// with heap-backed sampling fields (logit_bias / stop_token_ids, read by its prefill job) is mid-way through an
+// interleaved multi-chunk prefill; the second request must be 0-bit identical to running alone.
+void test_active_lifetime(const fs::path& fx) {
+    std::printf("[TEST] 17. scheduler: request finishing during another's chunked prefill (job pointers stay valid)\n");
+    for (const bool with_mtp : {false, true}) {
+        EngineConfig cfg = with_mtp ? make_mtp_cfg(fx / "tiny.dynamo", 64, false) : make_cfg(fx / "tiny.dynamo", 64, false);
+        cfg.busy_chunk = 64;
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(cfg, &e));
+        if (!e) return;
+        const int32_t eos = e->config().eos_id;
+        const auto pa = make_ids(20, 171, eos, {});
+        const auto pb = make_ids(450, 172, eos, {200}); // 8 chunks of 64 rows
+        SamplingParams sa;
+        sa.temperature = 0.0f;
+        sa.max_tokens = 3;
+        sa.ignore_eos = true;
+        SamplingParams sb;
+        sb.temperature = 0.0f;
+        sb.max_tokens = 24;
+        sb.logit_bias = {{5, 2.5f}, {17, -1.0f}, {300, 0.75f}};
+        sb.stop_token_ids = {639, 638};
+        CHECK_OK(e->start());
+        auto submit = [&](const std::vector<int32_t>& ids, const SamplingParams& sp, uint64_t id, Collector* c) {
+            GenerationRequest r;
+            r.request_id = id;
+            r.prompt_tokens = ids;
+            r.sampling = sp;
+            CHECK_OK(e->submit(r, c->cb()));
+        };
+        Collector ca, cb, solo;
+        submit(pa, sa, 1, &ca);
+        submit(pb, sb, 2, &cb);
+        CHECK(ca.wait() && cb.wait());
+        submit(pb, sb, 3, &solo);
+        CHECK(solo.wait());
+        const bool a_first = ca.metrics.completion_tokens == 3 && ca.fr == FinishReason::Length;
+        std::printf("  [lifetime%s] A finished=%d (3 tokens) during B's prefill; B %zu tokens finish=%d == solo (%zu, %d): %s\n",
+                    with_mtp ? " mtp" : "", int(a_first), cb.toks.size(), int(cb.fr), solo.toks.size(), int(solo.fr),
+                    cb.toks == solo.toks && cb.fr == solo.fr ? "yes" : "NO");
+        CHECK(a_first && !cb.toks.empty() && cb.toks == solo.toks && cb.fr == solo.fr && cb.err.empty());
+        e->stop();
+    }
+}
+
+// 18. MTP at the context limit: a spec step that commits several rows on the boundary emits exactly the tokens
+// Off emits and stops with Length at prompt + generated == max_model_len (no dropped accepted tokens).
+void test_spec_context_limit(const fs::path& fx) {
+    std::printf("[TEST] 18. MTP at max_model_len: boundary spec step (multi-token accept) == Off, Length at P + gen == max\n");
+    const uint32_t ML = 128;
+    EngineConfig co = make_cfg(fx / "tiny.dynamo", 64, false);
+    EngineConfig cm = make_mtp_cfg(fx / "tiny.dynamo", 64, false);
+    co.max_model_len = cm.max_model_len = ML;
+    std::unique_ptr<Qwen4Engine> off, mtp;
+    CHECK_OK(open_engine(co, &off));
+    CHECK_OK(open_engine(cm, &mtp));
+    if (!off || !mtp) return;
+    CHECK_OK(off->start());
+    CHECK_OK(mtp->start());
+    SamplingParams g;
+    g.temperature = 0.0f;
+    g.max_tokens = 32;
+    g.ignore_eos = true;
+    auto run = [&](Qwen4Engine& e, const std::vector<int32_t>& ids, uint64_t id, Collector* c) {
+        GenerationRequest r;
+        r.request_id = id;
+        r.prompt_tokens = ids;
+        r.sampling = g;
+        CHECK_OK(e.submit(r, c->cb()));
+        CHECK(c->wait());
+    };
+    uint64_t id = 1;
+    for (const uint32_t back : {5u, 4u, 3u, 8u}) {
+        const uint32_t P = ML - back;
+        const auto ids = make_ids(P, 180 + back, off->config().eos_id, {});
+        Collector ro;
+        run(*off, ids, id++, &ro);
+        for (const uint32_t fa : {0xFFFFFFFFu, 4u, 2u}) {
+            // fa == ~0: natural drafts; else oracle drafts (Off's tokens) -> exactly min(fa, k) accepted per step.
+            mtp->debug_set_spec_oracle(fa == 0xFFFFFFFFu ? std::vector<int32_t>{} : ro.toks, fa);
+            Collector rm;
+            run(*mtp, ids, id++, &rm);
+            const bool ok = rm.toks == ro.toks && rm.fr == FinishReason::Length && ro.fr == FinishReason::Length &&
+                            P + ro.toks.size() == ML;
+            std::printf("  [P=%u %s] off %zu tokens / mtp %zu tokens (spec steps=%u accepted %u/%u), finish %d/%d: %s\n", P,
+                        fa == 0xFFFFFFFFu ? "natural" : (fa == 4u ? "accept-all" : "accept-2"), ro.toks.size(),
+                        rm.toks.size(), rm.metrics.spec_steps, rm.metrics.spec_accepted, rm.metrics.spec_proposed,
+                        int(ro.fr), int(rm.fr), ok ? "==" : "MISMATCH");
+            CHECK(ok);
+            if (fa == 4u) CHECK(rm.metrics.spec_accepted >= 2u); // the boundary step really accepted several drafts
+        }
+    }
+    mtp->debug_set_spec_oracle({}, 0xFFFFFFFFu);
+    off->stop();
+    mtp->stop();
+}
+
+// 19. sampled_spec = false: T > 0 falls back to plain decode (0 spec steps), T == 0 stays speculative; branched
+// page-aligned resume (P1 = 256 -> P2 = 520 diverging at token 256) mirrors the COW'd page's MTP QSA index.
+void test_sampled_spec_and_branch(const fs::path& fx) {
+    std::printf("[TEST] 19. sampled_spec=false fallback + branched page-aligned resume (COW'd page MTP index mirror)\n");
+    {
+        EngineConfig cfg = make_mtp_cfg(fx / "tiny.dynamo", 64, false);
+        cfg.spec.sampled_spec = false;
+        std::unique_ptr<Qwen4Engine> e, off;
+        CHECK_OK(open_engine(cfg, &e));
+        CHECK_OK(open_engine(make_cfg(fx / "tiny.dynamo", 64, false), &off));
+        if (!e || !off) return;
+        CHECK_OK(e->start());
+        CHECK_OK(off->start());
+        const auto ids = make_ids(100, 191, e->config().eos_id, {});
+        SamplingParams t1;
+        t1.temperature = 0.9f;
+        t1.seed = 5;
+        t1.has_seed = true;
+        t1.max_tokens = 24;
+        t1.ignore_eos = true;
+        SamplingParams g = t1;
+        g.temperature = 0.0f;
+        RequestMetrics ms, mg;
+        const auto s_mtp = run_submit(*e, ids, t1, 1, &ms);
+        const auto s_off = run_submit(*off, ids, t1, 2);
+        const auto g_mtp = run_submit(*e, ids, g, 3, &mg);
+        const auto g_off = run_submit(*off, ids, g, 4);
+        std::printf("  [sampled_spec=false] T=0.9: spec steps=%u, == off: %s | T=0: spec steps=%u, == off: %s\n",
+                    ms.spec_steps, s_mtp == s_off ? "yes" : "NO", mg.spec_steps, g_mtp == g_off ? "yes" : "NO");
+        CHECK(ms.spec_steps == 0 && s_mtp == s_off && mg.spec_steps > 0 && g_mtp == g_off);
+        e->stop();
+        off->stop();
+    }
+    std::unique_ptr<Qwen4Engine> off, mtp;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny.dynamo", 64, true), &off));
+    CHECK_OK(open_engine(make_mtp_cfg(fx / "tiny.dynamo", 64, true), &mtp));
+    if (!off || !mtp) return;
+    const Qwen4Config& c = mtp->config();
+    const uint32_t V = c.vocab, pt = mtp->memory_report().page_tokens;
+    CHECK(pt == 256);
+    const auto p1 = make_ids(256, 193, c.eos_id, {77});
+    DebugForwardOptions cap;
+    cap.use_prefix_cache = true;
+    DebugForwardResult r0;
+    CHECK_OK(mtp->debug_forward(p1, cap, &r0)); // capture at 256 (MTP row 255 paired with the sampled token)
+    auto p2 = p1;
+    auto sfx = make_ids(264, 194, c.eos_id, {});
+    const int32_t sampled = r0.gen_tokens.empty() ? 0 : r0.gen_tokens[0];
+    sfx[0] = (sampled + 1) % c.eos_id; // diverge at token 256 from the captured run's continuation
+    p2.insert(p2.end(), sfx.begin(), sfx.end());
+    DebugForwardOptions cold;
+    cold.all_logits = true;
+    cold.greedy_tokens = 16;
+    DebugForwardOptions warm = cold;
+    warm.use_prefix_cache = true;
+    warm.spec = true;
+    DebugForwardResult ra, rb;
+    CHECK_OK(off->debug_forward(p2, cold, &ra));
+    CHECK_OK(mtp->debug_forward(p2, warm, &rb)); // resume at 256 (COW page 0), capture at 512
+    const ResumeOutcome o = compare_runs(ra, rb, V, rb.cached_tokens);
+    const bool cow = rb.shared_page_ids.size() == 1 && rb.final_page_ids.size() >= 2 &&
+                     rb.final_page_ids[0] != rb.shared_page_ids[0];
+    const bool mirrored = rb.mtp_cow_mirrored_page_ids.size() == 1 && cow &&
+                          rb.mtp_cow_mirrored_page_ids[0] == rb.final_page_ids[0];
+    // Trunk mirror stays on the one page this prompt completed ([1, 2)): never the shared radix page or the COW'd
+    // page 0. (That page is itself COW'd afterwards by the 512..520 pass rewriting MTP row 511, as it is now in the
+    // radix tree, so it is not final_page_ids[1].)
+    bool trunk_ok = rb.mirrored_page_ids.size() == 1 && !rb.shared_page_ids.empty() && !rb.final_page_ids.empty();
+    for (int32_t pid : rb.mirrored_page_ids) {
+        trunk_ok = trunk_ok && pid != rb.shared_page_ids[0] && pid != rb.final_page_ids[0];
+    }
+    std::printf("  [branch P1=256 -> P2=520] cached=%u COW page0 %d->%d, MTP index mirrored to %d (content match %d), trunk "
+                "mirrored pages=%zu: prompt bits=%zu gen bits=%zu token mismatch=%zu\n", rb.cached_tokens,
+                rb.shared_page_ids.empty() ? -1 : rb.shared_page_ids[0], rb.final_page_ids.empty() ? -1 : rb.final_page_ids[0],
+                rb.mtp_cow_mirrored_page_ids.empty() ? -1 : rb.mtp_cow_mirrored_page_ids[0], int(rb.mtp_cow_index_match),
+                rb.mirrored_page_ids.size(), o.prompt_bits, o.gen_bits, o.token_mismatch);
+    CHECK(rb.cached_tokens == 256 && cow && mirrored && rb.mtp_cow_index_match && trunk_ok);
+    CHECK(o.prompt_bits == 0 && o.gen_bits == 0 && o.token_mismatch == 0);
+    // Continue the branch from its own snapshot at 512: still 0-bit vs Off.
+    auto p3 = p2;
+    const auto s3 = make_ids(40, 195, c.eos_id, {});
+    p3.insert(p3.end(), s3.begin(), s3.end());
+    DebugForwardResult rc, rd;
+    CHECK_OK(off->debug_forward(p3, cold, &rc));
+    CHECK_OK(mtp->debug_forward(p3, warm, &rd));
+    const ResumeOutcome o3 = compare_runs(rc, rd, V, rd.cached_tokens);
+    std::printf("  [branch P3=%zu resume] cached=%u prompt bits=%zu gen bits=%zu token mismatch=%zu\n", p3.size(),
+                rd.cached_tokens, o3.prompt_bits, o3.gen_bits, o3.token_mismatch);
+    CHECK(rd.cached_tokens == 512 && o3.prompt_bits == 0 && o3.gen_bits == 0 && o3.token_mismatch == 0);
+}
+
 // (g) NAX prefill: parity vs the IEEE rows-exact path + 64-grid bitwise resume with NAX passes.
 void test_nax_prefill(const fs::path& fx) {
     std::printf("[TEST] 16. (g) NAX prefill parity vs IEEE path + 64-grid bitwise resume (P1 = 192 / 320)\n");
@@ -2140,6 +2336,9 @@ int main(int argc, char** argv) {
     test_batch_decode(scratch);
     test_head_screen(scratch);
     test_nax_prefill(scratch);
+    test_active_lifetime(scratch);
+    test_spec_context_limit(scratch);
+    test_sampled_spec_and_branch(scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
     return g_fail ? 1 : 0;
