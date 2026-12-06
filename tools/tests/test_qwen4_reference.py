@@ -501,7 +501,7 @@ def test_mtp_forward_shapes_and_global_norm(weights, prompts):
 
 
 def test_mtp_step2_and_draft_chain_match_full_sequence_in_sparse_qsa(weights, prompts):
-    """Step-2 cached-KV attention (incl. sparse QSA for T > dense_t_max) matches full-sequence MTP bit-for-bit."""
+    """Step-2 cached-KV attention (incl. sparse QSA for T > dense_t_max) matches full-sequence MTP (fp64 <= 1e-12, bf16 <= 1e-5)."""
     ref = qr.Qwen4Reference(weights, mode="bf16")
     ids = prompts[0]["ids"]  # T = 48 > dense_t_max = 10 -> sparse QSA active!
     res = ref.forward(ids)

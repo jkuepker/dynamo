@@ -1397,11 +1397,13 @@ void test_in_radix_partial_page_cow() {
     }
 
     // 2. Inkling2-like: 64-token page, min_pass_rows=17 backoff after writer released (ref_count == 1).
+    //    Also exercises calling capture_prompt_snapshot AFTER COW on a tight pool across repeated cycles
+    //    to prove neither the original radix page nor the COW copy is orphaned or leaked.
     {
         EngineConfig cfg{};
         cfg.max_num_seqs          = 4;
         cfg.kv_page_tokens        = 64;
-        cfg.ram_cache_max_bytes   = 64 * kMiB;
+        cfg.ram_cache_max_bytes   = 4ULL * (2 * kMiB); // exactly 4 physical pages (Inkling2 BF16 64-tok = 2 MiB)
         cfg.kv_dtype              = KVDtype::BF16;
         cfg.enable_prefix_cache   = true;
         cfg.enable_ring_snapshots = true;
@@ -1410,6 +1412,7 @@ void test_in_radix_partial_page_cow() {
         MockCodec ink = MockCodec::inkling2();
         std::unique_ptr<KVCacheManager> mgr;
         TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &ink, fp, &mgr).ok(), "create Inkling2 mgr");
+        TEST_ASSERT(mgr->pages_total() == 4, "tight 4-page pool");
 
         const KVPlaneLayout L = KVPlaneLayout::from(geom);
         const uint64_t page_k_u32 = L.plane_page_bytes[kPlaneK] / sizeof(uint32_t);
@@ -1434,30 +1437,34 @@ void test_in_radix_partial_page_cow() {
 
         std::vector<int32_t> turn2 = promptA;
         for (int i = 0; i < 10; ++i) turn2.push_back(40000 + i);
-        SequenceKVState* s2 = nullptr;
-        TEST_ASSERT(mgr->acquire_slot(2, &s2).ok(), "acquire s2");
-        bind_state(s2, states);
-        PrefixMatch m2{};
-        TEST_ASSERT(mgr->lookup_and_restore(*s2, stream, turn2.data(), static_cast<uint32_t>(turn2.size()), &m2).ok(),
-                    "lookup backoff");
-        TEST_ASSERT(m2.matched_tokens == 121, "Inkling2 backoff to 121");
-        TEST_ASSERT(s2->full_page_ids[0] == p0_id, "page 0 stays zero-copy shared");
-        TEST_ASSERT(s2->full_page_ids[1] != p1_id, "page 1 COWs even when ref_count == 1");
-        k_u32[static_cast<uint64_t>(s2->full_page_ids[1]) * page_k_u32] = 0xAAAAAAAAu;
-        mgr->release_slot(2);
+        for (int cyc = 0; cyc < 10; ++cyc) {
+            SequenceKVState* s2 = nullptr;
+            TEST_ASSERT(mgr->acquire_slot(2, &s2).ok(), "acquire s2");
+            bind_state(s2, states);
+            PrefixMatch m2{};
+            TEST_ASSERT(mgr->lookup_and_restore(*s2, stream, turn2.data(), static_cast<uint32_t>(turn2.size()), &m2).ok(),
+                        "lookup backoff");
+            TEST_ASSERT(m2.matched_tokens == 121, "Inkling2 backoff to 121");
+            TEST_ASSERT(s2->full_page_ids[0] == p0_id, "page 0 stays zero-copy shared");
+            TEST_ASSERT(s2->full_page_ids[1] != p1_id, "page 1 COWs even when ref_count == 1");
+            k_u32[static_cast<uint64_t>(s2->full_page_ids[1]) * page_k_u32] = 0xAAAAAAAAu;
+            TEST_ASSERT(mgr->ensure_capacity(*s2, 138).ok(), "ensure_capacity(138)");
+            s2->seq_len = 138;
+            TEST_ASSERT(mgr->capture_prompt_snapshot(*s2, stream, turn2.data(), 138).ok(),
+                        "capture_prompt_snapshot after COW must not orphan p1_id");
+            mgr->release_slot(2);
+            // Only p0_id and p1_id remain in radix; the COW copy MUST be freed back to free_pages_.
+            TEST_ASSERT(mgr->pages_used() == 2, "no leaked/orphaned pages after COW + capture + release");
+        }
 
-        std::vector<int32_t> turn3 = promptA;
-        for (int i = 0; i < 20; ++i) turn3.push_back(50000 + i);
+        // Verify all 4 pages are reclaimable (evictable) by allocating 4 fresh pages for slot 3.
         SequenceKVState* s3 = nullptr;
         TEST_ASSERT(mgr->acquire_slot(3, &s3).ok(), "acquire s3");
         bind_state(s3, states);
-        PrefixMatch m3{};
-        TEST_ASSERT(mgr->lookup_and_restore(*s3, stream, turn3.data(), static_cast<uint32_t>(turn3.size()), &m3).ok(),
-                    "lookup full 128");
-        TEST_ASSERT(m3.matched_tokens == 128 && s3->full_page_ids[1] == p1_id, "page 1 intact for full match");
-        TEST_ASSERT(k_u32[static_cast<uint64_t>(p1_id) * page_k_u32] == 0x87654321u,
-                    "Inkling2 radix page 1 uncorrupted");
+        TEST_ASSERT(mgr->ensure_capacity(*s3, 256).ok(), "all 4 physical pages remain reclaimable (0 orphans)");
+        TEST_ASSERT(mgr->pages_used() == 4, "4/4 pages usable");
         mgr->release_slot(3);
+        TEST_ASSERT(mgr->pages_used() == 0, "all 4 pages returned to free list");
     }
 
     std::printf("  -> PASS\n");

@@ -734,19 +734,32 @@ public:
             out_match->ssd_read_bytes += bytes_acc.load(std::memory_order_relaxed);
             out_match->ssd_load_ms    += load_ms;
 
-            // Hydrate PageNode entries in RAM across fresh Engine restarts.
-            radix_.insert_pages(token_ids, pages_to_restore, restored_page_ids.data(), /*on_ssd=*/true);
-
             std::lock_guard<std::mutex> lock(mu_);
             SlotInternal* s_int = find_slot_locked(slot.seq_id);
+            std::vector<int32_t> insert_pids(pages_to_restore, -1);
+            for (uint32_t i = 0; i < pages_to_restore; ++i) {
+                const int32_t pid = restored_page_ids[i];
+                if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() && !pages_[pid].in_radix) {
+                    if (radix_pages_by_hash_.find(r.page_hashes[i]) == radix_pages_by_hash_.end()) {
+                        insert_pids[i] = pid;
+                    }
+                }
+            }
+            // Hydrate PageNode entries in RAM across fresh Engine restarts without clobbering live RAM pages.
+            radix_.insert_pages(token_ids, pages_to_restore, insert_pids.data(), /*on_ssd=*/true);
+
             for (size_t k = 0; k < ssd_page_indices.size(); ++k) {
-                const int32_t pid = restored_page_ids[ssd_page_indices[k]];
-                pages_[pid].in_radix   = true;
-                pages_[pid].radix_hash = ssd_hashes_to_load[k];
-                radix_.mark_page_in_ram(ssd_hashes_to_load[k], pid);
-                radix_.add_page_ref(ssd_hashes_to_load[k]);
-                if (s_int != nullptr) {
-                    s_int->pinned_page_hashes.push_back(ssd_hashes_to_load[k]);
+                const size_t  idx = ssd_page_indices[k];
+                const int32_t pid = restored_page_ids[idx];
+                if (insert_pids[idx] == pid) {
+                    pages_[pid].in_radix   = true;
+                    pages_[pid].radix_hash = ssd_hashes_to_load[k];
+                    radix_pages_by_hash_[ssd_hashes_to_load[k]] = pid;
+                    radix_.mark_page_in_ram(ssd_hashes_to_load[k], pid);
+                    radix_.add_page_ref(ssd_hashes_to_load[k]);
+                    if (s_int != nullptr) {
+                        s_int->pinned_page_hashes.push_back(ssd_hashes_to_load[k]);
+                    }
                 }
             }
         }
@@ -874,15 +887,40 @@ public:
         }
 
         if (full_pages > 0 && !all_already_in_radix) {
-            radix_.insert_pages(token_ids, full_pages, page_ids_snapshot.data(), false, &page_hashes);
+            std::vector<Hash256> expected_hashes(full_pages);
+            Hash256 parent_hash{};
+            for (uint32_t i = 0; i < full_pages; ++i) {
+                const int32_t* blk_tokens = token_ids + static_cast<size_t>(i) * geom_.page_tokens;
+                expected_hashes[i]        = compute_page_hash(parent_hash, blk_tokens, geom_.page_tokens, build_fp_);
+                parent_hash               = expected_hashes[i];
+            }
+
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 SlotInternal* s_int = find_slot_locked(slot.seq_id);
+                std::vector<int32_t> insert_pids(full_pages, -1);
                 for (uint32_t i = 0; i < full_pages; ++i) {
                     const int32_t pid = page_ids_snapshot[i];
+                    if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() || pages_[pid].in_radix) {
+                        continue;
+                    }
+                    // Preserve any existing live RAM page for this hash so a COW copy never orphans it.
+                    auto rit = radix_pages_by_hash_.find(expected_hashes[i]);
+                    if (rit != radix_pages_by_hash_.end() && rit->second >= 0 &&
+                        static_cast<size_t>(rit->second) < pages_.size() &&
+                        pages_[rit->second].in_radix && pages_[rit->second].radix_hash == expected_hashes[i]) {
+                        continue;
+                    }
+                    insert_pids[i] = pid;
+                }
+
+                radix_.insert_pages(token_ids, full_pages, insert_pids.data(), false, &page_hashes);
+                for (uint32_t i = 0; i < full_pages; ++i) {
+                    const int32_t pid = insert_pids[i];
                     if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() && !pages_[pid].in_radix) {
-                        pages_[pid].in_radix   = true;
-                        pages_[pid].radix_hash = page_hashes[i];
+                        pages_[pid].in_radix                   = true;
+                        pages_[pid].radix_hash                 = page_hashes[i];
+                        radix_pages_by_hash_[page_hashes[i]]   = pid;
                         radix_.add_page_ref(page_hashes[i]);
                         if (s_int != nullptr) {
                             s_int->pinned_page_hashes.push_back(page_hashes[i]);
@@ -1032,7 +1070,7 @@ private:
                 evict_pid >= 0 && static_cast<size_t>(evict_pid) < pages_.size() &&
                 pages_[evict_pid].ref_count == 0) {
                 radix_.mark_page_evicted_from_ram(evict_hash);
-                pages_[evict_pid].in_radix = false;
+                radix_pages_by_hash_.erase(pages_[evict_pid].radix_hash);
                 pid = evict_pid;
             }
         }
@@ -1215,8 +1253,9 @@ private:
     std::vector<int32_t>                    free_pages_;
     std::atomic<uint32_t>                   pages_used_{0};
 
-    RadixPrefixTree                         radix_;
-    SsdStore                                ssd_;
+    RadixPrefixTree                                       radix_;
+    std::unordered_map<Hash256, int32_t, Hash256Hasher>   radix_pages_by_hash_;
+    SsdStore                                              ssd_;
 };
 
 void flush_kv_cache_async_writes(KVCacheManager& mgr) {

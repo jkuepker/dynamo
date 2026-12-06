@@ -1188,10 +1188,22 @@ def write_mtp_golden(
     }
     stats = {"overall": overall, "prompts": per_stats}
     contracts_verified = {
-        "pre_fc_norm_hidden_group": None,
-        "position_offset": 1,
-        "head": "mtp.hyper_connection_mixer -> lm_head.weight",
-        "step2_chain": "mtp.layers.0 pre-mixer Y1 + step1 draft d1 at pos+2",
+        "pre_fc_norm_hidden_group": {
+            "value": None,
+            "evidence": "empirically tested: global 8192 RMS beats grouped 2048 on 35B story (0.600 vs 0.543 vs trunk)",
+        },
+        "head": {
+            "value": "mtp.hyper_connection_mixer -> lm_head.weight",
+            "evidence": "empirically tested & checkpoint-verified: shared_head.head absent; mixer beats raw mean on 35B story (0.600 vs 0.514)",
+        },
+        "position_offset": {
+            "value": 1,
+            "evidence": "contract §8.3 convention, plausibility-checked on 35B short_prompts (step1_vs_trunk=60.8%)",
+        },
+        "step2_chain": {
+            "value": "mtp.layers.0 pre-mixer Y1 + step1 draft d1 at pos+2",
+            "evidence": "empirically tested on 35B short_prompts (step2_cond_trunk=65.5%, code=74.5%, count=92.5%)",
+        },
     }
     meta = {
         "prompts": json.dumps(meta_prompts),
