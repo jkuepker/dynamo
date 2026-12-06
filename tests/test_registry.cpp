@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
             CHECK((d.supported_kv_mask & (1u << static_cast<uint32_t>(KVDtype::WHT_KQ8B16_VQ4B32))) == 0);
             CHECK(d.default_max_model_len == 65536u);
             CHECK(d.max_model_len_cap == 1048576u);
+            CHECK(d.per_slot_wired_state_bytes == 135ULL * 1024ULL * 1024ULL);
             EngineConfig mtp_cfg{};
             mtp_cfg.spec.mode = SpecMode::Mtp;
             CHECK(qw->kv_geometry_spec(bi, mtp_cfg, &s).ok());
@@ -219,6 +220,21 @@ int main(int argc, char** argv) {
         }
         const Status wrap_st = ModelRegistry::peek_bundle(wrapp.string(), &info);
         CHECK(!wrap_st.ok() && wrap_st.code == ErrorCode::FormatError);
+
+        // JSON metadata before header end or overlapping wired data_offset must also fail.
+        DynamoHeader pre_hdr = make_header(kDynamoFormatVersionV2, ModelFamily::Qwen4, TokenizerKind::Qwen4Tiktoken, 64);
+        pre_hdr.json_meta_offset = 128;
+        const fs::path pre_p = tmp / "pre_json.dynamo";
+        write_bundle(pre_p, pre_hdr, std::string(64, ' '));
+        const Status pre_st = ModelRegistry::peek_bundle(pre_p.string(), &info);
+        CHECK(!pre_st.ok() && pre_st.code == ErrorCode::FormatError);
+
+        DynamoHeader overlap = make_header(kDynamoFormatVersionV2, ModelFamily::Qwen4, TokenizerKind::Qwen4Tiktoken, 64);
+        overlap.json_meta_offset = overlap.data_offset - 32;
+        const fs::path ov_p = tmp / "overlap_json.dynamo";
+        write_bundle(ov_p, overlap, std::string(64, ' '));
+        const Status ov_st = ModelRegistry::peek_bundle(ov_p.string(), &info);
+        CHECK(!ov_st.ok() && ov_st.code == ErrorCode::FormatError);
     }
 
     // ---- peek_bundle(): directory config.json model_type ----
@@ -304,6 +320,33 @@ int main(int argc, char** argv) {
         const fs::path bad_wired = tmp / "bad_wired.dynamo";
         write_unwired_bundle(bad_wired, 0, 128, 16384 - 128, 256);
         CHECK(run_bench_info(bench_bin, bad_wired) != 0);
+
+        // v1 bundle: tensor_flags is reserved_u32 (ignored) and must validate against data_offset/data_bytes.
+        {
+            DynamoHeader h1 = make_header(kDynamoFormatVersionV1, ModelFamily::Unknown, TokenizerKind::Unknown, 0);
+            h1.num_tensors      = 1;
+            h1.table_offset     = kDynamoHeaderBytes;
+            h1.table_bytes      = sizeof(DynamoTensorDesc);
+            h1.data_offset      = 16384;
+            h1.data_bytes       = 16384;
+            h1.total_file_bytes = 32768;
+            DynamoTensorDesc td{};
+            std::snprintf(td.name, kDynamoNameMax, "v1.w");
+            td.data_offset  = 0;
+            td.byte_length  = 128;
+            td.tensor_flags = 0xFFFFFFFFu; // v1 reserved_u32: must NOT be treated as kTensorUnwired
+            std::vector<char> bytes(static_cast<size_t>(h1.total_file_bytes), 0);
+            std::memcpy(bytes.data(), &h1, sizeof(h1));
+            std::memcpy(bytes.data() + h1.table_offset, &td, sizeof(td));
+            const fs::path v1_info = tmp / "v1_info.dynamo";
+            std::ofstream out(v1_info, std::ios::binary);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            out.close();
+            CHECK(run_bench_info(bench_bin, v1_info) == 0);
+        }
+    } else {
+        std::fprintf(stderr, "NOTE: dynamo-bench not found at %s; skipping run_info_mode subprocess checks\n",
+                     bench_bin.c_str());
     }
 
     fs::remove_all(tmp, ec);

@@ -491,6 +491,7 @@ BenchCli parse_cli(int argc, char** argv) {
             else if (f == "qwen4") c.engine_cfg.family = dynamo::ModelFamily::Qwen4;
             else throw std::invalid_argument("Unknown --family: " + f);
         } else if (a == "--prefault-unwired") {
+            c.engine_cfg.prefault_unwired = true;
             ::setenv("DYNAMO_PREFAULT_UNWIRED", "1", 1);
         } else if (a == "--mode") {
             c.mode = need(i, "--mode");

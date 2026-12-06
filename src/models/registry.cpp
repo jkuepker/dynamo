@@ -128,6 +128,8 @@ Status ModelRegistry::peek_bundle(const std::string& path, BundleInfo* out) {
     }
     if (hdr.json_meta_bytes > 0) {
         if (hdr.json_meta_bytes > kMaxJsonMetaBytes ||
+            hdr.json_meta_offset < kDynamoHeaderBytes ||
+            !range_within(hdr.json_meta_offset, hdr.json_meta_bytes, hdr.data_offset) ||
             !range_within(hdr.json_meta_offset, hdr.json_meta_bytes, static_cast<uint64_t>(sb.st_size))) {
             ::close(fd);
             return Status::Err(ErrorCode::FormatError, "peek_bundle: JSON metadata out of bounds: " + path);

@@ -244,7 +244,6 @@ int main(int argc, char** argv) {
     dynamo::ModelFamily forced_family = dynamo::ModelFamily::Unknown;
     std::string draft_tier_name;
     bool dflash_requested = false;
-    bool prefault_unwired = false;
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
     // Max drafts per verify step for row-capped spec modes (1 + k <= kMaxTokensPerStep).
@@ -497,7 +496,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (flag == "--prefault-unwired") {
-            prefault_unwired = true;
+            engine_cfg.prefault_unwired = true;
         } else if (flag == "--int8-qk") {
             engine_cfg.enable_int8_qk_prefill = true;
         } else if (flag == "--no-prefix-cache") {
@@ -630,8 +629,7 @@ int main(int argc, char** argv) {
             ::setenv("DYNAMO_DFLASH_TREE", "0", 1);
         }
     }
-    // EngineConfig has no prefault field (frozen header): the backend reads the env flag.
-    if (prefault_unwired) {
+    if (engine_cfg.prefault_unwired) {
         ::setenv("DYNAMO_PREFAULT_UNWIRED", "1", 1);
     }
 
@@ -673,27 +671,28 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Startup wired-memory + per-slot DeltaNet state budget check (roadmap §8.1 / §11).
-    if (backend->family() == dynamo::ModelFamily::Qwen4 || engine_cfg.wire_weights_on_start) {
+    // Startup wired-memory + per-slot wired state budget check (roadmap §8.1 / §11).
+    if (defaults.per_slot_wired_state_bytes > 0 || engine_cfg.wire_weights_on_start) {
         std::unique_ptr<dynamo::MetalDevice> probe_dev;
         if (dynamo::MetalDevice::create(&probe_dev).ok() && probe_dev) {
             const uint64_t wired_budget = probe_dev->wired_budget_bytes();
             const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes : 0ULL;
-            const uint64_t per_slot_deltanet_bytes =
-                (backend->family() == dynamo::ModelFamily::Qwen4) ? (60ULL * 1024ULL * 1024ULL) : 0ULL;
-            const uint64_t slot_state_bytes =
-                static_cast<uint64_t>(engine_cfg.max_num_seqs) * per_slot_deltanet_bytes;
+            const uint64_t per_slot_wired = defaults.per_slot_wired_state_bytes;
+            const uint64_t seqs = static_cast<uint64_t>(engine_cfg.max_num_seqs);
+            const bool slot_mul_overflow = (per_slot_wired > 0 && seqs > UINT64_MAX / per_slot_wired);
+            const uint64_t slot_state_bytes = slot_mul_overflow ? UINT64_MAX : (seqs * per_slot_wired);
             if (wired_budget > 0 &&
-                (slot_state_bytes > wired_budget || wired_weights > wired_budget - slot_state_bytes)) {
+                (slot_mul_overflow || slot_state_bytes > wired_budget ||
+                 wired_weights > wired_budget - slot_state_bytes)) {
                 fmt::print(stderr,
                            "[dynamo-serve] Error: wired memory budget exceeded for {} "
-                           "(weights={:.2f} GiB + slots {}x{:.0f} MiB={:.2f} GiB > wired_budget={:.2f} GiB). "
+                           "(weights={:.2f} GiB + slots {}x{:.1f} MiB={:.2f} GiB > wired_budget={:.2f} GiB). "
                            "Lower --max-num-seqs or raise iogpu.wired_limit_mb.\n",
                            family_name,
                            static_cast<double>(wired_weights) / kGiB,
                            engine_cfg.max_num_seqs,
-                           static_cast<double>(per_slot_deltanet_bytes) / (1024.0 * 1024.0),
-                           static_cast<double>(slot_state_bytes) / kGiB,
+                           static_cast<double>(per_slot_wired) / (1024.0 * 1024.0),
+                           slot_mul_overflow ? 0.0 : (static_cast<double>(slot_state_bytes) / kGiB),
                            static_cast<double>(wired_budget) / kGiB);
                 return 2;
             }
