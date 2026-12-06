@@ -1,12 +1,12 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
-**Last Updated:** 2026-12-05
-**Branch:** `main` (verified at `bb1bf06`, tagged `qwen4-v0.1.0`; M1 tagged `v2.0.0-m1` @ `4911c02`)
+**Last Updated:** 2026-12-06
+**Branch:** `main` (Stage 3A verified at `ea13b0a`; M2 tagged `qwen4-v0.1.0` @ `bb1bf06`/`202e6c1`; M1 tagged `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Milestone 2 (`Qwen4-35B-A3B-FP8` `qwen4-v0.1.0` MVP): COMPLETE, awaiting user sign-off on re-baselined G2 thresholds & Milestone 3 kickoff.**
-Pure-native Qwen4-35B-A3B-FP8 runs end-to-end with IEEE-strict Metal 4 reference kernels, dual BPE/ChatML tokenizer parity, unwired 19.074 GiB PLE table (`0 B` in `MTLResidencySet`), 64-grid DeltaNet chunk resume, OpenAI/Prometheus parity, `96.0%` GSM8K-25, and `0`-bit Inkling non-regression.
+**Milestone 3 (`qwen4-v0.2.0`) — Stage 3A COMPLETE & VERIFIED; proceeding to Stage 3B (batched decode, NAX prefill, built-in `mtp.layers.0` spec, `1M` wiring).**
+All three Stage 3A kernel/fixture lanes (`m3-mtp-fixtures`, `m3-decode-opt`, `m3-nax-prefill`) are merged on `main` and pass the full Release `-DDYNAMO_WERROR=ON` `13/13` `ctest` + `--test-1m` + Inkling `0`-bit gate (`fleetq #16089`).
 
 ## Completed & Key Decisions
 
@@ -34,22 +34,23 @@ Pure-native Qwen4-35B-A3B-FP8 runs end-to-end with IEEE-strict Metal 4 reference
   - `localeval speed` (`2026-12-05T22:44`, `/opt/code/deepeval/results/20261205-224430-adhoc-dynamo-v2-m2-qwen4-speed/result.json`, `unanimis` `2338a061-8718-4d24-a14c-2044af72171b`, `gen=128`, IEEE-strict non-NAX, spec off): `125t` `pf=160 dec=47.5`, `1002t` `pf=155 (marg 154) dec=39.5`, `4098t` `pf=141 (marg 136) dec=32.3`, `4-stream` `agg=12.8 (5.5/stream)`, `16-stream` `agg=12.9 (1.3/stream) tok/s`.
   - `localeval quality GSM8K-25` (`2026-12-05T22:50`, `/opt/code/deepeval/results/20261205-225045-adhoc-dynamo-v2-m2-qwen4-gsm8k/result.json`, `unanimis` `ddc12011-3ddc-42e5-aad7-7b57d2671639`): **`gsm8k_flexible = 0.960`** (`gsm8k_bare_number = 0.800`), `25/25`, `0` errors, `0` truncated, wall `136.7s`.
 
-## Open Questions / M3 Deferred Items
+- **Milestone 3 Stage 3A (`ea13b0a`, `fleetq #16089` gate PASS):**
+  - **`m3-mtp-fixtures` (`9c7f4e6`):** Verified `mtp.layers.0` math in `qwen4_reference.py` (global 8192 `pre_fc_norm_hidden`, `mtp.hyper_connection_mixer -> lm_head`, Step-2 pre-mixer `Y1`/`d1`, `step1_vs_trunk_acc=0.6081`), generated `tools/eval/golden/qwen4/hf-mtp-reconstructed.safetensors` (`fleetq #16033`) + `qwen4_tiny` MTP goldens, inserted 16 KiB slab alignment break before trailing `kTensorMtpModule` tensors + repacked `qwen4-35b-a3b-fp8.dynamo` (`fleetq #16051`), and fixed `in_radix` partial-page COW + `pages_used_` double-count in `src/cache/kv_pool.cpp` (`tests/test_cache.cpp` Test 11).
+  - **`m3-decode-opt` (`b48ac4c`):** Roofline `qw4_bf16_gemv`, coalesced/union `qw4_fp8b128_moe` (`B=1..16`), `qw4_gdn_recurrent_batch` (`B<=16`), multi-TG `qw4_qsa_attn` (`2.42x`/`2.00x`) + Split-KV FlashDecoding (`17.1x`/`17.2x`) + `pos_offset`, exact FP8 `qw4_head_screen` (`2.01x`, `C_cap=64`), `test_qwen4_kernels` (`313/313`), and `test_qwen4_1m --test-1m` (`30/30`: 500K/1M `cos=0.9999961`, `R=1==R=4` `0`-bit).
+  - **`m3-nax-prefill` (`c40bf16`, `91df5a3`, `ea13b0a`):** `Qwen4NaxKernels` (dense BF16 `16.1x–18.55x`, FP8 MoE Path A/B `59.1x–91.8x`, GDN `C=64` `6.5x–6.67x` with `0`-bit `resume_grid_bitwise`, Attn `d=256` dense `71.7x–88.6x` + QSA sparse `13.2x` + `>8 GiB` 64-bit KV), `test_qwen4_nax` (`153/153`).
+  - **Stage 3A Gate (`fleetq #16089`, `main` @ `ea13b0a`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest --output-on-failure` **13/13 PASS** (`122.66s`), `test_qwen4_1m --test-1m` PASS, `./scripts/check_kernel_prefixes.sh` PASS, `pytest tools/tests/` PASS, Inkling `verify_m1_parity.py --golden-cmp --reps 1` `0`-bit PASS.
 
-- **Pending user approval:**
-  1. Re-baselined Qwen4 G2 KL21 threshold (`0.213097`, from `2× HF FP32-vs-BF16 self-noise = 0.106548`).
-  2. Archival of `/opt/code/inkling-2-mini-dynamo` (still read-only/untouched).
-  3. Proceeding to **Milestone 3 (`qwen4-v0.2.0`: Metal 4 NAX prefill, coalesced decode, built-in MTP spec, `1M` context)**.
-- Technical M3 items noted during M2:
-  1. `src/cache/kv_pool.cpp` `ensure_capacity`: add explicit `in_radix` COW handling so resumed partial pages copy-on-write without caller requery workarounds.
-  2. `tools/packers/qwen4/pack_qwen4.py` / `tools/common/dynamo_format.py`: insert a `16 KiB` page break before trailing `kTensorMtpModule` tensors so trunk-only wiring works cleanly with optional/lazy MTP, and pre-stack experts offline to eliminate ~30 GiB load-time `memcpy`.
-  3. Capture optional `floor256`/turn-boundary snapshots in `Qwen4Engine` for shorter branching prefix hits.
-  4. Resolve remaining `⚠` MTP / SGLang G3 fixtures in M3.
+## Open Questions / M3 Remaining Items
+
+1. **Stage 3B (`m3-engine-batch-mtp`):** Wire NAX prefill (`rows >= 16`), true batched decode `B=1..16`, exact FP8 `HeadScreen`, parallel expert restacking, built-in `mtp.layers.0` spec (`SpecMode::Mtp` default, `0`-bit `T=0` `off == mtp`, Mode B verify, commit-by-replay GDN rollback), `1M` config/init audit, all behind `DYNAMO_NO_M3_*=1`.
+2. **Stage 3C (`qwen4-v0.2.0`):** Full `3x golden-dump`, G2 `KL21`, MTP parity vs `hf-mtp-reconstructed`, live `off == mtp` `0`-bit across contexts, NIAH `70K->1M`, Inkling non-regression, official `localeval speed` + `GSM8K-25`, tag & push `qwen4-v0.2.0`.
+3. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until user sign-off).
+4. Resolve G3 (SGLang `Qwen4-35B-A3B-FP8` golden fixture if available).
 
 ## Next Steps
 
-1. User review/approval of re-baselined G2 thresholds and M3 kickoff.
-2. Execute Milestone 3 (`NAX` prefill, decode bandwidth optimization, wired `mtp.layers.0` with `0`-bit `T=0` parity, and `1M` demand-paged context).
+1. Stage 3B (`m3-engine-batch-mtp`): wire NAX prefill, batched decode `B=1..16`, `HeadScreen`, built-in `mtp.layers.0`, and `1M` in `Qwen4Engine`.
+2. Stage 3C (`qwen4-v0.2.0`): run full 35B gates, live `off == mtp` parity, NIAH `70K->1M`, Inkling parity, and `localeval` speed + `GSM8K-25`.
 
 ## Reverted Losers (Do Not Retry)
 
