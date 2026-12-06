@@ -5,7 +5,7 @@
 //      (both the <=128 B stack path and the >128 B heap path).
 //   2. InklingTiktokenO200k loader: special split (config + no-config paths), encode_ordinary vs
 //      allow_special, golden ids, decode round trips, SpecialTokenIds, tokenizer.json fallback parity,
-//      Tokenizer::load kind dispatch (Qwen4 kinds never load from the Inkling fixture).
+//      Tokenizer::load kind dispatch (Qwen4 kinds forward to the Qwen4 loaders and reject the Inkling fixture).
 //   3. ChatTemplateRenderer (Inkling2): effort map + Python float repr, enable_thinking mapping, tools /
 //      tool-call JSON canonicalization, segment-level injection-safe encode_chat.
 //   4. ReasoningStreamParser (Inkling2): thinking / content / UTF-8 split / tool calls, starts_in_reasoning.
@@ -402,11 +402,19 @@ void test_loader(const fs::path& fixture, const dynamo::Tokenizer& tok) {
         for (int32_t id : a) CHECK(id < kFirstSpecial);
     }
 
-    // Kind dispatch. The Inkling fixture is never a valid Qwen4 tokenizer (whether `Tokenizer::load` still reports
-    // Unsupported or forwards to `load_qwen4_tokenizer`).
+    // Kind dispatch. Qwen4 kinds forward to `load_qwen4_tokenizer`, which rejects the Inkling fixture cleanly: there is
+    // no `tiktoken.model` (IoError), and its `tokenizer.json` has no `model.merges` (FormatError). Never Unsupported.
     std::unique_ptr<dynamo::Tokenizer> other;
-    CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, fixture.string()}, &other).ok());
-    CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4HfTokenizerJson, fixture.string()}, &other).ok());
+    dynamo::Status qst = dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, fixture.string()}, &other);
+    CHECK(qst.code == dynamo::ErrorCode::IoError);
+    CHECK(!other);
+    qst = dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4HfTokenizerJson, fixture.string()}, &other);
+    CHECK(qst.code == dynamo::ErrorCode::FormatError);
+    CHECK(!other);
+    CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, (fixture / "does-not-exist").string()},
+                                  &other).code == dynamo::ErrorCode::IoError);
+    CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, fixture.string()}, nullptr).code ==
+          dynamo::ErrorCode::InvalidArgument);
     CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Unknown, fixture.string()}, &other).code ==
           dynamo::ErrorCode::InvalidArgument);
     CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k,
@@ -1380,6 +1388,15 @@ void test_qwen4_loaders(const fs::path& qdir, const dynamo::Tokenizer& tok) {
     CHECK(!dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, (qdir / "missing").string(), &bad, false).ok());
     CHECK(!dynamo::load_qwen4_tokenizer(TokenizerKind::InklingTiktokenO200k, qdir.string(), &bad, false).ok());
     CHECK(!dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, qdir.string(), nullptr, false).ok());
+    // `Tokenizer::load` dispatch reaches the Qwen4 loaders (always canonical-size strict): the 549-id fixture is
+    // rejected with the loader's FormatError (vocab size), never Unsupported; success is checked on the real vocab.
+    for (TokenizerKind k : {TokenizerKind::Qwen4Tiktoken, TokenizerKind::Qwen4HfTokenizerJson}) {
+        std::unique_ptr<dynamo::Tokenizer> via_load;
+        const dynamo::Status st = dynamo::Tokenizer::load({k, qdir.string()}, &via_load);
+        CHECK(st.code == dynamo::ErrorCode::FormatError);
+        CHECK(st.message.find("vocabulary size 549") != std::string::npos);
+        CHECK(!via_load);
+    }
     std::unique_ptr<dynamo::Tokenizer> by_file;
     CHECK(dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, (qdir / "tiktoken.model").string(), &by_file,
                                        false).ok());
@@ -1682,16 +1699,25 @@ void test_qwen4_real_checkpoint() {
     std::printf("[TEST] Real Qwen4 tokenizer @ %s (README ids, encoding_qwen4.py goldens, both loaders)...\n", dir.c_str());
     using dynamo::TokenizerKind;
     std::unique_ptr<dynamo::Tokenizer> tik, hf_json, hf_vocab;
-    dynamo::Status st = dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, dir, &tik);
+    // Public `Tokenizer::load` dispatch for both Qwen4 kinds (directory and file entry points).
+    dynamo::Status st = dynamo::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir}, &tik);
     CHECK(st.ok());
     if (!st.ok()) {
         std::fprintf(stderr, "  tiktoken load: %s\n", st.message.c_str());
         return;
     }
-    CHECK(dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4HfTokenizerJson, dir, &hf_json).ok());
-    CHECK(dynamo::load_qwen4_tokenizer(TokenizerKind::Qwen4HfTokenizerJson, dir + "/tokenizer-compat/vocab.json",
-                                       &hf_vocab).ok());
+    CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir}, &hf_json).ok());
+    CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir + "/tokenizer-compat/vocab.json"},
+                                  &hf_vocab).ok());
     if (!hf_json || !hf_vocab) return;
+    CHECK(tik->kind() == TokenizerKind::Qwen4Tiktoken);
+    CHECK(hf_json->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+    CHECK(hf_vocab->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+    {
+        std::unique_ptr<dynamo::Tokenizer> by_file;
+        CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir + "/tiktoken.model"}, &by_file).ok());
+        CHECK(by_file && by_file->vocab_size_real() == 248320u);
+    }
 
     for (const dynamo::Tokenizer* t : {tik.get(), hf_json.get(), hf_vocab.get()}) {
         CHECK_EQ(t->vocab_size_real(), 248320u);
