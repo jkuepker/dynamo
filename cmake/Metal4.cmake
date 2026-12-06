@@ -62,7 +62,7 @@ message(STATUS "Dynamo Metal compiler: ${DYNAMO_METAL_COMPILER}")
 message(STATUS "Dynamo metallib tool:  ${DYNAMO_METALLIB_TOOL}")
 
 # Fixed Metal 4 flags shared by every shader (standard + math mode are appended per file).
-set(DYNAMO_METAL_STD_41_SOURCES "" CACHE STRING "Optional Metal sources requiring -std=metal4.1 (e.g. *_i2*.metal)")
+set(DYNAMO_METAL_STD_41_SOURCES "dyn_nax_probe_i2.metal" CACHE STRING "Optional Metal sources requiring -std=metal4.1 (e.g. *_i2*.metal)" FORCE)
 set(DYNAMO_METAL_BASE_FLAGS -isysroot "${DYNAMO_MACOS_SDK}" -O3)
 if(DYNAMO_WERROR)
     list(APPEND DYNAMO_METAL_BASE_FLAGS -Werror)
