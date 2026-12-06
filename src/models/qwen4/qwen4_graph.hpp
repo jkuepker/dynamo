@@ -41,7 +41,8 @@ struct DebugForwardOptions {
     std::vector<int32_t> oracle;       // test draft injection: expected generated tokens after the first one
     uint32_t force_accept     = 0xFFFFFFFFu; // with oracle: drafts 1..force_accept follow it, later drafts are wrong
     bool     collect_mtp      = false; // MTP logits of every prompt warm row (mtp_logits)
-    bool     head_screen      = false; // non-spec steps take the HeadScreen greedy path (gen_logits then empty)
+    bool     head_screen      = false; // non-spec steps take the HeadScreen greedy path (gen_logits then empty);
+                                       // M5: the prompt-end pick too (logits then empty unless all_logits)
 };
 
 struct DebugForwardResult {
@@ -69,6 +70,7 @@ struct DebugForwardResult {
     uint32_t              lookup_requeries = 0; // lookups repeated to get an exclusive (non-radix) resume page
     std::vector<int32_t>  gen_tokens;        // first token = argmax of the last prompt row, then greedy steps
     std::vector<float>    gen_logits;        // [greedy_tokens, V] logits of each decode step
+    std::vector<float>    gen_top_vals;      // debug_decode_batch: greedy top logit of each step (argmax / screen value)
     // MTP (spec / collect_mtp)
     uint32_t              spec_steps = 0, spec_proposed = 0, spec_accepted = 0;
     std::vector<uint32_t> spec_m;            // committed rows per spec step (accepted + 1)
@@ -120,6 +122,18 @@ struct M4DebugCounters {
     uint64_t cached_misses     = 0; // cached drafts discarded (S / t0 / k mismatch, non-greedy, chain capture)
 };
 
+// M5 engagement counters (tests): every counter stays 0 under its DYNAMO_NO_M5_* rollback flag.
+struct M5DebugCounters {
+    uint64_t nax_qsa_calls      = 0; // sparse-prefill QSA score blocks on the NAX qsa_score (DYNAMO_NO_M5_NAX_QSA)
+    uint64_t batch_screened     = 0; // R >= 2 greedy lm_heads through head_screen_argmax_batch (verify / decode_batch)
+    uint64_t prompt_screened    = 0; // prompt-end greedy picks through the 1-row HeadScreen (DYNAMO_NO_M5_BATCH_SCREEN)
+    uint64_t q4_drafts          = 0; // MTP draft picks through the Q4-g64 draft head (DYNAMO_NO_M5_MTP_Q4_HEAD)
+    uint64_t fused_norm_rope    = 0; // attention layers using rmsnorm_rope64 (DYNAMO_NO_M5_FUSE_NORM_ROPE)
+    uint64_t batched_qsa_frames = 0; // decode_batch frames with batched QSA compress / tail commit (DYNAMO_NO_M5_REPLAY_ALL)
+    uint64_t replay_all_commits = 0; // spec commit frames with the multi-layer replay / commits (DYNAMO_NO_M5_REPLAY_ALL)
+    uint64_t ple_async_hits     = 0; // prompt passes consuming an overlapped PLE prefetch (DYNAMO_NO_M5_PLE_OPT)
+};
+
 class Qwen4Engine final : public Engine {
 public:
     // Returns Unsupported for anything but a Qwen4 `.dynamo` v2 bundle (e.g. a peeked v0 / v1 header).
@@ -141,10 +155,12 @@ public:
     // ---- test hooks ----------------------------------------------------------------------------------------
     Status             debug_forward(const std::vector<int32_t>& ids, const DebugForwardOptions& opts,
                                      DebugForwardResult* out);
-    // Batched greedy decode of B <= 16 prompts in lockstep (one decode_batch frame per step, no HeadScreen):
-    // per prompt, gen_tokens (first = argmax of the last prompt row) + gen_logits [steps, V].
+    // Batched greedy decode of B <= 16 prompts in lockstep (one decode_batch frame per step): per prompt,
+    // gen_tokens (first = argmax of the last prompt row) + gen_top_vals [steps] + gen_logits [steps, V].
+    // head_screen (M5): the frames take the greedy HeadScreen path (batched for 2 <= B <= screen range hi);
+    // gen_logits then stay empty.
     Status             debug_decode_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t steps,
-                                          std::vector<DebugForwardResult>* out);
+                                          std::vector<DebugForwardResult>* out, bool head_screen = false);
     ResidencyAudit     residency_audit() const;
     uint64_t           unwired_ple_bytes_in_residency_sets() const;
     const Qwen4Config& config() const noexcept;
@@ -164,6 +180,12 @@ public:
     // M4: engagement counters of the M4 fast paths (see M4DebugCounters).
     M4DebugCounters    debug_m4_counters() const noexcept;
     void               debug_reset_m4_counters() noexcept;
+    // M5: engagement counters of the M5 fast paths (see M5DebugCounters), Q4 draft head availability, and the
+    // head_screen_argmax_batch routing range (Qwen4KernelOpts::m5_batch_screen_lo / _hi; every route is 0-bit).
+    M5DebugCounters    debug_m5_counters() const noexcept;
+    void               debug_reset_m5_counters() noexcept;
+    bool               q4_draft_available() const noexcept;
+    void               debug_set_batch_screen_range(uint32_t lo, uint32_t hi);
 
     struct Impl;
 

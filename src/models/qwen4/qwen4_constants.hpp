@@ -66,7 +66,10 @@ inline constexpr uint64_t kDefaultPleSeed = 1234ULL;
 inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (one batched frame, M3)
 inline constexpr uint32_t kMaxSpecK             = 7;    // MTP draft chain length k in 1..7 (verify rows R = k + 1 <= 8)
 inline constexpr uint32_t kNaxMinRows           = 16;   // prompt passes with >= 16 rows use the NAX prefill kernels
-inline constexpr uint32_t kMaxPassRows          = 1024; // activation scratch rows per prefill pass (multiple of 64)
+inline constexpr uint32_t kMaxPassRows          = 2048; // activation scratch rows per prefill pass (multiple of 64, M5)
+inline constexpr uint32_t kMaxPassRowsM4        = 1024; // DYNAMO_NO_M5_PASS2048=1 rollback cap (M4 pass rows)
+inline constexpr uint32_t kPleWorkerThreads     = 8;    // M5 persistent PLE gather pool (prompt passes >= 64 rows)
+inline constexpr uint32_t kPleParallelMinRows   = 64;   // PLE gathers below this stay on the calling thread
 inline constexpr uint32_t kGdnChunkCallTokens   = 512;  // gdn_chunk tokens per dispatch (bounds the work scratch)
 inline constexpr uint32_t kQsaRowBlock          = 64;   // QSA score/topk/sparse-attention query rows per block
 inline constexpr uint32_t kLogitRowBlock        = 64;   // lm_head rows per frame for prompt_logprobs
