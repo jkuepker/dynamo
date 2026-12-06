@@ -2584,6 +2584,7 @@ void test_m4_fusion_random(const fs::path& fx) {
             cmp("cut change", 0, oc, RunOut{cc.toks, cc.fr, cc.metrics});
         }
         const M4DebugCounters k = mtp->debug_m4_counters();
+        const M5DebugCounters k5 = mtp->debug_m5_counters();
         off->stop();
         mtp->stop();
         // 5. tight max_model_len: P + max_tokens beyond the context (Length at P + gen == max_model_len).
@@ -2616,14 +2617,17 @@ void test_m4_fusion_random(const fs::path& fx) {
             m2->stop();
         }
         std::printf("  [fusion %s] %u/%u cases Off == Mtp (stop-finished %u) | fused frames=%llu cached hits=%llu misses=%llu "
-                    "screened drafts=%llu\n", bundle, ok_n, n_cases, stops, (unsigned long long)k.fused_frames,
-                    (unsigned long long)k.cached_hits, (unsigned long long)k.cached_misses,
-                    (unsigned long long)k.screened_drafts);
+                    "screened drafts=%llu q4 drafts=%llu\n", bundle, ok_n, n_cases, stops,
+                    (unsigned long long)k.fused_frames, (unsigned long long)k.cached_hits,
+                    (unsigned long long)k.cached_misses, (unsigned long long)k.screened_drafts,
+                    (unsigned long long)k5.q4_drafts);
         if (no_fast) {
-            CHECK(k.fused_frames == 0 && k.cached_hits == 0 && k.screened_drafts == 0);
+            CHECK(k.fused_frames == 0 && k.cached_hits == 0 && k.screened_drafts == 0 && k5.q4_drafts == 0);
         } else {
             CHECK(k.fused_frames > 0 && k.cached_hits > 0 && k.cached_misses > 0);
-            CHECK(d512 ? k.screened_drafts > 0 : k.screened_drafts == 0);
+            // M5: on D = 512 the draft picks run on the Q4-g64 head unless DYNAMO_NO_M5_MTP_Q4_HEAD=1 (then FP8 screen).
+            const uint64_t screened = k.screened_drafts + k5.q4_drafts;
+            CHECK(d512 ? screened > 0 : screened == 0);
         }
     }
 }
@@ -2805,7 +2809,12 @@ void test_m4_draft_equivalence(const fs::path& fx) {
     for (const char* bundle : {"tiny.dynamo", "tiny-d512.dynamo"}) {
         const bool d512 = std::strcmp(bundle, "tiny-d512.dynamo") == 0;
         std::unique_ptr<Qwen4Engine> a, b, off;
-        CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, false), &a));
+        {
+            // The approximate M5 Q4-g64 draft head proposes different drafts by design (T = 0 output parity for it
+            // is test 27); this test pins the exact M4 fast-draft machinery against M3.
+            ScopedEnv q4("DYNAMO_NO_M5_MTP_Q4_HEAD", "1");
+            CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, false), &a));
+        }
         {
             ScopedEnv rb("DYNAMO_NO_M4_FAST_MTP", "1");
             CHECK_OK(open_engine(make_mtp_cfg(fx / bundle, 64, false), &b));
@@ -2864,6 +2873,536 @@ void test_m4_draft_equivalence(const fs::path& fx) {
             CHECK(c.fused_frames > 0 && c.cached_hits > 0 && (d512 ? c.screened_drafts > 0 : c.screened_drafts == 0));
         }
     }
+}
+
+// =========================================================================================================
+// M5 Stage 5B: engine wiring of the M5 kernels (seeded randomized properties). Every fast path is proven ENGAGED
+// through Qwen4Engine::debug_m5_counters, 0 under its DYNAMO_NO_M5_* rollback flag, and 0-bit against an engine
+// opened with that flag (NAX QSA: FP32 dot order differs from the IEEE kernel -> tolerance + bitwise self-parity).
+// =========================================================================================================
+const char* const kM5Flags[] = {"DYNAMO_NO_M5_PASS2048",     "DYNAMO_NO_M5_NAX_QSA",   "DYNAMO_NO_M5_PLE_OPT",
+                                "DYNAMO_NO_M5_BATCH_SCREEN", "DYNAMO_NO_M5_MTP_Q4_HEAD", "DYNAMO_NO_M5_FUSE_NORM_ROPE",
+                                "DYNAMO_NO_M5_REPLAY_ALL"};
+
+// Expected engagement of each M5 counter on an engine (own flag + every prerequisite path).
+struct M5Expect {
+    bool nax_qsa, batch_screen, prompt_screen, q4, fuse, batched_qsa, replay_all, ple_async;
+};
+
+M5Expect m5_expect(const Qwen4Engine& e, bool mtp) {
+    const bool scr = e.head_screen_available() && !env_on("DYNAMO_NO_M3_HEAD_SCREEN");
+    M5Expect x{};
+    x.nax_qsa = e.nax_available() && !env_on("DYNAMO_NO_M5_NAX_QSA");
+    x.batch_screen = scr && !env_on("DYNAMO_NO_M5_BATCH_SCREEN");
+    x.prompt_screen = x.batch_screen;
+    x.q4 = mtp && scr && e.q4_draft_available() && !env_on("DYNAMO_NO_M4_FAST_MTP");
+    x.fuse = !env_on("DYNAMO_NO_M5_FUSE_NORM_ROPE");
+    x.batched_qsa = !env_on("DYNAMO_NO_M4_BATCH_CONV") && !env_on("DYNAMO_NO_M5_REPLAY_ALL");
+    x.replay_all = mtp && !env_on("DYNAMO_NO_M5_REPLAY_ALL");
+    x.ple_async = !env_on("DYNAMO_NO_M5_PLE_OPT");
+    return x;
+}
+
+void print_m5(const char* tag, const M5DebugCounters& c) {
+    std::printf("  [%s] M5 counters: nax_qsa=%llu batch_screened=%llu prompt_screened=%llu q4_drafts=%llu fused_norm_rope=%llu "
+                "batched_qsa=%llu replay_all=%llu ple_async_hits=%llu\n", tag, (unsigned long long)c.nax_qsa_calls,
+                (unsigned long long)c.batch_screened, (unsigned long long)c.prompt_screened,
+                (unsigned long long)c.q4_drafts, (unsigned long long)c.fused_norm_rope,
+                (unsigned long long)c.batched_qsa_frames, (unsigned long long)c.replay_all_commits,
+                (unsigned long long)c.ple_async_hits);
+}
+
+// One counter must be > 0 when expected, else exactly 0.
+void check_engaged(const char* tag, const char* what, bool expect, uint64_t v) {
+    const bool ok = expect ? v > 0 : v == 0;
+    if (!ok) std::fprintf(stderr, "  [%s] %s: expected %s, got %llu\n", tag, what, expect ? "> 0" : "0", (unsigned long long)v);
+    CHECK(ok);
+}
+
+// Workload touching every M5 path on one engine (D = 512 MTP bundle).
+struct M5Run {
+    std::vector<float>   prompt;           // long prompt, every row (sparse QSA, multi-chunk PLE prefetch)
+    std::vector<int32_t> gtoks;            // greedy decode tokens (BF16 lm_head)
+    std::vector<float>   glogits;
+    std::vector<int32_t> htoks;            // head_screen greedy (prompt-end + 1-row decode screens)
+    std::vector<int32_t> stoks;            // greedy MTP spec (k = 3, Q4 / FP8 drafts, replay_all commits)
+    std::vector<float>   slogits;
+    std::vector<int32_t> sdrafts;
+    std::vector<int32_t> btoks;            // B = 3 lockstep, batched HeadScreen
+    std::vector<float>   bvals;
+    std::vector<float>   blogits;          // B = 4 lockstep logits (batched QSA keys)
+    std::vector<int32_t> serve;            // served greedy tokens, k pinned to 2 (verify R = 3 batched screen)
+};
+
+M5Run m5_workload(Qwen4Engine& e, const std::vector<int32_t>& long_ids, uint32_t seed) {
+    M5Run r;
+    const int32_t eos = e.config().eos_id;
+    {
+        DebugForwardOptions o;
+        o.all_logits = true;
+        o.greedy_tokens = 6;
+        DebugForwardResult x;
+        CHECK_OK(e.debug_forward(long_ids, o, &x));
+        r.prompt = std::move(x.logits);
+        r.gtoks = std::move(x.gen_tokens);
+        r.glogits = std::move(x.gen_logits);
+    }
+    const auto p2 = make_ids(203, seed, eos, {70});
+    {
+        DebugForwardOptions o;
+        o.head_screen = true;
+        o.greedy_tokens = 10;
+        DebugForwardResult x;
+        CHECK_OK(e.debug_forward(p2, o, &x));
+        r.htoks = std::move(x.gen_tokens);
+    }
+    {
+        DebugForwardOptions o;
+        o.greedy_tokens = 24;
+        o.spec = true;
+        o.spec_k = 3;
+        DebugForwardResult x;
+        CHECK_OK(e.debug_forward(p2, o, &x));
+        r.stoks = std::move(x.gen_tokens);
+        r.slogits = std::move(x.gen_logits);
+        r.sdrafts = std::move(x.spec_drafts);
+    }
+    std::vector<std::vector<int32_t>> ps;
+    for (uint32_t b = 0; b < 4; ++b) ps.push_back(make_ids(9u + 61u * b, seed + 10u + b, eos, {})); // max_num_seqs 4
+    {
+        std::vector<std::vector<int32_t>> p3(ps.begin(), ps.begin() + 3);
+        std::vector<DebugForwardResult> bo;
+        CHECK_OK(e.debug_decode_batch(p3, 8, &bo, /*head_screen=*/true));
+        for (const auto& x : bo) {
+            r.btoks.insert(r.btoks.end(), x.gen_tokens.begin(), x.gen_tokens.end());
+            r.bvals.insert(r.bvals.end(), x.gen_top_vals.begin(), x.gen_top_vals.end());
+        }
+    }
+    {
+        std::vector<DebugForwardResult> bo;
+        CHECK_OK(e.debug_decode_batch(ps, 6, &bo));
+        for (const auto& x : bo) r.blogits.insert(r.blogits.end(), x.gen_logits.begin(), x.gen_logits.end());
+    }
+    CHECK_OK(e.start());
+    CHECK_OK(e.set_runtime_ab_flags(true, true, 2.0f));
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 30;
+    sp.ignore_eos = true;
+    r.serve = run_one(e, make_ids(150, seed + 40u, eos, {50}), sp, 1).toks;
+    CHECK_OK(e.set_runtime_ab_flags(true, true, -1.0f));
+    e.stop();
+    return r;
+}
+
+// 25. M5 engagement: every M5 counter > 0 on a default D = 512 MTP engine (0 under its flag), and 0-bit vs an engine
+// opened with each 0-bit rollback flag (NAX QSA: tolerance; Q4 head: tokens / logits 0-bit, drafts may differ).
+void test_m5_engagement(const fs::path& fx) {
+    std::printf("[TEST] 25. M5 fast paths engaged (counters) + 0-bit vs each DYNAMO_NO_M5_* rollback engine (D = 512 MTP)\n");
+    const fs::path bundle = fx / "tiny-d512.dynamo";
+    const auto long_ids = read_bin<int32_t>(fx / "golden" / "long_ids.i32");
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(make_mtp_cfg(bundle, 64, false), &e));
+    if (!e) return;
+    const uint32_t V = e->config().vocab;
+    e->debug_reset_m5_counters();
+    const M5Run a = m5_workload(*e, long_ids, 7100);
+    const M5DebugCounters c = e->debug_m5_counters();
+    print_m5("default d512 mtp", c);
+    const M5Expect x = m5_expect(*e, true);
+    check_engaged("default", "nax_qsa_calls", x.nax_qsa, c.nax_qsa_calls);
+    check_engaged("default", "batch_screened", x.batch_screen, c.batch_screened);
+    check_engaged("default", "prompt_screened", x.prompt_screen, c.prompt_screened);
+    check_engaged("default", "q4_drafts", x.q4, c.q4_drafts);
+    check_engaged("default", "fused_norm_rope", x.fuse, c.fused_norm_rope);
+    check_engaged("default", "batched_qsa_frames", x.batched_qsa, c.batched_qsa_frames);
+    check_engaged("default", "replay_all_commits", x.replay_all, c.replay_all_commits);
+    check_engaged("default", "ple_async_hits", x.ple_async, c.ple_async_hits);
+    CHECK(a.prompt.size() == long_ids.size() * size_t(V) && a.gtoks.size() == 7 && a.htoks.size() == 11 &&
+          a.stoks.size() == 25 && a.btoks.size() == 27 && a.bvals.size() == 24 && a.serve.size() == 30 &&
+          a.blogits.size() == size_t(4) * 6u * V);
+    // The HeadScreen greedy stream (prompt-end + decode screens) == the MTP spec stream of the same prompt.
+    CHECK(a.htoks.size() <= a.stoks.size() && std::equal(a.htoks.begin(), a.htoks.end(), a.stoks.begin()));
+    e.reset();
+
+    for (const char* flag : kM5Flags) {
+        if (std::strcmp(flag, "DYNAMO_NO_M5_PASS2048") == 0) continue; // pass geometry: test 28
+        std::unique_ptr<Qwen4Engine> r;
+        {
+            ScopedEnv rb(flag, "1");
+            CHECK_OK(open_engine(make_mtp_cfg(bundle, 64, false), &r));
+        }
+        if (!r) return;
+        r->debug_reset_m5_counters();
+        const M5Run b = m5_workload(*r, long_ids, 7100);
+        const M5DebugCounters k = r->debug_m5_counters();
+        const bool nax_qsa = std::strcmp(flag, "DYNAMO_NO_M5_NAX_QSA") == 0;
+        bool ok = true;
+        size_t pbits = 0;
+        if (nax_qsa) {
+            const uint32_t T = static_cast<uint32_t>(long_ids.size());
+            const RowStats st = a.prompt.size() == b.prompt.size() && a.prompt.size() == size_t(T) * V
+                                    ? row_stats(a.prompt.data(), b.prompt.data(), T, V)
+                                    : RowStats{};
+            std::printf("  [%s] NAX vs IEEE QSA scores: prompt max_abs=%.3e median=%.3e top1 %u/%u\n", flag, st.max_abs,
+                        st.median, st.top1, T);
+            ok = st.rows == T && st.median <= 1e-2 && st.top1 + (T + 19u) / 20u >= T;
+        } else {
+            pbits = bit_diff(a.prompt, b.prompt);
+            ok = pbits == 0 && a.gtoks == b.gtoks && bit_diff(a.glogits, b.glogits) == 0 && a.htoks == b.htoks &&
+                 a.stoks == b.stoks && bit_diff(a.slogits, b.slogits) == 0 && a.btoks == b.btoks &&
+                 bit_diff(a.bvals, b.bvals) == 0 && bit_diff(a.blogits, b.blogits) == 0 && a.serve == b.serve;
+            // Same draft head on both engines -> identical drafts; only switching the Q4 head off may change them.
+            if (std::strcmp(flag, "DYNAMO_NO_M5_MTP_Q4_HEAD") != 0 || !x.q4) ok = ok && a.sdrafts == b.sdrafts;
+        }
+        const uint64_t own = nax_qsa ? k.nax_qsa_calls
+                             : std::strcmp(flag, "DYNAMO_NO_M5_PLE_OPT") == 0 ? k.ple_async_hits
+                             : std::strcmp(flag, "DYNAMO_NO_M5_BATCH_SCREEN") == 0 ? k.batch_screened + k.prompt_screened
+                             : std::strcmp(flag, "DYNAMO_NO_M5_MTP_Q4_HEAD") == 0 ? k.q4_drafts
+                             : std::strcmp(flag, "DYNAMO_NO_M5_FUSE_NORM_ROPE") == 0 ? k.fused_norm_rope
+                                                                                    : k.replay_all_commits + k.batched_qsa_frames;
+        std::printf("  [%s] default == rollback: %s (prompt bit diff=%zu) | own counter=%llu\n", flag, ok ? "yes" : "NO",
+                    pbits, (unsigned long long)own);
+        CHECK(ok);
+        CHECK(own == 0);
+    }
+}
+
+// 26. Batched exact HeadScreen: B = 2, 3 (default batch range) and B = 1..16 (range widened to [1, 16]) lockstep
+// decode tokens + top logits 0-bit == B = 1 BF16 lm_head + argmax.
+void test_m5_batch_screen(const fs::path& fx) {
+    std::printf("[TEST] 26. batched HeadScreen B = 2, 3 and B = 1..16 lockstep == B = 1 BF16 lm_head (tokens + top logit 0-bit)\n");
+    EngineConfig cfg = make_cfg(fx / "tiny-d512.dynamo", 64, false);
+    cfg.max_num_seqs = 16;
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(cfg, &e));
+    if (!e) return;
+    const Qwen4Config& c = e->config();
+    const uint32_t V = c.vocab, steps = 10;
+    const uint32_t lens[16] = {4, 11, 19, 33, 47, 64, 99, 131, 170, 201, 240, 255, 262, 290, 77, 58};
+    std::vector<std::vector<int32_t>> prompts;
+    std::vector<DebugForwardResult> refs;
+    for (uint32_t i = 0; i < 16; ++i) {
+        prompts.push_back(make_ids(lens[i], 7300u + i, c.eos_id, {lens[i] / 3u}));
+        DebugForwardOptions o;
+        o.greedy_tokens = steps;
+        DebugForwardResult r;
+        CHECK_OK(e->debug_forward(prompts.back(), o, &r));
+        refs.push_back(std::move(r));
+    }
+    const M5Expect x = m5_expect(*e, false);
+    std::mt19937 rng(7300);
+    auto run = [&](const std::vector<uint32_t>& Bs, const char* tag) {
+        uint32_t ok_n = 0, n = 0;
+        e->debug_reset_m5_counters();
+        for (const uint32_t B : Bs) {
+            std::vector<uint32_t> idx(16);
+            for (uint32_t i = 0; i < 16; ++i) idx[i] = i;
+            std::shuffle(idx.begin(), idx.end(), rng);
+            std::vector<std::vector<int32_t>> ps;
+            for (uint32_t b = 0; b < B; ++b) ps.push_back(prompts[idx[b]]);
+            std::vector<DebugForwardResult> bo;
+            CHECK_OK(e->debug_decode_batch(ps, steps, &bo, /*head_screen=*/true));
+            for (uint32_t b = 0; b < B && bo.size() == B; ++b) {
+                const DebugForwardResult& r = refs[idx[b]];
+                bool ok = bo[b].gen_tokens == r.gen_tokens && bo[b].gen_top_vals.size() == steps &&
+                          r.gen_logits.size() == size_t(steps) * V && bo[b].gen_logits.empty();
+                for (uint32_t s = 0; ok && s < steps; ++s) {
+                    const float ref = r.gen_logits[size_t(s) * V + uint32_t(r.gen_tokens[s + 1u])];
+                    ok = std::memcmp(&ref, &bo[b].gen_top_vals[s], 4) == 0;
+                }
+                if (!ok) std::fprintf(stderr, "  [bscreen %s B=%u slot %u (P=%u)] tokens / top logit differ\n", tag, B, b, lens[idx[b]]);
+                CHECK(ok);
+                ok_n += ok ? 1u : 0u;
+                ++n;
+            }
+        }
+        const M5DebugCounters k = e->debug_m5_counters();
+        std::printf("  [bscreen %s] %zu batch sizes, %u/%u slots 0-bit == BF16 B = 1 | batched screen frames=%llu\n", tag,
+                    Bs.size(), ok_n, n, (unsigned long long)k.batch_screened);
+        return k.batch_screened;
+    };
+    const uint64_t d = run({2, 3, 2, 3, 4, 7}, "default range [2, 3]");
+    check_engaged("bscreen default", "batch_screened", x.batch_screen, d);
+    e->debug_set_batch_screen_range(1, 16);
+    std::vector<uint32_t> all;
+    for (uint32_t B = 1; B <= 16; ++B) all.push_back(B);
+    for (int i = 0; i < 4; ++i) all.push_back(2u + rng() % 15u);
+    const uint64_t w = run(all, "range [1, 16]");
+    check_engaged("bscreen wide", "batch_screened", x.batch_screen, w);
+    e->debug_set_batch_screen_range(2, 3);
+}
+
+// 27. Full M5 MTP: Q4 draft head + prompt-end / verify batched HeadScreen + replay_all + fused commit-draft + --cut
+// wiring, T = 0 Off == Mtp 0-bit (tokens + finish) over randomized prompts, lengths, stops and prefix resumes;
+// debug spec runs (oracle-forced accepts, resumed) == Off on every generated logit.
+void test_m5_mtp_full(const fs::path& fx) {
+    std::printf("[TEST] 27. full M5 MTP (Q4 drafts, batched / 1-row HeadScreen, replay_all, --cut): T = 0 Off == Mtp 0-bit\n");
+    const fs::path bundle = fx / "tiny-d512.dynamo";
+    std::unique_ptr<Qwen4Engine> off, mtp, cut2, cut1, half;
+    CHECK_OK(open_engine(make_cfg(bundle, 64, true), &off));
+    CHECK_OK(open_engine(make_mtp_cfg(bundle, 64, true), &mtp));
+    {
+        // --cut 2 --no-adaptive-cut (and --cut 1, --cut 0.5) through EngineConfig only: no runtime A/B call.
+        EngineConfig c2 = make_mtp_cfg(bundle, 64, false);
+        c2.spec.adaptive_cut = false;
+        c2.spec.fixed_cut = 2.0f;
+        CHECK_OK(open_engine(c2, &cut2));
+        c2.spec.fixed_cut = 1.0f;
+        CHECK_OK(open_engine(c2, &cut1));
+        c2.spec.fixed_cut = 0.5f;
+        CHECK_OK(open_engine(c2, &half));
+    }
+    if (!off || !mtp || !cut2 || !cut1 || !half) return;
+    const uint32_t V = off->config().vocab;
+    const int32_t eos = off->config().eos_id;
+    for (auto* e : {mtp.get(), cut2.get(), cut1.get(), half.get()}) e->debug_reset_m5_counters();
+
+    // (1) debug spec runs vs Off: every generated logit 0-bit (cold + 64-grid resumed, forced accepts).
+    std::mt19937 rng(7700);
+    uint32_t dbg_ok = 0, dbg_n = 0;
+    for (uint32_t c = 0; c < 10; ++c) {
+        const uint32_t p1 = 64u * (1u + rng() % 5u), sfx = 1u + rng() % 120u;
+        const auto a1 = make_ids(p1, 7700u + c, eos, {p1 / 2u});
+        auto a2 = a1;
+        const auto s = make_ids(sfx, 7750u + c, eos, {});
+        a2.insert(a2.end(), s.begin(), s.end());
+        const bool resume = (c % 2u) == 1u;
+        DebugForwardOptions cold;
+        cold.greedy_tokens = 20u + rng() % 20u;
+        DebugForwardResult ra, rb, r0;
+        CHECK_OK(off->debug_forward(a2, cold, &ra));
+        if (resume) {
+            DebugForwardOptions cap;
+            cap.use_prefix_cache = true;
+            CHECK_OK(mtp->debug_forward(a1, cap, &r0));
+        }
+        DebugForwardOptions o = cold;
+        o.use_prefix_cache = resume;
+        o.spec = true;
+        o.spec_k = 1u + rng() % 7u;
+        if (rng() % 2u == 0) {
+            o.oracle = ra.gen_tokens; // indexed by generated-token position (as test 24)
+            o.force_accept = rng() % 8u;
+        }
+        CHECK_OK(mtp->debug_forward(a2, o, &rb));
+        const bool ok = rb.spec_steps > 0 && ra.gen_tokens == rb.gen_tokens && bit_diff(ra.gen_logits, rb.gen_logits) == 0 &&
+                        ra.gen_logits.size() == size_t(cold.greedy_tokens) * V && (!resume || rb.cached_tokens == p1);
+        if (!ok) {
+            std::fprintf(stderr, "  [m5 mtp dbg case %u P1=%u sfx=%u k=%u resume=%d] tokens %s, logit bit diff=%zu, cached=%u\n", c,
+                         p1, sfx, o.spec_k, int(resume), ra.gen_tokens == rb.gen_tokens ? "==" : "!=",
+                         bit_diff(ra.gen_logits, rb.gen_logits), rb.cached_tokens);
+        }
+        CHECK(ok);
+        dbg_ok += ok ? 1u : 0u;
+        ++dbg_n;
+    }
+    std::printf("  [m5 mtp debug] %u/%u spec runs (cold / resumed, forced accepts) == Off, 0-bit generated logits\n", dbg_ok, dbg_n);
+
+    // (2) serving: randomized prompts / lengths / stops / min_tokens / resumes, Off == Mtp == pinned-k engines.
+    CHECK_OK(off->start());
+    for (auto* e : {mtp.get(), cut2.get(), cut1.get(), half.get()}) CHECK_OK(e->start());
+    uint64_t id = 1;
+    uint32_t ok_n = 0, n = 0, stops = 0;
+    auto cmp = [&](const char* tag, uint32_t c, const RunOut& a, const RunOut& b) {
+        const bool ok = a.toks == b.toks && a.fr == b.fr;
+        if (!ok) {
+            std::fprintf(stderr, "  [m5 mtp %s case %u] off %zu tokens fr=%d / mtp %zu tokens fr=%d\n", tag, c, a.toks.size(),
+                         int(a.fr), b.toks.size(), int(b.fr));
+        }
+        CHECK(ok);
+        ok_n += ok ? 1u : 0u;
+        ++n;
+    };
+    for (uint32_t c = 0; c < 14; ++c) {
+        const uint32_t len = 3u + rng() % 600u;
+        const auto ids = make_ids(len, 7800u + 13u * c, eos, {len / 4u});
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        const uint32_t mt[] = {1, 2, 4, 9, 23, 41};
+        sp.max_tokens = mt[rng() % 6u];
+        sp.ignore_eos = (rng() % 2u) == 0;
+        if (rng() % 3u == 0) sp.min_tokens = 1u + rng() % 3u;
+        SamplingParams full = sp;
+        full.max_tokens = 48;
+        full.ignore_eos = true;
+        full.min_tokens = 0;
+        const RunOut stream = run_one(*off, ids, full, id++);
+        if (rng() % 2u == 0 && stream.toks.size() > 4) sp.stop_token_ids = {stream.toks[2u + rng() % (stream.toks.size() - 3u)]};
+        const RunOut a = run_one(*off, ids, sp, id++);
+        stops += a.fr == FinishReason::Stop ? 1u : 0u;
+        cmp("serve", c, a, run_one(*mtp, ids, sp, id++));
+        cmp("serve cut2", c, a, run_one(*cut2, ids, sp, id++));
+        cmp("serve cut1", c, a, run_one(*cut1, ids, sp, id++));
+    }
+    for (const uint32_t p1 : {128u, 256u, 320u}) {
+        const auto a1 = make_ids(p1, 7900u + p1, eos, {p1 / 3u});
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 25;
+        sp.ignore_eos = true;
+        (void)run_one(*mtp, a1, sp, id++);
+        auto a2 = a1;
+        const auto s = make_ids(5u + p1 % 61u, 7901u + p1, eos, {});
+        a2.insert(a2.end(), s.begin(), s.end());
+        const RunOut ra = run_one(*off, a2, sp, id++);
+        const RunOut rb = run_one(*mtp, a2, sp, id++);
+        CHECK(rb.m.cached_tokens >= p1);
+        cmp("resume", p1, ra, rb);
+    }
+    // (3) --cut wiring: fixed cut >= 1 pins k from the engine config; a fractional cut keeps the adaptive k.
+    SamplingParams g;
+    g.temperature = 0.0f;
+    g.max_tokens = 40;
+    g.ignore_eos = true;
+    const auto cids = make_ids(140, 71, eos, {30});
+    const RunOut co = run_one(*off, cids, g, id++);
+    const RunOut c2 = run_one(*cut2, cids, g, id++), c1 = run_one(*cut1, cids, g, id++), ch = run_one(*half, cids, g, id++);
+    std::printf("  [--cut] cut 2: steps=%u proposed=%u | cut 1: steps=%u proposed=%u | cut 0.5: steps=%u proposed=%u "
+                "(adaptive) | all == off: %s\n", c2.m.spec_steps, c2.m.spec_proposed, c1.m.spec_steps, c1.m.spec_proposed,
+                ch.m.spec_steps, ch.m.spec_proposed, (c2.toks == co.toks && c1.toks == co.toks && ch.toks == co.toks) ? "yes" : "NO");
+    CHECK(c2.toks == co.toks && c1.toks == co.toks && ch.toks == co.toks);
+    CHECK(c2.m.spec_steps > 0 && c2.m.spec_proposed == 2u * c2.m.spec_steps);
+    CHECK(c1.m.spec_steps > 0 && c1.m.spec_proposed == c1.m.spec_steps);
+    CHECK(ch.m.spec_steps > 0 && ch.m.spec_proposed > ch.m.spec_steps);
+    off->stop();
+    for (auto* e : {mtp.get(), cut2.get(), cut1.get(), half.get()}) e->stop();
+    std::printf("  [m5 mtp serve] %u/%u cases Off == Mtp / cut 2 / cut 1 (stop-finished %u)\n", ok_n, n, stops);
+
+    const M5DebugCounters km = mtp->debug_m5_counters(), k2 = cut2->debug_m5_counters(), k1 = cut1->debug_m5_counters();
+    print_m5("mtp adaptive", km);
+    print_m5("mtp cut 2", k2);
+    const M5Expect x = m5_expect(*mtp, true);
+    check_engaged("mtp", "q4_drafts", x.q4, km.q4_drafts + k2.q4_drafts);
+    check_engaged("mtp", "prompt_screened", x.prompt_screen, km.prompt_screened + k2.prompt_screened);
+    // Verify R = k + 1 = 2 / 3 rows take the batched screen (default range [2, 3]).
+    check_engaged("mtp cut 2 verify", "batch_screened", x.batch_screen, k2.batch_screened);
+    check_engaged("mtp cut 1 verify", "batch_screened", x.batch_screen, k1.batch_screened);
+    check_engaged("mtp", "replay_all_commits", x.replay_all, km.replay_all_commits + k2.replay_all_commits);
+}
+
+// 28. kMaxPassRows = 2048 + NAX QSA sparse prefill + 8-thread overlapped PLE: cold 2048-row pass == 64-row chunked ==
+// 64-grid resumed (0-bit prompt + decode), NAX vs IEEE QSA tolerance, clean pool shutdown over create / destroy loops.
+void test_m5_prefill(const fs::path& fx) {
+    std::printf("[TEST] 28. 2048-row passes + NAX QSA + overlapped PLE: cold == chunked == 64-grid resumed 0-bit, pool lifecycle\n");
+    const fs::path bundle = fx / "tiny.dynamo";
+    EngineConfig cb = make_cfg(bundle, 2048, true), cs = make_cfg(bundle, 64, false);
+    cb.max_model_len = cs.max_model_len = 3072;
+    std::unique_ptr<Qwen4Engine> big, small;
+    CHECK_OK(open_engine(cb, &big));
+    CHECK_OK(open_engine(cs, &small));
+    if (!big || !small) return;
+    const uint32_t V = big->config().vocab;
+    const int32_t eos = big->config().eos_id;
+    const bool no2048 = env_on("DYNAMO_NO_M5_PASS2048");
+    std::printf("  [pass rows] prefill_chunk 2048 -> %u (DYNAMO_NO_M5_PASS2048=%d), 64 -> %u\n", big->memory_report().pass_rows,
+                int(no2048), small->memory_report().pass_rows);
+    CHECK(big->memory_report().pass_rows == (no2048 ? 1024u : 2048u) && small->memory_report().pass_rows == 64u);
+    big->debug_reset_m5_counters();
+    small->debug_reset_m5_counters();
+    std::mt19937 rng(8100);
+    std::vector<uint32_t> lens = {2048u + 5u, 2112u, 2400u};
+    for (int i = 0; i < 2; ++i) lens.push_back(2050u + rng() % 600u);
+    uint32_t ok_n = 0, i = 0;
+    std::vector<float> first_prompt;
+    std::vector<int32_t> first_ids;
+    for (const uint32_t P : lens) {
+        const uint32_t sd = 8100u + 31u * i++;
+        const auto ids = make_ids(P, sd, eos, {P / 5u, P / 2u});
+        DebugForwardOptions o;
+        o.all_logits = true;
+        o.greedy_tokens = 6;
+        DebugForwardResult ra, rb, r0, rc;
+        CHECK_OK(big->debug_forward(ids, o, &ra));
+        CHECK_OK(small->debug_forward(ids, o, &rb));
+        // 64-grid resume on the 2048-row engine: capture floor64(P1), resume the rest (warm pass >= 1 chunk).
+        const uint32_t p1 = 64u * (1u + rng() % ((P - 1u) / 64u));
+        const std::vector<int32_t> a1(ids.begin(), ids.begin() + p1);
+        DebugForwardOptions cap;
+        cap.use_prefix_cache = true;
+        CHECK_OK(big->debug_forward(a1, cap, &r0));
+        DebugForwardOptions warm = o;
+        warm.use_prefix_cache = true;
+        CHECK_OK(big->debug_forward(ids, warm, &rc));
+        const size_t chunk_bits = bit_diff(ra.logits, rb.logits) + bit_diff(ra.gen_logits, rb.gen_logits);
+        const ResumeOutcome r = compare_runs(ra, rc, V, p1);
+        const bool ok = ra.logits.size() == size_t(P) * V && chunk_bits == 0 && ra.gen_tokens == rb.gen_tokens &&
+                        r.cached == p1 && r.prompt_bits == 0 && r.gen_bits == 0 && r.token_mismatch == 0;
+        if (!ok) {
+            std::fprintf(stderr, "  [m5 prefill seed=%u P=%u P1=%u] cold vs chunked bits=%zu | resumed: cached=%u prompt bits=%zu "
+                         "gen bits=%zu token mismatch=%zu\n", sd, P, p1, chunk_bits, r.cached, r.prompt_bits, r.gen_bits,
+                         r.token_mismatch);
+        }
+        CHECK(ok);
+        ok_n += ok ? 1u : 0u;
+        if (first_prompt.empty()) {
+            first_prompt = ra.logits;
+            first_ids = ids;
+        }
+    }
+    const M5DebugCounters kb = big->debug_m5_counters(), ks = small->debug_m5_counters();
+    std::printf("  [m5 prefill] %u/%zu seeded prompts: cold %u-row pass == 64-row chunked == 64-grid resumed, 0-bit\n", ok_n,
+                lens.size(), big->memory_report().pass_rows);
+    print_m5("2048-row engine", kb);
+    print_m5("64-row engine", ks);
+    const M5Expect x = m5_expect(*big, false);
+    check_engaged("prefill 2048", "nax_qsa_calls", x.nax_qsa, kb.nax_qsa_calls);
+    check_engaged("prefill 2048", "ple_async_hits", x.ple_async, kb.ple_async_hits);
+    check_engaged("prefill 64", "ple_async_hits", x.ple_async, ks.ple_async_hits);
+    check_engaged("prefill 64", "nax_qsa_calls", x.nax_qsa, ks.nax_qsa_calls);
+    const std::string big_fp = big->server_info().system_fingerprint;
+    big.reset();
+    small.reset();
+
+    // NAX QSA scores vs the IEEE kernel (same contract, FP32 dot order differs): tolerance on the 2048-row engine.
+    if (!env_on("DYNAMO_NO_M5_NAX_QSA") && x.nax_qsa) {
+        std::unique_ptr<Qwen4Engine> ieee;
+        {
+            ScopedEnv rb("DYNAMO_NO_M5_NAX_QSA", "1");
+            CHECK_OK(open_engine(cb, &ieee));
+        }
+        if (!ieee) return;
+        CHECK(ieee->server_info().system_fingerprint != big_fp);
+        DebugForwardOptions o;
+        o.all_logits = true;
+        DebugForwardResult r;
+        CHECK_OK(ieee->debug_forward(first_ids, o, &r));
+        const uint32_t T = static_cast<uint32_t>(first_ids.size());
+        const RowStats st = r.logits.size() == first_prompt.size() && r.logits.size() == size_t(T) * V
+                                ? row_stats(first_prompt.data(), r.logits.data(), T, V)
+                                : RowStats{};
+        std::printf("  [nax qsa vs ieee P=%u] max_abs=%.3e median=%.3e top1 %u/%u | ieee nax_qsa_calls=%llu\n", T, st.max_abs,
+                    st.median, st.top1, T, (unsigned long long)ieee->debug_m5_counters().nax_qsa_calls);
+        CHECK(st.rows == T && st.median <= 1e-2 && st.top1 + (T + 19u) / 20u >= T);
+        CHECK(ieee->debug_m5_counters().nax_qsa_calls == 0);
+    }
+
+    // Pool lifecycle: repeated create -> multi-chunk prefill (overlapped gathers) -> destroy, results 0-bit each time;
+    // a rollback (DYNAMO_NO_M5_PLE_OPT=1, synchronous per-element math) engine in the loop matches too.
+    std::vector<float> base;
+    uint32_t loops_ok = 0;
+    const auto lids = make_ids(900, 8300, eos, {300});
+    for (uint32_t it = 0; it < 6; ++it) {
+        std::unique_ptr<Qwen4Engine> e;
+        {
+            std::unique_ptr<ScopedEnv> rb;
+            if (it == 3) rb = std::make_unique<ScopedEnv>("DYNAMO_NO_M5_PLE_OPT", "1");
+            CHECK_OK(open_engine(it % 2u == 0 ? cs : cb, &e));
+        }
+        if (!e) return;
+        DebugForwardOptions o;
+        o.all_logits = true;
+        o.greedy_tokens = 3;
+        DebugForwardResult r;
+        CHECK_OK(e->debug_forward(lids, o, &r));
+        if (base.empty()) base = r.logits;
+        const bool ok = !r.logits.empty() && bit_diff(base, r.logits) == 0;
+        CHECK(ok);
+        loops_ok += ok ? 1u : 0u;
+        // destroyed here (workers joined in ~Impl)
+    }
+    std::printf("  [pool lifecycle] %u/6 create -> prefill -> destroy loops 0-bit (incl. 2048-row and PLE-rollback engines)\n",
+                loops_ok);
 }
 
 } // namespace
@@ -2936,6 +3475,10 @@ int main(int argc, char** argv) {
     test_m4_batch_random(scratch);
     test_m4_nax_mtp(scratch);
     test_m4_draft_equivalence(scratch);
+    test_m5_engagement(scratch);
+    test_m5_batch_screen(scratch);
+    test_m5_mtp_full(scratch);
+    test_m5_prefill(scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
     return g_fail ? 1 : 0;
