@@ -338,7 +338,8 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     QW4N_REQUIRE(has(a.workspace, w.total) && aligned16(a.workspace), "nax gdn_chunk: workspace too small (nax_gdn_workspace_bytes)");
     QW4N_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes) && aligned16(a.state_in) && aligned16(a.state_out),
                  "nax gdn_chunk: state views too small / unaligned");
-    QW4N_REQUIRE(has(a.out, uint64_t(a.tokens) * a.hv * QW4_GDN_DV * 2u), "nax gdn_chunk: out view too small");
+    QW4N_REQUIRE(has(a.out, uint64_t(a.tokens) * a.hv * QW4_GDN_DV * 2u) && aligned16(a.out),
+                 "nax gdn_chunk: out view too small / unaligned");
     Qw4NaxGdnParams p{a.tokens, w.n_chunks, a.hv, a.hk, qs, w.t_pad, 0, 0};
     {
         const std::array<BufferView, 2> b = {a.qkv, a.workspace};

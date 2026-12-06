@@ -505,6 +505,7 @@ kernel void qw4_fp8b128_moe_prefill_nax_gate_up(
         atomic_store_explicit(&row_amax[tid], 0u, memory_order_relaxed);
     }
     const bool path_a = qw4_moe_path_a(x_amax, T.row0, T.nrows, p.force_path, &flag, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (p.write_stats != 0u && tg.y == 0u && tid == 0u) {
         atomic_fetch_add_explicit(&stats[path_a ? 0u : 1u], 1u, memory_order_relaxed);
     }
@@ -593,6 +594,7 @@ kernel void qw4_fp8b128_moe_prefill_nax_down(
         row_w[tid] = (tid < T.nrows) ? qw4_bf2f(wts[sorted_assign[T.row0 + tid]]) : 0.0f;
     }
     const bool path_a = qw4_moe_path_a(h_amax, T.row0, T.nrows, p.force_path, &flag, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (p.write_stats != 0u && tg.y == 0u && tid == 0u) {
         atomic_fetch_add_explicit(&stats[path_a ? 2u : 3u], 1u, memory_order_relaxed);
     }
