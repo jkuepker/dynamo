@@ -51,8 +51,8 @@ Xcode SDK `MetalPerformancePrimitives.framework/Headers/MPPTensorOpsMatMul2d.h` 
 
 | ID | Where | Source |
 |---|---|---|
-| `N-OP-*`, `N-PK-*` | §1.1–§1.2 | `@p6a-nax-bench` #105 (`feat/p6a-nax-bench` @ `dc95dfb`, `fleetq #16391`), reviewer SIGN-OFF #106: SDK 27.2 / Metal toolchain `v27.2.47.0` (`metal/32023`), silicon one-hot probe over 8,192 packed elements per sub-byte type, FP64/INT64 oracle table |
-| `N-WHT-*` | §1.3.3 | #105: WHT-128/256, register (simd-shuffle) vs threadgroup-memory, `bf16` vs `int8+scale` out, `M ∈ {1,8,16,2048}`, `D = 2048` |
+| `N-OP-*`, §1.2 packing table | §1.1–§1.2 | `@p6a-nax-bench` #105 (`feat/p6a-nax-bench` @ `dc95dfb`, `fleetq #16391`), reviewer SIGN-OFF #106: SDK 27.2 / Metal toolchain `v27.2.47.0` (`metal/32023`), silicon one-hot probe over 8,192 packed elements per sub-byte type, FP64/INT64 oracle table |
+| WHT table (8 rows) | §1.3.3 | #105: WHT-128/256, register (simd-shuffle) vs threadgroup-memory, `bf16` vs `int8+scale` out, `M ∈ {1,8,16,2048}`, `D = 2048` |
 | `N-GEMM-*` | §1.4.2 | #105: 5 Qwen4 shapes × 10 operand families × `M ∈ {1,8,16,64,512,2048}`, auto-tuned over 8 tiles |
 | `N-TEL-*` | §1.4.3 | #105 `macmon pipe -i 250` (321 samples, 131 GPU-busy) |
 | assets | §2.1, §2.6, §3.0 | `@p6a-stage-assets` #104 (`fleetq #16358`) |
@@ -242,10 +242,11 @@ Cell = `µs / GB/s / % of bf_bf [2048→2048] / % of i8_i8 [2048→2048]` (same 
 | WHT-256 tgmem (**forbidden**) | `bf16` | 1.44 / 5.7 / 7.1% / 12.5% | 1.74 / 37.6 / 8.4% / 14.7% | 2.21 / 59.2 / 10.6% / 19.7% | 157.39 / 106.6 / 56.7% / 109.1% |
 | WHT-256 tgmem (**forbidden**) | `int8+scale` | 1.66 / 3.7 / 8.1% / 14.3% | 1.95 / 25.3 / 9.4% / 16.4% | 2.45 / 40.3 / 11.7% / 21.8% | 173.93 / 72.7 / 62.6% / 120.5% |
 
-Readings: (a) the `int8+scale` epilogue (per-128/256-block activation quantization) adds only `5.2–6.6 µs` at
-`M = 2048` (`30.6–44.7 µs` total) — cheap enough to feed the `~110–120 TOPS` integer NAX path (§1.6); (b) WHT-256 is
-*faster* than WHT-128 at `M = 2048` (fewer, longer-vector simdgroups; 659.6 vs 418.5 GB/s) — DynamoQ keeps `b = 128` for
-group alignment but may use `rot_in_log2 = 8` where `G = 256` is adopted (§3.2); (c) at `M ≤ 16` every WHT is
+Readings: (a) the `int8+scale` epilogue (per-128/256-block activation quantization) adds only `4.6–5.2 µs` at
+`M = 2048` (`44.66 − 40.09`, `30.61 − 25.43`; `30.6–44.7 µs` total) — cheap enough to feed the `104.5–120.5 TOPS`
+integer NAX path (§1.6); (b) WHT-256 is *faster* than WHT-128 at `M = 2048` (659.6 vs 418.5 GB/s) — this is the FITQ
+`rot_in = 256` path; DynamoQ keeps `b = 128` (§3.2; the loader validates `group_size ∈ {64, 128}`, §3.1.3) and a
+WHT-256 DynamoQ variant would need a format revision; (c) at `M ≤ 16` every WHT is
 ≈ `1.2–1.7 µs`, i.e. a fixed launch-latency cost — fuse it into the consumer's A-staging on the prefill path and into the
 STRICT rotate kernel shared by all consumers on the decode path.
 
@@ -358,15 +359,18 @@ Cell = `µs · TFLOPS(bf_*) or TOPS(i8_*) · total GB/s / weight GB/s · winning
 Readings (normative inputs to §1.5):
 
 1. **Prefill (`M ≥ 512`) — `bfloat × int*` has zero dequant penalty.** At `M = 2048` every `bf_*` family lands at
-   `59.5–62.9 TFLOPS` on shapes A–D (e.g. A: `bf_bf 277.8` vs `bf_i4 275.8` vs `bf_i2 277.8 µs`), i.e. sub-byte weights
+   `59.3–62.9 TFLOPS` on shapes A, B, D and `53.5–57.3 TFLOPS` on the narrow shape C (e.g. A: `bf_bf 277.8` vs
+   `bf_i4 275.8` vs `bf_i2 277.8 µs`; within each shape the `bf_*` spread is ≤ 7%), i.e. sub-byte weights
    cost nothing on the compute-bound path and the results are exact (§1.2.1). Exception: `bf_u4` on B at `M = 2048`
    (`1321.0 µs`, 52.0 TFLOPS) — an A/B-only family, not adopted.
-2. **Integer NAX is 1.8–1.93× BF16.** `int8 × {int8, int4b, int2b} → int32` reaches `101–120.5 TOPS`: A `i8_i8`
+2. **Integer NAX is up to 1.93× BF16.** `int8 × {int8, int4b, int2b} → int32` reaches `93–120.5 TOPS` (best family
+   per shape `104.5–120.5 TOPS`, 1.82–1.93× `bf_bf`; all integer families 1.63–1.93×): A `i8_i8`
    `144.3 µs` = **1.93×** `bf_bf`; B `i8_i2` `589.1 µs` = 1.88×; C `41.1 µs` = 1.82×; D `38.5 µs` = 1.84×; E `M = 512`
-   `4320.2 µs` = 1.87× (120.54 TOPS, the matrix maximum). Sub-byte weights cost ≤ 9% vs `i8_i8` at `M = 2048`. This is
+   `4320.2 µs` = 1.87× (120.54 TOPS, the matrix maximum). Sub-byte weights cost ≤ 12.2% vs `i8_i8` at `M = 2048` (A 7.8–9.1%, C 12.2%,
+   D 10.4–10.6%; B `i8_i2` is 6% *faster*). This is
    the A8 prefill opportunity (§1.6).
-3. **Decode (`M = 1`) on small shapes is latency-floored, not byte-bound.** Shapes A/C sit at `18.3–20.5 µs` for every
-   `bf_*` family (D: `5.2–6.6 µs`) regardless of 2–16 bits/weight; the `i8_*` floor is `11.3–15.5 µs` (A/C). Shapes A–D
+3. **Decode (`M = 1`) on small shapes is latency-floored, not byte-bound.** Shapes A/C sit at `16.3–20.5 µs` for every
+   `bf_*` family (D: `5.9–6.4 µs`) regardless of 2–16 bits/weight; the `i8_*` floor is `11.4–15.3 µs` (A/C). Shapes A–D
    are re-read every iteration and stay SLC-resident (the 795–863 GB/s cells on B exceed the 614 GB/s DRAM roofline), so
    their `M = 1` numbers are optimistic for bytes and pessimistic for latency. Consequence: the per-layer decode GEMVs stay
    on the M5 SIMT STRICT kernels; NAX does not replace them.
@@ -374,8 +378,8 @@ Readings (normative inputs to §1.5):
    `bf_bf 2369.0 µs` = **4.01×**; `bf_i8 1155.6` = 2.05×; `bf_i2 349.2` = 6.78×; `i8_i2 302.7 µs` = **7.83×**. All stream
    weights at `364–440 GB/s`. Draft verify rows are nearly free: `bf_i4` `M = 8 / 16` costs `635.7 / 682.0 µs`
    (1.08× / 1.16× the `M = 1` cost) — the verify economics of §2 and §4 depend on this.
-5. **`lm_head` at `M = 2048` degrades** (`bf_bf 39.9 ms`, 52 TFLOPS; `bf_i8 53.3 ms`, 39 TFLOPS) because the
-   `2048 × 248320` FP32 output (2.03 GB) dominates. Not on any critical path: prefill only evaluates `lm_head` on the
+5. **`lm_head` at `M = 2048` degrades** (`bf_bf 39.9 ms`, 52 TFLOPS; `bf_i8 53.3 ms`, 39 TFLOPS), likely because the
+   `2048 × 248320` FP32 output (2.03 GB) dominates (hypothesis; not isolated in #105). Not on any critical path: prefill only evaluates `lm_head` on the
    prompt-end rows (M5 prompt-end `HeadScreen`).
 6. MoE composition (8 of 256 experts × (`gate‖up` C, `down` D)) is not a separate #105 row; per-expert costs are rows C
    and D. The grouped-expert kernel is a `p6b-kernels` gate measured against the incumbent FP8 Path A (`test_qwen4_nax`).
@@ -389,18 +393,19 @@ Readings (normative inputs to §1.5):
 | `N-TEL-4` | GPU temperature (°C) | whole run (321 samples) | 58.4 | — | — |
 | `N-TEL-5` | CPU temperature (°C) | whole run | 65.3 | 83.8 | — |
 
-The busy-window GPU temperature (median 86.4 °C, max 93.5 °C) means long prefill benchmarks are thermally exposed: every
-Phase B–D performance gate records its own `macmon` window and compares ABBA within one process (`AGENTS.md` §6); a
-throughput claim taken while GPU temperature exceeds 90 °C must be re-run after cool-down.
+The busy-window GPU temperature (median 86.4 °C, p90 90.3 °C, max 93.5 °C) is the normal operating envelope of these
+measurements, so temperature alone does not invalidate a number. Every Phase B–D performance gate records its own
+`macmon` window next to its result and compares ABBA within one process (`AGENTS.md` §6); a throughput claim is re-run
+only on observed throttling — busy-window GPU MHz median more than 5% below the #105 reference of 1541 MHz.
 
 ### 1.5 Architectural conclusions (binding on §2–§5)
 
 | # | Decision | Evidence |
 |---|---|---|
-| C1 | **Weights-only quantized prefill uses `bfloat × {int8, uint8, int4b, int2b} → float`** — exact (max abs err 0.0) and at BF16 speed (59.5–62.9 TFLOPS at `M = 2048`). This is the default prefill path for FITQ (P2/P3) and DynamoQ (P4–P6) and the only one allowed in the T=0 0-bit parity reference. | §1.2.1, §1.4.2 reading 1 |
-| C2 | **A8 prefill (`int8 × {int8, int4b, int2b} → int32`) is an opt-in FAST route** worth 1.8–1.93× on prefill GEMMs (101–120.5 TOPS), fed by the register WHT `int8+scale` kernel (`30.6–44.7 µs` at `M = 2048`). Off by default; detailed in §1.6. | §1.4.2 reading 2, §1.3.3 |
+| C1 | **Weights-only quantized prefill uses `bfloat × {int8, uint8, int4b, int2b} → float`** — exact (max abs err 0.0) and at BF16 speed (59.3–62.9 TFLOPS on A/B/D, 53.5–57.3 on C, at `M = 2048`). This is the default prefill path for FITQ (P2/P3) and DynamoQ (P4–P6) and the only one allowed in the T=0 0-bit parity reference. | §1.2.1, §1.4.2 reading 1 |
+| C2 | **A8 prefill (`int8 × {int8, int4b, int2b} → int32`) is an opt-in FAST route** worth up to 1.93× on prefill GEMMs (best family per shape 1.82–1.93× `bf_bf`, 104.5–120.5 TOPS; vs the matching `bf_*` weight family 1.75–1.91× on `[2048→2048]`), fed by the register WHT `int8+scale` kernel (`30.6–44.7 µs` at `M = 2048`). Off by default; detailed in §1.6. | §1.4.2 reading 2, §1.3.3 |
 | C3 | **Register / simd-shuffle WHT mandatory; threadgroup-memory WHT forbidden for `b ≤ 256`** (4–6× loser). WHT-2048 = `H_16 ⊗ H_128` (or `H_8 ⊗ H_256`) in one register pass + 5 coalesced shuffles. | §1.3.1 rules 2–3, §1.3.3 |
-| C4 | **Per-layer decode GEMVs stay on the M5 SIMT STRICT kernels** (rows-exact, 0-bit T=0 contract); the NAX `M = 1` floor (`16.3–20.5 µs` for `bf_*` on A/C, flat in bits/weight) is 1.5–5.5× the 614 GB/s byte roofline of the same shapes (A: 13.66 µs BF16, 3.52 µs INT4), so NAX buys nothing there. NAX is used for `M ≥ 16` FAST paths (prefill, batched draft verify per the existing M5 routing) and for `lm_head` (C5). | §1.4.1, §1.4.2 reading 3 |
+| C4 | **Per-layer decode GEMVs stay on the M5 SIMT STRICT kernels** (rows-exact, 0-bit T=0 contract); the NAX `M = 1` floor (`16.3–20.5 µs` for `bf_*` on A/C, flat in bits/weight) is 1.5–5.5× the 614 GB/s byte roofline on shape A (13.66 µs BF16, 3.52 µs INT4) and 4.8–39× on shape C (3.42 µs BF16, 0.48 µs INT2), so NAX buys nothing there. NAX is used for `M ≥ 16` FAST paths (prefill, batched draft verify per the existing M5 routing) and for `lm_head` (C5). | §1.4.1, §1.4.2 reading 3 |
 | C5 | **`lm_head` is the NAX quantized-weight target for decode and verify** (`bf_i4` 4.01×, `bf_i2` 6.78× faster than `bf_bf` at `M = 1`; `M = 16` verify only 1.16× the `M = 1` cost). For the STRICT T=0 path the tile is pinned per shape at load (never chosen from `M`) and the kernel must pass the P2a rows-exact property test extended to `R = 1..16` (row `r` of `R` rows == `R = 1`, 0-bit) before it replaces the SIMT head; otherwise it is FAST-only. The `i8_i2` 7.83× route quantizes activations ⇒ FAST-only, never in the T=0 reference. | §1.4.2 reading 4, §5.3 P2a |
 | C6 | **`int2b` / `uint2b` code lives in separate `*_i2*.metal` TUs compiled with `-std=metal4.1`** behind `#if defined(__HAVE_INT2B_FORMAT_TYPE__)`; everything else stays `-std=metal4.0`. The CMake opt-in (`DYNAMO_METAL_STD_41_SOURCES`) is a coordinator-owned contract change (§5.1). | §1 intro, N-OP-6/7/13 |
 | C7 | **One LSB-first two's-complement byte layout for NAX and SIMT** (`DynamoQMeta::pack_order == 0`); FITQ MSB-first bitstreams are a decode-side concern only. | §1.2 |
@@ -408,20 +413,24 @@ throughput claim taken while GPU temperature exceeds 90 °C must be re-run after
 
 ### 1.6 A8 prefill route (opt-in, FAST tier)
 
-Definition. For a rotated consumer with block `b ∈ {128, 256}` (DynamoQ `G = b`; FITQ `activation_route = "a8"` with
-`rot_in ∈ {128, 256}`; FITQ `rot_in = 2048` uses `b = 256` quantization blocks inside the Kronecker WHT), the fused
-register kernel emits per row `m` and block `j`:
+Definition. Activation-scale block `b_x`: DynamoQ `b_x = 128` (= its rotation block, §3.2); FITQ `activation_route =
+"a8"` uses `b_x = 256` both for `rot_in = 256` and as 256-wide sub-blocks of the `rot_in = 2048` Kronecker WHT output.
+Weight-scale group `G`: DynamoQ `group_size ∈ {64, 128}` (§3.1.3); FITQ has one per-row scale (`G = K`). The fused
+register kernel emits per row `m` and activation block `j = ⌊k / b_x⌋`:
 
 ```
-x̃     = H_b(σ ⊙ x)                         (DynamoQ unnormalized; FITQ normalized)
-s_x[m,j] = max_k |x̃[m, j·b + k]| / 127       (FP32; s_x = 0 ⇒ q = 0)
-q[m,k]   = clamp(rne(x̃[m,k] / s_x[m,j]), −127, 127)   (int8, symmetric, −128 never produced)
+x̃        = H(σ ⊙ x)                                 (DynamoQ unnormalized; FITQ normalized)
+s_x[m,j] = max_{k ∈ block j} |x̃[m,k]| / 127         (FP32; s_x = 0 ⇒ q = 0)
+q[m,k]   = clamp(rne(x̃[m,k] / s_x[m,j]), −127, 127) (int8, symmetric, −128 never produced)
 ```
 
-and the GEMM runs `matmul2d<int8_t, {int8_t|int4b|int2b}, int32_t>` with `tilek = b` so each K-chunk's `int32` partial
-is exact (`|Σ| ≤ 127·127·256 < 2^22`), followed by the FP32 epilogue `y[m,n] += s_x[m,j] · s_w[n,j] · acc32` in
-ascending `j` (deterministic order). For FITQ `plain8` offset-binary weights the `−128` correction becomes
-`−128 · Σ_k q[m,k]` per chunk (exact `int32`), then scaled.
+The GEMM runs `matmul2d<int8_t, {int8_t | int4b | int2b}, int32_t>` (signed × signed only — `int8 × uint*` is illegal,
+N-OP-24) with `tilek = min(G, b_x)`, so each K-chunk `c` has a single `s_x` and a single `s_w` and its `int32` partial is
+exact (`|Σ| ≤ 127·128·256 < 2^22`). FP32 epilogue in ascending `c` (deterministic order):
+`y[m,n] += s_x[m, ⌊c·tilek / b_x⌋] · s_w[n, ⌊c·tilek / G⌋] · float(acc32_c)`. FITQ weights enter as signed `int8`
+exactly as on the `bf_i8` path: packed codes stage `q − z_ct`, and the `Δc` correction becomes
+`−Δc · Σ_c s_x · Σ_{k∈c} q[m,k]` (exact `int32` inner sums); `plain8` is XOR-0x80 staged to `int8` (`u8 − 128`,
+`Δc = 0`, no correction). The `_u8direct` variant exists only on the `bfloat`-activation path.
 
 Rules.
 1. **Off by default**; enabled only by the explicit opt-in `DYNAMO_P6_A8_PREFILL=1` (a CLI spelling may be added by the
@@ -433,9 +442,11 @@ Rules.
 3. **Quality gate.** A8 is lossy (activation quantization). Enabling it by default requires a separate §3.6 G2 run with
    A8 on (`KL21 ≤ 0.025`, `top1 ≥ 91%`, `nonfinite = 0`) on top of the weights-only G2 — until then it is a
    benchmark-only FAST option.
-4. Expected gain (from §1.4.2 at `M = 2048`): projection GEMMs 1.76–1.93×; with WHT `int8+scale` (`30.6–44.7 µs`)
-   replacing the `bf16` WHT (`25.4–40.1 µs`) the net prefill-GEMM saving on shape A is `≈ 277.8 + 40.1 − (144.3 + 44.7) =
-   128.9 µs` per consumer group (≈ 41%).
+4. Expected gain (from §1.4.2 at `M = 2048`, `[2048→2048]`, vs the matching `bf_*` weight family): GEMM 1.75–1.91×
+   (`bf_i4 275.8 → i8_i4 157.5`, `bf_i8 275.4 → i8_i8 144.3`, `bf_i2 277.8 → i8_i2 155.6 µs`). Including the WHT-128
+   (`int8+scale` 44.66 µs replacing `bf16` 40.09 µs), DynamoQ INT4 goes from `275.8 + 40.1 = 315.9` to
+   `157.5 + 44.7 = 202.2 µs` — **≈ 113.7 µs (36%) saved** per single-consumer group; DynamoQ INT8 saves
+   `315.5 − 189.0 ≈ 126.5 µs` (40%). Shared rotations (§1.3.1 rule 1) raise the saving toward the GEMM-only ratio.
 
 <!-- END §1 -->
 
@@ -587,10 +598,10 @@ page overlap; repack with tools/packers/qwen4/fitq_to_dynamo.py")`. The repack f
 whose descriptors carry `QuantKind::Fitq*` (§3.1.1, values 17–19 reserved for FITQ passthrough) with parts placed
 128 B-aligned in a wired slab and PLE in the unwired slab — byte-identical tensor payloads, so kernels are unchanged.
 Metal device-pointer alignment: FITQ `streams` (u32) and `u8` parts are 64 B aligned ⇒ legal for `uint4` loads (16 B);
-direct NAX device operands (#105, §1.1 consequences 3–5 / C8) need a row stride that is a multiple of 128 B and a
-handle base alignment the 64 B FITQ framing does not guarantee — so `plain8` `_u8direct` binds only parts whose absolute
-offset is 128 B aligned (checked at load, recorded in the plan) and otherwise stages through threadgroup memory (already
-the default for packed codes, §2.3.3); the repack fallback above places every part 128 B aligned.
+direct NAX device operands follow the #105 descriptor rules (§1.1 consequence 5 / C8): extent 0 a multiple of 16
+(8-bit) and dynamo's row-stride policy `% 128 B == 0`, which every `plain8` FITQ tensor satisfies (`K ∈ {512, 2048}` B
+rows). #105 states no base-alignment minimum beyond that, so the 64 B-aligned FITQ parts bind directly; packed codes
+stage through threadgroup memory regardless (§2.3.3).
 
 ### 2.3 Shared `shaders/common/` FITQ kernels (lane `kernels-common`)
 
@@ -662,9 +673,9 @@ kernel void dyn_fitq_gemv_t5(device const uint*   streams   [[buffer(0)]],  // [
   (`tileN % 128 == 0`).
 - **`plain8`:** default = XOR-0x80 staging to `int8` (exact, `Δc = 0`); `_u8direct` variant feeds `device uint8_t`
   directly (`bfloat × uint8_t`, N-OP-3) with `acc − 128·Σ rA(x'_k)`. #105 measured `bf_u8` never slower than `bf_i8` at
-  `M ≥ 512` (0.1–7% faster on shapes A–D, e.g. `N-GEMM-A-bf_u8-2048 = 273.9 µs` vs `bf_i8 275.4 µs`), so `_u8direct` is preferred wherever
-  the 128 B alignment of §2.2.4 holds (it removes the staging pass); the final choice is a within-process ABBA in
-  `p6b-bench`.
+  `M ≥ 512` (0.1–7% faster on shapes A–D, e.g. `N-GEMM-A-bf_u8-2048 = 273.9 µs` vs `bf_i8 275.4 µs`), so `_u8direct` is the preferred
+  `plain8` prefill path (it removes the staging pass; descriptor rules per §2.2.4); the final choice is a
+  within-process ABBA in `p6b-bench`.
 - **Grouped MoE** (`dyn_fitq_moe_prefill_nax_{code}`): the existing Qwen4 token→expert bucketing gains a code key; one
   indirect dispatch per code present in the layer (≤ 5). `gate_up` epilogue applies `Ĥ_128`/`σ_out` per 128-row block
   (gate/up blocks never straddle: 512 % 128 = 0), then SwiGLU `h = rA(rA(silu(g))·u)` [MC §7.4]; `down` consumes
@@ -672,9 +683,10 @@ kernel void dyn_fitq_gemv_t5(device const uint*   streams   [[buffer(0)]],  // [
 - `activation_route = "a8"` in the asset meta is magneto's int8-activation choice; dynamo's default is **W-FITQ ×
   A-BF16/FP32** (`bfloat × int8/uint8`, exact, zero dequant penalty — §1.5 C1) — numerically closer to BF16, so magneto
   `golden` logits are a G2 reference, not bitwise. The opt-in A8 prefill route (§1.6: register WHT with `int8+scale`
-  epilogue → `int8 × int8 → int32`, 1.8–1.93× on prefill GEMMs) is the FITQ realisation of `a8`; packed codes stage
-  `q − z_ct` as `int8` exactly as above, and the `Δc` correction uses `Σ_k q_x[m,k]` per K-chunk. For `rot_in = 2048`
-  the activation quantization blocks are 256-wide inside the Kronecker WHT output.
+  epilogue → `int8 × int8 → int32`, 1.91× vs `bf_i8` on `[2048→2048]`) is the FITQ realisation of `a8`; packed codes
+  stage `q − z_ct` as `int8` exactly as above and the `Δc` correction uses `Σ_k q_x[m,k]` per K-chunk; `plain8` is
+  XOR-0x80 staged to `int8` (no `uint8` operand on the integer path, N-OP-24). Activation blocks are 256-wide
+  (`rot_in = 256`, and sub-blocks of the `rot_in = 2048` Kronecker WHT output).
 
 #### 2.3.4 Gathers
 
@@ -964,10 +976,11 @@ Kernel arithmetic:
   modes reuse `NaxDenseMode`. No `half` cast anywhere ⇒ no `65504` hazard. `int2b` consumers live in the separate
   `-std=metal4.1` TU (§1.5 C6). Measured at `M = 2048`: `bf_i4` / `bf_i2` run at BF16 speed (`[2048→2048]` 275.8 /
   277.8 µs vs `bf_bf` 277.8 µs; §1.4.2 reading 1) — DynamoQ prefill pays only the rotation, never a dequant pass.
-- **Prefill NAX A8 (FAST, opt-in, §1.6):** the fused register WHT emits `int8 + s_x[m, g]` (`G = 128` or `256`) and the
-  GEMM runs `int8 × {int8, int4b, int2b} → int32` with `tilek = G`; epilogue `y += s_x[m,g] · s[n,g] · float(acc32)`,
-  `g` ascending. Measured 1.76–1.93× the BF16-activation GEMM at `M = 2048` (`[2048→2048]` `i8_i4` 157.5 µs, `i8_i8`
-  144.3 µs vs 275.8 µs). Lossy ⇒ gated by a separate G2 run (§1.6 rule 3) and salted `"P6A8"`.
+- **Prefill NAX A8 (FAST, opt-in, §1.6):** the fused register WHT-128 emits `int8 + s_x[m, ⌊k/128⌋]` and the GEMM runs
+  `int8 × {int8, int4b, int2b} → int32` with `tilek = G` (`G ∈ {64, 128}` ≤ 128, so each chunk has one `s_x` and one
+  `s[n, g]`); epilogue `y += s_x[m, ⌊g·G/128⌋] · s[n, g] · float(acc32_g)`, `g` ascending. Measured 1.75–1.91× the
+  matching BF16-activation GEMM at `M = 2048` (`[2048→2048]`: `i8_i4` 157.5 vs `bf_i4` 275.8 µs; `i8_i8` 144.3 vs
+  `bf_i8` 275.4 µs). Lossy ⇒ gated by a separate G2 run (§1.6 rule 3) and salted `"P6A8"`.
 
 ### 3.3 Offline calibration & mixed-precision solver (`tools/packers/qwen4/dynamoq/`)
 
@@ -1254,7 +1267,7 @@ Labels: `common` (CPU/GPU kernel + format), `qwen4` (engine). "Seeds" = determin
 | **P2b** | Batched invariance | `test_qwen4_forward → batch_invariance_p6` | `B = 1..16` × tiers × HeadScreen on/off | per-slot logits/tokens 0-bit == `B = 1` |
 | **P2c** | Tree rows-exact | `test_qwen4_dflash → tree_paths` (Phase D) | random trees `R ≤ 16`, ≤ 3 branch points | each node output == `R = 1` along its root path (0-bit); commit == sequential replay |
 | **P3a** | Bit-unpacking asymmetry | `tests/test_kernels_fitq.mm → unpack_oracle` | all FITQ codes: random streams + adversarial words (all-0, all-1, `0x80000001`, single-bit walks), every `L`-window that crosses a word boundary and the cyclic ring wrap (`x mod B_c`), `t3p5` `L = 24 >> 8` shift | GPU decode == independent INT64 CPU oracle (re-derived from FORMAT §6.6, not magneto code) for all 256 values/tile |
-| **P3b** | Nibble/crumb order & signedness | `test_kernels_common → dq_pack_probe` (+ `N-PK-*` probe) | patterns `0x0..0xF`, `0x01/0x10/0x80/0x08`; deliberately swapped `pack_order`, offset-binary vs two's complement encodings | correct encoding matches oracle exactly; each injected bug (swapped lo/hi, signed↔offset, MSB-vs-LSB stream) is **detected** (test asserts mismatch) |
+| **P3b** | Nibble/crumb order & signedness | `test_kernels_common → dq_pack_probe` (+ `dyn_nax_probe*` silicon one-hot probe, port of #105) | patterns `0x0..0xF`, `0x01/0x10/0x80/0x08`; deliberately swapped `pack_order`, offset-binary vs two's complement encodings | correct encoding matches oracle exactly; each injected bug (swapped lo/hi, signed↔offset, MSB-vs-LSB stream) is **detected** (test asserts mismatch) |
 | **P3c** | Tails & boundaries | `unpack_oracle`, `rows_exact` | `K ∈ {128, 256, 512, 2048, 10240}`, `N ∈ {16, 32, 128, 1024, 248320}`; FITQ `packedrow` tails `d % 256 ≠ 0` (pad bits must be 0) | exact; non-zero pad bits rejected at load |
 | **P3d** | WHT / sign flip | `test_kernels_common → wht_bitwise` | `b ∈ {128, 256, 2048}`, random signs, sign bits at word boundaries (`i = 31, 32, 63`), unused-bit violations | STRICT GPU == `fitq_hadamard_f32` / unnormalized CPU (0 ULP); unrotate∘rotate ≈ id (FP64 `≤ 1e-12`); wrong-seed σ detected |
 | **P4a** | Chunk-grid resume | `test_qwen4_forward → resume_grid_bitwise_p6` | FITQ & DynamoQ tiny × prompts `{320→390, 192→233, 64·k ± 1}`, chunk 64 vs 2048, SSD `.idt` round-trip | cold == resumed, 0-bit logits & tokens |
