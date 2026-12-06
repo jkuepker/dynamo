@@ -194,7 +194,9 @@ if(DYNAMO_BUILD_TESTS)
     # Per-test link map for common suites (unknown new common tests fall back to all common libraries).
     set(DYNAMO_TEST_DEPS_test_metal_runtime   dynamo_metal)
     set(DYNAMO_TEST_DEPS_test_format          dynamo_format dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_format_fitq     dynamo_format dynamo_metal)
     set(DYNAMO_TEST_DEPS_test_kernels_common  dynamo_kernels_common dynamo_metal)
+    set(DYNAMO_TEST_DEPS_test_kernels_fitq    dynamo_kernels_common dynamo_format dynamo_metal)
     set(DYNAMO_TEST_DEPS_test_cache           dynamo_cache dynamo_metal)
     set(DYNAMO_TEST_DEPS_test_tokenizer       dynamo_tokenizer)
     set(DYNAMO_TEST_DEPS_test_server_contract dynamo_server dynamo_tokenizer)
@@ -214,7 +216,7 @@ if(DYNAMO_BUILD_TESTS)
             DIR tests/${_fam}
             DEPS dynamo_model_${_fam}
             METALLIB_TARGETS dynamo_metallib_${_fam}
-            GPU_TESTS test_model_forward test_${_fam}_forward
+            GPU_TESTS test_model_forward test_${_fam}_forward test_${_fam}_dflash test_${_fam}_dynamoq
         )
     endforeach()
 endif()

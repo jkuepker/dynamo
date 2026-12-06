@@ -61,8 +61,9 @@ message(STATUS "Dynamo macOS SDK:      ${DYNAMO_MACOS_SDK} (v${DYNAMO_MACOS_SDK_
 message(STATUS "Dynamo Metal compiler: ${DYNAMO_METAL_COMPILER}")
 message(STATUS "Dynamo metallib tool:  ${DYNAMO_METALLIB_TOOL}")
 
-# Fixed Metal 4.0 flags shared by every shader (math mode is appended per file).
-set(DYNAMO_METAL_BASE_FLAGS -std=metal4.0 -isysroot "${DYNAMO_MACOS_SDK}" -O3)
+# Fixed Metal 4 flags shared by every shader (standard + math mode are appended per file).
+set(DYNAMO_METAL_STD_41_SOURCES "" CACHE STRING "Optional Metal sources requiring -std=metal4.1 (e.g. *_i2*.metal)")
+set(DYNAMO_METAL_BASE_FLAGS -isysroot "${DYNAMO_MACOS_SDK}" -O3)
 if(DYNAMO_WERROR)
     list(APPEND DYNAMO_METAL_BASE_FLAGS -Werror)
 endif()
@@ -105,19 +106,27 @@ endfunction()
 function(_dynamo_metal_compile_air SRC AIR_DIR MATH_FLAG MATH_LABEL INC_FLAGS_VAR HDR_DEPS_VAR AIR_LIST_VAR)
     get_filename_component(_abs_src "${SRC}" ABSOLUTE)
     get_filename_component(_stem "${_abs_src}" NAME_WE)
+    get_filename_component(_src_name "${_abs_src}" NAME)
     get_filename_component(_air_leaf "${AIR_DIR}" NAME)
+    set(_std_flag -std=metal4.0)
+    set(_ver_label "4.0")
+    if("${_abs_src}" IN_LIST DYNAMO_METAL_STD_41_SOURCES OR "${_src_name}" IN_LIST DYNAMO_METAL_STD_41_SOURCES)
+        set(_std_flag -std=metal4.1)
+        set(_ver_label "4.1")
+    endif()
     set(_air "${AIR_DIR}/${_stem}.air")
     add_custom_command(
         OUTPUT "${_air}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${AIR_DIR}"
         COMMAND "${DYNAMO_METAL_COMPILER}"
+                ${_std_flag}
                 ${DYNAMO_METAL_BASE_FLAGS}
                 ${MATH_FLAG}
                 ${${INC_FLAGS_VAR}}
                 -c "${_abs_src}"
                 -o "${_air}"
         DEPENDS "${_abs_src}" ${${HDR_DEPS_VAR}}
-        COMMENT "Metal 4.0 (${MATH_LABEL}) ${_air_leaf}/${_stem}.metal -> air/${_air_leaf}/${_stem}.air"
+        COMMENT "Metal ${_ver_label} (${MATH_LABEL}) ${_air_leaf}/${_stem}.metal -> air/${_air_leaf}/${_stem}.air"
         VERBATIM
     )
     set(_list ${${AIR_LIST_VAR}})

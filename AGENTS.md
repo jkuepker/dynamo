@@ -35,8 +35,10 @@ system-merge items still awaiting golden logits. Live state: `STATE.md`.
    and `.metal`) on every commit:
    `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j$(sysctl -n hw.ncpu) && (cd build && ctest --output-on-failure)`.
 4. **Metal 4 NAX operand rule (`MPPTensorOpsMatMul2d.h`):** `bfloat` pairs only with
-   `bfloat`/`int8`/`int4`/`int2`. `fp4_e2m1`/`fp8_e4m3` pair **only** with `half`/`fp4`/`fp8`. Any
-   activation cast to `half` for an FP4/FP8 NAX matmul MUST carry a range guard (`|x| <= 65504`, clamp or
+   `bfloat`/`int8`/`uint8`/`int4`/`uint4`/`int2`/`uint2` (note `int8 × {int8,int4,int2} -> int32` and
+   `uint8 × {uint8,uint4} -> int32` are also legal; `int8 × uint4` is forbidden; `int2b_format`/`uint2b_format`
+   require `-std=metal4.1` via `DYNAMO_METAL_STD_41_SOURCES`). `fp4_e2m1`/`fp8_e4m3` pair **only** with
+   `half`/`fp4`/`fp8`. Any activation cast to `half` for an FP4/FP8 NAX matmul MUST carry a range guard (`|x| <= 65504`, clamp or
    prescale + exact rescale; Qwen4 FP8 experts fall back to an exact E4M3→`bfloat` decode path), and its
    block scales are applied in the FP32 epilogue. Accumulate in `float`, store `bfloat`. Qwen4 dense BF16
    uses `bfloat × bfloat` NAX. Never NAX `float × float` (TF32).

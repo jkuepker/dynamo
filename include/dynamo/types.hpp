@@ -58,6 +58,10 @@ enum class DType : uint16_t {
     FP4_E2M1_PACKED = 11,  // 2x E2M1 nibbles packed per U8 (low=even col, high=odd col)
     P12_CODES       = 12,  // Lossless 12-bit BF16 plane A/B stream (3*K/2 bytes per row)
     P12_AUX         = 13,  // U32 row descriptors ((start_n<<8)|b_n) + escape coords ((col<<16)|bf16)
+    I4_PACKED       = 14,  // 2 elements / byte, LSB-first two's complement (Metal 4 int4b_format)
+    I2_PACKED       = 15,  // 4 elements / byte, LSB-first two's complement (Metal 4.1 int2b_format)
+    SIGN_BITS       = 16,  // u32 words, bit (i & 31) of word i >> 5 set <=> sigma_i = -1
+    U4_PACKED       = 17,  // 2 elements / byte, LSB-first unsigned (Metal 4 uint4b_format)
 };
 
 enum class KVDtype : uint8_t {
@@ -73,6 +77,10 @@ enum class SpecMode : uint8_t {
     DSpark     = 2,  // Inkling2 Stage 1: DSpark MTP7 only
     Cascade    = 3,  // Inkling2 Stage 0 Suffix-Automaton -> Stage 1 DSpark MTP7
     Mtp        = 4,  // Qwen4 built-in 1-layer MTP drafter (M3)
+    DFlash2    = 5,  // Qwen4 standalone DFlash2 block-8 drafter
+    SuffixDFlash2 = 6, // Stage 0 Suffix-Automaton -> Stage 1 DFlash2
+    SuffixMtp  = 7,  // Stage 0 Suffix-Automaton -> Stage 1 MTP
+    NaxDraft16 = 8,  // Phase D custom BM=16 NAX drafter
 };
 
 enum class FinishReason : uint8_t {
@@ -164,6 +172,9 @@ struct EngineConfig {
     bool        enable_int8_qk_prefill = false; // Opt-in --int8-qk NAX long-context prefill
     bool        enable_macro_fused     = true;  // Macro-fused layer path (fallback: modular path)
     bool        strict_rows_exact      = false; // True enforces bitwise 1-row==R-row; False unlocks KV-sharing GQA Split-K
+    std::string draft_model_path;               // Explicit drafter checkpoint override (--draft-model)
+    std::string mtp_sidecar_path;               // Optional MTP sidecar bundle (--mtp-sidecar)
+    bool        verify_fitq_payload    = false; // Verify full FITQ payload SHA-256 at startup (--verify-fitq-payload)
 };
 
 struct RequestMetrics {

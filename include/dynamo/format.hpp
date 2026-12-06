@@ -24,7 +24,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <string_view>
 
 namespace dynamo {
 
@@ -76,6 +78,13 @@ enum class QuantKind : uint16_t {
     FP8_Embedding    = 12, // data F8_E4M3 [rows, dim]; ONE per-tensor scalar scale in scalar_scale; aux_bytes = 0
                            // E[r, d] = bf16_rne(float(fp8[r, d]) * scalar_scale); gathered, never GEMM'd
                            // Qwen4 PLE: [160,003,584, 128], scalar_scale = 0.005126953125f (BF16 0x3BA8)
+    DynamoQ_WHT_Int8 = 13, // data I8  [N, K] two's complement; aux F16|BF16 group scales [N, K/G]; DynamoQMeta
+    DynamoQ_WHT_Int4 = 14, // data I4_PACKED [N, K/2 B];         aux scales [N, K/G];          DynamoQMeta
+    DynamoQ_WHT_Int2 = 15, // data I2_PACKED [N, K/4 B];         aux scales [N, K/G];          DynamoQMeta
+    DynamoQ_Row_Int4 = 16, // gathered tables (PLE/embeddings): data I4_PACKED [R, d/2]; aux F16 scale [R]; no rot
+    Fitq_Packed      = 17, // .fitq -> .dynamo passthrough: data = streams, aux = s_row || out_signs; FitqMeta
+    Fitq_Plain8      = 18, // .fitq -> .dynamo passthrough plain8; FitqMeta
+    Fitq_Int8Row     = 19, // .fitq -> .dynamo passthrough int8row; FitqMeta
 };
 
 // Layout flags in DynamoTensorDesc::layout_flags
@@ -85,6 +94,7 @@ enum TensorLayoutFlags : uint8_t {
     kLayoutDeinterleavedGU  = 1u << 1, // [0..I)=gate, [I..2I)=up
     kLayoutP12PlaneAB       = 1u << 2, // 8-elem chunks: W0,W1 plane A [8c..8c+8), W2 plane B [K+4c..K+4c+4)
     kLayoutNaxTileSwizzled  = 1u << 3, // Swizzled for Metal 4 mpp::tensor_ops::matmul2d (half x fp4/fp8)
+    kLayoutNaxNativePacked  = 1u << 4, // Row-major [N,K] packed in native Metal 4 int4b/int2b LSB-first order
 };
 
 // Per-tensor flags in DynamoTensorDesc::tensor_flags (v2 only; forced to 0 when format_version == 1).
@@ -232,16 +242,140 @@ static_assert(offsetof(DynamoTensorDesc, reserved)       == 216,  "v1 layout");
 #pragma pack(pop)
 
 // ============================================================================
-// Decoded bundle identity (roadmap §4.2). Decoded once from the 4096 B header (+ JSON meta).
+// Phase B/C reserved[40] per-tensor overlays (READ ONLY when quant_kind in [13..19])
 // ============================================================================
+inline constexpr uint32_t kDynamoQMetaMagic = 0x314D5144u; // 'DQM1'
+inline constexpr uint32_t kFitqMetaMagic    = 0x314D5146u; // 'FQM1'
+
+#pragma pack(push, 1)
+struct DynamoQMeta {
+    uint32_t magic;              // +0  (216) 'DQM1' = 0x314D5144
+    uint8_t  meta_version;       // +4  (220) 1
+    uint8_t  bits;               // +5  (221) 8 | 4 | 2
+    uint8_t  scale_dtype;        // +6  (222) DType::F16 (2) | DType::BF16 (1)
+    uint8_t  rot_in_log2;        // +7  (223) 7 (WHT-128) | 8 (WHT-256) | 0 (Row_Int4)
+    uint8_t  rot_out_log2;       // +8  (224) 0 in v1
+    uint8_t  sign_mode;          // +9  (225) 0 none | 1 SIGN_BITS tensor | 2 seeded generator
+    uint8_t  pack_order;         // +10 (226) 0 = LSB-first
+    uint8_t  flags;              // +11 (227) bit0 symmetric, bit1 weight_has_1_over_b, bit2 shared_act_rot
+    uint64_t sign_seed;          // +12 (228) sign_mode 2 seed
+    uint32_t sign_tensor_index;  // +20 (236) sign_mode 1 tensor index (else 0xFFFFFFFF)
+    uint32_t act_group_id;       // +24 (240) load-time activation rotation dedup key
+    float    calib_dkl;          // +28 (244) diagnostic solver delta-KL21
+    uint8_t  reserved[8];        // +32 (248..255) must be 0
+};
+
+struct FitqMeta {
+    uint32_t magic;              // +0  (216) 'FQM1' = 0x314D5146
+    uint8_t  meta_version;       // +4  (220) 1
+    uint8_t  code;               // +5  (221) FitqCode
+    uint16_t rot_in;             // +6  (222) e.g. 2048 | 256 | 0
+    uint16_t rot_out;            // +8  (224) e.g. 128 | 1 | 0
+    uint16_t reserved_u16;       // +10 (226) must be 0
+    float    unit;               // +12 (228) FITQ trellis unit scalar
+    uint32_t sign_tensor_index;  // +16 (232) index into tensor table (else 0xFFFFFFFF)
+    uint8_t  reserved[20];       // +20 (236..255) must be 0
+};
+#pragma pack(pop)
+
+static_assert(sizeof(DynamoQMeta) == 40, "DynamoQMeta must fill reserved[40] exactly");
+static_assert(sizeof(FitqMeta) == 40,    "FitqMeta must fill reserved[40] exactly");
+static_assert(offsetof(DynamoTensorDesc, reserved) == 216, "overlay anchor frozen");
+static_assert(offsetof(DynamoTensorDesc, reserved) + sizeof(DynamoQMeta) == sizeof(DynamoTensorDesc), "ends at 256");
+static_assert(offsetof(DynamoQMeta, sign_seed) == 12 && offsetof(DynamoQMeta, reserved) == 32, "overlay layout");
+
+inline DynamoQMeta dynamoq_meta(const DynamoTensorDesc& d) noexcept {
+    DynamoQMeta m{};
+    std::memcpy(&m, d.reserved, sizeof(m));
+    return m;
+}
+
+inline FitqMeta fitq_meta(const DynamoTensorDesc& d) noexcept {
+    FitqMeta m{};
+    std::memcpy(&m, d.reserved, sizeof(m));
+    return m;
+}
+
+// ============================================================================
+// Decoded bundle identity & FITQ v1.0 descriptors (family-agnostic)
+// ============================================================================
+enum class BundleContainer : uint8_t {
+    Dynamo = 0,
+    Fitq   = 1,
+};
+
+enum class FitqCode : uint8_t {
+    Unknown  = 0,
+    T2       = 1,
+    T2p5     = 2,
+    T3       = 3,
+    T3p5     = 4,
+    T4       = 5,
+    T5       = 6,
+    T6       = 7,
+    Plain8   = 8,
+    Int8Row  = 9,
+    Bf16     = 10,
+    I64      = 11,
+    SignBits = 12,
+};
+
+enum class FitqRecordKind : uint8_t {
+    Unknown = 0,
+    Packed  = 1,
+    Plain8  = 2,
+    Int8Row = 3,
+    Exact   = 4,
+    Signs   = 5,
+};
+
+enum class FitqResidency : uint8_t {
+    Wired           = 0,
+    UnwiredHostOnly = 1,
+    Skip            = 2,
+};
+
+struct FitqPartSlice {
+    uint64_t    rel_offset = 0;       // Relative to payload data_start (16 + header_len)
+    uint64_t    byte_length = 0;
+    const void* host_ptr    = nullptr;
+};
+
+struct FitqTensorInfo {
+    FitqRecordKind kind       = FitqRecordKind::Unknown;
+    FitqCode       code       = FitqCode::Unknown;
+    uint32_t       rows       = 0;
+    uint32_t       cols       = 0;
+    uint32_t       rot_in     = 0;
+    uint32_t       rot_out    = 0;
+    uint32_t       sign_block = 0;    // Non-zero for Signs records (e.g. 256, 2048)
+    float          unit       = 1.0f;
+    char           role[32]   = {};   // Optional generic FITQ JSON role tag (e.g. "table", "vision")
+    char           sign_in[kDynamoNameMax] = {}; // Optional shared input sign record name
+    FitqPartSlice  primary{};         // Packed: streams | Plain8: u8 | Int8Row: u8 | Exact: data | Signs: bits
+    FitqPartSlice  s_row{};           // Packed/Plain8: fp16 [rows] | Int8Row: scale fp16 [rows]
+    FitqPartSlice  out_signs{};       // Packed/Plain8 (when rot_out > 1): bit-packed out_signs
+};
+
+struct FitqLoadOptions {
+    using ClassifyFn = FitqResidency (*)(const FitqTensorInfo& info, std::string_view name, void* ctx);
+    ClassifyFn classify            = nullptr;
+    void*      classify_ctx        = nullptr;
+    bool       skip_vision         = true;
+    bool       verify_payload      = false;
+    bool       wire_weights_on_start = true;
+    bool       prefault_unwired    = false;
+};
+
 struct BundleInfo {
-    std::string   path;
-    ModelFamily   family              = ModelFamily::Unknown;
-    uint32_t      format_version      = 0;  // 1 | 2
-    TokenizerKind tokenizer_kind      = TokenizerKind::Unknown;
-    uint8_t       weight_tier         = 0;  // family-scoped enum value
-    uint8_t       draft_tier          = 0;  // family-scoped enum value
-    uint32_t      flags               = 0;  // family-scoped bundle flags
+    std::string     path;
+    ModelFamily     family              = ModelFamily::Unknown;
+    uint32_t        format_version      = 0;  // 1 | 2 (or 1 when container == Fitq)
+    TokenizerKind   tokenizer_kind      = TokenizerKind::Unknown;
+    BundleContainer container           = BundleContainer::Dynamo;
+    uint8_t         weight_tier         = 0;  // family-scoped enum value
+    uint8_t         draft_tier          = 0;  // family-scoped enum value
+    uint32_t        flags               = 0;  // family-scoped bundle flags
     uint64_t      wired_data_offset   = 0, wired_data_bytes = 0;
     uint64_t      unwired_data_offset = 0, unwired_data_bytes = 0;
     uint64_t      total_file_bytes    = 0;

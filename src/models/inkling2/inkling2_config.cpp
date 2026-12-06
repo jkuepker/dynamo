@@ -266,11 +266,15 @@ const char* kv_dtype_name(KVDtype dtype) noexcept {
 
 const char* spec_mode_name(SpecMode mode) noexcept {
     switch (mode) {
-        case SpecMode::Off:        return "off";
-        case SpecMode::SuffixOnly: return "suffix";
-        case SpecMode::DSpark:     return "dspark";
-        case SpecMode::Cascade:    return "cascade";
-        case SpecMode::Mtp:        return "mtp";
+        case SpecMode::Off:           return "off";
+        case SpecMode::SuffixOnly:    return "suffix";
+        case SpecMode::DSpark:        return "dspark";
+        case SpecMode::Cascade:       return "cascade";
+        case SpecMode::Mtp:           return "mtp";
+        case SpecMode::DFlash2:       return "dflash2";
+        case SpecMode::SuffixDFlash2: return "suffix+dflash2";
+        case SpecMode::SuffixMtp:     return "suffix+mtp";
+        case SpecMode::NaxDraft16:    return "nax-draft-16";
     }
     return "unknown";
 }

@@ -75,6 +75,8 @@ struct PrometheusSnapshot {
     // Dynamo-specific internal telemetry (`dynamo_*` prefix — never collides with localeval ENGINES):
     uint64_t suffix_draft_tokens_tot  = 0; // Stage-0 Suffix-Automaton proposed tokens
     uint64_t suffix_accepted_tot      = 0; // Stage-0 Suffix-Automaton accepted tokens
+    uint64_t dflash2_draft_tokens_tot = 0; // Standalone DFlash2 proposed tokens
+    uint64_t dflash2_accepted_tot     = 0; // Standalone DFlash2 accepted tokens
     uint64_t ssd_cache_hits_total     = 0;
     uint64_t ssd_cache_read_bytes_tot = 0;
     double   ssd_cache_read_secs_tot  = 0.0;
@@ -135,6 +137,9 @@ public:
 
     // Feedback from verify step to enable hysteresis (if copy fails twice consecutively, raise min_ngram).
     virtual void record_outcome(uint32_t proposed, uint32_t accepted) = 0;
+
+    // Length of longest active suffix match (0 when none / unimplemented).
+    virtual size_t last_match_len() const noexcept { return 0; }
 };
 
 // Online adaptive confidence cutoff controller (`cut(r) = clamp(1.34 * sqrt(r), 0.30, 0.80)`).

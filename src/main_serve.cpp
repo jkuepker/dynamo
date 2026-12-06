@@ -147,11 +147,15 @@ struct ExplicitFlags {
 
 const char* spec_mode_name(dynamo::SpecMode m) {
     switch (m) {
-        case dynamo::SpecMode::Off:        return "off";
-        case dynamo::SpecMode::SuffixOnly: return "suffix";
-        case dynamo::SpecMode::DSpark:     return "dspark";
-        case dynamo::SpecMode::Cascade:    return "cascade";
-        case dynamo::SpecMode::Mtp:        return "mtp";
+        case dynamo::SpecMode::Off:           return "off";
+        case dynamo::SpecMode::SuffixOnly:    return "suffix";
+        case dynamo::SpecMode::DSpark:        return "dspark";
+        case dynamo::SpecMode::Cascade:       return "cascade";
+        case dynamo::SpecMode::Mtp:           return "mtp";
+        case dynamo::SpecMode::DFlash2:       return "dflash2";
+        case dynamo::SpecMode::SuffixDFlash2: return "suffix+dflash2";
+        case dynamo::SpecMode::SuffixMtp:     return "suffix+mtp";
+        case dynamo::SpecMode::NaxDraft16:    return "nax-draft-16";
     }
     return "?";
 }
