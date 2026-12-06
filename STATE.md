@@ -56,6 +56,11 @@ Metal 4 NAX prefill (`1,492 tok/s` / `10.6x` vs M2 at 4K), roofline/Split-KV `B=
     - M3 `--spec mtp` (`2026-12-06T02:55`, `/opt/code/deepeval/results/20261206-025544-adhoc-dynamo-v2-m3-qwen4-mtp-speed/result.json`, `unanimis` `00cc4053-aafa-41c6-b3be-3675214bf416`, `gen=256`): `122t` `pf=585 dec=65.0 (peak 87.3)`, `1001t` `pf=1030 (marg 1149) dec=68.1 (peak 95.3)`, `4098t` `pf=1190 (marg 1253) dec=66.3 (peak 99.9)`, `16662t` `pf=1053 (marg 1015) dec=66.9 (peak 100.6)`, `33891t` `pf=1030 (marg 1010) dec=65.3 (peak 91.0)`, `4-stream` `agg=88.8`, `16-stream` `agg=99.7 tok/s`.
     - M3 `--spec mtp` `GSM8K-25` (`2026-12-06T03:00`, `/opt/code/deepeval/results/20261206-030028-adhoc-dynamo-v2-m3-qwen4-mtp-gsm8k/result.json`, `unanimis` `ef856738-4ced-4d44-8087-e625881d93be`): **`gsm8k_flexible = 0.960`** (`gsm8k_bare_number = 0.800`), `25/25`, `0` errors, `0` truncated, `decode = 69.1 tok/s`, wall **`43.3s`** (vs M2 `136.7s`, `3.16x` faster).
 
+- **Milestone 4 Stage 4A (`6669066`, `fleetq #16160` gate PASS, `m4-reviewer-4a` SIGN-OFF):**
+  - **`m4-kernels-opt` (`b165df2`):** 40-core small-`N` `4-SG` GEMV (`1.16x–1.71x`), `NR=2` `[512->2048]` (`1.090x`), fused `hc_read` (`qw4_hc_up_mix` + `hc_act`, `1.312x` at `R=1`, `1.077x–1.131x` at `R=4..16`), zero-spill FP8 MoE (`NR=1` at `R=1` `1.171x`; `ctz` tile-of-4 + 2D `qw4_moe_down_rf` at `R >= 5` `1.11x–1.556x`, `1.550x` at `B=16`), batched conv/KV-append (`1.702x–1.945x` at `B=16`), `DYNAMO_NO_QW4_M4_*` rollbacks, `test_qwen4_kernels` **426/426 PASS**.
+  - **`m4-cache-proptest` (`c4a8f31` + `ee8c79d`):** Added `Test 12` in `tests/test_cache.cpp` (300 deterministic traces / 9,600 steps over 4–8 page pools mixing Inkling backoff + Qwen4 64-grid resumes, zero-leak `pages_used()` & COW invariance).
+  - **Stage 4A Gate (`fleetq #16160`, `main` @ `6669066`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest` **13/13 PASS** (`131.97s`), `check_kernel_prefixes.sh` OK (`104` decls), `pytest tools/tests/` `110 passed, 1 skipped`.
+
 ## Open Questions / M3 Remaining Items
 
 1. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until explicit user sign-off).
@@ -69,3 +74,4 @@ Metal 4 NAX prefill (`1,492 tok/s` / `10.6x` vs M2 at 4K), roofline/Split-KV `B=
 ## Reverted Losers (Do Not Retry)
 
 - Inkling carry-over (`v0.18.0`): `L1 EXL3 R=2,3 Ind98`, `L2 in_proj_split_v18/unified_v18`, `L3 dflash_v018_*_pf{2,4}`.
+- M4 Stage 4A kernel microbenchmarks (measured, kept on M3 paths): `R=1` `NR=2` GEMV on `[4096->2048]` (`0.947x`), `[2048->2048]` (`1.02–1.05x`), `[2048->8192]` (`1.001x`), `lm_head` (`1.007x`); `t4`/2D MoE at `R <= 4` (`0.79x–0.92x` vs M3 `RMAX=4`).
