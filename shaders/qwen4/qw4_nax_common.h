@@ -33,6 +33,7 @@ QW4_NS_BEGIN
 #define QW4_NAX_MOE_BM         64u     // MoE grouped GEMM rows per tile (per expert)
 #define QW4_NAX_MOE_GU_BN      32u     // gate/up output columns per tile (per matrix)
 #define QW4_NAX_MOE_DN_BN      64u     // down output columns per tile
+#define QW4_NAX_QSA_BN         64u     // M5 QSA scoring: groups per tile (rows per tile BM = 32 | 64)
 #define QW4_NAX_FP16_MAX_BITS  0x477FE000u  // as_type<uint>(65504.0f): Path A iff amax bits <= this
 
 // GDN per-(chunk, v head) work record (bytes). All NAX operands are split precision X = X_hi + X_lo (BF16).

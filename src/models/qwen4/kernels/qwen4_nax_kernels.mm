@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace dynamo::qwen4 {
@@ -62,11 +63,12 @@ inline void encode(MetalCommandStream& s, const MetalPipeline& pso, uint32_t gx,
 // ---------------------------------------------------------------------------------------------------------
 // Workspace layouts (shared by the size queries and the dispatchers)
 // ---------------------------------------------------------------------------------------------------------
-struct MoeWs {
-    uint64_t offsets, counts, tile_expert, tile_mt, n_tiles, sorted, inv, x_amax, h_amax;
-    uint64_t xs_bf16, xs_half, h_bf16, h_half, y_sorted, total;
-    uint32_t n_assign, rows_pad, max_tiles;
-};
+inline bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+using MoeWs = NaxMoeWorkspaceLayout;
 
 MoeWs moe_ws(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model, uint32_t d_ff) {
     MoeWs w{};
@@ -118,6 +120,11 @@ uint64_t nax_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t n_exp
     return moe_ws(tokens, top_k, n_experts, d_model, d_ff).total;
 }
 
+NaxMoeWorkspaceLayout nax_moe_workspace_layout(uint32_t tokens, uint32_t top_k, uint32_t n_experts,
+                                               uint32_t d_model, uint32_t d_ff) {
+    return moe_ws(tokens, top_k, n_experts, d_model, d_ff);
+}
+
 uint64_t nax_gdn_workspace_bytes(uint32_t tokens, uint32_t hv, uint32_t hk) {
     return gdn_ws(tokens, hv, hk).total;
 }
@@ -136,6 +143,12 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
             return Status::Err(ErrorCode::MetalError,
                                std::string("Qwen4NaxKernels::init: invalid pipeline ") + kNaxKernelNames[i]);
         }
+    }
+    // AGENTS.md §7 rollback flag, read once.
+    opts_ = Qwen4NaxOpts{};
+    if (env_flag("DYNAMO_NO_QW4_M5_NAX_OPT")) {
+        opts_.m5_gather = false;
+        opts_.m5_qsa = false;
     }
     ready_ = true;
     return Status::Ok();
@@ -291,7 +304,12 @@ Status Qwen4NaxKernels::moe(MetalCommandStream& s, const NaxMoeArgs& a) const {
         encode(s, pipeline(NaxKernel::MoeBucket), E, 1, 1, 256, b, p);
     }
     barrier(s);
-    {
+    if (opts_.m5_gather) {
+        // M5: per M tile; the BF16 copy is written only for tiles that will run Path B (a Path B tile reads all
+        // of its rows, so the decision is per tile, with exactly qw4_moe_path_a's predicate).
+        const std::array<BufferView, 10> b = {a.x, v_sorted, v_xb, v_xh, v_xam, v_off, v_cnt, v_te, v_tm, v_nt};
+        encode(s, pipeline(NaxKernel::MoeGatherTile), w.max_tiles, 1, 1, 256, b, p);
+    } else {
         const std::array<BufferView, 5> b = {a.x, v_sorted, v_xb, v_xh, v_xam};
         encode(s, pipeline(NaxKernel::MoeGather), w.n_assign, 1, 1, 64, b, p);
     }
@@ -317,6 +335,42 @@ Status Qwen4NaxKernels::moe(MetalCommandStream& s, const NaxMoeArgs& a) const {
                                              a.hc_fuse ? a.hc_inj : BufferView{}};
         encode(s, pipeline(NaxKernel::MoeCombine), ceil_div(D, 1024u), a.tokens, 1, 256, b, p);
     }
+    return Status::Ok();
+}
+
+// =========================================================================================================
+// QSA indexer scoring (prefill)
+// =========================================================================================================
+Status Qwen4NaxKernels::qsa_score(MetalCommandStream& s, const NaxQsaScoreArgs& a) const {
+    QW4N_REQUIRE(ready_, "nax qsa_score: kernels not initialised");
+    QW4N_REQUIRE(a.rows > 0 && a.n_heads > 0, "nax qsa_score: bad shape");
+    const uint32_t ng = (a.pos0 + a.rows) / QW4_QSA_RATIO; // cg of the last row
+    if (ng == 0) {
+        return Status::Ok();
+    }
+    const uint32_t qrs = or_default(a.q_row_stride, a.n_heads * a.q_head_stride);
+    const uint32_t ss = or_default(a.score_stride, ng);
+    QW4N_REQUIRE(ss >= ng, "nax qsa_score: score_stride smaller than cg");
+    QW4N_REQUIRE(has(a.q, span(a.rows, qrs, 0, 2) + span(a.n_heads, a.q_head_stride, QW4_QSA_DIM, 2)),
+                 "nax qsa_score: q view too small");
+    QW4N_REQUIRE(has(a.pool, uint64_t(ng) * QW4_QSA_DIM * 2u), "nax qsa_score: pool view too small");
+    QW4N_REQUIRE(has(a.scores, span(a.rows, ss, ng, 4)), "nax qsa_score: scores view too small");
+    const Qw4QsaScoreParams p{a.rows, a.pos0, a.n_heads, qrs, a.q_head_stride, ss, ng, 0};
+    const std::array<BufferView, 3> bufs = {a.q, a.pool, a.scores};
+    const bool nax_ok = opts_.m5_qsa && aligned16(a.q) && aligned16(a.pool) && (qrs % 8u) == 0 &&
+                        (a.q_head_stride % 8u) == 0;
+    if (!nax_ok) {
+        // M2 qw4_qsa_score (rollback DYNAMO_NO_QW4_M5_NAX_OPT=1, or operands the NAX tensors cannot address).
+        encode(s, pipeline(NaxKernel::QsaScoreM2), ceil_div(ng, 256u), a.rows, 1, 256, bufs, p);
+        return Status::Ok();
+    }
+    NaxQsaTile t = a.tile;
+    if (t == NaxQsaTile::Auto) {
+        t = a.rows <= 32u ? NaxQsaTile::BM32 : NaxQsaTile::BM64;
+    }
+    const uint32_t bm = t == NaxQsaTile::BM32 ? 32u : 64u;
+    encode(s, pipeline(t == NaxQsaTile::BM32 ? NaxKernel::QsaScoreNax32 : NaxKernel::QsaScoreNax64),
+           ceil_div(ng, QW4_NAX_QSA_BN), ceil_div(a.rows, bm), 1, (bm / 16u) * 32u, bufs, p);
     return Status::Ok();
 }
 

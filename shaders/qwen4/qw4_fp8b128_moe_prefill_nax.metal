@@ -18,8 +18,12 @@
 // gate/up epilogue), so the guard is applied independently to both GEMMs.
 //
 // Bucketing (deterministic): scan (histogram + exclusive offsets + per-expert M-tile map, one threadgroup)
-//   -> bucket (per expert, ascending assignment index a = t * top_k + slot) -> gather (x rows -> sorted BF16 +
-//   half copies + per-row amax). Grouped GEMM grids are (max_tiles, N tiles); tiles >= n_tiles exit.
+//   -> bucket (per expert, ascending assignment index a = t * top_k + slot) -> gather:
+//   M5 (default): gather_tile, one threadgroup per M tile: x rows -> sorted half copies + per-row amax; the BF16
+//     copy is written only for tiles that will run Path B (Path-A dead-write elimination).
+//   M4 (DYNAMO_NO_QW4_M5_NAX_OPT=1): gather, one threadgroup per row: BF16 + half copies of every row + amax.
+// Both give bit-identical GEMM inputs for every tile's path. Grouped GEMM grids are (max_tiles, N tiles);
+// tiles >= n_tiles exit.
 
 #include "qw4_nax_common.h"
 
@@ -209,7 +213,7 @@ kernel void qw4_fp8b128_moe_prefill_nax_gather(
     }
 }
 
-// Tile header shared by the two grouped GEMMs.
+// Tile header shared by the per-tile gather and the two grouped GEMMs.
 struct Qw4MoeTile {
     uint e;
     uint row0;
@@ -227,6 +231,92 @@ static inline bool qw4_moe_tile(device const uint* n_tiles, device const uint* t
     T.row0 = offsets[T.e] + mt * kQw4MoeBM;
     T.nrows = min(kQw4MoeBM, counts[T.e] - mt * kQw4MoeBM);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_fp8b128_moe_prefill_nax_gather_tile (M5): per M tile, sorted rows <- x as half + amax bits; the BF16 copy
+// is written only when THIS tile will run Path B, using exactly qw4_moe_path_a's predicate (force 2 -> always,
+// force 1 -> never, else tile amax > bits(65504)). Path A tiles never read xs_bf16, and a Path B tile reads all
+// of its rows, so a per-row decision would be wrong. xs_half / x_amax / (Path B) xs_bf16 are bit-identical to
+// qw4_fp8b128_moe_prefill_nax_gather (rollback DYNAMO_NO_QW4_M5_NAX_OPT=1).
+// Buffers: 0 x | 1 sorted_assign | 2 xs_bf16 | 3 xs_half | 4 x_amax | 5 offsets | 6 counts | 7 tile_expert
+//          8 tile_mt | 9 n_tiles | 10 params. Grid max_tiles x 256 (tiles >= n_tiles exit).
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_fp8b128_moe_prefill_nax_gather_tile(
+    device const ushort*      x             [[buffer(0)]],
+    device const uint*        sorted_assign [[buffer(1)]],
+    device ushort*            xs_bf16       [[buffer(2)]],
+    device half*              xs_half       [[buffer(3)]],
+    device uint*              x_amax        [[buffer(4)]],
+    device const uint*        offsets       [[buffer(5)]],
+    device const uint*        counts        [[buffer(6)]],
+    device const uint*        tile_expert   [[buffer(7)]],
+    device const uint*        tile_mt       [[buffer(8)]],
+    device const uint*        n_tiles       [[buffer(9)]],
+    constant Qw4NaxMoeParams& p             [[buffer(10)]],
+    uint                      tile          [[threadgroup_position_in_grid]],
+    uint                      sg            [[simdgroup_index_in_threadgroup]],
+    uint                      lane          [[thread_index_in_simdgroup]])
+{
+    threadgroup uint sg_max[8];
+    Qw4MoeTile T;
+    if (!qw4_moe_tile(n_tiles, tile_expert, tile_mt, offsets, counts, tile, T)) {
+        return;
+    }
+    const uint D = p.d_model;
+    uint tmax = 0u;
+    for (uint m = sg; m < T.nrows; m += 8u) {
+        const uint s = T.row0 + m;
+        device const ushort* src = x + ulong(sorted_assign[s] / p.top_k) * p.x_stride;
+        device half* dh = xs_half + ulong(s) * D;
+        uint am = 0u;
+        for (uint c = lane * 8u; c < D; c += 32u * 8u) {
+            const uint4 v = *reinterpret_cast<device const uint4*>(src + c);
+            const uint w[4] = {v.x, v.y, v.z, v.w};
+            half hv[8];
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint lo = w[i] & 0xFFFFu;
+                const uint hi = w[i] >> 16;
+                am = max(am, max(qw4_nax_abs_bits_bf(ushort(lo)), qw4_nax_abs_bits_bf(ushort(hi))));
+                hv[2u * i] = half(qw4_bf2f(ushort(lo)));
+                hv[2u * i + 1u] = half(qw4_bf2f(ushort(hi)));
+            }
+            *reinterpret_cast<device half4*>(dh + c) = half4(hv[0], hv[1], hv[2], hv[3]);
+            *reinterpret_cast<device half4*>(dh + c + 4u) = half4(hv[4], hv[5], hv[6], hv[7]);
+        }
+        am = simd_max(am);
+        if (lane == 0u) {
+            x_amax[s] = am;
+        }
+        tmax = max(tmax, am);
+    }
+    bool write_bf16;
+    if (p.force_path == 1u) {
+        write_bf16 = false;
+    } else if (p.force_path == 2u) {
+        write_bf16 = true;
+    } else {
+        if (lane == 0u) {
+            sg_max[sg] = tmax;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tm = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            tm = max(tm, sg_max[i]);
+        }
+        write_bf16 = tm > QW4_NAX_FP16_MAX_BITS;
+    }
+    if (!write_bf16) {
+        return;
+    }
+    for (uint m = sg; m < T.nrows; m += 8u) {
+        const uint s = T.row0 + m;
+        device const ushort* src = x + ulong(sorted_assign[s] / p.top_k) * p.x_stride;
+        device ushort* db = xs_bf16 + ulong(s) * D;
+        for (uint c = lane * 8u; c < D; c += 32u * 8u) {
+            *reinterpret_cast<device uint4*>(db + c) = *reinterpret_cast<device const uint4*>(src + c);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------

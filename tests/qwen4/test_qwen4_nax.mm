@@ -20,7 +20,19 @@
 // dropped, >= 5 measured cycles; prints latency, TFLOP/s and speedup. Small shapes by default, `--bench`
 // selects the extended (full-size) set.
 //
-// Usage: test_qwen4_nax [--bench] [test-name]     Exit code: 0 = pass, 1 = failure, 77 = no Metal 4 device.
+// M5 (DYNAMO_NO_QW4_M5_NAX_OPT rollback; both paths exercised in-process regardless of the env flag):
+//   * qsa: qw4_qsa_score_nax{,_bm32} vs FP64 oracle {1e-5, 1e-5} and vs M2 qw4_qsa_score (tolerance), exact -inf
+//     causal mask, no writes past n_groups, rows {1, 16, 64} x n_groups {1, 63, 512, 4097, 8192} at both pos0
+//     edges, ragged / multi-tile rows, non-contiguous q strides + offsets, 32-case randomized sweep, unaligned
+//     -> M2 fallback (bitwise), rollback == Qwen4Kernels::qsa_score (bitwise);
+//   * m5moe: per-tile gather vs M4 per-row gather, fresh NaN-sentinel workspaces: full MoE bitwise (out, stats,
+//     x_amax, xs_half, h, y); BF16 activation rows written (== M4) exactly for Path B tiles and untouched for
+//     Path A tiles (Auto / ForceA / ForceB, probes 65280 / 65504 / -1e20 / Inf / NaN, 5-tile hot experts).
+//   * m5bench (on demand): paired ABBA QSA NAX vs M2 (rows 64 / 1024, ng 8192) and NAX MoE M5 vs M4
+//     (T = 1024 / 2048, E = 256, top-8, D = 2048, I = 512), plus the gather stage alone.
+//
+// Usage: test_qwen4_nax [path/qwen4.metallib] [--bench] [test-name]
+//   Exit code: 0 = pass, 1 = failure (or no checks ran), 77 = no Metal 4 device.
 
 #import <Foundation/Foundation.h>
 
@@ -83,6 +95,16 @@ void info(const char* fmt, ...) {
     std::vprintf(fmt, ap);
     va_end(ap);
     std::printf("\n");
+}
+
+bool is_metallib_arg(const char* a) {
+    const size_t n = std::strlen(a);
+    return n > 9 && std::strcmp(a + n - 9, ".metallib") == 0;
+}
+
+bool env_set(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 }
 
 #define REQUIRE_OK(expr)                                                                       \
@@ -760,6 +782,7 @@ void test_moe() {
         for (NaxMoePath p : {NaxMoePath::ForceB, NaxMoePath::ForceA}) {
             Buf o2 = make_buf(size_t(T) * D * 2), st2 = make_buf(16);
             fill_sentinel(o2);
+            fill_sentinel(ws); // no stale workspace rows from the previous path may hide a missing write
             REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
                 return nax_moe_encode(s, m, bx.view(), bi.view(), bw.view(), o2.view(), ws.view(), st2.view(), T, k, p,
                                       bsh.view(), bg.view());
@@ -858,6 +881,7 @@ void test_moe() {
         xp[size_t(3) * D + zcol] = f2bf(pr.value);
         Buf bx = make_buf_from(xp), out = make_buf(size_t(T) * D * 2), stats = make_buf(16);
         fill_sentinel(out);
+        fill_sentinel(ws);
         REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
             return nax_moe_encode(s, m, bx.view(), bi.view(), bw.view(), out.view(), ws.view(), stats.view(), T, k,
                                   NaxMoePath::Auto);
@@ -1362,6 +1386,7 @@ void test_attention_ulong() {
 // =========================================================================================================
 struct AbbaResult {
     double a_us = 0, b_us = 0, speedup = 0;
+    double r_min = 0, r_max = 0; // range of the per-cycle paired ratio B / A over the measured cycles
 };
 
 // A, B, B, A per cycle; cycle 0 dropped; returns medians over the measured cycles of mean(A), mean(B) and of the
@@ -1398,7 +1423,9 @@ AbbaResult abba(FA&& enc_a, FB&& enc_b, uint32_t cycles, uint32_t reps) {
         std::sort(v.begin(), v.end());
         return v.empty() ? NAN : v[v.size() / 2];
     };
-    return AbbaResult{med(as), med(bs), med(rs)};
+    const double rmin = rs.empty() ? NAN : *std::min_element(rs.begin(), rs.end());
+    const double rmax = rs.empty() ? NAN : *std::max_element(rs.begin(), rs.end());
+    return AbbaResult{med(as), med(bs), med(rs), rmin, rmax};
 }
 
 struct BenchRow {
@@ -1589,6 +1616,542 @@ void test_bench() {
     for (const BenchRow& b : rows) report(std::isfinite(b.r.a_us) && b.r.a_us > 0, "bench %s ran", b.name.c_str());
 }
 
+// =========================================================================================================
+// 6. M5 QSA indexer scoring on the NAX (qw4_qsa_score_nax*) vs FP64 oracle and M2 qw4_qsa_score
+// =========================================================================================================
+constexpr uint32_t kQsaDim = 128;
+constexpr uint32_t kNegInfBits = 0xFF800000u;
+
+// Restores the kernel switches on scope exit (tests toggle them regardless of DYNAMO_NO_QW4_M5_NAX_OPT).
+struct OptsGuard {
+    Qwen4NaxOpts saved;
+    OptsGuard() : saved(N().opts()) {}
+    ~OptsGuard() { N().set_opts(saved); }
+};
+
+Qwen4NaxOpts make_opts(bool gather, bool qsa) {
+    Qwen4NaxOpts o;
+    o.m5_gather = gather;
+    o.m5_qsa = qsa;
+    return o;
+}
+
+struct QsaCase {
+    uint32_t rows, pos0, nh, qhs, qrs, q_off, ss; // q_off in elements; ss = 0 -> n_groups
+    NaxQsaTile tile;
+};
+
+struct QsaData {
+    QsaCase c;
+    uint32_t ng = 0, ss = 0;
+    std::vector<uint16_t> q, pool;
+    Buf bq, bpool;
+};
+
+// q / pool gaps (bytes the kernel must never read: head / row padding, pool rows >= n_groups) hold BF16 1e30 so
+// any over-read shows up as a huge score.
+QsaData make_qsa(const QsaCase& c) {
+    QsaData d;
+    d.c = c;
+    d.ng = (c.pos0 + c.rows) / 4;
+    d.ss = c.ss != 0 ? c.ss : d.ng;
+    const uint16_t poison = f2bf(1e30f);
+    const size_t qn = size_t(c.q_off) + size_t(c.rows) * c.qrs + size_t(c.nh) * c.qhs + kQsaDim;
+    d.q.assign(qn, poison);
+    for (uint32_t r = 0; r < c.rows; ++r)
+        for (uint32_t h = 0; h < c.nh; ++h)
+            for (uint32_t i = 0; i < kQsaDim; ++i)
+                d.q[size_t(c.q_off) + size_t(r) * c.qrs + size_t(h) * c.qhs + i] = f2bf(urand(-1.0f, 1.0f));
+    d.pool.assign((size_t(d.ng) + 64) * kQsaDim, poison);
+    for (size_t i = 0; i < size_t(d.ng) * kQsaDim; ++i) d.pool[i] = f2bf(urand(-1.0f, 1.0f));
+    d.bq = make_buf_from(d.q);
+    d.bpool = make_buf_from(d.pool);
+    return d;
+}
+
+// FP64 oracle [rows, n_groups] (masked entries -inf).
+std::vector<double> qsa_oracle(const QsaData& d) {
+    const QsaCase& c = d.c;
+    std::vector<double> pd(size_t(d.ng) * kQsaDim);
+    for (size_t i = 0; i < pd.size(); ++i) pd[i] = bf2f(d.pool[i]);
+    std::vector<double> ref(size_t(c.rows) * d.ng, -INFINITY), qd(size_t(c.nh) * kQsaDim);
+    const double inv = 1.0 / std::sqrt(128.0);
+    for (uint32_t r = 0; r < c.rows; ++r) {
+        for (uint32_t h = 0; h < c.nh; ++h)
+            for (uint32_t i = 0; i < kQsaDim; ++i)
+                qd[size_t(h) * kQsaDim + i] = bf2f(d.q[size_t(c.q_off) + size_t(r) * c.qrs + size_t(h) * c.qhs + i]);
+        const uint32_t cg = std::min((c.pos0 + r + 1) / 4, d.ng);
+        for (uint32_t g = 0; g < cg; ++g) {
+            const double* kg = pd.data() + size_t(g) * kQsaDim;
+            double tot = 0;
+            for (uint32_t h = 0; h < c.nh; ++h) {
+                const double* qh = qd.data() + size_t(h) * kQsaDim;
+                double dot = 0;
+                for (uint32_t i = 0; i < kQsaDim; ++i) dot += qh[i] * kg[i];
+                tot += std::max(dot, 0.0);
+            }
+            ref[size_t(r) * d.ng + g] = tot * inv;
+        }
+    }
+    return ref;
+}
+
+// Runs NaxKernels::qsa_score with m5_qsa = `nax` into a fresh NaN-sentinel score buffer [rows, ss] (+ 64 floats).
+Buf run_qsa(const QsaData& d, bool nax, NaxQsaTile tile) {
+    Buf sc = make_buf((size_t(d.c.rows) * d.ss + 64) * 4);
+    fill_sentinel(sc);
+    N().set_opts(make_opts(N().opts().m5_gather, nax));
+    const Status st = run_frame([&](MetalCommandStream& s) {
+        NaxQsaScoreArgs a{};
+        a.q = d.bq.from(uint64_t(d.c.q_off) * 2);
+        a.pool = d.bpool.view();
+        a.scores = sc.view();
+        a.rows = d.c.rows;
+        a.pos0 = d.c.pos0;
+        a.n_heads = d.c.nh;
+        a.q_row_stride = d.c.qrs;
+        a.q_head_stride = d.c.qhs;
+        a.score_stride = d.c.ss;
+        a.tile = tile;
+        return N().qsa_score(s, a);
+    });
+    if (!st.ok()) report(false, "qsa_score: %s", st.message.c_str());
+    return sc;
+}
+
+struct QsaCmp {
+    size_t mask_bad = 0, sentinel = 0, pad_bad = 0;
+    std::vector<double> got, ref;
+};
+
+// Splits a [rows, ss] score buffer into: exact -inf on masked entries, finite unmasked values (paired with `ref`,
+// [rows, ng]), no leftover sentinel inside [rows, ng), untouched sentinel in the [ng, ss) padding and past the end.
+QsaCmp qsa_collect(const QsaData& d, const Buf& sc, const std::vector<double>& ref) {
+    QsaCmp q;
+    const uint32_t* u = sc.as<uint32_t>();
+    const float* f = sc.as<float>();
+    for (uint32_t r = 0; r < d.c.rows; ++r) {
+        const uint32_t cg = (d.c.pos0 + r + 1) / 4;
+        for (uint32_t g = 0; g < d.ss; ++g) {
+            const size_t i = size_t(r) * d.ss + g;
+            if (g >= d.ng) {
+                q.pad_bad += u[i] != 0xFFFFFFFFu;
+                continue;
+            }
+            if (u[i] == 0xFFFFFFFFu) {
+                ++q.sentinel;
+            } else if (g >= cg) {
+                q.mask_bad += u[i] != kNegInfBits;
+            } else if (!std::isfinite(f[i])) {
+                ++q.mask_bad;
+            } else {
+                q.got.push_back(f[i]);
+                q.ref.push_back(ref[size_t(r) * d.ng + g]);
+            }
+        }
+    }
+    for (size_t i = size_t(d.c.rows) * d.ss; i < size_t(d.c.rows) * d.ss + 64; ++i) q.pad_bad += u[i] != 0xFFFFFFFFu;
+    return q;
+}
+
+std::vector<double> scores_as_ref(const QsaData& d, const Buf& sc) {
+    std::vector<double> v(size_t(d.c.rows) * d.ng);
+    for (uint32_t r = 0; r < d.c.rows; ++r)
+        for (uint32_t g = 0; g < d.ng; ++g) v[size_t(r) * d.ng + g] = sc.as<float>()[size_t(r) * d.ss + g];
+    return v;
+}
+
+const char* qsa_tile_name(NaxQsaTile t) {
+    return t == NaxQsaTile::BM32 ? "bm32" : (t == NaxQsaTile::BM64 ? "bm64" : "auto");
+}
+
+// One case: NAX vs FP64 oracle (+ mask / sentinel / padding), NAX vs M2 qw4_qsa_score (both tolerance).
+void qsa_case(const QsaCase& c, const char* tag) {
+    const QsaData d = make_qsa(c);
+    char nm[256];
+    std::snprintf(nm, sizeof nm, "%s rows=%u pos0=%u ng=%u heads=%u q_head_stride=%u q_row_stride=%u q_off=%u ss=%u %s",
+                  tag, c.rows, c.pos0, d.ng, c.nh, c.qhs, c.qrs, c.q_off, d.ss, qsa_tile_name(c.tile));
+    if (d.ng == 0) {
+        const Buf sc = run_qsa(d, true, c.tile);
+        report(count_sentinel_u32(sc.as<uint32_t>(), size_t(c.rows) * d.ss + 64) == size_t(c.rows) * d.ss + 64,
+               "%s: n_groups == 0 -> nothing written", nm);
+        return;
+    }
+    const std::vector<double> ref = qsa_oracle(d);
+    const Buf nax = run_qsa(d, true, c.tile);
+    const Buf m2 = run_qsa(d, false, c.tile);
+    const QsaCmp a = qsa_collect(d, nax, ref);
+    report(a.mask_bad == 0 && a.sentinel == 0 && a.pad_bad == 0,
+           "%s: causal mask exact -inf / finite elsewhere (bad %zu), unwritten %zu, padding / tail writes %zu", nm,
+           a.mask_bad, a.sentinel, a.pad_bad);
+    // FP32-accumulated K = 128 BF16 dots (exact products): measured max |err| ~5e-7, rel_l2 ~6e-8.
+    check_tol("  NAX vs FP64 oracle", a.got, a.ref, Tol{2e-6, 5e-7});
+    const QsaCmp b = qsa_collect(d, nax, scores_as_ref(d, m2));
+    check_tol("  NAX vs M2 qw4_qsa_score", b.got, b.ref, Tol{2e-6, 5e-7});
+}
+
+void test_qsa() {
+    std::printf("\n== qw4_qsa_score_nax: QSA indexer scoring (bfloat x bfloat NAX, ReLU-sum over 4 heads) ==\n");
+    OptsGuard guard;
+    // Fixed matrix: rows {1, 16, 64} x n_groups {1, 63, 512, 4097, 8192} at both pos0 edges of each n_groups
+    // ((pos0 + rows) / 4 == ng with pos0 + rows = 4 ng and 4 ng + 3), contiguous q.
+    for (uint32_t rows : {1u, 16u, 64u}) {
+        for (uint32_t ng : {1u, 63u, 512u, 4097u, 8192u}) {
+            const int64_t lo = int64_t(4) * ng - rows, hi = lo + 3;
+            if (hi < 0) {
+                info("rows=%u ng=%u: infeasible ((pos0 + rows) / 4 >= rows / 4 > ng)", rows, ng);
+                continue;
+            }
+            const int64_t p_lo = std::max<int64_t>(lo, 0);
+            qsa_case(QsaCase{rows, uint32_t(p_lo), 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto}, "fixed");
+            if (hi != p_lo) {
+                qsa_case(QsaCase{rows, uint32_t(hi), 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto}, "fixed");
+            }
+        }
+    }
+    // Tile variants (forced BM 32 / 64) and multi M-tile rows from pos0 = 0 (most tiles fully masked).
+    qsa_case(QsaCase{64, 4000, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::BM32}, "tile");
+    qsa_case(QsaCase{16, 4000, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::BM64}, "tile");
+    qsa_case(QsaCase{300, 0, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto}, "prefill");
+    qsa_case(QsaCase{257, 1021, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::BM32}, "prefill");
+    qsa_case(QsaCase{1, 0, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto}, "empty");
+    // Non-contiguous q: padded heads / rows, q not at the buffer start, padded score rows.
+    qsa_case(QsaCase{64, 8000, 4, 256, 4 * 256 + 64, 8, 2100, NaxQsaTile::Auto}, "strided");
+    qsa_case(QsaCase{33, 777, 4, 136, 4 * 136 + 8, 24, 0, NaxQsaTile::Auto}, "strided");
+
+    // Randomized property sweep (shapes, heads, strides, offsets, tiles) vs oracle and M2.
+    for (int it = 0; it < 32; ++it) {
+        QsaCase c{};
+        c.rows = uint32_t(irand(0, 3) == 0 ? irand(1, 8) : irand(1, 160));
+        c.pos0 = uint32_t(irand(0, 3) == 0 ? irand(0, 64) : irand(0, 3000));
+        c.nh = uint32_t(irand(1, 4));
+        const uint32_t qhs_opts[] = {128, 136, 192, 256};
+        c.qhs = qhs_opts[irand(0, 3)];
+        c.qrs = (c.nh - 1) * c.qhs + kQsaDim + 8u * uint32_t(irand(0, 6));
+        c.q_off = 8u * uint32_t(irand(0, 4));
+        const uint32_t ng = (c.pos0 + c.rows) / 4;
+        c.ss = irand(0, 1) == 0 ? 0u : ng + uint32_t(irand(1, 40));
+        const NaxQsaTile tiles[] = {NaxQsaTile::Auto, NaxQsaTile::BM32, NaxQsaTile::BM64};
+        c.tile = tiles[irand(0, 2)];
+        char tag[32];
+        std::snprintf(tag, sizeof tag, "random#%d", it);
+        qsa_case(c, tag);
+    }
+
+    // Unaligned operands fall back to M2 (bitwise == explicit M2), rollback == Qwen4Kernels::qsa_score bitwise,
+    // NAX determinism.
+    {
+        const QsaData d = make_qsa(QsaCase{24, 3000, 4, 132, 4 * 132, 4, 0, NaxQsaTile::Auto});
+        const Buf a = run_qsa(d, true, NaxQsaTile::Auto), b = run_qsa(d, false, NaxQsaTile::Auto);
+        report(same_bytes(a.as<uint8_t>(), b.as<uint8_t>(), size_t(a.bytes())),
+               "q_head_stride %% 8 != 0 / q 8-byte aligned -> M2 fallback, bitwise == M2 qw4_qsa_score");
+    }
+    {
+        const QsaData d = make_qsa(QsaCase{16, 6000, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto});
+        const Buf a = run_qsa(d, false, NaxQsaTile::Auto);
+        Buf b = make_buf(a.bytes());
+        fill_sentinel(b);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            QsaScoreArgs q{d.bq.view(), d.bpool.view(), b.view(), 16, 6000, 4, 0, kQsaDim, 0};
+            return K().qsa_score(s, q);
+        }));
+        report(same_bytes(a.as<uint8_t>(), b.as<uint8_t>(), size_t(a.bytes())),
+               "m5_qsa off (DYNAMO_NO_QW4_M5_NAX_OPT=1) == Qwen4Kernels::qsa_score (M2) bitwise");
+        const Buf n1 = run_qsa(d, true, NaxQsaTile::Auto), n2 = run_qsa(d, true, NaxQsaTile::Auto);
+        report(same_bytes(n1.as<uint8_t>(), n2.as<uint8_t>(), size_t(n1.bytes())), "NAX qsa_score re-run bitwise identical");
+    }
+}
+
+// =========================================================================================================
+// 7. M5 MoE: per-tile gather (Path-A dead-write elimination) — bit-identical to the M4 rollback path
+// =========================================================================================================
+// Params of a direct gather dispatch (stage benchmark), as Qwen4NaxKernels::moe fills them.
+Qw4NaxMoeParams gather_params(const NaxMoeWorkspaceLayout& L, uint32_t T, uint32_t k, uint32_t E, uint32_t D,
+                              uint32_t I) {
+    Qw4NaxMoeParams p{};
+    p.tokens = T;
+    p.top_k = k;
+    p.n_experts = E;
+    p.d_model = D;
+    p.d_ff = I;
+    p.x_stride = D;
+    p.n_assign = L.n_assign;
+    p.max_tiles = L.max_tiles;
+    return p;
+}
+
+template <typename T> const T* ws_at(const Buf& ws, uint64_t off) { return reinterpret_cast<const T*>(ws.as<uint8_t>() + off); }
+
+struct MoeOptRun {
+    std::vector<uint16_t> out;
+    Buf ws;
+    uint32_t st[4] = {0, 0, 0, 0};
+};
+
+MoeOptRun run_moe_with(const Qwen4NaxOpts& o, const MoeW& m, const Buf& bx, const Buf& bi, const Buf& bw, uint32_t T,
+                       uint32_t k, NaxMoePath path, const Buf* sh, const Buf* gate) {
+    MoeOptRun r;
+    N().set_opts(o);
+    r.ws = make_buf(nax_moe_workspace_bytes(T, k, m.E, m.D, m.I));
+    fill_sentinel(r.ws);
+    Buf out = make_buf(size_t(T) * m.D * 2), st = make_buf(16);
+    fill_sentinel(out);
+    const Status s0 = run_frame([&](MetalCommandStream& s) {
+        return nax_moe_encode(s, m, bx.view(), bi.view(), bw.view(), out.view(), r.ws.view(), st.view(), T, k, path,
+                              sh != nullptr ? sh->view() : BufferView{}, gate != nullptr ? gate->view() : BufferView{});
+    });
+    if (!s0.ok()) report(false, "nax moe: %s", s0.message.c_str());
+    r.out = download<uint16_t>(out, size_t(T) * m.D);
+    std::memcpy(r.st, st.as<uint32_t>(), 16);
+    return r;
+}
+
+// M5 per-tile gather vs the M4 rollback (fresh NaN-sentinel workspaces): output, path counters, x_amax / xs_half /
+// h / y bitwise; the BF16 activation copy must be written (== M4) exactly for Path B tiles and left untouched for
+// Path A tiles.
+void moe_m5_vs_m4(const char* tag, const MoeW& m, const std::vector<uint16_t>& x, const std::vector<int>& ids,
+                  const std::vector<uint16_t>& wts, uint32_t T, uint32_t k, NaxMoePath path, bool with_shared) {
+    const uint32_t D = m.D, I = m.I;
+    Buf bx = make_buf_from(x), bi = make_buf_from(ids), bw = make_buf_from(wts);
+    auto sh = rand_bf16(size_t(T) * D, -1.0f, 1.0f);
+    auto gate = rand_bf16(T, -3.0f, 3.0f);
+    Buf bsh = make_buf_from(sh), bg = make_buf_from(gate);
+    const Buf* psh = with_shared ? &bsh : nullptr;
+    const Buf* pg = with_shared ? &bg : nullptr;
+    const NaxMoeWorkspaceLayout L = nax_moe_workspace_layout(T, k, m.E, D, I);
+    const MoeOptRun ref = run_moe_with(make_opts(false, true), m, bx, bi, bw, T, k, path, psh, pg);
+    // Path B tiles from the M4 run's tile map and per-row amax (same predicate as qw4_moe_path_a).
+    std::vector<uint8_t> row_b(L.n_assign, 0);
+    uint32_t b_tiles = 0;
+    {
+        const uint32_t nt = ws_at<uint32_t>(ref.ws, L.n_tiles)[0];
+        for (uint32_t t = 0; t < nt; ++t) {
+            const uint32_t e = ws_at<uint32_t>(ref.ws, L.tile_expert)[t], mt = ws_at<uint32_t>(ref.ws, L.tile_mt)[t];
+            const uint32_t r0 = ws_at<uint32_t>(ref.ws, L.offsets)[e] + mt * 64;
+            const uint32_t nr = std::min<uint32_t>(64, ws_at<uint32_t>(ref.ws, L.counts)[e] - mt * 64);
+            bool b = path == NaxMoePath::ForceB;
+            if (path == NaxMoePath::Auto)
+                for (uint32_t i = 0; i < nr; ++i) b = b || ws_at<uint32_t>(ref.ws, L.x_amax)[r0 + i] > QW4_NAX_FP16_MAX_BITS;
+            b_tiles += b;
+            for (uint32_t i = 0; i < nr; ++i) row_b[r0 + i] = b;
+        }
+    }
+    {
+        const MoeOptRun r = run_moe_with(make_opts(true, true), m, bx, bi, bw, T, k, path, psh, pg);
+        const size_t na = L.n_assign;
+        auto region_eq = [&](uint64_t off, size_t bytes) {
+            return same_bytes(r.ws.as<uint8_t>() + off, ref.ws.as<uint8_t>() + off, bytes);
+        };
+        const bool out_eq = same_bytes(r.out.data(), ref.out.data(), r.out.size() * 2);
+        const bool st_eq = std::memcmp(r.st, ref.st, 16) == 0;
+        const bool act_eq = region_eq(L.x_amax, na * 4) && region_eq(L.xs_half, na * D * 2) &&
+                            region_eq(L.h_amax, na * 4) && region_eq(L.h_bf16, na * I * 2) &&
+                            region_eq(L.h_half, na * I * 2) && region_eq(L.y_sorted, na * D * 2);
+        size_t bf_bad = 0, bf_written = 0;
+        for (size_t s = 0; s < na; ++s) {
+            const uint8_t* g = r.ws.as<uint8_t>() + L.xs_bf16 + s * D * 2;
+            const uint8_t* w = ref.ws.as<uint8_t>() + L.xs_bf16 + s * D * 2;
+            const bool untouched = count_sentinel_u16(reinterpret_cast<const uint16_t*>(g), D) == D;
+            bf_written += !untouched;
+            if (row_b[s]) {
+                bf_bad += !same_bytes(g, w, size_t(D) * 2);
+            } else {
+                bf_bad += !untouched;
+            }
+        }
+        report(out_eq && st_eq && act_eq && bf_bad == 0,
+               "%s T=%u path=%u M5 gather_tile vs M4 gather: out %s, stats %s (A/B %u/%u %u/%u), x_amax/xs_half/h/y "
+               "%s, xs_bf16 rows written %zu/%zu (%u Path B tiles), mismatching rows %zu",
+               tag, T, unsigned(path), out_eq ? "==" : "DIFF", st_eq ? "==" : "DIFF", r.st[0], r.st[1], r.st[2],
+               r.st[3], act_eq ? "==" : "DIFF", bf_written, na, b_tiles, bf_bad);
+    }
+}
+
+void test_m5_moe() {
+    std::printf("\n== M5 MoE: per-tile gather (Path-A dead-write elimination) vs M4 per-row gather ==\n");
+    OptsGuard guard;
+    // Full MoE pipeline bitwise == M4 for all paths, Path B probes, multi-tile experts (T = 200, 300 hot experts).
+    const uint32_t E = 16, D = 512, I = 256, k = 8;
+    const int zcol = 5;
+    MoeW m = make_moe_w(E, D, I, zcol);
+    {
+        // Degenerate routing: every token -> experts 0..7 (300 rows = 5 M tiles each, ragged last tile), one
+        // Path B probe row in the middle tile of every hot expert.
+        const uint32_t T = 300;
+        auto x = rand_bf16(size_t(T) * D, -1.0f, 1.0f);
+        std::vector<int> ids(size_t(T) * k);
+        std::vector<uint16_t> wts(size_t(T) * k);
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t s = 0; s < k; ++s) {
+                ids[size_t(t) * k + s] = int(7 - s);
+                wts[size_t(t) * k + s] = f2bf(urand(0.02f, 0.4f));
+            }
+        moe_m5_vs_m4("hot-experts", m, x, ids, wts, T, k, NaxMoePath::Auto, true);
+        x[size_t(150) * D + zcol] = f2bf(1e20f);
+        moe_m5_vs_m4("hot-experts probe 1e20 @ t=150", m, x, ids, wts, T, k, NaxMoePath::Auto, true);
+    }
+    for (uint32_t T : {1u, 37u, 200u}) {
+        auto x = rand_bf16(size_t(T) * D, -1.0f, 1.0f);
+        std::vector<int> ids;
+        std::vector<uint16_t> wts;
+        make_routing(T, k, E, ids, wts);
+        for (NaxMoePath p : {NaxMoePath::Auto, NaxMoePath::ForceA, NaxMoePath::ForceB})
+            moe_m5_vs_m4("routed+shared", m, x, ids, wts, T, k, p, true);
+    }
+    for (uint32_t T : {24u, 200u}) {
+        auto x = rand_bf16(size_t(T) * D, -1.0f, 1.0f);
+        std::vector<int> ids;
+        std::vector<uint16_t> wts;
+        make_routing(T, k, E, ids, wts);
+        const struct {
+            const char* name;
+            uint16_t bits;
+        } probes[] = {{"probe 65280 (Path A)", f2bf(65280.0f)}, {"probe 65504 (-> 65536, Path B)", f2bf(65504.0f)},
+                      {"probe -1e20 (Path B)", f2bf(-1e20f)},   {"probe +Inf (Path B)", 0x7F80u},
+                      {"probe NaN (Path B)", 0x7FC0u}};
+        for (const auto& pr : probes) {
+            std::vector<uint16_t> xp = x;
+            xp[size_t(3) * D + zcol] = pr.bits;
+            moe_m5_vs_m4(pr.name, m, xp, ids, wts, T, k, NaxMoePath::Auto, false);
+        }
+    }
+}
+
+// =========================================================================================================
+// 8. M5 paired ABBA benchmarks (on demand: `test_qwen4_nax m5bench`)
+// =========================================================================================================
+MoeW make_moe_w_fast(uint32_t E, uint32_t D, uint32_t I) {
+    MoeW m;
+    m.E = E;
+    m.D = D;
+    m.I = I;
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    auto codes = [&](size_t n) {
+        Buf b = make_buf(n);
+        uint8_t* v = b.as<uint8_t>();
+        for (size_t i = 0; i < n; i += 8) {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            for (size_t j = 0; j < 8 && i + j < n; ++j) {
+                const uint8_t c = uint8_t(st >> (8 * j));
+                v[i + j] = uint8_t((c & 0x87u) | (((c >> 3) & 7u) << 3)); // exponent <= 7: never NaN
+            }
+        }
+        return b;
+    };
+    auto scales = [&](size_t n) {
+        std::vector<float> v(n);
+        for (auto& s : v) s = std::ldexp(urand(0.5f, 1.0f), irand(-7, -5));
+        return make_buf_from(v);
+    };
+    m.b_wg = codes(size_t(E) * I * D);
+    m.b_wu = codes(size_t(E) * I * D);
+    m.b_wd = codes(size_t(E) * D * I);
+    m.b_sg = scales(size_t(E) * (I / 128) * (D / 128));
+    m.b_su = scales(size_t(E) * (I / 128) * (D / 128));
+    m.b_sd = scales(size_t(E) * (D / 128) * (I / 128));
+    return m;
+}
+
+void print_abba(const char* name, const char* an, const char* bn, const AbbaResult& r) {
+    std::printf("  %-52s %s %9.1f us | %s %9.1f us | %s/%s median %.4fx [min %.4f, max %.4f] %s\n", name, an, r.a_us,
+                bn, r.b_us, bn, an, r.speedup, r.r_min, r.r_max,
+                r.r_min > 1.0 ? "CLEAN WIN" : (r.r_max < 1.0 ? "CLEAN LOSS" : "range crosses 1.0"));
+}
+
+void test_m5_bench() {
+    std::printf("\n== M5 paired ABBA benchmarks (within-process, cycle 0 dropped; ratio = B / A, > 1 => A faster) ==\n");
+    OptsGuard guard;
+    const Qwen4NaxOpts m5 = make_opts(true, true), m4 = make_opts(false, false);
+
+    // QSA indexer scoring: NAX vs M2 qw4_qsa_score.
+    for (uint32_t rows : {64u, 1024u}) {
+        const uint32_t ng = 8192, pos0 = 4 * ng - rows;
+        const QsaData d = make_qsa(QsaCase{rows, pos0, 4, kQsaDim, 4 * kQsaDim, 0, 0, NaxQsaTile::Auto});
+        Buf sa = make_buf(size_t(rows) * ng * 4), sb = make_buf(size_t(rows) * ng * 4);
+        auto enc = [&](bool nax, const Buf& sc) {
+            return [&, nax, psc = &sc](MetalCommandStream& s) {
+                N().set_opts(make_opts(true, nax));
+                NaxQsaScoreArgs a{};
+                a.q = d.bq.view(); a.pool = d.bpool.view(); a.scores = psc->view();
+                a.rows = rows; a.pos0 = pos0; a.n_heads = 4; a.q_head_stride = kQsaDim;
+                return N().qsa_score(s, a);
+            };
+        };
+        auto ea = enc(true, sa);
+        auto eb = enc(false, sb);
+        const AbbaResult r = abba(ea, eb, 12, rows == 64 ? 20 : 4);
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "QSA score rows=%u ng=%u (A = NAX, B = M2 qw4_qsa_score)", rows, ng);
+        print_abba(nm, "NAX", "M2", r);
+        report(std::isfinite(r.a_us) && r.a_us > 0, "bench %s ran", nm);
+    }
+
+    // MoE: E = 256, top-8, D = 2048, I = 512.
+    const uint32_t E = 256, D = 2048, I = 512, k = 8;
+    std::printf("  generating E=%u FP8 expert weights (%.0f MiB)...\n", E, 3.0 * E * I * D / 1048576.0);
+    MoeW m = make_moe_w_fast(E, D, I);
+    for (uint32_t T : {1024u, 2048u}) {
+        std::vector<int> ids(size_t(T) * k);
+        std::vector<uint16_t> wts(size_t(T) * k);
+        std::vector<int> pool(E);
+        for (uint32_t t = 0; t < T; ++t) {
+            std::iota(pool.begin(), pool.end(), 0);
+            for (uint32_t s = 0; s < k; ++s) {
+                std::swap(pool[s], pool[s + uint32_t(irand(0, int(E - s) - 1))]);
+                ids[size_t(t) * k + s] = pool[s];
+                wts[size_t(t) * k + s] = f2bf(urand(0.02f, 0.3f));
+            }
+        }
+        Buf bx = make_buf_from(rand_bf16(size_t(T) * D, -1.0f, 1.0f)), bi = make_buf_from(ids), bw = make_buf_from(wts);
+        Buf ws = make_buf(nax_moe_workspace_bytes(T, k, E, D, I));
+        Buf o1 = make_buf(size_t(T) * D * 2), o2 = make_buf(size_t(T) * D * 2);
+        auto enc = [&](const Qwen4NaxOpts o, const Buf& out) {
+            return [&, o, pout = &out](MetalCommandStream& s) {
+                N().set_opts(o);
+                return nax_moe_encode(s, m, bx.view(), bi.view(), bw.view(), pout->view(), ws.view(), {}, T, k,
+                                      NaxMoePath::Auto);
+            };
+        };
+        char nm[128];
+        {
+            auto ea = enc(m5, o1);
+            auto eb = enc(m4, o2);
+            const AbbaResult r = abba(ea, eb, 10, 2);
+            std::snprintf(nm, sizeof nm, "NAX MoE T=%u E=%u top-%u D=%u I=%u: M5 gather vs M4", T, E, k, D, I);
+            print_abba(nm, "M5", "M4", r);
+            report(std::isfinite(r.a_us) && r.a_us > 0, "bench %s ran", nm);
+        }
+        report(same_bytes(o1.as<uint8_t>(), o2.as<uint8_t>(), size_t(T) * D * 2),
+               "T=%u: benchmark outputs M5 == M4 bitwise", T);
+
+        // Stage breakdown (informational): the gather alone on a bucketed workspace (from the runs above).
+        const NaxMoeWorkspaceLayout L = nax_moe_workspace_layout(T, k, E, D, I);
+        const Qw4NaxMoeParams p = gather_params(L, T, k, E, D, I);
+        const BufferView xb = ws.at(L.xs_bf16, uint64_t(L.rows_pad) * D * 2), xh = ws.at(L.xs_half, uint64_t(L.rows_pad) * D * 2);
+        const BufferView xam = ws.at(L.x_amax, uint64_t(L.rows_pad) * 4), so = ws.at(L.sorted, uint64_t(L.n_assign) * 4);
+        const BufferView off = ws.at(L.offsets, uint64_t(E + 1) * 4), cnt = ws.at(L.counts, uint64_t(E) * 4);
+        const BufferView te = ws.at(L.tile_expert, uint64_t(L.max_tiles) * 4), tm = ws.at(L.tile_mt, uint64_t(L.max_tiles) * 4);
+        const BufferView nt = ws.at(L.n_tiles, 16);
+        auto ga = [&](MetalCommandStream& s) {
+            const std::array<BufferView, 10> b = {bx.view(), so, xb, xh, xam, off, cnt, te, tm, nt};
+            s.dispatch_threadgroups(N().pipeline(NaxKernel::MoeGatherTile), L.max_tiles, 1, 1, 256, 1, 1, b.data(), 10, &p,
+                                    sizeof p, 0);
+            return Status::Ok();
+        };
+        auto gb = [&](MetalCommandStream& s) {
+            const std::array<BufferView, 5> b = {bx.view(), so, xb, xh, xam};
+            s.dispatch_threadgroups(N().pipeline(NaxKernel::MoeGather), L.n_assign, 1, 1, 64, 1, 1, b.data(), 5, &p,
+                                    sizeof p, 0);
+            return Status::Ok();
+        };
+        const AbbaResult rg = abba(ga, gb, 10, 10);
+        std::snprintf(nm, sizeof nm, "  stage gather T=%u (per-tile half-only vs per-row bf16+half)", T);
+        print_abba(nm, "M5", "M4", rg);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1606,7 +2169,11 @@ int main(int argc, char** argv) {
                         gpu.dev->caps().name.c_str());
             return 77;
         }
-        st = load_qwen4_metallib(*gpu.dev, EngineConfig{}, &gpu.metallib);
+        EngineConfig lib_cfg{};
+        for (int i = 1; i < argc; ++i) {
+            if (is_metallib_arg(argv[i])) lib_cfg.metallib_path = argv[i];
+        }
+        st = load_qwen4_metallib(*gpu.dev, lib_cfg, &gpu.metallib);
         if (!st.ok()) {
             std::fprintf(stderr, "FAIL: %s\n", st.message.c_str());
             return 1;
@@ -1633,24 +2200,48 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--bench") == 0) {
                 g_bench_full = true;
-            } else {
+            } else if (!is_metallib_arg(argv[i])) {
                 only = argv[i];
             }
         }
+        {
+            const bool env_off = env_set("DYNAMO_NO_QW4_M5_NAX_OPT");
+            const Qwen4NaxOpts& o = gpu.nax.opts();
+            std::printf("M5 NAX opts: m5_gather=%d m5_qsa=%d (DYNAMO_NO_QW4_M5_NAX_OPT %s)\n", int(o.m5_gather),
+                        int(o.m5_qsa), env_off ? "set" : "unset");
+            report(o.m5_gather == !env_off && o.m5_qsa == !env_off,
+                   "Qwen4NaxKernels::init parsed DYNAMO_NO_QW4_M5_NAX_OPT (%s -> M5 opts %s)",
+                   env_off ? "set" : "unset", env_off ? "off (M4 / M2 rollback)" : "on");
+        }
+        // `on_demand` tests only run when named explicitly (multi-GiB E = 256 benchmark shapes).
         struct T {
             const char* name;
             void (*fn)();
+            bool on_demand;
         };
         const T tests[] = {
-            {"dense", test_dense}, {"moe", test_moe},       {"gdn", test_gdn},
-            {"attn", test_attention}, {"ulong", test_attention_ulong}, {"bench", test_bench},
+            {"dense", test_dense, false},          {"moe", test_moe, false},
+            {"m5moe", test_m5_moe, false},         {"qsa", test_qsa, false},
+            {"gdn", test_gdn, false},              {"attn", test_attention, false},
+            {"ulong", test_attention_ulong, false}, {"bench", test_bench, false},
+            {"m5bench", test_m5_bench, true},
         };
+        int ran = 0;
         for (const T& t : tests) {
-            if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
+            if (only != nullptr ? std::strcmp(only, t.name) != 0 : t.on_demand) continue;
             t.fn();
+            ++ran;
+        }
+        if (ran == 0) {
+            report(false, "no test matched '%s'", only != nullptr ? only : "");
         }
 
         std::printf("\n=== G0 summary: %d checks, %d failures, %d skipped ===\n", g_checks, g_failures, g_skips);
+        if (g_checks <= 1) {
+            std::printf("FAILED (no checks ran)\n");
+            g_gpu = nullptr;
+            return 1;
+        }
         std::printf("%s\n", g_failures == 0 ? "ALL PASS" : "FAILED");
         g_gpu = nullptr;
         return g_failures == 0 ? 0 : 1;
