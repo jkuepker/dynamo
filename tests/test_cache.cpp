@@ -14,6 +14,7 @@
 #include "../src/cache/cache_internal.hpp"
 #include "../src/cache/kv_pool_views.hpp"
 #include "../src/cache/scheduler.hpp"
+#include "../src/cache/suffix_automaton.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2314,6 +2315,149 @@ void test_kv_cache_proptest() {
                 kNumTraces, static_cast<unsigned long long>(total_steps));
 }
 
+// ============================================================================
+// Test 13: Tier-0 SuffixAutomaton cascade property test
+//          (last_match_len / propose / record_outcome hysteresis / stop ids / reset)
+// ============================================================================
+void test_suffix_automaton_cascade() {
+    constexpr uint32_t kTraces = 64, kSteps = 400, kMinN = 6, kConf = 24, kMaxCopy = 7, kCool = 16;
+    constexpr int32_t  kStopA = 248046, kStopB = 248044;
+    std::printf("[TEST 13] Running %u SuffixAutomaton cascade property traces (%u steps each)...\n", kTraces, kSteps);
+
+    // Deterministic anchors.
+    {
+        auto sam = create_suffix_automaton(kMinN, kConf, kMaxCopy, kCool, {kStopA, kStopB});
+        int32_t buf[16] = {};
+        TEST_ASSERT(sam->last_match_len() == 0, "empty automaton: no match");
+        std::vector<int32_t> h;
+        for (int32_t i = 0; i < 40; ++i) h.push_back(100 + i);
+        for (int32_t i = 0; i < 30; ++i) h.push_back(100 + i); // 30-token repeat
+        sam->ingest(h.data(), h.size());
+        TEST_ASSERT(sam->propose(buf, 7) == 7 && buf[0] == 130, "confident match proposes 7 continuation tokens");
+        TEST_ASSERT(sam->last_match_len() == 30, "last_match_len == exact suffix match length");
+        sam->reset();
+        TEST_ASSERT(sam->last_match_len() == 0 && sam->propose(buf, 7) == 0, "reset clears match");
+
+        // Stop id directly after the match => nothing proposed, match length reported as 0.
+        std::vector<int32_t> s = {1, 2, 3, 4, 5, 6, kStopA, 9, 1, 2, 3, 4, 5, 6};
+        sam->ingest(s.data(), s.size());
+        TEST_ASSERT(sam->propose(buf, 7) == 0 && sam->last_match_len() == 0, "stop id right after match");
+
+        // Two consecutive full rejects park a short match; last_match_len follows.
+        sam->reset();
+        std::vector<int32_t> m = {1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6};
+        sam->ingest(m.data(), m.size());
+        TEST_ASSERT(sam->last_match_len() == 6, "short match active");
+        sam->record_outcome(3, 0);
+        TEST_ASSERT(sam->last_match_len() == 6, "single reject keeps match");
+        sam->record_outcome(3, 0);
+        TEST_ASSERT(sam->last_match_len() == 0 && sam->propose(buf, 7) == 0, "cooldown parks drafter");
+        sam->record_outcome(3, 2);
+        TEST_ASSERT(sam->last_match_len() == 6, "accept clears hysteresis");
+    }
+
+    proptest::SplitMix64 rng(0x5AFF1C5A70CADE13ULL);
+    for (uint32_t trace = 0; trace < kTraces; ++trace) {
+        const uint32_t alphabet = rng.range(2, 12);
+        auto sam = create_suffix_automaton(kMinN, kConf, kMaxCopy, kCool, {kStopA, kStopB});
+        std::vector<int32_t> hist;
+        auto gen = [&]() -> int32_t {
+            const uint32_t r = rng.uniform(100);
+            if (r < 3) return rng.uniform(2) ? kStopA : kStopB;
+            if (r < 55 && hist.size() > 40) { // copy a recent token to create long matches
+                const size_t back = rng.uniform(static_cast<uint32_t>(std::min<size_t>(hist.size() - 1, 30)));
+                return hist[hist.size() - 1 - back];
+            }
+            return static_cast<int32_t>(rng.uniform(alphabet));
+        };
+        // Reference model of the hysteresis state machine.
+        uint32_t rejects = 0, cool = 0, bonus = 0;
+        for (uint32_t step = 0; step < kSteps; ++step) {
+            const uint32_t op = rng.uniform(100);
+            if (op < 50) {
+                const uint32_t cnt = rng.range(1, 5);
+                std::vector<int32_t> chunk;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    chunk.push_back(gen());
+                    hist.push_back(chunk.back());
+                }
+                sam->ingest(chunk.data(), chunk.size());
+            } else if (op < 90) {
+                int32_t buf[16];
+                std::fill(std::begin(buf), std::end(buf), -12345);
+                const uint32_t max_k = rng.range(0, 8);
+                const uint32_t n  = sam->propose(buf, max_k);
+                const size_t   lm = sam->last_match_len();
+                TEST_ASSERT(n <= max_k && n <= kMaxCopy, "propose within max_k / max_copy_k");
+                TEST_ASSERT(sam->propose(buf, max_k) == n, "propose is const / idempotent");
+                TEST_ASSERT(sam->last_match_len() == lm, "last_match_len stable across propose");
+                // Brute-force longest earlier suffix match length.
+                size_t best = 0;
+                std::vector<size_t> match_len_at(hist.size(), 0);
+                for (size_t e = 0; e + 1 < hist.size(); ++e) {
+                    size_t l = 0;
+                    while (l <= e && hist[e - l] == hist[hist.size() - 1 - l]) ++l;
+                    match_len_at[e] = l;
+                    best = std::max(best, l);
+                }
+                // The drafter may pick any earlier occurrence of the longest suffix (tie-break is
+                // implementation-defined): some maximal occurrence must continue with the draft.
+                bool draft_ok = (n == 0);
+                for (size_t e = 0; e + 1 < hist.size() && !draft_ok; ++e) {
+                    if (best == 0 || match_len_at[e] != best || e + n >= hist.size()) continue;
+                    draft_ok = std::equal(buf, buf + n, hist.begin() + static_cast<std::ptrdiff_t>(e + 1));
+                }
+                TEST_ASSERT(draft_ok, "draft equals continuation of a longest earlier match");
+                for (uint32_t i = 0; i < n; ++i) {
+                    TEST_ASSERT(buf[i] != kStopA && buf[i] != kStopB, "never propose a stop id");
+                }
+                if (n > 0) TEST_ASSERT(lm > 0, "n > 0 requires last_match_len > 0");
+                if (lm > 0) {
+                    TEST_ASSERT(lm == best, "last_match_len == brute-force longest suffix match");
+                    TEST_ASSERT(lm >= kMinN + bonus, "active match respects raised minimum");
+                    TEST_ASSERT(!(cool > 0 && lm < kConf), "no short match active during cooldown");
+                }
+                if (best < kMinN) TEST_ASSERT(n == 0 && lm == 0, "match below min_ngram never proposes");
+                if (cool > 0 && best < kConf) TEST_ASSERT(n == 0 && lm == 0, "cooldown parks short matches");
+            } else if (op < 97) {
+                const uint32_t proposed = rng.uniform(3) == 0 ? 0u : rng.range(1, 7);
+                const uint32_t accepted = (proposed == 0 || rng.uniform(2)) ? 0u : rng.range(1, proposed);
+                sam->record_outcome(proposed, accepted);
+                if (proposed == 0) {
+                    if (cool > 0) --cool;
+                } else if (accepted == 0) {
+                    if (++rejects >= 2) {
+                        cool  = kCool;
+                        bonus = std::min<uint32_t>(bonus + 2u, 6u);
+                    }
+                } else {
+                    rejects = 0;
+                    cool    = 0;
+                    bonus   = 0;
+                }
+            } else if (rng.uniform(3) == 0) {
+                sam->reset();
+                hist.clear();
+                rejects = cool = bonus = 0;
+                int32_t buf[8];
+                TEST_ASSERT(sam->last_match_len() == 0 && sam->propose(buf, 7) == 0, "reset invariance");
+            }
+        }
+        // Reset invariance: a reused slot behaves exactly like a fresh one.
+        sam->reset();
+        auto fresh = create_suffix_automaton(kMinN, kConf, kMaxCopy, kCool, {kStopA, kStopB});
+        std::vector<int32_t> probe;
+        for (int i = 0; i < 80; ++i) probe.push_back(static_cast<int32_t>(rng.uniform(4)));
+        sam->ingest(probe.data(), probe.size());
+        fresh->ingest(probe.data(), probe.size());
+        int32_t b1[8], b2[8];
+        const uint32_t n1 = sam->propose(b1, 7), n2 = fresh->propose(b2, 7);
+        TEST_ASSERT(n1 == n2 && std::equal(b1, b1 + n1, b2) && sam->last_match_len() == fresh->last_match_len(),
+                    "reused slot == fresh slot after reset()");
+    }
+    std::printf("  -> PASS (%u traces)\n", kTraces);
+}
+
 } // namespace
 
 int main() {
@@ -2337,7 +2481,8 @@ int main() {
     test_snapshot_slab_pool();
     test_in_radix_partial_page_cow();
     test_kv_cache_proptest();
+    test_suffix_automaton_cascade();
 
-    std::printf("=== ALL 12 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 13 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }

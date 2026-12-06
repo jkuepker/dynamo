@@ -58,42 +58,33 @@ public:
     }
 
     uint32_t propose(int32_t* out_draft_ids, uint32_t max_k) const override {
-        if (!out_draft_ids || max_k == 0 || tokens_.empty()) return 0;
-
-        const State& st = states_[static_cast<size_t>(last_)];
-        const uint32_t mlen = st.match_len;
-        const int64_t  mend = st.match_end;
-        if (mend < 0) return 0;
-
-        if (cooldown_remaining_ > 0 && mlen < confident_match_) {
-            return 0;
-        }
-        const uint32_t req_min = min_ngram_ + hysteresis_bonus_;
-        if (mlen < req_min) {
-            return 0;
-        }
-
-        const size_t start = static_cast<size_t>(mend) + 1;
-        if (start >= tokens_.size()) {
-            return 0;
-        }
-
-        uint32_t limit = std::min({max_k, max_copy_k_,
-                                   static_cast<uint32_t>(tokens_.size() - start)});
-        if (mlen < confident_match_) {
-            limit = std::min(limit, std::max<uint32_t>(4u, mlen));
-        }
+        if (!out_draft_ids || max_k == 0) return 0;
+        uint32_t mlen = 0;
+        size_t   start = 0;
+        uint32_t limit = 0;
+        if (!plan(max_k, &mlen, &start, &limit)) return 0;
 
         uint32_t emitted = 0;
         for (uint32_t i = 0; i < limit; ++i) {
             const int32_t tok = tokens_[start + i];
             // Always truncate strictly before a family stop / EOS token.
-            if (std::find(stop_token_ids_.begin(), stop_token_ids_.end(), tok) != stop_token_ids_.end()) {
-                break;
-            }
+            if (is_stop(tok)) break;
             out_draft_ids[emitted++] = tok;
         }
         return emitted;
+    }
+
+    // Exact active suffix match length backing the proposal `propose()` would return right now
+    // (spec §2.5: `n_s >= take_min || last_match_len() >= 24`). 0 when there is no match, the
+    // drafter is parked by hysteresis, the match is below the (raised) minimum, there is no
+    // continuation, or the continuation starts at a stop id (nothing would be proposed).
+    // Pure function of state, so reset()/ingest()/record_outcome() need no extra bookkeeping.
+    size_t last_match_len() const noexcept override {
+        uint32_t mlen = 0;
+        size_t   start = 0;
+        uint32_t limit = 0;
+        if (!plan(std::numeric_limits<uint32_t>::max(), &mlen, &start, &limit)) return 0;
+        return is_stop(tokens_[start]) ? 0u : static_cast<size_t>(mlen);
     }
 
     void record_outcome(uint32_t proposed, uint32_t accepted) override {
@@ -118,6 +109,30 @@ public:
     }
 
 private:
+    bool is_stop(int32_t tok) const noexcept {
+        return std::find(stop_token_ids_.begin(), stop_token_ids_.end(), tok) != stop_token_ids_.end();
+    }
+
+    // Shared gating for propose()/last_match_len(). Returns false when nothing may be proposed.
+    bool plan(uint32_t max_k, uint32_t* mlen_out, size_t* start_out, uint32_t* limit_out) const noexcept {
+        if (tokens_.empty()) return false;
+        const State&   st   = states_[static_cast<size_t>(last_)];
+        const uint32_t mlen = st.match_len;
+        const int64_t  mend = st.match_end;
+        if (mend < 0) return false;
+        if (cooldown_remaining_ > 0 && mlen < confident_match_) return false;
+        if (mlen < min_ngram_ + hysteresis_bonus_) return false;
+        const size_t start = static_cast<size_t>(mend) + 1;
+        if (start >= tokens_.size()) return false;
+        uint32_t limit = std::min({max_k, max_copy_k_, static_cast<uint32_t>(tokens_.size() - start)});
+        if (mlen < confident_match_) limit = std::min(limit, std::max<uint32_t>(4u, mlen));
+        if (limit == 0) return false;
+        *mlen_out = mlen;
+        *start_out = start;
+        *limit_out = limit;
+        return true;
+    }
+
     struct State {
         uint32_t len        = 0;
         int32_t  link       = -1;
