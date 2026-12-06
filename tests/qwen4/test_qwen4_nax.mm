@@ -1594,7 +1594,7 @@ void test_bench() {
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::printf("=== dynamo Qwen4 M3.1 NAX prefill G0 suite (tests/qwen4/test_qwen4_nax) ===\n");
-        static Gpu gpu;
+        Gpu gpu;
         g_gpu = &gpu;
         Status st = MetalDevice::create(&gpu.dev);
         if (!st.ok()) {
@@ -1652,8 +1652,7 @@ int main(int argc, char** argv) {
 
         std::printf("\n=== G0 summary: %d checks, %d failures, %d skipped ===\n", g_checks, g_failures, g_skips);
         std::printf("%s\n", g_failures == 0 ? "ALL PASS" : "FAILED");
-        gpu.stream.reset();
-        gpu.dev.reset();
+        g_gpu = nullptr;
         return g_failures == 0 ? 0 : 1;
     }
 }
