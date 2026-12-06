@@ -40,6 +40,10 @@ enum class NaxKernel : uint32_t {
     GdnScan,
     AttnDense,
     AttnSparse,
+    MoeGatherTile,  // M5 per-tile gather (Path-A dead-write elimination)
+    QsaScoreNax64,  // M5 QSA indexer scoring, BM = 64
+    QsaScoreNax32,  // M5 QSA indexer scoring, BM = 32
+    QsaScoreM2,     // M2 qw4_qsa_score (IEEE-strict) — rollback / unaligned fallback of qsa_score()
     Count
 };
 
@@ -58,6 +62,20 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_gdn_prefill_nax_scan",
     "qw4_attn_prefill_nax_dense",
     "qw4_attn_prefill_nax_sparse",
+    "qw4_fp8b128_moe_prefill_nax_gather_tile",
+    "qw4_qsa_score_nax",
+    "qw4_qsa_score_nax_bm32",
+    "qw4_qsa_score",
+};
+
+// M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
+//   m5_gather : per-tile MoE gather, BF16 copy only for Path B tiles   (off: M4 per-row BF16 + half gather)
+//   m5_qsa    : qsa_score() on the NAX (qw4_qsa_score_nax*)            (off: M2 qw4_qsa_score)
+// MoE GEMM inputs / outputs are bit-identical either way; QSA scores differ only in FP32 dot order.
+// (Not adopted: an O(n_assign) chunked-histogram bucketing — stage win, end-to-end paired range crossed 1.0.)
+struct Qwen4NaxOpts {
+    bool m5_gather = true;
+    bool m5_qsa    = true;
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -101,6 +119,16 @@ enum class NaxMoePath : uint32_t { Auto = 0, ForceA = 1, ForceB = 2 };
 
 uint64_t nax_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model,
                                  uint32_t d_ff);
+
+// Byte offsets of every MoE workspace region (256-byte aligned; used by moe() and by the G0 M5-vs-M4 tests).
+struct NaxMoeWorkspaceLayout {
+    uint64_t offsets, counts, tile_expert, tile_mt, n_tiles, sorted, inv, x_amax, h_amax;
+    uint64_t xs_bf16, xs_half, h_bf16, h_half, y_sorted, total;
+    uint32_t n_assign, rows_pad, max_tiles;
+};
+
+NaxMoeWorkspaceLayout nax_moe_workspace_layout(uint32_t tokens, uint32_t top_k, uint32_t n_experts,
+                                               uint32_t d_model, uint32_t d_ff);
 
 struct NaxMoeArgs {
     BufferView       x;             // BF16 [tokens, x_stride]
@@ -149,6 +177,29 @@ struct NaxGdnArgs {
 };
 
 // ---------------------------------------------------------------------------------------------------------
+// QSA indexer scoring (prefill), contract §6 — same contract as Qwen4Kernels::qsa_score:
+//   scores[r, g] = (sum_h max(0, q[r, h] . pool[g])) / sqrt(128)  for g < cg(pos0 + r) = (pos0 + r + 1) / 4,
+//   -inf for cg(pos0 + r) <= g < n_groups = cg(pos0 + rows - 1). Columns >= n_groups are never written.
+// NAX path: per head one bfloat x bfloat matmul2d [BM x 64] x K = 128 tile (FP32 accumulate), ReLU-sum over heads
+// in FP32, fully masked tiles skip the NAX op. Requires 16-byte aligned q with q_row_stride / q_head_stride % 8
+// == 0 and a 16-byte aligned pool; otherwise (or with m5_qsa off) the M2 qw4_qsa_score kernel runs.
+// ---------------------------------------------------------------------------------------------------------
+enum class NaxQsaTile : uint32_t { Auto = 0, BM32, BM64 };
+
+struct NaxQsaScoreArgs {
+    BufferView q;                      // BF16 [rows, q_row_stride] (heads at q_head_stride)
+    BufferView pool;                   // BF16 [>= n_groups, 128]
+    BufferView scores;                 // F32 [rows, score_stride]
+    uint32_t   rows          = 1;
+    uint32_t   pos0          = 0;
+    uint32_t   n_heads       = 4;
+    uint32_t   q_row_stride  = 0;      // 0 => n_heads * q_head_stride
+    uint32_t   q_head_stride = 128;
+    uint32_t   score_stride  = 0;      // 0 => n_groups
+    NaxQsaTile tile          = NaxQsaTile::Auto;  // Auto: BM = 32 for rows <= 32, else 64
+};
+
+// ---------------------------------------------------------------------------------------------------------
 // Pipeline cache + dispatchers
 // ---------------------------------------------------------------------------------------------------------
 class Qwen4NaxKernels final {
@@ -156,6 +207,13 @@ public:
     Status init(MetalDevice& dev);
     bool   ready() const noexcept { return ready_; }
     const MetalPipeline& pipeline(NaxKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
+
+    // Runtime switches (initialised from DYNAMO_NO_QW4_M5_NAX_OPT in init(); setter for in-process A/B tests).
+    const Qwen4NaxOpts& opts() const noexcept { return opts_; }
+    void set_opts(const Qwen4NaxOpts& o) noexcept { opts_ = o; }
+
+    // QSA indexer scoring for prefill rows (see NaxQsaScoreArgs).
+    Status qsa_score(MetalCommandStream& s, const NaxQsaScoreArgs& a) const;
 
     // Dense BF16 prefill GEMM (+ residual / fused HcWrite epilogues).
     Status dense_gemm(MetalCommandStream& s, const NaxDenseGemmArgs& a) const;
@@ -175,6 +233,7 @@ public:
 
 private:
     std::array<MetalPipeline, static_cast<size_t>(NaxKernel::Count)> pipes_{};
+    Qwen4NaxOpts opts_{};
     bool ready_ = false;
 };
 
