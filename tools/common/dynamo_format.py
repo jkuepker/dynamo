@@ -430,10 +430,14 @@ class TensorInput:
 
 
 def _layout_slab(items: list[tuple[int, TensorInput]], descs: dict[int, DynamoTensorDesc]) -> tuple[int, list[tuple[int, bytes]]]:
-    """128 B-align each tensor (+ aux) within one slab. Returns (cursor, [(offset, blob)])."""
+    """128 B-align each tensor (+ aux), with a 16 KiB break before the first MTP tensor. Returns (cursor, [(offset, blob)])."""
     cursor = 0
     blobs: list[tuple[int, bytes]] = []
+    in_mtp = False
     for idx, t in items:
+        if (t.tensor_flags & TensorFlags.MTP_MODULE) and not in_mtp:
+            cursor = align_up(cursor, DYNAMO_PAGE_ALIGN)
+            in_mtp = True
         off = align_up(cursor, DYNAMO_TENSOR_ALIGN)
         blobs.append((off, t.data))
         cursor = off + len(t.data)

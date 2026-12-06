@@ -664,8 +664,7 @@ class Qwen4Reference:
         """`score[t, g] = Σ_h ReLU(q_{t,h} · k̂_g) / sqrt(ihd)` in FP32 (no per-head weights)."""
         return F.relu(torch.einsum("thd,gd->thg", qi, khat)).sum(1) / math.sqrt(self.cfg.idx_head_dim)
 
-    def attn_layer(self, x: torch.Tensor, p: str, positions: torch.Tensor, dumps: dict | None,
-                   block_q: int = 512):
+    def _attn_qkv_rope(self, x: torch.Tensor, p: str, positions: torch.Tensor, *, need_khat: bool = True):
         nm, c = self.nm, self.cfg
         T = x.shape[0]
         Hq, Hkv, hd = c.num_heads, c.num_kv_heads, c.head_dim
@@ -677,8 +676,82 @@ class Qwen4Reference:
         k = rms_norm_1pw(k, self.W(p + "k_norm.weight"), nm, c.eps)
         cos, sin = rope_cos_sin(positions, c.rotary_dim, c.rope_theta, nm)
         q, k = apply_rope(q, cos, sin, nm), apply_rope(k, cos, sin, nm)
-        qi, khat = self.indexer_keys(x, p + "indexer.", cos, sin)
-        grp = Hq // Hkv
+        ip = p + "indexer."
+        ih, ihd, r = c.idx_heads, c.idx_head_dim, c.idx_ratio
+        QK = nm.linear(x, self.W(ip + "index_qk_proj.weight"))
+        qi = apply_rope(rms_norm_1pw(QK[:, : ih * ihd].reshape(T, ih, ihd),
+                                     self.W(ip + "q_layernorm.weight"), nm, c.eps), cos, sin, nm)
+        ki = QK[:, ih * ihd:].reshape(T, ihd)
+        khat = None
+        if need_khat:
+            G = T // r
+            if G == 0:
+                khat = torch.zeros(0, ihd, dtype=nm.dtype)
+            else:
+                kbar = nm.rA(ki[: G * r].reshape(G, r, ihd).mean(1))  # mean BEFORE k_layernorm
+                kn = rms_norm_1pw(kbar, self.W(ip + "k_layernorm.weight"), nm, c.eps)
+                first = torch.arange(G) * r  # RoPE at the group's first token
+                khat = apply_rope(kn[:, None, :], cos[first], sin[first], nm)[:, 0, :]
+        return q, gate, k, v, cos, sin, qi, ki, khat
+
+    def _attn_out(self, o: torch.Tensor, gate: torch.Tensor, p: str) -> torch.Tensor:
+        nm, c = self.nm, self.cfg
+        a = nm.rA(o * nm.rA(torch.sigmoid(gate)))
+        return nm.linear(a.reshape(o.shape[0], c.num_heads * c.head_dim), self.W(p + "o_proj.weight"))
+
+    def _attn_row_against_prefix(
+        self, p: str, q_r: torch.Tensor, qi_r: torch.Tensor,
+        k_pre: torch.Tensor, v_pre: torch.Tensor, ki_pre: torch.Tensor,
+        cos_pre: torch.Tensor, sin_pre: torch.Tensor, khat_pre: torch.Tensor,
+        k_new: torch.Tensor, v_new: torch.Tensor, ki_new: torch.Tensor,
+        cos_new: torch.Tensor, sin_new: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-row causal attention (+ sparse QSA when t > dense_t_max) against prefix + new token."""
+        nm, c = self.nm, self.cfg
+        P = k_pre.shape[0]
+        L = P + 1
+        t = P
+        grp = c.num_heads // c.num_kv_heads
+        scale = c.head_dim ** -0.5
+        k_all = torch.cat([k_pre, k_new], dim=0)
+        v_all = torch.cat([v_pre, v_new], dim=0)
+        kx = k_all.repeat_interleave(grp, dim=1)
+        vx = v_all.repeat_interleave(grp, dim=1)
+        s = torch.einsum("thd,uhd->htu", q_r, kx)
+        s = nm.rA(nm.rA(s) * scale) if self.attn == "eager" else s * scale
+        r = c.idx_ratio
+        khat_all = khat_pre
+        if L % r == 0:
+            ki_grp = torch.cat([ki_pre[P - (r - 1):P], ki_new], dim=0) if r > 1 else ki_new
+            kbar = nm.rA(ki_grp.mean(0, keepdim=True))
+            kn = rms_norm_1pw(kbar, self.W(p + "indexer.k_layernorm.weight"), nm, c.eps)
+            if r == 1:
+                c0, s0 = cos_new, sin_new
+            else:
+                g0 = P - (r - 1)
+                c0, s0 = cos_pre[g0:g0 + 1], sin_pre[g0:g0 + 1]
+            khat_new = apply_rope(kn[:, None, :], c0, s0, nm)[:, 0, :]
+            khat_all = torch.cat([khat_pre, khat_new], dim=0)
+        if t > c.dense_t_max:
+            sc = self.indexer_scores(qi_r, khat_all)
+            vis, _ = qsa_select(sc, L, c.idx_budget, r, rows=torch.tensor([t]))
+            s = s.masked_fill(~vis[None], float("-inf"))
+        pr = torch.softmax(s, dim=-1)
+        if self.attn == "eager":
+            pr = nm.rA(pr)
+        return nm.rA(torch.einsum("htu,uhd->thd", pr, vx)), khat_all
+
+    def attn_layer(self, x: torch.Tensor, p: str, positions: torch.Tensor, dumps: dict | None,
+                   block_q: int = 512, kv_cache: dict[str, torch.Tensor] | None = None):
+        nm, c = self.nm, self.cfg
+        T = x.shape[0]
+        Hq, hd = c.num_heads, c.head_dim
+        q, gate, k, v, cos, sin, qi, ki, khat = self._attn_qkv_rope(x, p, positions)
+        assert khat is not None
+        if kv_cache is not None:
+            kv_cache["k"], kv_cache["v"], kv_cache["ki"] = k, v, ki
+            kv_cache["cos"], kv_cache["sin"], kv_cache["khat"] = cos, sin, khat
+        grp = Hq // c.num_kv_heads
         kx = k.repeat_interleave(grp, dim=1)  # query head h -> kv head h // grp
         vx = v.repeat_interleave(grp, dim=1)
         scale = hd ** -0.5
@@ -700,8 +773,7 @@ class Qwen4Reference:
                 keep["scores"].append(sc)
                 keep["selected"].append(selected)
                 keep["visible"].append(vis)
-        a = nm.rA(o * nm.rA(torch.sigmoid(gate)))
-        out = nm.linear(a.reshape(T, Hq * hd), self.W(p + "o_proj.weight"))
+        out = self._attn_out(o, gate, p)
         if dumps is not None:
             for kk, vv in keep.items():
                 dumps[p + "qsa." + kk] = torch.cat(vv, 0)
@@ -785,12 +857,13 @@ class Qwen4Reference:
 
     # -- decoder layer / trunk / MTP ---------------------------------------------------------------------------------------
     def decoder_layer(self, X: torch.Tensor, prefix: str, ltype: str, positions: torch.Tensor,
-                      dumps: dict | None, ids: Sequence[int] | None = None, ple: bool = False) -> torch.Tensor:
+                      dumps: dict | None, ids: Sequence[int] | None = None, ple: bool = False,
+                      kv_cache: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
         if ple:
             X = self.ple(X, ids, dumps)  # type: ignore[arg-type]
         x_in, inj = self.hc_read(X, prefix + "attn_hyper_connection.")
         if ltype in ("full_attention", "indexed_attention"):
-            y = self.attn_layer(x_in, prefix + "self_attn.", positions, dumps)
+            y = self.attn_layer(x_in, prefix + "self_attn.", positions, dumps, kv_cache=kv_cache)
         else:
             y = self.gdn_layer(x_in, prefix + "linear_attn.", dumps)
         X = self.hc_write(X, y, inj)
@@ -823,29 +896,130 @@ class Qwen4Reference:
             return ForwardResult(None, X, dumps or {}, self.w.lm_head_topk(h, topk))
         return ForwardResult(self.w.lm_head_matmul(h), X, dumps or {})
 
+    def _mtp_fuse(self, streams: torch.Tensor, tok_ids: Sequence[int] | np.ndarray) -> torch.Tensor:
+        """Contract §8.3 MTP fusion: global 8192 RMS(1+w) on streams + broadcast embedding norm/proj."""
+        nm, c = self.nm, self.cfg
+        M, hc, D = streams.shape
+        e = nm.t(self.w.rows(LM + "embed_tokens.weight", np.asarray(tok_ids, dtype=np.int64)))
+        ehat = nm.linear(rms_norm_1pw(e, self.W("mtp.pre_fc_norm_embedding.weight"), nm, c.eps),
+                         self.W("mtp.fc_embedding.weight"))
+        n = rms_norm_1pw(streams.reshape(M, hc * D), self.W("mtp.pre_fc_norm_hidden.weight"), nm, c.eps,
+                         group=None).reshape(M, hc, D)
+        return nm.rA(nm.linear(n, self.W("mtp.fc_hidden.weight")) + ehat[:, None, :])
+
+    def _mtp_head(self, Y: torch.Tensor, topk: int | None = None) -> tuple[torch.Tensor | None, tuple[np.ndarray, np.ndarray] | None]:
+        h, _ = self.hc_read(Y, "mtp.hyper_connection_mixer.", inject=False)
+        if topk:
+            return None, self.w.lm_head_topk(h, topk)
+        return self.w.lm_head_matmul(h), None
+
     def mtp_forward(self, streams: torch.Tensor, ids: Sequence[int], positions: Sequence[int] | None = None,
-                    *, collect: bool = False) -> ForwardResult:
-        """⚠ contract §8.3 (SGLang/mlx-serve sourced): draft logits for positions p+2 from `X_last[p]` + `id[p+1]`.
+                    *, collect: bool = False, topk: int | None = None,
+                    kv_cache: dict[str, torch.Tensor] | None = None) -> ForwardResult:
+        """Contract §8.3: draft logits for positions p+2 from `X_last[p]` + `id[p+1]`.
 
         Row r of the result (r = 0..T-2) predicts token `p + 2 = r + 2` and uses MTP position `r + 1`.
         """
-        nm, c = self.nm, self.cfg
+        c = self.cfg
         ids = [int(t) for t in ids]
         T = len(ids)
         _assert(streams.shape[0] == T and T >= 2, "mtp_forward needs the trunk streams of the same >= 2 ids")
+        _assert(len(c.mtp_layer_types) == 1, "expected 1 MTP layer")
         pos = (torch.arange(T) if positions is None else torch.as_tensor(list(positions)))[1:]
         dumps: dict[str, torch.Tensor] | None = {} if collect else None
-        hc, D = c.hc_count, c.hidden_size
-        e = nm.t(self.w.rows(LM + "embed_tokens.weight", np.asarray(ids[1:])))
-        ehat = nm.linear(rms_norm_1pw(e, self.W("mtp.pre_fc_norm_embedding.weight"), nm, c.eps),
-                         self.W("mtp.fc_embedding.weight"))
-        n = rms_norm_1pw(streams[:-1].reshape(T - 1, hc * D), self.W("mtp.pre_fc_norm_hidden.weight"), nm, c.eps,
-                         group=None).reshape(T - 1, hc, D)
-        Y = nm.rA(nm.linear(n, self.W("mtp.fc_hidden.weight")) + ehat[:, None, :])
-        for li, lt in enumerate(c.mtp_layer_types):
-            Y = self.decoder_layer(Y, f"mtp.layers.{li}.", lt, pos, dumps)
-        h, _ = self.hc_read(Y, "mtp.hyper_connection_mixer.", inject=False)
-        return ForwardResult(self.w.lm_head_matmul(h), Y, dumps or {})
+        Y = self._mtp_fuse(streams[:-1], ids[1:])
+        Y = self.decoder_layer(Y, "mtp.layers.0.", c.mtp_layer_types[0], pos, dumps, kv_cache=kv_cache)
+        logits, tk = self._mtp_head(Y, topk=topk)
+        return ForwardResult(logits, Y, dumps or {}, tk)
+
+    def mtp_step2_from_step1(self, res1: ForwardResult, kv1: dict[str, torch.Tensor], draft1_ids: Sequence[int] | np.ndarray,
+                             positions: Sequence[int] | None = None, *, topk: int | None = None) -> ForwardResult:
+        """Chained MTP step 2 over all `M = T - 2` prefix rows `0..T-3`.
+
+        Row r takes Step-1's pre-mixer output `res1.streams[r]` and `draft1_ids[r]` at MTP position
+        `pos1[r] + 1`, attending to Step-1's MTP KV cache `[0..r]` plus its own row.
+        """
+        nm, c = self.nm, self.cfg
+        Y1 = res1.streams
+        M = Y1.shape[0] - 1
+        _assert(M >= 1, "mtp_step2_from_step1 requires T >= 3")
+        d1 = np.asarray(draft1_ids, dtype=np.int64)[:M]
+        pos1 = (torch.arange(Y1.shape[0] + 1)[1:] if positions is None else torch.as_tensor(list(positions))[1:])
+        pos2 = pos1[:M] + 1
+
+        Y2 = self._mtp_fuse(Y1[:M], d1)
+        p = "mtp.layers.0."
+        ap = p + "self_attn."
+        x_in, inj = self.hc_read(Y2, p + "attn_hyper_connection.")
+        q2, gate2, k2, v2, cos2, sin2, qi2, ki2, _ = self._attn_qkv_rope(x_in, ap, pos2, need_khat=False)
+        o2 = torch.empty(M, c.num_heads, c.head_dim, dtype=nm.dtype)
+        k1, v1, ki1 = kv1["k"], kv1["v"], kv1["ki"]
+        cos1, sin1, khat1 = kv1["cos"], kv1["sin"], kv1["khat"]
+        r_ratio = c.idx_ratio
+        for r in range(M):
+            g_pre = (r + 1) // r_ratio
+            o2[r:r + 1], _ = self._attn_row_against_prefix(
+                ap, q2[r:r + 1], qi2[r:r + 1],
+                k1[:r + 1], v1[:r + 1], ki1[:r + 1], cos1[:r + 1], sin1[:r + 1], khat1[:g_pre],
+                k2[r:r + 1], v2[r:r + 1], ki2[r:r + 1], cos2[r:r + 1], sin2[r:r + 1],
+            )
+        Y2 = self.hc_write(Y2, self._attn_out(o2, gate2, ap), inj)
+        mx, minj = self.hc_read(Y2, p + "mlp_hyper_connection.")
+        Y2 = self.hc_write(Y2, self.moe(mx, p + "mlp.", None), minj)
+        logits, tk = self._mtp_head(Y2, topk=topk)
+        return ForwardResult(logits, Y2, {}, tk)
+
+    def mtp_draft_chain(self, streams: torch.Tensor, ids: Sequence[int], k_steps: int = 4,
+                        start_tok: int | None = None, positions: Sequence[int] | None = None) -> tuple[np.ndarray, torch.Tensor]:
+        """Sequential `k_steps`-long MTP draft chain from the end of prompt `(streams, ids)`."""
+        nm, c = self.nm, self.cfg
+        ids = [int(t) for t in ids]
+        T = len(ids)
+        _assert(T >= 2 and k_steps >= 1, "mtp_draft_chain needs T >= 2 and k_steps >= 1")
+        pos_all = torch.arange(T) if positions is None else torch.as_tensor(list(positions))
+        if start_tok is None:
+            h_last, _ = self.hc_read(streams[-1:], LM + "hyper_connection_mixer.", inject=False)
+            start_tok = int(self.w.lm_head_topk(h_last, 1)[0][0, 0])
+
+        kv: dict[str, torch.Tensor] = {}
+        # Warm MTP KV cache on (streams[0..T-2], ids[1..T-1]) at positions pos_all[1..T-1].
+        _ = self.mtp_forward(streams, ids, positions=pos_all, kv_cache=kv, topk=1)
+        k_hist, v_hist, ki_hist = kv["k"], kv["v"], kv["ki"]
+        cos_hist, sin_hist, khat_hist = kv["cos"], kv["sin"], kv["khat"]
+
+        p = "mtp.layers.0."
+        ap = p + "self_attn."
+        cur_stream = streams[-1:]
+        cur_tok = int(start_tok)
+        cur_pos = int(pos_all[-1].item()) + 1
+        draft_ids: list[int] = []
+        step_logits: list[torch.Tensor] = []
+        for _ in range(k_steps):
+            Y = self._mtp_fuse(cur_stream, [cur_tok])
+            x_in, inj = self.hc_read(Y, p + "attn_hyper_connection.")
+            q, gate, k_n, v_n, cos_n, sin_n, qi_n, ki_n, _ = self._attn_qkv_rope(
+                x_in, ap, torch.tensor([cur_pos]), need_khat=False)
+            o_n, khat_hist = self._attn_row_against_prefix(
+                ap, q, qi_n, k_hist, v_hist, ki_hist, cos_hist, sin_hist, khat_hist,
+                k_n, v_n, ki_n, cos_n, sin_n,
+            )
+            k_hist = torch.cat([k_hist, k_n], dim=0)
+            v_hist = torch.cat([v_hist, v_n], dim=0)
+            ki_hist = torch.cat([ki_hist, ki_n], dim=0)
+            cos_hist = torch.cat([cos_hist, cos_n], dim=0)
+            sin_hist = torch.cat([sin_hist, sin_n], dim=0)
+            Y = self.hc_write(Y, self._attn_out(o_n, gate, ap), inj)
+            mx, minj = self.hc_read(Y, p + "mlp_hyper_connection.")
+            Y = self.hc_write(Y, self.moe(mx, p + "mlp.", None), minj)
+            lg, _ = self._mtp_head(Y, topk=None)
+            assert lg is not None
+            step_logits.append(lg[0])
+            # Tie-break lowest id (exact match to lm_head_topk).
+            cur_tok = int(torch.argmax(lg[0]).item())
+            draft_ids.append(cur_tok)
+            cur_stream = Y
+            cur_pos += 1
+        return np.asarray(draft_ids, dtype=np.int32), torch.stack(step_logits, dim=0)
 
 
 # ---------------------------------------------------------------------------
@@ -917,6 +1091,120 @@ def write_logits_dump(out_path: str | os.PathLike[str], logits: Sequence[torch.T
     return save_safetensors(out_path, {f"logits_{i}": lg.to(torch.float32).numpy() for i, lg in enumerate(logits)})
 
 
+def _mtp_prompt_stats(
+    name: str, ids: np.ndarray, trunk_top1: np.ndarray, d1: np.ndarray, d2: np.ndarray
+) -> dict[str, Any]:
+    T = int(ids.shape[0])
+    n_tr = max(T - 1, 0)
+    n_s1 = max(T - 2, 0)
+    n_s2 = max(T - 3, 0)
+    tr_hits = int(np.sum(trunk_top1[:-1] == ids[1:])) if n_tr else 0
+    s1_gt = int(np.sum(d1[:-1] == ids[2:])) if n_s1 else 0
+    s1_tr_mask = (d1[:-1] == trunk_top1[1:-1]) if n_s1 else np.zeros(0, dtype=bool)
+    s1_tr = int(np.sum(s1_tr_mask))
+    s2_gt_uncond = int(np.sum(d2[:-1] == ids[3:])) if n_s2 else 0
+    s1_gt_prefix = (d1[:-2] == ids[2:-1]) if n_s2 else np.zeros(0, dtype=bool)
+    s2_gt_cond = int(np.sum((d2[:-1] == ids[3:]) & s1_gt_prefix)) if n_s2 else 0
+    s2_gt_cond_den = int(np.sum(s1_gt_prefix))
+    s2_tr_uncond = int(np.sum(d2[:-1] == trunk_top1[2:-1])) if n_s2 else 0
+    s1_tr_prefix = (d1[:-2] == trunk_top1[1:-2]) if n_s2 else np.zeros(0, dtype=bool)
+    s2_tr_cond = int(np.sum((d2[:-1] == trunk_top1[2:-1]) & s1_tr_prefix)) if n_s2 else 0
+    s2_tr_cond_den = int(np.sum(s1_tr_prefix))
+    return {
+        "name": name, "n_tokens": T,
+        "n_trunk": n_tr, "trunk_hits": tr_hits, "trunk_next_tok_acc": tr_hits / max(n_tr, 1),
+        "n_step1": n_s1, "step1_gt_hits": s1_gt, "step1_vs_gt_acc": s1_gt / max(n_s1, 1),
+        "step1_trunk_hits": s1_tr, "step1_vs_trunk_acc": s1_tr / max(n_s1, 1),
+        "n_step2": n_s2, "step2_gt_hits": s2_gt_uncond, "step2_uncond_gt_acc": s2_gt_uncond / max(n_s2, 1),
+        "step2_cond_gt_hits": s2_gt_cond, "step2_cond_gt_den": s2_gt_cond_den,
+        "step2_cond_gt_acc": s2_gt_cond / max(s2_gt_cond_den, 1),
+        "step2_trunk_hits": s2_tr_uncond, "step2_vs_trunk_acc": s2_tr_uncond / max(n_s2, 1),
+        "step2_cond_trunk_hits": s2_tr_cond, "step2_cond_trunk_den": s2_tr_cond_den,
+        "step2_cond_trunk_acc": s2_tr_cond / max(s2_tr_cond_den, 1),
+        "expected_accepted_drafts_vs_trunk": (int(np.sum(s1_tr_prefix)) + s2_tr_cond) / max(n_s2, 1),
+    }
+
+
+def write_mtp_golden(
+    ref: Qwen4Reference,
+    out_path: str | os.PathLike[str],
+    prompts: Sequence[Mapping[str, Any]],
+    *,
+    k: int = TOPK,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Emit trunk + MTP step-1 & step-2 top-k logprobs + greedy acceptance stats (closes contract §8.3 ⚠ items)."""
+    tensors: dict[str, np.ndarray] = {}
+    meta_prompts: list[dict[str, Any]] = []
+    per_stats: list[dict[str, Any]] = []
+    agg = {
+        "n_tokens": 0, "n_trunk": 0, "trunk_hits": 0, "n_step1": 0, "step1_gt_hits": 0, "step1_trunk_hits": 0,
+        "n_step2": 0, "step2_gt_hits": 0, "step2_cond_gt_hits": 0, "step2_cond_gt_den": 0,
+        "step2_trunk_hits": 0, "step2_cond_trunk_hits": 0, "step2_cond_trunk_den": 0,
+    }
+    for i, pr in enumerate(prompts):
+        ids = np.asarray(pr["ids"], dtype=np.int32)
+        T = int(ids.shape[0])
+        _assert(T >= 3, f"prompt {pr.get('name', i)!r} needs >= 3 tokens for MTP step-2")
+        res_tr = ref.forward(ids.tolist(), topk=k)
+        assert res_tr.topk is not None
+        tr_tid, tr_tlp = res_tr.topk
+        kv1: dict[str, torch.Tensor] = {}
+        res_s1 = ref.mtp_forward(res_tr.streams, ids.tolist(), topk=k, kv_cache=kv1)
+        assert res_s1.topk is not None
+        s1_tid, s1_tlp = res_s1.topk
+        d1 = s1_tid[:, 0].astype(np.int32)
+        res_s2 = ref.mtp_step2_from_step1(res_s1, kv1, d1, topk=k)
+        assert res_s2.topk is not None
+        s2_tid, s2_tlp = res_s2.topk
+        d2 = s2_tid[:, 0].astype(np.int32)
+
+        tensors[f"ids_{i}"] = ids
+        tensors[f"trunk_topk_ids_{i}"] = tr_tid
+        tensors[f"trunk_topk_logprobs_{i}"] = tr_tlp
+        tensors[f"mtp_step1_ids_{i}"] = ids[1:].astype(np.int32)
+        tensors[f"mtp_step1_topk_ids_{i}"] = s1_tid
+        tensors[f"mtp_step1_topk_logprobs_{i}"] = s1_tlp
+        tensors[f"mtp_step2_ids_{i}"] = d1[:-1].astype(np.int32)
+        tensors[f"mtp_step2_topk_ids_{i}"] = s2_tid
+        tensors[f"mtp_step2_topk_logprobs_{i}"] = s2_tlp
+
+        st = _mtp_prompt_stats(pr.get("name", f"prompt_{i}"), ids, tr_tid[:, 0], d1, d2)
+        per_stats.append(st)
+        for key in agg:
+            agg[key] += st[key]
+        meta_prompts.append({"name": st["name"], "n_tokens": T})
+
+    overall = {
+        **agg,
+        "trunk_next_tok_acc": agg["trunk_hits"] / max(agg["n_trunk"], 1),
+        "step1_vs_gt_acc": agg["step1_gt_hits"] / max(agg["n_step1"], 1),
+        "step1_vs_trunk_acc": agg["step1_trunk_hits"] / max(agg["n_step1"], 1),
+        "step2_uncond_gt_acc": agg["step2_gt_hits"] / max(agg["n_step2"], 1),
+        "step2_cond_gt_acc": agg["step2_cond_gt_hits"] / max(agg["step2_cond_gt_den"], 1),
+        "step2_vs_trunk_acc": agg["step2_trunk_hits"] / max(agg["n_step2"], 1),
+        "step2_cond_trunk_acc": agg["step2_cond_trunk_hits"] / max(agg["step2_cond_trunk_den"], 1),
+        "expected_accepted_drafts_vs_trunk": (agg["step2_cond_trunk_den"] + agg["step2_cond_trunk_hits"]) / max(agg["n_step2"], 1),
+    }
+    stats = {"overall": overall, "prompts": per_stats}
+    contracts_verified = {
+        "pre_fc_norm_hidden_group": None,
+        "position_offset": 1,
+        "head": "mtp.hyper_connection_mixer -> lm_head.weight",
+        "step2_chain": "mtp.layers.0 pre-mixer Y1 + step1 draft d1 at pos+2",
+    }
+    meta = {
+        "prompts": json.dumps(meta_prompts),
+        "format": "dynamo.golden/mtp-reconstructed-v1",
+        "top_k": str(k),
+        "acceptance_stats": json.dumps(stats),
+        "mtp_contracts_verified": json.dumps(contracts_verified),
+    }
+    for kk, vv in (extra_meta or {}).items():
+        meta[kk] = vv if isinstance(vv, str) else json.dumps(vv)
+    return save_safetensors(out_path, tensors, meta), stats
+
+
 # ---------------------------------------------------------------------------
 # FP32-vs-BF16 self-noise (G2 re-baseline: max(stated, 2 x noise))
 # ---------------------------------------------------------------------------
@@ -983,7 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("check-config")
     a.add_argument("model", type=Path)
-    for name in ("golden", "self-noise"):
+    for name in ("golden", "golden-mtp", "self-noise"):
         s = sub.add_parser(name)
         s.add_argument("model", type=Path, help="HF checkpoint dir or packed .dynamo bundle")
         s.add_argument("--prompts", type=Path, required=True)
@@ -992,10 +1280,11 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("--moe-sum", choices=("hf", "fp32"), default="hf")
         s.add_argument("--gdn", choices=("chunk", "recurrent"), default="chunk")
         s.add_argument("--threads", type=int, default=0)
-        if name == "golden":
+        if name in ("golden", "golden-mtp"):
             s.add_argument("--out", type=Path, required=True)
             s.add_argument("--mode", choices=("bf16", "fp32", "fp64"), default="bf16")
-            s.add_argument("--logits-out", type=Path, default=None)
+            if name == "golden":
+                s.add_argument("--logits-out", type=Path, default=None)
         else:
             s.add_argument("--json-out", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -1024,6 +1313,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.logits_out:
             write_logits_dump(args.logits_out, rows)
         print(f"wrote {args.out}")
+        return 0
+    if args.cmd == "golden-mtp":
+        ref = Qwen4Reference(w, mode=args.mode, **kw)
+        out_p, stats = write_mtp_golden(
+            ref, args.out, prompts, extra_meta={"generator": "tools/eval/qwen4_reference.py", "mode": args.mode, **kw}
+        )
+        print(json.dumps(stats, indent=2))
+        print(f"wrote {out_p}")
         return 0
     res = self_noise(w, prompts, **kw)
     print(json.dumps({k: v for k, v in res.items() if k != "prompts"}, indent=2))

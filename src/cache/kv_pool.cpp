@@ -539,12 +539,17 @@ public:
         std::unique_lock<std::mutex> lock(mu_);
         const uint32_t needed_pages = (target_len + geom_.page_tokens - 1u) / geom_.page_tokens;
 
-        // Copy-On-Write any shared tail page that will be written at or after slot.seq_len
+        // Copy-On-Write any shared or radix-indexed tail page that will be written at or after slot.seq_len.
+        // A page marked `in_radix` is still referenced by the radix tree even when ref_count == 1 (e.g.
+        // after the original writer released its slot and a new slot resumed mid-page), so mutating it
+        // in place would corrupt cached prefixes for future requests.
         if (!slot.full_page_ids.empty()) {
+            SlotInternal* s_int = find_slot_locked(slot.seq_id);
             const uint32_t active_write_page = slot.seq_len / geom_.page_tokens;
             for (size_t idx = active_write_page; idx < slot.full_page_ids.size(); ++idx) {
                 int32_t pid = slot.full_page_ids[idx];
-                if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() || pages_[pid].ref_count <= 1) {
+                if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() ||
+                    (pages_[pid].ref_count <= 1 && !pages_[pid].in_radix)) {
                     continue;
                 }
                 int32_t cow_pid = -1;
@@ -553,8 +558,10 @@ public:
                     lock.unlock();
                     ssd_.flush_pending();
                     lock.lock();
+                    s_int = find_slot_locked(slot.seq_id);
                     pid = slot.full_page_ids[idx];
-                    if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() || pages_[pid].ref_count <= 1) {
+                    if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() ||
+                        (pages_[pid].ref_count <= 1 && !pages_[pid].in_radix)) {
                         continue;
                     }
                     st = alloc_physical_page_locked(&cow_pid);
@@ -562,6 +569,9 @@ public:
                 if (!st.ok()) return st;
 
                 copy_physical_page_locked(pid, cow_pid);
+                if (pages_[pid].in_radix) {
+                    unpin_radix_hash_locked(s_int, pages_[pid].radix_hash);
+                }
                 decrement_page_ref_locked(pid);
                 slot.full_page_ids[idx] = cow_pid;
             }
@@ -954,6 +964,9 @@ public:
             while (slot.full_page_ids.size() > keep_pages) {
                 const int32_t pid = slot.full_page_ids.back();
                 slot.full_page_ids.pop_back();
+                if (pid >= 0 && static_cast<size_t>(pid) < pages_.size() && pages_[pid].in_radix) {
+                    unpin_radix_hash_locked(s_int, pages_[pid].radix_hash);
+                }
                 decrement_page_ref_locked(pid);
             }
             sync_page_table_to_gpu_locked(slot);
@@ -1046,6 +1059,17 @@ private:
             if (pg.ref_count == 0 && !pg.in_radix) {
                 free_pages_.push_back(pid);
                 pages_used_.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void unpin_radix_hash_locked(SlotInternal* s_int, const Hash256& h) noexcept {
+        if (s_int == nullptr) return;
+        for (auto it = s_int->pinned_page_hashes.begin(); it != s_int->pinned_page_hashes.end(); ++it) {
+            if (*it == h) {
+                s_int->pinned_page_hashes.erase(it);
+                radix_.release_page_ref(h);
+                break;
             }
         }
     }

@@ -225,10 +225,35 @@ class TestV2RoundTrip(unittest.TestCase):
             self.assertEqual(by["ple"].data_offset, 0)  # relative to the unwired slab
             self.assertEqual(by["w.a"].data_offset % df.DYNAMO_TENSOR_ALIGN, 0)
             self.assertEqual(by["mtp.w"].tensor_flags, df.TensorFlags.MTP_MODULE)
+            self.assertEqual(by["mtp.w"].data_offset % df.DYNAMO_PAGE_ALIGN, 0)
+            trunk_end = max(by["w.a"].data_offset + by["w.a"].byte_length,
+                            by["w.a"].aux_offset + by["w.a"].aux_bytes)
+            self.assertGreaterEqual(by["mtp.w"].data_offset, df.align_up(trunk_end, df.DYNAMO_PAGE_ALIGN))
             self.assertEqual(df.read_tensor_payload(p, h, by["ple"]), ple)
             self.assertEqual(df.read_tensor_payload(p, h, by["w.a"]), wired_a)
             self.assertEqual(df.read_tensor_payload(p, h, by["w.a"], aux=True), b"\x11" * 40)
             self.assertEqual(df.read_tensor_payload(p, h, by["mtp.w"]), wired_b)
+
+    def test_mtp_16k_alignment_keeps_non_mtp_byte_identical(self):
+        trunk = [_t("a", b"\x12" * 300), _t("b", b"\x34" * 777, aux=b"\x56" * 33)]
+        mtp = [_t("mtp.0", b"\x78" * 500, tensor_flags=df.TensorFlags.MTP_MODULE)]
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            p_no = td / "no_mtp.dynamo"
+            p_yes = td / "with_mtp.dynamo"
+            h_no = df.write_v2_bundle(p_no, trunk, model_family=df.ModelFamily.QWEN4,
+                                      tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN)
+            h_yes = df.write_v2_bundle(p_yes, trunk + mtp, model_family=df.ModelFamily.QWEN4,
+                                       tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN)
+            descs_no = df.read_tensor_table(p_no, h_no)
+            descs_yes = df.read_tensor_table(p_yes, h_yes)
+            self.assertEqual(descs_no, descs_yes[:len(trunk)])
+            self.assertEqual(descs_yes[-1].data_offset, h_no.data_bytes)
+            self.assertEqual(descs_yes[-1].data_offset % df.DYNAMO_PAGE_ALIGN, 0)
+            # Every trunk 16 KiB page is byte-identical between --no-mtp and --mtp bundles.
+            b_no = p_no.read_bytes()[h_no.data_offset:h_no.data_offset + h_no.data_bytes]
+            b_yes = p_yes.read_bytes()[h_yes.data_offset:h_yes.data_offset + h_no.data_bytes]
+            self.assertEqual(b_no, b_yes)
 
     def test_v2_without_unwired(self):
         with tempfile.TemporaryDirectory() as td:

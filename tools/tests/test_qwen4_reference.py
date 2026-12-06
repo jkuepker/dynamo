@@ -500,6 +500,53 @@ def test_mtp_forward_shapes_and_global_norm(weights, prompts):
     assert not torch.equal(glob, grp)
 
 
+def test_mtp_step2_and_draft_chain_match_full_sequence_in_sparse_qsa(weights, prompts):
+    """Step-2 cached-KV attention (incl. sparse QSA for T > dense_t_max) matches full-sequence MTP bit-for-bit."""
+    ref = qr.Qwen4Reference(weights, mode="bf16")
+    ids = prompts[0]["ids"]  # T = 48 > dense_t_max = 10 -> sparse QSA active!
+    res = ref.forward(ids)
+    kv1 = {}
+    res1 = ref.mtp_forward(res.streams, ids, kv_cache=kv1)
+    d1 = res1.logits.argmax(-1).numpy()
+    res2 = ref.mtp_step2_from_step1(res1, kv1, d1)
+    assert res2.logits.shape == (len(ids) - 2, 512) and bool(torch.isfinite(res2.logits).all())
+
+    # Compare step-2 row r against mtp_draft_chain(k_steps=2) on prefix ids[:r+2] (start_tok = ids[r+1]).
+    # Exercises both dense (r=4, L=6) and sparse QSA (r=10, L=12, boundary) and group-completion (r=14, L=16).
+    for r in (4, 10, 14, len(ids) - 3):
+        draft_ids, chain_logits = ref.mtp_draft_chain(
+            res.streams[:r + 1], ids[:r + 1], k_steps=2, start_tok=ids[r + 1]
+        )
+        assert int(draft_ids[0]) == int(d1[r])
+        assert int(draft_ids[1]) == int(res2.logits[r].argmax().item())
+        assert torch.allclose(chain_logits[0], res1.logits[r], atol=1e-5, rtol=0)
+        assert torch.allclose(chain_logits[1], res2.logits[r], atol=1e-5, rtol=0)
+
+    # In FP64 mode, the sparse-QSA Step-2 / draft-chain equivalence holds to machine precision (1e-12).
+    ref64 = qr.Qwen4Reference(weights, mode="fp64")
+    res64 = ref64.forward(ids)
+    kv64 = {}
+    res64_1 = ref64.mtp_forward(res64.streams, ids, kv_cache=kv64)
+    d64_1 = res64_1.logits.argmax(-1).numpy()
+    res64_2 = ref64.mtp_step2_from_step1(res64_1, kv64, d64_1)
+    for r in (10, 14):
+        draft64, chain64 = ref64.mtp_draft_chain(
+            res64.streams[:r + 1], ids[:r + 1], k_steps=2, start_tok=ids[r + 1]
+        )
+        assert int(draft64[0]) == int(d64_1[r])
+        assert torch.allclose(chain64[0], res64_1.logits[r], atol=1e-12, rtol=0)
+        assert torch.allclose(chain64[1], res64_2.logits[r], atol=1e-12, rtol=0)
+
+    # Also verify streaming topk mode on step1 & step2 matches full logits topk.
+    kv1_tk = {}
+    res1_tk = ref.mtp_forward(res.streams, ids, topk=20, kv_cache=kv1_tk)
+    res2_tk = ref.mtp_step2_from_step1(res1_tk, kv1_tk, res1_tk.topk[0][:, 0], topk=20)
+    tid1, tlp1 = qr.topk_logprobs(res1.logits, 20)
+    tid2, tlp2 = qr.topk_logprobs(res2.logits, 20)
+    assert np.array_equal(res1_tk.topk[0], tid1) and np.allclose(res1_tk.topk[1], tlp1, atol=1e-5, rtol=0)
+    assert np.array_equal(res2_tk.topk[0], tid2) and np.allclose(res2_tk.topk[1], tlp2, atol=1e-5, rtol=0)
+
+
 def test_ple_load_assertions(tiny, tmp_path):
     import shutil
 
@@ -552,6 +599,12 @@ def test_tiny_goldens_deterministic(tmp_path):
         assert hashlib.sha256(a.paths[key].read_bytes()).digest() == hashlib.sha256(b.paths[key].read_bytes()).digest(), key
     t, _ = vg._read_safetensors_raw(a.paths["mtp_top20_bf16"])
     assert t["topk_ids_0"].shape == (19, 20)
+    d, _ = vg._read_safetensors_raw(a.paths["dumps_bf16"])
+    assert d["mtp_step1_logits"].shape == (19, 512)
+    assert d["mtp_step2_logits"].shape == (18, 512)
+    assert d["mtp_draft_ids"].shape == (18, 2) and d["mtp_draft_ids"].dtype == np.int32
+    assert d["mtp_tail_draft_ids"].shape == (4,) and d["mtp_tail_draft_ids"].dtype == np.int32
+    assert d["mtp_tail_step1_logits"].shape == (512,) and d["mtp_tail_step2_logits"].shape == (512,)
 
 
 def test_reference_cli_golden_and_noise(tiny, tmp_path, capsys):
@@ -559,6 +612,17 @@ def test_reference_cli_golden_and_noise(tiny, tmp_path, capsys):
     out = tmp_path / "g.safetensors"
     assert qr.main(["golden", str(tiny), "--prompts", str(pp), "--out", str(out)]) == 0
     assert out.exists()
+    out_mtp = tmp_path / "g_mtp.safetensors"
+    assert qr.main(["golden-mtp", str(tiny), "--prompts", str(pp), "--out", str(out_mtp)]) == 0
+    assert out_mtp.exists()
+    mt, mmeta = vg._read_safetensors_raw(out_mtp)
+    assert mmeta["format"] == "dynamo.golden/mtp-reconstructed-v1"
+    stats = json.loads(mmeta["acceptance_stats"])
+    assert "overall" in stats and len(stats["prompts"]) == 2
+    assert mt["trunk_topk_ids_0"].shape == (48, 20)
+    assert mt["mtp_step1_topk_ids_0"].shape == (47, 20)
+    assert mt["mtp_step2_topk_ids_0"].shape == (46, 20)
+    assert mt["mtp_step2_ids_0"].shape == (46,)
     js = tmp_path / "noise.json"
     assert qr.main(["self-noise", str(tiny), "--prompts", str(pp), "--json-out", str(js)]) == 0
     assert json.loads(js.read_text())["self_noise_kl21"] > 0

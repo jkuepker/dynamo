@@ -1292,6 +1292,177 @@ void test_snapshot_slab_pool() {
     std::printf("  -> PASS (pool_free=%zu)\n", AlignedBuffer::pooled_entry_count());
 }
 
+// ============================================================================
+// Test 11: `in_radix` partial-page COW when ref_count == 1 (Qwen4 & Inkling2)
+// ============================================================================
+void test_in_radix_partial_page_cow() {
+    std::printf("[TEST 11] Verifying `in_radix` partial-page COW when ref_count == 1 (Qwen4 & Inkling2)...\n");
+
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    std::vector<std::unique_ptr<MockSlotState>> states;
+    const Hash256 fp = blake3_hash("test-in-radix-cow", 17);
+
+    // 1. Qwen4-like: 256-token page, 64-token snapshot grid, partial-page resume after writer released.
+    //    Turn 1 captures an on-grid snapshot at 320 tokens (inside page 1); Turn 2 reaches 520 tokens
+    //    (off-grid -> inserts pages 0 and 1 into radix without a new snapshot) and releases slot1.
+    //    Slot 2 matches 2 full pages [p0, p1] with effective_resume = 320 -> p1 has ref_count == 1 and
+    //    in_radix == true and MUST be COW'd before mutation.
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs          = 4;
+        cfg.kv_page_tokens        = 256;
+        cfg.ram_cache_max_bytes   = 256 * kMiB;
+        cfg.kv_dtype              = KVDtype::BF16;
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = true;
+
+        KVPoolGeometry geom = make_geom(qwen4_spec(true, false), KVDtype::BF16, 256);
+        MockCodec qw = MockCodec::qwen4();
+        std::unique_ptr<KVCacheManager> mgr;
+        TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &qw, fp, &mgr).ok(), "create Qwen4 mgr");
+
+        const KVPlaneLayout L = KVPlaneLayout::from(geom);
+        const uint64_t page_k_u32 = L.plane_page_bytes[kPlaneK] / sizeof(uint32_t);
+        const uint64_t tok64_u32  = (64ULL * L.plane_page_bytes[kPlaneK]) / (256ULL * sizeof(uint32_t));
+
+        std::vector<int32_t> promptA(520);
+        for (uint32_t i = 0; i < 520; ++i) promptA[i] = static_cast<int32_t>(10000 + i);
+
+        SequenceKVState* slot1 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(1, &slot1).ok(), "acquire slot1");
+        bind_state(slot1, states);
+        TEST_ASSERT(mgr->ensure_capacity(*slot1, 520).ok(), "ensure_capacity(520)");
+        slot1->seq_len = 320;
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*slot1, stream, promptA.data(), 320).ok(), "capture grid 320");
+
+        slot1->seq_len = 520;
+        FullLayerKVViews v0 = get_full_layer_kv_views(*mgr, *slot1, 0);
+        auto* k_u32 = static_cast<uint32_t*>(v0.kv_cache_k.host_ptr);
+        const int32_t p0_id = slot1->full_page_ids[0];
+        const int32_t p1_id = slot1->full_page_ids[1];
+        k_u32[static_cast<uint64_t>(p0_id) * page_k_u32]             = 0x11112222u;
+        k_u32[static_cast<uint64_t>(p1_id) * page_k_u32]             = 0x33334444u;
+        k_u32[static_cast<uint64_t>(p1_id) * page_k_u32 + tok64_u32] = 0xCAFEBABEu; // token 320 (= 256 + 64)
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*slot1, stream, promptA.data(), 520).ok(), "capture off-grid 520");
+        mgr->release_slot(1);  // p0_id, p1_id now have ref_count == 0, in_radix == true
+
+        // Slot 2 shares pages 0..1 (512 tokens) + suffix, resumes at snapshot 320 (mid-page 1).
+        std::vector<int32_t> promptB(promptA.begin(), promptA.begin() + 512);
+        for (int i = 0; i < 16; ++i) promptB.push_back(90000 + i);
+
+        SequenceKVState* slot2 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(2, &slot2).ok(), "acquire slot2");
+        bind_state(slot2, states);
+        PrefixMatch m2{};
+        TEST_ASSERT(mgr->lookup_and_restore(*slot2, stream, promptB.data(),
+                                            static_cast<uint32_t>(promptB.size()), &m2).ok(),
+                    "lookup_and_restore(promptB)");
+        TEST_ASSERT(m2.matched_tokens == 320 && m2.from_ram, "resumed at 320 from RAM");
+        TEST_ASSERT(slot2->full_page_ids.size() == 2, "restored pages 0 and 1");
+        TEST_ASSERT(slot2->full_page_ids[0] == p0_id, "page 0 stays zero-copy shared");
+        TEST_ASSERT(slot2->full_page_ids[1] != p1_id,
+                    "partial-page in_radix page 1 MUST COW even when ref_count == 1");
+        const int32_t cow_pid = slot2->full_page_ids[1];
+        TEST_ASSERT(k_u32[static_cast<uint64_t>(cow_pid) * page_k_u32] == 0x33334444u,
+                    "COW preserves prefix KV data in page 1");
+        // Mutate token 320 in slot2's private COW page + open_verify.
+        TEST_ASSERT(mgr->open_verify(*slot2, 4).ok(), "open_verify on COW page");
+        TEST_ASSERT(slot2->full_page_ids[1] == cow_pid, "COW page stays private");
+        k_u32[static_cast<uint64_t>(cow_pid) * page_k_u32 + tok64_u32] = 0xDEADBEEFu;
+        mgr->commit_open(*slot2, 4);
+        mgr->release_slot(2);
+
+        // Slot 3 looks up promptA (520 tokens): p1_id must still be intact.
+        SequenceKVState* slot3 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(3, &slot3).ok(), "acquire slot3");
+        bind_state(slot3, states);
+        PrefixMatch m3{};
+        TEST_ASSERT(mgr->lookup_and_restore(*slot3, stream, promptA.data(),
+                                            static_cast<uint32_t>(promptA.size()), &m3).ok(),
+                    "lookup_and_restore(promptA)");
+        TEST_ASSERT(m3.matched_tokens == 320 && slot3->full_page_ids[0] == p0_id,
+                    "page 0 remains zero-copy shared");
+        TEST_ASSERT(k_u32[static_cast<uint64_t>(p1_id) * page_k_u32 + tok64_u32] == 0xCAFEBABEu,
+                    "radix page p1_id MUST NOT be corrupted by slot2");
+
+        // Truncate inside an in_radix page 0 + ensure_capacity must also COW before write.
+        mgr->truncate(*slot3, 128);
+        TEST_ASSERT(mgr->ensure_capacity(*slot3, 200).ok(), "ensure_capacity after truncate");
+        TEST_ASSERT(slot3->full_page_ids[0] != p0_id, "truncate + ensure_capacity COWs in_radix page 0");
+        k_u32[static_cast<uint64_t>(slot3->full_page_ids[0]) * page_k_u32] = 0x0BADF00Du;
+        TEST_ASSERT(k_u32[static_cast<uint64_t>(p0_id) * page_k_u32] == 0x11112222u,
+                    "truncate COW protects original radix page 0");
+        mgr->release_slot(3);
+    }
+
+    // 2. Inkling2-like: 64-token page, min_pass_rows=17 backoff after writer released (ref_count == 1).
+    {
+        EngineConfig cfg{};
+        cfg.max_num_seqs          = 4;
+        cfg.kv_page_tokens        = 64;
+        cfg.ram_cache_max_bytes   = 64 * kMiB;
+        cfg.kv_dtype              = KVDtype::BF16;
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = true;
+
+        KVPoolGeometry geom = make_geom(inkling2_spec(), KVDtype::BF16, 64);
+        MockCodec ink = MockCodec::inkling2();
+        std::unique_ptr<KVCacheManager> mgr;
+        TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &ink, fp, &mgr).ok(), "create Inkling2 mgr");
+
+        const KVPlaneLayout L = KVPlaneLayout::from(geom);
+        const uint64_t page_k_u32 = L.plane_page_bytes[kPlaneK] / sizeof(uint32_t);
+
+        std::vector<int32_t> promptA(128);
+        for (uint32_t i = 0; i < 128; ++i) promptA[i] = static_cast<int32_t>(30000 + i);
+        promptA[127] = kBoundaryTok;
+
+        SequenceKVState* s1 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(1, &s1).ok(), "acquire s1");
+        bind_state(s1, states);
+        TEST_ASSERT(mgr->ensure_capacity(*s1, 128).ok(), "ensure_capacity(128)");
+        s1->seq_len = 128;
+        FullLayerKVViews v0 = get_full_layer_kv_views(*mgr, *s1, 0);
+        auto* k_u32 = static_cast<uint32_t*>(v0.kv_cache_k.host_ptr);
+        const int32_t p0_id = s1->full_page_ids[0];
+        const int32_t p1_id = s1->full_page_ids[1];
+        k_u32[static_cast<uint64_t>(p0_id) * page_k_u32] = 0x12345678u;
+        k_u32[static_cast<uint64_t>(p1_id) * page_k_u32] = 0x87654321u;
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*s1, stream, promptA.data(), 128).ok(), "capture 128");
+        mgr->release_slot(1);  // ref_count == 0 on p0_id, p1_id
+
+        std::vector<int32_t> turn2 = promptA;
+        for (int i = 0; i < 10; ++i) turn2.push_back(40000 + i);
+        SequenceKVState* s2 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(2, &s2).ok(), "acquire s2");
+        bind_state(s2, states);
+        PrefixMatch m2{};
+        TEST_ASSERT(mgr->lookup_and_restore(*s2, stream, turn2.data(), static_cast<uint32_t>(turn2.size()), &m2).ok(),
+                    "lookup backoff");
+        TEST_ASSERT(m2.matched_tokens == 121, "Inkling2 backoff to 121");
+        TEST_ASSERT(s2->full_page_ids[0] == p0_id, "page 0 stays zero-copy shared");
+        TEST_ASSERT(s2->full_page_ids[1] != p1_id, "page 1 COWs even when ref_count == 1");
+        k_u32[static_cast<uint64_t>(s2->full_page_ids[1]) * page_k_u32] = 0xAAAAAAAAu;
+        mgr->release_slot(2);
+
+        std::vector<int32_t> turn3 = promptA;
+        for (int i = 0; i < 20; ++i) turn3.push_back(50000 + i);
+        SequenceKVState* s3 = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(3, &s3).ok(), "acquire s3");
+        bind_state(s3, states);
+        PrefixMatch m3{};
+        TEST_ASSERT(mgr->lookup_and_restore(*s3, stream, turn3.data(), static_cast<uint32_t>(turn3.size()), &m3).ok(),
+                    "lookup full 128");
+        TEST_ASSERT(m3.matched_tokens == 128 && s3->full_page_ids[1] == p1_id, "page 1 intact for full match");
+        TEST_ASSERT(k_u32[static_cast<uint64_t>(p1_id) * page_k_u32] == 0x87654321u,
+                    "Inkling2 radix page 1 uncorrupted");
+        mgr->release_slot(3);
+    }
+
+    std::printf("  -> PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1313,7 +1484,8 @@ int main() {
     test_two_tier_manager(ssd_dir);
     test_scheduler_16_streams();
     test_snapshot_slab_pool();
+    test_in_radix_partial_page_cow();
 
-    std::printf("=== ALL 10 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 11 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }
