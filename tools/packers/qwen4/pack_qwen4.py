@@ -627,8 +627,11 @@ def byte_report(plan: PackPlan) -> dict[str, Any]:
     trunk_descs = [d for d in lay.descs if not d.tensor_flags & (df.TensorFlags.MTP_MODULE | df.TensorFlags.UNWIRED)]
     mtp_start = min((d.data_offset for d in mtp_descs), default=None)
     trunk_end = max((max(d.data_offset + d.byte_length, d.aux_offset + d.aux_bytes) for d in trunk_descs), default=0)
-    if mtp_start is not None and mtp_start < trunk_end:
-        raise AssertionError("MTP tensors are not trailing in the wired slab")
+    if mtp_start is not None:
+        if mtp_start < trunk_end:
+            raise AssertionError("MTP tensors are not trailing in the wired slab")
+        if mtp_start % df.DYNAMO_PAGE_ALIGN != 0:
+            raise AssertionError(f"MTP tensors must start on a 16 KiB boundary, got {mtp_start}")
     rep = {
         "raw_bytes": {
             "wired_trunk": raw[CAT_TRUNK],

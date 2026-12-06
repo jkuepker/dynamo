@@ -345,9 +345,22 @@ def write_goldens(out_dir: Path, config: dict[str, Any], prompts: list[dict[str,
                 dumps["logits"] = _np(res.logits)
                 dumps["ids"] = np.asarray(pr["ids"], dtype=np.int64)
                 if has_mtp:
-                    m = ref.mtp_forward(res.streams, pr["ids"], collect=True)
+                    kv1: dict[str, Any] = {}
+                    m = ref.mtp_forward(res.streams, pr["ids"], collect=True, kv_cache=kv1)
                     dumps.update({"mtp." + k if not k.startswith("mtp.") else k: _np(v) for k, v in m.dumps.items()})
                     dumps["mtp.logits"] = _np(m.logits)
+                    dumps["mtp_step1_logits"] = _np(m.logits)
+                    dumps["mtp_step1_streams"] = _np(m.streams)
+                    d1 = m.logits.argmax(-1).numpy().astype(np.int32)
+                    m2 = ref.mtp_step2_from_step1(m, kv1, d1)
+                    d2 = m2.logits.argmax(-1).numpy().astype(np.int32)
+                    dumps["mtp_step2_logits"] = _np(m2.logits)
+                    dumps["mtp_draft_ids"] = np.stack([d1[:-1], d2], axis=-1).astype(np.int32)
+                    start_tok = int(res.logits[-1].argmax(-1).item())
+                    tail_ids, tail_logits = ref.mtp_draft_chain(res.streams, pr["ids"], k_steps=4, start_tok=start_tok)
+                    dumps["mtp_tail_draft_ids"] = tail_ids
+                    dumps["mtp_tail_step1_logits"] = _np(tail_logits[0])
+                    dumps["mtp_tail_step2_logits"] = _np(tail_logits[1])
                 p = gdir / f"tiny-dumps-{mode}.safetensors"
                 qr.save_safetensors(p, dumps, {"mode": mode, "prompt": pr["name"]})
                 paths[f"dumps_{mode}"] = p

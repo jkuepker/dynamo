@@ -243,10 +243,26 @@ def test_mtp_tensors_trail_the_wired_slab(packed):
     trunk = [d for d in descs if not d.tensor_flags & (df.TensorFlags.MTP_MODULE | df.TensorFlags.UNWIRED)]
     assert mtp and trunk
     start = min(d.data_offset for d in mtp)
-    assert start >= max(max(d.data_offset + d.byte_length, d.aux_offset + d.aux_bytes) for d in trunk)
+    trunk_end = max(max(d.data_offset + d.byte_length, d.aux_offset + d.aux_bytes) for d in trunk)
+    assert start >= trunk_end
+    assert start % df.DYNAMO_PAGE_ALIGN == 0
+    assert start == df.align_up(trunk_end, df.DYNAMO_PAGE_ALIGN)
+    assert (trunk_end % df.DYNAMO_PAGE_ALIGN) != 0  # proves the 16 KiB break actually pads a non-aligned trunk tail
     meta = df.read_json_meta(path)
     assert meta["mtp"]["included"] and meta["mtp"]["wired_offset"] == start == rep["slab_bytes"]["mtp_wired_offset"]
     assert rep["raw_bytes"]["wired_mtp"] == sum(d.byte_length + d.aux_bytes for d in mtp)
+
+
+def test_no_mtp_trunk_offsets_and_pages_identical_to_mtp(tiny, packed, tmp_path):
+    path, h_mtp, _ = packed
+    no_path = tmp_path / "nomtp_cmp.dynamo"
+    h_no, _ = pq.pack(tiny, no_path, include_mtp=False, checksums=None, fingerprint=None)
+    d_mtp = {d.name: d for d in df.read_tensor_table(path, h_mtp) if not (d.tensor_flags & df.TensorFlags.MTP_MODULE)}
+    d_no = {d.name: d for d in df.read_tensor_table(no_path, h_no)}
+    assert d_mtp == d_no
+    raw_mtp = path.read_bytes()[h_mtp.data_offset:h_mtp.data_offset + h_no.data_bytes]
+    raw_no = no_path.read_bytes()[h_no.data_offset:h_no.data_offset + h_no.data_bytes]
+    assert raw_mtp == raw_no
 
 
 def test_byte_report_accounts_all_source_bytes(tiny, packed):
