@@ -18,6 +18,7 @@
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/kv_cache.hpp"
+#include "dynamo/metal_ctx.hpp"
 #include "dynamo/model_registry.hpp"
 #include "dynamo/tokenizer.hpp"
 #include "server/server_internal.hpp"
@@ -605,43 +606,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // DFlash2 (Inkling2-only) launch environment, unchanged from v0.18.0.
-    // TODO(model-inkling2): DFlash2 directory discovery belongs in inkling2_backend.cpp (roadmap Appendix A).
+    // DFlash2 (Inkling2-only) launch environment; directory discovery lives in inkling2_backend.cpp.
     if (dflash_requested) {
         ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
-        if (launch_meta.dflash_model.empty()) {
-            const char* existing_dir = std::getenv("DYNAMO_DFLASH_DIR");
-            if (existing_dir && existing_dir[0] != '\0') {
-                launch_meta.dflash_model = existing_dir;
-            } else {
-                const fs::path model_parent = fs::path(engine_cfg.model_path).parent_path();
-                const fs::path sibling_prequant = model_parent / "dflash2-prequant";
-                const char* kPrequantDirs[] = {
-                    "weights/dflash2-prequant",
-                    ".worktrees/weights/dflash2-prequant",
-                };
-                if (!model_parent.empty() &&
-                    fs::exists(sibling_prequant / "model.safetensors") &&
-                    fs::exists(sibling_prequant / "config.json")) {
-                    launch_meta.dflash_model = sibling_prequant.string();
-                } else {
-                    for (const char* pq : kPrequantDirs) {
-                        fs::path p(pq);
-                        if (fs::exists(p / "model.safetensors") && fs::exists(p / "config.json")) {
-                            launch_meta.dflash_model = p.string();
-                            break;
-                        }
-                    }
-                }
-                if (launch_meta.dflash_model.empty()) {
-                    const fs::path hub = hf_hub_dir();
-                    const fs::path default_df = hub / "models--incoai--Inkling-2-Mini-DFlash2";
-                    if (!hub.empty() && fs::exists(default_df)) {
-                        launch_meta.dflash_model = default_df.string();
-                    }
-                }
-            }
-        }
         if (!launch_meta.dflash_model.empty()) {
             ::setenv("DYNAMO_DFLASH_DIR", launch_meta.dflash_model.c_str(), 1);
         }
@@ -703,6 +670,33 @@ int main(int argc, char** argv) {
                        "[dynamo-serve] Warning: --ram-cache-gb ({:.2f} GiB) fits at most {} tokens (< max_model_len={}); need >= {:.2f} GiB\n",
                        static_cast<double>(engine_cfg.ram_cache_max_bytes) / kGiB, fit_tokens,
                        engine_cfg.max_model_len, static_cast<double>(min_ram_bytes) / kGiB);
+        }
+    }
+
+    // Startup wired-memory + per-slot DeltaNet state budget check (roadmap §8.1 / §11).
+    if (backend->family() == dynamo::ModelFamily::Qwen4 || engine_cfg.wire_weights_on_start) {
+        std::unique_ptr<dynamo::MetalDevice> probe_dev;
+        if (dynamo::MetalDevice::create(&probe_dev).ok() && probe_dev) {
+            const uint64_t wired_budget = probe_dev->wired_budget_bytes();
+            const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes : 0ULL;
+            const uint64_t per_slot_deltanet_bytes =
+                (backend->family() == dynamo::ModelFamily::Qwen4) ? (60ULL * 1024ULL * 1024ULL) : 0ULL;
+            const uint64_t slot_state_bytes =
+                static_cast<uint64_t>(engine_cfg.max_num_seqs) * per_slot_deltanet_bytes;
+            if (wired_budget > 0 &&
+                (slot_state_bytes > wired_budget || wired_weights > wired_budget - slot_state_bytes)) {
+                fmt::print(stderr,
+                           "[dynamo-serve] Error: wired memory budget exceeded for {} "
+                           "(weights={:.2f} GiB + slots {}x{:.0f} MiB={:.2f} GiB > wired_budget={:.2f} GiB). "
+                           "Lower --max-num-seqs or raise iogpu.wired_limit_mb.\n",
+                           family_name,
+                           static_cast<double>(wired_weights) / kGiB,
+                           engine_cfg.max_num_seqs,
+                           static_cast<double>(per_slot_deltanet_bytes) / (1024.0 * 1024.0),
+                           static_cast<double>(slot_state_bytes) / kGiB,
+                           static_cast<double>(wired_budget) / kGiB);
+                return 2;
+            }
         }
     }
 

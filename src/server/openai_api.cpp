@@ -704,7 +704,7 @@ void OpenAiApiHandler::handle_models(HttpResponse* resp) {
     detail::append_json_string(info.model_id, &out);
     out.append(",\"object\":\"model\",\"created\":");
     out.append(std::to_string(created_epoch_));
-    out.append(",\"owned_by\":\"inkling-2-mini-dynamo\",\"root\":");
+    out.append(",\"owned_by\":\"dynamo\",\"root\":");
     detail::append_json_string(info.model_root, &out);
     out.append(",\"max_model_len\":");
     out.append(std::to_string(info.max_model_len));

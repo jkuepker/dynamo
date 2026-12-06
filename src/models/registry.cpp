@@ -32,6 +32,10 @@ namespace {
 
 constexpr uint64_t kMaxJsonMetaBytes = 64ULL * 1024 * 1024;
 
+constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noexcept {
+    return offset <= limit && bytes <= (limit - offset);
+}
+
 const char* family_label(ModelFamily f) noexcept {
     switch (f) {
         case ModelFamily::Unknown:  return "unknown";
@@ -124,7 +128,7 @@ Status ModelRegistry::peek_bundle(const std::string& path, BundleInfo* out) {
     }
     if (hdr.json_meta_bytes > 0) {
         if (hdr.json_meta_bytes > kMaxJsonMetaBytes ||
-            hdr.json_meta_offset + hdr.json_meta_bytes > static_cast<uint64_t>(sb.st_size)) {
+            !range_within(hdr.json_meta_offset, hdr.json_meta_bytes, static_cast<uint64_t>(sb.st_size))) {
             ::close(fd);
             return Status::Err(ErrorCode::FormatError, "peek_bundle: JSON metadata out of bounds: " + path);
         }

@@ -117,6 +117,9 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
     append_u64_metric(&out, "dynamo_gpu_step_count_total", "counter",
                       "Total GPU execution steps completed.",
                       snap.gpu_step_count);
+    append_f64_metric(&out, "dynamo_ple_gather_seconds", "counter",
+                      "Cumulative seconds spent gathering Layer-1 PLE n-gram embeddings.",
+                      0.0);
 
     return out;
 }

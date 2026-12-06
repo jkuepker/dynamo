@@ -514,13 +514,15 @@ void test_prometheus_serializer() {
     const char* order[] = {"vllm:num_requests_running ", "vllm:num_requests_waiting ", "vllm:prompt_tokens_total ",
                            "vllm:generation_tokens_total ", "vllm:prefix_cache_hits_total ",
                            "vllm:prefix_cache_queries_total ", "dynamo_suffix_draft_tokens_total ",
-                           "dynamo_kv_blocks_total ", "dynamo_gpu_step_count_total "};
+                           "dynamo_kv_blocks_total ", "dynamo_gpu_step_count_total ",
+                           "dynamo_ple_gather_seconds "};
     size_t last = 0;
     for (const char* name : order) {
         const size_t pos = base.find(std::string("\n") + name);
         CHECK(pos != std::string::npos && pos >= last);
         last = pos;
     }
+    CHECK(base.find("dynamo_ple_gather_seconds 0.000000\n") != std::string::npos);
 
     const std::string v1 = dynamo::server::format_prometheus_metrics(s, "inkling2", 1);
     CHECK(v1.rfind(base, 0) == 0);  // v2 output == v0.18.0 output + appended info gauge
@@ -530,6 +532,10 @@ void test_prometheus_serializer() {
                          "dynamo_model_info{family=\"inkling2\",format=\"v1\"} 1\n"));
     CHECK(dynamo::server::format_prometheus_metrics(s, "", 2).find(
               "dynamo_model_info{family=\"unknown\",format=\"v2\"} 1\n") != std::string::npos);
+    const std::string qw_off = dynamo::server::format_prometheus_metrics(s, "qwen4", 2);
+    CHECK(qw_off.find("spec_decode") == std::string::npos);
+    CHECK(qw_off.find("dynamo_ple_gather_seconds 0.000000\n") != std::string::npos);
+    CHECK(qw_off.find("dynamo_model_info{family=\"qwen4\",format=\"v2\"} 1\n") != std::string::npos);
 
     s.spec_enabled = true;
     s.spec_draft_tokens_total = 7;
@@ -601,7 +607,7 @@ void test_http_server_contract() {
         CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
         auto m0 = el["data"].get_array().value().at(0);
         CHECK_EQ(std::string(m0["id"].get_string().value()), "inkling-2-mini");
-        CHECK_EQ(std::string(m0["owned_by"].get_string().value()), "inkling-2-mini-dynamo");
+        CHECK_EQ(std::string(m0["owned_by"].get_string().value()), "dynamo");
         CHECK_EQ(m0["max_model_len"].get_uint64().value(), 65536u);
     }
 
@@ -614,7 +620,7 @@ void test_http_server_contract() {
         for (const char* name : {"vllm:num_requests_running ", "vllm:num_requests_waiting ",
                                  "vllm:prompt_tokens_total ", "vllm:generation_tokens_total ",
                                  "vllm:prefix_cache_hits_total ", "vllm:prefix_cache_queries_total ",
-                                 "dynamo_kv_blocks_total "}) {
+                                 "dynamo_kv_blocks_total ", "dynamo_ple_gather_seconds "}) {
             CHECK(r.body.find(name) != std::string::npos);
         }
         CHECK(r.body.find("spec_decode") == std::string::npos);
