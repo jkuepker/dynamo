@@ -25,6 +25,7 @@
 // Capture/restore are CPU memcpys on shared buffers; callers guarantee the GPU is idle for the slot.
 
 #include "qwen4_config.hpp"
+#include "qwen4_constants.hpp"
 
 #include "dynamo/kv_cache.hpp"
 #include "dynamo/metal_ctx.hpp"
@@ -53,6 +54,14 @@ struct Qwen4SlotState final : FamilySlotState {
     // MTP KV rows [0, seq_len - 1) are committed and mtp_last_x = X[seq_len - 1]. Cleared (sticky until the slot is
     // reset) whenever the trunk advances without the MTP layer (batched decode B > 1, spec bypassed).
     bool     mtp_ready = false;
+    // M4 fused Commit + Next-Draft (greedy MTP): drafts for the NEXT spec step, computed in the previous step's
+    // commit frame. Valid only for the exact (seq_len, last token, k) they were drafted for. Host-only (not wired,
+    // never snapshotted); consumed / cleared by every spec step, plain decode, prompt pass, reset and restore.
+    bool                           cached_mtp_valid = false;
+    uint32_t                       cached_S         = 0;
+    int32_t                        cached_t0        = -1;
+    uint32_t                       cached_k         = 0;
+    std::array<int32_t, kMaxSpecK> cached_drafts{};
 
     static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
                          std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false);
