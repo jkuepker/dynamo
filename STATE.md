@@ -1,12 +1,12 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
 **Last Updated:** 2026-12-06
-**Branch:** `main` (Stage 3A verified at `ea13b0a`; M2 tagged `qwen4-v0.1.0` @ `bb1bf06`/`202e6c1`; M1 tagged `v2.0.0-m1` @ `4911c02`)
+**Branch:** `main` (Stage 3B merged & verified at `5d86692`; M2 tagged `qwen4-v0.1.0` @ `bb1bf06`/`202e6c1`; M1 tagged `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Milestone 3 (`qwen4-v0.2.0`) — Stage 3A COMPLETE & VERIFIED; proceeding to Stage 3B (batched decode, NAX prefill, built-in `mtp.layers.0` spec, `1M` wiring).**
-All three Stage 3A kernel/fixture lanes (`m3-mtp-fixtures`, `m3-decode-opt`, `m3-nax-prefill`) are merged on `main` and pass the full Release `-DDYNAMO_WERROR=ON` `13/13` `ctest` + `--test-1m` + Inkling `0`-bit gate (`fleetq #16089`).
+**Milestone 3 (`qwen4-v0.2.0`) — Stage 3B COMPLETE & VERIFIED; proceeding to Stage 3C (35B `3x golden-dump`, G2 `KL21`, live `off == mtp`, `1M` NIAH, Inkling parity, `localeval` + `GSM8K-25`, release tag).**
+NAX prefill (`rows >= 16`), `B=1..16` batched decode + prefill interleaving, exact FP8 `HeadScreen`, parallel expert restack, built-in `mtp.layers.0` spec (`SpecMode::Mtp` default), and `1M` wiring are merged on `main` and pass Release `-DDYNAMO_WERROR=ON` (`0` warnings) + `13/13` `ctest` (`fleetq #16129`).
 
 ## Completed & Key Decisions
 
@@ -39,18 +39,19 @@ All three Stage 3A kernel/fixture lanes (`m3-mtp-fixtures`, `m3-decode-opt`, `m3
   - **`m3-decode-opt` (`b48ac4c`):** Roofline `qw4_bf16_gemv`, coalesced/union `qw4_fp8b128_moe` (`B=1..16`), `qw4_gdn_recurrent_batch` (`B<=16`), multi-TG `qw4_qsa_attn` (`2.42x`/`2.00x`) + Split-KV FlashDecoding (`17.1x`/`17.2x`) + `pos_offset`, exact FP8 `qw4_head_screen` (`2.01x`, `C_cap=64`), `test_qwen4_kernels` (`313/313`), and `test_qwen4_1m --test-1m` (`30/30`: 500K/1M `cos=0.9999961`, `R=1==R=4` `0`-bit).
   - **`m3-nax-prefill` (`c40bf16`, `91df5a3`, `ea13b0a`):** `Qwen4NaxKernels` (dense BF16 `16.1x–18.55x`, FP8 MoE Path A/B `59.1x–91.8x`, GDN `C=64` `6.5x–6.67x` with `0`-bit `resume_grid_bitwise`, Attn `d=256` dense `71.7x–88.6x` + QSA sparse `13.2x` + `>8 GiB` 64-bit KV), `test_qwen4_nax` (`153/153`).
   - **Stage 3A Gate (`fleetq #16089`, `main` @ `ea13b0a`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest --output-on-failure` **13/13 PASS** (`122.66s`), `test_qwen4_1m --test-1m` PASS, `./scripts/check_kernel_prefixes.sh` PASS, `pytest tools/tests/` PASS, Inkling `verify_m1_parity.py --golden-cmp --reps 1` `0`-bit PASS.
+- **Milestone 3 Stage 3B (`5d86692`, `fleetq #16129` gate PASS, `m3-reviewer-3b` SIGN-OFF):**
+  - **`m3-engine-batch-mtp` (`c79645c` + `aea594a` + `89f7f6d`):** Wired NAX prefill (`p.prompt && rows >= 16`), `B=1..16` batched decode (`0`-bit vs `B=1`) + chunk interleaving (`busy_chunk`), exact FP8 `HeadScreen` (`B=1, T=0`), parallel expert restack (`<= 8` threads), built-in `mtp.layers.0` spec (`SpecMode::Mtp` default, `Qwen4StateCodec` layout v2 `MTPX` + `f_mtp`, `qw4_mtp_qsa_compress` cache-index grouping, commit-by-replay GDN/conv/PLE/QSA rollback, Mode B verify, `vllm:spec_decode_*`), `DYNAMO_NO_M3_*` rollbacks, `Active` `std::list` lifetime + `max_model_len` emit boundary + COW MTP QSA mirror.
+  - **Stage 3B Gate (`fleetq #16129`, `main` @ `5d86692`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest --output-on-failure` **13/13 PASS** (`126.89s`, incl. `test_qwen4_forward` 616 checks), `check_kernel_prefixes.sh` OK (`88` decls), `pytest tools/tests/` `110 passed, 1 skipped` (`4.94s`).
 
 ## Open Questions / M3 Remaining Items
 
-1. **Stage 3B (`m3-engine-batch-mtp`):** Wire NAX prefill (`rows >= 16`), true batched decode `B=1..16`, exact FP8 `HeadScreen`, parallel expert restacking, built-in `mtp.layers.0` spec (`SpecMode::Mtp` default, `0`-bit `T=0` `off == mtp`, Mode B verify, commit-by-replay GDN rollback), `1M` config/init audit, all behind `DYNAMO_NO_M3_*=1`.
-2. **Stage 3C (`qwen4-v0.2.0`):** Full `3x golden-dump`, G2 `KL21`, MTP parity vs `hf-mtp-reconstructed`, live `off == mtp` `0`-bit across contexts, NIAH `70K->1M`, Inkling non-regression, official `localeval speed` + `GSM8K-25`, tag & push `qwen4-v0.2.0`.
-3. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until user sign-off).
-4. Resolve G3 (SGLang `Qwen4-35B-A3B-FP8` golden fixture if available).
+1. **Stage 3C (`qwen4-v0.2.0`):** Full 35B `3x golden-dump`, G2 `KL21`, MTP parity vs `hf-mtp-reconstructed`, live `off == mtp` `0`-bit across contexts, NIAH `70K->1M`, Inkling non-regression, official `localeval speed` + `GSM8K-25`, tag & push `qwen4-v0.2.0`.
+2. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until user sign-off).
+3. Resolve G3 (SGLang `Qwen4-35B-A3B-FP8` golden fixture if available).
 
 ## Next Steps
 
-1. Stage 3B (`m3-engine-batch-mtp`): wire NAX prefill, batched decode `B=1..16`, `HeadScreen`, built-in `mtp.layers.0`, and `1M` in `Qwen4Engine`.
-2. Stage 3C (`qwen4-v0.2.0`): run full 35B gates, live `off == mtp` parity, NIAH `70K->1M`, Inkling parity, and `localeval` speed + `GSM8K-25`.
+1. Stage 3C (`qwen4-v0.2.0`): run full 35B gates, live `off == mtp` parity, NIAH `70K->1M`, Inkling parity, and `localeval` speed + `GSM8K-25`.
 
 ## Reverted Losers (Do Not Retry)
 
