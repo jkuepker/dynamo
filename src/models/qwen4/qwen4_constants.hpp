@@ -1,0 +1,76 @@
+#pragma once
+
+// src/models/qwen4/qwen4_constants.hpp — Qwen4 family constants (namespace dynamo::qwen4).
+//
+// FAMILY ISOLATION (AGENTS.md §2.3): every Qwen4-specific number lives here (or in the kernel header for the
+// kernel-geometry constants). Shared code never sees them. The 35B values are the contract §1.1 numbers and are
+// asserted against the bundle JSON metadata at load; every other (e.g. tiny test) geometry is config-driven.
+
+#include "dynamo/kv_cache.hpp"
+
+#include <cstdint>
+
+namespace dynamo::qwen4 {
+
+// ---------------------------------------------------------------------------------------------------------
+// Bundle / codec identity
+// ---------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kFamilyConfigVersion   = 1;   // JSON "family_config_version"
+inline constexpr uint16_t kCodecLayoutVersion    = 1;   // RecurrentStateCodec::layout_version (bump on any change)
+inline constexpr uint32_t kResumeGranularity     = 64;  // absolute GDN chunk grid (contract §4.5, roadmap §6.6)
+inline constexpr uint32_t kBuildFingerprintVersion = 1; // salts the BLAKE3 build fingerprint
+
+// Snapshot section tags (RecurrentStateSnapshot / `.idt` v2 payload). Offsets are 16 KiB aligned.
+inline constexpr uint32_t kTagGdnState  = snapshot_tag('G', 'D', 'N', 'S'); // F32 [L_gdn, Hv, 128, 128]
+inline constexpr uint32_t kTagGdnConv   = snapshot_tag('G', 'D', 'N', 'C'); // BF16 [L_gdn, 3, C_gdn]
+inline constexpr uint32_t kTagQsaTail   = snapshot_tag('Q', 'S', 'A', 'T'); // BF16 [L_full, 4, 128]
+inline constexpr uint32_t kTagPleConv   = snapshot_tag('P', 'L', 'E', 'C'); // BF16 [9, hc*D] ++ I32 ple_ngram_ctx[2]
+inline constexpr uint32_t kTagPartialKv = snapshot_tag('P', 'K', 'V', 'S'); // per full layer: K rows, V rows, QSA keys
+
+// ---------------------------------------------------------------------------------------------------------
+// Qwen4-35B-A3B-FP8 contract §1.1 dimensions (asserted when the bundle claims the 35B geometry)
+// ---------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t k35bHidden          = 2048;
+inline constexpr uint32_t k35bVocab           = 248320;
+inline constexpr uint32_t k35bLayers          = 40;
+inline constexpr uint32_t k35bFullLayers      = 10;
+inline constexpr uint32_t k35bHeads           = 16;
+inline constexpr uint32_t k35bKvHeads         = 2;
+inline constexpr uint32_t k35bHeadDim         = 256;
+inline constexpr uint32_t k35bLinKHeads       = 16;
+inline constexpr uint32_t k35bLinVHeads       = 32;
+inline constexpr uint32_t k35bExperts         = 256;
+inline constexpr uint32_t k35bTopK            = 8;
+inline constexpr uint32_t k35bMoeInter        = 512;
+inline constexpr uint32_t k35bSharedInter     = 512;
+inline constexpr uint32_t k35bHcCount         = 4;
+inline constexpr uint32_t k35bHcLowrank       = 256;
+inline constexpr uint32_t k35bIndexerHeads    = 4;
+inline constexpr uint32_t k35bIndexerBudget   = 2048;
+inline constexpr int32_t  k35bEosId           = 248044;  // <|endoftext|>
+inline constexpr int32_t  k35bImEndId         = 248046;  // <|im_end|>
+inline constexpr uint64_t k35bPlePaddedRows   = 160003584ULL;
+
+// PLE hashing constants (contract §5.1)
+inline constexpr uint64_t kSplitmixGamma = 0x9E3779B97F4A7C15ULL;
+inline constexpr uint64_t kSplitmixM1    = 0xBF58476D1CE4E5B9ULL;
+inline constexpr uint64_t kSplitmixM2    = 0x94D049BB133111EBULL;
+inline constexpr uint64_t kPlePrime1     = 10007ULL;
+inline constexpr uint64_t kDefaultPleSeed = 1234ULL;
+
+// ---------------------------------------------------------------------------------------------------------
+// Engine limits
+// ---------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (sequential per slot in M2)
+inline constexpr uint32_t kMaxPassRows          = 1024; // activation scratch rows per prefill pass (multiple of 64)
+inline constexpr uint32_t kGdnChunkCallTokens   = 512;  // gdn_chunk tokens per dispatch (bounds the work scratch)
+inline constexpr uint32_t kQsaRowBlock          = 64;   // QSA score/topk/sparse-attention query rows per block
+inline constexpr uint32_t kLogitRowBlock        = 64;   // lm_head rows per frame for prompt_logprobs
+inline constexpr uint32_t kMoeRowBlock          = 8;    // moe_layer composite row cap (QW4_MAX_ROWS)
+inline constexpr uint32_t kWeightShardCount     = 20;   // residency shards 0..19 hold weights
+inline constexpr uint32_t kRuntimeShardFirst    = 20;   // shards 20..23 hold scratch / slot state / PLE staging
+inline constexpr uint32_t kRuntimeShardCount    = 4;
+inline constexpr uint32_t kPleStagingBuffers    = 2;    // double-buffered wired PLE staging ring
+inline constexpr uint32_t kGdnTapeRows          = 7;    // replay tape rows (R <= 8 verify; reserved for M3 spec)
+
+} // namespace dynamo::qwen4

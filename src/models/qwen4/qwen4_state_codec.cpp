@@ -1,0 +1,272 @@
+// src/models/qwen4/qwen4_state_codec.cpp — Qwen4SlotState allocation + RecurrentStateCodec (sectioned snapshots).
+
+#include "qwen4_state_codec.hpp"
+
+#include "qwen4_constants.hpp"
+#include "kernels/qwen4_kernels.hpp"
+
+#include "cache/kv_pool_views.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace dynamo::qwen4 {
+
+namespace {
+
+constexpr uint64_t kAlign = kSsdFileAlign;
+uint64_t align_up(uint64_t v) { return ((v + kAlign - 1u) / kAlign) * kAlign; }
+
+Status cerr(const std::string& m) { return Status::Err(ErrorCode::FormatError, "qwen4 codec: " + m); }
+
+uint64_t gdn_state_bytes(const Qwen4Config& c) { return uint64_t(c.num_gdn()) * c.lin_v_heads * 128u * 128u * 4u; }
+uint64_t gdn_conv_bytes(const Qwen4Config& c) { return uint64_t(c.num_gdn()) * 3u * c.gdn_conv_dim() * 2u; }
+uint64_t ple_ring_bytes(const Qwen4Config& c) { return uint64_t(QW4_PLE_CONV_LAGS) * c.hc_width() * 2u; }
+uint64_t qsa_tail_bytes(const Qwen4Config& c) { return uint64_t(c.num_full()) * QW4_QSA_RATIO * QW4_QSA_DIM * 2u; }
+uint64_t kv_row_bytes(const Qwen4Config& c) { return uint64_t(c.num_kv_heads) * c.head_dim * 2u; }
+constexpr uint64_t kKeyRowBytes = QW4_QSA_DIM * 2u;
+
+Status alloc_zeroed(MetalDevice& dev, uint64_t bytes, MetalBuffer* out) {
+    Status st = dev.alloc_shared(std::max<uint64_t>(bytes, 16), 16384, out);
+    if (!st.ok()) return st;
+    if (out->host_ptr == nullptr) return Status::Err(ErrorCode::MetalError, "qwen4 slot state: buffer not host visible");
+    std::memset(out->host_ptr, 0, static_cast<size_t>(out->size));
+    return Status::Ok();
+}
+
+} // namespace
+
+// =============================================================================================================
+// Qwen4SlotState
+// =============================================================================================================
+Status Qwen4SlotState::create(MetalDevice& dev, const Qwen4Config& c, uint32_t max_model_len,
+                              std::unique_ptr<Qwen4SlotState>* out) {
+    auto s = std::make_unique<Qwen4SlotState>();
+    for (uint32_t i = 0; i < 2; ++i) {
+        Status st = alloc_zeroed(dev, gdn_state_bytes(c), &s->gdn_state[i]);
+        if (!st.ok()) return st;
+        st = alloc_zeroed(dev, gdn_conv_bytes(c), &s->gdn_conv[i]);
+        if (!st.ok()) return st;
+        st = alloc_zeroed(dev, ple_ring_bytes(c), &s->ple_ring[i]);
+        if (!st.ok()) return st;
+    }
+    Status st = alloc_zeroed(dev, uint64_t(kGdnTapeRows) * c.num_gdn() * gdn_tape_row_bytes(c.lin_k_heads, c.lin_v_heads),
+                             &s->gdn_tape);
+    if (!st.ok()) return st;
+    st = alloc_zeroed(dev, qsa_tail_bytes(c), &s->qsa_tail);
+    if (!st.ok()) return st;
+    s->qsa_groups_cap = (max_model_len + QW4_QSA_RATIO - 1u) / QW4_QSA_RATIO + 1u;
+    s->qsa_keys.resize(c.num_full());
+    for (auto& kb : s->qsa_keys) {
+        st = dev.alloc_unwired_shared(((uint64_t(s->qsa_groups_cap) * kKeyRowBytes + 16383u) / 16384u) * 16384u, &kb);
+        if (!st.ok()) return st;
+        if (kb.host_ptr == nullptr) return Status::Err(ErrorCode::MetalError, "qwen4 slot state: qsa keys not host visible");
+    }
+    s->reset(c.eos_id);
+    *out = std::move(s);
+    return Status::Ok();
+}
+
+void Qwen4SlotState::reset(int32_t eos) noexcept {
+    for (uint32_t i = 0; i < 2; ++i) {
+        std::memset(gdn_state[i].host_ptr, 0, static_cast<size_t>(gdn_state[i].size));
+        std::memset(gdn_conv[i].host_ptr, 0, static_cast<size_t>(gdn_conv[i].size));
+        std::memset(ple_ring[i].host_ptr, 0, static_cast<size_t>(ple_ring[i].size));
+    }
+    std::memset(qsa_tail.host_ptr, 0, static_cast<size_t>(qsa_tail.size));
+    gdn_cur = conv_cur = ple_cur = 0;
+    ple_ctx[0] = ple_ctx[1] = eos;
+    // qsa_keys rows are always written (compress) before they are read (score), so they need no clearing.
+}
+
+uint64_t Qwen4SlotState::wired_bytes() const noexcept {
+    uint64_t b = gdn_tape.size + qsa_tail.size;
+    for (uint32_t i = 0; i < 2; ++i) b += gdn_state[i].size + gdn_conv[i].size + ple_ring[i].size;
+    return b;
+}
+
+void Qwen4SlotState::for_each_wired(void (*fn)(void*, const MetalBuffer&), void* ctx) const {
+    for (uint32_t i = 0; i < 2; ++i) {
+        fn(ctx, gdn_state[i]);
+        fn(ctx, gdn_conv[i]);
+        fn(ctx, ple_ring[i]);
+    }
+    fn(ctx, gdn_tape);
+    fn(ctx, qsa_tail);
+}
+
+// =============================================================================================================
+// Qwen4StateCodec
+// =============================================================================================================
+Qwen4StateCodec::Qwen4StateCodec(const Qwen4Config& cfg) : cfg_(cfg) {}
+
+uint16_t Qwen4StateCodec::layout_version() const noexcept { return kCodecLayoutVersion; }
+uint32_t Qwen4StateCodec::resume_granularity() const noexcept { return kResumeGranularity; }
+
+bool Qwen4StateCodec::is_snapshot_boundary(int32_t token_id) const noexcept {
+    return token_id >= 0 && (token_id == cfg_.eos_id || token_id == cfg_.im_end_id);
+}
+
+uint32_t Qwen4StateCodec::page_tokens() const noexcept {
+    return mgr_ != nullptr ? kv_pool_geometry(*mgr_).page_tokens : kDefaultGlobalPageTokens;
+}
+
+Qwen4StateCodec::Layout Qwen4StateCodec::layout_for(uint32_t prompt_len) const noexcept {
+    Layout L{};
+    const uint32_t pt = page_tokens();
+    L.base           = (prompt_len / pt) * pt;
+    L.partial_rows   = prompt_len - L.base;
+    L.partial_groups = prompt_len / QW4_QSA_RATIO - L.base / QW4_QSA_RATIO;
+    L.gdn_state = gdn_state_bytes(cfg_);
+    L.gdn_conv  = gdn_conv_bytes(cfg_);
+    L.qsa_tail  = qsa_tail_bytes(cfg_);
+    L.ple       = cfg_.ple.present ? ple_ring_bytes(cfg_) + 2u * sizeof(int32_t) : 0;
+    L.pkv       = uint64_t(cfg_.num_full()) *
+                  (2u * uint64_t(L.partial_rows) * kv_row_bytes(cfg_) + uint64_t(L.partial_groups) * kKeyRowBytes);
+    const uint64_t sizes[5] = {L.gdn_state, L.gdn_conv, L.qsa_tail, L.ple, L.pkv};
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+        L.off[i] = off;
+        off = align_up(off + sizes[i]);
+    }
+    L.total = std::max<uint64_t>(off, kAlign);
+    return L;
+}
+
+uint64_t Qwen4StateCodec::snapshot_bytes(const SequenceKVState&, uint32_t prompt_len) const noexcept {
+    return layout_for(prompt_len).total;
+}
+
+Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t n_tokens) const {
+    if (mgr_ == nullptr || slot.family == nullptr) return cerr("mirror: codec not bound");
+    const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
+    const uint32_t pt = page_tokens();
+    const uint64_t gpp = pt / QW4_QSA_RATIO;            // groups per page
+    const uint64_t page_key_bytes = gpp * kKeyRowBytes;
+    const uint32_t full_pages = std::min<uint32_t>(n_tokens / pt, static_cast<uint32_t>(slot.full_page_ids.size()));
+    for (uint32_t f = 0; f < cfg_.num_full(); ++f) {
+        const FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, f);
+        if (v.index_keys.host_ptr == nullptr) return cerr("mirror: pool index plane not host visible");
+        const auto* src = static_cast<const uint8_t*>(st->qsa_keys[f].host_ptr);
+        auto* dst = static_cast<uint8_t*>(v.index_keys.host_ptr);
+        for (uint32_t i = 0; i < full_pages; ++i) {
+            const int32_t pid = slot.full_page_ids[i];
+            if (pid < 0 || uint64_t(pid + 1) * page_key_bytes > v.index_keys.size) return cerr("mirror: bad page id");
+            std::memcpy(dst + uint64_t(pid) * page_key_bytes, src + uint64_t(i) * page_key_bytes, page_key_bytes);
+        }
+    }
+    return Status::Ok();
+}
+
+Status Qwen4StateCodec::capture(const SequenceKVState& slot, MetalCommandStream&, uint32_t prompt_len,
+                                RecurrentStateSnapshot* out) {
+    if (out == nullptr || slot.family == nullptr || mgr_ == nullptr) return cerr("capture: codec/slot not bound");
+    if ((prompt_len % kResumeGranularity) != 0) return cerr("capture: prompt_len off the 64-token grid");
+    if (prompt_len > slot.seq_len) return cerr("capture: prompt_len beyond committed tokens");
+    const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
+    const Layout L = layout_for(prompt_len);
+    Status s = cache::AlignedBuffer::allocate(L.total, &out->payload);
+    if (!s.ok()) return s;
+    uint8_t* p = out->payload.ptr;
+
+    std::memcpy(p + L.off[0], st->gdn_state[st->gdn_cur].host_ptr, L.gdn_state);
+    std::memcpy(p + L.off[1], st->gdn_conv[st->conv_cur].host_ptr, L.gdn_conv);
+    std::memcpy(p + L.off[2], st->qsa_tail.host_ptr, L.qsa_tail);
+    if (L.ple > 0) {
+        const uint64_t rb = ple_ring_bytes(cfg_);
+        std::memcpy(p + L.off[3], st->ple_ring[st->ple_cur].host_ptr, rb);
+        std::memcpy(p + L.off[3] + rb, st->ple_ctx, 2u * sizeof(int32_t));
+    }
+    if (L.pkv > 0) {
+        const uint32_t pt = page_tokens();
+        const uint32_t pidx = L.base / pt;
+        if (pidx >= slot.full_page_ids.size()) return cerr("capture: partial page not allocated");
+        const int32_t pid = slot.full_page_ids[pidx];
+        const uint64_t rb = kv_row_bytes(cfg_), page_bytes = uint64_t(pt) * rb;
+        uint8_t* q = p + L.off[4];
+        for (uint32_t f = 0; f < cfg_.num_full(); ++f) {
+            const FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, f);
+            if (v.kv_cache_k.host_ptr == nullptr || v.kv_cache_v.host_ptr == nullptr) return cerr("capture: pool not host visible");
+            const uint64_t n = uint64_t(L.partial_rows) * rb;
+            std::memcpy(q, static_cast<const uint8_t*>(v.kv_cache_k.host_ptr) + uint64_t(pid) * page_bytes, n);
+            q += n;
+            std::memcpy(q, static_cast<const uint8_t*>(v.kv_cache_v.host_ptr) + uint64_t(pid) * page_bytes, n);
+            q += n;
+            const uint64_t kn = uint64_t(L.partial_groups) * kKeyRowBytes;
+            std::memcpy(q, static_cast<const uint8_t*>(st->qsa_keys[f].host_ptr) +
+                               uint64_t(L.base / QW4_QSA_RATIO) * kKeyRowBytes, kn);
+            q += kn;
+        }
+    }
+    const uint32_t tags[5] = {kTagGdnState, kTagGdnConv, kTagQsaTail, kTagPleConv, kTagPartialKv};
+    const uint64_t sizes[5] = {L.gdn_state, L.gdn_conv, L.qsa_tail, L.ple, L.pkv};
+    out->num_sections = 5;
+    for (uint32_t i = 0; i < 5; ++i) out->sections[i] = SnapshotSectionDesc{tags[i], 0u, L.off[i], sizes[i]};
+    out->prompt_len = prompt_len;
+    out->family = ModelFamily::Qwen4;
+    out->layout_version = kCodecLayoutVersion;
+    return Status::Ok();
+}
+
+Status Qwen4StateCodec::restore(SequenceKVState& slot, MetalCommandStream&, const RecurrentStateSnapshot& snap,
+                                uint32_t resume_len) {
+    if (slot.family == nullptr || mgr_ == nullptr) return cerr("restore: codec/slot not bound");
+    if (snap.family != ModelFamily::Qwen4 || snap.layout_version != kCodecLayoutVersion) return cerr("restore: foreign snapshot");
+    if (resume_len != snap.prompt_len || (resume_len % kResumeGranularity) != 0) {
+        return cerr("restore: Qwen4 resumes only exactly at the 64-aligned snapshot length");
+    }
+    auto* st = static_cast<Qwen4SlotState*>(slot.family);
+    const Layout L = layout_for(resume_len);
+    const uint32_t tags[5] = {kTagGdnState, kTagGdnConv, kTagQsaTail, kTagPleConv, kTagPartialKv};
+    const uint64_t sizes[5] = {L.gdn_state, L.gdn_conv, L.qsa_tail, L.ple, L.pkv};
+    if (snap.num_sections != 5 || !snap.payload.valid()) return cerr("restore: bad section count");
+    for (uint32_t i = 0; i < 5; ++i) {
+        const SnapshotSectionDesc& d = snap.sections[i];
+        if (d.tag != tags[i] || d.bytes != sizes[i] || d.offset + d.bytes > snap.payload.size) {
+            return cerr("restore: section " + std::to_string(i) + " mismatch (geometry changed?)");
+        }
+    }
+    const uint8_t* p = snap.payload.ptr;
+    std::memcpy(st->gdn_state[st->gdn_cur].host_ptr, p + snap.sections[0].offset, L.gdn_state);
+    std::memcpy(st->gdn_conv[st->conv_cur].host_ptr, p + snap.sections[1].offset, L.gdn_conv);
+    std::memcpy(st->qsa_tail.host_ptr, p + snap.sections[2].offset, L.qsa_tail);
+    if (L.ple > 0) {
+        const uint64_t rb = ple_ring_bytes(cfg_);
+        std::memcpy(st->ple_ring[st->ple_cur].host_ptr, p + snap.sections[3].offset, rb);
+        std::memcpy(st->ple_ctx, p + snap.sections[3].offset + rb, 2u * sizeof(int32_t));
+    }
+
+    const uint32_t pt = page_tokens();
+    const uint64_t gpp = pt / QW4_QSA_RATIO, page_key_bytes = gpp * kKeyRowBytes;
+    const uint64_t rb = kv_row_bytes(cfg_), page_bytes = uint64_t(pt) * rb;
+    const uint32_t full_pages = L.base / pt;
+    if (slot.full_page_ids.size() < full_pages + (L.partial_rows > 0 ? 1u : 0u)) return cerr("restore: pages not allocated");
+    const uint8_t* q = p + snap.sections[4].offset;
+    for (uint32_t f = 0; f < cfg_.num_full(); ++f) {
+        const FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, f);
+        if (v.index_keys.host_ptr == nullptr || v.kv_cache_k.host_ptr == nullptr) return cerr("restore: pool not host visible");
+        auto* keys = static_cast<uint8_t*>(st->qsa_keys[f].host_ptr);
+        // Completed groups of restored FULL pages come from the pool's index plane (mirrored at capture time).
+        for (uint32_t i = 0; i < full_pages; ++i) {
+            const int32_t pid = slot.full_page_ids[i];
+            std::memcpy(keys + uint64_t(i) * page_key_bytes,
+                        static_cast<const uint8_t*>(v.index_keys.host_ptr) + uint64_t(pid) * page_key_bytes,
+                        page_key_bytes);
+        }
+        if (L.partial_rows > 0) {
+            const int32_t pid = slot.full_page_ids[full_pages];
+            const uint64_t n = uint64_t(L.partial_rows) * rb;
+            std::memcpy(static_cast<uint8_t*>(v.kv_cache_k.host_ptr) + uint64_t(pid) * page_bytes, q, n);
+            q += n;
+            std::memcpy(static_cast<uint8_t*>(v.kv_cache_v.host_ptr) + uint64_t(pid) * page_bytes, q, n);
+            q += n;
+            const uint64_t kn = uint64_t(L.partial_groups) * kKeyRowBytes;
+            std::memcpy(keys + uint64_t(L.base / QW4_QSA_RATIO) * kKeyRowBytes, q, kn);
+            q += kn;
+        }
+    }
+    return Status::Ok();
+}
+
+} // namespace dynamo::qwen4
