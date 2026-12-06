@@ -43,12 +43,13 @@ kernel void qw4_qsa_compress(
     threadgroup float tg_kn[QW4_QSA_DIM];
     const uint g = p.g_lo + tg;
     const uint d = tid;
+    const uint lpos0 = p.pos0 + p.pos_offset; // logical position of row 0 (pos_offset = 0: M2 behaviour)
 
     float sum = 0.0f;
     for (uint i = 0u; i < QW4_QSA_RATIO; ++i) {
         const uint pos = g * QW4_QSA_RATIO + i;
-        const ushort b = (pos < p.pos0) ? tail[(pos % QW4_QSA_RATIO) * QW4_QSA_DIM + d]
-                                        : k_rows[ulong(pos - p.pos0) * p.k_stride + d];
+        const ushort b = (pos < lpos0) ? tail[(pos % QW4_QSA_RATIO) * QW4_QSA_DIM + d]
+                                       : k_rows[ulong(pos - lpos0) * p.k_stride + d];
         sum += qw4_bf2f(b);
     }
     const float kbar = qw4_rA(sum * 0.25f);
@@ -80,7 +81,7 @@ kernel void qw4_qsa_tail_commit(
     uint                       tid    [[thread_index_in_threadgroup]])
 {
     for (uint i = 0u; i < p.accepted; ++i) {
-        const uint pos = p.pos0 + i;
+        const uint pos = p.pos0 + p.pos_offset + i;
         tail[(pos % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[ulong(i) * p.k_stride + tid];
     }
 }
@@ -474,6 +475,563 @@ kernel void qw4_attn_ref(
         for (uint s = 0u; s < 8u; ++s) {
             L += tg_l[s];
             O += tg_o[s][d];
+        }
+        const float ov = qw4_rA(precise::divide(O, L));
+        const float gv = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[ulong(r) * p.g_row_stride + ulong(h) * p.g_head_stride + d])));
+        out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = qw4_f2bf(ov * gv);
+    }
+}
+
+// =========================================================================================================
+// M3: parallel QSA indexer (bit-identical scores, exact chunked top-512) + split-KV FlashDecoding.
+// =========================================================================================================
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_qsa_score_rf: bit-identical to qw4_qsa_score (same per-(row, head) sequential fma chain over d = 0..127,
+// same ascending-head ReLU sum, same precise divide), but one key row is read ONCE for all R rows and the
+// 4 heads of a group run on 4 adjacent lanes (cache-friendly 2 KiB working set per simdgroup instead of
+// 32 strided 256 B rows per thread). q rows are staged in threadgroup memory (padded against bank conflicts).
+// Buffers: 0 q BF16 | 1 pool BF16 [G, 128] | 2 scores F32 [R, score_stride] | 3 params (Qw4QsaScoreParams).
+// Grid ceil(n_groups / 64) x 256 threads. R <= 8, n_heads <= 4. Pool addressing is 64-bit.
+// ---------------------------------------------------------------------------------------------------------
+constant uint kQw4QPad = QW4_QSA_DIM + 4u;
+
+kernel void qw4_qsa_score_rf(
+    device const ushort*        q      [[buffer(0)]],
+    device const ushort*        pool   [[buffer(1)]],
+    device float*               scores [[buffer(2)]],
+    constant Qw4QsaScoreParams& p      [[buffer(3)]],
+    uint                        tg     [[threadgroup_position_in_grid]],
+    uint                        tid    [[thread_index_in_threadgroup]],
+    uint                        lane   [[thread_index_in_simdgroup]])
+{
+    threadgroup float tq[QW4_MAX_ROWS * 4u * kQw4QPad];
+    const uint R = min(p.rows, QW4_MAX_ROWS);
+    const uint H = min(p.n_heads, 4u);
+    for (uint i = tid; i < R * H * QW4_QSA_DIM; i += 256u) {
+        const uint r = i / (H * QW4_QSA_DIM);
+        const uint hh = (i / QW4_QSA_DIM) % H;
+        const uint d = i % QW4_QSA_DIM;
+        tq[(r * 4u + hh) * kQw4QPad + d] =
+            qw4_bf2f(q[ulong(r) * p.q_row_stride + ulong(hh) * p.q_head_stride + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint g = tg * 64u + (tid >> 2);
+    const uint h = tid & 3u;
+    const bool gv = g < p.n_groups;
+    device const uint4* k4 = reinterpret_cast<device const uint4*>(pool + ulong(gv ? g : 0u) * QW4_QSA_DIM);
+    float dot[QW4_MAX_ROWS];
+    for (uint r = 0u; r < QW4_MAX_ROWS; ++r) {
+        dot[r] = 0.0f;
+    }
+    if (h < H) {
+        threadgroup const float* qh = tq + h * kQw4QPad;
+        for (uint c = 0u; c < QW4_QSA_DIM / 8u; ++c) {
+            float kf[8];
+            qw4_unpack8(k4[c], kf);
+            for (uint r = 0u; r < QW4_MAX_ROWS; ++r) {
+                if (r < R) {
+                    threadgroup const float* qr = qh + r * 4u * kQw4QPad + c * 8u;
+                    float a = dot[r];
+                    for (uint e = 0u; e < 8u; ++e) {
+                        a = fma(qr[e], kf[e], a);
+                    }
+                    dot[r] = a;
+                }
+            }
+        }
+    }
+    for (uint r = 0u; r < QW4_MAX_ROWS; ++r) {
+        if (r < R) {
+            float tot = 0.0f;
+            for (uint hh = 0u; hh < 4u; ++hh) {
+                const float dv = simd_shuffle(dot[r], ushort((lane & ~3u) | hh));
+                if (hh < H) {
+                    tot += max(dv, 0.0f);
+                }
+            }
+            const uint t = p.pos0 + r;
+            const uint cg = (t + 1u) / QW4_QSA_RATIO;
+            if (h == 0u && gv) {
+                scores[ulong(r) * p.score_stride + g] = (g < cg) ? precise::divide(tot, kQw4SqrtQsaDim) : -INFINITY;
+            }
+        }
+    }
+}
+
+// Parallel bin search for the radix select: threads 0..255 scan the 256 bins from the top; the unique thread
+// whose inclusive count first reaches st[1] (remaining) narrows st[0] (prefix) / st[1]. 3 barriers.
+static inline void qw4_radix_pick(threadgroup atomic_uint* hist, threadgroup uint* st, threadgroup uint* sgt,
+                                  uint shift, uint tid, uint sg, uint lane) {
+    uint c = 0u;
+    uint incl = 0u;
+    if (tid < 256u) {
+        c = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
+        incl = simd_prefix_inclusive_sum(c);
+        if (lane == 31u) {
+            sgt[sg] = incl;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        uint base = 0u;
+        for (uint i = 0u; i < sg; ++i) {
+            base += sgt[i];
+        }
+        const uint inc = base + incl;
+        const uint exc = inc - c;
+        const uint rem = st[1];
+        if (inc >= rem && exc < rem) {
+            st[2] = st[0] | ((255u - tid) << shift);
+            st[3] = rem - exc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        st[0] = st[2];
+        st[1] = st[3];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_qsa_select_chunk: exact top-min(budget, n) of one QW4_QSA_CHUNK-group chunk of one row by
+// (score desc, g asc) (radix select on FP32 order keys, ties -> lower g), emitted in ascending g order.
+//   direct = 1 (the row fits one chunk): writes the final ascending selection + count.
+//   direct = 0: writes (key, g) candidates for qw4_qsa_select_merge. The union of per-chunk top-budget sets
+//   contains the global top-budget set under the same total order, so the merge is exact.
+// Dense rows (cg <= budget) select every group (direct: written here; otherwise by the merge kernel).
+// Buffers: 0 scores F32 [R, score_stride] | 1 cand_key U32 [R, n_chunks, budget] | 2 cand_g U32 (same)
+//          3 cand_cnt U32 [R, n_chunks] | 4 sel I32 [R, sel_stride] | 5 sel_count U32 [R] | 6 params
+// Grid (n_chunks, R) x 1024 threads (4 consecutive groups per thread).
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_qsa_select_chunk(
+    device const float*         scores    [[buffer(0)]],
+    device uint*                cand_key  [[buffer(1)]],
+    device uint*                cand_g    [[buffer(2)]],
+    device uint*                cand_cnt  [[buffer(3)]],
+    device int*                 sel       [[buffer(4)]],
+    device uint*                sel_count [[buffer(5)]],
+    constant Qw4QsaSelectParams& p        [[buffer(6)]],
+    uint2                       tg        [[threadgroup_position_in_grid]],
+    uint                        tid       [[thread_index_in_threadgroup]],
+    uint                        sg        [[simdgroup_index_in_threadgroup]],
+    uint                        lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup atomic_uint hist[256];
+    threadgroup uint st[4];
+    threadgroup uint sgt[33];
+
+    const uint chunk = tg.x;
+    const uint r = tg.y;
+    const uint t = p.pos0 + r;
+    const uint cg = (t + 1u) / QW4_QSA_RATIO;
+    const uint B = p.budget_groups;
+    if (cg <= B) {
+        if (p.direct != 0u && chunk == 0u) {
+            for (uint g = tid; g < cg; g += 1024u) {
+                sel[ulong(r) * p.sel_stride + g] = int(g);
+            }
+            if (tid == 0u) {
+                sel_count[r] = cg;
+            }
+        }
+        return;
+    }
+    const uint c0 = chunk * p.chunk;
+    const ulong cslot = ulong(r) * p.n_chunks + chunk;
+    if (c0 >= cg) {
+        if (p.direct == 0u && tid == 0u) {
+            cand_cnt[cslot] = 0u;
+        }
+        return;
+    }
+    const uint c1 = min(cg, c0 + p.chunk);
+    const uint n = c1 - c0;
+    device const float* row = scores + ulong(r) * p.score_stride;
+
+    uint key[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint g = c0 + tid * 4u + j;
+        key[j] = (g < c1) ? qw4_order_key(row[g]) : 0u; // valid keys are always > 0
+    }
+    uint T = 0u;
+    uint need_eq = 0u;
+    if (n > B) {
+        if (tid == 0u) {
+            st[0] = 0u;
+            st[1] = B;
+        }
+        uint mask = 0u;
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            const uint shift = 24u - 8u * pass;
+            if (tid < 256u) {
+                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint prefix = st[0];
+            for (uint j = 0u; j < 4u; ++j) {
+                if (key[j] != 0u && (key[j] & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(key[j] >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qw4_radix_pick(hist, st, sgt, shift, tid, sg, lane);
+            mask |= 0xFFu << shift;
+        }
+        T = st[0];
+        need_eq = st[1];
+    }
+    uint my_eq = 0u;
+    for (uint j = 0u; j < 4u; ++j) {
+        my_eq += (key[j] != 0u && key[j] == T) ? 1u : 0u;
+    }
+    uint tot = 0u;
+    uint eq_rank = qw4_block_excl_scan(my_eq, sgt, tid, sg, lane, tot);
+    bool take[4];
+    uint my_take = 0u;
+    for (uint j = 0u; j < 4u; ++j) {
+        const bool eq = key[j] != 0u && key[j] == T;
+        take[j] = key[j] != 0u && (key[j] > T || (eq && eq_rank < need_eq));
+        eq_rank += eq ? 1u : 0u;
+        my_take += take[j] ? 1u : 0u;
+    }
+    uint opos = qw4_block_excl_scan(my_take, sgt, tid, sg, lane, tot);
+    for (uint j = 0u; j < 4u; ++j) {
+        if (take[j]) {
+            const uint g = c0 + tid * 4u + j;
+            if (p.direct != 0u) {
+                sel[ulong(r) * p.sel_stride + opos] = int(g);
+            } else {
+                cand_key[cslot * B + opos] = key[j];
+                cand_g[cslot * B + opos] = g;
+            }
+            ++opos;
+        }
+    }
+    if (tid == 0u) {
+        if (p.direct != 0u) {
+            sel_count[r] = min(n, B);
+        } else {
+            cand_cnt[cslot] = min(n, B);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_qsa_select_merge: exact top-budget over the per-chunk candidates of each row (chunk-major, ascending g
+// inside a chunk => slot order == ascending g), emitted ascending. Dense rows write the identity selection.
+// Buffers: 0 cand_key | 1 cand_g | 2 cand_cnt | 3 sel I32 [R, sel_stride] | 4 sel_count U32 [R] | 5 params.
+// Grid R x 1024 threads.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_qsa_select_merge(
+    device const uint*           cand_key  [[buffer(0)]],
+    device const uint*           cand_g    [[buffer(1)]],
+    device const uint*           cand_cnt  [[buffer(2)]],
+    device int*                  sel       [[buffer(3)]],
+    device uint*                 sel_count [[buffer(4)]],
+    constant Qw4QsaSelectParams& p         [[buffer(5)]],
+    uint                         r         [[threadgroup_position_in_grid]],
+    uint                         tid       [[thread_index_in_threadgroup]],
+    uint                         sg        [[simdgroup_index_in_threadgroup]],
+    uint                         lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup atomic_uint hist[256];
+    threadgroup uint st[4];
+    threadgroup uint sgt[33];
+    threadgroup uint tcnt[64];
+
+    const uint t = p.pos0 + r;
+    const uint cg = (t + 1u) / QW4_QSA_RATIO;
+    const uint B = p.budget_groups;
+    device int* out = sel + ulong(r) * p.sel_stride;
+    if (cg <= B) {
+        for (uint g = tid; g < cg; g += 1024u) {
+            out[g] = int(g);
+        }
+        if (tid == 0u) {
+            sel_count[r] = cg;
+        }
+        return;
+    }
+    const uint nch = min((cg + p.chunk - 1u) / p.chunk, min(p.n_chunks, 64u));
+    if (tid < nch) {
+        tcnt[tid] = cand_cnt[ulong(r) * p.n_chunks + tid];
+    }
+    if (tid == 0u) {
+        st[0] = 0u;
+        st[1] = B;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint M = nch * B;
+    const uint per = (M + 1023u) / 1024u;
+    const uint q0 = min(tid * per, M);
+    const uint q1 = min(q0 + per, M);
+    device const uint* keys = cand_key + ulong(r) * p.n_chunks * B;
+    device const uint* gids = cand_g + ulong(r) * p.n_chunks * B;
+
+    uint mask = 0u;
+    for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - 8u * pass;
+        if (tid < 256u) {
+            atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint prefix = st[0];
+        for (uint q = q0; q < q1; ++q) {
+            if ((q % B) < tcnt[q / B]) {
+                const uint k = keys[q];
+                if ((k & mask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw4_radix_pick(hist, st, sgt, shift, tid, sg, lane);
+        mask |= 0xFFu << shift;
+    }
+    const uint T = st[0];
+    const uint need_eq = st[1];
+
+    uint my_eq = 0u;
+    for (uint q = q0; q < q1; ++q) {
+        my_eq += ((q % B) < tcnt[q / B] && keys[q] == T) ? 1u : 0u;
+    }
+    uint tot = 0u;
+    uint eq_rank = qw4_block_excl_scan(my_eq, sgt, tid, sg, lane, tot);
+    uint my_take = 0u;
+    {
+        uint er = eq_rank;
+        for (uint q = q0; q < q1; ++q) {
+            if ((q % B) < tcnt[q / B]) {
+                const uint k = keys[q];
+                const bool eq = k == T;
+                my_take += (k > T || (eq && er < need_eq)) ? 1u : 0u;
+                er += eq ? 1u : 0u;
+            }
+        }
+    }
+    uint opos = qw4_block_excl_scan(my_take, sgt, tid, sg, lane, tot);
+    for (uint q = q0; q < q1; ++q) {
+        if ((q % B) < tcnt[q / B]) {
+            const uint k = keys[q];
+            const bool eq = k == T;
+            if (k > T || (eq && eq_rank < need_eq)) {
+                out[opos++] = int(gids[q]);
+            }
+            eq_rank += eq ? 1u : 0u;
+        }
+    }
+    if (tid == 0u) {
+        sel_count[r] = B;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Split-KV FlashDecoding (qw4_attn_split + qw4_attn_merge).
+//   Visible set V(t) exactly as qw4_attn_decode (dense {0..t} or QSA groups + tail). Its nvis keys are cut into
+//   nsplit = ceil(nvis / chunk) contiguous splits, chunk = max(min_chunk, ceil(nvis / max_splits)): a function
+//   of nvis only, so a row's partition never depends on R, B or the other rows (rows-exact / batch-exact).
+//   Split pass: one threadgroup per (KV head, split, row); simdgroup hh owns query head kvh * G + hh (GQA K/V
+//   rows shared through L1), lane owns 8 contiguous dims (one 16-byte K and V load per key), keys in fixed
+//   4-key steps with an FP32 log2-domain online softmax. Writes (m, l, o[head_dim]) per (row, head, split).
+//   Merge pass: per (head, row, dim), fixed order s = 0..nsplit-1: M = max m_s, L = sum l_s 2^(m_s - M),
+//   O = sum o_s 2^(m_s - M); out = rA(rA(O / L) * rA(sigmoid(gate))).
+//   Batched (batched = 1): row r reads its own Qw4AttnSlot (page table, selection, position) => B slots with
+//   heterogeneous lengths / regimes decode in one launch, each bit-identical to its single-slot call.
+// Buffers (split): 0 q | 1 k_pool | 2 v_pool | 3 page_table | 4 sel | 5 sel_count | 6 slots | 7 part_o F32
+//   8 part_ml F32 | 9 params. Grid (Hk, max_splits, rows) x 256.
+// Buffers (merge): 0 gate | 1 sel_count | 2 slots | 3 part_o | 4 part_ml | 5 out | 6 params. Grid (H, rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4VisRow {
+    uint t;
+    uint nvis;
+    uint nsel4;
+    uint tail0;
+    device const int* selrow;
+    device const int* pt;
+};
+
+static inline Qw4VisRow qw4_vis_row(constant Qw4AttnSplitParams& p, device const int* page_table,
+                                    device const int* sel, device const uint* sel_count,
+                                    device const Qw4AttnSlot* slots, uint r) {
+    Qw4VisRow v;
+    uint sparse;
+    uint nsel = 0u;
+    if (p.batched != 0u) {
+        device const Qw4AttnSlot& s = slots[r];
+        v.t = s.t;
+        v.pt = s.page_table;
+        v.selrow = s.sel;
+        sparse = s.sparse;
+        if (sparse != 0u) {
+            nsel = s.sel_count[0];
+        }
+    } else {
+        v.t = p.pos0 + r;
+        v.pt = page_table;
+        v.selrow = sel + ulong(r) * p.sel_stride;
+        sparse = p.sparse;
+        if (sparse != 0u) {
+            nsel = sel_count[r];
+        }
+    }
+    if (sparse != 0u) {
+        const uint cg = (v.t + 1u) / QW4_QSA_RATIO;
+        v.nsel4 = nsel * QW4_QSA_RATIO;
+        v.tail0 = cg * QW4_QSA_RATIO;
+        v.nvis = v.nsel4 + (v.t + 1u - v.tail0);
+    } else {
+        v.nsel4 = 0u;
+        v.tail0 = 0u;
+        v.nvis = v.t + 1u;
+    }
+    return v;
+}
+
+static inline uint qw4_vis_pos(thread const Qw4VisRow& v, uint i) {
+    if (i < v.nsel4) {
+        return uint(v.selrow[i / QW4_QSA_RATIO]) * QW4_QSA_RATIO + (i % QW4_QSA_RATIO);
+    }
+    return v.tail0 + (i - v.nsel4);
+}
+
+static inline uint qw4_split_chunk(constant Qw4AttnSplitParams& p, uint nvis) {
+    const uint ms = max(p.max_splits, 1u);
+    return max(max(p.min_chunk, 1u), (nvis + ms - 1u) / ms);
+}
+
+kernel void qw4_attn_split(
+    device const ushort*        q          [[buffer(0)]],
+    device const ushort*        k_pool     [[buffer(1)]],
+    device const ushort*        v_pool     [[buffer(2)]],
+    device const int*           page_table [[buffer(3)]],
+    device const int*           sel        [[buffer(4)]],
+    device const uint*          sel_count  [[buffer(5)]],
+    device const Qw4AttnSlot*   slots      [[buffer(6)]],
+    device float*               part_o     [[buffer(7)]],
+    device float*               part_ml    [[buffer(8)]],
+    constant Qw4AttnSplitParams& p         [[buffer(9)]],
+    uint3                       tg         [[threadgroup_position_in_grid]],
+    uint                        sg         [[simdgroup_index_in_threadgroup]],
+    uint                        lane       [[thread_index_in_simdgroup]])
+{
+    const uint kvh = tg.x;
+    const uint s = tg.y;
+    const uint r = tg.z;
+    const Qw4VisRow vr = qw4_vis_row(p, page_table, sel, sel_count, slots, r);
+    const uint chunk = qw4_split_chunk(p, vr.nvis);
+    const uint nsplit = (vr.nvis + chunk - 1u) / chunk;
+    if (s >= nsplit) {
+        return;
+    }
+    const uint i0 = s * chunk;
+    const uint i1 = min(vr.nvis, i0 + chunk);
+    const uint G = max(p.heads / p.hk, 1u);
+    const uint lanes = p.head_dim / 8u;
+    const bool la = lane < lanes;
+    const float sl2 = p.scale * kQw4Log2e;
+
+    for (uint hh = sg; hh < G; hh += 8u) {
+        const uint h = kvh * G + hh;
+        float qf[8];
+        float o[8];
+        for (uint e = 0u; e < 8u; ++e) {
+            qf[e] = 0.0f;
+            o[e] = 0.0f;
+        }
+        if (la) {
+            qw4_unpack8(*reinterpret_cast<device const uint4*>(q + ulong(r) * p.q_row_stride +
+                                                              ulong(h) * p.q_head_stride + lane * 8u), qf);
+        }
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (uint i = i0; i < i1; i += 4u) {
+            const uint nb = min(4u, i1 - i);
+            uint4 kq[4];
+            uint4 vq[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                kq[b] = uint4(0u);
+                vq[b] = uint4(0u);
+                if (b < nb && la) {
+                    const uint pos = qw4_vis_pos(vr, i + b);
+                    const ulong a = qw4_kv_addr(vr.pt, pos, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                    kq[b] = *reinterpret_cast<device const uint4*>(k_pool + a);
+                    vq[b] = *reinterpret_cast<device const uint4*>(v_pool + a);
+                }
+            }
+            float sc[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                float kf[8];
+                qw4_unpack8(kq[b], kf);
+                float acc = 0.0f;
+                for (uint e = 0u; e < 8u; ++e) {
+                    acc = fma(qf[e], kf[e], acc);
+                }
+                sc[b] = (b < nb) ? qw4_simd_sum(acc) * sl2 : -INFINITY;
+            }
+            const float mn = max(max(m, max(sc[0], sc[1])), max(sc[2], sc[3]));
+            const float corr = (m == -INFINITY) ? 0.0f : precise::exp2(m - mn);
+            float pe[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                pe[b] = (b < nb) ? precise::exp2(sc[b] - mn) : 0.0f;
+            }
+            l = (((l * corr + pe[0]) + pe[1]) + pe[2]) + pe[3];
+            for (uint e = 0u; e < 8u; ++e) {
+                o[e] *= corr;
+            }
+            for (uint b = 0u; b < 4u; ++b) {
+                float vf[8];
+                qw4_unpack8(vq[b], vf);
+                for (uint e = 0u; e < 8u; ++e) {
+                    o[e] = fma(pe[b], vf[e], o[e]);
+                }
+            }
+            m = mn;
+        }
+        const ulong slot = (ulong(r) * p.heads + h) * p.max_splits + s;
+        if (la) {
+            device float4* po = reinterpret_cast<device float4*>(part_o + slot * p.head_dim + lane * 8u);
+            po[0] = float4(o[0], o[1], o[2], o[3]);
+            po[1] = float4(o[4], o[5], o[6], o[7]);
+        }
+        if (lane == 0u) {
+            part_ml[slot * 2u] = m;
+            part_ml[slot * 2u + 1u] = l;
+        }
+    }
+}
+
+kernel void qw4_attn_merge(
+    device const ushort*        gate      [[buffer(0)]],
+    device const uint*          sel_count [[buffer(1)]],
+    device const Qw4AttnSlot*   slots     [[buffer(2)]],
+    device const float*         part_o    [[buffer(3)]],
+    device const float*         part_ml   [[buffer(4)]],
+    device ushort*              out       [[buffer(5)]],
+    constant Qw4AttnSplitParams& p        [[buffer(6)]],
+    uint2                       tg        [[threadgroup_position_in_grid]],
+    uint                        tid       [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x;
+    const uint r = tg.y;
+    const Qw4VisRow vr = qw4_vis_row(p, nullptr, nullptr, sel_count, slots, r);
+    const uint chunk = qw4_split_chunk(p, vr.nvis);
+    const uint nsplit = (vr.nvis + chunk - 1u) / chunk;
+    const ulong base = (ulong(r) * p.heads + h) * p.max_splits;
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        float M = part_ml[base * 2u];
+        for (uint s = 1u; s < nsplit; ++s) {
+            M = max(M, part_ml[(base + s) * 2u]);
+        }
+        float L = 0.0f;
+        float O = 0.0f;
+        for (uint s = 0u; s < nsplit; ++s) {
+            const float ms = part_ml[(base + s) * 2u];
+            const float f = (ms == -INFINITY) ? 0.0f : precise::exp2(ms - M);
+            L = fma(part_ml[(base + s) * 2u + 1u], f, L);
+            O = fma(part_o[(base + s) * p.head_dim + d], f, O);
         }
         const float ov = qw4_rA(precise::divide(O, L));
         const float gv = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[ulong(r) * p.g_row_stride + ulong(h) * p.g_head_stride + d])));

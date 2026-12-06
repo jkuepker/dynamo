@@ -103,6 +103,39 @@ enum class Kernel : uint32_t {
     Sample,
     SpecVerifyModeB,
     PhiloxFill,
+    // ---- M3 decode optimisation (appended; M2 kernels above stay the rollback / ABBA baseline) ----
+    Bf16GemvRfR1,
+    Bf16GemvRfR2,
+    Bf16GemvRfR4,
+    Bf16GemvRfR8,
+    Bf16GemvRfR16,
+    Bf16GemvRfUa,
+    MoeUnionRf,
+    MoeGateUpRfR1,
+    MoeGateUpRfR4,
+    MoeGateUpRfR8,
+    MoeGateUpRfR16,
+    MoeDownCombineRfR1,
+    MoeDownCombineRfR4,
+    MoeDownCombineRfR8,
+    MoeDownCombineRfR16,
+    E4m3Probe,
+    QsaScoreRf,
+    QsaSelectChunk,
+    QsaSelectMerge,
+    AttnSplit,
+    AttnMerge,
+    GdnRecurrentBatch,
+    HeadQuantizeFp8,
+    HeadScreenFp8C1,
+    HeadScreenFp8C2,
+    HeadScreenFp8C4,
+    HeadScreenCollect,
+    HeadScreenCompact,
+    HeadGather,
+    HeadArgmax,
+    Bf16GemvRfR4N1,
+    Bf16GemvRfR8N1,
     Count
 };
 
@@ -117,7 +150,48 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_attn_ref",       "qw4_ple_ngram_ids",  "qw4_ple_gather",      "qw4_ple_gate",
     "qw4_ple_conv",       "qw4_argmax",         "qw4_sample",          "qw4_spec_verify_mode_b",
     "qw4_philox_fill",
+    // M3
+    "qw4_bf16_gemv_rf_r1",        "qw4_bf16_gemv_rf_r2",        "qw4_bf16_gemv_rf_r4",
+    "qw4_bf16_gemv_rf_r8",        "qw4_bf16_gemv_rf_r16",       "qw4_bf16_gemv_rf_ua",
+    "qw4_moe_union_rf",
+    "qw4_moe_gate_up_rf_r1",      "qw4_moe_gate_up_rf_r4",      "qw4_moe_gate_up_rf_r8",
+    "qw4_moe_gate_up_rf_r16",
+    "qw4_moe_down_combine_rf_r1", "qw4_moe_down_combine_rf_r4", "qw4_moe_down_combine_rf_r8",
+    "qw4_moe_down_combine_rf_r16",
+    "qw4_e4m3_probe",
+    "qw4_qsa_score_rf",           "qw4_qsa_select_chunk",       "qw4_qsa_select_merge",
+    "qw4_attn_split",             "qw4_attn_merge",
+    "qw4_gdn_recurrent_batch",
+    "qw4_head_quantize_fp8",
+    "qw4_head_screen_fp8_c1",     "qw4_head_screen_fp8_c2",     "qw4_head_screen_fp8_c4",
+    "qw4_head_screen_collect",    "qw4_head_screen_compact",
+    "qw4_head_gather",            "qw4_head_argmax",
+    "qw4_bf16_gemv_rf_r4n1",      "qw4_bf16_gemv_rf_r8n1",
 };
+
+// ---------------------------------------------------------------------------------------------------------
+// M3 decode-optimisation switches (AGENTS.md §7 rollback flags). `init()` reads the env flags once; tests and
+// benchmarks flip them at runtime (`set_opts`) for within-process paired ABBA against the M2 baseline.
+//   DYNAMO_NO_QW4_ROOFLINE_GEMV=1  -> M2 qw4_bf16_gemv            (roofline GEMV is bit-identical to it)
+//   DYNAMO_NO_QW4_ROOFLINE_MOE=1   -> M2 union / gate_up / down / combine (roofline MoE is bit-identical)
+//   DYNAMO_NO_QW4_PARALLEL_QSA=1   -> M2 qw4_qsa_score / qw4_qsa_topk (parallel index is bit-identical)
+//   DYNAMO_NO_QW4_SPLIT_KV=1       -> M2 qw4_attn_decode           (split-KV: different but fixed FP32 order)
+//   DYNAMO_NO_QW4_HEAD_SCREEN=1    -> full BF16 lm_head GEMV + qw4_argmax in head_screen_argmax()
+// ---------------------------------------------------------------------------------------------------------
+struct Qwen4KernelOpts {
+    bool roofline_gemv = true;
+    bool roofline_moe  = true;
+    bool parallel_qsa  = true;
+    bool split_kv      = true;
+    bool head_screen   = true;
+};
+
+inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
+inline constexpr uint32_t kQsaMaxChunks    = 64;    // 64 * 4096 groups = 1,048,576 tokens
+inline constexpr uint32_t kAttnMaxSplits   = 64;    // split slots per (row, head)
+inline constexpr uint32_t kAttnMinChunk    = 64;    // keys per split lower bound
+inline constexpr uint32_t kHeadScreenCap   = 64;    // C_cap
+inline constexpr uint32_t kHeadScreenChunks = 64;   // collect threadgroups
 
 // GDN replay-tape row size (bytes): k [Hk*128] + v [Hv*128] BF16, g + beta [Hv] F32, mixed_qkv BF16.
 constexpr uint32_t gdn_tape_row_bytes(uint32_t hk, uint32_t hv) {
@@ -463,6 +537,7 @@ struct QsaCompressArgs {
     uint32_t   rows     = 1;
     uint32_t   k_stride = 0;
     float      eps      = kRmsEps;
+    uint32_t   pos_offset = 0;  // M3: logical position of row r = pos0 + pos_offset + r (MTP compresses at p + 1)
 };
 
 struct QsaTailCommitArgs {
@@ -471,6 +546,7 @@ struct QsaTailCommitArgs {
     uint32_t   pos0     = 0;
     uint32_t   accepted = 1;
     uint32_t   k_stride = 0;
+    uint32_t   pos_offset = 0;  // M3: tail slot of row i = (pos0 + pos_offset + i) % 4
 };
 
 struct QsaScoreArgs {
@@ -651,6 +727,124 @@ struct PhiloxArgs {
 };
 
 // ---------------------------------------------------------------------------------------------------------
+// M3 argument structs
+// ---------------------------------------------------------------------------------------------------------
+
+// Fused routed-expert down projection + w_k + combine (+ shared expert + HcWrite): replaces moe_down +
+// moe_combine with bit-identical output and no y_experts round trip. rows <= 16.
+struct MoeDownCombineArgs {
+    BufferView       h;             // BF16 [rows, top_k, d_ff]
+    BufferView       ids;           // I32 [rows, top_k]
+    BufferView       weights;       // BF16 [rows, top_k]
+    BufferView       union_ids;     // I32 [rows * top_k]
+    BufferView       union_count;   // U32 [1]
+    BufferView       shared;        // BF16 [rows, shared_stride] (has_shared)
+    BufferView       shared_gate;   // BF16 [rows, gate_stride]   (has_shared)
+    BufferView       out;           // BF16 [rows, out_stride]
+    BufferView       hc_x;          // BF16 [rows, hc_row_stride] (hc_fuse)
+    BufferView       hc_inj;        // BF16 [rows, inj_stride]    (hc_fuse)
+    MoeExpertWeights ew;
+    uint32_t         rows          = 1;
+    uint32_t         top_k         = 8;
+    uint32_t         shared_stride = 0;
+    uint32_t         gate_stride   = 1;
+    uint32_t         out_stride    = 0;
+    bool             has_shared    = true;
+    bool             hf_bitwise    = false;
+    bool             hc_fuse       = false;
+    uint32_t         hc_count      = 4;
+    uint32_t         hc_row_stride = 0;
+    uint32_t         inj_stride    = 0;
+};
+
+// Full QSA indexer step (score -> barrier -> exact top-budget) for rows <= 8, any context up to 1M tokens.
+struct QsaIndexArgs {
+    BufferView q;              // BF16 [rows, q_row_stride] indexer queries (after RoPE)
+    BufferView pool;           // BF16 [G, 128] compressed keys
+    BufferView scores;         // F32 [rows, score_stride] scratch
+    BufferView sel;            // I32 [rows, sel_stride]
+    BufferView sel_count;      // U32 [rows]
+    uint32_t   rows          = 1;
+    uint32_t   pos0          = 0;
+    uint32_t   n_heads       = 4;
+    uint32_t   q_row_stride  = 0;
+    uint32_t   q_head_stride = 128;
+    uint32_t   score_stride  = 0;  // 0 => cg(pos0 + rows - 1)
+    uint32_t   budget_groups = kQsaBudgetGroups;
+    uint32_t   sel_stride    = 0;  // 0 => budget_groups
+};
+
+// Batched attention decode: B <= 16 slots, one query row each, every slot with its own page table, position,
+// selection mode and QSA selection (Qw4AttnSlot GPU descriptors). Split-KV only (no M2 equivalent).
+struct AttnBatchArgs {
+    BufferView q;              // BF16 [B, q_row_stride]
+    BufferView gate;           // BF16 [B, g_row_stride]
+    BufferView k_pool, v_pool; // BF16 paged pools (shared by all slots)
+    BufferView slots;          // Qw4AttnSlot [B]
+    BufferView out;            // BF16 [B, o_row_stride]
+    uint32_t   batch         = 1;
+    uint32_t   heads         = 16;
+    uint32_t   hk            = 2;
+    uint32_t   head_dim      = 256;
+    uint32_t   page_tokens   = 256;
+    uint32_t   q_row_stride  = 0;
+    uint32_t   q_head_stride = 0;
+    uint32_t   g_row_stride  = 0;
+    uint32_t   g_head_stride = 0;
+    uint32_t   o_row_stride  = 0;
+    uint32_t   o_head_stride = 0;
+    float      scale         = 0.0f;
+};
+
+// Batched GDN decode: B <= 16 independent sequences (Qw4GdnBatchSlot GPU descriptors), each bit-identical to
+// a gdn_recurrent call with the same rows (no tape).
+struct GdnRecurrentBatchArgs {
+    BufferView slots;          // Qw4GdnBatchSlot [batch]
+    uint32_t   batch      = 1;
+    uint32_t   rows       = 1; // rows per slot
+    uint32_t   hv         = 32;
+    uint32_t   hk         = 16;
+    uint32_t   qkv_stride = 0; // 0 => 2*hk*128 + hv*128
+    bool       write_out  = true;
+};
+
+// Startup quantisation of the BF16 lm_head into the FP8 screen operand (+ rigorous per-row error bound).
+struct HeadQuantArgs {
+    BufferView w;              // BF16 [vocab, d]
+    BufferView q;              // U8 [vocab, d]
+    BufferView scale;          // F32 [vocab]
+    BufferView err;            // F32 [vocab]
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;
+};
+
+inline constexpr uint32_t head_screen_blocks(uint32_t vocab) { return (vocab + 31u) / 32u; }
+
+// Exact greedy lm_head for one row: FP8 screen -> candidates (<= 64) -> exact BF16 re-evaluation -> argmax.
+// out_id / out_val are bit-identical to bf16_gemv(out_f32) + argmax over the full vocabulary.
+struct HeadScreenArgs {
+    BufferView x;              // BF16 [d] final normed hidden state
+    BufferView w;              // BF16 [vocab, d] lm_head
+    BufferView q, scale, err;  // head_quantize_fp8 outputs
+    // scratch
+    BufferView hi;             // F32 [vocab]
+    BufferView blk;            // U32 [head_screen_blocks(vocab)]
+    BufferView cand;           // U32 [kHeadScreenChunks, kHeadScreenCap]
+    BufferView ccnt;           // U32 [kHeadScreenChunks]
+    BufferView list;           // U32 [kHeadScreenCap]
+    BufferView hdr;            // U32 [4] {count, fallback, n_candidates, 0}
+    BufferView indirect;       // U32 [3] indirect threadgroup counts
+    BufferView z;              // F32 [vocab] gathered logits (vocab entries on the fallback path)
+    // outputs
+    BufferView out_id;         // I32 [1]
+    BufferView out_val;        // F32 [1]
+    BufferView out_info;       // U32 [2] {fallback, n_candidates} (screen path only)
+    uint32_t   vocab          = 0;
+    uint32_t   d              = 0;
+    bool       force_fallback = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------
 // Pipeline cache + dispatchers
 // ---------------------------------------------------------------------------------------------------------
 class Qwen4Kernels final {
@@ -710,11 +904,36 @@ public:
     Status spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& a) const;
     Status philox_fill(MetalCommandStream& s, const PhiloxArgs& a) const;
 
+    // ---- M3 decode optimisation ----
+    // Runtime switches (initialised from the DYNAMO_NO_QW4_* env flags in init()).
+    const Qwen4KernelOpts& opts() const noexcept { return opts_; }
+    void set_opts(const Qwen4KernelOpts& o) noexcept { opts_ = o; }
+
+    // Batched / verify BF16 GEMV over any row count (16-row roofline dispatches; K % 8 tails allowed).
+    Status bf16_gemv_batch(MetalCommandStream& s, const Bf16GemvArgs& a) const;
+    Status moe_down_combine(MetalCommandStream& s, const MoeDownCombineArgs& a) const;
+    // E4M3 decode probe (G0): out_m2 / out_m3 F32 [256].
+    Status e4m3_probe(MetalCommandStream& s, const BufferView& out_m2, const BufferView& out_m3) const;
+    Status qsa_index(MetalCommandStream& s, const QsaIndexArgs& a) const;
+    Status attn_decode_batch(MetalCommandStream& s, const AttnBatchArgs& a) const;
+    Status gdn_recurrent_batch(MetalCommandStream& s, const GdnRecurrentBatchArgs& a) const;
+    Status head_quantize_fp8(MetalCommandStream& s, const HeadQuantArgs& a) const;
+    Status head_screen_argmax(MetalCommandStream& s, const HeadScreenArgs& a) const;
+
 private:
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
+    Status gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const;
+    Status attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b) const;
+    bool   split_ok(const AttnArgs& a) const noexcept;
 
     std::array<MetalPipeline, static_cast<size_t>(Kernel::Count)> pipes_{};
     bool ready_ = false;
+    Qwen4KernelOpts opts_{};
+    // Internal 2-slot scratch rings (adjacent un-barriered calls never share a slot).
+    MetalBuffer attn_part_[2];      // split-KV partials: o F32 [16, 16, 64, 256] + (m, l) F32 [16, 16, 64, 2]
+    MetalBuffer qsa_cand_[2];       // QSA candidates: key + g U32 [8, 64, 512] + count U32 [8, 64]
+    mutable uint32_t attn_ring_ = 0;
+    mutable uint32_t qsa_ring_  = 0;
 };
 
 } // namespace dynamo::qwen4
