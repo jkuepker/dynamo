@@ -301,22 +301,43 @@ struct OptsGuard {
     OptsGuard& operator=(const OptsGuard&) = delete;
 };
 
+// Every M5 switch off (= all DYNAMO_NO_QW4_M5_*=1): the exact M4 dispatch sequences.
+void clear_m5(Qwen4KernelOpts& o) {
+    o.m5_gemv_2d = o.m5_batch_screen = o.m5_q4_draft = o.m5_fuse_norm_rope = o.m5_replay_all = false;
+}
+
 Qwen4KernelOpts m2_opts() {
     Qwen4KernelOpts o;
     o.roofline_gemv = o.roofline_moe = o.parallel_qsa = o.split_kv = o.head_screen = false;
     o.m4_small_n = o.m4_moe_2d = o.m4_hc_fuse = false;
+    clear_m5(o);
     return o;
 }
 
-// Exact M3 paths (every M4 switch off): the M3 tests / ABBA baselines stay M3 whatever the M4 defaults are.
+// Exact M3 paths (every M4 / M5 switch off): the M3 tests / ABBA baselines stay M3 whatever the newer defaults are.
 Qwen4KernelOpts m3_opts() {
     Qwen4KernelOpts o;
     o.m4_small_n = o.m4_moe_2d = o.m4_hc_fuse = false;
+    clear_m5(o);
     return o;
 }
 
-// M4 defaults (every switch on).
-Qwen4KernelOpts m4_opts() { return Qwen4KernelOpts{}; }
+// Exact M4 paths (every M4 switch on, every M5 switch off).
+Qwen4KernelOpts m4_opts() {
+    Qwen4KernelOpts o;
+    clear_m5(o);
+    return o;
+}
+
+// M5 paths (every switch on), with the batched HeadScreen forced for every R = 1..16 so its kernels are exercised
+// (and ABBA'd) at every row count; m5_default_opts() keeps the production R routing.
+Qwen4KernelOpts m5_opts() {
+    Qwen4KernelOpts o;
+    o.m5_batch_screen_lo = 1;
+    o.m5_batch_screen_hi = QW4_MAX_BATCH;
+    return o;
+}
+Qwen4KernelOpts m5_default_opts() { return Qwen4KernelOpts{}; }
 
 // =========================================================================================================
 // Random data
@@ -3979,7 +4000,7 @@ void abba_pair(const char* name, double bytes, int reps, FB&& base, FA&& cand) {
     Abba4Row row{name, median(tb), median(ta), bytes, median(rr), lo, hi};
     report(ok && std::isfinite(row.speedup), "ABBA %s timed (%d paired cycles after warm-up)", name, cycles - 1);
     g_abba4.push_back(row);
-    std::printf("  [ABBA4] %-46s base %9.1f us | M4 %9.1f us | %.3fx (paired range %.3f..%.3f)\n", name,
+    std::printf("  [ABBA4] %-46s base %9.1f us | cand %9.1f us | %.3fx (paired range %.3f..%.3f)\n", name,
                 row.base_us, row.cand_us, row.speedup, lo, hi);
 }
 
@@ -4912,6 +4933,1030 @@ void test_m4_bench() {
     }
 }
 
+// =========================================================================================================
+// 10. M5 decode optimisation: 2D-grid GEMV, multi-row parallel QSA select, batched exact FP8 HeadScreen, Q4-g64
+//     MTP draft head, 0-bit decode / MTP fusions. Every exact M5 path is memcmp-identical to the M4 path it
+//     replaces (both sides pinned with OptsGuard so the DYNAMO_NO_QW4_M5_*=1 run still exercises both).
+// =========================================================================================================
+
+// ---------------------------------------------------------------------------------------------------------
+// GEMV: rows > 16 as one 2D grid == M4 16-row host loop == M2
+// ---------------------------------------------------------------------------------------------------------
+struct GemvCase {
+    uint32_t N, K;
+    bool     f32, hc_fuse;
+    uint32_t hc_act;
+};
+
+void test_m5_gemv() {
+    std::printf("\n== M5 BF16 GEMV: rows > 16 in ONE 2D grid (tiny-N 1-simdgroup tiles, TGX candidate) == M4 loop (0-bit) ==\n");
+    const Qwen4KernelOpts o4 = m4_opts(), o5 = m5_opts(), o2 = m2_opts();
+    const GemvCase cases[] = {
+        {640, 2048, false, false, 0},  // idx_qk
+        {4, 8192, false, false, 2},    // hc.inject (fused hc_act 2), K = hc * D
+        {1, 2048, false, false, 0},    // shared-expert scalar gate
+        {256, 8192, false, false, 1},  // hc.down (fused hc_act 1)
+        {2048, 512, false, true, 0},   // shared-expert down + fused HcWrite
+        {777, 1000, true, false, 0},   // F32 out, odd N
+        {300, 1003, false, false, 0},  // K % 8 != 0 -> unaligned 2D variant
+        {32, 2048, false, false, 0},   // tiny-N boundary
+        {33, 2048, false, false, 0},
+    };
+    for (const GemvCase& g : cases) {
+        const bool aligned = (g.K % 8u) == 0;
+        for (uint32_t rows : {17u, 31u, 48u, 64u}) {
+            const uint32_t yb = g.f32 ? 4 : 2, hc = 4;
+            Buf bx = make_buf(size_t(rows) * g.K * 2), bw = make_buf(size_t(g.N) * g.K * 2);
+            fast_bf16(bx.as<uint16_t>(), size_t(rows) * g.K, 1.0f);
+            fast_bf16(bw.as<uint16_t>(), size_t(g.N) * g.K, 0.05f);
+            Buf inj = make_buf(size_t(rows) * hc * 2), X0 = make_buf(size_t(rows) * hc * g.N * 2);
+            for (uint32_t i = 0; i < rows * hc; ++i) inj.as<uint16_t>()[i] = f2bf(2.0f * rA(urand(0.05f, 0.95f)));
+            fast_bf16(X0.as<uint16_t>(), size_t(rows) * hc * g.N, 2.0f);
+            struct Out {
+                Buf y, X;
+            };
+            auto run = [&](const Qwen4KernelOpts& o, bool batch_api, Kernel pinned) -> Out {
+                Out out{make_buf(size_t(rows) * g.N * yb), make_buf(X0.bytes())};
+                fill_sentinel(out.y);
+                std::memcpy(out.X.as<uint8_t>(), X0.as<uint8_t>(), X0.bytes());
+                OptsGuard og(o);
+                const Status st = run_frame([&](MetalCommandStream& s) {
+                    Bf16GemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.y = out.y.view(); a.rows = rows; a.n = g.N; a.k = g.K;
+                    a.out_f32 = g.f32; a.hc_fuse = g.hc_fuse; a.hc_x = out.X.view(); a.hc_inj = inj.view();
+                    a.hc_count = hc; a.hc_act = g.hc_act;
+                    if (pinned != Kernel::Count) return K().bf16_gemv_pinned(s, a, pinned);
+                    return batch_api ? K().bf16_gemv_batch(s, a) : K().bf16_gemv(s, a);
+                });
+                if (!st.ok()) report(false, "gemv run: %s", st.message.c_str());
+                return out;
+            };
+            const size_t ybytes = size_t(rows) * g.N * yb;
+            Out r4 = run(o4, true, Kernel::Count), r5 = run(o5, true, Kernel::Count);
+            const size_t sent = g.f32 ? count_sentinel_u32(r5.y.as<uint32_t>(), ybytes / 4)
+                                      : count_sentinel_u16(r5.y.as<uint16_t>(), ybytes / 2);
+            bool ok = same_bytes(r4.y.as<uint8_t>(), r5.y.as<uint8_t>(), ybytes) &&
+                      same_bytes(r4.X.as<uint8_t>(), r5.X.as<uint8_t>(), X0.bytes()) && sent == 0;
+            bool m2ok = true;
+            if (aligned) {
+                Out r2 = run(o2, false, Kernel::Count);
+                m2ok = same_bytes(r2.y.as<uint8_t>(), r5.y.as<uint8_t>(), ybytes) &&
+                       same_bytes(r2.X.as<uint8_t>(), r5.X.as<uint8_t>(), X0.bytes());
+            }
+            // Pinned variants through the 2D grid (every tiling of the same rows is the same per-row arithmetic).
+            size_t pin_bad = 0;
+            if (aligned) {
+                for (Kernel kk : {Kernel::Bf16GemvRfR16, Kernel::Bf16GemvRfR16S1, Kernel::Bf16GemvRfR4S1,
+                                  Kernel::Bf16GemvRfR16Tgx, Kernel::Bf16GemvRfR8N1, Kernel::Bf16GemvRfR1S4}) {
+                    Out rp = run(o5, true, kk);
+                    pin_bad += !same_bytes(rp.y.as<uint8_t>(), r4.y.as<uint8_t>(), ybytes) ||
+                               !same_bytes(rp.X.as<uint8_t>(), r4.X.as<uint8_t>(), X0.bytes());
+                }
+            } else {
+                Out rp = run(o5, true, Kernel::Bf16GemvRfUa);
+                pin_bad += !same_bytes(rp.y.as<uint8_t>(), r4.y.as<uint8_t>(), ybytes);
+            }
+            report(ok && m2ok && pin_bad == 0,
+                   "[%u->%u]%s%s%s R=%u: M5 2D grid == M4 16-row loop%s (y%s), pinned 2D tilings %s (0-bit; %zu bad)",
+                   g.K, g.N, g.f32 ? " F32" : "", g.hc_fuse ? " +HcWrite" : "",
+                   g.hc_act == 1 ? " hc_act=1" : g.hc_act == 2 ? " hc_act=2" : "", rows, aligned ? " == M2" : "",
+                   g.hc_fuse ? " + HC streams" : "",
+                   aligned ? "r16/r16_s1/r4_s1/r16_tgx/r8n1/r1_s4" : "ua", pin_bad);
+        }
+    }
+    // TGX at R = 8..16 (single tile) == the M4 R16 / R8 variants.
+    {
+        const uint32_t N = 1000, KD = 2048;
+        Buf bx = make_buf(size_t(16) * KD * 2), bw = make_buf(size_t(N) * KD * 2);
+        fast_bf16(bx.as<uint16_t>(), size_t(16) * KD, 1.0f);
+        fast_bf16(bw.as<uint16_t>(), size_t(N) * KD, 0.05f);
+        size_t bad = 0;
+        for (uint32_t rows = 8; rows <= 16; ++rows) {
+            Buf ya = make_buf(size_t(rows) * N * 4), yb2 = make_buf(size_t(rows) * N * 4);
+            fill_sentinel(yb2);
+            OptsGuard og(o5);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                Bf16GemvArgs a;
+                a.x = bx.view(); a.w = bw.view(); a.rows = rows; a.n = N; a.k = KD; a.out_f32 = true;
+                a.y = ya.view();
+                TRY_ST(K().bf16_gemv_pinned(s, a, Kernel::Bf16GemvRfR16));
+                a.y = yb2.view();
+                return K().bf16_gemv_pinned(s, a, Kernel::Bf16GemvRfR16Tgx);
+            }));
+            bad += !same_bytes(ya.as<uint8_t>(), yb2.as<uint8_t>(), size_t(rows) * N * 4);
+        }
+        report(bad == 0, "qw4_bf16_gemv_rf_r16_tgx (threadgroup-staged x) == qw4_bf16_gemv_rf_r16 for R = 8..16, N = 1000 "
+                         "(partial last threadgroup; 0-bit; %zu bad)", bad);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// QSA: multi-row parallel radix select (rows up to 64) == M2 qw4_qsa_topk == stable CPU top-512
+// ---------------------------------------------------------------------------------------------------------
+void test_m5_qsa() {
+    std::printf("\n== M5 QSA: parallel exact top-512 for rows > 8 (direct 1-chunk dispatch / 8-row chunk+merge slices) ==\n");
+    Qwen4KernelOpts m2q = m5_opts();
+    m2q.parallel_qsa = false;
+    struct C {
+        uint32_t pos0, R;
+    };
+    const C cases[] = {{2040, 33}, {2030, 64}, {6000, 64}, {16300, 40}, {20000, 9},
+                       {20000, 64}, {70001, 17}, {100000, 16}, {131000, 64}};
+    for (const C& c : cases) {
+        const uint32_t ng = (c.pos0 + c.R) / 4;
+        const uint32_t nch = std::max(1u, (ng + kQsaChunkGroups - 1) / kQsaChunkGroups);
+        Buf bp = make_buf_from(tie_pool(ng));
+        Buf bq = make_buf_from(rand_bf16(size_t(c.R) * 4 * kQd, -0.5f, 1.0f));
+        QsaRun r2, r5;
+        {
+            OptsGuard g(m2q);
+            r2 = run_qsa(bq, bp, c.pos0, c.R);
+        }
+        {
+            OptsGuard g(m5_opts());
+            r5 = run_qsa(bq, bp, c.pos0, c.R);
+        }
+        if (r2.sel.empty() || r5.sel.empty()) return;
+        size_t ex = 0, dense = 0;
+        for (uint32_t r = 0; r < c.R; ++r) {
+            const uint32_t cg = (c.pos0 + r + 1) / 4;
+            dense += cg <= 512;
+            auto ref = topk_ref(r5.scores.data() + size_t(r) * ng, cg, 512);
+            ex += r5.cnt[r] != ref.size() || !same_bytes(r5.sel.data() + size_t(r) * 512, ref.data(), ref.size() * 4);
+        }
+        const bool same = same_bytes(r2.scores.data(), r5.scores.data(), r2.scores.size() * 4) &&
+                          same_bytes(r2.cnt.data(), r5.cnt.data(), c.R * 4) &&
+                          same_bytes(r2.sel.data(), r5.sel.data(), r2.sel.size() * 4);
+        report(same && ex == 0,
+               "R = %u, t = %u..%u (cg up to %u, %u chunk%s, %zu dense + %zu sparse rows, heavy ties): M5 selection == "
+               "M2 qw4_qsa_topk (0-bit, sentinel-filled) == stable top-512 (%zu row diffs)", c.R, c.pos0,
+               c.pos0 + c.R - 1, ng, nch,
+               nch == 1 ? ", ONE direct dispatch"
+                        : (c.R <= 16 ? "s, 8-row chunk+merge slices" : "s, R > 16: qw4_qsa_topk (slices lose)"),
+               dense, size_t(c.R) - dense, ex);
+        if ((c.pos0 == 20000 && c.R == 64) || (c.pos0 == 100000 && c.R == 16)) {
+            size_t rb = 0;
+            for (uint32_t r : {0u, 7u, 8u, 9u, 15u, 33u, 63u}) {
+                if (r >= c.R) continue;
+                OptsGuard g(m5_opts());
+                QsaRun one = run_qsa(bq, bp, c.pos0 + r, 1, r);
+                if (one.sel.empty()) return;
+                rb += one.cnt[0] != r5.cnt[r] || !same_bytes(one.sel.data(), r5.sel.data() + size_t(r) * 512, 512 * 4);
+            }
+            report(rb == 0, "rows-exact: rows 0 / 7 / 8 / 9 / 15 / 33 / 63 (< R) of R = %u, t = %u == 1-row calls "
+                   "(%zu diffs)", c.R, c.pos0, rb);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Fusions: rmsnorm_rope64, batched QSA compress / tail commit, multi-layer commit-replay
+// ---------------------------------------------------------------------------------------------------------
+void fill_gdn_tape(uint8_t* t, uint32_t rows, uint32_t trb, uint32_t hk, uint32_t hv) {
+    const uint32_t conv = 2u * hk * 128u + hv * 128u;
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint8_t* row = t + size_t(r) * trb;
+        fast_bf16(reinterpret_cast<uint16_t*>(row), size_t(hk) * 128, 1.0f);
+        fast_bf16(reinterpret_cast<uint16_t*>(row + hk * 256u), size_t(hv) * 128, 1.0f);
+        float* g = reinterpret_cast<float*>(row + hk * 256u + hv * 256u);
+        float* b = g + hv;
+        for (uint32_t j = 0; j < hv; ++j) {
+            g[j] = -urand(0.01f, 0.6f);
+            b[j] = urand(0.05f, 0.95f);
+        }
+        fast_bf16(reinterpret_cast<uint16_t*>(row + gdn_tape_mixed_off(hk, hv)), conv, 1.0f);
+    }
+}
+
+void test_m5_fuse() {
+    std::printf("\n== M5 0-bit fusions: rmsnorm_rope64, qsa_compress / tail_commit batch, multi-layer commit-replay ==\n");
+    const Qwen4KernelOpts o4 = m4_opts(), o5 = m5_opts();
+    auto inv = host_inv_freq();
+    Buf binv = make_buf_from(inv);
+    // ---- rmsnorm_rope64 ----
+    {
+        struct L {
+            const char* what;
+            uint32_t heads, hd, xseg, xrow, w_len;
+            bool in_place, add_one;
+        };
+        const L ls[] = {
+            {"q (interleaved q|gate, hd 256)", 16, 256, 512, 16 * 512, 0, false, true},
+            {"k (contiguous hd 256, in place)", 2, 256, 0, 0, 0, true, true},
+            {"indexer q (hd 128, row stride 640)", 4, 128, 0, 640, 0, false, true},
+            {"plain w, per-head weights (hd 64)", 3, 64, 0, 0, 3 * 64, false, false},
+        };
+        for (const L& l : ls) {
+            for (uint32_t rows : {1u, 3u, 8u, 17u, 64u}) {
+                const uint32_t xss = l.xseg ? l.xseg : l.hd, xrs = l.xrow ? l.xrow : l.heads * xss;
+                const uint32_t yrs = l.heads * l.hd, ps = rows + 5;
+                const uint32_t wl = l.w_len ? l.w_len : l.hd;
+                Buf x0 = make_buf(size_t(rows) * xrs * 2), w = make_buf_from(rand_bf16(wl, -0.4f, 0.4f));
+                fast_bf16(x0.as<uint16_t>(), size_t(rows) * xrs, 3.0f);
+                std::vector<int> pos(size_t(3) * ps, -1);
+                for (uint32_t r = 0; r < rows; ++r) {
+                    pos[r] = int(1000 + 3 * r);
+                    pos[ps + r] = int(400 + r);
+                    pos[2 * ps + r] = int(70000 - 7 * r);
+                }
+                Buf bpos = make_buf_from(pos);
+                auto run = [&](const Qwen4KernelOpts& o) -> Buf {
+                    Buf xi = make_buf(x0.bytes());
+                    std::memcpy(xi.as<uint8_t>(), x0.as<uint8_t>(), x0.bytes());
+                    Buf y = l.in_place ? Buf{} : make_buf(size_t(rows) * yrs * 2);
+                    if (!l.in_place) fill_sentinel(y);
+                    OptsGuard og(o);
+                    const Status st = run_frame([&](MetalCommandStream& s) {
+                        RmsNormRopeArgs a{};
+                        a.x = xi.view(); a.w = w.view(); a.y = l.in_place ? xi.view() : y.view();
+                        a.positions = bpos.view(); a.inv_freq = binv.view(); a.rows = rows; a.heads = l.heads;
+                        a.head_dim = l.hd; a.x_row_stride = xrs; a.x_seg_stride = xss; a.w_len = wl;
+                        a.add_one = l.add_one; a.pos_stride = ps;
+                        if (l.in_place) {
+                            a.y_row_stride = xrs; a.y_seg_stride = xss;
+                        }
+                        return K().rmsnorm_rope64(s, a);
+                    });
+                    if (!st.ok()) report(false, "rmsnorm_rope64: %s", st.message.c_str());
+                    if (l.in_place) return xi;
+                    return y;
+                };
+                Buf y4 = run(o4), y5 = run(o5);
+                const size_t n = l.in_place ? size_t(rows) * xrs : size_t(rows) * yrs;
+                report(same_bytes(y4.as<uint8_t>(), y5.as<uint8_t>(), n * 2) &&
+                           count_sentinel_u16(y5.as<uint16_t>(), n) == 0,
+                       "rmsnorm_rope64 %s, R = %u (T/H/W positions distinct per row, pos_stride %u): fused == "
+                       "rmsnorm | rope64 (0-bit)", l.what, rows, ps);
+            }
+        }
+    }
+    // ---- qsa_compress_batch / qsa_tail_commit_batch ----
+    {
+        const uint32_t KS = 640, RM = 3;
+        Buf wn = make_buf_from(rand_bf16(kQd, -0.3f, 0.3f));
+        for (uint32_t B : {1u, 5u, 16u}) {
+            std::vector<Buf> kr(B), t4(B), t5(B), p4(B), p5(B);
+            std::vector<Qw4QsaBatchSlot> sl(B);
+            std::vector<uint32_t> G(B), rows(B), pos0(B), poff(B);
+            for (uint32_t b = 0; b < B; ++b) {
+                pos0[b] = 37u * b * 4u + ((b + 1u) % 4u) + 4096u * (b % 3u); // slot 0: rows 1..3 complete group 0
+                rows[b] = (b % 3u == 0) ? 0u : (b % 3u);
+                poff[b] = (b % 5u == 4u) ? 1u : 0u;
+                const uint32_t rr = rows[b] ? rows[b] : RM;
+                G[b] = (pos0[b] + poff[b] + rr) / 4 + 1;
+                kr[b] = make_buf(size_t(RM) * KS * 2);
+                fast_bf16(kr[b].as<uint16_t>(), size_t(RM) * KS, 1.0f);
+                t4[b] = make_buf(4 * kQd * 2);
+                fast_bf16(t4[b].as<uint16_t>(), 4 * kQd, 1.0f);
+                t5[b] = make_buf(4 * kQd * 2);
+                std::memcpy(t5[b].as<uint8_t>(), t4[b].as<uint8_t>(), 4 * kQd * 2);
+                p4[b] = make_buf(size_t(G[b]) * kQd * 2);
+                p5[b] = make_buf(size_t(G[b]) * kQd * 2);
+                fill_sentinel(p4[b]);
+                fill_sentinel(p5[b]);
+                sl[b] = {kr[b].view().gpu_addr + 512u, t5[b].view().gpu_addr, p5[b].view().gpu_addr, pos0[b], rows[b],
+                         poff[b], 0u};
+            }
+            Buf bsl = make_buf_from(sl);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t rr = rows[b] ? rows[b] : RM;
+                    QsaCompressArgs ca{kr[b].from(512), t4[b].view(), wn.view(), binv.view(), p4[b].view(), pos0[b], rr,
+                                       KS, kRmsEps, poff[b]};
+                    TRY_ST(K().qsa_compress(s, ca));
+                }
+                bar(s);
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t rr = rows[b] ? rows[b] : RM;
+                    QsaTailCommitArgs ta{kr[b].from(512), t4[b].view(), pos0[b], rr, KS, poff[b]};
+                    TRY_ST(K().qsa_tail_commit(s, ta));
+                }
+                return Status::Ok();
+            }));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                QsaCompressBatchArgs ca{bsl.view(), wn.view(), binv.view(), B, RM, KS, kRmsEps};
+                TRY_ST(K().qsa_compress_batch(s, ca));
+                bar(s);
+                QsaTailCommitBatchArgs ta{bsl.view(), B, RM, KS};
+                return K().qsa_tail_commit_batch(s, ta);
+            }));
+            size_t bad = 0, written = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                bad += !same_bytes(p4[b].as<uint8_t>(), p5[b].as<uint8_t>(), size_t(G[b]) * kQd * 2) ||
+                       !same_bytes(t4[b].as<uint8_t>(), t5[b].as<uint8_t>(), 4 * kQd * 2);
+                written += size_t(G[b]) * kQd - count_sentinel_u16(p5[b].as<uint16_t>(), size_t(G[b]) * kQd);
+            }
+            report(bad == 0 && written > 0,
+                   "qsa_compress_batch + qsa_tail_commit_batch B = %u (per-slot pos0 mod 4, rows 1..3, pos_offset 0/1, "
+                   "k_stride 640) == per-slot qsa_compress + qsa_tail_commit: pools + tails (0-bit; %zu bad slots, %zu "
+                   "pool elems written)", B, bad, written);
+        }
+    }
+    // ---- multi-layer commit-replay (MTP commit frame 3 geometry) ----
+    {
+        const uint32_t Hv = 32, Hk = 16, C = 2 * Hk * 128 + Hv * 128, TR = 8, NL = 30, NF = 10, KS = 640;
+        const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+        const uint64_t tls = uint64_t(TR) * trb, sbytes = uint64_t(Hv) * 128 * 128 * 4, cs = uint64_t(3) * C * 2;
+        Buf tape = make_buf(tls * NL);
+        for (uint32_t l = 0; l < NL; ++l) fill_gdn_tape(tape.as<uint8_t>() + l * tls, TR, trb, Hk, Hv);
+        Buf sin = make_buf(sbytes * NL), conv = make_buf(cs * NL);
+        for (size_t i = 0; i < sbytes * NL / 4; ++i) sin.as<float>()[i] = float(int32_t(fast_u64() % 2001) - 1000) * 1e-4f;
+        fast_bf16(conv.as<uint16_t>(), cs * NL / 2, 1.0f);
+        Buf ikeep = make_buf(size_t(NF) * TR * KS * 2), tails0 = make_buf(size_t(NF) * 4 * kQd * 2);
+        fast_bf16(ikeep.as<uint16_t>(), size_t(NF) * TR * KS, 1.0f);
+        fast_bf16(tails0.as<uint16_t>(), size_t(NF) * 4 * kQd, 1.0f);
+        for (uint32_t acc : {1u, 3u, 7u}) {
+            struct Out {
+                Buf so, co, tl;
+            };
+            auto run = [&](const Qwen4KernelOpts& o) -> Out {
+                Out r{make_buf(sbytes * NL), make_buf(cs * NL), make_buf(tails0.bytes())};
+                fill_sentinel(r.so);
+                fill_sentinel(r.co);
+                std::memcpy(r.tl.as<uint8_t>(), tails0.as<uint8_t>(), tails0.bytes());
+                OptsGuard og(o);
+                const Status st = run_frame([&](MetalCommandStream& s) {
+                    GdnReplayAllArgs ra{};
+                    ra.tape = tape.view(); ra.state_in = sin.view(); ra.state_out = r.so.view(); ra.layers = NL;
+                    ra.tape_layer_stride = uint32_t(tls); ra.accepted = acc; ra.hv = Hv; ra.hk = Hk;
+                    TRY_ST(K().gdn_replay_all(s, ra));
+                    RingCommitAllArgs rc{};
+                    rc.old_state = conv.view(); rc.rows = tape.view(); rc.new_state = r.co.view(); rc.layers = NL;
+                    rc.rows_layer_stride = uint32_t(tls); rc.lags = 3; rc.channels = C; rc.accepted = acc;
+                    rc.src_row_bytes = trb; rc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+                    TRY_ST(K().ring_commit_all(s, rc));
+                    QsaTailCommitAllArgs tc{};
+                    tc.k_rows = ikeep.from(4 * 128 * 2); tc.tail = r.tl.view(); tc.layers = NF;
+                    tc.k_layer_stride = TR * KS * 2; tc.pos0 = 4097; tc.accepted = acc; tc.k_stride = KS;
+                    return K().qsa_tail_commit_all(s, tc);
+                });
+                if (!st.ok()) report(false, "commit-replay: %s", st.message.c_str());
+                return r;
+            };
+            Out r4 = run(o4), r5 = run(o5);
+            report(same_bytes(r4.so.as<uint8_t>(), r5.so.as<uint8_t>(), sbytes * NL) &&
+                       same_bytes(r4.co.as<uint8_t>(), r5.co.as<uint8_t>(), cs * NL) &&
+                       same_bytes(r4.tl.as<uint8_t>(), r5.tl.as<uint8_t>(), tails0.bytes()) &&
+                       count_sentinel_u32(r5.so.as<uint32_t>(), sbytes * NL / 4) == 0,
+                   "accepted = %u: gdn_replay_all (%u layers) + ring_commit_all (%u layers, tape mixed rows) + "
+                   "qsa_tail_commit_all (%u layers, ikeep layout) == per-layer M4 calls (0-bit, 3 launches vs %u)",
+                   acc, NL, NL, NF, 2 * NL + NF);
+        }
+        // PLE ring (lags 9, one layer) through ring_commit_all == ring_commit.
+        {
+            const uint32_t W = 8192, acc = 5;
+            Buf old = make_buf(size_t(9) * W * 2), gn = make_buf(size_t(acc) * W * 2);
+            fast_bf16(old.as<uint16_t>(), size_t(9) * W, 1.0f);
+            fast_bf16(gn.as<uint16_t>(), size_t(acc) * W, 1.0f);
+            Buf n4 = make_buf(old.bytes()), n5 = make_buf(old.bytes());
+            fill_sentinel(n5);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                RingCommitArgs r{old.view(), gn.view(), n4.view(), 9, W, acc, W * 2, 0};
+                TRY_ST(K().ring_commit(s, r));
+                OptsGuard og(o5);
+                RingCommitAllArgs ra{};
+                ra.old_state = old.view(); ra.rows = gn.view(); ra.new_state = n5.view(); ra.layers = 1; ra.lags = 9;
+                ra.channels = W; ra.accepted = acc; ra.src_row_bytes = W * 2;
+                return K().ring_commit_all(s, ra);
+            }));
+            report(same_bytes(n4.as<uint8_t>(), n5.as<uint8_t>(), old.bytes()),
+                   "ring_commit_all PLE ring (lags 9, accepted 5, one layer) == ring_commit (0-bit)");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// M5 rollback flags
+// ---------------------------------------------------------------------------------------------------------
+void test_m5_rollback() {
+    std::printf("\n== M5 rollback flags (DYNAMO_NO_QW4_M5_*) ==\n");
+    constexpr int NF = 5;
+    const char* names[NF] = {"DYNAMO_NO_QW4_M5_GEMV_2D", "DYNAMO_NO_QW4_M5_BATCH_SCREEN", "DYNAMO_NO_QW4_M5_Q4_DRAFT",
+                             "DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE", "DYNAMO_NO_QW4_M5_REPLAY_ALL"};
+    std::string saved[NF];
+    bool had[NF];
+    for (int i = 0; i < NF; ++i) {
+        const char* v = std::getenv(names[i]);
+        had[i] = v != nullptr;
+        saved[i] = v ? v : "";
+        unsetenv(names[i]);
+    }
+    bool ok = true;
+    auto probe = [&](int which, const char* val, const bool expect_on[NF]) {
+        if (which >= 0) setenv(names[which], val, 1);
+        Qwen4Kernels kk;
+        const Status st = kk.init(*g_gpu->dev);
+        const Qwen4KernelOpts& o = kk.opts();
+        const bool older = o.roofline_gemv && o.roofline_moe && o.split_kv && o.parallel_qsa && o.head_screen &&
+                           o.m4_small_n && o.m4_moe_2d && o.m4_hc_fuse;
+        const bool got[NF] = {o.m5_gemv_2d, o.m5_batch_screen, o.m5_q4_draft, o.m5_fuse_norm_rope, o.m5_replay_all};
+        bool match = true;
+        for (int i = 0; i < NF; ++i) match = match && got[i] == expect_on[i];
+        ok = ok && st.ok() && older && match;
+        if (which >= 0) unsetenv(names[which]);
+    };
+    const bool all_on[NF] = {true, true, true, true, true};
+    probe(-1, nullptr, all_on);
+    for (int i = 0; i < NF; ++i) {
+        bool e[NF] = {true, true, true, true, true};
+        e[i] = false;
+        probe(i, "1", e);
+        probe(i, "0", all_on); // "0" keeps the path on
+    }
+    for (int i = 0; i < NF; ++i)
+        if (had[i]) setenv(names[i], saved[i].c_str(), 1);
+    report(ok, "init(): each DYNAMO_NO_QW4_M5_{GEMV_2D,BATCH_SCREEN,Q4_DRAFT,FUSE_NORM_ROPE,REPLAY_ALL}=1 clears exactly "
+               "its switch (=0 / unset keep it), M3 / M4 switches untouched");
+    const Qwen4KernelOpts o4 = m4_opts();
+    report(!o4.m5_gemv_2d && !o4.m5_batch_screen && !o4.m5_q4_draft && !o4.m5_fuse_norm_rope && !o4.m5_replay_all &&
+               o4.m4_small_n && o4.m4_moe_2d && o4.m4_hc_fuse,
+           "m4_opts() (= every DYNAMO_NO_QW4_M5_*=1) keeps all M4 switches on and every M5 switch off");
+    bool fits = true;
+    for (Kernel k : {Kernel::Bf16GemvRfR16Tgx, Kernel::HeadScreenFp8BatchC4, Kernel::HeadScreenCollectBatch,
+                     Kernel::HeadGatherBatch, Kernel::HeadArgmaxBatch, Kernel::HeadQ4ArgmaxStage1C4,
+                     Kernel::HeadQ4ArgmaxStage2, Kernel::RmsNormRope64, Kernel::QsaCompressBatch, Kernel::GdnReplayAll,
+                     Kernel::RingCommitAll}) {
+        const uint32_t mt = K().pipeline(k).max_threads_per_threadgroup;
+        const uint32_t need = (k == Kernel::HeadArgmaxBatch || k == Kernel::HeadQ4ArgmaxStage2) ? 1024u
+                              : (k == Kernel::QsaCompressBatch || k == Kernel::GdnReplayAll) ? 128u : 256u;
+        std::printf("  [INFO] %-34s maxTotalThreadsPerThreadgroup = %u (dispatch %u)\n",
+                    kKernelNames[static_cast<size_t>(k)], mt, need);
+        fits = fits && mt >= need;
+    }
+    report(fits, "every M5 pipeline admits its dispatch width");
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Batched exact FP8 HeadScreen (R = 1..16)
+// ---------------------------------------------------------------------------------------------------------
+struct HeadBatchBufs {
+    Buf hi, blk, cand, ccnt, list, hdr, ind, z, id, val, info;
+};
+
+HeadBatchBufs make_head_batch_bufs(uint32_t R, uint32_t V) {
+    HeadBatchBufs b;
+    b.hi = make_buf(size_t(R) * V * 4);
+    b.blk = make_buf(size_t(R) * head_screen_blocks(V) * 4);
+    b.cand = make_buf(size_t(R) * kHeadScreenChunks * kHeadScreenCap * 4);
+    b.ccnt = make_buf(size_t(R) * kHeadScreenChunks * 4);
+    b.list = make_buf(size_t(R) * kHeadScreenCap * 4);
+    b.hdr = make_buf(size_t(R) * 16);
+    b.ind = make_buf(16);
+    b.z = make_buf(size_t(R) * V * 4);
+    b.id = make_buf(size_t(R) * 4);
+    b.val = make_buf(size_t(R) * 4);
+    b.info = make_buf(size_t(R) * 8);
+    return b;
+}
+
+HeadScreenBatchArgs head_batch_args(const HeadBatchBufs& b, const HeadBufs& h, const Buf& x, const Buf& w, uint32_t R,
+                                    uint32_t V, uint32_t D, uint32_t xs, bool force) {
+    HeadScreenBatchArgs a{};
+    a.x = x.view(); a.w = w.view(); a.q = h.q.view(); a.scale = h.scale.view(); a.err = h.err.view();
+    a.hi = b.hi.view(); a.blk = b.blk.view(); a.cand = b.cand.view(); a.ccnt = b.ccnt.view(); a.list = b.list.view();
+    a.hdr = b.hdr.view(); a.indirect = b.ind.view(); a.z = b.z.view(); a.out_id = b.id.view(); a.out_val = b.val.view();
+    a.out_info = b.info.view(); a.rows = R; a.vocab = V; a.d = D; a.x_stride = xs; a.force_fallback = force;
+    return a;
+}
+
+// Full BF16 lm_head (FP32 logits, R rows, rows-exact) + qw4_argmax on the M4 path.
+struct HeadRef {
+    Buf z, id, val;
+};
+
+HeadRef head_ref(const Buf& bx, const Buf& bw, uint32_t R, uint32_t V, uint32_t D, uint32_t xs) {
+    HeadRef r{make_buf(size_t(R) * V * 4), make_buf(size_t(R) * 4), make_buf(size_t(R) * 4)};
+    OptsGuard g(m4_opts());
+    const Status st = run_frame([&](MetalCommandStream& s) {
+        Bf16GemvArgs a;
+        a.x = bx.view(); a.w = bw.view(); a.y = r.z.view(); a.rows = R; a.n = V; a.k = D; a.x_stride = xs; a.y_stride = V;
+        a.out_f32 = true;
+        TRY_ST(K().bf16_gemv(s, a));
+        bar(s);
+        ArgmaxArgs am{r.z.view(), r.id.view(), r.val.view(), R, V, V};
+        return K().argmax(s, am);
+    });
+    if (!st.ok()) report(false, "head_ref: %s", st.message.c_str());
+    return r;
+}
+
+// One batched step vs the reference (id + logit bits per row, re-evaluated candidate logits == full logits), and
+// the DYNAMO_NO_QW4_M5_BATCH_SCREEN=1 per-row path vs the reference. Returns the number of screened rows.
+int head_batch_case(const char* name, const HeadBatchBufs& b, const HeadBufs& h, const Buf& bx, const Buf& bw,
+                    uint32_t R, uint32_t V, uint32_t D, uint32_t xs, bool force, const HeadRef& ref) {
+    auto run = [&](const Qwen4KernelOpts& o) {
+        fill_sentinel(b.id);
+        fill_sentinel(b.val);
+        fill_sentinel(b.info);
+        OptsGuard g(o);
+        return run_frame([&](MetalCommandStream& s) {
+            return K().head_screen_argmax_batch(s, head_batch_args(b, h, bx, bw, R, V, D, xs, force));
+        });
+    };
+    Status st = run(m5_opts());
+    if (!st.ok()) {
+        report(false, "%s: %s", name, st.message.c_str());
+        return 0;
+    }
+    size_t bad = 0, zbad = 0;
+    int screened = 0;
+    std::vector<uint32_t> info5 = download<uint32_t>(b.info, size_t(R) * 2);
+    for (uint32_t r = 0; r < R; ++r) {
+        bad += b.id.as<int>()[r] != ref.id.as<int>()[r] || std::memcmp(b.val.as<float>() + r, ref.val.as<float>() + r, 4);
+        if (info5[2 * r] == 0) {
+            ++screened;
+            const uint32_t count = b.hdr.as<uint32_t>()[4 * r];
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t row = b.list.as<uint32_t>()[r * kHeadScreenCap + i];
+                zbad += row >= V || std::memcmp(b.z.as<float>() + size_t(r) * V + i, ref.z.as<float>() + size_t(r) * V + row, 4);
+            }
+        }
+    }
+    Qwen4KernelOpts orb = m5_opts();
+    orb.m5_batch_screen = false;
+    st = run(orb);
+    size_t rb_bad = 0, info_diff = 0;
+    for (uint32_t r = 0; r < R && st.ok(); ++r) {
+        rb_bad += b.id.as<int>()[r] != ref.id.as<int>()[r] || std::memcmp(b.val.as<float>() + r, ref.val.as<float>() + r, 4);
+        info_diff += b.info.as<uint32_t>()[2 * r] != info5[2 * r];
+    }
+    const Status st_rb = st;
+    st = run(m5_default_opts()); // production R routing (1-row screen / batched / BF16 lm_head)
+    size_t rt_bad = 0;
+    for (uint32_t r = 0; r < R && st.ok(); ++r) {
+        rt_bad += b.id.as<int>()[r] != ref.id.as<int>()[r] || std::memcmp(b.val.as<float>() + r, ref.val.as<float>() + r, 4);
+    }
+    report(st_rb.ok() && st.ok() && bad == 0 && zbad == 0 && rb_bad == 0 && rt_bad == 0,
+           "%s R = %u%s: batched id + logit bits == full lm_head + argmax for every row (%d / %u rows screened, rest "
+           "exact fallback; re-evaluated z == full logits); per-row rollback and default routing == ref (%zu / %zu / "
+           "%zu / %zu bad; screen-vs-fallback path differs from 1-row screens on %zu rows)", name, R,
+           force ? " force_fallback" : "", screened, R, bad, zbad, rb_bad, rt_bad, info_diff);
+    return screened;
+}
+
+void test_m5_head_batch() {
+    std::printf("\n== M5 batched exact FP8 HeadScreen (R = 1..16, one FP8 weight pass): per-row id + logit bit-parity ==\n");
+    struct Cfg {
+        uint32_t V, D, xs;
+        bool inf_row;
+    };
+    const Cfg cfgs[] = {{60000, 512, 512, true}, {60000, 1024, 1032, false}, {60000, 2048, 2048, false}};
+    constexpr uint32_t NC = 9;
+    const char* cname[NC] = {"planted", "exact tie", "near tie", "random", "NaN x", "+Inf x", "100-way tie > C_cap",
+                             "last id", "margin 8"};
+    int screened_total = 0;
+    uint32_t rows_total = 0;
+    for (const Cfg& c : cfgs) {
+        std::printf("  -- V = %u, D = %u, x_stride = %u%s; row r of an R-row step uses case (r + R) %% %u --\n", c.V, c.D,
+                    c.xs, c.inf_row ? ", +Inf weight row 17" : "", NC);
+        for (uint32_t i = 0; i < NC; ++i) std::printf("     case %u: %s\n", i, cname[i]);
+        Buf bw = make_buf(size_t(c.V) * c.D * 2);
+        uint16_t* w = bw.as<uint16_t>();
+        fast_bf16(w, size_t(c.V) * c.D, 0.05f);
+        std::vector<std::vector<uint16_t>> xs(NC);
+        for (auto& x : xs) x = rand_bf16(c.D, -1.0f, 1.0f);
+        plant_row(w, 12345, c.D, xs[0], 12.0);
+        plant_row(w, 500, c.D, xs[1], 12.0);
+        std::memcpy(w + size_t(40000) * c.D, w + size_t(500) * c.D, size_t(c.D) * 2); // exact tie -> 500
+        plant_row(w, 1000, c.D, xs[2], 12.0);
+        plant_row(w, 50000, c.D, xs[2], 12.25);                                     // near tie, higher id wins
+        plant_row(w, 9, c.D, xs[4], 12.0);
+        xs[4][100] = 0x7FC0;                                                         // NaN activation
+        plant_row(w, 77, c.D, xs[5], 12.0);
+        xs[5][5] = 0x7F80;                                                           // +Inf activation
+        plant_row(w, 20000, c.D, xs[6], 12.0);
+        for (uint32_t i = 1; i < 100; ++i)
+            std::memcpy(w + size_t(20000 + i) * c.D, w + size_t(20000) * c.D, size_t(c.D) * 2); // > 64 candidates
+        plant_row(w, c.V - 1, c.D, xs[7], 12.0);
+        plant_row(w, 31, c.D, xs[8], 8.0);
+        if (c.inf_row) w[size_t(17) * c.D + 3] = 0x7F80;
+        HeadBufs h = make_head_bufs(c.V, c.D);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQuantArgs a{bw.view(), h.q.view(), h.scale.view(), h.err.view(), c.V, c.D};
+            return K().head_quantize_fp8(s, a);
+        }));
+        HeadBatchBufs b = make_head_batch_bufs(16, c.V);
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 8u, 16u}) {
+            Buf bx = make_buf(size_t(R) * c.xs * 2);
+            for (uint32_t r = 0; r < R; ++r)
+                std::memcpy(bx.as<uint16_t>() + size_t(r) * c.xs, xs[(r + R) % NC].data(), size_t(c.D) * 2);
+            HeadRef ref = head_ref(bx, bw, R, c.V, c.D, c.xs);
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "D = %u", c.D);
+            screened_total += head_batch_case(nm, b, h, bx, bw, R, c.V, c.D, c.xs, false, ref);
+            rows_total += R;
+            if (R == 5) head_batch_case(nm, b, h, bx, bw, R, c.V, c.D, c.xs, true, ref);
+        }
+    }
+    report(screened_total >= int(rows_total / 4), "screen path actually taken (non-vacuous): %d / %u rows screened",
+           screened_total, rows_total);
+
+    // Qwen4 geometry: V = 248,320, D = 2048 parity + paired ABBA vs full BF16 lm_head + argmax and vs R 1-row screens.
+    const uint32_t V = 248320, D = 2048;
+    Buf bw = make_buf(size_t(V) * D * 2);
+    uint16_t* w = bw.as<uint16_t>();
+    fast_bf16(w, size_t(V) * D, 0.05f);
+    std::vector<std::vector<uint16_t>> xs(16);
+    for (auto& x : xs) x = rand_bf16(D, -1.0f, 1.0f);
+    for (uint32_t r = 0; r < 16; ++r)
+        if (r % 4 != 3) plant_row(w, 1000 + 15013 * r, D, xs[r], 12.0 - 0.25 * (r % 3)); // most rows: confident winners
+    std::memcpy(w + size_t(247000) * D, w + size_t(1000) * D, size_t(D) * 2);           // exact tie for row 0 -> 1000
+    HeadBufs h = make_head_bufs(V, D);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQuantArgs a{bw.view(), h.q.view(), h.scale.view(), h.err.view(), V, D};
+        return K().head_quantize_fp8(s, a);
+    }));
+    HeadBatchBufs b = make_head_batch_bufs(16, V);
+    Buf bx = make_buf(size_t(16) * D * 2);
+    for (uint32_t r = 0; r < 16; ++r) std::memcpy(bx.as<uint16_t>() + size_t(r) * D, xs[r].data(), size_t(D) * 2);
+    for (uint32_t R : {2u, 5u, 16u}) {
+        HeadRef ref = head_ref(bx, bw, R, V, D, D);
+        head_batch_case("V = 248320, D = 2048", b, h, bx, bw, R, V, D, D, false, ref);
+    }
+    Qwen4KernelOpts bf16o = m5_opts();
+    bf16o.head_screen = false;
+    Qwen4KernelOpts rowo = m5_opts();
+    rowo.m5_batch_screen = false;
+    for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 8u, 16u}) {
+        auto enc = [&, R](MetalCommandStream& s) {
+            return K().head_screen_argmax_batch(s, head_batch_args(b, h, bx, bw, R, V, D, D, false));
+        };
+        char nm[128];
+        std::snprintf(nm, sizeof nm, "HeadScreen batch R=%u vs BF16 lm_head+argmax", R);
+        abba_opts(nm, double(V) * D * 2, 4, bf16o, m5_opts(), enc);
+        std::snprintf(nm, sizeof nm, "HeadScreen batch R=%u vs %u x 1-row screens", R, R);
+        abba_opts(nm, double(V) * D, 4, rowo, m5_opts(), enc);
+        std::snprintf(nm, sizeof nm, "HeadScreen default routing R=%u vs BF16 lm_head+argmax", R);
+        abba_opts(nm, double(V) * D * 2, 4, bf16o, m5_default_opts(), enc);
+    }
+    // Informational: every row screens (only the 12 planted rows, repeated to 16 -> no fallback row at any R).
+    // Separates the R cost of the batched screen from the cost of a fallback row (screen + full BF16 W pass).
+    Buf bx2 = make_buf(size_t(16) * D * 2);
+    {
+        uint32_t k = 0;
+        for (uint32_t r = 0; r < 16; ++r) {
+            while (k % 16 % 4 == 3) ++k;
+            std::memcpy(bx2.as<uint16_t>() + size_t(r) * D, xs[k % 16].data(), size_t(D) * 2);
+            ++k;
+        }
+    }
+    for (uint32_t R : {4u, 8u, 16u}) {
+        HeadRef ref = head_ref(bx2, bw, R, V, D, D);
+        head_batch_case("V = 248320, D = 2048, all rows planted", b, h, bx2, bw, R, V, D, D, false, ref);
+        auto enc = [&, R](MetalCommandStream& s) {
+            return K().head_screen_argmax_batch(s, head_batch_args(b, h, bx2, bw, R, V, D, D, false));
+        };
+        char nm[128];
+        std::snprintf(nm, sizeof nm, "HeadScreen batch R=%u, all rows screened (info) vs BF16 lm_head+argmax", R);
+        abba_opts(nm, double(V) * D * 2, 4, bf16o, m5_opts(), enc);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Q4-g64 MTP draft head
+// ---------------------------------------------------------------------------------------------------------
+void test_m5_q4() {
+    std::printf("\n== M5 Q4-g64 MTP draft head (V = 248,320, D = 2048): sizing, quantizer, top-1 agreement, determinism ==\n");
+    const uint32_t V = 248320, D = 2048, G = D / 64, NT = 64, NU = 64; // NU unplanted (informational) trials
+    report(head_q4_bytes(V, D) == 254279680ull && head_q4_scale_bytes(V, D) == 15892480ull &&
+               head_q4_total_bytes(V, D) == 270172160ull && uint64_t(V) * D == 508559360ull,
+           "64-bit sizing: nibbles %llu B + F16 scales %llu B = %llu B (270.2 MB) for V * D = %llu elements",
+           (unsigned long long)head_q4_bytes(V, D), (unsigned long long)head_q4_scale_bytes(V, D),
+           (unsigned long long)head_q4_total_bytes(V, D), (unsigned long long)(uint64_t(V) * D));
+    Buf bw = make_buf(size_t(V) * D * 2);
+    uint16_t* w = bw.as<uint16_t>();
+    fast_bf16(w, size_t(V) * D, 0.05f);
+    // Trials 0..31: one spike (logit 12 vs bulk sigma ~0.75); trials 32..63: "realistic" planted top-5
+    // (8.0, 7.0, 6.6, 6.3, 6.0: top-2 gap 1.0); ids distinct across trials.
+    std::vector<std::vector<uint16_t>> xs(NT + NU);
+    for (auto& x : xs) x = rand_bf16(D, -1.0f, 1.0f);
+    auto pid = [](uint32_t t, uint32_t k) { return (t * 5u + k) * 761u + 3u; };
+    const double tops[5] = {8.0, 7.0, 6.6, 6.3, 6.0};
+    for (uint32_t t = 0; t < NT; ++t) {
+        if (t < 32) {
+            plant_row(w, pid(t, 0), D, xs[t], 12.0);
+        } else {
+            for (uint32_t k = 0; k < 5; ++k) plant_row(w, pid(t, k), D, xs[t], tops[k]);
+        }
+    }
+    w[size_t(5) * D + 0] = 0x7FC0; // NaN weight: group (5, 0) -> scale 0 (row 5 logit NaN in the exact head)
+    Buf q4a = make_buf(head_q4_bytes(V, D)), sca = make_buf(head_q4_scale_bytes(V, D));
+    Buf q4b = make_buf(head_q4_bytes(V, D)), scb = make_buf(head_q4_scale_bytes(V, D));
+    fill_sentinel(q4a);
+    fill_sentinel(sca);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQ4QuantArgs a{bw.view(), q4a.view(), sca.view(), V, D};
+        TRY_ST(K().head_quantize_q4_g64(s, a));
+        HeadQ4QuantArgs b2{bw.view(), q4b.view(), scb.view(), V, D};
+        return K().head_quantize_q4_g64(s, b2);
+    }));
+    report(same_bytes(q4a.as<uint8_t>(), q4b.as<uint8_t>(), head_q4_bytes(V, D)) &&
+               same_bytes(sca.as<uint8_t>(), scb.as<uint8_t>(), head_q4_scale_bytes(V, D)),
+           "quantizer deterministic (two runs byte-identical, %llu B)", (unsigned long long)head_q4_total_bytes(V, D));
+    {
+        size_t bad_scale = 0, bad_err = 0, bad_code = 0, groups = 0;
+        for (uint32_t n = 0; n < V; n += 97) {
+            for (uint32_t g = 0; g < G; ++g) {
+                ++groups;
+                const uint16_t* wr = w + size_t(n) * D + size_t(g) * 64;
+                const uint8_t* qr = q4a.as<uint8_t>() + (size_t(n) * D + size_t(g) * 64) / 2;
+                float amax = 0.0f;
+                bool nf = false;
+                for (uint32_t e = 0; e < 64; ++e) {
+                    nf = nf || !std::isfinite(bf2f(wr[e]));
+                    amax = std::max(amax, std::fabs(bf2f(wr[e])));
+                }
+                const _Float16 sh = static_cast<_Float16>(amax * (1.0f / 7.0f));
+                const float s = nf || amax == 0.0f ? 0.0f : float(sh);
+                uint16_t gbits;
+                std::memcpy(&gbits, sca.as<uint8_t>() + (size_t(n) * G + g) * 2, 2);
+                uint16_t cbits;
+                const _Float16 sc_c = static_cast<_Float16>(s);
+                std::memcpy(&cbits, &sc_c, 2);
+                bad_scale += gbits != cbits;
+                for (uint32_t e = 0; e < 64; ++e) {
+                    const int q = int(int8_t(uint8_t(((qr[e / 2] >> (4 * (e % 2))) & 0xF) << 4)) >> 4);
+                    bad_code += q < -7 || q > 7;
+                    const double err = std::fabs(double(bf2f(wr[e])) - double(q) * s);
+                    bad_err += !nf && err > 0.51 * s + std::fabs(double(amax) - 7.0 * s) + 1e-30;
+                }
+            }
+        }
+        uint16_t nan_scale;
+        std::memcpy(&nan_scale, sca.as<uint8_t>() + size_t(5) * G * 2, 2);
+        report(bad_scale == 0 && bad_err == 0 && bad_code == 0 && nan_scale == 0,
+               "quantizer (%zu sampled groups): s = half(amax / 7), q in [-7, 7], |w - q s| <= s / 2 (+ clamp slack); "
+               "non-finite group -> s = 0 (%zu / %zu / %zu bad)", groups, bad_scale, bad_code, bad_err);
+    }
+    // Exact reference ids (full BF16 lm_head + argmax, 16 rows at a time).
+    std::vector<int> ref(NT + NU);
+    {
+        Buf bx = make_buf(size_t(16) * D * 2);
+        for (uint32_t t0 = 0; t0 < NT + NU; t0 += 16) {
+            for (uint32_t r = 0; r < 16; ++r)
+                std::memcpy(bx.as<uint16_t>() + size_t(r) * D, xs[t0 + r].data(), size_t(D) * 2);
+            HeadRef hr = head_ref(bx, bw, 16, V, D, D);
+            for (uint32_t r = 0; r < 16; ++r) ref[t0 + r] = hr.id.as<int>()[r];
+        }
+    }
+    const uint32_t nb = head_q4_blocks(V);
+    Buf bv = make_buf(size_t(nb) * 4), bi = make_buf(size_t(nb) * 4), oid = make_buf(4), oval = make_buf(4);
+    std::vector<Buf> bxs;
+    for (auto& x : xs) bxs.push_back(make_buf_from(x));
+    auto q4_enc = [&](uint32_t t) {
+        return [&, t](MetalCommandStream& s) {
+            HeadQ4ArgmaxArgs a{bxs[t].view(), q4a.view(), sca.view(), bv.view(), bi.view(), oid.view(), oval.view(), V, D};
+            return K().head_q4_argmax(s, a);
+        };
+    };
+    uint32_t agree_spike = 0, agree_real = 0, agree_rand = 0, planted_ok = 0;
+    for (uint32_t t = 0; t < NT + NU; ++t) {
+        fill_sentinel(oid);
+        REQUIRE_OK(run_frame(q4_enc(t)));
+        const int id = oid.as<int>()[0];
+        const bool ag = id == ref[t];
+        if (t < 32) {
+            agree_spike += ag;
+            planted_ok += ref[t] == int(pid(t, 0));
+        } else if (t < NT) {
+            agree_real += ag;
+            planted_ok += ref[t] == int(pid(t, 0));
+        } else {
+            agree_rand += ag;
+        }
+    }
+    report(planted_ok == NT, "fixtures: exact greedy token == planted top-1 in %u / %u trials", planted_ok, NT);
+    report(agree_spike * 100 >= 95u * 32, "spike trials (logit 12 vs bulk ~N(0, 0.75)): Q4 top-1 == exact top-1 in %u / 32 "
+                                          "(%.1f%%, need >= 95%%)", agree_spike, 100.0 * agree_spike / 32);
+    report(agree_real * 100 >= 95u * 32,
+           "realistic planted top-5 trials (8.0 / 7.0 / 6.6 / 6.3 / 6.0, top-2 gap 1.0): Q4 top-1 == exact in %u / 32 "
+           "(%.1f%%, need >= 95%%)", agree_real, 100.0 * agree_real / 32);
+    std::printf("  [INFO] unplanted random logits (top-2 gap ~0.1 at V = 248K, below Q4 noise): agreement %u / %u "
+                "(%.1f%%; not gated: a draft head only proposes; the exact verify decides)\n", agree_rand, NU,
+                100.0 * agree_rand / NU);
+    // Determinism: three runs of trial 0 (+ trial 40) bit-identical (id, logit, block winners).
+    {
+        bool det = true;
+        for (uint32_t t : {0u, 40u}) {
+            std::vector<uint8_t> first;
+            for (int rep = 0; rep < 3; ++rep) {
+                fill_sentinel(bv);
+                REQUIRE_OK(run_frame(q4_enc(t)));
+                std::vector<uint8_t> cur(size_t(nb) * 8 + 8);
+                std::memcpy(cur.data(), bv.as<uint8_t>(), size_t(nb) * 4);
+                std::memcpy(cur.data() + size_t(nb) * 4, bi.as<uint8_t>(), size_t(nb) * 4);
+                std::memcpy(cur.data() + size_t(nb) * 8, oid.as<uint8_t>(), 4);
+                std::memcpy(cur.data() + size_t(nb) * 8 + 4, oval.as<uint8_t>(), 4);
+                if (rep == 0) first = cur;
+                det = det && cur == first;
+            }
+        }
+        report(det, "determinism: 3 runs x 2 trials -> identical out_id / out_val bits and %u per-block winners", nb);
+    }
+    // Paired ABBA: Q4 draft head vs exact FP8 HeadScreen (both one greedy row).
+    HeadBufs h = make_head_bufs(V, D);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQuantArgs a{bw.view(), h.q.view(), h.scale.view(), h.err.view(), V, D};
+        return K().head_quantize_fp8(s, a);
+    }));
+    OptsGuard g5(m5_opts());
+    abba_pair("MTP draft head: Q4-g64 argmax vs FP8 HeadScreen (R=1)", double(head_q4_total_bytes(V, D)), 8,
+              [&](MetalCommandStream& s) { return K().head_screen_argmax(s, head_args(h, bxs[0].view(), bw, V, D, false)); },
+              q4_enc(0));
+    abba_pair("MTP draft head: Q4-g64 argmax vs BF16 lm_head+argmax (R=1)", double(head_q4_total_bytes(V, D)), 4,
+              [&](MetalCommandStream& s) {
+                  Qwen4KernelOpts o = m5_opts();
+                  o.head_screen = false;
+                  K().set_opts(o);
+                  return K().head_screen_argmax(s, head_args(h, bxs[0].view(), bw, V, D, false));
+              },
+              [&](MetalCommandStream& s) {
+                  K().set_opts(m5_opts());
+                  return q4_enc(0)(s);
+              });
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// M5 paired ABBA at Qwen4-35B-A3B geometry (A = M5 candidate, B = M4 baseline)
+// ---------------------------------------------------------------------------------------------------------
+void test_m5_bench() {
+    std::printf("\n== M5 paired ABBA benchmarks (A = M5 candidate, B = M4 baseline; GPU us / op, median of 8 paired "
+                "cycles after a dropped warm-up cycle) ==\n");
+    OptsGuard g5(m5_opts());
+    const Qwen4KernelOpts o4 = m4_opts(), o5 = m5_opts();
+    struct S {
+        uint32_t K, N;
+    };
+    // ---- rows > 16 GEMV: 2D grid vs M4 16-row loop ----
+    const S shapes[] = {{2048, 8192}, {2048, 4096}, {4096, 2048}, {2048, 256}, {8192, 256}, {8192, 4}, {2048, 1}};
+    for (const S& sh : shapes) {
+        for (uint32_t rows : {32u, 64u}) {
+            Buf bw = make_buf(size_t(sh.N) * sh.K * 2), bx = make_buf(size_t(rows) * sh.K * 2);
+            Buf y = make_buf(size_t(rows) * sh.N * 2);
+            fast_bf16(bw.as<uint16_t>(), size_t(sh.N) * sh.K, 0.03f);
+            fast_bf16(bx.as<uint16_t>(), size_t(rows) * sh.K, 1.0f);
+            auto mk = [&](Kernel pinned) {
+                return [&, pinned](MetalCommandStream& s) {
+                    Bf16GemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.y = y.view(); a.rows = rows; a.n = sh.N; a.k = sh.K;
+                    if (pinned != Kernel::Count) return K().bf16_gemv_pinned(s, a, pinned);
+                    return K().bf16_gemv(s, a);
+                };
+            };
+            const double bytes = double(sh.N) * sh.K * 2 + double(rows) * (sh.K + sh.N) * 2;
+            const int reps = std::clamp(int(4e8 / bytes), 3, 400);
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "GEMV B=%u [%u->%u] 2D grid vs 16-row loop", rows, sh.K, sh.N);
+            abba_opts(nm, bytes, reps, o4, o5, mk(Kernel::Count));
+            if (sh.N > 32) {
+                K().set_opts(o5);
+                std::snprintf(nm, sizeof nm, "GEMV B=%u [%u->%u] 2D r16_tgx vs 2D r16", rows, sh.K, sh.N);
+                abba_pair(nm, bytes, reps, mk(Kernel::Bf16GemvRfR16), mk(Kernel::Bf16GemvRfR16Tgx));
+            } else {
+                K().set_opts(o5);
+                std::snprintf(nm, sizeof nm, "GEMV B=%u [%u->%u] 2D r4_s1 vs 2D r16_s1", rows, sh.K, sh.N);
+                abba_pair(nm, bytes, reps, mk(Kernel::Bf16GemvRfR16S1), mk(Kernel::Bf16GemvRfR4S1));
+                std::snprintf(nm, sizeof nm, "GEMV B=%u [%u->%u] 2D r16_s1 vs 2D r16 (8 SG)", rows, sh.K, sh.N);
+                abba_pair(nm, bytes, reps, mk(Kernel::Bf16GemvRfR16), mk(Kernel::Bf16GemvRfR16S1));
+            }
+        }
+    }
+    // ---- threadgroup-staged x (R = 8..16) vs the register / L1 variants ----
+    for (const S& sh : shapes) {
+        if (sh.N < 32) continue;
+        Buf bw = make_buf(size_t(sh.N) * sh.K * 2), bx = make_buf(size_t(16) * sh.K * 2);
+        Buf y = make_buf(size_t(16) * sh.N * 2);
+        fast_bf16(bw.as<uint16_t>(), size_t(sh.N) * sh.K, 0.03f);
+        fast_bf16(bx.as<uint16_t>(), size_t(16) * sh.K, 1.0f);
+        for (uint32_t rows : {16u, 12u, 8u}) {
+            auto mk = [&, rows](Kernel pinned) {
+                return [&, rows, pinned](MetalCommandStream& s) {
+                    K().set_opts(o5);
+                    Bf16GemvArgs a;
+                    a.x = bx.view(); a.w = bw.view(); a.y = y.view(); a.rows = rows; a.n = sh.N; a.k = sh.K;
+                    if (pinned != Kernel::Count) return K().bf16_gemv_pinned(s, a, pinned);
+                    return K().bf16_gemv(s, a);
+                };
+            };
+            const double bytes = double(sh.N) * sh.K * 2 + double(rows) * (sh.K + sh.N) * 2;
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "GEMV B=%u [%u->%u] r16_tgx vs %s", rows, sh.K, sh.N, rows > 8 ? "r16" : "auto");
+            abba_pair(nm, bytes, std::clamp(int(4e8 / bytes), 3, 400), mk(rows > 8 ? Kernel::Bf16GemvRfR16 : Kernel::Count),
+                      mk(Kernel::Bf16GemvRfR16Tgx));
+        }
+    }
+    // ---- QSA select, rows > 8: M5 parallel radix select vs M4 (= M2 qw4_qsa_topk for rows > 8) ----
+    {
+        Qwen4KernelOpts o4q = o4;
+        o4q.parallel_qsa = false;
+        struct Q {
+            uint32_t pos0, R;
+        };
+        for (const Q& q : {Q{8000, 16}, Q{8000, 64}, Q{100000, 16}, Q{100000, 32}, Q{100000, 64}}) {
+            const uint32_t ng = (q.pos0 + q.R) / 4;
+            Buf sc = make_buf(size_t(q.R) * ng * 4), sel = make_buf(size_t(q.R) * 512 * 4), cnt = make_buf(size_t(q.R) * 4);
+            for (size_t i = 0; i < size_t(q.R) * ng; ++i) sc.as<float>()[i] = float(fast_u64() % 4096) * 0.01f;
+            auto enc = [&](MetalCommandStream& s) {
+                QsaTopkArgs t{sc.view(), sel.view(), cnt.view(), q.R, q.pos0, kQsaBudgetGroups, ng, 0};
+                return K().qsa_topk(s, t);
+            };
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "QSA top-512 R=%u t~%u (%u chunk%s) parallel vs qw4_qsa_topk", q.R, q.pos0,
+                          (ng + kQsaChunkGroups - 1) / kQsaChunkGroups, ng > kQsaChunkGroups ? "s" : "");
+            abba_opts(nm, double(q.R) * ng * 4, 4, o4q, o5, enc);
+        }
+    }
+    // ---- rmsnorm_rope64 fused vs rmsnorm | rope64 ----
+    {
+        auto inv = host_inv_freq();
+        Buf binv = make_buf_from(inv);
+        for (uint32_t rows : {1u, 8u}) {
+            const uint32_t H = 16, hd = 256;
+            Buf x = make_buf(size_t(rows) * 2 * H * hd * 2), y = make_buf(size_t(rows) * H * hd * 2);
+            Buf wq = make_buf_from(rand_bf16(hd, -0.3f, 0.3f));
+            fast_bf16(x.as<uint16_t>(), size_t(rows) * 2 * H * hd, 2.0f);
+            std::vector<int> pos(size_t(3) * rows);
+            for (uint32_t i = 0; i < 3 * rows; ++i) pos[i] = int(5000 + i);
+            Buf bpos = make_buf_from(pos);
+            auto enc = [&, rows](MetalCommandStream& s) {
+                RmsNormRopeArgs a{};
+                a.x = x.view(); a.w = wq.view(); a.y = y.view(); a.positions = bpos.view(); a.inv_freq = binv.view();
+                a.rows = rows; a.heads = H; a.head_dim = hd; a.x_seg_stride = 2 * hd; a.x_row_stride = 2 * H * hd;
+                return K().rmsnorm_rope64(s, a);
+            };
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "rmsnorm_rope64 q R=%u fused vs rmsnorm|rope64", rows);
+            abba_opts(nm, double(rows) * H * hd * 6, 100, o4, o5, enc);
+        }
+    }
+    // ---- MTP commit frame 3: 30 GDN replays + 30 conv ring commits + 10 QSA tails, accepted = 3 ----
+    {
+        const uint32_t Hv = 32, Hk = 16, C = 2 * Hk * 128 + Hv * 128, TR = 8, NL = 30, NF = 10, KS = 640, acc = 3;
+        const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+        const uint64_t tls = uint64_t(TR) * trb, sbytes = uint64_t(Hv) * 128 * 128 * 4, cs = uint64_t(3) * C * 2;
+        Buf tape = make_buf(tls * NL), sin = make_buf(sbytes * NL), so = make_buf(sbytes * NL);
+        Buf conv = make_buf(cs * NL), co = make_buf(cs * NL);
+        for (uint32_t l = 0; l < NL; ++l) fill_gdn_tape(tape.as<uint8_t>() + l * tls, TR, trb, Hk, Hv);
+        Buf ikeep = make_buf(size_t(NF) * TR * KS * 2), tails = make_buf(size_t(NF) * 4 * kQd * 2);
+        fast_bf16(ikeep.as<uint16_t>(), size_t(NF) * TR * KS, 1.0f);
+        auto enc = [&](MetalCommandStream& s) {
+            GdnReplayAllArgs ra{};
+            ra.tape = tape.view(); ra.state_in = sin.view(); ra.state_out = so.view(); ra.layers = NL;
+            ra.tape_layer_stride = uint32_t(tls); ra.accepted = acc; ra.hv = Hv; ra.hk = Hk;
+            TRY_ST(K().gdn_replay_all(s, ra));
+            RingCommitAllArgs rc{};
+            rc.old_state = conv.view(); rc.rows = tape.view(); rc.new_state = co.view(); rc.layers = NL;
+            rc.rows_layer_stride = uint32_t(tls); rc.lags = 3; rc.channels = C; rc.accepted = acc; rc.src_row_bytes = trb;
+            rc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+            TRY_ST(K().ring_commit_all(s, rc));
+            QsaTailCommitAllArgs tc{};
+            tc.k_rows = ikeep.from(1024); tc.tail = tails.view(); tc.layers = NF; tc.k_layer_stride = TR * KS * 2;
+            tc.pos0 = 4097; tc.accepted = acc; tc.k_stride = KS;
+            return K().qsa_tail_commit_all(s, tc);
+        };
+        abba_opts("MTP commit frame 3 (30 GDN + 30 ring + 10 tail, acc 3) 3 launches vs 70", double(sbytes) * NL * 2,
+                  10, o4, o5, enc);
+    }
+    // ---- batched QSA key maintenance (B = 16 decode slots) vs per-slot loops ----
+    {
+        const uint32_t B = 16, KS = 640;
+        auto inv = host_inv_freq();
+        Buf binv = make_buf_from(inv), wn = make_buf_from(rand_bf16(kQd, -0.3f, 0.3f));
+        std::vector<Buf> kr(B), tl(B), pl(B);
+        std::vector<Qw4QsaBatchSlot> sl(B);
+        for (uint32_t b = 0; b < B; ++b) {
+            kr[b] = make_buf(size_t(KS) * 2);
+            tl[b] = make_buf(4 * kQd * 2);
+            pl[b] = make_buf(size_t(2000) * kQd * 2);
+            fast_bf16(kr[b].as<uint16_t>(), KS, 1.0f);
+            sl[b] = {kr[b].view().gpu_addr + 1024u, tl[b].view().gpu_addr, pl[b].view().gpu_addr, 4000u + 4u * b + 3u, 1u,
+                     0u, 0u};
+        }
+        Buf bsl = make_buf_from(sl);
+        abba_pair("QSA compress+tail B=16 (every slot completes a group) batch vs per-slot", double(B) * kQd * 2 * 6, 100,
+                  [&](MetalCommandStream& s) {
+                      for (uint32_t b = 0; b < B; ++b) {
+                          QsaCompressArgs ca{kr[b].from(1024), tl[b].view(), wn.view(), binv.view(), pl[b].view(),
+                                             4000u + 4u * b + 3u, 1, KS, kRmsEps, 0};
+                          TRY_ST(K().qsa_compress(s, ca));
+                      }
+                      bar(s);
+                      for (uint32_t b = 0; b < B; ++b) {
+                          QsaTailCommitArgs ta{kr[b].from(1024), tl[b].view(), 4000u + 4u * b + 3u, 1, KS, 0};
+                          TRY_ST(K().qsa_tail_commit(s, ta));
+                      }
+                      return Status::Ok();
+                  },
+                  [&](MetalCommandStream& s) {
+                      QsaCompressBatchArgs ca{bsl.view(), wn.view(), binv.view(), B, 1, KS, kRmsEps};
+                      TRY_ST(K().qsa_compress_batch(s, ca));
+                      bar(s);
+                      QsaTailCommitBatchArgs ta{bsl.view(), B, 1, KS};
+                      return K().qsa_tail_commit_batch(s, ta);
+                  });
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -4951,6 +5996,9 @@ int main(int argc, char** argv) {
                         o.head_screen);
             std::printf("M4 paths from env (DYNAMO_NO_QW4_M4_*): m4_small_n=%d m4_moe_2d=%d m4_hc_fuse=%d\n",
                         o.m4_small_n, o.m4_moe_2d, o.m4_hc_fuse);
+            std::printf("M5 paths from env (DYNAMO_NO_QW4_M5_*): m5_gemv_2d=%d m5_batch_screen=%d m5_q4_draft=%d "
+                        "m5_fuse_norm_rope=%d m5_replay_all=%d\n", o.m5_gemv_2d, o.m5_batch_screen, o.m5_q4_draft,
+                        o.m5_fuse_norm_rope, o.m5_replay_all);
         }
 
         const char* only = (argc > 1) ? argv[1] : nullptr;
@@ -4995,6 +6043,13 @@ int main(int argc, char** argv) {
             {"m4_batch", test_m4_batch},
             {"m4_rollback", test_m4_rollback},
             {"m4_bench", test_m4_bench},
+            {"m5_gemv", test_m5_gemv},
+            {"m5_qsa", test_m5_qsa},
+            {"m5_fuse", test_m5_fuse},
+            {"m5_head", test_m5_head_batch},
+            {"m5_q4", test_m5_q4},
+            {"m5_rollback", test_m5_rollback},
+            {"m5_bench", test_m5_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
@@ -5008,9 +6063,9 @@ int main(int argc, char** argv) {
                             r.m3_us, r.bytes / r.m3_us / 1e3, r.speedup);
         }
         if (!g_abba4.empty()) {
-            std::printf("\n=== M4 paired ABBA table (A = M4 candidate, B = M3 baseline; GPU us per op, median of 8 paired "
+            std::printf("\n=== M4 / M5 paired ABBA table (A = candidate, B = baseline; GPU us per op, median of 8 paired "
                         "cycles, cycle 0 dropped) ===\n");
-            std::printf("  %-50s %10s %10s %8s %16s\n", "op", "base us", "M4 us", "speedup", "paired range");
+            std::printf("  %-50s %10s %10s %8s %16s\n", "op", "base us", "cand us", "speedup", "paired range");
             for (const Abba4Row& r : g_abba4)
                 std::printf("  %-50s %10.1f %10.1f %7.3fx %7.3f..%-7.3f\n", r.name.c_str(), r.base_us, r.cand_us,
                             r.speedup, r.lo, r.hi);

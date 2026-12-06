@@ -1066,3 +1066,176 @@ kernel void qw4_attn_merge(
         out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = qw4_f2bf(ov * gv);
     }
 }
+
+// =========================================================================================================
+// M5 decode fusions (IEEE-strict, 0-bit identical to the unfused M4 sequences).
+// ---------------------------------------------------------------------------------------------------------
+// qw4_rmsnorm_rope64 == qw4_rmsnorm (qw4_norm_hc.metal) + qw4_rope64 applied in place to its BF16 output:
+//   pass 1: the 256-thread fma chain + qw4_tg_sum256, precise divide / rsqrt, gain (1 + w) or w with weight
+//           segment j % (w_len / L), y = f2bf((x * rs) * g) into threadgroup memory (the exact BF16 that
+//           qw4_rmsnorm stores);
+//   pass 2: NeoX mRoPE pairs (d, d + 32), d < 32, on those BF16 bits (axis selection / theta / qw4_rope_pair as
+//           qw4_rope64), dims >= 64 copied bit-for-bit.
+// In place (x == y) is allowed (every read of a (row, head) precedes its barrier and writes).
+// Buffers: 0 x BF16 | 1 w BF16 [w_len] | 2 positions I32 [3, pos_stride] | 3 inv_freq F32 [32] | 4 y BF16
+//          5 params. Grid (heads, rows) x 256. 64 <= head_dim <= 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_rmsnorm_rope64(
+    device const ushort*           x        [[buffer(0)]],
+    device const ushort*           w        [[buffer(1)]],
+    device const int*              pos      [[buffer(2)]],
+    device const float*            inv_freq [[buffer(3)]],
+    device ushort*                 y        [[buffer(4)]],
+    constant Qw4RmsNormRopeParams& p        [[buffer(5)]],
+    uint2                          tg       [[threadgroup_position_in_grid]],
+    uint                           tid      [[thread_index_in_threadgroup]],
+    uint                           sg       [[simdgroup_index_in_threadgroup]],
+    uint                           lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup float  red[8];
+    threadgroup ushort ty[QW4_ATTN_MAX_HEAD_DIM];
+    const uint j = tg.x;
+    const uint r = tg.y;
+    const uint L = p.seg_len;
+    device const ushort* xin  = x + ulong(r) * p.x_row_stride + ulong(j) * p.x_seg_stride;
+    device ushort*       yout = y + ulong(r) * p.y_row_stride + ulong(j) * p.y_seg_stride;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = qw4_bf2f(xin[c]);
+        ss = fma(v, v, ss);
+    }
+    const float total = qw4_tg_sum256(ss, red, sg, lane);
+    const float mean = precise::divide(total, float(L));
+    const float rs = precise::rsqrt(mean + p.eps);
+    const uint wsegs = max(p.w_len / L, 1u);
+    device const ushort* wseg = w + ulong(j % wsegs) * L;
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = qw4_bf2f(xin[c]);
+        const float wv = qw4_bf2f(wseg[c]);
+        const float g = (p.add_one != 0u) ? (1.0f + wv) : wv;
+        ty[c] = qw4_f2bf((v * rs) * g);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < QW4_ROT_PAIRS) {
+        const uint i = tid;
+        uint axis = 0u;
+        if ((i % 3u) == 1u && i < 3u * p.sec_h) {
+            axis = 1u;
+        } else if ((i % 3u) == 2u && i < 3u * p.sec_w) {
+            axis = 2u;
+        }
+        const float theta = float(pos[ulong(axis) * p.pos_stride + r]) * inv_freq[i];
+        ushort y1;
+        ushort y2;
+        qw4_rope_pair(qw4_bf2f(ty[i]), qw4_bf2f(ty[i + QW4_ROT_PAIRS]), theta, y1, y2);
+        yout[i] = y1;
+        yout[i + QW4_ROT_PAIRS] = y2;
+    }
+    for (uint d = QW4_ROT_DIM + tid; d < L; d += 256u) {
+        yout[d] = ty[d];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_qsa_compress_batch: B <= 16 slots (Qw4QsaBatchSlot), slot b = tg.y runs exactly qw4_qsa_compress on its own
+// k_rows / tail / pool / pos0 / rows / pos_offset (shared k_layernorm w + inv_freq). Threadgroup tg.x = group
+// g_lo + tg.x of the slot (exits past the slot's completing groups).
+// Buffers: 0 slots | 1 w BF16 [128] | 2 inv_freq F32 [32] | 3 params. Grid ((rows + 3) / 4, B) x 128.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_qsa_compress_batch(
+    device const Qw4QsaBatchSlot* slots    [[buffer(0)]],
+    device const ushort*          w        [[buffer(1)]],
+    device const float*           inv_freq [[buffer(2)]],
+    constant Qw4QsaBatchParams&   p        [[buffer(3)]],
+    uint2                         tg       [[threadgroup_position_in_grid]],
+    uint                          tid      [[thread_index_in_threadgroup]],
+    uint                          sg       [[simdgroup_index_in_threadgroup]],
+    uint                          lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_red[4];
+    threadgroup float tg_kn[QW4_QSA_DIM];
+    if (tg.y >= p.batch) {
+        return;
+    }
+    device const Qw4QsaBatchSlot& sl = slots[tg.y];
+    const uint rows  = min(sl.rows != 0u ? sl.rows : p.rows, p.rows);
+    const uint lpos0 = sl.pos0 + sl.pos_offset;
+    const uint g_lo  = lpos0 / QW4_QSA_RATIO;
+    const uint g_hi  = (lpos0 + rows) / QW4_QSA_RATIO;
+    const uint g     = g_lo + tg.x;
+    if (g >= g_hi) {
+        return; // uniform per threadgroup
+    }
+    device const ushort* k_rows = sl.k_rows;
+    device const ushort* tail   = sl.tail;
+    device ushort*       pool   = sl.pool;
+    const uint d = tid;
+
+    float sum = 0.0f;
+    for (uint i = 0u; i < QW4_QSA_RATIO; ++i) {
+        const uint ps = g * QW4_QSA_RATIO + i;
+        const ushort b = (ps < lpos0) ? tail[(ps % QW4_QSA_RATIO) * QW4_QSA_DIM + d]
+                                      : k_rows[ulong(ps - lpos0) * p.k_stride + d];
+        sum += qw4_bf2f(b);
+    }
+    const float kbar = qw4_rA(sum * 0.25f);
+    const float ss = qw4_tg_sum128(kbar * kbar, tg_red, sg, lane);
+    const float rs = precise::rsqrt(precise::divide(ss, float(QW4_QSA_DIM)) + p.eps);
+    tg_kn[d] = qw4_rA((kbar * rs) * (1.0f + qw4_bf2f(w[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device ushort* dst = pool + ulong(g) * QW4_QSA_DIM;
+    if (d < QW4_ROT_PAIRS) {
+        const float theta = float(g * QW4_QSA_RATIO) * inv_freq[d];
+        ushort y1;
+        ushort y2;
+        qw4_rope_pair(tg_kn[d], tg_kn[d + QW4_ROT_PAIRS], theta, y1, y2);
+        dst[d] = y1;
+        dst[d + QW4_ROT_PAIRS] = y2;
+    } else if (d >= QW4_ROT_DIM) {
+        dst[d] = qw4_f2bf(tg_kn[d]);
+    }
+}
+
+// qw4_qsa_tail_commit_batch: slot b = threadgroup b runs exactly qw4_qsa_tail_commit (accepted = slot rows).
+// Buffers: 0 slots | 1 params. Grid B x 128.
+kernel void qw4_qsa_tail_commit_batch(
+    device const Qw4QsaBatchSlot* slots [[buffer(0)]],
+    constant Qw4QsaBatchParams&   p     [[buffer(1)]],
+    uint                          tg    [[threadgroup_position_in_grid]],
+    uint                          tid   [[thread_index_in_threadgroup]])
+{
+    if (tg >= p.batch) {
+        return;
+    }
+    device const Qw4QsaBatchSlot& sl = slots[tg];
+    const uint acc = min(sl.rows != 0u ? sl.rows : p.rows, p.rows);
+    device const ushort* k_rows = sl.k_rows;
+    device ushort*       tail   = sl.tail;
+    for (uint i = 0u; i < acc; ++i) {
+        const uint ps = sl.pos0 + sl.pos_offset + i;
+        tail[(ps % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[ulong(i) * p.k_stride + tid];
+    }
+}
+
+// qw4_qsa_tail_commit_all (M5 commit frame 3): layer l = threadgroup l runs exactly qw4_qsa_tail_commit on
+// k_rows + l * k_layer_stride and tail + l * tail_layer_stride (bytes). Buffers: 0 k_rows | 1 tail | 2 params.
+// Grid layers x 128.
+kernel void qw4_qsa_tail_commit_all(
+    device const uchar*           k_all    [[buffer(0)]],
+    device uchar*                 tail_all [[buffer(1)]],
+    constant Qw4QsaTailAllParams& p        [[buffer(2)]],
+    uint                          tg       [[threadgroup_position_in_grid]],
+    uint                          tid      [[thread_index_in_threadgroup]])
+{
+    if (tg >= p.layers) {
+        return;
+    }
+    device const ushort* k_rows = reinterpret_cast<device const ushort*>(k_all + ulong(tg) * p.k_layer_stride);
+    device ushort*       tail   = reinterpret_cast<device ushort*>(tail_all + ulong(tg) * p.tail_layer_stride);
+    for (uint i = 0u; i < p.accepted; ++i) {
+        const uint ps = p.pos0 + p.pos_offset + i;
+        tail[(ps % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[ulong(i) * p.k_stride + tid];
+    }
+}
