@@ -18,6 +18,7 @@
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/kv_cache.hpp"
+#include "dynamo/metal_ctx.hpp"
 #include "dynamo/model_registry.hpp"
 #include "dynamo/tokenizer.hpp"
 #include "server/server_internal.hpp"
@@ -243,7 +244,6 @@ int main(int argc, char** argv) {
     dynamo::ModelFamily forced_family = dynamo::ModelFamily::Unknown;
     std::string draft_tier_name;
     bool dflash_requested = false;
-    bool prefault_unwired = false;
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
     // Max drafts per verify step for row-capped spec modes (1 + k <= kMaxTokensPerStep).
@@ -496,7 +496,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (flag == "--prefault-unwired") {
-            prefault_unwired = true;
+            engine_cfg.prefault_unwired = true;
         } else if (flag == "--int8-qk") {
             engine_cfg.enable_int8_qk_prefill = true;
         } else if (flag == "--no-prefix-cache") {
@@ -605,43 +605,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // DFlash2 (Inkling2-only) launch environment, unchanged from v0.18.0.
-    // TODO(model-inkling2): DFlash2 directory discovery belongs in inkling2_backend.cpp (roadmap Appendix A).
+    // DFlash2 (Inkling2-only) launch environment; directory discovery lives in inkling2_backend.cpp.
     if (dflash_requested) {
         ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
-        if (launch_meta.dflash_model.empty()) {
-            const char* existing_dir = std::getenv("DYNAMO_DFLASH_DIR");
-            if (existing_dir && existing_dir[0] != '\0') {
-                launch_meta.dflash_model = existing_dir;
-            } else {
-                const fs::path model_parent = fs::path(engine_cfg.model_path).parent_path();
-                const fs::path sibling_prequant = model_parent / "dflash2-prequant";
-                const char* kPrequantDirs[] = {
-                    "weights/dflash2-prequant",
-                    ".worktrees/weights/dflash2-prequant",
-                };
-                if (!model_parent.empty() &&
-                    fs::exists(sibling_prequant / "model.safetensors") &&
-                    fs::exists(sibling_prequant / "config.json")) {
-                    launch_meta.dflash_model = sibling_prequant.string();
-                } else {
-                    for (const char* pq : kPrequantDirs) {
-                        fs::path p(pq);
-                        if (fs::exists(p / "model.safetensors") && fs::exists(p / "config.json")) {
-                            launch_meta.dflash_model = p.string();
-                            break;
-                        }
-                    }
-                }
-                if (launch_meta.dflash_model.empty()) {
-                    const fs::path hub = hf_hub_dir();
-                    const fs::path default_df = hub / "models--incoai--Inkling-2-Mini-DFlash2";
-                    if (!hub.empty() && fs::exists(default_df)) {
-                        launch_meta.dflash_model = default_df.string();
-                    }
-                }
-            }
-        }
         if (!launch_meta.dflash_model.empty()) {
             ::setenv("DYNAMO_DFLASH_DIR", launch_meta.dflash_model.c_str(), 1);
         }
@@ -663,8 +629,7 @@ int main(int argc, char** argv) {
             ::setenv("DYNAMO_DFLASH_TREE", "0", 1);
         }
     }
-    // EngineConfig has no prefault field (frozen header): the backend reads the env flag.
-    if (prefault_unwired) {
+    if (engine_cfg.prefault_unwired) {
         ::setenv("DYNAMO_PREFAULT_UNWIRED", "1", 1);
     }
 
@@ -703,6 +668,34 @@ int main(int argc, char** argv) {
                        "[dynamo-serve] Warning: --ram-cache-gb ({:.2f} GiB) fits at most {} tokens (< max_model_len={}); need >= {:.2f} GiB\n",
                        static_cast<double>(engine_cfg.ram_cache_max_bytes) / kGiB, fit_tokens,
                        engine_cfg.max_model_len, static_cast<double>(min_ram_bytes) / kGiB);
+        }
+    }
+
+    // Startup wired-memory + per-slot wired state budget check (roadmap §8.1 / §11).
+    if (defaults.per_slot_wired_state_bytes > 0 || engine_cfg.wire_weights_on_start) {
+        std::unique_ptr<dynamo::MetalDevice> probe_dev;
+        if (dynamo::MetalDevice::create(&probe_dev).ok() && probe_dev) {
+            const uint64_t wired_budget = probe_dev->wired_budget_bytes();
+            const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes : 0ULL;
+            const uint64_t per_slot_wired = defaults.per_slot_wired_state_bytes;
+            const uint64_t seqs = static_cast<uint64_t>(engine_cfg.max_num_seqs);
+            const bool slot_mul_overflow = (per_slot_wired > 0 && seqs > UINT64_MAX / per_slot_wired);
+            const uint64_t slot_state_bytes = slot_mul_overflow ? UINT64_MAX : (seqs * per_slot_wired);
+            if (wired_budget > 0 &&
+                (slot_mul_overflow || slot_state_bytes > wired_budget ||
+                 wired_weights > wired_budget - slot_state_bytes)) {
+                fmt::print(stderr,
+                           "[dynamo-serve] Error: wired memory budget exceeded for {} "
+                           "(weights={:.2f} GiB + slots {}x{:.1f} MiB={:.2f} GiB > wired_budget={:.2f} GiB). "
+                           "Lower --max-num-seqs or raise iogpu.wired_limit_mb.\n",
+                           family_name,
+                           static_cast<double>(wired_weights) / kGiB,
+                           engine_cfg.max_num_seqs,
+                           static_cast<double>(per_slot_wired) / (1024.0 * 1024.0),
+                           slot_mul_overflow ? 0.0 : (static_cast<double>(slot_state_bytes) / kGiB),
+                           static_cast<double>(wired_budget) / kGiB);
+                return 2;
+            }
         }
     }
 

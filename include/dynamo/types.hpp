@@ -158,6 +158,7 @@ struct EngineConfig {
     KVDtype     kv_dtype               = KVDtype::BF16;
     SpecConfig  spec                   = {};
     bool        wire_weights_on_start  = true;  // Sharded <=24 MTLResidencySets; eliminates 160-220 ms stall
+    bool        prefault_unwired       = false; // Pre-fault unwired slabs (e.g. Qwen4 PLE) at startup
     bool        enable_prefix_cache    = true;
     bool        enable_ring_snapshots  = true;  // Prompt-boundary recurrent/ring snapshots for exact chat reuse
     bool        enable_int8_qk_prefill = false; // Opt-in --int8-qk NAX long-context prefill

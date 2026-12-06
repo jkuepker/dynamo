@@ -82,6 +82,7 @@ struct PrometheusSnapshot {
     uint64_t kv_pages_total           = 0;
     double   gpu_step_seconds_sum     = 0.0;
     uint64_t gpu_step_count           = 0;
+    double   ple_gather_seconds       = -1.0; // < 0 => omitted; >= 0 => emitted as dynamo_ple_gather_seconds
 };
 
 // Per-slot snapshot serialized by `GET /slots` (llama.cpp-compatible idle check backup).

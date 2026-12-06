@@ -521,6 +521,7 @@ void test_prometheus_serializer() {
         CHECK(pos != std::string::npos && pos >= last);
         last = pos;
     }
+    CHECK(base.find("dynamo_ple_gather_seconds") == std::string::npos); // omitted when ple_gather_seconds < 0.0
 
     const std::string v1 = dynamo::server::format_prometheus_metrics(s, "inkling2", 1);
     CHECK(v1.rfind(base, 0) == 0);  // v2 output == v0.18.0 output + appended info gauge
@@ -530,6 +531,13 @@ void test_prometheus_serializer() {
                          "dynamo_model_info{family=\"inkling2\",format=\"v1\"} 1\n"));
     CHECK(dynamo::server::format_prometheus_metrics(s, "", 2).find(
               "dynamo_model_info{family=\"unknown\",format=\"v2\"} 1\n") != std::string::npos);
+    dynamo::PrometheusSnapshot s_qw = s;
+    s_qw.ple_gather_seconds = 0.25;
+    const std::string qw_off = dynamo::server::format_prometheus_metrics(s_qw, "qwen4", 2);
+    CHECK(qw_off.find("spec_decode") == std::string::npos);
+    CHECK(qw_off.find("# HELP dynamo_ple_gather_seconds Total seconds spent gathering unwired embedding rows on CPU\n") != std::string::npos);
+    CHECK(qw_off.find("dynamo_ple_gather_seconds 0.250000\n") != std::string::npos);
+    CHECK(qw_off.find("dynamo_model_info{family=\"qwen4\",format=\"v2\"} 1\n") != std::string::npos);
 
     s.spec_enabled = true;
     s.spec_draft_tokens_total = 7;
@@ -601,7 +609,7 @@ void test_http_server_contract() {
         CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
         auto m0 = el["data"].get_array().value().at(0);
         CHECK_EQ(std::string(m0["id"].get_string().value()), "inkling-2-mini");
-        CHECK_EQ(std::string(m0["owned_by"].get_string().value()), "inkling-2-mini-dynamo");
+        CHECK_EQ(std::string(m0["owned_by"].get_string().value()), "dynamo");
         CHECK_EQ(m0["max_model_len"].get_uint64().value(), 65536u);
     }
 

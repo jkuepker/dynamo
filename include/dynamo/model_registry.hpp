@@ -33,6 +33,7 @@ struct ModelDefaults {
     uint32_t                 max_model_len_cap     = 1048576;
     uint32_t                 default_prefill_chunk = 4096;
     uint32_t                 default_busy_chunk    = 2048;
+    uint64_t                 per_slot_wired_state_bytes = 0; // Family wired state per slot (0 => none)
 };
 
 class Tokenizer;

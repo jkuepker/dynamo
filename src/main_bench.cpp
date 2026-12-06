@@ -85,6 +85,10 @@ const char* draft_tier_name(uint8_t t) {
     return "unknown";
 }
 
+constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noexcept {
+    return offset <= limit && bytes <= (limit - offset);
+}
+
 const char* family_name(dynamo::ModelFamily f) {
     switch (f) {
         case dynamo::ModelFamily::Inkling2: return "inkling2";
@@ -113,6 +117,7 @@ dynamo::SpecMode parse_spec_mode(const std::string& s,
     if (s == "suffix" || s == "suffix-only") return dynamo::SpecMode::SuffixOnly;
     if (s == "dspark") return dynamo::SpecMode::DSpark;
     if (s == "cascade") return dynamo::SpecMode::Cascade;
+    if (s == "mtp") return dynamo::SpecMode::Mtp;
     if (s == "dflash" || s == "dflash2" || s == "dflash-cascade") {
         if (out_is_dflash) *out_is_dflash = true;
         return dynamo::SpecMode::Cascade;
@@ -371,13 +376,19 @@ int run_info_mode(const std::string& model_path) {
 
     uint64_t aligned_ok = 0;
     for (const auto& d : descs) {
+        const bool is_unwired = (binfo.format_version >= dynamo::kDynamoFormatVersionV2) &&
+                                ((d.tensor_flags & dynamo::kTensorUnwired) != 0);
+        const uint64_t slab_offset = is_unwired ? hdr.unwired_data_offset : hdr.data_offset;
+        const uint64_t slab_bytes  = is_unwired ? hdr.unwired_data_bytes  : hdr.data_bytes;
         if ((d.data_offset % dynamo::kDynamoTensorAlign) != 0 ||
-            (hdr.data_offset + d.data_offset + d.byte_length > fsize)) {
+            !range_within(d.data_offset, d.byte_length, slab_bytes) ||
+            !range_within(slab_offset + d.data_offset, d.byte_length, fsize)) {
             std::cerr << "Invalid tensor offset/bounds: " << d.name << "\n";
             return 3;
         }
         if (d.aux_bytes > 0 && ((d.aux_offset % dynamo::kDynamoTensorAlign) != 0 ||
-                                (hdr.data_offset + d.aux_offset + d.aux_bytes > fsize))) {
+                                !range_within(d.aux_offset, d.aux_bytes, slab_bytes) ||
+                                !range_within(slab_offset + d.aux_offset, d.aux_bytes, fsize))) {
             std::cerr << "Invalid aux offset/bounds: " << d.name << "\n";
             return 3;
         }
@@ -444,7 +455,8 @@ void print_usage() {
     std::cout << "Usage: dynamo-bench --model <path.dynamo> [options]\n"
               << "  --mode info|speed|golden-dump|ssd-bench|g0   (default: speed)\n"
               << "  --tokenizer-dir <dir>  --metallib <path>  --ssd-cache-dir <dir>\n"
-              << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade\n"
+              << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp\n"
+              << "  --family auto|inkling2|qwen4  --prefault-unwired\n"
               << "  --draft-tier bf16|fp8|nvfp4_sidecar  --cut <f>  --no-adaptive-cut\n"
               << "  --sizes 128,1024,4096,16384  --concurrency 1,4,16  --gen 128  --reps 3  --temp 0.0  --seed 42\n"
               << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1 --arm-b-spec 0|1\n"
@@ -472,6 +484,15 @@ BenchCli parse_cli(int argc, char** argv) {
             std::exit(0);
         } else if (a == "--model") {
             c.engine_cfg.model_path = need(i, "--model");
+        } else if (a == "--family") {
+            const std::string f = need(i, "--family");
+            if (f == "auto") c.engine_cfg.family = dynamo::ModelFamily::Unknown;
+            else if (f == "inkling2") c.engine_cfg.family = dynamo::ModelFamily::Inkling2;
+            else if (f == "qwen4") c.engine_cfg.family = dynamo::ModelFamily::Qwen4;
+            else throw std::invalid_argument("Unknown --family: " + f);
+        } else if (a == "--prefault-unwired") {
+            c.engine_cfg.prefault_unwired = true;
+            ::setenv("DYNAMO_PREFAULT_UNWIRED", "1", 1);
         } else if (a == "--mode") {
             c.mode = need(i, "--mode");
         } else if (a == "--tokenizer-dir") {

@@ -9,7 +9,8 @@
 //             `vllm:spec_decode_num_draft_tokens_total`,
 //             `vllm:spec_decode_num_accepted_tokens_total`,
 //             `vllm:spec_decode_num_drafts_total`.
-//   - Always: `dynamo_*` telemetry (never collides with `localeval` ENGINES prefixes).
+//   - Always: `dynamo_*` telemetry (never collides with `localeval` ENGINES prefixes);
+//             `dynamo_ple_gather_seconds` is emitted only when `snap.ple_gather_seconds >= 0.0`.
 //   - v2: `dynamo_model_info{family="inkling2|qwen4",format="v1|v2"} 1` (appended last).
 
 #include "server_internal.hpp"
@@ -117,6 +118,11 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
     append_u64_metric(&out, "dynamo_gpu_step_count_total", "counter",
                       "Total GPU execution steps completed.",
                       snap.gpu_step_count);
+    if (snap.ple_gather_seconds >= 0.0) {
+        append_f64_metric(&out, "dynamo_ple_gather_seconds", "counter",
+                          "Total seconds spent gathering unwired embedding rows on CPU",
+                          snap.ple_gather_seconds);
+    }
 
     return out;
 }
