@@ -420,6 +420,10 @@ struct Qwen4Engine::Impl {
 
     void pool_start() {
         if (pool_ready()) return;
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.quit = false;
+        }
         try {
             pool.threads.reserve(kPleWorkerThreads);
             for (uint32_t i = 0; i < kPleWorkerThreads; ++i) pool.threads.emplace_back([this] { pool_worker(); });
@@ -1195,7 +1199,7 @@ struct Qwen4Engine::Impl {
                 // M5: NAX prompt passes score the indexer on the NAX (bfloat x bfloat, FP32 accumulate; same contract,
                 // FP32 dot order differs from the IEEE kernel). A row's block size is the same cold / chunked /
                 // resumed (pass boundaries sit on the 64 grid), so the tile choice never breaks 64-grid parity.
-                const bool nax_qsa = use_nax && !no_m5_nax_qsa;
+                const bool nax_qsa = use_nax && !no_m5_nax_qsa && nax.opts().m5_qsa;
                 for (uint32_t r0 = 0; r0 < rows; r0 += kQsaRowBlock) {
                     const uint32_t n = std::min(kQsaRowBlock, rows - r0);
                     if (nax_qsa) {
@@ -1956,7 +1960,9 @@ struct Qwen4Engine::Impl {
         uint32_t kk = adaptive;
         // cut_override >= 1 pins the draft length k (rounded); fractional cuts (e.g. dynamo-bench --abba's default
         // 0.50, an Inkling cascade threshold) and negatives leave the adaptive k in 1..7 active.
-        if (cut >= 1.0f) kk = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(kMaxSpecK)));
+        if (std::isfinite(cut) && cut >= 1.0f) {
+            kk = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(kMaxSpecK)));
+        }
         kk = std::clamp<uint32_t>(kk, 1u, kmax);
         return std::min<uint32_t>(kk, cfg.max_model_len - seq_len - 1u);
     }
@@ -2922,7 +2928,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     for (uint32_t b = 0; b < 256; ++b) I.e4m3_lut[b] = e4m3_to_f32(static_cast<uint8_t>(b));
     // --cut <k> --no-adaptive-cut: a fixed cut >= 1 pins the MTP draft length k from the first request (fractional
     // fixed cuts are Inkling cascade thresholds and leave the adaptive k active, as with set_runtime_ab_flags).
-    if (!I.cfg.spec.adaptive_cut && I.cfg.spec.fixed_cut >= 1.0f) I.rt_cut.store(I.cfg.spec.fixed_cut);
+    if (!I.cfg.spec.adaptive_cut && std::isfinite(I.cfg.spec.fixed_cut) && I.cfg.spec.fixed_cut >= 1.0f) {
+        I.rt_cut.store(I.cfg.spec.fixed_cut);
+    }
     // Speculative mode: MTP when requested and available (bundle carries the 1-layer MTP module), else Off. Every
     // other spec mode is not implemented for Qwen4 and downgrades to Off (never a hard failure).
     I.mtp_active = I.cfg.spec.mode == SpecMode::Mtp && !I.no_mtp && mc.mtp_included && mc.mtp_layers == 1;
@@ -2984,12 +2992,16 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
             const uint32_t m4_nax = 0x4D344E41u; // "M4NA"
             h.update(&m4_nax, sizeof(m4_nax));
         }
-        // M5: NAX QSA indexer scoring (FP32 dot order) and > 1024-row passes change prompt-pass numerics / pass
-        // geometry: snapshots never mix with M4 (or DYNAMO_NO_M5_NAX_QSA / _PASS2048) builds.
+        // M5: NAX QSA indexer scoring (FP32 dot order) and > 1024-row passes are salted independently so
+        // DYNAMO_NO_M5_NAX_QSA=1 / DYNAMO_NO_QW4_M5_NAX_OPT=1 snapshots never collide with NAX QSA even at R = 2048.
         const bool m5_nax_qsa = I.nax_ready && I.nax_attn_ok && !I.no_m5_nax_qsa && I.nax.opts().m5_qsa;
-        if (m5_nax_qsa || I.R > kMaxPassRowsM4) {
+        if (m5_nax_qsa) {
             const uint32_t m5_salt = 0x4D354E41u; // "M5NA"
             h.update(&m5_salt, sizeof(m5_salt));
+        }
+        if (I.R > kMaxPassRowsM4) {
+            const uint32_t m5_p2 = 0x4D355032u; // "M5P2"
+            h.update(&m5_p2, sizeof(m5_p2));
         }
         h.update(I.w->model_fp().data(), I.w->model_fp().size());
         h.update(mc.json_sha.data(), mc.json_sha.size());

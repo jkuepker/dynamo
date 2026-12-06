@@ -3350,6 +3350,7 @@ void test_m5_prefill(const fs::path& fx) {
     check_engaged("prefill 2048", "ple_async_hits", x.ple_async, kb.ple_async_hits);
     check_engaged("prefill 64", "ple_async_hits", x.ple_async, ks.ple_async_hits);
     check_engaged("prefill 64", "nax_qsa_calls", x.nax_qsa, ks.nax_qsa_calls);
+    const std::string big_fp = big->server_info().system_fingerprint;
     big.reset();
     small.reset();
 
@@ -3361,6 +3362,7 @@ void test_m5_prefill(const fs::path& fx) {
             CHECK_OK(open_engine(cb, &ieee));
         }
         if (!ieee) return;
+        CHECK(ieee->server_info().system_fingerprint != big_fp);
         DebugForwardOptions o;
         o.all_logits = true;
         DebugForwardResult r;
