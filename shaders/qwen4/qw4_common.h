@@ -631,6 +631,107 @@ struct Qw4KvAppendBatchSlot {
     qw4_u32                rows;       // 0 => params.rows
 };
 
+// =========================================================================================================
+// M5 decode-optimisation structs (batched exact HeadScreen, Q4-g64 MTP draft head, fused norm + RoPE, batched
+// QSA key maintenance, multi-layer MTP commit-replay).
+// =========================================================================================================
+
+// qw4_head_screen_fp8_batch / _collect_batch / _compact_batch / qw4_head_gather_batch / qw4_head_argmax_batch:
+// R <= 16 rows screened in one weight pass; every per-row buffer is the 1-row layout at row offset r.
+struct Qw4HeadScreenBatchParams {
+    qw4_u32 vocab;
+    qw4_u32 d;
+    qw4_u32 cand_cap;       // 64
+    qw4_u32 n_blocks;       // screen threadgroups (32 vocab rows each, == head_screen_blocks(vocab))
+    qw4_u32 n_chunks;       // collect threadgroups per row (<= 64)
+    qw4_u32 force_fallback; // test hook: every row takes the exact full-vocabulary path
+    qw4_u32 rows;           // R = 1..16
+    qw4_u32 x_stride;       // elements between x rows (% 8 == 0)
+};
+
+// qw4_head_quantize_q4_g64 / qw4_head_q4_argmax_stage1 / _stage2 (approximate MTP draft head).
+struct Qw4HeadQ4Params {
+    qw4_u32 vocab;
+    qw4_u32 d;              // % 64 == 0 (quantize), 512 / 1024 / 2048 (argmax)
+    qw4_u32 groups;         // d / 64 scales per row
+    qw4_u32 n_blocks;       // stage-1 threadgroups (stage 2 input count)
+};
+
+// qw4_rmsnorm_rope64: qw4_rmsnorm (Qw4RmsNormParams fields) followed by qw4_rope64 on the BF16 norm output.
+struct Qw4RmsNormRopeParams {
+    qw4_u32 rows;
+    qw4_u32 n_seg;          // heads
+    qw4_u32 seg_len;        // head_dim (64..256)
+    qw4_u32 x_row_stride;
+    qw4_u32 x_seg_stride;
+    qw4_u32 y_row_stride;
+    qw4_u32 y_seg_stride;
+    qw4_u32 w_len;
+    qw4_u32 add_one;
+    qw4_f32 eps;
+    qw4_u32 pos_stride;     // positions buffer is I32 [3, pos_stride]
+    qw4_u32 sec_h;
+    qw4_u32 sec_w;
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+    qw4_u32 _pad2;
+};
+
+// Per-slot descriptor for qw4_qsa_compress_batch / qw4_qsa_tail_commit_batch (device buffer, one per slot):
+// one qw4_qsa_compress / qw4_qsa_tail_commit call each (rows = 0 => params.rows).
+struct Qw4QsaBatchSlot {
+    QW4_DPTR(const ushort) k_rows;     // BF16 [rows, k_stride] raw indexer k
+    QW4_DPTR(ushort)       tail;       // BF16 [4, 128] committed tail ring
+    QW4_DPTR(ushort)       pool;       // BF16 [G, 128] compressed keys (compress only)
+    qw4_u32                pos0;
+    qw4_u32                rows;       // compress: step rows; tail commit: accepted rows (0 => params.rows)
+    qw4_u32                pos_offset; // logical position offset (see Qw4QsaCompressParams)
+    qw4_u32                _pad0;
+};
+
+struct Qw4QsaBatchParams {
+    qw4_u32 batch;          // 1..16 slots
+    qw4_u32 rows;           // default / max rows per slot
+    qw4_u32 k_stride;       // elements between raw-k rows
+    qw4_f32 eps;
+};
+
+// qw4_gdn_replay_all: one qw4_gdn_replay per layer l (grid z), byte offsets l * *_layer_stride.
+struct Qw4GdnReplayAllParams {
+    qw4_u32 rows;           // accepted rows replayed
+    qw4_u32 hv;
+    qw4_u32 hk;
+    qw4_u32 tape_row_bytes;
+    qw4_u32 layers;
+    qw4_u32 tape_layer_stride;  // bytes
+    qw4_u32 state_layer_stride; // bytes (% 4 == 0)
+    qw4_u32 _pad0;
+};
+
+// qw4_ring_commit_all: one qw4_ring_commit per layer l (grid z).
+struct Qw4RingCommitAllParams {
+    qw4_u32 lags;
+    qw4_u32 channels;
+    qw4_u32 accepted;
+    qw4_u32 src_row_bytes;
+    qw4_u32 src_off_bytes;
+    qw4_u32 layers;
+    qw4_u32 state_layer_stride; // bytes (% 2 == 0), old and new state
+    qw4_u32 rows_layer_stride;  // bytes, source rows
+};
+
+// qw4_qsa_tail_commit_all: one qw4_qsa_tail_commit per layer l (grid x).
+struct Qw4QsaTailAllParams {
+    qw4_u32 pos0;
+    qw4_u32 accepted;
+    qw4_u32 k_stride;
+    qw4_u32 pos_offset;
+    qw4_u32 layers;
+    qw4_u32 k_layer_stride;     // bytes (% 2 == 0)
+    qw4_u32 tail_layer_stride;  // bytes (% 2 == 0)
+    qw4_u32 _pad0;
+};
+
 // PLE hash constants (device buffer, not inline params): multipliers, per-head primes and offsets.
 struct Qw4PleHashConsts {
     qw4_u64 mult[4];        // [0..2] used
@@ -683,7 +784,20 @@ static_assert(sizeof(Qw4HcUpMixParams) == 32, "Qw4HcUpMixParams layout");
 static_assert(sizeof(Qw4GdnConvBatchSlot) == 32, "Qw4GdnConvBatchSlot layout");
 static_assert(sizeof(Qw4PleConvBatchSlot) == 48, "Qw4PleConvBatchSlot layout");
 static_assert(sizeof(Qw4KvAppendBatchSlot) == 32, "Qw4KvAppendBatchSlot layout");
+static_assert(sizeof(Qw4HeadScreenBatchParams) == 32, "Qw4HeadScreenBatchParams layout");
+static_assert(sizeof(Qw4HeadQ4Params) == 16, "Qw4HeadQ4Params layout");
+static_assert(sizeof(Qw4RmsNormRopeParams) == 64, "Qw4RmsNormRopeParams layout");
+static_assert(sizeof(Qw4QsaBatchSlot) == 40, "Qw4QsaBatchSlot layout");
+static_assert(sizeof(Qw4QsaBatchParams) == 16, "Qw4QsaBatchParams layout");
+static_assert(sizeof(Qw4GdnReplayAllParams) == 32, "Qw4GdnReplayAllParams layout");
+static_assert(sizeof(Qw4RingCommitAllParams) == 32, "Qw4RingCommitAllParams layout");
+static_assert(sizeof(Qw4QsaTailAllParams) == 32, "Qw4QsaTailAllParams layout");
 #ifndef __METAL_VERSION__
+static_assert(offsetof(Qw4QsaBatchSlot, pool) == 16 && offsetof(Qw4QsaBatchSlot, pos0) == 24 &&
+                  offsetof(Qw4QsaBatchSlot, rows) == 28 && offsetof(Qw4QsaBatchSlot, pos_offset) == 32,
+              "Qw4QsaBatchSlot offsets");
+static_assert(offsetof(Qw4RmsNormRopeParams, eps) == 36 && offsetof(Qw4RmsNormRopeParams, sec_w) == 48,
+              "Qw4RmsNormRopeParams offsets");
 static_assert(offsetof(Qw4AttnSlot, t) == 24 && offsetof(Qw4AttnSlot, sparse) == 28, "Qw4AttnSlot offsets");
 static_assert(offsetof(Qw4GdnBatchSlot, state_out) == 32 && offsetof(Qw4GdnBatchSlot, out) == 40,
               "Qw4GdnBatchSlot offsets");

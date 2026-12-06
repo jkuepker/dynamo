@@ -151,6 +151,28 @@ enum class Kernel : uint32_t {
     GdnConvBatch,
     PleConvBatch,
     KvAppendBatch,
+    // ---- M5 decode optimisation (appended; M4 kernels above stay the rollback / ABBA baseline) ----
+    Bf16GemvRfR16S1,    // tiny-N (N <= 32) 2D row tiles, 1 simdgroup / threadgroup
+    Bf16GemvRfR4S1,     // tiny-N candidate with 4-row tiles (more threadgroups)
+    Bf16GemvRfR16Tgx,   // threadgroup-staged x candidate (R = 8..16)
+    HeadScreenFp8BatchC1,
+    HeadScreenFp8BatchC2,
+    HeadScreenFp8BatchC4,
+    HeadScreenCollectBatch,
+    HeadScreenCompactBatch,
+    HeadGatherBatch,
+    HeadArgmaxBatch,
+    HeadQuantizeQ4G64,
+    HeadQ4ArgmaxStage1C1,
+    HeadQ4ArgmaxStage1C2,
+    HeadQ4ArgmaxStage1C4,
+    HeadQ4ArgmaxStage2,
+    RmsNormRope64,
+    QsaCompressBatch,
+    QsaTailCommitBatch,
+    QsaTailCommitAll,
+    GdnReplayAll,
+    RingCommitAll,
     Count
 };
 
@@ -189,7 +211,36 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_hc_up_mix_r16",          "qw4_hc_up_mix_ua",
     "qw4_moe_gate_up_rf_t4",      "qw4_moe_down_rf",            "qw4_moe_down_combine_rf_r1n1",
     "qw4_gdn_conv_batch",         "qw4_ple_conv_batch",         "qw4_kv_append_batch",
+    // M5 (same order as the enumerators)
+    "qw4_bf16_gemv_rf_r16_s1",    "qw4_bf16_gemv_rf_r4_s1",     "qw4_bf16_gemv_rf_r16_tgx",
+    "qw4_head_screen_fp8_batch_c1", "qw4_head_screen_fp8_batch_c2", "qw4_head_screen_fp8_batch_c4",
+    "qw4_head_screen_collect_batch", "qw4_head_screen_compact_batch",
+    "qw4_head_gather_batch",      "qw4_head_argmax_batch",
+    "qw4_head_quantize_q4_g64",
+    "qw4_head_q4_argmax_stage1_c1", "qw4_head_q4_argmax_stage1_c2", "qw4_head_q4_argmax_stage1_c4",
+    "qw4_head_q4_argmax_stage2",
+    "qw4_rmsnorm_rope64",
+    "qw4_qsa_compress_batch",     "qw4_qsa_tail_commit_batch",  "qw4_qsa_tail_commit_all",
+    "qw4_gdn_replay_all",         "qw4_ring_commit_all",
 };
+constexpr bool kernel_name_is(Kernel k, const char* s) {
+    const char* n = kKernelNames[static_cast<size_t>(k)];
+    if (n == nullptr) return false;
+    for (; *n != '\0' && *s != '\0'; ++n, ++s) {
+        if (*n != *s) return false;
+    }
+    return *n == *s;
+}
+static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
+                  kernel_name_is(Kernel::Bf16GemvRfR16S1, "qw4_bf16_gemv_rf_r16_s1") &&
+                  kernel_name_is(Kernel::Bf16GemvRfR16Tgx, "qw4_bf16_gemv_rf_r16_tgx") &&
+                  kernel_name_is(Kernel::HeadScreenFp8BatchC4, "qw4_head_screen_fp8_batch_c4") &&
+                  kernel_name_is(Kernel::HeadArgmaxBatch, "qw4_head_argmax_batch") &&
+                  kernel_name_is(Kernel::HeadQ4ArgmaxStage2, "qw4_head_q4_argmax_stage2") &&
+                  kernel_name_is(Kernel::RmsNormRope64, "qw4_rmsnorm_rope64") &&
+                  kernel_name_is(Kernel::QsaTailCommitAll, "qw4_qsa_tail_commit_all") &&
+                  kernel_name_is(Kernel::RingCommitAll, "qw4_ring_commit_all"),
+              "M5 kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -212,6 +263,16 @@ static_assert(kernel_names_complete(), "kKernelNames must name every Kernel enum
 //   DYNAMO_NO_QW4_M4_SMALL_N=1     -> M3 R = 1 GEMV variant selection (no 4-simdgroup small-N / wide-N NR change)
 //   DYNAMO_NO_QW4_M4_MOE_2D=1      -> M3 MoE: rf gate_up RMAX = 8 / 16 + 1D down_combine for R >= 2
 //   DYNAMO_NO_QW4_M4_HC_FUSE=1     -> M3 hc_read: rmsnorm | GEMV d, inj_raw | lowrank_act | GEMV u | hc_mix
+// M5 (each 0-bit identical to the M4 path it replaces; =1 restores the exact M4 dispatch sequence):
+//   DYNAMO_NO_QW4_M5_GEMV_2D=1        -> M4 host loop of <= 16-row roofline GEMV dispatches (no 2D row tiles,
+//                                        no tiny-N r4_s1 tiles, r16 instead of the threadgroup-staged r16_tgx)
+//   DYNAMO_NO_QW4_M5_BATCH_SCREEN=1   -> head_screen_argmax_batch = R x per-row head_screen_argmax
+//   DYNAMO_NO_QW4_M5_Q4_DRAFT=1       -> engine switch: never use the approximate Q4-g64 MTP draft head (the
+//                                        head_q4_* API itself has no exact fallback without the BF16 lm_head)
+//   DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE=1 -> rmsnorm_rope64 = rmsnorm | barrier | rope64 (in place on y)
+//   DYNAMO_NO_QW4_M5_REPLAY_ALL=1     -> gdn_replay_all / ring_commit_all / qsa_tail_commit_all = per-layer calls
+//   (no M5 flag) qsa_topk rows > 8 on the parallel select: reverted only by DYNAMO_NO_QW4_PARALLEL_QSA=1, which
+//   sends every row count to the serial qw4_qsa_topk (selection is 0-bit identical either way).
 // ---------------------------------------------------------------------------------------------------------
 struct Qwen4KernelOpts {
     bool roofline_gemv = true;
@@ -222,6 +283,18 @@ struct Qwen4KernelOpts {
     bool m4_small_n    = true;
     bool m4_moe_2d     = true;
     bool m4_hc_fuse    = true;
+    bool m5_gemv_2d        = true;
+    bool m5_batch_screen   = true;
+    bool m5_q4_draft       = true;
+    bool m5_fuse_norm_rope = true;
+    bool m5_replay_all     = true;
+    // head_screen_argmax_batch routing (every route is 0-bit identical; see the M5 table in qwen4_kernels.mm):
+    // R < lo -> 1-row head_screen_argmax, lo <= R <= hi -> batched screen, R > hi -> full BF16 lm_head + argmax.
+    // The batched screen is ALU-bound beyond R = 3 (loses to BF16 at R >= 4 even with every row screened), and any
+    // fallback row adds a full BF16 W pass, so a model with a high per-row fallback rate should lower _hi.
+    // Tests widen it to [1, 16] to exercise the batched kernels at every R.
+    uint32_t m5_batch_screen_lo = 2;
+    uint32_t m5_batch_screen_hi = 3;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -970,6 +1043,150 @@ struct HeadScreenArgs {
 };
 
 // ---------------------------------------------------------------------------------------------------------
+// M5 argument structs
+// ---------------------------------------------------------------------------------------------------------
+
+// Exact greedy lm_head for R = 1..16 rows in ONE FP8 weight pass (qw4_head_screen_fp8_batch -> collect -> compact
+// -> strict gather -> strict argmax). Row r's out_id / out_val are bit-identical to bf16_gemv(out_f32) + argmax
+// (and to a 1-row head_screen_argmax) on x row r. Every scratch buffer is the 1-row layout repeated per row.
+// Routing by R (Qwen4KernelOpts::m5_batch_screen_lo / _hi): small R may take the 1-row screen, large R the full
+// BF16 lm_head + argmax (z = all logits; out_info is then NOT written). Results are identical on every route.
+struct HeadScreenBatchArgs {
+    BufferView x;              // BF16 [rows, x_stride] final normed hidden states (16-byte aligned)
+    BufferView w;              // BF16 [vocab, d] lm_head
+    BufferView q, scale, err;  // head_quantize_fp8 outputs
+    // scratch
+    BufferView hi;             // F32 [rows, vocab]
+    BufferView blk;            // U32 [rows, head_screen_blocks(vocab)]
+    BufferView cand;           // U32 [rows, kHeadScreenChunks, kHeadScreenCap]
+    BufferView ccnt;           // U32 [rows, kHeadScreenChunks]
+    BufferView list;           // U32 [rows, kHeadScreenCap]
+    BufferView hdr;            // U32 [rows, 4]
+    BufferView indirect;       // U32 [3] (one gather launch for all rows)
+    BufferView z;              // F32 [rows, vocab]
+    // outputs
+    BufferView out_id;         // I32 [rows]
+    BufferView out_val;        // F32 [rows]
+    BufferView out_info;       // U32 [rows, 2] {fallback, n_candidates} (screen paths only)
+    uint32_t   rows           = 1;
+    uint32_t   vocab          = 0;
+    uint32_t   d              = 0;
+    uint32_t   x_stride       = 0;  // 0 => d (% 8 == 0)
+    bool       force_fallback = false;
+};
+
+// Approximate Q4-g64 MTP draft head (symmetric signed 4-bit, one F16 scale per 64 columns). Byte sizes use 64-bit
+// arithmetic: V * D = 508,559,360 elements at Qwen4 geometry would overflow a naive 32-bit byte product.
+inline constexpr uint64_t head_q4_bytes(uint32_t vocab, uint32_t d) { return uint64_t(vocab) * d / 2u; }
+inline constexpr uint64_t head_q4_scale_bytes(uint32_t vocab, uint32_t d) { return uint64_t(vocab) * (d / 64u) * 2u; }
+inline constexpr uint64_t head_q4_total_bytes(uint32_t vocab, uint32_t d) {
+    return head_q4_bytes(vocab, d) + head_q4_scale_bytes(vocab, d);
+}
+inline constexpr uint32_t head_q4_blocks(uint32_t vocab) { return (vocab + 63u) / 64u; }
+static_assert(head_q4_bytes(248320, 2048) == 254279680ull && head_q4_scale_bytes(248320, 2048) == 15892480ull &&
+                  head_q4_total_bytes(248320, 2048) == 270172160ull,
+              "Q4-g64 lm_head footprint at Qwen4 geometry (270.2 MB)");
+
+struct HeadQ4QuantArgs {
+    BufferView w;              // BF16 [vocab, d]
+    BufferView q4;             // U8 [vocab, d / 2]      (head_q4_bytes)
+    BufferView scales;         // F16 [vocab, d / 64]    (head_q4_scale_bytes)
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;      // % 64 == 0
+};
+
+// Greedy draft token of ONE row from the Q4-g64 head (lowest id on ties, NaN loses). No V-sized logit buffer.
+struct HeadQ4ArgmaxArgs {
+    BufferView x;              // BF16 [d] (16-byte aligned)
+    BufferView q4, scales;     // head_quantize_q4_g64 outputs
+    BufferView blk_val;        // F32 [head_q4_blocks(vocab)] scratch
+    BufferView blk_id;         // U32 [head_q4_blocks(vocab)] scratch
+    BufferView out_id;         // I32 [1]
+    BufferView out_val;        // F32 [1] approximate logit
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;      // 512 / 1024 / 2048
+};
+
+// Fused rmsnorm + rope64 (0-bit == rmsnorm(x -> y) | barrier | rope64(y -> y in place)). y may alias x exactly.
+struct RmsNormRopeArgs {
+    BufferView x, w, y;        // BF16
+    BufferView positions;      // I32 [3, pos_stride] (T, H, W)
+    BufferView inv_freq;       // F32 [32]
+    uint32_t   rows         = 1;
+    uint32_t   heads        = 1;   // n_seg
+    uint32_t   head_dim     = 256; // seg_len, 64..256
+    uint32_t   x_row_stride = 0;   // 0 => heads * x_seg_stride
+    uint32_t   x_seg_stride = 0;   // 0 => head_dim
+    uint32_t   y_row_stride = 0;   // 0 => heads * y_seg_stride
+    uint32_t   y_seg_stride = 0;   // 0 => head_dim
+    uint32_t   w_len        = 0;   // 0 => head_dim
+    bool       add_one      = true;
+    float      eps          = kRmsEps;
+    uint32_t   pos_stride   = 0;   // 0 => rows
+    uint32_t   sec_h        = 11;
+    uint32_t   sec_w        = 10;
+};
+
+// Batched QSA key maintenance: B <= 16 slots (Qw4QsaBatchSlot), each == one qsa_compress / qsa_tail_commit call.
+struct QsaCompressBatchArgs {
+    BufferView slots;          // Qw4QsaBatchSlot [batch]
+    BufferView w_norm;         // BF16 [128] k_layernorm (shared)
+    BufferView inv_freq;       // F32 [32]
+    uint32_t   batch    = 1;   // 1..16
+    uint32_t   rows     = 1;   // max rows per slot (slot rows 0 => rows)
+    uint32_t   k_stride = 0;   // 0 => 128
+    float      eps      = kRmsEps;
+};
+
+struct QsaTailCommitBatchArgs {
+    BufferView slots;          // Qw4QsaBatchSlot [batch] (pool unused)
+    uint32_t   batch    = 1;
+    uint32_t   rows     = 1;   // max accepted rows per slot (slot rows 0 => rows)
+    uint32_t   k_stride = 0;
+};
+
+// Multi-layer MTP commit-replay (commit frame 3). Layer l's views are the base views offset by l * stride
+// (bytes); layer l must be bit-identical to the single-layer call on those offsets.
+struct GdnReplayAllArgs {
+    BufferView tape;           // U8 layer l at l * tape_layer_stride: [accepted, tape_row_bytes]
+    BufferView state_in;       // F32 layer l at l * state_layer_stride: [hv, 128, 128]
+    BufferView state_out;      // F32 (same layout; must not overlap state_in)
+    uint32_t   layers             = 1;
+    uint32_t   tape_layer_stride  = 0;
+    uint32_t   state_layer_stride = 0; // 0 => hv * 128 * 128 * 4
+    uint32_t   accepted           = 1;
+    uint32_t   hv                 = 32;
+    uint32_t   hk                 = 16;
+    uint32_t   tape_row_bytes     = 0; // 0 => gdn_tape_row_bytes(hk, hv)
+};
+
+struct RingCommitAllArgs {
+    BufferView old_state;      // BF16 layer l at l * state_layer_stride: [lags, C]
+    BufferView rows;           // U8 layer l at l * rows_layer_stride
+    BufferView new_state;      // BF16 (same layout as old_state; must not overlap it)
+    uint32_t   layers             = 1;
+    uint32_t   state_layer_stride = 0; // 0 => lags * C * 2
+    uint32_t   rows_layer_stride  = 0;
+    uint32_t   lags               = 3;
+    uint32_t   channels           = 8192;
+    uint32_t   accepted           = 1;
+    uint32_t   src_row_bytes      = 0;
+    uint32_t   src_off_bytes      = 0;
+};
+
+struct QsaTailCommitAllArgs {
+    BufferView k_rows;         // BF16 layer l at l * k_layer_stride: [accepted, k_stride]
+    BufferView tail;           // BF16 layer l at l * tail_layer_stride: [4, 128]
+    uint32_t   layers            = 1;
+    uint32_t   k_layer_stride    = 0;  // bytes
+    uint32_t   tail_layer_stride = 0;  // bytes, 0 => 4 * 128 * 2
+    uint32_t   pos0              = 0;
+    uint32_t   accepted          = 1;
+    uint32_t   k_stride          = 0;  // 0 => 128
+    uint32_t   pos_offset        = 0;
+};
+
+// ---------------------------------------------------------------------------------------------------------
 // Pipeline cache + dispatchers
 // ---------------------------------------------------------------------------------------------------------
 class Qwen4Kernels final {
@@ -1061,10 +1278,28 @@ public:
     Status bf16_gemv_pinned(MetalCommandStream& s, const Bf16GemvArgs& a, Kernel k) const;
     Status moe_down_combine_pinned(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel k) const;
 
+    // ---- M5 decode optimisation ----
+    // bf16_gemv_pinned with opts().m5_gemv_2d dispatches ONE 2D grid (row tiles of the variant's RMAX) instead of
+    // the host loop. Exact batched greedy lm_head (R = 1..16):
+    Status head_screen_argmax_batch(MetalCommandStream& s, const HeadScreenBatchArgs& a) const;
+    // Approximate Q4-g64 MTP draft head (engine gate: opts().m5_q4_draft).
+    Status head_quantize_q4_g64(MetalCommandStream& s, const HeadQ4QuantArgs& a) const;
+    Status head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArgs& a) const;
+    // 0-bit fusions / batched descriptors.
+    Status rmsnorm_rope64(MetalCommandStream& s, const RmsNormRopeArgs& a) const;
+    Status qsa_compress_batch(MetalCommandStream& s, const QsaCompressBatchArgs& a) const;
+    Status qsa_tail_commit_batch(MetalCommandStream& s, const QsaTailCommitBatchArgs& a) const;
+    Status gdn_replay_all(MetalCommandStream& s, const GdnReplayAllArgs& a) const;
+    Status ring_commit_all(MetalCommandStream& s, const RingCommitAllArgs& a) const;
+    Status qsa_tail_commit_all(MetalCommandStream& s, const QsaTailCommitAllArgs& a) const;
+
 private:
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
     Status gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const;
     Status gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr, Kernel kk) const;
+    Status qsa_select_rows(MetalCommandStream& s, const BufferView& scores, const BufferView& sel,
+                           const BufferView& sel_count, uint32_t rows, uint32_t pos0, uint32_t budget, uint32_t ss,
+                           uint32_t sls, uint32_t nch) const;
     Status down_combine_dispatch(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel kk) const;
     Status hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) const;
     Status attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b) const;

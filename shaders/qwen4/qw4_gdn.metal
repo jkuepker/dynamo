@@ -668,3 +668,88 @@ kernel void qw4_gdn_recurrent_batch(
         state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// M5 multi-layer MTP commit-replay (commit frame 3): ONE launch per kernel family across all layers.
+// qw4_gdn_replay_all: layer l = tg.z runs exactly qw4_gdn_replay (same thread mapping, qw4_gdn_load_k /
+// qw4_gdn_update sequence) on tape + l * tape_layer_stride, state_in / state_out + l * state_layer_stride (bytes)
+// => every layer's FP32 state is bit-identical to a per-layer qw4_gdn_replay call.
+// Buffers: 0 tape U8 | 1 state_in F32 | 2 state_out F32 | 3 params. Grid (4, Hv, layers) x 128.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_gdn_replay_all(
+    device const uchar*             tape_all      [[buffer(0)]],
+    device const uchar*             state_in_all  [[buffer(1)]],
+    device uchar*                   state_out_all [[buffer(2)]],
+    constant Qw4GdnReplayAllParams& p             [[buffer(3)]],
+    uint3                           tg            [[threadgroup_position_in_grid]],
+    uint                            tid           [[thread_index_in_threadgroup]],
+    uint                            sgi           [[simdgroup_index_in_threadgroup]],
+    uint                            lane          [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_red[4];
+    threadgroup float tg_part[4][32];
+
+    if (tg.z >= p.layers) {
+        return; // uniform per threadgroup
+    }
+    device const uchar* tape      = tape_all + ulong(tg.z) * p.tape_layer_stride;
+    device const float* state_in  = reinterpret_cast<device const float*>(state_in_all + ulong(tg.z) * p.state_layer_stride);
+    device float*       state_out = reinterpret_cast<device float*>(state_out_all + ulong(tg.z) * p.state_layer_stride);
+
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint hk    = j / max(p.hv / p.hk, 1u);
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+    for (uint r = 0u; r < p.rows; ++r) {
+        device const uchar* trow = tape + ulong(r) * p.tape_row_bytes;
+        const ushort kbits = reinterpret_cast<device const ushort*>(trow)[hk * QW4_GDN_DK + tid];
+        const ushort vbits = reinterpret_cast<device const ushort*>(trow + qw4_tape_v_off(p.hk))[j * QW4_GDN_DV + v];
+        const float  gt = reinterpret_cast<device const float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j];
+        const float  bt = reinterpret_cast<device const float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j];
+        qw4_gdn_load_k(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw4_gdn_update(S, tg_k, kb, qw4_bf2f(vbits), bt, precise::exp(gt), tg_part, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < 32u; ++i) {
+        state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
+
+// qw4_ring_commit_all: layer l = gid.z runs exactly qw4_ring_commit on old / new + l * state_layer_stride and
+// rows + l * rows_layer_stride (bytes). Buffers: 0 old BF16 | 1 rows U8 | 2 new BF16 | 3 params.
+// Grid (ceil(C / 256), L, layers) x 256.
+kernel void qw4_ring_commit_all(
+    device const uchar*              old_all [[buffer(0)]],
+    device const uchar*              rows    [[buffer(1)]],
+    device uchar*                    new_all [[buffer(2)]],
+    constant Qw4RingCommitAllParams& p       [[buffer(3)]],
+    uint3                            gid     [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint i  = gid.y;
+    if (ch >= p.channels || i >= p.lags || gid.z >= p.layers) {
+        return;
+    }
+    device const ushort* old_state = reinterpret_cast<device const ushort*>(old_all + ulong(gid.z) * p.state_layer_stride);
+    device ushort*       new_state = reinterpret_cast<device ushort*>(new_all + ulong(gid.z) * p.state_layer_stride);
+    device const uchar*  lrows     = rows + ulong(gid.z) * p.rows_layer_stride;
+    const uint idx = p.accepted + i;
+    ushort v;
+    if (idx < p.lags) {
+        v = old_state[ulong(idx) * p.channels + ch];
+    } else {
+        device const ushort* src =
+            reinterpret_cast<device const ushort*>(lrows + ulong(idx - p.lags) * p.src_row_bytes + p.src_off_bytes);
+        v = src[ch];
+    }
+    new_state[ulong(i) * p.channels + ch] = v;
+}

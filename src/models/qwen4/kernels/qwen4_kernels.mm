@@ -44,6 +44,11 @@ inline void barrier(MetalCommandStream& s) {
     s.stage_barrier(StageBarrier::DispatchToDispatch);
 }
 
+// View of `v` from byte `off` to its end (invalid when off >= size).
+inline BufferView from(const BufferView& v, uint64_t off) noexcept {
+    return off < v.size ? v.slice(off, v.size - off) : BufferView{};
+}
+
 template <size_t N, typename P>
 inline void encode(MetalCommandStream& s, const MetalPipeline& pso,
                    uint32_t gx, uint32_t gy, uint32_t gz, uint32_t tx,
@@ -104,6 +109,44 @@ constexpr bool kM4MoeR1Nr1 = true;
 // 0.92x, 2D down 0.79x..0.82x), so they keep the M3 kernels.
 constexpr uint32_t kM4MoeMinRows = 5;
 
+// ---- M5 dispatch choices (within-process paired-ABBA, tests/qwen4/test_qwen4_kernels.mm `m5_bench`) ----
+// rows > 16 GEMV: ONE 2D grid (ceil(N / (SG * NR)), ceil(rows / RMAX)) instead of the M4 host loop of 16-row
+// dispatches (DYNAMO_NO_QW4_M5_GEMV_2D=1 restores the loop). Tiny N (hc.inject N = 4, shared-expert scalar gate
+// N = 1) uses one-simdgroup threadgroups so the row tiles spread over the cores.
+//   2D grid of r16 tiles vs M4 16-row loop (B = 32 / 64; fleetq #16249): 1.002x..1.185x, ranges crossing 1.0 at
+//   [2048->8192] and [2048->4096] B = 64, [8192->256] B = 64. Final M5 path (2D grid + r16_tgx tiles + tiny-N
+//   r4_s1) vs M4 loop (fleetq #16252): [2048->8192] 1.055x / 1.048x, [2048->4096] 1.052x (range 0.988..1.085) /
+//   1.042x, [4096->2048] 1.173x / 1.082x, [2048->256] 1.265x / 1.139x, [8192->256] 1.263x / 1.138x, [8192->4]
+//   3.672x / 3.678x, [2048->1] 3.612x / 3.588x (every other paired range > 1) -> used for every rows > 16 GEMV.
+//   Tiny N (<= 32): qw4_bf16_gemv_rf_r4_s1 (4-row tiles, one simdgroup / TG) won 3.46x..3.74x over r16_s1 at
+//   [8192->4] and [2048->1], B = 32 / 64. LOSER (not dispatched, kept only as the bench comparator):
+//   qw4_bf16_gemv_rf_r16_s1 (0.98x..1.03x vs the 8-simdgroup r16).
+constexpr uint32_t kM5TinyNMax = 32;
+constexpr Kernel   kM5TinyNKernel = Kernel::Bf16GemvRfR4S1;
+// Threadgroup-staged x (qw4_bf16_gemv_rf_r16_tgx) replaces qw4_bf16_gemv_rf_r16 wherever r16 ran (9..16-row
+// tiles and the rows > 16 2D tiles, N > 32; fleetq #16249 / #16250): B = 16 1.052x..1.473x, B = 12 1.053x..1.361x,
+// 2D B = 32 / 64 1.035x..1.255x vs r16 on all five shapes [2048->8192] [2048->4096] [4096->2048] [2048->256]
+// [8192->256], every paired range > 1. LOSER: TGX at B = 8 vs the M4 auto choice (r8 / r8n1): 0.754x..0.808x for
+// N >= 2048 (1.056x / 1.083x at N = 256 only) -> rows <= 8 keep the M4 kernels.
+// QSA multi-chunk (nch > 1) selection in 8-row slices of chunk | merge: R = 16 won 1.41x vs qw4_qsa_topk but
+// LOST at R = 32 (0.72x) and R = 64 (0.45x) at t ~ 100K (the slices serialise) -> sliced only up to 16 rows,
+// larger multi-chunk row counts keep qw4_qsa_topk. nch == 1 (one direct dispatch) won 3.4x..4.0x at R = 16 / 64.
+constexpr uint32_t kM5QsaSliceMaxRows = 16;
+// Fusions (fleetq #16249): rmsnorm_rope64 1.607x (R = 1) / 1.582x (R = 8) vs rmsnorm | rope64; qsa_compress_batch +
+// qsa_tail_commit_batch 1.602x (B = 16) vs per-slot calls. MTP commit frame 3 (gdn_replay_all + ring_commit_all +
+// qsa_tail_commit_all: 3 launches instead of 70) 1.041x, paired range 0.984..1.066 -> NOT a clean GPU-time winner
+// (it is kept for the 67 fewer encodes / barriers per commit, CPU-side; DYNAMO_NO_QW4_M5_REPLAY_ALL=1 reverts).
+// head_screen_argmax_batch (V = 248320, D = 2048; fleetq #16249; bench rows r % 4 == 3 have no planted winner and
+// take the exact full-vocabulary fallback, so R >= 4 includes one fallback row per 4): batched screen vs BF16
+// lm_head + argmax R=1 1.424x, R=2 1.274x, R=3 1.146x, R=4 0.505x, R=5 0.465x, R=8 0.405x, R=16 0.637x; vs R
+// 1-row screens R=1 0.787x (LOSER), R=2 1.343x .. R=16 2.526x. Two separate costs (fleetq #16255):
+//   (a) the batched screen is ALU-bound beyond R = 3: with EVERY row screened (no fallback) it still ties / loses
+//       to BF16 at R=4 0.994x (0.949..1.018), R=8 0.653x, R=16 0.879x (~0.37 ms per extra row);
+//   (b) any fallback row (at any R, including the 1-row screen) adds a full BF16 W pass on top of the screen.
+// -> default routing (Qwen4KernelOpts::m5_batch_screen_lo / _hi = 2 / 3): R = 1 -> 1-row head_screen_argmax
+// (1.986x vs BF16), R = 2..3 -> batched (1.326x / 1.137x), R >= 4 -> BF16 lm_head + argmax (= baseline). These
+// wins assume all rows screen; a model with a high per-row fallback rate should lower _hi. All routes are 0-bit.
+
 // Roofline GEMV variant geometry: compile-time row bound, outputs per simdgroup, simdgroups per threadgroup.
 struct GemvRfInfo {
     uint32_t rmax, nr, sg;
@@ -122,6 +165,9 @@ inline bool gemv_rf_info(Kernel k, GemvRfInfo* out) noexcept {
     case Kernel::Bf16GemvRfR8N1: *out = {8, 1, 8, true};   return true;
     case Kernel::Bf16GemvRfR1S4: *out = {1, 1, 4, true};   return true;
     case Kernel::Bf16GemvRfR1N2: *out = {1, 2, 8, true};   return true;
+    case Kernel::Bf16GemvRfR16S1:  *out = {16, 1, 1, true}; return true;
+    case Kernel::Bf16GemvRfR4S1:   *out = {4, 1, 1, true};  return true;
+    case Kernel::Bf16GemvRfR16Tgx: *out = {16, 1, 8, true}; return true;
     default: return false;
     }
 }
@@ -197,6 +243,11 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.m4_small_n    = !env_flag("DYNAMO_NO_QW4_M4_SMALL_N");
     opts_.m4_moe_2d     = !env_flag("DYNAMO_NO_QW4_M4_MOE_2D");
     opts_.m4_hc_fuse    = !env_flag("DYNAMO_NO_QW4_M4_HC_FUSE");
+    opts_.m5_gemv_2d        = !env_flag("DYNAMO_NO_QW4_M5_GEMV_2D");
+    opts_.m5_batch_screen   = !env_flag("DYNAMO_NO_QW4_M5_BATCH_SCREEN");
+    opts_.m5_q4_draft       = !env_flag("DYNAMO_NO_QW4_M5_Q4_DRAFT");
+    opts_.m5_fuse_norm_rope = !env_flag("DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE");
+    opts_.m5_replay_all     = !env_flag("DYNAMO_NO_QW4_M5_REPLAY_ALL");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -240,11 +291,13 @@ Status check_gemv(const Bf16GemvArgs& a, bool need_k8) {
 
 } // namespace
 
-// One roofline GEMV dispatch of rows [r0, r0 + rr) with variant `kk` (rr <= its RMAX).
+// One roofline GEMV dispatch of rows [r0, r0 + rr) with variant `kk`: rr <= RMAX is the M3 / M4 1D dispatch
+// (grid y = 1); M5 rr > RMAX is one 2D grid of ceil(rr / RMAX) row tiles (0-bit identical per row).
 Status Qwen4Kernels::gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr,
                                       Kernel kk) const {
     GemvRfInfo vi{};
-    QW4_REQUIRE(gemv_rf_info(kk, &vi) && rr > 0 && rr <= vi.rmax, "bf16_gemv: bad roofline variant / row count");
+    QW4_REQUIRE(gemv_rf_info(kk, &vi) && rr > 0, "bf16_gemv: bad roofline variant / row count");
+    const uint32_t tiles = ceil_div(rr, vi.rmax);
     const uint32_t xs = or_default(a.x_stride, a.k);
     const uint32_t ys = or_default(a.y_stride, a.n);
     const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
@@ -269,14 +322,22 @@ Status Qwen4Kernels::gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs&
         a.hc_fuse ? a.hc_x.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.hc_count * a.n, 2)) : BufferView{},
         a.hc_fuse ? a.hc_inj.slice(uint64_t(r0) * is * 2u, span(rr, is, a.hc_count, 2)) : BufferView{},
     };
-    encode(s, pipeline(kk), ceil_div(a.n, vi.sg * vi.nr), 1, 1, 32u * vi.sg, bufs, p);
+    encode(s, pipeline(kk), ceil_div(a.n, vi.sg * vi.nr), tiles, 1, 32u * vi.sg, bufs, p);
     return Status::Ok();
 }
 
-// Roofline GEMV: <= 16-row dispatches of qw4_bf16_gemv_rf_* (bit-identical to qw4_bf16_gemv per row).
+// Roofline GEMV: <= 16-row dispatches of qw4_bf16_gemv_rf_* (bit-identical to qw4_bf16_gemv per row); M5: rows > 16
+// as one 2D grid of 16-row tiles (tiny N: one-simdgroup threadgroups).
 Status Qwen4Kernels::gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const {
     const uint32_t xs = or_default(a.x_stride, a.k);
     const bool aligned = (a.k % 8u) == 0 && (xs % 8u) == 0 && a16(a.x) && a16(a.w);
+    if (opts_.m5_gemv_2d && a.rows > QW4_MAX_BATCH) {
+        Kernel kk = Kernel::Bf16GemvRfUa;
+        if (aligned) {
+            kk = a.n <= kM5TinyNMax ? kM5TinyNKernel : Kernel::Bf16GemvRfR16Tgx;
+        }
+        return gemv_rf_dispatch(s, a, 0, a.rows, kk);
+    }
     for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
         const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
         Kernel kk = Kernel::Bf16GemvRfUa;
@@ -304,7 +365,8 @@ Status Qwen4Kernels::gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const
                     kk = wide ? Kernel::Bf16GemvRfR8 : Kernel::Bf16GemvRfR8N1;
                 }
             } else {
-                kk = Kernel::Bf16GemvRfR16;
+                // M5: threadgroup-staged x for 9..16-row tiles (won 1.05x..1.47x vs r16; tiny N keeps r16).
+                kk = (opts_.m5_gemv_2d && a.n > kM5TinyNMax) ? Kernel::Bf16GemvRfR16Tgx : Kernel::Bf16GemvRfR16;
             }
         }
         QW4_TRY(gemv_rf_dispatch(s, a, r0, rr, kk));
@@ -320,6 +382,9 @@ Status Qwen4Kernels::bf16_gemv_pinned(MetalCommandStream& s, const Bf16GemvArgs&
     const uint32_t xs = or_default(a.x_stride, a.k);
     const bool aligned = (a.k % 8u) == 0 && (xs % 8u) == 0 && a16(a.x) && a16(a.w);
     QW4_REQUIRE(aligned || !vi.aligned, "bf16_gemv_pinned: aligned variant needs K % 8 == 0 and 16-byte views");
+    if (opts_.m5_gemv_2d) {
+        return gemv_rf_dispatch(s, a, 0, a.rows, k); // M5: one 2D grid of RMAX-row tiles
+    }
     for (uint32_t r0 = 0; r0 < a.rows; r0 += vi.rmax) {
         QW4_TRY(gemv_rf_dispatch(s, a, r0, std::min<uint32_t>(vi.rmax, a.rows - r0), k));
     }
@@ -1179,6 +1244,44 @@ Status Qwen4Kernels::qsa_score(MetalCommandStream& s, const QsaScoreArgs& a) con
     return Status::Ok();
 }
 
+// Parallel QSA selection (qw4_qsa_select_chunk [+ qw4_qsa_select_merge]) for `rows` rows starting at pos0.
+//   nch == 1 (cg <= 4096 groups, <= 16K tokens): the chunk kernel writes the final selection directly, one
+//     threadgroup per row => ONE dispatch for any row count (rows up to 64 in verify / batched prefill tails).
+//   nch > 1: the candidate ring holds QW4_MAX_ROWS rows x kQsaMaxChunks chunks, so rows are processed in slices of
+//     <= 8 (chunk | barrier | merge per slice, one ring slot, barrier between slices). Per-row selection depends
+//     only on (t = pos0 + r, the row's scores), so slicing is bit-identical.
+Status Qwen4Kernels::qsa_select_rows(MetalCommandStream& s, const BufferView& scores, const BufferView& sel,
+                                     const BufferView& sel_count, uint32_t rows, uint32_t pos0, uint32_t budget,
+                                     uint32_t ss, uint32_t sls, uint32_t nch) const {
+    if (nch == 1) {
+        Qw4QsaSelectParams q{rows, pos0, budget, ss, sls, kQsaChunkGroups, 1u, 1u};
+        const std::array<BufferView, 6> bufs = {scores, BufferView{}, BufferView{}, BufferView{}, sel, sel_count};
+        encode(s, pipeline(Kernel::QsaSelectChunk), 1, rows, 1, 1024, bufs, q);
+        return Status::Ok();
+    }
+    const MetalBuffer& cb = qsa_cand_[qsa_ring_];
+    qsa_ring_ ^= 1u;
+    const BufferView ck = cb.view(0, kQsaCandKeyBytes);
+    const BufferView cg = cb.view(kQsaCandKeyBytes, kQsaCandKeyBytes);
+    const BufferView cc = cb.view(2u * kQsaCandKeyBytes, uint64_t(QW4_MAX_ROWS) * kQsaMaxChunks * 4u);
+    for (uint32_t r0 = 0; r0 < rows; r0 += QW4_MAX_ROWS) {
+        const uint32_t rr = std::min<uint32_t>(QW4_MAX_ROWS, rows - r0);
+        if (r0 != 0) {
+            barrier(s); // the previous slice's merge has consumed the candidate ring
+        }
+        Qw4QsaSelectParams q{rr, pos0 + r0, budget, ss, sls, kQsaChunkGroups, nch, 0u};
+        const BufferView sc = scores.valid() ? from(scores, uint64_t(r0) * ss * 4u) : BufferView{};
+        const BufferView sl = from(sel, uint64_t(r0) * sls * 4u);
+        const BufferView sn = from(sel_count, uint64_t(r0) * 4u);
+        const std::array<BufferView, 6> cbufs = {sc, ck, cg, cc, sl, sn};
+        encode(s, pipeline(Kernel::QsaSelectChunk), nch, rr, 1, 1024, cbufs, q);
+        barrier(s);
+        const std::array<BufferView, 5> mbufs = {ck, cg, cc, sl, sn};
+        encode(s, pipeline(Kernel::QsaSelectMerge), rr, 1, 1, 1024, mbufs, q);
+    }
+    return Status::Ok();
+}
+
 Status Qwen4Kernels::qsa_topk(MetalCommandStream& s, const QsaTopkArgs& a) const {
     QW4_REQUIRE(ready_, "qsa_topk: kernels not initialised");
     QW4_REQUIRE(a.rows > 0 && a.budget_groups > 0, "qsa_topk: bad shape");
@@ -1190,26 +1293,12 @@ Status Qwen4Kernels::qsa_topk(MetalCommandStream& s, const QsaTopkArgs& a) const
     QW4_REQUIRE(has(a.sel, uint64_t(a.rows) * sls * 4u) && has(a.sel_count, uint64_t(a.rows) * 4u),
                 "qsa_topk: sel views too small");
     const uint32_t nch = std::max(1u, ceil_div(ng, kQsaChunkGroups));
-    if (opts_.parallel_qsa && a.rows <= QW4_MAX_ROWS && a.budget_groups <= kQsaBudgetGroups && nch <= kQsaMaxChunks) {
-        // Exact chunked radix select (bit-identical selection to qw4_qsa_topk).
-        Qw4QsaSelectParams q{a.rows, a.pos0, a.budget_groups, ss, sls, kQsaChunkGroups, nch, nch == 1 ? 1u : 0u};
-        const BufferView sc = ng == 0 ? BufferView{} : a.scores;
-        if (nch == 1) {
-            const std::array<BufferView, 6> bufs = {sc, BufferView{}, BufferView{}, BufferView{}, a.sel, a.sel_count};
-            encode(s, pipeline(Kernel::QsaSelectChunk), 1, a.rows, 1, 1024, bufs, q);
-            return Status::Ok();
-        }
-        const MetalBuffer& cb = qsa_cand_[qsa_ring_];
-        qsa_ring_ ^= 1u;
-        const BufferView ck = cb.view(0, kQsaCandKeyBytes);
-        const BufferView cg = cb.view(kQsaCandKeyBytes, kQsaCandKeyBytes);
-        const BufferView cc = cb.view(2u * kQsaCandKeyBytes, uint64_t(QW4_MAX_ROWS) * kQsaMaxChunks * 4u);
-        const std::array<BufferView, 6> cbufs = {sc, ck, cg, cc, a.sel, a.sel_count};
-        encode(s, pipeline(Kernel::QsaSelectChunk), nch, a.rows, 1, 1024, cbufs, q);
-        barrier(s);
-        const std::array<BufferView, 5> mbufs = {ck, cg, cc, a.sel, a.sel_count};
-        encode(s, pipeline(Kernel::QsaSelectMerge), a.rows, 1, 1, 1024, mbufs, q);
-        return Status::Ok();
+    if (opts_.parallel_qsa && a.budget_groups <= kQsaBudgetGroups && nch <= kQsaMaxChunks &&
+        (nch == 1 || a.rows <= kM5QsaSliceMaxRows)) {
+        // Exact chunked radix select (bit-identical selection to qw4_qsa_topk). M5: any row count when one chunk
+        // suffices; multi-chunk 8-row slicing only up to kM5QsaSliceMaxRows rows (it loses beyond, see above).
+        return qsa_select_rows(s, ng == 0 ? BufferView{} : a.scores, a.sel, a.sel_count, a.rows, a.pos0,
+                               a.budget_groups, ss, sls, nch);
     }
     Qw4QsaTopkParams p{a.rows, a.pos0, a.budget_groups, ss, sls, 0, 0, 0};
     const std::array<BufferView, 3> bufs = {ng == 0 ? BufferView{} : a.scores, a.sel, a.sel_count};
@@ -1685,6 +1774,306 @@ Status Qwen4Kernels::kv_append_batch(MetalCommandStream& s, const KvAppendBatchA
     Qw4KvAppendParams p{a.rows, 0, a.hk, a.head_dim, a.page_tokens, ks, vs, 0};
     const std::array<BufferView, 3> bufs = {a.k_pool, a.v_pool, a.slots};
     encode(s, pipeline(Kernel::KvAppendBatch), ceil_div(w, 256u), a.rows, a.batch, 256, bufs, p);
+    return Status::Ok();
+}
+
+// =========================================================================================================
+// M5: batched exact HeadScreen, Q4-g64 draft head, fused norm + RoPE, batched QSA keys, multi-layer commit
+// =========================================================================================================
+Status Qwen4Kernels::head_screen_argmax_batch(MetalCommandStream& s, const HeadScreenBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "head_screen_argmax_batch: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.rows <= QW4_MAX_BATCH, "head_screen_argmax_batch: rows must be 1..16");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 8u) == 0, "head_screen_argmax_batch: bad shape");
+    const uint32_t R = a.rows, V = a.vocab, D = a.d;
+    const uint32_t xs = or_default(a.x_stride, D);
+    QW4_REQUIRE(xs >= D && (xs % 8u) == 0, "head_screen_argmax_batch: x_stride must be >= d and a multiple of 8");
+    QW4_REQUIRE(has(a.x, span(R, xs, D, 2)) && has(a.w, uint64_t(V) * D * 2u) && has(a.z, uint64_t(R) * V * 4u) &&
+                    has(a.out_id, uint64_t(R) * 4u) && has(a.out_val, uint64_t(R) * 4u),
+                "head_screen_argmax_batch: x / w / z / outputs too small");
+    Kernel ks = Kernel::Count, kb = Kernel::Count;
+    if (D == 512u) {
+        ks = Kernel::HeadScreenFp8C1; kb = Kernel::HeadScreenFp8BatchC1;
+    } else if (D == 1024u) {
+        ks = Kernel::HeadScreenFp8C2; kb = Kernel::HeadScreenFp8BatchC2;
+    } else if (D == 2048u) {
+        ks = Kernel::HeadScreenFp8C4; kb = Kernel::HeadScreenFp8BatchC4;
+    }
+    // M5 routing (see kM5 HeadScreen batch table above): the batched screen only for lo <= R <= hi.
+    const bool route_bf16 = opts_.m5_batch_screen && R > opts_.m5_batch_screen_hi;
+    const bool route_rows = !opts_.m5_batch_screen || R < opts_.m5_batch_screen_lo;
+    if (!opts_.head_screen || ks == Kernel::Count || route_bf16) {
+        // Reference path: full BF16 lm_head over all rows (FP32 logits, rows-exact) + qw4_argmax.
+        Bf16GemvArgs g{};
+        g.x = a.x; g.w = a.w; g.y = a.z; g.rows = R; g.n = V; g.k = D; g.x_stride = xs; g.y_stride = V;
+        g.out_f32 = true;
+        QW4_TRY(bf16_gemv(s, g));
+        barrier(s);
+        ArgmaxArgs am{a.z, a.out_id, a.out_val, R, V, V};
+        return argmax(s, am);
+    }
+    const uint32_t nb = head_screen_blocks(V);
+    const uint64_t cap = kHeadScreenCap, nch = kHeadScreenChunks;
+    QW4_REQUIRE(a16(a.x) && a16(a.w) && a16(a.q), "head_screen_argmax_batch: x / w / q must be 16-byte aligned");
+    QW4_REQUIRE(has(a.q, uint64_t(V) * D) && has(a.scale, uint64_t(V) * 4u) && has(a.err, uint64_t(V) * 4u) &&
+                    has(a.hi, uint64_t(R) * V * 4u) && has(a.blk, uint64_t(R) * nb * 4u),
+                "head_screen_argmax_batch: screen views too small");
+    QW4_REQUIRE(has(a.cand, uint64_t(R) * nch * cap * 4u) && has(a.ccnt, uint64_t(R) * nch * 4u) &&
+                    has(a.list, uint64_t(R) * cap * 4u) && has(a.hdr, uint64_t(R) * 16u) && has(a.indirect, 12u) &&
+                    has(a.out_info, uint64_t(R) * 8u),
+                "head_screen_argmax_batch: candidate views too small");
+    if (route_rows) {
+        // DYNAMO_NO_QW4_M5_BATCH_SCREEN=1 (or R below the batch range): R independent 1-row screens on the per-row
+        // scratch slices (the shared indirect buffer is rewritten only after the previous row's gather has
+        // completed: >= 2 barriers apart).
+        for (uint32_t r = 0; r < R; ++r) {
+            HeadScreenArgs h{};
+            h.x = a.x.slice(uint64_t(r) * xs * 2u, uint64_t(D) * 2u);
+            h.w = a.w; h.q = a.q; h.scale = a.scale; h.err = a.err;
+            h.hi = a.hi.slice(uint64_t(r) * V * 4u, uint64_t(V) * 4u);
+            h.blk = a.blk.slice(uint64_t(r) * nb * 4u, uint64_t(nb) * 4u);
+            h.cand = a.cand.slice(uint64_t(r) * nch * cap * 4u, nch * cap * 4u);
+            h.ccnt = a.ccnt.slice(uint64_t(r) * nch * 4u, nch * 4u);
+            h.list = a.list.slice(uint64_t(r) * cap * 4u, cap * 4u);
+            h.hdr = a.hdr.slice(uint64_t(r) * 16u, 16u);
+            h.indirect = a.indirect;
+            h.z = a.z.slice(uint64_t(r) * V * 4u, uint64_t(V) * 4u);
+            h.out_id = a.out_id.slice(uint64_t(r) * 4u, 4u);
+            h.out_val = a.out_val.slice(uint64_t(r) * 4u, 4u);
+            h.out_info = a.out_info.slice(uint64_t(r) * 8u, 8u);
+            h.vocab = V; h.d = D; h.force_fallback = a.force_fallback;
+            QW4_TRY(head_screen_argmax(s, h));
+        }
+        return Status::Ok();
+    }
+    Qw4HeadScreenBatchParams p{V, D, kHeadScreenCap, nb, kHeadScreenChunks, a.force_fallback ? 1u : 0u, R, xs};
+    const std::array<BufferView, 6> sb = {a.x, a.q, a.scale, a.err, a.hi, a.blk};
+    encode(s, pipeline(kb), nb, 1, 1, 256, sb, p);
+    barrier(s);
+    const std::array<BufferView, 5> cb = {a.hi, a.blk, a.cand, a.ccnt, a.indirect};
+    encode(s, pipeline(Kernel::HeadScreenCollectBatch), kHeadScreenChunks, R, 1, 256, cb, p);
+    barrier(s);
+    const std::array<BufferView, 5> mb = {a.cand, a.ccnt, a.list, a.hdr, a.indirect};
+    encode(s, pipeline(Kernel::HeadScreenCompactBatch), 1, R, 1, 64, mb, p);
+    barrier(s);
+    const std::array<BufferView, 5> gb = {a.x, a.w, a.list, a.hdr, a.z};
+    s.dispatch_threadgroups_indirect(pipeline(Kernel::HeadGatherBatch), a.indirect.gpu_addr, 256, 1, 1, gb.data(),
+                                     static_cast<uint32_t>(gb.size()), &p, static_cast<uint32_t>(sizeof(p)), 0);
+    barrier(s);
+    const std::array<BufferView, 6> ab = {a.z, a.list, a.hdr, a.out_id, a.out_val, a.out_info};
+    encode(s, pipeline(Kernel::HeadArgmaxBatch), 1, R, 1, 1024, ab, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_quantize_q4_g64(MetalCommandStream& s, const HeadQ4QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "head_quantize_q4_g64: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 64u) == 0, "head_quantize_q4_g64: d must be a multiple of 64");
+    QW4_REQUIRE(a16(a.w) && a16(a.q4) && (a.scales.gpu_addr & 1u) == 0,
+                "head_quantize_q4_g64: w / q4 must be 16-byte aligned, scales 2-byte aligned");
+    QW4_REQUIRE(has(a.w, uint64_t(a.vocab) * a.d * 2u) && has(a.q4, head_q4_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "head_quantize_q4_g64: view too small");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "head_quantize_q4_g64: too many groups for a 1D grid");
+    Qw4HeadQ4Params p{a.vocab, a.d, a.d / 64u, 0};
+    const std::array<BufferView, 3> bufs = {a.w, a.q4, a.scales};
+    encode(s, pipeline(Kernel::HeadQuantizeQ4G64), static_cast<uint32_t>((groups + 255u) / 256u), 1, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q4_argmax: kernels not initialised");
+    Kernel k1 = Kernel::Count;
+    if (a.d == 512u) {
+        k1 = Kernel::HeadQ4ArgmaxStage1C1;
+    } else if (a.d == 1024u) {
+        k1 = Kernel::HeadQ4ArgmaxStage1C2;
+    } else if (a.d == 2048u) {
+        k1 = Kernel::HeadQ4ArgmaxStage1C4;
+    }
+    QW4_REQUIRE(a.vocab > 0 && k1 != Kernel::Count, "head_q4_argmax: d must be 512, 1024 or 2048");
+    const uint32_t nb = head_q4_blocks(a.vocab);
+    QW4_REQUIRE(a16(a.x) && a16(a.q4) && (a.scales.gpu_addr & 1u) == 0, "head_q4_argmax: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.d) * 2u) && has(a.q4, head_q4_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)) && has(a.blk_val, uint64_t(nb) * 4u) &&
+                    has(a.blk_id, uint64_t(nb) * 4u) && has(a.out_id, 4u) && has(a.out_val, 4u),
+                "head_q4_argmax: view too small");
+    Qw4HeadQ4Params p{a.vocab, a.d, a.d / 64u, nb};
+    const std::array<BufferView, 5> b1 = {a.x, a.q4, a.scales, a.blk_val, a.blk_id};
+    encode(s, pipeline(k1), nb, 1, 1, 256, b1, p);
+    barrier(s);
+    const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
+    encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1, 1, 1, 1024, b2, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::rmsnorm_rope64(MetalCommandStream& s, const RmsNormRopeArgs& a) const {
+    QW4_REQUIRE(ready_, "rmsnorm_rope64: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.heads > 0 && a.head_dim >= QW4_ROT_DIM && a.head_dim <= QW4_ATTN_MAX_HEAD_DIM,
+                "rmsnorm_rope64: head_dim must be in [64, 256]");
+    const uint32_t L = a.head_dim;
+    const uint32_t xss = or_default(a.x_seg_stride, L), yss = or_default(a.y_seg_stride, L);
+    const uint32_t xrs = or_default(a.x_row_stride, a.heads * xss), yrs = or_default(a.y_row_stride, a.heads * yss);
+    const uint32_t wl = or_default(a.w_len, L);
+    const uint32_t ps = or_default(a.pos_stride, a.rows);
+    QW4_REQUIRE((wl % L) == 0 && has(a.w, uint64_t(wl) * 2u), "rmsnorm_rope64: bad w / w_len");
+    QW4_REQUIRE(has(a.x, span(a.rows, xrs, 0, 2) + span(a.heads, xss, L, 2)), "rmsnorm_rope64: x view too small");
+    QW4_REQUIRE(has(a.y, span(a.rows, yrs, 0, 2) + span(a.heads, yss, L, 2)), "rmsnorm_rope64: y view too small");
+    QW4_REQUIRE(has(a.positions, uint64_t(2u * ps + a.rows) * 4u) && has(a.inv_freq, QW4_ROT_PAIRS * 4u),
+                "rmsnorm_rope64: positions / inv_freq view too small");
+    QW4_REQUIRE(!overlaps(a.x, a.y) || (a.x.gpu_addr == a.y.gpu_addr && xss == yss && xrs == yrs),
+                "rmsnorm_rope64: y must not overlap x unless it is exactly x (same strides)");
+    if (!opts_.m5_fuse_norm_rope) {
+        // DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE=1: the M4 sequence.
+        RmsNormArgs n{};
+        n.x = a.x; n.w = a.w; n.y = a.y; n.rows = a.rows; n.n_seg = a.heads; n.seg_len = L; n.x_row_stride = xrs;
+        n.x_seg_stride = xss; n.y_row_stride = yrs; n.y_seg_stride = yss; n.w_len = wl; n.add_one = a.add_one;
+        n.eps = a.eps;
+        QW4_TRY(rmsnorm(s, n));
+        barrier(s);
+        RopeArgs ro{};
+        ro.x = a.y; ro.positions = a.positions; ro.inv_freq = a.inv_freq; ro.y = a.y; ro.rows = a.rows;
+        ro.heads = a.heads; ro.head_dim = L; ro.x_row_stride = yrs; ro.x_head_stride = yss; ro.y_row_stride = yrs;
+        ro.y_head_stride = yss; ro.pos_stride = ps; ro.sec_h = a.sec_h; ro.sec_w = a.sec_w;
+        return rope64(s, ro);
+    }
+    Qw4RmsNormRopeParams p{a.rows, a.heads, L, xrs, xss, yrs, yss, wl, a.add_one ? 1u : 0u, a.eps, ps, a.sec_h,
+                           a.sec_w, 0, 0, 0};
+    const std::array<BufferView, 5> bufs = {a.x, a.w, a.positions, a.inv_freq, a.y};
+    encode(s, pipeline(Kernel::RmsNormRope64), a.heads, a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::qsa_compress_batch(MetalCommandStream& s, const QsaCompressBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "qsa_compress_batch: kernels not initialised");
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH && a.rows > 0, "qsa_compress_batch: batch must be 1..16");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4QsaBatchSlot)), "qsa_compress_batch: slots too small");
+    QW4_REQUIRE(has(a.w_norm, QW4_QSA_DIM * 2u) && has(a.inv_freq, QW4_ROT_PAIRS * 4u),
+                "qsa_compress_batch: w_norm / inv_freq view too small");
+    const uint32_t ks = or_default(a.k_stride, QW4_QSA_DIM);
+    QW4_REQUIRE(ks >= QW4_QSA_DIM, "qsa_compress_batch: k_stride smaller than 128");
+    Qw4QsaBatchParams p{a.batch, a.rows, ks, a.eps};
+    const std::array<BufferView, 3> bufs = {a.slots, a.w_norm, a.inv_freq};
+    // A slot completes at most floor((lpos0 % 4 + rows) / 4) <= (rows + 3) / 4 groups.
+    encode(s, pipeline(Kernel::QsaCompressBatch), (a.rows + QW4_QSA_RATIO - 1u) / QW4_QSA_RATIO, a.batch, 1,
+           QW4_QSA_DIM, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::qsa_tail_commit_batch(MetalCommandStream& s, const QsaTailCommitBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "qsa_tail_commit_batch: kernels not initialised");
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH && a.rows > 0, "qsa_tail_commit_batch: batch must be 1..16");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4QsaBatchSlot)), "qsa_tail_commit_batch: slots too small");
+    const uint32_t ks = or_default(a.k_stride, QW4_QSA_DIM);
+    QW4_REQUIRE(ks >= QW4_QSA_DIM, "qsa_tail_commit_batch: k_stride smaller than 128");
+    Qw4QsaBatchParams p{a.batch, a.rows, ks, 0.0f};
+    const std::array<BufferView, 1> bufs = {a.slots};
+    encode(s, pipeline(Kernel::QsaTailCommitBatch), a.batch, 1, 1, QW4_QSA_DIM, bufs, p);
+    return Status::Ok();
+}
+
+namespace {
+
+// Layer-strided views: base + l * stride for layers 0..n-1 must fit the view; in/out either disjoint or the very
+// same view (identical per-layer offsets).
+inline bool layered_fits(const BufferView& v, uint32_t layers, uint64_t stride, uint64_t bytes) noexcept {
+    return has(v, uint64_t(layers - 1u) * stride + bytes);
+}
+
+inline bool same_or_disjoint(const BufferView& a, const BufferView& b) noexcept {
+    return !overlaps(a, b) || a.gpu_addr == b.gpu_addr;
+}
+
+} // namespace
+
+Status Qwen4Kernels::gdn_replay_all(MetalCommandStream& s, const GdnReplayAllArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_replay_all: kernels not initialised");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.layers > 0 && a.accepted > 0, "gdn_replay_all: layers / accepted must be > 0");
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint64_t sls = a.state_layer_stride != 0u ? a.state_layer_stride : sbytes;
+    const uint64_t tls = a.tape_layer_stride;
+    QW4_REQUIRE(sls >= sbytes && (sls % 4u) == 0 && sls <= 0xFFFFFFFFull, "gdn_replay_all: bad state_layer_stride");
+    QW4_REQUIRE(a.layers == 1 || tls >= uint64_t(a.accepted) * trb, "gdn_replay_all: tape_layer_stride too small");
+    QW4_REQUIRE(layered_fits(a.tape, a.layers, tls, uint64_t(a.accepted) * trb), "gdn_replay_all: tape view too small");
+    QW4_REQUIRE(layered_fits(a.state_in, a.layers, sls, sbytes) && layered_fits(a.state_out, a.layers, sls, sbytes),
+                "gdn_replay_all: state views too small");
+    QW4_REQUIRE(same_or_disjoint(a.state_in, a.state_out), "gdn_replay_all: state_out must be state_in or disjoint");
+    if (!opts_.m5_replay_all) {
+        for (uint32_t l = 0; l < a.layers; ++l) { // DYNAMO_NO_QW4_M5_REPLAY_ALL=1: per-layer M4 calls
+            GdnReplayArgs r{};
+            r.tape = a.tape.slice(uint64_t(l) * tls, uint64_t(a.accepted) * trb);
+            r.state_in = a.state_in.slice(uint64_t(l) * sls, sbytes);
+            r.state_out = a.state_out.slice(uint64_t(l) * sls, sbytes);
+            r.accepted = a.accepted; r.hv = a.hv; r.hk = a.hk; r.tape_row_bytes = trb;
+            QW4_TRY(gdn_replay(s, r));
+        }
+        return Status::Ok();
+    }
+    Qw4GdnReplayAllParams p{a.accepted, a.hv, a.hk, trb, a.layers, static_cast<uint32_t>(tls),
+                            static_cast<uint32_t>(sls), 0};
+    const std::array<BufferView, 3> bufs = {a.tape, a.state_in, a.state_out};
+    encode(s, pipeline(Kernel::GdnReplayAll), 4, a.hv, a.layers, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::ring_commit_all(MetalCommandStream& s, const RingCommitAllArgs& a) const {
+    QW4_REQUIRE(ready_, "ring_commit_all: kernels not initialised");
+    QW4_REQUIRE(a.layers > 0 && a.lags > 0 && a.channels > 0 && a.accepted > 0, "ring_commit_all: bad shape");
+    QW4_REQUIRE((a.src_row_bytes % 2u) == 0 && (a.src_off_bytes % 2u) == 0 && (a.rows_layer_stride % 2u) == 0,
+                "ring_commit_all: source rows must be 2-byte aligned");
+    const uint64_t sbytes = uint64_t(a.lags) * a.channels * 2u;
+    const uint64_t sls = a.state_layer_stride != 0u ? a.state_layer_stride : sbytes;
+    QW4_REQUIRE(sls >= sbytes && (sls % 2u) == 0 && sls <= 0xFFFFFFFFull, "ring_commit_all: bad state_layer_stride");
+    const uint64_t rbytes = uint64_t(a.accepted - 1u) * a.src_row_bytes + a.src_off_bytes + uint64_t(a.channels) * 2u;
+    QW4_REQUIRE(layered_fits(a.old_state, a.layers, sls, sbytes) && layered_fits(a.new_state, a.layers, sls, sbytes),
+                "ring_commit_all: state view too small");
+    QW4_REQUIRE(layered_fits(a.rows, a.layers, a.rows_layer_stride, rbytes), "ring_commit_all: rows view too small");
+    QW4_REQUIRE(!overlaps(a.old_state, a.new_state), "ring_commit_all: new_state must not alias old_state");
+    if (!opts_.m5_replay_all) {
+        for (uint32_t l = 0; l < a.layers; ++l) {
+            RingCommitArgs r{};
+            r.old_state = a.old_state.slice(uint64_t(l) * sls, sbytes);
+            r.rows = a.rows.slice(uint64_t(l) * a.rows_layer_stride, rbytes);
+            r.new_state = a.new_state.slice(uint64_t(l) * sls, sbytes);
+            r.lags = a.lags; r.channels = a.channels; r.accepted = a.accepted; r.src_row_bytes = a.src_row_bytes;
+            r.src_off_bytes = a.src_off_bytes;
+            QW4_TRY(ring_commit(s, r));
+        }
+        return Status::Ok();
+    }
+    Qw4RingCommitAllParams p{a.lags, a.channels, a.accepted, a.src_row_bytes, a.src_off_bytes, a.layers,
+                             static_cast<uint32_t>(sls), a.rows_layer_stride};
+    const std::array<BufferView, 3> bufs = {a.old_state, a.rows, a.new_state};
+    encode(s, pipeline(Kernel::RingCommitAll), ceil_div(a.channels, 256u), a.lags, a.layers, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::qsa_tail_commit_all(MetalCommandStream& s, const QsaTailCommitAllArgs& a) const {
+    QW4_REQUIRE(ready_, "qsa_tail_commit_all: kernels not initialised");
+    QW4_REQUIRE(a.layers > 0 && a.accepted > 0, "qsa_tail_commit_all: layers / accepted must be > 0");
+    const uint32_t ks = or_default(a.k_stride, QW4_QSA_DIM);
+    const uint64_t tbytes = uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
+    const uint32_t tls = or_default(a.tail_layer_stride, static_cast<uint32_t>(tbytes));
+    QW4_REQUIRE(ks >= QW4_QSA_DIM && tls >= tbytes && (tls % 2u) == 0 && (a.k_layer_stride % 2u) == 0,
+                "qsa_tail_commit_all: bad strides");
+    const uint64_t kbytes = span(a.accepted, ks, QW4_QSA_DIM, 2);
+    QW4_REQUIRE(layered_fits(a.k_rows, a.layers, a.k_layer_stride, kbytes) &&
+                    layered_fits(a.tail, a.layers, tls, tbytes),
+                "qsa_tail_commit_all: view too small");
+    if (!opts_.m5_replay_all) {
+        for (uint32_t l = 0; l < a.layers; ++l) {
+            QsaTailCommitArgs t{};
+            t.k_rows = a.k_rows.slice(uint64_t(l) * a.k_layer_stride, kbytes);
+            t.tail = a.tail.slice(uint64_t(l) * tls, tbytes);
+            t.pos0 = a.pos0; t.accepted = a.accepted; t.k_stride = ks; t.pos_offset = a.pos_offset;
+            QW4_TRY(qsa_tail_commit(s, t));
+        }
+        return Status::Ok();
+    }
+    Qw4QsaTailAllParams p{a.pos0, a.accepted, ks, a.pos_offset, a.layers, a.k_layer_stride, tls, 0};
+    const std::array<BufferView, 2> bufs = {a.k_rows, a.tail};
+    encode(s, pipeline(Kernel::QsaTailCommitAll), a.layers, 1, 1, QW4_QSA_DIM, bufs, p);
     return Status::Ok();
 }
 
