@@ -1993,8 +1993,10 @@ Status Qwen4Kernels::gdn_replay_all(MetalCommandStream& s, const GdnReplayAllArg
     const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
     const uint64_t sls = a.state_layer_stride != 0u ? a.state_layer_stride : sbytes;
     const uint64_t tls = a.tape_layer_stride;
-    QW4_REQUIRE(sls >= sbytes && (sls % 4u) == 0 && sls <= 0xFFFFFFFFull, "gdn_replay_all: bad state_layer_stride");
-    QW4_REQUIRE(a.layers == 1 || tls >= uint64_t(a.accepted) * trb, "gdn_replay_all: tape_layer_stride too small");
+    QW4_REQUIRE((trb % 4u) == 0 && (sls % 4u) == 0 && sls >= sbytes && sls <= 0xFFFFFFFFull,
+                "gdn_replay_all: bad strides");
+    QW4_REQUIRE(a.layers == 1 || (tls >= uint64_t(a.accepted) * trb && (tls % 4u) == 0),
+                "gdn_replay_all: bad tape_layer_stride");
     QW4_REQUIRE(layered_fits(a.tape, a.layers, tls, uint64_t(a.accepted) * trb), "gdn_replay_all: tape view too small");
     QW4_REQUIRE(layered_fits(a.state_in, a.layers, sls, sbytes) && layered_fits(a.state_out, a.layers, sls, sbytes),
                 "gdn_replay_all: state views too small");

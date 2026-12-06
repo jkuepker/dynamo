@@ -1150,7 +1150,7 @@ struct QsaTailCommitBatchArgs {
 struct GdnReplayAllArgs {
     BufferView tape;           // U8 layer l at l * tape_layer_stride: [accepted, tape_row_bytes]
     BufferView state_in;       // F32 layer l at l * state_layer_stride: [hv, 128, 128]
-    BufferView state_out;      // F32 (same layout; must not overlap state_in)
+    BufferView state_out;      // F32 (same layout; state_in or disjoint)
     uint32_t   layers             = 1;
     uint32_t   tape_layer_stride  = 0;
     uint32_t   state_layer_stride = 0; // 0 => hv * 128 * 128 * 4

@@ -39,7 +39,7 @@ static inline void qw4_qsa_score_nax_impl(device bfloat* q, device bfloat* pool,
     }
     const uint nrows = min(BM, p.rows - row0);
     const uint ncols = min(BN, p.n_groups - g0);
-    const float neg_inf = as_type<float>(kQw4NaxNegInfBits);
+    device uint* scores_u = reinterpret_cast<device uint*>(scores);
 
     // Fully causal-masked tile: cg is non-decreasing in r, so the last row bounds the whole tile.
     const uint cg_last = (p.pos0 + row0 + nrows) / QW4_QSA_RATIO;
@@ -47,7 +47,7 @@ static inline void qw4_qsa_score_nax_impl(device bfloat* q, device bfloat* pool,
         for (uint i = tid; i < nrows * ncols; i += NSG * 32u) {
             const uint m = i / ncols;
             const uint n = i - m * ncols;
-            scores[ulong(row0 + m) * p.score_stride + g0 + n] = neg_inf;
+            scores_u[ulong(row0 + m) * p.score_stride + g0 + n] = kQw4NaxNegInfBits;
         }
         return;
     }
@@ -70,8 +70,8 @@ static inline void qw4_qsa_score_nax_impl(device bfloat* q, device bfloat* pool,
             const uint r  = row0 + m;
             const uint g  = g0 + n;
             const uint cg = (p.pos0 + r + 1u) / QW4_QSA_RATIO;
-            scores[ulong(r) * p.score_stride + g] =
-                (g < cg) ? precise::divide(acc[i], kQw4NaxSqrtQsaDim) : neg_inf;
+            scores_u[ulong(r) * p.score_stride + g] =
+                (g < cg) ? as_type<uint>(precise::divide(acc[i], kQw4NaxSqrtQsaDim)) : kQw4NaxNegInfBits;
         }
     };
 
