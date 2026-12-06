@@ -1943,7 +1943,6 @@ struct ReferenceModel {
             (void)h;
             live_pids.insert(rpt.pid);
             const uint32_t n_pages = static_cast<uint32_t>(rpt.tokens.size() / geom.page_tokens);
-            std::vector<int32_t> single_page(n_pages, rpt.pid);
             // Verify only the final page of `rpt.tokens` stored at `rpt.pid`.
             const uint32_t start_tok = (n_pages - 1u) * geom.page_tokens;
             const std::vector<uint64_t> sigs = compute_prefix_sigs(rpt.tokens);
@@ -2123,6 +2122,10 @@ void test_kv_cache_proptest() {
                     // Sync any COW eviction from lookup_and_restore's internal ensure_capacity.
                     Hash256 parent_hash{};
                     for (size_t i = 0; i < slot->full_page_ids.size(); ++i) {
+                        if ((i + 1u) * page_tokens > prompt.size()) {
+                            ref.evict_pid_if_in_radix(slot->full_page_ids[i]);
+                            continue;
+                        }
                         const Hash256 ph = compute_page_hash(parent_hash, prompt.data() + i * page_tokens, page_tokens, fp);
                         parent_hash = ph;
                         auto it = ref.radix_by_hash.find(ph);
@@ -2214,7 +2217,6 @@ void test_kv_cache_proptest() {
                             } else if (cur_len > 0) {
                                 mgr->truncate(*slot, cur_len - 1u);
                                 live_st.tokens.resize(cur_len - 1u);
-                                if (cur_len - 1u < live_st.snapshot_len) live_st.snapshot_len = 0;
                             } else {
                                 mgr->commit_open(*slot, 1u);
                                 live_st.tokens.assign(new_tokens.begin(), new_tokens.begin() + 1u);
@@ -2239,9 +2241,6 @@ void test_kv_cache_proptest() {
                     const uint32_t new_len = rng.range(0u, slot->seq_len - 1u);
                     mgr->truncate(*slot, new_len);
                     live_st.tokens.resize(new_len);
-                    if (new_len < live_st.snapshot_len) {
-                        live_st.snapshot_len = 0;
-                    }
                     // Immediately test COW after truncating inside an in_radix page
                     if (new_len < max_len && rng.uniform(2) == 0) {
                         const uint32_t delta = rng.range(1u, std::min<uint32_t>(page_tokens, max_len - new_len));
