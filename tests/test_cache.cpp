@@ -1470,6 +1470,851 @@ void test_in_radix_partial_page_cow() {
     std::printf("  -> PASS\n");
 }
 
+// ============================================================================
+// Test 12: Deterministic Randomized Property-Test Harness (SplitMix64)
+// ============================================================================
+namespace proptest {
+
+struct SplitMix64 {
+    uint64_t state;
+    explicit SplitMix64(uint64_t seed) noexcept : state(seed) {}
+
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    uint32_t uniform(uint32_t bound) noexcept {
+        return bound == 0 ? 0u : static_cast<uint32_t>(next() % bound);
+    }
+
+    uint32_t range(uint32_t lo, uint32_t hi) noexcept {
+        return lo + uniform(hi - lo + 1u);
+    }
+};
+
+uint64_t mix64(uint64_t x) noexcept {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// Incremental prefix hash per token position so any shared prefix [0..pos] produces
+// the exact same KV signature, and any divergence at or before `pos` changes it.
+std::vector<uint64_t> compute_prefix_sigs(const std::vector<int32_t>& tokens) {
+    std::vector<uint64_t> sigs(tokens.size());
+    uint64_t acc = 0x243F6A8885A308D3ULL;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        acc = mix64(acc ^ static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) ^ (static_cast<uint64_t>(i) * 0x9E3779B97F4A7C15ULL));
+        sigs[i] = acc;
+    }
+    return sigs;
+}
+
+uint64_t expected_kv_word(uint64_t prefix_sig, uint32_t layer, uint32_t head, bool is_v) noexcept {
+    uint64_t x = prefix_sig ^ (static_cast<uint64_t>(layer) * 0x9E3779B97F4A7C15ULL)
+                            ^ (static_cast<uint64_t>(head) * 0xBF58476D1CE4E5B9ULL)
+                            ^ (is_v ? 0x5555555555555555ULL : 0xAAAAAAAAAAAAAAAAULL);
+    return mix64(x);
+}
+
+uint64_t expected_qsa_word(uint64_t prefix_sig_at_group_end, uint32_t layer, uint32_t group_idx) noexcept {
+    uint64_t x = prefix_sig_at_group_end ^ (static_cast<uint64_t>(layer) * 0xD6E8FEB86659FD93ULL)
+                                         ^ (static_cast<uint64_t>(group_idx) * 0xA0761D6478BD642FULL);
+    return mix64(x);
+}
+
+// Write deterministic KV payloads for tokens [start_pos, end_pos) into `slot`.
+void write_kv_range(const KVCacheManager& mgr,
+                    const SequenceKVState& slot,
+                    const KVPoolGeometry& geom,
+                    const KVPlaneLayout& layout,
+                    const std::vector<int32_t>& tokens,
+                    uint32_t start_pos,
+                    uint32_t end_pos) {
+    if (start_pos >= end_pos) return;
+    const std::vector<uint64_t> sigs = compute_prefix_sigs(tokens);
+    const uint32_t pt = geom.page_tokens;
+    const uint32_t hk = geom.spec.num_kv_heads;
+    const uint64_t tok_bytes = static_cast<uint64_t>(geom.spec.head_dim) * 2ULL; // BF16
+    const uint64_t head_stride_bytes = static_cast<uint64_t>(pt) * tok_bytes;
+    const uint32_t ratio = geom.spec.index_compress_ratio;
+    const uint64_t qsa_row_bytes = static_cast<uint64_t>(geom.spec.index_key_dim) * 2ULL;
+
+    for (uint32_t l = 0; l < geom.spec.num_full_layers; ++l) {
+        FullLayerKVViews v = get_full_layer_kv_views(mgr, slot, l);
+        auto* k_base = static_cast<uint8_t*>(v.kv_cache_k.host_ptr);
+        auto* v_base = static_cast<uint8_t*>(v.kv_cache_v.host_ptr);
+        auto* qsa_base = v.index_keys.valid() ? static_cast<uint8_t*>(v.index_keys.host_ptr) : nullptr;
+
+        for (uint32_t pos = start_pos; pos < end_pos; ++pos) {
+            const int32_t pid = slot.full_page_ids[pos / pt];
+            const uint32_t t_in_page = pos % pt;
+            const uint64_t k_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneK];
+            const uint64_t v_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneV];
+
+            for (uint32_t h = 0; h < hk; ++h) {
+                const uint64_t elem_off = static_cast<uint64_t>(h) * head_stride_bytes + static_cast<uint64_t>(t_in_page) * tok_bytes;
+                const uint64_t wk = expected_kv_word(sigs[pos], l, h, false);
+                const uint64_t wv = expected_kv_word(sigs[pos], l, h, true);
+                std::memcpy(k_base + k_page_off + elem_off, &wk, sizeof(wk));
+                std::memcpy(v_base + v_page_off + elem_off, &wv, sizeof(wv));
+            }
+
+            if (qsa_base != nullptr && ratio > 0 && ((pos + 1u) % ratio) == 0u) {
+                const uint32_t g_in_page = t_in_page / ratio;
+                const uint64_t qsa_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneIndex];
+                const uint64_t wq = expected_qsa_word(sigs[pos], l, pos / ratio);
+                std::memcpy(qsa_base + qsa_page_off + static_cast<uint64_t>(g_in_page) * qsa_row_bytes,
+                            &wq, sizeof(wq));
+            }
+        }
+    }
+}
+
+void verify_kv_tokens_exact(const KVCacheManager& mgr,
+                            const std::vector<int32_t>& page_ids,
+                            const KVPoolGeometry& geom,
+                            const KVPlaneLayout& layout,
+                            const std::vector<int32_t>& tokens,
+                            uint32_t len,
+                            const char* ctx) {
+    if (len == 0) return;
+    const std::vector<uint64_t> sigs = compute_prefix_sigs(tokens);
+    const uint32_t pt = geom.page_tokens;
+    const uint32_t hk = geom.spec.num_kv_heads;
+    const uint64_t tok_bytes = static_cast<uint64_t>(geom.spec.head_dim) * 2ULL;
+    const uint64_t head_stride_bytes = static_cast<uint64_t>(pt) * tok_bytes;
+    const uint32_t ratio = geom.spec.index_compress_ratio;
+    const uint64_t qsa_row_bytes = static_cast<uint64_t>(geom.spec.index_key_dim) * 2ULL;
+
+    // Use slot-independent pool views via a dummy SequenceKVState (only layer K/V/index_keys planes are read).
+    SequenceKVState dummy{};
+    for (uint32_t l = 0; l < geom.spec.num_full_layers; ++l) {
+        FullLayerKVViews v = get_full_layer_kv_views(mgr, dummy, l);
+        const auto* k_base = static_cast<const uint8_t*>(v.kv_cache_k.host_ptr);
+        const auto* v_base = static_cast<const uint8_t*>(v.kv_cache_v.host_ptr);
+        const auto* qsa_base = v.index_keys.valid() ? static_cast<const uint8_t*>(v.index_keys.host_ptr) : nullptr;
+
+        for (uint32_t pos = 0; pos < len; ++pos) {
+            const uint32_t p_idx = pos / pt;
+            TEST_ASSERT(p_idx < page_ids.size(), ctx);
+            const int32_t pid = page_ids[p_idx];
+            TEST_ASSERT(pid >= 0, ctx);
+            const uint32_t t_in_page = pos % pt;
+            const uint64_t k_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneK];
+            const uint64_t v_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneV];
+
+            for (uint32_t h = 0; h < hk; ++h) {
+                const uint64_t elem_off = static_cast<uint64_t>(h) * head_stride_bytes + static_cast<uint64_t>(t_in_page) * tok_bytes;
+                uint64_t got_k = 0, got_v = 0;
+                std::memcpy(&got_k, k_base + k_page_off + elem_off, sizeof(got_k));
+                std::memcpy(&got_v, v_base + v_page_off + elem_off, sizeof(got_v));
+                TEST_ASSERT(got_k == expected_kv_word(sigs[pos], l, h, false), ctx);
+                TEST_ASSERT(got_v == expected_kv_word(sigs[pos], l, h, true), ctx);
+            }
+
+            if (qsa_base != nullptr && ratio > 0 && ((pos + 1u) % ratio) == 0u) {
+                const uint32_t g_in_page = t_in_page / ratio;
+                const uint64_t qsa_page_off = static_cast<uint64_t>(pid) * layout.plane_page_bytes[kPlaneIndex];
+                uint64_t got_qsa = 0;
+                std::memcpy(&got_qsa, qsa_base + qsa_page_off + static_cast<uint64_t>(g_in_page) * qsa_row_bytes,
+                            sizeof(got_qsa));
+                TEST_ASSERT(got_qsa == expected_qsa_word(sigs[pos], l, pos / ratio), ctx);
+            }
+        }
+    }
+}
+
+constexpr uint32_t kTagPart = snapshot_tag('P', 'A', 'R', 'T');
+
+// Codec that also captures/restores partial-page KV rows [base .. prompt_len) like the
+// production Inkling2/Qwen4 codecs, so mid-page resumes without a full page in radix are exact.
+class ProptestCodec final : public RecurrentStateCodec {
+public:
+    ProptestCodec(ModelFamily fam, uint32_t granularity, uint32_t backoff, uint32_t min_rows,
+                  const KVPoolGeometry& geom, const KVPlaneLayout& layout)
+        : fam_(fam), gran_(granularity), backoff_(backoff), min_rows_(min_rows), geom_(geom), layout_(layout) {}
+
+    void set_manager(const KVCacheManager* mgr) noexcept { mgr_ = mgr; }
+
+    ModelFamily family() const noexcept override { return fam_; }
+    uint16_t layout_version() const noexcept override { return 1; }
+    uint32_t resume_granularity() const noexcept override { return gran_; }
+    uint32_t max_resume_backoff() const noexcept override { return backoff_; }
+    uint32_t min_pass_rows() const noexcept override { return min_rows_; }
+    bool is_snapshot_boundary(int32_t tok) const noexcept override { return tok == kBoundaryTok; }
+
+    uint64_t partial_payload_bytes(uint32_t partial_rows) const noexcept {
+        if (partial_rows == 0) return 0;
+        const uint32_t hk = geom_.spec.num_kv_heads;
+        const uint64_t tok_bytes = static_cast<uint64_t>(geom_.spec.head_dim) * 2ULL;
+        const uint64_t kv_bytes = static_cast<uint64_t>(geom_.spec.num_full_layers) * hk * partial_rows * tok_bytes * 2ULL;
+        const uint32_t ratio = geom_.spec.index_compress_ratio;
+        const uint64_t qsa_groups = (ratio > 0) ? (partial_rows / ratio) : 0ULL;
+        const uint64_t qsa_bytes = static_cast<uint64_t>(geom_.spec.num_full_layers) * qsa_groups *
+                                   static_cast<uint64_t>(geom_.spec.index_key_dim) * 2ULL;
+        return sizeof(uint32_t) * 2ULL + kv_bytes + qsa_bytes;
+    }
+
+    uint64_t snapshot_bytes(const SequenceKVState& slot, uint32_t prompt_len) const noexcept override {
+        auto* st = static_cast<const MockSlotState*>(slot.family);
+        const uint64_t ring_b = (st != nullptr) ? st->ring.size() : (4ULL * kKiB);
+        const uint32_t partial_rows = prompt_len % geom_.page_tokens;
+        return align_up(ring_b, kSsdFileAlign) + align_up(partial_payload_bytes(partial_rows), kSsdFileAlign) + kSsdFileAlign;
+    }
+
+    Status capture(const SequenceKVState& slot, MetalCommandStream&, uint32_t prompt_len,
+                   RecurrentStateSnapshot* out) override {
+        auto* st = static_cast<MockSlotState*>(slot.family);
+        if (st == nullptr || out == nullptr || mgr_ == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "proptest capture");
+        }
+        const uint32_t pt = geom_.page_tokens;
+        const uint32_t p_idx = prompt_len / pt;
+        const uint32_t partial_rows = prompt_len % pt;
+        const bool has_partial = (partial_rows > 0 && p_idx < slot.full_page_ids.size());
+
+        SnapshotSectionDesc d[3]{};
+        uint32_t n_sec = 2;
+        d[0] = {kTagRing, 0, 0, st->ring.size()};
+        d[1] = {kTagMeta, 0, 0, sizeof(uint32_t)};
+        if (has_partial) {
+            d[2] = {kTagPart, 0, 0, partial_payload_bytes(partial_rows)};
+            n_sec = 3;
+        }
+        Status s = layout_snapshot_sections(d, n_sec, out);
+        if (!s.ok()) return s;
+        std::memcpy(out->payload.ptr + out->sections[0].offset, st->ring.data(), st->ring.size());
+        std::memcpy(out->payload.ptr + out->sections[1].offset, &prompt_len, sizeof(prompt_len));
+
+        if (has_partial) {
+            uint8_t* dst = out->payload.ptr + out->sections[2].offset;
+            const uint32_t base = p_idx * pt;
+            std::memcpy(dst, &base, sizeof(base));
+            dst += sizeof(base);
+            std::memcpy(dst, &partial_rows, sizeof(partial_rows));
+            dst += sizeof(partial_rows);
+
+            const int32_t pid = slot.full_page_ids[p_idx];
+            const uint32_t hk = geom_.spec.num_kv_heads;
+            const uint64_t tok_bytes = static_cast<uint64_t>(geom_.spec.head_dim) * 2ULL;
+            const uint64_t head_stride = static_cast<uint64_t>(pt) * tok_bytes;
+            const uint64_t row_copy = static_cast<uint64_t>(partial_rows) * tok_bytes;
+            const uint32_t ratio = geom_.spec.index_compress_ratio;
+            const uint32_t qsa_groups = (ratio > 0) ? (partial_rows / ratio) : 0u;
+            const uint64_t qsa_row_bytes = static_cast<uint64_t>(geom_.spec.index_key_dim) * 2ULL;
+
+            for (uint32_t l = 0; l < geom_.spec.num_full_layers; ++l) {
+                FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, l);
+                const auto* k_base = static_cast<const uint8_t*>(v.kv_cache_k.host_ptr) +
+                                     static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneK];
+                const auto* v_base = static_cast<const uint8_t*>(v.kv_cache_v.host_ptr) +
+                                     static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneV];
+                for (uint32_t h = 0; h < hk; ++h) {
+                    std::memcpy(dst, k_base + static_cast<uint64_t>(h) * head_stride, static_cast<size_t>(row_copy));
+                    dst += row_copy;
+                    std::memcpy(dst, v_base + static_cast<uint64_t>(h) * head_stride, static_cast<size_t>(row_copy));
+                    dst += row_copy;
+                }
+                if (qsa_groups > 0 && v.index_keys.valid()) {
+                    const auto* q_base = static_cast<const uint8_t*>(v.index_keys.host_ptr) +
+                                         static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneIndex];
+                    const uint64_t qbytes = static_cast<uint64_t>(qsa_groups) * qsa_row_bytes;
+                    std::memcpy(dst, q_base, static_cast<size_t>(qbytes));
+                    dst += qbytes;
+                }
+            }
+        }
+        st->captures += 1;
+        return Status::Ok();
+    }
+
+    Status restore(SequenceKVState& slot, MetalCommandStream&, const RecurrentStateSnapshot& snap,
+                   uint32_t resume_len) override {
+        auto* st = static_cast<MockSlotState*>(slot.family);
+        if (st == nullptr || mgr_ == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "proptest restore");
+        }
+        const SnapshotSectionDesc* ring = find_snapshot_section(snap, kTagRing);
+        if (ring == nullptr || ring->bytes != st->ring.size()) {
+            return Status::Err(ErrorCode::FormatError, "proptest restore: ring mismatch");
+        }
+        std::memcpy(st->ring.data(), snap.payload.ptr + ring->offset, st->ring.size());
+
+        const SnapshotSectionDesc* part = find_snapshot_section(snap, kTagPart);
+        if (part != nullptr) {
+            const uint8_t* src = snap.payload.ptr + part->offset;
+            uint32_t base = 0, partial_rows = 0;
+            std::memcpy(&base, src, sizeof(base));
+            src += sizeof(base);
+            std::memcpy(&partial_rows, src, sizeof(partial_rows));
+            src += sizeof(partial_rows);
+
+            const uint32_t pt = geom_.page_tokens;
+            const uint32_t p_idx = base / pt;
+            if (resume_len > base && p_idx < slot.full_page_ids.size()) {
+                const uint32_t copy_rows = std::min<uint32_t>(resume_len - base, partial_rows);
+                const int32_t pid = slot.full_page_ids[p_idx];
+                const uint32_t hk = geom_.spec.num_kv_heads;
+                const uint64_t tok_bytes = static_cast<uint64_t>(geom_.spec.head_dim) * 2ULL;
+                const uint64_t head_stride = static_cast<uint64_t>(pt) * tok_bytes;
+                const uint64_t stored_row_copy = static_cast<uint64_t>(partial_rows) * tok_bytes;
+                const uint64_t restore_row_copy = static_cast<uint64_t>(copy_rows) * tok_bytes;
+                const uint32_t ratio = geom_.spec.index_compress_ratio;
+                const uint32_t stored_qsa_groups = (ratio > 0) ? (partial_rows / ratio) : 0u;
+                const uint32_t restore_qsa_groups = (ratio > 0) ? (copy_rows / ratio) : 0u;
+                const uint64_t qsa_row_bytes = static_cast<uint64_t>(geom_.spec.index_key_dim) * 2ULL;
+
+                for (uint32_t l = 0; l < geom_.spec.num_full_layers; ++l) {
+                    FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, l);
+                    auto* k_base = static_cast<uint8_t*>(v.kv_cache_k.host_ptr) +
+                                   static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneK];
+                    auto* v_base = static_cast<uint8_t*>(v.kv_cache_v.host_ptr) +
+                                   static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneV];
+                    for (uint32_t h = 0; h < hk; ++h) {
+                        std::memcpy(k_base + static_cast<uint64_t>(h) * head_stride, src, static_cast<size_t>(restore_row_copy));
+                        src += stored_row_copy;
+                        std::memcpy(v_base + static_cast<uint64_t>(h) * head_stride, src, static_cast<size_t>(restore_row_copy));
+                        src += stored_row_copy;
+                    }
+                    if (stored_qsa_groups > 0 && v.index_keys.valid()) {
+                        auto* q_base = static_cast<uint8_t*>(v.index_keys.host_ptr) +
+                                       static_cast<uint64_t>(pid) * layout_.plane_page_bytes[kPlaneIndex];
+                        if (restore_qsa_groups > 0) {
+                            std::memcpy(q_base, src, static_cast<size_t>(static_cast<uint64_t>(restore_qsa_groups) * qsa_row_bytes));
+                        }
+                        src += static_cast<uint64_t>(stored_qsa_groups) * qsa_row_bytes;
+                    }
+                }
+            }
+        }
+        st->restored_resume = resume_len;
+        return Status::Ok();
+    }
+
+private:
+    ModelFamily           fam_;
+    uint32_t              gran_, backoff_, min_rows_;
+    KVPoolGeometry        geom_;
+    KVPlaneLayout         layout_;
+    const KVCacheManager* mgr_ = nullptr;
+};
+
+struct LiveSlotTruth {
+    uint32_t             seq_id       = 0;
+    SequenceKVState*     slot         = nullptr;
+    MockSlotState*       mock         = nullptr;
+    std::vector<int32_t> tokens;
+    uint32_t             snapshot_len = 0;
+};
+
+struct RadixPageTruth {
+    int32_t              pid = -1;
+    Hash256              hash{};
+    std::vector<int32_t> tokens; // full prefix tokens[0 .. (page_idx + 1) * page_tokens)
+};
+
+struct ReferenceModel {
+    const KVPoolGeometry&    geom;
+    const KVPlaneLayout&     layout;
+    const Hash256&           build_fp;
+    const RecurrentStateCodec& codec;
+
+    std::unordered_map<uint32_t, LiveSlotTruth>              live_slots;
+    std::unordered_map<Hash256, RadixPageTruth, Hash256Hasher> radix_by_hash;
+    std::unordered_map<int32_t, Hash256>                     radix_pid_to_hash;
+    std::unordered_map<Hash256, std::vector<uint8_t>, Hash256Hasher> snapshots_by_hash;
+
+    void evict_pid_if_in_radix(int32_t pid) {
+        auto it = radix_pid_to_hash.find(pid);
+        if (it != radix_pid_to_hash.end()) {
+            radix_by_hash.erase(it->second);
+            radix_pid_to_hash.erase(it);
+        }
+    }
+
+    // After ensure_capacity (even if it returned OOM partway), any pid in `slot.full_page_ids`
+    // that was not already at that index in `old_pages` was freshly allocated by `alloc_physical_page_locked`,
+    // which may have evicted that pid from RAM radix.
+    void sync_after_ensure_capacity(const SequenceKVState& slot, const std::vector<int32_t>& old_pages) {
+        for (size_t i = 0; i < slot.full_page_ids.size(); ++i) {
+            const int32_t pid = slot.full_page_ids[i];
+            if (i >= old_pages.size() || pid != old_pages[i]) {
+                evict_pid_if_in_radix(pid);
+            }
+        }
+    }
+
+    // Assert Invariant #2: before writing [write_start, write_end), no page in
+    // [write_start / page_tokens .. (write_end - 1) / page_tokens] is in_radix or shared.
+    void assert_writable_pages_exclusive(const SequenceKVState& slot, uint32_t write_start, uint32_t write_end) const {
+        if (write_start >= write_end) return;
+        const uint32_t first_idx = write_start / geom.page_tokens;
+        const uint32_t last_idx  = (write_end - 1u) / geom.page_tokens;
+        for (uint32_t idx = first_idx; idx <= last_idx; ++idx) {
+            TEST_ASSERT(idx < slot.full_page_ids.size(), "writable page index in bounds");
+            const int32_t pid = slot.full_page_ids[idx];
+            TEST_ASSERT(pid >= 0, "writable pid valid");
+            TEST_ASSERT(radix_pid_to_hash.count(pid) == 0,
+                        "Invariant 2: writable page MUST NOT be in_radix");
+            uint32_t refs = 0;
+            for (const auto& [sid, st] : live_slots) {
+                (void)sid;
+                for (int32_t other_pid : st.slot->full_page_ids) {
+                    if (other_pid == pid) refs += 1;
+                }
+            }
+            TEST_ASSERT(refs == 1, "Invariant 2: writable page MUST have ref_count == 1 (exclusive)");
+        }
+    }
+
+    void record_capture(LiveSlotTruth& st, const std::vector<int32_t>& tokens, uint32_t prompt_len) {
+        const uint32_t pt = geom.page_tokens;
+        uint32_t full_pages = prompt_len / pt;
+        if (st.slot->full_page_ids.size() < full_pages) {
+            full_pages = static_cast<uint32_t>(st.slot->full_page_ids.size());
+        }
+
+        const bool skip_redundant_tail =
+            (st.snapshot_len > 0 && prompt_len >= st.snapshot_len &&
+             (prompt_len - st.snapshot_len) < codec.min_pass_rows());
+        const uint32_t gran = std::max<uint32_t>(1u, codec.resume_granularity());
+        const bool on_grid = ((prompt_len / gran) * gran) == prompt_len;
+        if (!skip_redundant_tail && on_grid) {
+            st.snapshot_len = prompt_len;
+            const Hash256 eh = compute_leaf_tail_hash(tokens.data(), prompt_len, build_fp);
+            snapshots_by_hash[eh] = st.mock->ring;
+        }
+
+        if (full_pages == 0) return;
+
+        bool all_already_in_radix = true;
+        for (uint32_t i = 0; i < full_pages; ++i) {
+            const int32_t pid = st.slot->full_page_ids[i];
+            if (pid < 0 || radix_pid_to_hash.count(pid) == 0) {
+                all_already_in_radix = false;
+                break;
+            }
+        }
+        if (all_already_in_radix) return;
+
+        Hash256 parent_hash{};
+        for (uint32_t i = 0; i < full_pages; ++i) {
+            const int32_t* blk = tokens.data() + static_cast<size_t>(i) * pt;
+            const Hash256 ph = compute_page_hash(parent_hash, blk, pt, build_fp);
+            parent_hash = ph;
+            const int32_t pid = st.slot->full_page_ids[i];
+            if (pid < 0 || radix_pid_to_hash.count(pid) != 0) continue;
+            if (radix_by_hash.count(ph) != 0) continue;
+
+            RadixPageTruth rpt{};
+            rpt.pid = pid;
+            rpt.hash = ph;
+            rpt.tokens.assign(tokens.begin(), tokens.begin() + static_cast<size_t>(i + 1u) * pt);
+            radix_by_hash.emplace(ph, std::move(rpt));
+            radix_pid_to_hash.emplace(pid, ph);
+        }
+    }
+
+    // Assert Invariant #1 (pages_used exactness) and Invariant #3 (0-bit exact KV contents)
+    // across every live slot and every live RAM radix page.
+    void verify_all(const KVCacheManager& mgr) const {
+        std::unordered_set<int32_t> live_pids;
+        for (const auto& [sid, st] : live_slots) {
+            (void)sid;
+            const uint32_t expected_pages = (st.tokens.size() == 0)
+                ? 0u
+                : static_cast<uint32_t>((st.tokens.size() + geom.page_tokens - 1u) / geom.page_tokens);
+            TEST_ASSERT(st.slot->seq_len == st.tokens.size(), "slot seq_len matches ground truth");
+            TEST_ASSERT(st.slot->full_page_ids.size() >= expected_pages, "slot page count covers ground truth");
+            for (int32_t pid : st.slot->full_page_ids) {
+                TEST_ASSERT(pid >= 0, "live slot pid valid");
+                live_pids.insert(pid);
+            }
+            verify_kv_tokens_exact(mgr, st.slot->full_page_ids, geom, layout,
+                                   st.tokens, static_cast<uint32_t>(st.tokens.size()),
+                                   "Invariant 3: live slot KV 0-bit identical to ground truth");
+        }
+
+        for (const auto& [h, rpt] : radix_by_hash) {
+            (void)h;
+            live_pids.insert(rpt.pid);
+            const uint32_t n_pages = static_cast<uint32_t>(rpt.tokens.size() / geom.page_tokens);
+            std::vector<int32_t> single_page(n_pages, rpt.pid);
+            // Verify only the final page of `rpt.tokens` stored at `rpt.pid`.
+            const uint32_t start_tok = (n_pages - 1u) * geom.page_tokens;
+            const std::vector<uint64_t> sigs = compute_prefix_sigs(rpt.tokens);
+            const uint32_t pt = geom.page_tokens;
+            const uint32_t hk = geom.spec.num_kv_heads;
+            const uint64_t tok_bytes = static_cast<uint64_t>(geom.spec.head_dim) * 2ULL;
+            const uint64_t head_stride_bytes = static_cast<uint64_t>(pt) * tok_bytes;
+            const uint32_t ratio = geom.spec.index_compress_ratio;
+            const uint64_t qsa_row_bytes = static_cast<uint64_t>(geom.spec.index_key_dim) * 2ULL;
+            SequenceKVState dummy{};
+            for (uint32_t l = 0; l < geom.spec.num_full_layers; ++l) {
+                FullLayerKVViews v = get_full_layer_kv_views(mgr, dummy, l);
+                const auto* k_base = static_cast<const uint8_t*>(v.kv_cache_k.host_ptr);
+                const auto* v_base = static_cast<const uint8_t*>(v.kv_cache_v.host_ptr);
+                const auto* qsa_base = v.index_keys.valid() ? static_cast<const uint8_t*>(v.index_keys.host_ptr) : nullptr;
+                const uint64_t k_page_off = static_cast<uint64_t>(rpt.pid) * layout.plane_page_bytes[kPlaneK];
+                const uint64_t v_page_off = static_cast<uint64_t>(rpt.pid) * layout.plane_page_bytes[kPlaneV];
+                for (uint32_t t = 0; t < pt; ++t) {
+                    const uint32_t pos = start_tok + t;
+                    for (uint32_t h_idx = 0; h_idx < hk; ++h_idx) {
+                        const uint64_t elem_off = static_cast<uint64_t>(h_idx) * head_stride_bytes + static_cast<uint64_t>(t) * tok_bytes;
+                        uint64_t got_k = 0, got_v = 0;
+                        std::memcpy(&got_k, k_base + k_page_off + elem_off, sizeof(got_k));
+                        std::memcpy(&got_v, v_base + v_page_off + elem_off, sizeof(got_v));
+                        TEST_ASSERT(got_k == expected_kv_word(sigs[pos], l, h_idx, false),
+                                    "Invariant 3: radix page K 0-bit identical");
+                        TEST_ASSERT(got_v == expected_kv_word(sigs[pos], l, h_idx, true),
+                                    "Invariant 3: radix page V 0-bit identical");
+                    }
+                    if (qsa_base != nullptr && ratio > 0 && ((pos + 1u) % ratio) == 0u) {
+                        const uint32_t g_in_page = t / ratio;
+                        const uint64_t qsa_page_off = static_cast<uint64_t>(rpt.pid) * layout.plane_page_bytes[kPlaneIndex];
+                        uint64_t got_qsa = 0;
+                        std::memcpy(&got_qsa, qsa_base + qsa_page_off + static_cast<uint64_t>(g_in_page) * qsa_row_bytes,
+                                    sizeof(got_qsa));
+                        TEST_ASSERT(got_qsa == expected_qsa_word(sigs[pos], l, pos / ratio),
+                                    "Invariant 3: radix page QSA 0-bit identical");
+                    }
+                }
+            }
+        }
+
+        TEST_ASSERT(mgr.pages_used() == live_pids.size(),
+                    "Invariant 1: pages_used() MUST equal exact live unique physical page count");
+        TEST_ASSERT(mgr.pages_used() <= mgr.pages_total(), "pages_used() <= pages_total()");
+    }
+};
+
+std::vector<int32_t> build_random_prompt(SplitMix64& rng,
+                                         const std::vector<std::vector<int32_t>>& corpus,
+                                         uint32_t page_tokens,
+                                         uint32_t max_len,
+                                         bool is_qwen4) {
+    const uint32_t min_len = is_qwen4 ? 65u : 20u;
+    const uint32_t target_len = rng.range(min_len, max_len);
+    std::vector<int32_t> out;
+    out.reserve(target_len);
+
+    if (!corpus.empty() && rng.uniform(4) != 0) {
+        const auto& base = corpus[rng.uniform(static_cast<uint32_t>(corpus.size()))];
+        uint32_t prefix_len = 0;
+        const uint32_t kind = rng.uniform(4);
+        if (kind == 0) {
+            // Full or near-full reuse (triggers Inkling backoff or Qwen4 grid match).
+            prefix_len = static_cast<uint32_t>(base.size());
+        } else if (kind == 1) {
+            // Mid-page cut (forces COW of in_radix tail page on resume or truncate).
+            prefix_len = rng.range(1u, static_cast<uint32_t>(base.size()));
+            if (is_qwen4 && prefix_len >= 64u) {
+                prefix_len = (prefix_len / 64u) * 64u + rng.range(1u, 15u);
+            }
+        } else if (kind == 2) {
+            // Page-aligned or 64-grid cut.
+            const uint32_t grid = is_qwen4 ? 64u : page_tokens;
+            const uint32_t max_g = static_cast<uint32_t>(base.size()) / grid;
+            prefix_len = (max_g > 0) ? rng.range(1u, max_g) * grid : static_cast<uint32_t>(base.size());
+        } else {
+            prefix_len = static_cast<uint32_t>(base.size()) / 2u;
+        }
+        prefix_len = std::min<uint32_t>(prefix_len, target_len);
+        prefix_len = std::min<uint32_t>(prefix_len, static_cast<uint32_t>(base.size()));
+        out.insert(out.end(), base.begin(), base.begin() + prefix_len);
+    }
+
+    while (out.size() < target_len) {
+        int32_t tok = static_cast<int32_t>(1000u + rng.uniform(50000u));
+        if (!is_qwen4 && rng.uniform(32) == 0) {
+            tok = kBoundaryTok;
+        }
+        out.push_back(tok);
+    }
+    return out;
+}
+
+} // namespace proptest
+
+void test_kv_cache_proptest() {
+    constexpr uint32_t kNumTraces   = 300;
+    constexpr uint32_t kStepsPerTr  = 32;
+    std::printf("[TEST 12] Running %u randomized SplitMix64 KV cache property traces (%u steps each)...\n",
+                kNumTraces, kStepsPerTr);
+
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    proptest::SplitMix64 rng(0xD1A30CACE1234567ULL);
+    uint64_t total_steps = 0;
+
+    for (uint32_t tr = 0; tr < kNumTraces; ++tr) {
+        const bool is_qwen4 = (tr % 2u) == 1u;
+        const bool qsa = is_qwen4 && ((tr % 4u) == 1u);
+        const uint32_t num_pages = rng.range(4u, 8u);
+        const uint32_t page_tokens = is_qwen4 ? ((tr % 4u == 3u) ? 64u : 128u) : 64u;
+        const uint32_t max_len = num_pages * page_tokens;
+
+        KVGeometrySpec spec = is_qwen4 ? qwen4_spec(qsa, false) : inkling2_spec();
+        KVPoolGeometry geom = make_geom(spec, KVDtype::BF16, page_tokens);
+        KVPlaneLayout layout = KVPlaneLayout::from(geom);
+        proptest::ProptestCodec codec(
+            is_qwen4 ? ModelFamily::Qwen4 : ModelFamily::Inkling2,
+            is_qwen4 ? 64u : 1u,
+            is_qwen4 ? 0u : kRingMargin,
+            is_qwen4 ? 0u : 17u,
+            geom, layout);
+
+        EngineConfig cfg{};
+        cfg.max_num_seqs          = 3; // < 4 so capture_prompt_snapshot never hits high_concurrency_burst skip
+        cfg.max_model_len         = max_len;
+        cfg.kv_page_tokens        = page_tokens;
+        cfg.ram_cache_max_bytes   = static_cast<uint64_t>(num_pages) * geom.page_bytes;
+        cfg.kv_dtype              = KVDtype::BF16;
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = true;
+
+        const Hash256 fp = blake3_hash(&tr, sizeof(tr));
+        std::unique_ptr<KVCacheManager> mgr;
+        TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &codec, fp, &mgr).ok(), "proptest create mgr");
+        codec.set_manager(mgr.get());
+        TEST_ASSERT(mgr->pages_total() == num_pages, "proptest tight pool size");
+
+        std::vector<std::unique_ptr<MockSlotState>> mock_owners;
+        proptest::ReferenceModel ref{geom, layout, fp, codec, {}, {}, {}, {}};
+        std::vector<std::vector<int32_t>> corpus;
+        uint32_t next_seq_id = 1;
+
+        for (uint32_t step = 0; step < kStepsPerTr; ++step) {
+            ++total_steps;
+            const uint32_t op = rng.uniform(10);
+
+            if (ref.live_slots.empty() || (ref.live_slots.size() < cfg.max_num_seqs && op < 4u)) {
+                // Acquire + lookup_and_restore + optional ensure_capacity/write + optional capture
+                const uint32_t sid = next_seq_id++;
+                SequenceKVState* slot = nullptr;
+                TEST_ASSERT(mgr->acquire_slot(sid, &slot).ok(), "acquire_slot");
+                MockSlotState* mst = bind_state(slot, mock_owners, 4 * kKiB);
+                for (size_t i = 0; i < mst->ring.size(); ++i) {
+                    mst->ring[i] = static_cast<uint8_t>((sid * 17u + i * 31u + tr) & 0xFFu);
+                }
+
+                std::vector<int32_t> prompt = proptest::build_random_prompt(rng, corpus, page_tokens, max_len, is_qwen4);
+                PrefixMatch pm{};
+                const Status lkup_st = mgr->lookup_and_restore(*slot, stream, prompt.data(),
+                                                               static_cast<uint32_t>(prompt.size()), &pm);
+                if (lkup_st.code == ErrorCode::OutOfMemory) {
+                    // Pool exhausted during partial-page COW inside lookup_and_restore; release cleanly.
+                    mgr->release_slot(sid);
+                    ref.verify_all(*mgr);
+                    continue;
+                }
+                TEST_ASSERT(lkup_st.ok(), "lookup_and_restore ok");
+
+                proptest::LiveSlotTruth st{};
+                st.seq_id = sid;
+                st.slot   = slot;
+                st.mock   = mst;
+
+                if (pm.matched_tokens > 0) {
+                    // Sync any COW eviction from lookup_and_restore's internal ensure_capacity.
+                    Hash256 parent_hash{};
+                    for (size_t i = 0; i < slot->full_page_ids.size(); ++i) {
+                        const Hash256 ph = compute_page_hash(parent_hash, prompt.data() + i * page_tokens, page_tokens, fp);
+                        parent_hash = ph;
+                        auto it = ref.radix_by_hash.find(ph);
+                        if (it == ref.radix_by_hash.end() || it->second.pid != slot->full_page_ids[i]) {
+                            ref.evict_pid_if_in_radix(slot->full_page_ids[i]);
+                        }
+                    }
+                    st.tokens.assign(prompt.begin(), prompt.begin() + pm.matched_tokens);
+                    st.snapshot_len = pm.snapshot_len;
+                    if (pm.has_leaf_snapshot) {
+                        const Hash256 eh = compute_leaf_tail_hash(prompt.data(), pm.snapshot_len, fp);
+                        auto sit = ref.snapshots_by_hash.find(eh);
+                        if (sit != ref.snapshots_by_hash.end()) {
+                            TEST_ASSERT(mst->ring == sit->second, "restored ring matches captured snapshot");
+                        }
+                    }
+                    ref.live_slots.emplace(sid, st);
+                    ref.verify_all(*mgr);
+                } else {
+                    ref.live_slots.emplace(sid, st);
+                }
+
+                // Extend from matched_tokens to target_len (or partial prefix)
+                auto& live_st = ref.live_slots.at(sid);
+                const uint32_t cur_len = slot->seq_len;
+                uint32_t target_len = static_cast<uint32_t>(prompt.size());
+                if (cur_len < target_len && rng.uniform(3) == 0) {
+                    target_len = rng.range(cur_len + 1u, target_len);
+                }
+                if (target_len > cur_len) {
+                    const std::vector<int32_t> old_pages = slot->full_page_ids;
+                    const Status cap_st = mgr->ensure_capacity(*slot, target_len);
+                    ref.sync_after_ensure_capacity(*slot, old_pages);
+                    if (cap_st.ok()) {
+                        ref.assert_writable_pages_exclusive(*slot, cur_len, target_len);
+                        proptest::write_kv_range(*mgr, *slot, geom, layout, prompt, cur_len, target_len);
+                        slot->seq_len = target_len;
+                        live_st.tokens.assign(prompt.begin(), prompt.begin() + target_len);
+                        if (rng.uniform(2) == 0) {
+                            TEST_ASSERT(mgr->capture_prompt_snapshot(*slot, stream, live_st.tokens.data(), target_len).ok(),
+                                        "capture_prompt_snapshot");
+                            ref.record_capture(live_st, live_st.tokens, target_len);
+                        }
+                        if (corpus.size() < 12) {
+                            corpus.push_back(live_st.tokens);
+                        } else if (rng.uniform(3) == 0) {
+                            corpus[rng.uniform(static_cast<uint32_t>(corpus.size()))] = live_st.tokens;
+                        }
+                    } else {
+                        mgr->release_slot(sid);
+                        ref.live_slots.erase(sid);
+                    }
+                }
+            } else if (op < 6u) {
+                // Extend an existing live slot (either direct ensure_capacity or open_verify + commit/abort)
+                auto it = ref.live_slots.begin();
+                std::advance(it, rng.uniform(static_cast<uint32_t>(ref.live_slots.size())));
+                auto& live_st = it->second;
+                SequenceKVState* slot = live_st.slot;
+                const uint32_t cur_len = slot->seq_len;
+                if (cur_len < max_len) {
+                    const bool use_open_verify = (rng.uniform(3) == 0);
+                    const uint32_t max_delta = std::min<uint32_t>(
+                        use_open_verify ? kRingMargin : (page_tokens + 16u), max_len - cur_len);
+                    const uint32_t delta = rng.range(1u, max_delta);
+                    const uint32_t target_len = cur_len + delta;
+
+                    std::vector<int32_t> new_tokens = live_st.tokens;
+                    for (uint32_t i = 0; i < delta; ++i) {
+                        int32_t tok = static_cast<int32_t>(2000u + rng.uniform(50000u));
+                        if (!is_qwen4 && rng.uniform(24) == 0) tok = kBoundaryTok;
+                        new_tokens.push_back(tok);
+                    }
+
+                    const std::vector<int32_t> old_pages = slot->full_page_ids;
+                    const Status st = use_open_verify
+                        ? mgr->open_verify(*slot, delta)
+                        : mgr->ensure_capacity(*slot, target_len);
+                    ref.sync_after_ensure_capacity(*slot, old_pages);
+
+                    if (st.ok()) {
+                        ref.assert_writable_pages_exclusive(*slot, cur_len, target_len);
+                        proptest::write_kv_range(*mgr, *slot, geom, layout, new_tokens, cur_len, target_len);
+                        if (use_open_verify) {
+                            const uint32_t accept = rng.range(0u, delta);
+                            if (accept > 0) {
+                                mgr->commit_open(*slot, accept);
+                                live_st.tokens.assign(new_tokens.begin(), new_tokens.begin() + cur_len + accept);
+                            } else if (cur_len > 0) {
+                                mgr->truncate(*slot, cur_len - 1u);
+                                live_st.tokens.resize(cur_len - 1u);
+                                if (cur_len - 1u < live_st.snapshot_len) live_st.snapshot_len = 0;
+                            } else {
+                                mgr->commit_open(*slot, 1u);
+                                live_st.tokens.assign(new_tokens.begin(), new_tokens.begin() + 1u);
+                            }
+                        } else {
+                            slot->seq_len = target_len;
+                            live_st.tokens = std::move(new_tokens);
+                        }
+                    } else {
+                        const uint32_t sid = live_st.seq_id;
+                        mgr->release_slot(sid);
+                        ref.live_slots.erase(sid);
+                    }
+                }
+            } else if (op < 8u) {
+                // Truncate a live slot (including mid-in_radix-page truncation) and optionally rewrite
+                auto it = ref.live_slots.begin();
+                std::advance(it, rng.uniform(static_cast<uint32_t>(ref.live_slots.size())));
+                auto& live_st = it->second;
+                SequenceKVState* slot = live_st.slot;
+                if (slot->seq_len > 0) {
+                    const uint32_t new_len = rng.range(0u, slot->seq_len - 1u);
+                    mgr->truncate(*slot, new_len);
+                    live_st.tokens.resize(new_len);
+                    if (new_len < live_st.snapshot_len) {
+                        live_st.snapshot_len = 0;
+                    }
+                    // Immediately test COW after truncating inside an in_radix page
+                    if (new_len < max_len && rng.uniform(2) == 0) {
+                        const uint32_t delta = rng.range(1u, std::min<uint32_t>(page_tokens, max_len - new_len));
+                        const uint32_t target_len = new_len + delta;
+                        std::vector<int32_t> new_tokens = live_st.tokens;
+                        for (uint32_t i = 0; i < delta; ++i) {
+                            new_tokens.push_back(static_cast<int32_t>(70000u + rng.uniform(30000u)));
+                        }
+                        const std::vector<int32_t> old_pages = slot->full_page_ids;
+                        const Status cap_st = mgr->ensure_capacity(*slot, target_len);
+                        ref.sync_after_ensure_capacity(*slot, old_pages);
+                        if (cap_st.ok()) {
+                            ref.assert_writable_pages_exclusive(*slot, new_len, target_len);
+                            proptest::write_kv_range(*mgr, *slot, geom, layout, new_tokens, new_len, target_len);
+                            slot->seq_len = target_len;
+                            live_st.tokens = std::move(new_tokens);
+                        } else {
+                            const uint32_t sid = live_st.seq_id;
+                            mgr->release_slot(sid);
+                            ref.live_slots.erase(sid);
+                        }
+                    }
+                }
+            } else if (op == 8u) {
+                // Capture prompt snapshot on a live slot
+                auto it = ref.live_slots.begin();
+                std::advance(it, rng.uniform(static_cast<uint32_t>(ref.live_slots.size())));
+                auto& live_st = it->second;
+                if (live_st.slot->seq_len > 0) {
+                    const uint32_t cap_len = (rng.uniform(2) == 0)
+                        ? live_st.slot->seq_len
+                        : rng.range(1u, live_st.slot->seq_len);
+                    // Mutate mock ring slightly before capture so snapshot content is distinct
+                    live_st.mock->ring[0] ^= static_cast<uint8_t>((step + 1u) & 0xFFu);
+                    TEST_ASSERT(mgr->capture_prompt_snapshot(*live_st.slot, stream,
+                                                             live_st.tokens.data(), cap_len).ok(),
+                                "capture_prompt_snapshot");
+                    ref.record_capture(live_st, live_st.tokens, cap_len);
+                }
+            } else {
+                // Release a random live slot
+                auto it = ref.live_slots.begin();
+                std::advance(it, rng.uniform(static_cast<uint32_t>(ref.live_slots.size())));
+                const uint32_t sid = it->first;
+                mgr->release_slot(sid);
+                ref.live_slots.erase(it);
+            }
+
+            ref.verify_all(*mgr);
+        }
+
+        // Drain all remaining live slots and verify 100% of physical pages are reclaimable.
+        while (!ref.live_slots.empty()) {
+            const uint32_t sid = ref.live_slots.begin()->first;
+            mgr->release_slot(sid);
+            ref.live_slots.erase(ref.live_slots.begin());
+            ref.verify_all(*mgr);
+        }
+
+        SequenceKVState* drain_slot = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(999999u, &drain_slot).ok(), "acquire drain slot");
+        bind_state(drain_slot, mock_owners, 4 * kKiB);
+        TEST_ASSERT(mgr->ensure_capacity(*drain_slot, max_len).ok(),
+                    "all physical pages must be reclaimable (zero leaks/orphans)");
+        TEST_ASSERT(mgr->pages_used() == num_pages, "all num_pages usable");
+        mgr->release_slot(999999u);
+        TEST_ASSERT(mgr->pages_used() == 0, "all physical pages returned to free list");
+    }
+
+    std::printf("  -> PASS (%u traces, %llu steps, 0 leaks, 0 COW/radix corruptions)\n",
+                kNumTraces, static_cast<unsigned long long>(total_steps));
+}
+
 } // namespace
 
 int main() {
@@ -1492,7 +2337,8 @@ int main() {
     test_scheduler_16_streams();
     test_snapshot_slab_pool();
     test_in_radix_partial_page_cow();
+    test_kv_cache_proptest();
 
-    std::printf("=== ALL 11 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 12 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }
