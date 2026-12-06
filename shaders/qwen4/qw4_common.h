@@ -605,6 +605,41 @@ static inline float qw4_simd_max(float v) {
     return v;
 }
 
+// Fixed-order threadgroup sums. `red` holds one float per simdgroup. Two barriers (safe to call repeatedly).
+static inline float qw4_tg_sum128(float v, threadgroup float* red, uint sg, uint lane) {
+    v = qw4_simd_sum(v);
+    if (lane == 0u) {
+        red[sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s = ((red[0] + red[1]) + red[2]) + red[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+static inline float qw4_tg_sum256(float v, threadgroup float* red, uint sg, uint lane) {
+    v = qw4_simd_sum(v);
+    if (lane == 0u) {
+        red[sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = red[0];
+    for (uint i = 1u; i < 8u; ++i) {
+        s += red[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return s;
+}
+
+// RoPE pair (contract §6.2): theta = float(p) * inv_freq (single FP32 multiply), cos/sin rounded to BF16,
+// HF rounding rA(rA(x1 c) + rA(-x2 s)), rA(rA(x2 c) + rA(x1 s)). Returns BF16 bits.
+static inline void qw4_rope_pair(float x1, float x2, float theta, thread ushort& y1, thread ushort& y2) {
+    const float c = qw4_rA(precise::cos(theta));
+    const float s = qw4_rA(precise::sin(theta));
+    y1 = qw4_f2bf(qw4_rA(x1 * c) + qw4_rA(-x2 * s));
+    y2 = qw4_f2bf(qw4_rA(x2 * c) + qw4_rA(x1 * s));
+}
+
 // HcWrite element update: X_s <- rA(X_s + rA(y * inj_s)) (contract §3.2). Shared by every fused epilogue.
 static inline ushort qw4_hc_write_elem(ushort x_bits, float y, float inj) {
     const float t = qw4_rA(y * inj);
