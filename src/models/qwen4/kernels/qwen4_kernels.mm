@@ -85,6 +85,59 @@ constexpr uint64_t kAttnPartBytes = kAttnPartOBytes + uint64_t(kAttnPartRows) * 
 constexpr uint64_t kQsaCandKeyBytes = uint64_t(QW4_MAX_ROWS) * kQsaMaxChunks * kQsaBudgetGroups * 4u;
 constexpr uint64_t kQsaCandBytes    = 2u * kQsaCandKeyBytes + uint64_t(QW4_MAX_ROWS) * kQsaMaxChunks * 4u;
 
+// ---- M4 dispatch thresholds (within-process paired-ABBA winners, tests/qwen4/test_qwen4_kernels.mm `m4_bench`,
+// Qwen4-35B-A3B geometry; losers are NOT dispatched) ----
+// R = 1, N <= kM4SmallNMax: qw4_bf16_gemv_rf_r1_s4 (4 outputs / 128-thread TG: N = 256 -> 64 TGs).
+//   Won 1.16x..1.70x for N = 32 / 256 / 512 / 640 / 1024 (K = 2048) and N = 256, K = 8192.
+constexpr uint32_t kM4SmallNMax = 1024;
+// R = 1, kM4SmallNMax < N <= 2048 and K <= 512: qw4_bf16_gemv_rf_r1n2 (NR = 2, 16 outputs / TG) -- the
+//   shared-expert down projection [512->2048]: won 1.076x / 1.087x in two runs (paired ranges > 1).
+//   Not adopted (keep the M3 NR = 4 rf_r1): [2048->2048] 1.056x / 1.024x (range crossed 1.0), [4096->2048]
+//   LOST 0.945x / 0.960x, N = 8192 and the 248320-row lm_head tie.
+constexpr uint32_t kM4WideNr2MaxN = 2048;
+constexpr uint32_t kM4WideNr2MaxK = 512;
+// R = 1 routed down + combine: NR = 1 (qw4_moe_down_combine_rf_r1n1, 256 TGs at D = 2048) instead of the M3
+// NR = 2 (128 TGs): won 1.16x.
+constexpr bool kM4MoeR1Nr1 = true;
+// Zero-spill tile-of-4 gate/up and 2D down + combine for rows >= kM4MoeMinRows, i.e. exactly where M3 selects
+// its spilling RMAX = 8 / 16 variants. At rows <= 4 M3's RMAX = 4 kernels do not spill and won (t4 gate/up
+// 0.92x, 2D down 0.79x..0.82x), so they keep the M3 kernels.
+constexpr uint32_t kM4MoeMinRows = 5;
+
+// Roofline GEMV variant geometry: compile-time row bound, outputs per simdgroup, simdgroups per threadgroup.
+struct GemvRfInfo {
+    uint32_t rmax, nr, sg;
+    bool     aligned;
+};
+
+inline bool gemv_rf_info(Kernel k, GemvRfInfo* out) noexcept {
+    switch (k) {
+    case Kernel::Bf16GemvRfR1:   *out = {1, 4, 8, true};   return true;
+    case Kernel::Bf16GemvRfR2:   *out = {2, 4, 8, true};   return true;
+    case Kernel::Bf16GemvRfR4:   *out = {4, 2, 8, true};   return true;
+    case Kernel::Bf16GemvRfR8:   *out = {8, 2, 8, true};   return true;
+    case Kernel::Bf16GemvRfR16:  *out = {16, 1, 8, true};  return true;
+    case Kernel::Bf16GemvRfUa:   *out = {16, 1, 8, false}; return true;
+    case Kernel::Bf16GemvRfR4N1: *out = {4, 1, 8, true};   return true;
+    case Kernel::Bf16GemvRfR8N1: *out = {8, 1, 8, true};   return true;
+    case Kernel::Bf16GemvRfR1S4: *out = {1, 1, 4, true};   return true;
+    case Kernel::Bf16GemvRfR1N2: *out = {1, 2, 8, true};   return true;
+    default: return false;
+    }
+}
+
+// Roofline down + combine variant geometry: (row bound, outputs per simdgroup).
+inline bool down_combine_info(Kernel k, uint32_t* rmax, uint32_t* nr) noexcept {
+    switch (k) {
+    case Kernel::MoeDownCombineRfR1:   *rmax = 1;  *nr = 2; return true;
+    case Kernel::MoeDownCombineRfR1N1: *rmax = 1;  *nr = 1; return true;
+    case Kernel::MoeDownCombineRfR4:   *rmax = 4;  *nr = 1; return true;
+    case Kernel::MoeDownCombineRfR8:   *rmax = 8;  *nr = 1; return true;
+    case Kernel::MoeDownCombineRfR16:  *rmax = 16; *nr = 1; return true;
+    default: return false;
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -141,6 +194,9 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.split_kv      = !env_flag("DYNAMO_NO_QW4_SPLIT_KV");
     opts_.parallel_qsa  = opts_.split_kv && !env_flag("DYNAMO_NO_QW4_PARALLEL_QSA");
     opts_.head_screen   = !env_flag("DYNAMO_NO_QW4_HEAD_SCREEN");
+    opts_.m4_small_n    = !env_flag("DYNAMO_NO_QW4_M4_SMALL_N");
+    opts_.m4_moe_2d     = !env_flag("DYNAMO_NO_QW4_M4_MOE_2D");
+    opts_.m4_hc_fuse    = !env_flag("DYNAMO_NO_QW4_M4_HC_FUSE");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -165,6 +221,11 @@ Status check_gemv(const Bf16GemvArgs& a, bool need_k8) {
     QW4_REQUIRE(!need_k8 || ((a.k % 8u) == 0 && (xs % 8u) == 0), "bf16_gemv: k and x_stride must be multiples of 8");
     QW4_REQUIRE(xs >= a.k && ys >= a.n, "bf16_gemv: stride smaller than row");
     QW4_REQUIRE(!(a.hc_fuse && a.out_f32), "bf16_gemv: hc_fuse requires BF16 output");
+    QW4_REQUIRE(a.hc_act <= 2u, "bf16_gemv: hc_act must be 0, 1 or 2");
+    if (a.hc_act != 0u) {
+        QW4_REQUIRE(!a.out_f32 && !a.hc_fuse, "bf16_gemv: hc_act requires BF16 output without hc_fuse");
+        QW4_REQUIRE(a.hc_count > 0 && a.hc_count <= 8, "bf16_gemv: hc_act needs hc_count in 1..8");
+    }
     const uint32_t yb = a.out_f32 ? 4u : 2u;
     QW4_REQUIRE(has(a.w, uint64_t(a.n) * a.k * 2u), "bf16_gemv: weight view too small");
     QW4_REQUIRE(has(a.x, span(a.rows, xs, a.k, 2)), "bf16_gemv: x view too small");
@@ -179,23 +240,60 @@ Status check_gemv(const Bf16GemvArgs& a, bool need_k8) {
 
 } // namespace
 
-// Roofline GEMV: <= 16-row dispatches of qw4_bf16_gemv_rf_* (bit-identical to qw4_bf16_gemv per row).
-Status Qwen4Kernels::gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const {
+// One roofline GEMV dispatch of rows [r0, r0 + rr) with variant `kk` (rr <= its RMAX).
+Status Qwen4Kernels::gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr,
+                                      Kernel kk) const {
+    GemvRfInfo vi{};
+    QW4_REQUIRE(gemv_rf_info(kk, &vi) && rr > 0 && rr <= vi.rmax, "bf16_gemv: bad roofline variant / row count");
     const uint32_t xs = or_default(a.x_stride, a.k);
     const uint32_t ys = or_default(a.y_stride, a.n);
     const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
     const uint32_t is = or_default(a.inj_stride, a.hc_count);
     const uint32_t yb = a.out_f32 ? 4u : 2u;
+    Qw4GemvParams p{};
+    p.n = a.n;
+    p.k = a.k;
+    p.rows = rr;
+    p.x_stride = xs;
+    p.y_stride = ys;
+    p.out_f32 = a.out_f32 ? 1u : 0u;
+    p.hc_fuse = a.hc_fuse ? 1u : 0u;
+    p.hc_count = a.hc_count;
+    p.hc_row_stride = hs;
+    p.inj_stride = is;
+    p.hc_act = a.hc_act;
+    const std::array<BufferView, 5> bufs = {
+        a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2)),
+        a.w,
+        a.y.slice(uint64_t(r0) * ys * yb, span(rr, ys, a.n, yb)),
+        a.hc_fuse ? a.hc_x.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.hc_count * a.n, 2)) : BufferView{},
+        a.hc_fuse ? a.hc_inj.slice(uint64_t(r0) * is * 2u, span(rr, is, a.hc_count, 2)) : BufferView{},
+    };
+    encode(s, pipeline(kk), ceil_div(a.n, vi.sg * vi.nr), 1, 1, 32u * vi.sg, bufs, p);
+    return Status::Ok();
+}
+
+// Roofline GEMV: <= 16-row dispatches of qw4_bf16_gemv_rf_* (bit-identical to qw4_bf16_gemv per row).
+Status Qwen4Kernels::gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const {
+    const uint32_t xs = or_default(a.x_stride, a.k);
     const bool aligned = (a.k % 8u) == 0 && (xs % 8u) == 0 && a16(a.x) && a16(a.w);
     for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
         const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
         Kernel kk = Kernel::Bf16GemvRfUa;
-        uint32_t nr = 1;
         if (aligned) {
             if (rr == 1) {
-                kk = Kernel::Bf16GemvRfR1; nr = 4;
+                kk = Kernel::Bf16GemvRfR1;
+                if (opts_.m4_small_n) {
+                    // M4: 40-core occupancy for small N (hc.down / router N = 256, shared expert / attn k,v
+                    // N = 512, idx_qk N = 640, G.a / G.b N = 32, scalar gates N = 1 / 4).
+                    if (a.n <= kM4SmallNMax) {
+                        kk = Kernel::Bf16GemvRfR1S4;
+                    } else if (a.n <= kM4WideNr2MaxN && a.k <= kM4WideNr2MaxK) {
+                        kk = Kernel::Bf16GemvRfR1N2;
+                    }
+                }
             } else if (rr == 2) {
-                kk = Kernel::Bf16GemvRfR2; nr = 4;
+                kk = Kernel::Bf16GemvRfR2;
             } else if (rr <= 8) {
                 // Multi-row: activation reuse (NR = 2) only pays when it still leaves >= 512 threadgroups;
                 // otherwise keep one output per simdgroup (M2's parallelism) with 16-byte lanes.
@@ -205,30 +303,25 @@ Status Qwen4Kernels::gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const
                 } else {
                     kk = wide ? Kernel::Bf16GemvRfR8 : Kernel::Bf16GemvRfR8N1;
                 }
-                nr = wide ? 2 : 1;
             } else {
-                kk = Kernel::Bf16GemvRfR16; nr = 1;
+                kk = Kernel::Bf16GemvRfR16;
             }
         }
-        Qw4GemvParams p{};
-        p.n = a.n;
-        p.k = a.k;
-        p.rows = rr;
-        p.x_stride = xs;
-        p.y_stride = ys;
-        p.out_f32 = a.out_f32 ? 1u : 0u;
-        p.hc_fuse = a.hc_fuse ? 1u : 0u;
-        p.hc_count = a.hc_count;
-        p.hc_row_stride = hs;
-        p.inj_stride = is;
-        const std::array<BufferView, 5> bufs = {
-            a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2)),
-            a.w,
-            a.y.slice(uint64_t(r0) * ys * yb, span(rr, ys, a.n, yb)),
-            a.hc_fuse ? a.hc_x.slice(uint64_t(r0) * hs * 2u, span(rr, hs, a.hc_count * a.n, 2)) : BufferView{},
-            a.hc_fuse ? a.hc_inj.slice(uint64_t(r0) * is * 2u, span(rr, is, a.hc_count, 2)) : BufferView{},
-        };
-        encode(s, pipeline(kk), ceil_div(a.n, 8u * nr), 1, 1, 256, bufs, p);
+        QW4_TRY(gemv_rf_dispatch(s, a, r0, rr, kk));
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::bf16_gemv_pinned(MetalCommandStream& s, const Bf16GemvArgs& a, Kernel k) const {
+    QW4_REQUIRE(ready_, "bf16_gemv_pinned: kernels not initialised");
+    QW4_TRY(check_gemv(a, false));
+    GemvRfInfo vi{};
+    QW4_REQUIRE(gemv_rf_info(k, &vi), "bf16_gemv_pinned: not a roofline GEMV kernel");
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    const bool aligned = (a.k % 8u) == 0 && (xs % 8u) == 0 && a16(a.x) && a16(a.w);
+    QW4_REQUIRE(aligned || !vi.aligned, "bf16_gemv_pinned: aligned variant needs K % 8 == 0 and 16-byte views");
+    for (uint32_t r0 = 0; r0 < a.rows; r0 += vi.rmax) {
+        QW4_TRY(gemv_rf_dispatch(s, a, r0, std::min<uint32_t>(vi.rmax, a.rows - r0), k));
     }
     return Status::Ok();
 }
@@ -264,6 +357,7 @@ Status Qwen4Kernels::bf16_gemv(MetalCommandStream& s, const Bf16GemvArgs& a) con
         p.hc_count = a.hc_count;
         p.hc_row_stride = hs;
         p.inj_stride = is;
+        p.hc_act = a.hc_act;
         const std::array<BufferView, 5> bufs = {
             a.x.slice(uint64_t(r0) * xs * 2u, span(rr, xs, a.k, 2)),
             a.w,
@@ -382,6 +476,8 @@ Status Qwen4Kernels::moe_gate_up(MetalCommandStream& s, const MoeGateUpArgs& a) 
         uint32_t nr = 1;
         if (a.rows == 1) {
             kk = Kernel::MoeGateUpRfR1; nr = 2;
+        } else if (opts_.m4_moe_2d && a.rows >= kM4MoeMinRows) {
+            kk = Kernel::MoeGateUpRfT4; // M4 zero-spill tile-of-4 rows (bit-identical)
         } else if (a.rows <= 4) {
             kk = Kernel::MoeGateUpRfR4;
         } else if (a.rows <= 8) {
@@ -410,7 +506,10 @@ Status Qwen4Kernels::moe_gate_up(MetalCommandStream& s, const MoeGateUpArgs& a) 
 Status Qwen4Kernels::moe_down(MetalCommandStream& s, const MoeDownArgs& a) const {
     QW4_REQUIRE(ready_, "moe_down: kernels not initialised");
     QW4_TRY(check_experts(a.ew));
-    QW4_REQUIRE(a.rows > 0 && a.rows <= QW4_MAX_ROWS && a.top_k > 0 && a.top_k <= 16, "moe_down: bad rows/top_k");
+    // M4: 2D-parallel zero-spill qw4_moe_down_rf (rows <= 16, bit-identical to qw4_moe_down).
+    const bool d2 = opts_.roofline_moe && opts_.m4_moe_2d && a16(a.h) && a16(a.ew.w_down);
+    QW4_REQUIRE(a.rows > 0 && a.rows <= (d2 ? QW4_MAX_BATCH : QW4_MAX_ROWS) && a.top_k > 0 && a.top_k <= 16,
+                "moe_down: bad rows/top_k");
     QW4_REQUIRE(has(a.h, uint64_t(a.rows) * a.top_k * a.ew.d_ff * 2u), "moe_down: h view too small");
     QW4_REQUIRE(has(a.ids, uint64_t(a.rows) * a.top_k * 4u) && has(a.weights, uint64_t(a.rows) * a.top_k * 2u) &&
                     has(a.union_ids, uint64_t(a.rows) * a.top_k * 4u) && has(a.union_count, 4u),
@@ -419,7 +518,8 @@ Status Qwen4Kernels::moe_down(MetalCommandStream& s, const MoeDownArgs& a) const
     Qw4MoeExpertParams p{a.rows, a.top_k, a.ew.d_model, a.ew.d_ff, a.ew.d_ff, a.ew.n_experts, 0, 0};
     const std::array<BufferView, 8> bufs = {a.h,         a.ids,         a.weights,   a.union_ids,
                                             a.union_count, a.ew.w_down, a.ew.s_down, a.y};
-    encode(s, pipeline(Kernel::MoeDown), ceil_div(a.ew.d_model, 8u), a.rows * a.top_k, 1, 256, bufs, p);
+    encode(s, pipeline(d2 ? Kernel::MoeDownRf : Kernel::MoeDown), ceil_div(a.ew.d_model, 8u), a.rows * a.top_k, 1,
+           256, bufs, p);
     return Status::Ok();
 }
 
@@ -479,8 +579,9 @@ Status Qwen4Kernels::moe_combine(MetalCommandStream& s, const MoeCombineArgs& a)
     return Status::Ok();
 }
 
-Status Qwen4Kernels::moe_down_combine(MetalCommandStream& s, const MoeDownCombineArgs& a) const {
-    QW4_REQUIRE(ready_, "moe_down_combine: kernels not initialised");
+namespace {
+
+Status check_down_combine(const MoeDownCombineArgs& a) {
     QW4_TRY(check_experts(a.ew));
     const uint32_t D = a.ew.d_model;
     const uint32_t ss = or_default(a.shared_stride, D);
@@ -505,15 +606,15 @@ Status Qwen4Kernels::moe_down_combine(MetalCommandStream& s, const MoeDownCombin
         QW4_REQUIRE(has(a.hc_x, span(a.rows, hs, a.hc_count * D, 2)) && has(a.hc_inj, span(a.rows, is, a.hc_count, 2)),
                     "moe_down_combine: hc views too small");
     }
-    Kernel kk = Kernel::MoeDownCombineRfR16;
-    uint32_t nr = 1;
-    if (a.rows == 1) {
-        kk = Kernel::MoeDownCombineRfR1; nr = 2;
-    } else if (a.rows <= 4) {
-        kk = Kernel::MoeDownCombineRfR4;
-    } else if (a.rows <= 8) {
-        kk = Kernel::MoeDownCombineRfR8;
-    }
+    return Status::Ok();
+}
+
+} // namespace
+
+Status Qwen4Kernels::down_combine_dispatch(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel kk) const {
+    uint32_t rmax = 0, nr = 0;
+    QW4_REQUIRE(down_combine_info(kk, &rmax, &nr) && a.rows <= rmax, "moe_down_combine: bad variant / row count");
+    const uint32_t D = a.ew.d_model;
     Qw4MoeDownCombineParams p{};
     p.rows = a.rows;
     p.top_k = a.top_k;
@@ -522,13 +623,13 @@ Status Qwen4Kernels::moe_down_combine(MetalCommandStream& s, const MoeDownCombin
     p.n_experts = a.ew.n_experts;
     p.hf_bitwise = a.hf_bitwise ? 1u : 0u;
     p.has_shared = a.has_shared ? 1u : 0u;
-    p.shared_stride = ss;
-    p.gate_stride = gs;
-    p.out_stride = os;
+    p.shared_stride = or_default(a.shared_stride, D);
+    p.gate_stride = or_default(a.gate_stride, 1);
+    p.out_stride = or_default(a.out_stride, D);
     p.hc_fuse = a.hc_fuse ? 1u : 0u;
     p.hc_count = a.hc_count;
-    p.hc_row_stride = hs;
-    p.inj_stride = is;
+    p.hc_row_stride = or_default(a.hc_row_stride, a.hc_count * D);
+    p.inj_stride = or_default(a.inj_stride, a.hc_count);
     const std::array<BufferView, 12> bufs = {
         a.h,           a.ids,        a.weights,    a.union_ids, a.union_count, a.ew.w_down, a.ew.s_down,
         a.has_shared ? a.shared : BufferView{},  a.has_shared ? a.shared_gate : BufferView{},
@@ -537,6 +638,26 @@ Status Qwen4Kernels::moe_down_combine(MetalCommandStream& s, const MoeDownCombin
     };
     encode(s, pipeline(kk), ceil_div(D, 8u * nr), 1, 1, 256, bufs, p);
     return Status::Ok();
+}
+
+Status Qwen4Kernels::moe_down_combine(MetalCommandStream& s, const MoeDownCombineArgs& a) const {
+    QW4_REQUIRE(ready_, "moe_down_combine: kernels not initialised");
+    QW4_TRY(check_down_combine(a));
+    Kernel kk = Kernel::MoeDownCombineRfR16;
+    if (a.rows == 1) {
+        kk = (opts_.m4_moe_2d && kM4MoeR1Nr1) ? Kernel::MoeDownCombineRfR1N1 : Kernel::MoeDownCombineRfR1;
+    } else if (a.rows <= 4) {
+        kk = Kernel::MoeDownCombineRfR4;
+    } else if (a.rows <= 8) {
+        kk = Kernel::MoeDownCombineRfR8;
+    }
+    return down_combine_dispatch(s, a, kk);
+}
+
+Status Qwen4Kernels::moe_down_combine_pinned(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel k) const {
+    QW4_REQUIRE(ready_, "moe_down_combine_pinned: kernels not initialised");
+    QW4_TRY(check_down_combine(a));
+    return down_combine_dispatch(s, a, k);
 }
 
 Status Qwen4Kernels::moe_layer(MetalCommandStream& s, const MoeLayerArgs& a) const {
@@ -577,6 +698,23 @@ Status Qwen4Kernels::moe_layer(MetalCommandStream& s, const MoeLayerArgs& a) con
     QW4_TRY(moe_gate_up(s, gu));
     barrier(s);
 
+    // M4: R >= 5 -> 2D-parallel zero-spill routed down (y_experts) + barrier + ascending-id combine, bit-identical
+    // to the fused 1D down_combine (which serialises the whole union inside every threadgroup).
+    const bool two_d = rf && opts_.m4_moe_2d && a.rows >= kM4MoeMinRows &&
+                       has(a.y_experts, uint64_t(a.rows) * a.top_k * D * 2u);
+    if (two_d) {
+        MoeDownArgs dn{};
+        dn.h = a.h; dn.ids = a.ids; dn.weights = a.weights; dn.union_ids = a.union_ids;
+        dn.union_count = a.union_count; dn.y = a.y_experts; dn.ew = ew; dn.rows = a.rows; dn.top_k = a.top_k;
+        QW4_TRY(moe_down(s, dn));
+        barrier(s);
+        MoeCombineArgs cb{};
+        cb.y_experts = a.y_experts; cb.ids = a.ids; cb.shared = a.sh_out; cb.shared_gate = a.sh_gate; cb.out = a.out;
+        cb.hc_x = a.hc_x; cb.hc_inj = a.hc_inj; cb.rows = a.rows; cb.top_k = a.top_k; cb.d_model = D;
+        cb.gate_stride = 1; cb.has_shared = true; cb.hf_bitwise = a.hf_bitwise; cb.hc_fuse = a.hc_fuse;
+        cb.hc_count = a.hc_count;
+        return moe_combine(s, cb);
+    }
     if (rf) {
         MoeDownCombineArgs dc{};
         dc.h = a.h; dc.ids = a.ids; dc.weights = a.weights; dc.union_ids = a.union_ids;
@@ -640,6 +778,9 @@ Status Qwen4Kernels::rmsnorm_gated(MetalCommandStream& s, const GatedNormArgs& a
 Status Qwen4Kernels::hc_read(MetalCommandStream& s, const HcReadArgs& a) const {
     QW4_REQUIRE(ready_, "hc_read: kernels not initialised");
     QW4_REQUIRE(a.rows > 0 && a.d_model > 0 && a.hc_count > 0 && a.hc_count <= 8 && a.rank > 0, "hc_read: bad shape");
+    if (opts_.m4_hc_fuse && (a.rank % 8u) == 0) {
+        return hc_read_fused(s, a);
+    }
     const uint32_t W = a.hc_count * a.d_model;
     QW4_REQUIRE(has(a.x_in, uint64_t(a.rows) * a.d_model * 2u), "hc_read: x_in view too small");
     QW4_REQUIRE(has(a.a, uint64_t(a.rows) * a.rank * 2u) && has(a.d, uint64_t(a.rows) * a.rank * 2u) &&
@@ -680,6 +821,105 @@ Status Qwen4Kernels::hc_read(MetalCommandStream& s, const HcReadArgs& a) const {
     Qw4HcMixParams mp{a.rows, a.d_model, a.hc_count, W, W, a.d_model, 0, 0};
     const std::array<BufferView, 3> mb = {a.normed, a.u, a.x_in};
     encode(s, pipeline(Kernel::HcMix), ceil_div(a.d_model, 256u), a.rows, 1, 256, mb, mp);
+    return Status::Ok();
+}
+
+// M4 fused HcRead (contract §3.2, bit-identical to the 5-dispatch M3 sequence above):
+//   rmsnorm(X -> N) | barrier | a = GEMV(W_dn . N, hc_act = 1), inj = GEMV(W_inj . N, hc_act = 2) | barrier |
+//   x_in = hc_up_mix(a, W_up, N)  (u never written; d / inj_raw / u scratch untouched)
+Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) const {
+    const uint32_t W = a.hc_count * a.d_model;
+    QW4_REQUIRE(has(a.x_in, uint64_t(a.rows) * a.d_model * 2u), "hc_read: x_in view too small");
+    QW4_REQUIRE(has(a.a, uint64_t(a.rows) * a.rank * 2u), "hc_read: scratch views too small");
+    if (a.has_inj) {
+        QW4_REQUIRE(has(a.inj, uint64_t(a.rows) * a.hc_count * 2u), "hc_read: inj views too small");
+    }
+
+    RmsNormArgs n{};
+    n.x = a.x; n.w = a.w_norm; n.y = a.normed; n.rows = a.rows; n.n_seg = a.hc_count; n.seg_len = a.d_model;
+    n.w_len = W; n.add_one = true; n.eps = a.eps;
+    QW4_TRY(rmsnorm(s, n));
+    barrier(s);
+
+    Bf16GemvArgs g{};
+    g.x = a.normed; g.w = a.w_down; g.y = a.a; g.rows = a.rows; g.n = a.rank; g.k = W;
+    g.hc_count = a.hc_count; g.hc_act = 1u;
+    QW4_TRY(bf16_gemv(s, g));
+    if (a.has_inj) {
+        g.w = a.w_inj; g.y = a.inj; g.n = a.hc_count; g.hc_act = 2u;
+        QW4_TRY(bf16_gemv(s, g));
+    }
+    barrier(s);
+
+    HcUpMixArgs m{};
+    m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = a.rows; m.d_model = a.d_model;
+    m.hc_count = a.hc_count; m.rank = a.rank;
+    return hc_up_mix(s, m);
+}
+
+Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_up_mix: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.d_model > 0 && a.hc_count > 0 && a.hc_count <= 8, "hc_up_mix: bad shape");
+    QW4_REQUIRE(a.rank > 0 && (a.rank % 8u) == 0, "hc_up_mix: rank must be a positive multiple of 8");
+    const uint32_t W = a.hc_count * a.d_model;
+    const uint32_t as = or_default(a.a_stride, a.rank);
+    const uint32_t ns = or_default(a.n_row_stride, W);
+    const uint32_t os = or_default(a.out_stride, a.d_model);
+    QW4_REQUIRE(as >= a.rank && ns >= W && os >= a.d_model, "hc_up_mix: stride smaller than row");
+    QW4_REQUIRE(has(a.a, span(a.rows, as, a.rank, 2)), "hc_up_mix: a view too small");
+    QW4_REQUIRE(has(a.w_up, uint64_t(W) * a.rank * 2u), "hc_up_mix: w_up view too small");
+    QW4_REQUIRE(has(a.normed, span(a.rows, ns, W, 2)), "hc_up_mix: normed view too small");
+    QW4_REQUIRE(has(a.x_in, span(a.rows, os, a.d_model, 2)), "hc_up_mix: x_in view too small");
+    const bool aligned = (as % 8u) == 0 && a16(a.a) && a16(a.w_up);
+    for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
+        const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
+        Kernel kk = Kernel::HcUpMixUa;
+        if (aligned) {
+            kk = rr == 1 ? Kernel::HcUpMixR1 : rr <= 4 ? Kernel::HcUpMixR4 : rr <= 8 ? Kernel::HcUpMixR8
+                                                                                 : Kernel::HcUpMixR16;
+        }
+        Qw4HcUpMixParams p{rr, a.d_model, a.hc_count, a.rank, as, ns, os, 0};
+        const std::array<BufferView, 4> bufs = {
+            a.a.slice(uint64_t(r0) * as * 2u, span(rr, as, a.rank, 2)),
+            a.w_up,
+            a.normed.slice(uint64_t(r0) * ns * 2u, span(rr, ns, W, 2)),
+            a.x_in.slice(uint64_t(r0) * os * 2u, span(rr, os, a.d_model, 2)),
+        };
+        encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_lowrank_act(MetalCommandStream& s, const HcLowrankActArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_lowrank_act: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.rank > 0 && a.hc_count > 0 && a.hc_count <= 8, "hc_lowrank_act: bad shape");
+    const uint32_t ds = or_default(a.d_stride, a.rank), as = or_default(a.a_stride, a.rank);
+    const uint32_t is = or_default(a.inj_in_stride, a.hc_count), os = or_default(a.inj_out_stride, a.hc_count);
+    QW4_REQUIRE(has(a.d, span(a.rows, ds, a.rank, 2)) && has(a.a, span(a.rows, as, a.rank, 2)),
+                "hc_lowrank_act: d / a view too small");
+    if (a.has_inj) {
+        QW4_REQUIRE(has(a.inj_raw, span(a.rows, is, a.hc_count, 2)) && has(a.inj, span(a.rows, os, a.hc_count, 2)),
+                    "hc_lowrank_act: inj views too small");
+    }
+    Qw4HcActParams p{a.rows, a.rank, a.hc_count, ds, as, is, os, a.has_inj ? 1u : 0u};
+    const std::array<BufferView, 4> bufs = {a.d, a.a, a.has_inj ? a.inj_raw : BufferView{},
+                                            a.has_inj ? a.inj : BufferView{}};
+    encode(s, pipeline(Kernel::HcLowrankAct), ceil_div(std::max(a.rank, a.hc_count), 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_mix(MetalCommandStream& s, const HcMixArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_mix: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.d_model > 0 && a.hc_count > 0, "hc_mix: bad shape");
+    const uint32_t W = a.hc_count * a.d_model;
+    const uint32_t ns = or_default(a.n_row_stride, W), us = or_default(a.u_row_stride, W);
+    const uint32_t os = or_default(a.out_stride, a.d_model);
+    QW4_REQUIRE(has(a.normed, span(a.rows, ns, W, 2)) && has(a.u, span(a.rows, us, W, 2)) &&
+                    has(a.x_in, span(a.rows, os, a.d_model, 2)),
+                "hc_mix: view too small");
+    Qw4HcMixParams p{a.rows, a.d_model, a.hc_count, ns, us, os, 0, 0};
+    const std::array<BufferView, 3> bufs = {a.normed, a.u, a.x_in};
+    encode(s, pipeline(Kernel::HcMix), ceil_div(a.d_model, 256u), a.rows, 1, 256, bufs, p);
     return Status::Ok();
 }
 
@@ -1397,6 +1637,54 @@ Status Qwen4Kernels::head_screen_argmax(MetalCommandStream& s, const HeadScreenA
     barrier(s);
     const std::array<BufferView, 6> ab = {a.z, a.list, a.hdr, a.out_id, a.out_val, a.out_info};
     encode(s, pipeline(Kernel::HeadArgmax), 1, 1, 1, 1024, ab, p);
+    return Status::Ok();
+}
+
+// =========================================================================================================
+// M4: batched conv / KV append (one launch for B <= 16 decode slots)
+// =========================================================================================================
+Status Qwen4Kernels::gdn_conv_batch(MetalCommandStream& s, const GdnConvBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_conv_batch: kernels not initialised");
+    const uint32_t C = a.channels;
+    const uint32_t xs = or_default(a.x_stride, C), ys = or_default(a.y_stride, C);
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH, "gdn_conv_batch: batch must be 1..16");
+    QW4_REQUIRE(a.rows > 0 && C > 0 && xs >= C && ys >= C, "gdn_conv_batch: bad shape");
+    QW4_REQUIRE(has(a.w, uint64_t(C) * 8u), "gdn_conv_batch: weight view too small");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4GdnConvBatchSlot)), "gdn_conv_batch: slots too small");
+    Qw4GdnConvParams p{a.rows, C, xs, ys, 0, 0, 0, 0};
+    const std::array<BufferView, 2> bufs = {a.w, a.slots};
+    encode(s, pipeline(Kernel::GdnConvBatch), ceil_div(C, 256u), a.rows, a.batch, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::ple_conv_batch(MetalCommandStream& s, const PleConvBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "ple_conv_batch: kernels not initialised");
+    const uint32_t C = a.channels;
+    const uint32_t gns = or_default(a.gn_stride, C), gs = or_default(a.g_stride, C);
+    const uint32_t xs = or_default(a.x_stride, C), ps = or_default(a.ple_stride, C);
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH, "ple_conv_batch: batch must be 1..16");
+    QW4_REQUIRE(a.rows > 0 && C > 0 && gns >= C && gs >= C && xs >= C && (!a.write_ple || ps >= C),
+                "ple_conv_batch: bad shape");
+    QW4_REQUIRE(has(a.w, uint64_t(C) * 8u), "ple_conv_batch: weight view too small");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4PleConvBatchSlot)), "ple_conv_batch: slots too small");
+    Qw4PleConvParams p{a.rows, C, gns, gs, xs, a.write_ple ? 1u : 0u, ps, 0};
+    const std::array<BufferView, 2> bufs = {a.w, a.slots};
+    encode(s, pipeline(Kernel::PleConvBatch), ceil_div(C, 256u), a.rows, a.batch, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::kv_append_batch(MetalCommandStream& s, const KvAppendBatchArgs& a) const {
+    QW4_REQUIRE(ready_, "kv_append_batch: kernels not initialised");
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH, "kv_append_batch: batch must be 1..16");
+    QW4_REQUIRE(a.rows > 0 && a.hk > 0 && a.head_dim > 0 && a.page_tokens > 0, "kv_append_batch: bad shape");
+    const uint32_t w = a.hk * a.head_dim;
+    const uint32_t ks = or_default(a.k_row_stride, w), vs = or_default(a.v_row_stride, w);
+    QW4_REQUIRE(ks >= w && vs >= w, "kv_append_batch: stride smaller than row");
+    QW4_REQUIRE(a.k_pool.valid() && a.v_pool.valid(), "kv_append_batch: pools required");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4KvAppendBatchSlot)), "kv_append_batch: slots too small");
+    Qw4KvAppendParams p{a.rows, 0, a.hk, a.head_dim, a.page_tokens, ks, vs, 0};
+    const std::array<BufferView, 3> bufs = {a.k_pool, a.v_pool, a.slots};
+    encode(s, pipeline(Kernel::KvAppendBatch), ceil_div(w, 256u), a.rows, a.batch, 256, bufs, p);
     return Status::Ok();
 }
 

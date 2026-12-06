@@ -889,7 +889,259 @@ template [[host_name("qw4_moe_down_combine_rf_r1")]]  kernel void qw4_moe_down_c
 template [[host_name("qw4_moe_down_combine_rf_r4")]]  kernel void qw4_moe_down_combine_rf<4u, 1u>(QW4_DOWN_RF_SIG);
 template [[host_name("qw4_moe_down_combine_rf_r8")]]  kernel void qw4_moe_down_combine_rf<8u, 1u>(QW4_DOWN_RF_SIG);
 template [[host_name("qw4_moe_down_combine_rf_r16")]] kernel void qw4_moe_down_combine_rf<16u, 1u>(QW4_DOWN_RF_SIG);
+// M4 R = 1 candidate: NR = 1 (D / 8 = 256 threadgroups at D = 2048) vs NR = 2 rf_r1 (128) -- paired ABBA.
+template [[host_name("qw4_moe_down_combine_rf_r1n1")]] kernel void qw4_moe_down_combine_rf<1u, 1u>(QW4_DOWN_RF_SIG);
 #undef QW4_DOWN_RF_SIG
+
+// =========================================================================================================
+// M4 zero-spill 2D-parallel FP8 MoE (R / B = 2..16, DYNAMO_NO_QW4_M4_MOE_2D=1 restores the M3 kernels).
+//
+// The M3 RMAX = 8 / 16 instantiations hold [NR][RMAX] accumulator arrays across the whole K loop (32 live
+// accumulators for gate + up at RMAX = 16) and spill. The M4 kernels walk the expert's selecting rows
+// (simdgroup-uniform `mask`) in ascending tiles of <= 4 (ctz; m &= m - 1) and keep ONLY [4] row accumulators;
+// an expert hit by more than 4 rows re-streams its weight rows per tile (L1 / L2 hits). Per (row, output) the
+// arithmetic is exactly the M3 one -- qw4_blk128_sum16 block sums and the ascending qw4_blk_chain scale chain
+// -- so h / y are bit-identical to qw4_moe_gate_up / qw4_moe_down for every multiplicity 1..16.
+// =========================================================================================================
+
+// Takes up to 4 set bits of `m` (ascending row order) into rows[0..n), clearing them. Uniform when m is.
+static inline uint qw4_take4(thread uint& m, thread uint* rows) {
+    uint n = 0u;
+    for (uint t = 0u; t < 4u; ++t) {
+        rows[t] = 0u;
+        if (m != 0u) {
+            rows[t] = ctz(m);
+            m &= m - 1u;
+            ++n;
+        }
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_moe_gate_up_rf_t4: h[r, s, n] = rA(rA(silu(rA(Wg_e . x_r))) * rA(Wu_e . x_r)), rows in tiles of 4.
+// Buffers / grid: as qw4_moe_gate_up_rf (ceil(I / (8 * NR)) x (R * k) threadgroups x 256), rows <= 16.
+// ---------------------------------------------------------------------------------------------------------
+template <uint NR>
+kernel void qw4_moe_gate_up_rf_t4(
+    device const ushort*         x           [[buffer(0)]],
+    device const int*            ids         [[buffer(1)]],
+    device const int*            union_ids   [[buffer(2)]],
+    device const uint*           union_count [[buffer(3)]],
+    device const uchar*          wg          [[buffer(4)]],
+    device const float*          sgs         [[buffer(5)]],
+    device const uchar*          wu          [[buffer(6)]],
+    device const float*          sus         [[buffer(7)]],
+    device ushort*               h           [[buffer(8)]],
+    constant Qw4MoeExpertParams& p           [[buffer(9)]],
+    uint2                        tg          [[threadgroup_position_in_grid]],
+    uint                         sg          [[simdgroup_index_in_threadgroup]],
+    uint                         lane        [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= union_count[0]) {
+        return;
+    }
+    const int e = union_ids[tg.y];
+    const uint n0 = (tg.x * 8u + sg) * NR;
+    if (e < 0 || n0 >= p.d_ff) {
+        return;
+    }
+    const uint R = min(p.rows, QW4_MAX_BATCH);
+    const uint K = min(p.top_k, 16u);
+    const uint rk = R * K;
+    int myid[8];
+    qw4_moe_load_ids(ids, rk, lane, myid);
+    uint slo = 0u;
+    uint shi = 0u;
+    uint m = qw4_moe_expert_rows(myid, rk, K, e, lane, slo, shi);
+
+    const uint D = p.d_model;
+    const uint nkb = D >> 7;
+    const uint grp = lane >> 3;
+    const uint li = lane & 7u;
+    ulong wrow[NR];
+    ulong srow[NR];
+    for (uint j = 0u; j < NR; ++j) {
+        const uint n = min(n0 + j, p.d_ff - 1u);
+        wrow[j] = (ulong(e) * p.d_ff + n) * ulong(D);
+        srow[j] = (ulong(e) * (p.d_ff >> 7) + (n >> 7)) * ulong(nkb);
+    }
+
+    while (m != 0u) { // uniform
+        uint tr[4];
+        const uint cnt = qw4_take4(m, tr);
+        float ag[NR][4];
+        float au[NR][4];
+        for (uint j = 0u; j < NR; ++j) {
+            for (uint t = 0u; t < 4u; ++t) {
+                ag[j][t] = 0.0f;
+                au[j][t] = 0.0f;
+            }
+        }
+        for (uint it = 0u; it * 4u < nkb; ++it) {
+            const uint kb = it * 4u + grp;
+            const bool act = kb < nkb;
+            const ulong off = ulong(kb) * 128u + li * 16u;
+            float wgf[NR][16];
+            float wuf[NR][16];
+            for (uint j = 0u; j < NR; ++j) {
+                const uint4 qg = act ? *reinterpret_cast<device const uint4*>(wg + wrow[j] + off) : uint4(0u);
+                const uint4 qu = act ? *reinterpret_cast<device const uint4*>(wu + wrow[j] + off) : uint4(0u);
+                qw4_e4m3x16(qg, wgf[j]);
+                qw4_e4m3x16(qu, wuf[j]);
+            }
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < cnt) {
+                    float xf[16];
+                    if (act) {
+                        qw4_bf16x16(x + ulong(tr[t]) * p.x_stride + off, xf);
+                    } else {
+                        for (uint i = 0u; i < 16u; ++i) {
+                            xf[i] = 0.0f;
+                        }
+                    }
+                    for (uint j = 0u; j < NR; ++j) {
+                        const float bg = qw4_blk128_sum16(wgf[j], xf);
+                        const float bu = qw4_blk128_sum16(wuf[j], xf);
+                        ag[j][t] = qw4_blk_chain(bg, sgs + srow[j], it, nkb, ag[j][t]);
+                        au[j][t] = qw4_blk_chain(bu, sus + srow[j], it, nkb, au[j][t]);
+                    }
+                }
+            }
+        }
+        for (uint j = 0u; j < NR; ++j) {
+            const uint n = n0 + j;
+            if (n >= p.d_ff) {
+                break;
+            }
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < cnt && lane == ((j * 4u + t) & 31u)) {
+                    const uint r = tr[t];
+                    const float g  = qw4_rA(ag[j][t]);
+                    const float u  = qw4_rA(au[j][t]);
+                    const float hv = qw4_rA(qw4_silu(g)) * u;
+                    h[(ulong(r) * K + qw4_moe_slot(slo, shi, r)) * p.d_ff + n] = qw4_f2bf(hv);
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("qw4_moe_gate_up_rf_t4")]] kernel void qw4_moe_gate_up_rf_t4<1u>(
+    device const ushort*, device const int*, device const int*, device const uint*, device const uchar*,
+    device const float*, device const uchar*, device const float*, device ushort*,
+    constant Qw4MoeExpertParams&, uint2, uint, uint);
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_moe_down_rf: y[r, s, n] = rA(rA(Wd_e . h[r, s]) * w[r, s]) for every row r selecting e (2D-parallel over
+// (output block, union expert); rows in tiles of 4). Bit-identical to qw4_moe_down; feeds qw4_moe_combine.
+// Buffers: as qw4_moe_down (0 h | 1 ids | 2 w | 3 union_ids | 4 union_count | 5 Wd | 6 Sd | 7 y | 8 params).
+// Grid: (ceil(D / (8 * NR)), R * k) threadgroups x 256 threads; groups beyond union_count exit at once.
+// Requires h / Wd 16-byte aligned, rows <= 16.
+// ---------------------------------------------------------------------------------------------------------
+template <uint NR>
+kernel void qw4_moe_down_rf(
+    device const ushort*         h           [[buffer(0)]],
+    device const int*            ids         [[buffer(1)]],
+    device const ushort*         wts         [[buffer(2)]],
+    device const int*            union_ids   [[buffer(3)]],
+    device const uint*           union_count [[buffer(4)]],
+    device const uchar*          wd          [[buffer(5)]],
+    device const float*          sds         [[buffer(6)]],
+    device ushort*               y           [[buffer(7)]],
+    constant Qw4MoeExpertParams& p           [[buffer(8)]],
+    uint2                        tg          [[threadgroup_position_in_grid]],
+    uint                         sg          [[simdgroup_index_in_threadgroup]],
+    uint                         lane        [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= union_count[0]) {
+        return;
+    }
+    const int e = union_ids[tg.y];
+    const uint n0 = (tg.x * 8u + sg) * NR;
+    if (e < 0 || uint(e) >= p.n_experts || n0 >= p.d_model) {
+        return;
+    }
+    const uint R = min(p.rows, QW4_MAX_BATCH);
+    const uint K = min(p.top_k, 16u);
+    const uint rk = R * K;
+    int myid[8];
+    qw4_moe_load_ids(ids, rk, lane, myid);
+    uint slo = 0u;
+    uint shi = 0u;
+    uint m = qw4_moe_expert_rows(myid, rk, K, e, lane, slo, shi);
+
+    const uint D = p.d_model;
+    const uint F = p.d_ff;
+    const uint nkb = F >> 7;
+    const uint grp = lane >> 3;
+    const uint li = lane & 7u;
+    ulong wrow[NR];
+    ulong srow[NR];
+    for (uint j = 0u; j < NR; ++j) {
+        const uint n = min(n0 + j, D - 1u);
+        wrow[j] = (ulong(e) * D + n) * ulong(F);
+        srow[j] = (ulong(e) * (D >> 7) + (n >> 7)) * ulong(nkb);
+    }
+
+    while (m != 0u) { // uniform
+        uint tr[4];
+        const uint cnt = qw4_take4(m, tr);
+        ulong hoff[4];
+        for (uint t = 0u; t < 4u; ++t) {
+            hoff[t] = (ulong(tr[t]) * K + qw4_moe_slot(slo, shi, tr[t])) * F;
+        }
+        float acc[NR][4];
+        for (uint j = 0u; j < NR; ++j) {
+            for (uint t = 0u; t < 4u; ++t) {
+                acc[j][t] = 0.0f;
+            }
+        }
+        for (uint it = 0u; it * 4u < nkb; ++it) {
+            const uint kb = it * 4u + grp;
+            const bool act = kb < nkb;
+            const ulong off = ulong(kb) * 128u + li * 16u;
+            float wf[NR][16];
+            for (uint j = 0u; j < NR; ++j) {
+                const uint4 q = act ? *reinterpret_cast<device const uint4*>(wd + wrow[j] + off) : uint4(0u);
+                qw4_e4m3x16(q, wf[j]);
+            }
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < cnt) {
+                    float xf[16];
+                    if (act) {
+                        qw4_bf16x16(h + hoff[t] + off, xf);
+                    } else {
+                        for (uint i = 0u; i < 16u; ++i) {
+                            xf[i] = 0.0f;
+                        }
+                    }
+                    for (uint j = 0u; j < NR; ++j) {
+                        acc[j][t] = qw4_blk_chain(qw4_blk128_sum16(wf[j], xf), sds + srow[j], it, nkb, acc[j][t]);
+                    }
+                }
+            }
+        }
+        for (uint j = 0u; j < NR; ++j) {
+            const uint n = n0 + j;
+            if (n >= D) {
+                break;
+            }
+            for (uint t = 0u; t < 4u; ++t) {
+                if (t < cnt && lane == ((j * 4u + t) & 31u)) {
+                    const uint r = tr[t];
+                    const uint sl = qw4_moe_slot(slo, shi, r);
+                    const float wk = qw4_bf2f(wts[ulong(r) * K + sl]);
+                    y[(ulong(r) * K + sl) * D + n] = qw4_f2bf(qw4_rA(acc[j][t]) * wk);
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("qw4_moe_down_rf")]] kernel void qw4_moe_down_rf<1u>(
+    device const ushort*, device const int*, device const ushort*, device const int*, device const uint*,
+    device const uchar*, device const float*, device ushort*, constant Qw4MoeExpertParams&, uint2, uint, uint);
 
 // ---------------------------------------------------------------------------------------------------------
 // qw4_e4m3_probe: decodes all 256 E4M3 codes with qw4_e4m3_to_f32 (M2) and qw4_e4m3_fast (M3 lanes) for the

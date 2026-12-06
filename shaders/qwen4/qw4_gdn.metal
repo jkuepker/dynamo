@@ -73,6 +73,48 @@ kernel void qw4_gdn_conv(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// qw4_gdn_conv_batch (M4 batched decode): B <= 16 slots in ONE launch, each with its own mixed / state / y
+// pointers (Qw4GdnConvBatchSlot), shared conv weight. Per slot the instruction sequence is exactly
+// qw4_gdn_conv's (no tape), so every slot is bit-identical to a single-slot qw4_gdn_conv call.
+// Buffers: 0 w BF16 [C, 4] | 1 slots Qw4GdnConvBatchSlot [B] | 2 params (Qw4GdnConvParams, write_tape = 0).
+// Grid (ceil(C / 256), rows, B) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_gdn_conv_batch(
+    device const ushort*              w     [[buffer(0)]],
+    device const Qw4GdnConvBatchSlot* slots [[buffer(1)]],
+    constant Qw4GdnConvParams&        p     [[buffer(2)]],
+    uint3                             gid   [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint r  = gid.y;
+    const uint C  = p.channels;
+    if (ch >= C || r >= p.rows) {
+        return;
+    }
+    device const Qw4GdnConvBatchSlot& sl = slots[gid.z];
+    device const ushort* mixed     = sl.mixed;
+    device const ushort* state_in  = sl.state_in;
+    device ushort*       y         = sl.y;
+    device ushort*       state_out = sl.state_out;
+    float acc = 0.0f;
+    for (uint j = 0u; j < QW4_GDN_CONV_K; ++j) {
+        const int src = int(r) - 3 + int(j);
+        const float v = (src >= 0) ? qw4_bf2f(mixed[ulong(src) * p.x_stride + ch])
+                                   : qw4_bf2f(state_in[ulong(3 + src) * C + ch]);
+        acc = fma(qw4_bf2f(w[ulong(ch) * 4u + j]), v, acc);
+    }
+    y[ulong(r) * p.y_stride + ch] = qw4_f2bf(qw4_silu(qw4_rA(acc)));
+
+    if (r == 0u) {
+        for (uint i = 0u; i < 3u; ++i) {
+            const uint idx = p.rows + i; // index into (state_in[0..3) ++ mixed[0..R))
+            state_out[ulong(i) * C + ch] = (idx < 3u) ? state_in[ulong(idx) * C + ch]
+                                                      : mixed[ulong(idx - 3u) * p.x_stride + ch];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // qw4_ring_commit (GDN conv L = 3, PLE conv L = 9): new[i] = (old ++ rows[0..a))[a + i]
 // Buffers: 0 old BF16 [L, C] | 1 rows U8 (row stride src_row_bytes, BF16 vector at src_off_bytes)
 //          2 new BF16 [L, C] (must not alias old) | 3 params. Grid (ceil(C / 256), L) x 256.

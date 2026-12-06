@@ -86,7 +86,9 @@ struct Qw4GemvParams {
     qw4_u32 hc_count;       // streams (4)
     qw4_u32 hc_row_stride;  // elements between rows of X [R, hc, N]
     qw4_u32 inj_stride;     // elements between rows of inj [R, hc] (BF16)
-    qw4_u32 _pad0;
+    qw4_u32 hc_act;         // M4 fused HC low-rank epilogue (BF16 out, !hc_fuse; divisor = hc_count):
+                            //   0 none | 1 hc_down: y = rA(silu(rA(rA(dot) / hc)))
+                            //          | 2 hc_inj:  y = 2 * rA(sigmoid(rA(rA(dot) / hc)))  (== qw4_hc_lowrank_act)
     qw4_u32 _pad1;
 };
 
@@ -582,6 +584,53 @@ struct Qw4HeadScreenParams {
     qw4_u32 _pad1;
 };
 
+// =========================================================================================================
+// M4 decode-optimisation structs (fused HC read, batched conv / KV append descriptors).
+// =========================================================================================================
+
+// qw4_hc_up_mix: x_in[r, d] = rA( (sum_{s asc} rA(rA(sigmoid(rA(W_up[s*D + d] . a[r]))) * N[r, s*D + d])) / hc )
+// (== qw4_bf16_gemv(W_up, a -> u) + qw4_hc_mix(N, u -> x_in), without the u round trip)
+struct Qw4HcUpMixParams {
+    qw4_u32 rows;           // <= 16 per dispatch
+    qw4_u32 d_model;        // D
+    qw4_u32 hc_count;       // streams (4), <= 8
+    qw4_u32 rank;           // low rank K of W_up [hc * D, rank] (% 8 == 0)
+    qw4_u32 a_stride;       // elements between rows of a
+    qw4_u32 n_row_stride;   // elements between rows of N (normed streams)
+    qw4_u32 out_stride;     // elements between rows of x_in
+    qw4_u32 _pad0;
+};
+
+// Per-slot descriptor for qw4_gdn_conv_batch (device buffer, one per slot). Params: Qw4GdnConvParams
+// (write_tape = 0). state_out must not alias state_in.
+struct Qw4GdnConvBatchSlot {
+    QW4_DPTR(const ushort) mixed;     // BF16 [rows, x_stride] pre-conv
+    QW4_DPTR(const ushort) state_in;  // BF16 [3, C]
+    QW4_DPTR(ushort)       y;         // BF16 [rows, y_stride]
+    QW4_DPTR(ushort)       state_out; // BF16 [3, C]
+};
+
+// Per-slot descriptor for qw4_ple_conv_batch (device buffer, one per slot). Params: Qw4PleConvParams.
+// ring_out must not alias ring_in; ple_out is written only when write_ple != 0.
+struct Qw4PleConvBatchSlot {
+    QW4_DPTR(const ushort) gn;        // BF16 [rows, gn_stride]
+    QW4_DPTR(const ushort) ring_in;   // BF16 [9, C]
+    QW4_DPTR(const ushort) g;         // BF16 [rows, g_stride]
+    QW4_DPTR(ushort)       x;         // BF16 [rows, x_stride] in/out
+    QW4_DPTR(ushort)       ring_out;  // BF16 [9, C]
+    QW4_DPTR(ushort)       ple_out;   // BF16 [rows, ple_stride] (write_ple)
+};
+
+// Per-slot descriptor for qw4_kv_append_batch (device buffer, one per slot). Params: Qw4KvAppendParams
+// (pos0 unused: per slot). rows = 0 => params.rows (clamped to params.rows).
+struct Qw4KvAppendBatchSlot {
+    QW4_DPTR(const ushort) k;          // BF16 [rows, k_row_stride]
+    QW4_DPTR(const ushort) v;          // BF16 [rows, v_row_stride]
+    QW4_DPTR(const int)    page_table; // I32 page ids
+    qw4_u32                pos0;       // absolute position of the slot's row 0
+    qw4_u32                rows;       // 0 => params.rows
+};
+
 // PLE hash constants (device buffer, not inline params): multipliers, per-head primes and offsets.
 struct Qw4PleHashConsts {
     qw4_u64 mult[4];        // [0..2] used
@@ -630,10 +679,23 @@ static_assert(sizeof(Qw4AttnSlot) == 32, "Qw4AttnSlot layout");
 static_assert(sizeof(Qw4GdnBatchSlot) == 48, "Qw4GdnBatchSlot layout");
 static_assert(sizeof(Qw4HeadQuantParams) == 16, "Qw4HeadQuantParams layout");
 static_assert(sizeof(Qw4HeadScreenParams) == 32, "Qw4HeadScreenParams layout");
+static_assert(sizeof(Qw4HcUpMixParams) == 32, "Qw4HcUpMixParams layout");
+static_assert(sizeof(Qw4GdnConvBatchSlot) == 32, "Qw4GdnConvBatchSlot layout");
+static_assert(sizeof(Qw4PleConvBatchSlot) == 48, "Qw4PleConvBatchSlot layout");
+static_assert(sizeof(Qw4KvAppendBatchSlot) == 32, "Qw4KvAppendBatchSlot layout");
 #ifndef __METAL_VERSION__
 static_assert(offsetof(Qw4AttnSlot, t) == 24 && offsetof(Qw4AttnSlot, sparse) == 28, "Qw4AttnSlot offsets");
 static_assert(offsetof(Qw4GdnBatchSlot, state_out) == 32 && offsetof(Qw4GdnBatchSlot, out) == 40,
               "Qw4GdnBatchSlot offsets");
+static_assert(offsetof(Qw4GemvParams, hc_act) == 40, "Qw4GemvParams hc_act offset");
+static_assert(offsetof(Qw4GdnConvBatchSlot, y) == 16 && offsetof(Qw4GdnConvBatchSlot, state_out) == 24,
+              "Qw4GdnConvBatchSlot offsets");
+static_assert(offsetof(Qw4PleConvBatchSlot, x) == 24 && offsetof(Qw4PleConvBatchSlot, ring_out) == 32 &&
+                  offsetof(Qw4PleConvBatchSlot, ple_out) == 40,
+              "Qw4PleConvBatchSlot offsets");
+static_assert(offsetof(Qw4KvAppendBatchSlot, page_table) == 16 && offsetof(Qw4KvAppendBatchSlot, pos0) == 24 &&
+                  offsetof(Qw4KvAppendBatchSlot, rows) == 28,
+              "Qw4KvAppendBatchSlot offsets");
 #endif
 
 QW4_NS_END
@@ -778,6 +840,18 @@ static inline void qw4_rope_pair(float x1, float x2, float theta, thread ushort&
 static inline ushort qw4_hc_write_elem(ushort x_bits, float y, float inj) {
     const float t = qw4_rA(y * inj);
     return qw4_f2bf(qw4_bf2f(x_bits) + t);
+}
+
+// M4 GEMV `hc_act` epilogue on the BF16 GEMV output bits `yb` (line-for-line qw4_hc_lowrank_act):
+//   act 1 (hc_down): a   = rA(silu(rA(d / hc)))
+//   act 2 (hc_inj):  inj = 2 * rA(sigmoid(rA(raw / hc)))
+static inline ushort qw4_hc_act_bits(ushort yb, uint act, uint hc_count) {
+    const float hc = float(hc_count);
+    const float q = qw4_rA(precise::divide(qw4_bf2f(yb), hc));
+    if (act == 1u) {
+        return qw4_f2bf(qw4_silu(q));
+    }
+    return qw4_f2bf(2.0f * qw4_rA(qw4_sigmoid(q)));
 }
 
 // ---- Philox4x32-10 (Random123) ----------------------------------------------------------------------------
