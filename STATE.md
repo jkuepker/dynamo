@@ -60,6 +60,9 @@ Metal 4 NAX prefill (`1,492 tok/s` / `10.6x` vs M2 at 4K), roofline/Split-KV `B=
   - **`m4-kernels-opt` (`b165df2`):** 40-core small-`N` `4-SG` GEMV (`1.16x–1.71x`), `NR=2` `[512->2048]` (`1.090x`), fused `hc_read` (`qw4_hc_up_mix` + `hc_act`, `1.312x` at `R=1`, `1.077x–1.131x` at `R=4..16`), zero-spill FP8 MoE (`NR=1` at `R=1` `1.171x`; `ctz` tile-of-4 + 2D `qw4_moe_down_rf` at `R >= 5` `1.11x–1.556x`, `1.550x` at `B=16`), batched conv/KV-append (`1.702x–1.945x` at `B=16`), `DYNAMO_NO_QW4_M4_*` rollbacks, `test_qwen4_kernels` **426/426 PASS**.
   - **`m4-cache-proptest` (`c4a8f31` + `ee8c79d`):** Added `Test 12` in `tests/test_cache.cpp` (300 deterministic traces / 9,600 steps over 4–8 page pools mixing Inkling backoff + Qwen4 64-grid resumes, zero-leak `pages_used()` & COW invariance).
   - **Stage 4A Gate (`fleetq #16160`, `main` @ `6669066`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest` **13/13 PASS** (`131.97s`), `check_kernel_prefixes.sh` OK (`104` decls), `pytest tools/tests/` `110 passed, 1 skipped`.
+- **Milestone 4 Stage 4B (`3be4b49`, `fleetq #16173` gate PASS, `m4-reviewer-4b` SIGN-OFF):**
+  - **`m4-engine-speed` (`b4a02cb`):** Wired complete NAX prefill (`hc_read`, `encode_ple`, `encode_mtp` + `"M4NA"` `build_fp` salt), `HeadScreen` inside greedy MTP drafts, Commit+Next-Draft frame fusion (`cached_mtp_valid` skipping Frame 1 when `S/t0/k` match), batched `gdn_conv_batch` / `ple_conv_batch` / `kv_append_batch` in `decode_batch`, `DYNAMO_NO_M4_*` rollbacks, and randomized property Tests 20–24 (`1,831` checks in `test_qwen4_forward`, `2,295` drafts `0`-bit identical to unfused MTP, `99/99` batched slots `0`-bit exact vs `B=1`).
+  - **Stage 4B Gate (`fleetq #16173`, `main` @ `3be4b49`):** Release `-DDYNAMO_WERROR=ON` 0 warnings, `ctest` **13/13 PASS** (`140.41s`), `check_kernel_prefixes.sh` OK (`104` decls), `pytest tools/tests/` `110 passed, 1 skipped` (`4.54s`).
 
 ## Open Questions / M3 Remaining Items
 
