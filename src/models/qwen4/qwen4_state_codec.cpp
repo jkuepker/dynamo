@@ -138,21 +138,30 @@ uint64_t Qwen4StateCodec::snapshot_bytes(const SequenceKVState&, uint32_t prompt
     return layout_for(prompt_len).total;
 }
 
-Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t n_tokens) const {
+Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t first_token, uint32_t n_tokens,
+                                                 std::vector<int32_t>* written) const {
+    if (written != nullptr) written->clear();
     if (mgr_ == nullptr || slot.family == nullptr) return cerr("mirror: codec not bound");
     const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
     const uint32_t pt = page_tokens();
     const uint64_t gpp = pt / QW4_QSA_RATIO;            // groups per page
     const uint64_t page_key_bytes = gpp * kKeyRowBytes;
-    const uint32_t full_pages = std::min<uint32_t>(n_tokens / pt, static_cast<uint32_t>(slot.full_page_ids.size()));
+    const uint32_t first_page = first_token / pt;       // pages below are shared radix pages: never written
+    const uint32_t end_page = std::min<uint32_t>(n_tokens / pt, static_cast<uint32_t>(slot.full_page_ids.size()));
+    if (first_page >= end_page) return Status::Ok();
+    for (uint32_t i = first_page; i < end_page; ++i) {
+        const int32_t pid = slot.full_page_ids[i];
+        if (pid < 0) return cerr("mirror: bad page id");
+        if (written != nullptr) written->push_back(pid);
+    }
     for (uint32_t f = 0; f < cfg_.num_full(); ++f) {
         const FullLayerKVViews v = get_full_layer_kv_views(*mgr_, slot, f);
         if (v.index_keys.host_ptr == nullptr) return cerr("mirror: pool index plane not host visible");
         const auto* src = static_cast<const uint8_t*>(st->qsa_keys[f].host_ptr);
         auto* dst = static_cast<uint8_t*>(v.index_keys.host_ptr);
-        for (uint32_t i = 0; i < full_pages; ++i) {
+        for (uint32_t i = first_page; i < end_page; ++i) {
             const int32_t pid = slot.full_page_ids[i];
-            if (pid < 0 || uint64_t(pid + 1) * page_key_bytes > v.index_keys.size) return cerr("mirror: bad page id");
+            if (uint64_t(pid + 1) * page_key_bytes > v.index_keys.size) return cerr("mirror: bad page id");
             std::memcpy(dst + uint64_t(pid) * page_key_bytes, src + uint64_t(i) * page_key_bytes, page_key_bytes);
         }
     }

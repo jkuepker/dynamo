@@ -8,7 +8,11 @@
 
 #include "format/bundle_mmap.hpp"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -171,8 +175,7 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
         QW4W_TRY(device.wrap_mmap_readonly(const_cast<uint8_t*>(wbase + isl.lo), isl.hi - isl.lo, &buf));
         I.spans.push_back(buf);
         I.span_start.push_back(isl.lo);
-        I.wired_bytes += isl.hi - isl.lo;
-        I.track(buf);
+        I.track(buf); // wired_bytes counts only what is actually added to residency shards (section 4)
     }
     auto find_span = [&](uint64_t off, uint64_t len, BufferView* v) -> bool {
         auto it = std::upper_bound(I.span_start.begin(), I.span_start.end(), off);
@@ -206,6 +209,12 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
     const uint64_t off_sg = off_down + align_up(E * eg, kPage), off_su = off_sg + align_up(E * es, kPage);
     const uint64_t off_sd = off_su + align_up(E * es, kPage), expert_bytes = off_sd + align_up(E * es, kPage);
 
+    // Source byte ranges (relative to the wired slab) of every restacked expert tensor: dropped from the page cache
+    // once copied (the restacked buffers are the only copy the kernels read).
+    std::vector<Range> expert_src;
+    auto tensor_off = [&](const void* p) -> uint64_t {
+        return static_cast<uint64_t>(static_cast<const uint8_t*>(p) - wbase);
+    };
     w->layers.resize(c.num_layers);
     for (uint32_t l = 0; l < c.num_layers; ++l) {
         LayerWeights& L = w->layers[l];
@@ -260,7 +269,8 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
                 const std::string nm = names::expert(l, static_cast<uint32_t>(e), pd.name);
                 const TensorEntry* te = I.bundle->find_tensor(nm);
                 if (te == nullptr) return werr("missing expert tensor " + nm);
-                if (te->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Block128) ||
+                if (te->desc.dtype != static_cast<uint16_t>(DType::FP8_E4M3) ||
+                    te->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Block128) ||
                     te->desc.group_size != 128 || te->desc.shape[0] != pd.n || te->desc.shape[1] != pd.k ||
                     te->desc.byte_length != pd.n * pd.k || te->desc.aux_bytes != es || te->aux.host_ptr == nullptr ||
                     te->data.host_ptr == nullptr) {
@@ -269,6 +279,9 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
                 }
                 std::memcpy(dst + pd.woff + e * eg, te->data.host_ptr, eg);
                 std::memcpy(dst + pd.soff + e * es, te->aux.host_ptr, es);
+                const uint64_t wo = tensor_off(te->data.host_ptr), so = tensor_off(te->aux.host_ptr);
+                expert_src.push_back({wo, wo + eg});
+                expert_src.push_back({so, so + es});
             }
         }
         MoeExpertWeights& ew = L.moe.experts;
@@ -283,6 +296,33 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
         ew.d_ff      = c.moe_inter;
         I.experts.push_back(eb);
         I.track(eb);
+    }
+
+    // ---- 2b. drop the copied expert source pages from the page cache ---------------------------------------------
+    // Only whole pages strictly inside an expert tensor (data or scale aux) and outside every wrapped dense island
+    // are advised: pages shared with a neighbouring dense tensor or covered by a wired span are never touched. The
+    // mapping is read-only and file-backed, so the advice is purely a residency hint (contents are unchanged).
+    {
+        const long sys_pg = sysconf(_SC_PAGESIZE);
+        const uint64_t pg = sys_pg > 0 ? static_cast<uint64_t>(sys_pg) : kPage;
+        const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(wbase));
+        auto advise = [](uint64_t lo, uint64_t hi) {
+            if (hi > lo) (void)posix_madvise(reinterpret_cast<void*>(static_cast<uintptr_t>(lo)), hi - lo, POSIX_MADV_DONTNEED);
+        };
+        for (const Range& r : expert_src) {
+            const uint64_t lo = align_up(base + r.lo, pg), hi = align_down(base + r.hi, pg);
+            if (hi <= lo) continue;
+            uint64_t cur = lo;
+            for (const Range& isl : islands) { // sorted, disjoint
+                const uint64_t ilo = align_down(base + isl.lo, pg), ihi = align_up(base + isl.hi, pg);
+                if (ihi <= cur) continue;
+                if (ilo >= hi) break;
+                if (ilo > cur) advise(cur, ilo);
+                cur = std::max(cur, ihi);
+                if (cur >= hi) break;
+            }
+            if (cur < hi) advise(cur, hi);
+        }
     }
 
     // ---- 3. PLE ---------------------------------------------------------------------------------------------------
@@ -300,8 +340,9 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
         const TensorEntry* t = I.bundle->find_tensor(pp + names::kPleTable);
         if (t == nullptr) return werr("missing PLE table " + pp + names::kPleTable);
         if (!t->unwired || (t->desc.tensor_flags & kTensorUnwired) == 0) return werr("PLE table must live in the unwired slab");
-        if (t->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Embedding) || t->desc.aux_bytes != 0) {
-            return werr("PLE table must be FP8_Embedding without aux");
+        if (t->desc.dtype != static_cast<uint16_t>(DType::FP8_E4M3) ||
+            t->desc.quant_kind != static_cast<uint16_t>(QuantKind::FP8_Embedding) || t->desc.aux_bytes != 0) {
+            return werr("PLE table must be F8_E4M3 FP8_Embedding without aux");
         }
         if (t->desc.shape[0] != c.ple.padded_rows || t->desc.shape[1] != c.ple.head_dim ||
             t->desc.byte_length != c.ple.padded_rows * c.ple.head_dim) {
@@ -351,6 +392,7 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
         uint32_t shard = 0;
         for (const MetalBuffer& b : I.spans) {
             QW4W_TRY(device.add_to_residency_shard(shard, b));
+            I.wired_bytes += b.size;
             shard = (shard + 1u) % kWeightShardCount;
         }
         for (const MetalBuffer& b : I.experts) {

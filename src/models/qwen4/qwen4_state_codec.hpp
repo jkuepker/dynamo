@@ -70,8 +70,16 @@ public:
     Status   restore(SequenceKVState& slot, MetalCommandStream& stream, const RecurrentStateSnapshot& snap,
                      uint32_t resume_len) override;
 
-    // Copy the QSA keys of every FULL page of [0, n_tokens) into the pool's index plane (before radix insertion).
-    Status mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t n_tokens) const;
+    // Copy the QSA keys of the FULL pages [first_token / pt, n_tokens / pt) into the pool's index plane (before
+    // radix insertion). `first_token` is the resume cursor of this sequence: every full page below
+    // first_token / pt was restored from the radix tree and is SHARED (pinned, readable concurrently by the SSD
+    // writers and other slots' restores), so it is never written. The page holding first_token (when it is not
+    // page-aligned) is exclusively owned: the engine's lookup re-queries with a truncated prompt whenever that page
+    // could have been restored from the radix tree (ensure_capacity does not copy-on-write a radix page held by a
+    // single slot), so it is always freshly allocated.
+    // `written` (optional) receives the physical page ids written.
+    Status mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t first_token, uint32_t n_tokens,
+                                   std::vector<int32_t>* written = nullptr) const;
 
 private:
     struct Layout {

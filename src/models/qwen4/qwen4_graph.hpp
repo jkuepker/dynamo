@@ -52,15 +52,43 @@ struct DebugForwardResult {
     std::vector<uint32_t> ple_rows;          // [rows, ple heads] CPU n-gram row ids (collect_layers)
     std::vector<uint16_t> ple_e;             // [rows, ple embed_dim] BF16 dequantized staging (collect_layers)
     std::vector<uint16_t> ple_x;             // [rows, hc * D] BF16 stream right after the PLE block (collect_layers)
+    std::vector<int32_t>  shared_page_ids;   // radix-shared full pages restored by the lookup ([0, cached / pt))
+    std::vector<int32_t>  mirrored_page_ids; // pool pages whose QSA index plane this prompt wrote at capture
+    std::vector<int32_t>  resume_page_ids;   // every slot page right after the lookup (incl. the resume page)
+    uint32_t              lookup_requeries = 0; // lookups repeated to get an exclusive (non-radix) resume page
     std::vector<int32_t>  gen_tokens;        // first token = argmax of the last prompt row, then greedy steps
     std::vector<float>    gen_logits;        // [greedy_tokens, V] logits of each decode step
 };
+
+// CPU sampling-filter scratch: sized to the vocabulary once per engine (no per-step heap allocation).
+struct SamplingFilterScratch {
+    std::vector<int32_t> order; // [V] token ids, filtered prefix sorted by (logit desc, id asc)
+    std::vector<double>  prob;  // [V] temperature-scaled unnormalised probabilities of the sorted prefix
+};
+
+// Total order used for every logit ranking: numbers by value descending, ties -> lower id, NaN after every number
+// (NaN vs NaN -> lower id). A strict weak ordering even with NaN logits.
+inline bool logit_ranks_before(const float* l, int32_t a, int32_t b) noexcept {
+    const float x = l[a], y = l[b];
+    const bool xn = x != x, yn = y != y;
+    if (xn != yn) return yn;
+    if (!xn && x != y) return x > y;
+    return a < b;
+}
+
+// T > 0 sampling filter (contract §9.6 / roadmap §9.10 order): top-k -> top-p -> min-p, on the temperature-scaled
+// distribution. top-p accumulates the top-k-renormalised probabilities in rank order and keeps the smallest prefix
+// reaching top_p (0 < top_p < 1, else disabled); min-p keeps p_i >= min_p * p_max (the ratio is invariant under the
+// top-k / top-p renormalisation and p_max always survives). NaN logits are never kept. Excluded logits are set to
+// -inf in place; returns the number kept (>= 1; if every logit is NaN, only id 0 is kept, at logit 0).
+uint32_t filter_sampling_logits(float* logits, uint32_t V, const SamplingParams& sp, SamplingFilterScratch* scratch);
 
 struct EngineMemoryReport {
     uint64_t slot_wired_bytes    = 0; // one Qwen4SlotState (wired part)
     uint64_t scratch_bytes       = 0;
     uint32_t pass_rows           = 0;
     uint32_t slots               = 0;
+    uint32_t page_tokens         = 0; // KV page tokens (radix sharing granularity)
 };
 
 class Qwen4Engine final : public Engine {
@@ -88,6 +116,8 @@ public:
     uint64_t           unwired_ple_bytes_in_residency_sets() const;
     const Qwen4Config& config() const noexcept;
     EngineMemoryReport memory_report() const noexcept;
+    // Fault injection: the next slot acquisition (serving admit or debug hook) fails with Busy.
+    void               debug_fail_next_acquire() noexcept;
 
     struct Impl;
 

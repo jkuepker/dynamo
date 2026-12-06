@@ -47,8 +47,12 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <atomic>
+#include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace dynamo::qwen4 {
@@ -372,6 +376,23 @@ void test_config(MetalDevice& dev, const fs::path& tiny_bundle) {
     bad.json_meta.insert(bad.json_meta.size() - 1, R"(,"ple":{"multipliers":[1,2,3]})");
     Qwen4Config c2;
     CHECK(!parse_qwen4_config(bad, &c2).ok());
+    // ngram_vocab_size_base == 0 is rejected cleanly (no unsigned underflow into the prime search).
+    {
+        BundleInfo zb = bi;
+        const std::string key = R"("ngram_vocab_size_base":10000000)";
+        const size_t at = zb.json_meta.find(key);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) zb.json_meta.replace(at, key.size(), R"("ngram_vocab_size_base":0)");
+        Qwen4Config c3;
+        const Status zs = parse_qwen4_config(zb, &c3);
+        std::printf("  [config] ngram_vocab_size_base=0 -> %s\n", zs.ok() ? "accepted (BUG)" : zs.message.c_str());
+        CHECK(!zs.ok() && zs.message.find("ngram_vocab_size_base") != std::string::npos);
+        PleGeometry g0 = c3.ple;
+        g0.vocab_base = 0;
+        g0.ngram_size = 3;
+        g0.num_heads = QW4_PLE_HEADS;
+        CHECK(!compute_ple_hash(&g0, 248320).ok());
+    }
 
     BundleInfo tiny;
     CHECK_OK(peek_bundle_info(tiny_bundle.string(), &tiny));
@@ -1185,6 +1206,299 @@ void test_backend(const fs::path& fx) {
     CHECK(!eng->is_ready());
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// 7. --no-ring-snapshots: the prefix cache must never resume a Qwen4 sequence without its codec snapshot
+// ---------------------------------------------------------------------------------------------------------
+void test_no_ring_snapshots(const fs::path& fx) {
+    std::printf("[TEST] 7. --no-ring-snapshots (prefix cache on, ring snapshots off): never resume, 0-bit vs cold\n");
+    EngineConfig cfg = make_cfg(fx / "tiny.dynamo", 64, true);
+    cfg.enable_ring_snapshots = false;
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(cfg, &e));
+    if (!e) return;
+    const Qwen4Config& c = e->config();
+    const uint32_t pt = e->memory_report().page_tokens;
+    const auto p1 = make_ids(320, 41, c.eos_id, {90, 270}); // crosses the first KV page boundary
+    auto p2 = p1;
+    const auto sfx = make_ids(70, 42, c.eos_id, {});
+    p2.insert(p2.end(), sfx.begin(), sfx.end());
+    DebugForwardOptions cold;
+    cold.all_logits = true;
+    cold.greedy_tokens = 6;
+    DebugForwardOptions warm = cold;
+    warm.use_prefix_cache = true;
+    DebugForwardResult rc, r1, r2, r3;
+    CHECK_OK(e->debug_forward(p2, cold, &rc));
+    CHECK_OK(e->debug_forward(p1, warm, &r1)); // would capture + insert at 320 with snapshots on
+    CHECK_OK(e->debug_forward(p2, warm, &r2)); // extended prompt
+    CHECK_OK(e->debug_forward(p2, warm, &r3)); // repeated prompt
+    const ResumeOutcome o2 = compare_runs(rc, r2, c.vocab, 0), o3 = compare_runs(rc, r3, c.vocab, 0);
+    std::printf("  [no-ring pt=%u] P1=320 then P2=390 x2: cached=%u/%u/%u mirrored pages=%zu bit diff vs cold "
+                "prompt=%zu/%zu decode=%zu/%zu tokens=%zu/%zu\n", pt, r1.cached_tokens, r2.cached_tokens,
+                r3.cached_tokens, r1.mirrored_page_ids.size(), o2.prompt_bits, o3.prompt_bits, o2.gen_bits,
+                o3.gen_bits, o2.token_mismatch, o3.token_mismatch);
+    CHECK(pt > 0 && pt < 320);
+    CHECK(r1.cached_tokens == 0 && r2.cached_tokens == 0 && r3.cached_tokens == 0);
+    CHECK(r1.mirrored_page_ids.empty() && r2.mirrored_page_ids.empty());
+    CHECK(o2.prompt_bits == 0 && o2.gen_bits == 0 && o2.token_mismatch == 0);
+    CHECK(o3.prompt_bits == 0 && o3.gen_bits == 0 && o3.token_mismatch == 0);
+    CHECK(rc.logits.size() == size_t(p2.size()) * c.vocab);
+
+    // Serving path (admit -> lookup -> prefill): same prompt twice, greedy == the cold debug path, never cached.
+    CHECK_OK(e->start());
+    for (uint64_t id = 1; id <= 2; ++id) {
+        Collector col;
+        GenerationRequest req;
+        req.request_id = id;
+        req.prompt_tokens = p2;
+        req.sampling.temperature = 0.0f;
+        req.sampling.max_tokens = 7;
+        req.sampling.ignore_eos = true;
+        CHECK_OK(e->submit(req, col.cb()));
+        CHECK(col.wait());
+        std::printf("  [no-ring submit #%llu] cached=%u tokens match cold debug: %s\n",
+                    static_cast<unsigned long long>(id), col.metrics.cached_tokens, col.toks == rc.gen_tokens ? "yes" : "NO");
+        CHECK(col.fr == FinishReason::Length && col.metrics.cached_tokens == 0 && col.toks == rc.gen_tokens);
+    }
+    const PrometheusSnapshot m = e->metrics_snapshot();
+    CHECK(m.prefix_cache_hits_total == 0);
+    e->stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 8. resumed-prefix capture: the QSA index-plane mirror writes only pages >= start / pt (never shared pages)
+// ---------------------------------------------------------------------------------------------------------
+bool disjoint(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    for (int32_t x : a) {
+        if (std::find(b.begin(), b.end(), x) != b.end()) return false;
+    }
+    return true;
+}
+
+void test_mirror_bounds(const fs::path& fx) {
+    std::printf("[TEST] 8. resumed capture: QSA index-plane mirror only writes owned pages [start/pt, cap/pt)\n");
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny.dynamo", 64, true), &e));
+    if (!e) return;
+    const Qwen4Config& c = e->config();
+    const uint32_t pt = e->memory_report().page_tokens;
+    CHECK(pt == 256);
+    if (pt != 256) return;
+    const auto p1 = make_ids(320, 51, c.eos_id, {33, 300});
+    auto p2 = p1;
+    const auto s2 = make_ids(256, 52, c.eos_id, {400 - 320});
+    p2.insert(p2.end(), s2.begin(), s2.end()); // 576
+    auto p3 = p2;
+    const auto s3 = make_ids(71, 53, c.eos_id, {});
+    p3.insert(p3.end(), s3.begin(), s3.end()); // 647
+
+    DebugForwardOptions cap;
+    cap.use_prefix_cache = true;
+    DebugForwardOptions cold;
+    cold.all_logits = true;
+    cold.greedy_tokens = 5;
+    DebugForwardOptions warm = cold;
+    warm.use_prefix_cache = true;
+
+    DebugForwardResult r1, rc2, rw2, rc3, rw3;
+    CHECK_OK(e->debug_forward(p1, cap, &r1));  // cold: capture at 320, mirrors page 0
+    CHECK_OK(e->debug_forward(p2, cold, &rc2));
+    CHECK_OK(e->debug_forward(p2, warm, &rw2)); // resume at 320 (page 0 shared), capture at 576 mirrors page 1 only
+    CHECK_OK(e->debug_forward(p3, cold, &rc3));
+    CHECK_OK(e->debug_forward(p3, warm, &rw3)); // resume at 576 from pages {0, 1} incl. the mirrored page 1
+    const ResumeOutcome o2 = compare_runs(rc2, rw2, c.vocab, 320), o3 = compare_runs(rc3, rw3, c.vocab, 576);
+    auto ids = [](const std::vector<int32_t>& v) {
+        std::string s;
+        for (int32_t x : v) s += (s.empty() ? "" : ",") + std::to_string(x);
+        return "[" + s + "]";
+    };
+    std::printf("  [P1=320] cached=%u mirrored=%s\n", r1.cached_tokens, ids(r1.mirrored_page_ids).c_str());
+    std::printf("  [P2=576 resume] cached=%u shared=%s mirrored=%s bit diff prompt=%zu decode=%zu tokens=%zu\n",
+                rw2.cached_tokens, ids(rw2.shared_page_ids).c_str(), ids(rw2.mirrored_page_ids).c_str(), o2.prompt_bits,
+                o2.gen_bits, o2.token_mismatch);
+    std::printf("  [P3=647 resume] cached=%u shared=%s mirrored=%s bit diff prompt=%zu decode=%zu tokens=%zu\n",
+                rw3.cached_tokens, ids(rw3.shared_page_ids).c_str(), ids(rw3.mirrored_page_ids).c_str(), o3.prompt_bits,
+                o3.gen_bits, o3.token_mismatch);
+    CHECK(r1.cached_tokens == 0 && r1.mirrored_page_ids.size() == 1);
+    // Resume at 320: page 0 is the shared radix page captured by P1; only page 1 (completed here) is mirrored.
+    CHECK(rw2.cached_tokens == 320 && rw2.shared_page_ids.size() == 1 && rw2.mirrored_page_ids.size() == 1);
+    CHECK(rw2.shared_page_ids == r1.mirrored_page_ids);
+    CHECK(disjoint(rw2.mirrored_page_ids, rw2.shared_page_ids));
+    CHECK(o2.prompt_bits == 0 && o2.gen_bits == 0 && o2.token_mismatch == 0);
+    // Resume at 576 from pages {0, 1}: page 1's QSA keys come from the mirrored index plane; nothing new to mirror.
+    CHECK(rw3.cached_tokens == 576 && rw3.shared_page_ids.size() == 2 && rw3.mirrored_page_ids.empty());
+    CHECK(rw3.shared_page_ids.size() == 2 && rw3.shared_page_ids[0] == rw2.shared_page_ids[0] &&
+          rw3.shared_page_ids[1] == rw2.mirrored_page_ids[0]);
+    CHECK(o3.prompt_bits == 0 && o3.gen_bits == 0 && o3.token_mismatch == 0);
+
+    // Branching chat: the resume page itself is a radix page. Pa (576) puts pages {0, 1} in the radix; P1 = Pa[:320]
+    // adds a snapshot at 320; P2 = Pa[:540] + divergent tokens matches pages {0, 1} but only the 320 snapshot, so
+    // the cursor (320) sits inside radix page 1. ensure_capacity does not COW a radix page held by one slot, so the
+    // engine must re-query (truncated) and resume onto a fresh page 1 — never writing Pa's shared page 1.
+    std::unique_ptr<Qwen4Engine> b;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny.dynamo", 64, true), &b));
+    if (!b) return;
+    const auto pa = make_ids(576, 71, c.eos_id, {100, 450});
+    const std::vector<int32_t> q1(pa.begin(), pa.begin() + 320);
+    std::vector<int32_t> q2(pa.begin(), pa.begin() + 540);
+    const auto qs = make_ids(60, 72, c.eos_id, {});
+    q2.insert(q2.end(), qs.begin(), qs.end()); // 600
+    DebugForwardResult ra, rq1, rqc, rqw;
+    CHECK_OK(b->debug_forward(pa, cap, &ra));  // pages {0, 1} -> radix, snapshot 576
+    CHECK_OK(b->debug_forward(q1, cap, &rq1)); // snapshot 320
+    CHECK_OK(b->debug_forward(q2, cold, &rqc));
+    CHECK_OK(b->debug_forward(q2, warm, &rqw));
+    const ResumeOutcome ob = compare_runs(rqc, rqw, c.vocab, 320);
+    std::printf("  [branch] Pa=576 mirrored=%s; P2=600 cached=%u requeries=%u resume pages=%s shared=%s mirrored=%s "
+                "bit diff prompt=%zu decode=%zu tokens=%zu\n", ids(ra.mirrored_page_ids).c_str(), rqw.cached_tokens,
+                rqw.lookup_requeries, ids(rqw.resume_page_ids).c_str(), ids(rqw.shared_page_ids).c_str(),
+                ids(rqw.mirrored_page_ids).c_str(), ob.prompt_bits, ob.gen_bits, ob.token_mismatch);
+    CHECK(ra.cached_tokens == 0 && ra.mirrored_page_ids.size() == 2);
+    CHECK(rqw.cached_tokens == 320 && rqw.lookup_requeries == 1);
+    CHECK(rqw.resume_page_ids.size() >= 2 && ra.mirrored_page_ids.size() == 2 &&
+          rqw.resume_page_ids[1] != ra.mirrored_page_ids[1]); // resume page is not Pa's radix page 1
+    CHECK(rqw.mirrored_page_ids.size() == 1 && disjoint(rqw.mirrored_page_ids, ra.mirrored_page_ids) &&
+          disjoint(rqw.mirrored_page_ids, rqw.shared_page_ids));
+    CHECK(ob.prompt_bits == 0 && ob.gen_bits == 0 && ob.token_mismatch == 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 9. sampling filter order + NaN safety, /slots status on pre-acquire failure
+// ---------------------------------------------------------------------------------------------------------
+std::vector<int32_t> kept_ids(const std::vector<float>& l) {
+    std::vector<int32_t> k;
+    for (size_t i = 0; i < l.size(); ++i) {
+        if (!std::isinf(l[i]) && !std::isnan(l[i])) k.push_back(static_cast<int32_t>(i));
+    }
+    return k;
+}
+
+void test_sampling_and_slots(const fs::path& fx) {
+    std::printf("[TEST] 9. sampling filter top-k -> top-p -> min-p, NaN-safe ranking, /slots on pre-acquire failure\n");
+    SamplingFilterScratch scr;
+    const float lg[4] = {std::log(0.5f), std::log(0.2f), std::log(0.2f), std::log(0.1f)};
+    auto run = [&](int32_t top_k, float top_p, float min_p) {
+        std::vector<float> l(lg, lg + 4);
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_k = top_k;
+        sp.top_p = top_p;
+        sp.min_p = min_p;
+        const uint32_t n = filter_sampling_logits(l.data(), 4, sp, &scr);
+        const auto k = kept_ids(l);
+        CHECK(n == k.size());
+        return k;
+    };
+    // top-p 0.75 first keeps {0.5, 0.2, 0.2}; min-p 0.3 (thr 0.15) then keeps all three. The old min-p -> top-p
+    // order renormalised to (0.556, 0.222, 0.222) and stopped at two.
+    const auto a = run(0, 0.75f, 0.3f);
+    CHECK((a == std::vector<int32_t>{0, 1, 2}));
+    CHECK((run(2, 1.0f, 0.0f) == std::vector<int32_t>{0, 1}));    // top-k tie (ids 1, 2) -> lower id
+    CHECK((run(0, 1.0f, 0.3f) == std::vector<int32_t>{0, 1, 2})); // min-p: 0.1 / 0.5 < 0.3
+    CHECK((run(3, 0.6f, 0.5f) == std::vector<int32_t>{0}));       // k3 -> p {0,1} -> min-p 0.4 < 0.5
+    CHECK((run(0, 0.0f, 0.0f) == std::vector<int32_t>{0, 1, 2, 3})); // top_p <= 0 => disabled
+    std::printf("  [filter] top_p=0.75 min_p=0.3 keeps %zu tokens (contract order; legacy order kept 2)\n", a.size());
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    {
+        std::vector<float> l = {qnan, 1.0f, 3.0f, qnan, 3.0f, 2.0f};
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_k = 2;
+        const uint32_t n = filter_sampling_logits(l.data(), 6, sp, &scr);
+        CHECK(n == 2 && (kept_ids(l) == std::vector<int32_t>{2, 4}));
+        bool no_nan = true;
+        for (float x : l) no_nan = no_nan && !std::isnan(x);
+        CHECK(no_nan);
+    }
+    {
+        std::vector<float> l = {2.0f, qnan, 1.0f, qnan, 0.5f};
+        SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.top_p = 0.99f;
+        sp.min_p = 0.01f;
+        const uint32_t n = filter_sampling_logits(l.data(), 5, sp, &scr);
+        bool no_nan = true;
+        for (float x : l) no_nan = no_nan && !std::isnan(x);
+        CHECK(no_nan && n >= 1 && n <= 3 && std::isinf(l[1]) && std::isinf(l[3]) && !std::isinf(l[0]));
+    }
+    {
+        std::vector<float> l(5, qnan);
+        SamplingParams sp;
+        sp.temperature = 1.0f;
+        sp.top_k = 3;
+        CHECK(filter_sampling_logits(l.data(), 5, sp, &scr) == 1 && (kept_ids(l) == std::vector<int32_t>{0}));
+    }
+    {
+        // logit_ranks_before is a strict weak ordering with NaNs: numbers desc, ties -> lower id, NaNs last by id.
+        std::vector<float> l = {1.0f, qnan, 5.0f, 1.0f, qnan, -2.0f, 5.0f};
+        std::vector<int32_t> o = {0, 1, 2, 3, 4, 5, 6};
+        std::sort(o.begin(), o.end(), [&](int32_t x, int32_t y) { return logit_ranks_before(l.data(), x, y); });
+        CHECK((o == std::vector<int32_t>{2, 6, 0, 3, 5, 1, 4}));
+        bool irreflexive = true;
+        for (int32_t i = 0; i < 7; ++i) irreflexive = irreflexive && !logit_ranks_before(l.data(), i, i);
+        CHECK(irreflexive);
+    }
+
+    // /slots: a request that fails before holding a slot must not clobber the live request's status.
+    EngineConfig cfg = make_cfg(fx / "tiny.dynamo", 64, false);
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(cfg, &e));
+    if (!e) return;
+    CHECK_OK(e->start());
+    const auto prompt = make_ids(24, 61, e->config().eos_id, {});
+    Collector la;
+    GenerationRequest ra;
+    ra.request_id = 10;
+    ra.prompt_tokens = prompt;
+    ra.sampling.temperature = 0.0f;
+    ra.sampling.max_tokens = 900;
+    ra.sampling.ignore_eos = true;
+    ra.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    CHECK_OK(e->submit(ra, la.cb()));
+    for (int i = 0; i < 2000; ++i) { // wait until A is admitted and decoding
+        {
+            std::lock_guard<std::mutex> lk(la.m);
+            if (!la.toks.empty() || la.done) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    e->debug_fail_next_acquire();
+    std::atomic<int> busy_in_cb{-1};
+    Collector lb;
+    GenerationRequest rb;
+    rb.request_id = 11;
+    rb.prompt_tokens = prompt;
+    rb.sampling.temperature = 0.0f;
+    rb.sampling.max_tokens = 2;
+    auto inner = lb.cb();
+    Qwen4Engine* eng = e.get();
+    CHECK_OK(e->submit(rb, [&, inner](const TokenStreamEvent& ev) {
+        if (ev.finish_reason != FinishReason::None) {
+            int busy = 0; // observed on the worker thread right after B's finish(): A cannot emit in between
+            for (const auto& s : eng->slots_status()) busy += s.is_processing ? 1 : 0;
+            busy_in_cb.store(busy);
+        }
+        inner(ev);
+    }));
+    CHECK(lb.wait());
+    const bool a_running = [&] {
+        std::lock_guard<std::mutex> lk(la.m);
+        return !la.done;
+    }();
+    std::printf("  [slots] injected acquire failure: B finish=%d err='%s'; busy slots seen in B's callback=%d (A "
+                "running: %s)\n", int(lb.fr), lb.err.c_str(), busy_in_cb.load(), a_running ? "yes" : "no");
+    CHECK(lb.fr == FinishReason::Error && lb.err.find("injected") != std::string::npos);
+    CHECK(a_running && busy_in_cb.load() == 1);
+    ra.cancel_flag->store(true);
+    CHECK(la.wait());
+    CHECK(la.fr == FinishReason::Cancelled);
+    bool idle = true;
+    for (const auto& s : e->slots_status()) idle = idle && !s.is_processing;
+    CHECK(idle);
+    e->stop();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1237,6 +1551,9 @@ int main(int argc, char** argv) {
     test_ssd(scratch);
     test_residency(scratch);
     test_backend(scratch);
+    test_no_ring_snapshots(scratch);
+    test_mirror_bounds(scratch);
+    test_sampling_and_slots(scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
     return g_fail ? 1 : 0;

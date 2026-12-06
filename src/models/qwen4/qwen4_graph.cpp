@@ -74,14 +74,19 @@ struct PassReq {
     bool             collect = false;
 };
 
-// Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k).
+// Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k). NaN logits are
+// excluded from the normaliser and rank after every number (logit_ranks_before).
 std::vector<LogprobEntry> logprob_row(const float* l, uint32_t V, uint32_t top_k, int32_t actual) {
     double mx = -std::numeric_limits<double>::infinity();
-    for (uint32_t i = 0; i < V; ++i) mx = std::max(mx, double(l[i]));
+    for (uint32_t i = 0; i < V; ++i) {
+        if (!std::isnan(l[i])) mx = std::max(mx, double(l[i]));
+    }
     double se = 0.0;
-    for (uint32_t i = 0; i < V; ++i) se += std::exp(double(l[i]) - mx);
+    for (uint32_t i = 0; i < V; ++i) {
+        if (!std::isnan(l[i])) se += std::exp(double(l[i]) - mx);
+    }
     const double lse = mx + std::log(se);
-    auto better = [&](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); };
+    auto better = [&](int32_t a, int32_t b) { return logit_ranks_before(l, a, b); };
     const uint32_t k = std::min(top_k, V);
     std::vector<int32_t> idx(V);
     for (uint32_t i = 0; i < V; ++i) idx[i] = static_cast<int32_t>(i);
@@ -104,6 +109,71 @@ std::vector<LogprobEntry> logprob_row(const float* l, uint32_t V, uint32_t top_k
 }
 
 } // namespace
+
+uint32_t filter_sampling_logits(float* l, uint32_t V, const SamplingParams& sp, SamplingFilterScratch* s) {
+    if (l == nullptr || V == 0 || s == nullptr) return 0;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < V; ++i) {
+        if (std::isnan(l[i])) {
+            l[i] = ninf; // never kept (and never fed to the GPU sampler)
+        } else {
+            ++valid;
+        }
+    }
+    if (valid == 0) {
+        l[0] = 0.0f;
+        return 1;
+    }
+    const bool greedy    = !(sp.temperature > 0.0f);
+    const bool use_top_p = sp.top_p > 0.0f && sp.top_p < 1.0f;
+    const bool use_min_p = sp.min_p > 0.0f;
+    uint32_t keep = V;
+    if (sp.top_k > 0) keep = std::min<uint32_t>(keep, static_cast<uint32_t>(sp.top_k));
+    if (greedy) keep = 1;
+    if (keep == V && !use_top_p && !use_min_p) return valid;
+
+    // Grow-only (sized to V at engine init, so the decode path never allocates).
+    if (s->order.size() < V) s->order.resize(V);
+    if (s->prob.size() < V) s->prob.resize(V);
+    int32_t* order = s->order.data();
+    double*  pr    = s->prob.data();
+    for (uint32_t i = 0; i < V; ++i) order[i] = static_cast<int32_t>(i);
+    auto before = [l](int32_t a, int32_t b) { return logit_ranks_before(l, a, b); };
+    if (keep < V) {
+        std::partial_sort(order, order + keep, order + V, before); // top-k: only the kept prefix is ordered
+    } else {
+        std::sort(order, order + V, before);
+    }
+
+    // Temperature-scaled probabilities of the top-k prefix (unnormalised; pr[0] = 1).
+    const double inv_t = greedy ? 1.0 : 1.0 / double(sp.temperature);
+    const double mx = double(l[order[0]]) * inv_t;
+    if (greedy || !std::isfinite(mx)) keep = 1; // +-inf top logit: the distribution degenerates to the top token
+    double sum = 0.0;
+    for (uint32_t i = 0; i < keep; ++i) {
+        pr[i] = std::exp(double(l[order[i]]) * inv_t - mx);
+        sum += pr[i];
+    }
+    if (use_top_p) { // 2. top-p over the top-k-renormalised distribution
+        double cum = 0.0;
+        uint32_t k = 0;
+        while (k < keep) {
+            cum += pr[k] / sum;
+            ++k;
+            if (cum >= double(sp.top_p)) break;
+        }
+        keep = std::max<uint32_t>(1u, k);
+    }
+    if (use_min_p) { // 3. min-p relative to the most probable token
+        const double thr = double(sp.min_p) * pr[0];
+        uint32_t k = 0;
+        while (k < keep && pr[k] >= thr) ++k;
+        keep = std::max<uint32_t>(1u, k);
+    }
+    for (uint32_t i = keep; i < V; ++i) l[order[i]] = ninf;
+    return keep;
+}
 
 // =============================================================================================================
 // Impl
@@ -146,6 +216,7 @@ struct Qwen4Engine::Impl {
     uint32_t ple_stage = 0;
     std::vector<FullLayerKVViews> kvv;   // per full layer, refreshed per pass (no allocation)
     std::vector<uint32_t>         ple_row_ids;
+    SamplingFilterScratch         filt;  // CPU sampling filter scratch, sized to V in init_scratch (exec_mu)
 
     // ---- concurrency ---------------------------------------------------------------------------------------
     struct Active {
@@ -181,6 +252,7 @@ struct Qwen4Engine::Impl {
     PrometheusSnapshot      metrics;
     std::vector<SlotStatus> status;
     std::atomic<uint64_t>   ple_gather_ns{0};
+    std::atomic<bool>       fail_next_acquire{false}; // test fault injection (debug_fail_next_acquire)
 
     // =========================================================================================================
     // Setup
@@ -201,6 +273,8 @@ struct Qwen4Engine::Impl {
         const uint64_t hd = mc.head_dim, ih = mc.idx_heads, rank = mc.hc_lowrank, E = mc.num_experts;
         const uint64_t K = mc.top_k, Iff = mc.moe_inter, Is = mc.shared_inter, M = kMoeRowBlock;
         const uint64_t Rs = kQsaRowBlock, bg = mc.budget_groups();
+        filt.order.assign(V, 0);
+        filt.prob.assign(V, 0.0);
         Q4_TRY(alloc_rt(r * 4, &sc.ids));
         Q4_TRY(alloc_rt(3 * r * 4, &sc.pos));
         Q4_TRY(alloc_rt(r * W * 2, &sc.X));
@@ -660,37 +734,7 @@ struct Qwen4Engine::Impl {
             *tok = cpu_argmax(l);
             return Status::Ok();
         }
-        const float ninf = -std::numeric_limits<float>::infinity();
-        std::vector<int32_t> order(V);
-        for (uint32_t i = 0; i < V; ++i) order[i] = static_cast<int32_t>(i);
-        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
-        uint32_t keep = V;
-        if (sp.top_k > 0) keep = std::min<uint32_t>(keep, static_cast<uint32_t>(sp.top_k));
-        const double mx = double(l[order[0]]) / sp.temperature;
-        std::vector<double> pr(keep);
-        double sum = 0.0;
-        for (uint32_t i = 0; i < keep; ++i) {
-            pr[i] = std::exp(double(l[order[i]]) / sp.temperature - mx);
-            sum += pr[i];
-        }
-        if (sp.min_p > 0.0f) {
-            const double thr = double(sp.min_p) * (pr[0] / sum);
-            uint32_t k2 = 0;
-            while (k2 < keep && pr[k2] / sum >= thr) ++k2;
-            keep = std::max<uint32_t>(1u, k2);
-        }
-        if (sp.top_p < 1.0f) {
-            double cum = 0.0, tot = 0.0;
-            for (uint32_t i = 0; i < keep; ++i) tot += pr[i];
-            uint32_t k3 = 0;
-            while (k3 < keep) {
-                cum += pr[k3] / tot;
-                ++k3;
-                if (cum >= double(sp.top_p)) break;
-            }
-            keep = std::max<uint32_t>(1u, k3);
-        }
-        for (uint32_t i = keep; i < V; ++i) l[order[i]] = ninf;
+        (void)filter_sampling_logits(l, V, sp, &filt); // top-k -> top-p -> min-p, NaN-safe, no allocation
         Q4_TRY(stream->begin_frame());
         SampleArgs sa{};
         sa.logits = sc.logits.view(); sa.ids = sc.am_ids.view(); sa.rows = 1; sa.vocab = V; sa.seed = seed;
@@ -703,7 +747,7 @@ struct Qwen4Engine::Impl {
 
     static bool needs_cpu_pick(const SamplingParams& sp) {
         return !sp.logit_bias.empty() ||
-               (sp.temperature > 0.0f && (sp.top_k > 0 || sp.top_p < 1.0f || sp.min_p > 0.0f));
+               (sp.temperature > 0.0f && (sp.top_k > 0 || (sp.top_p > 0.0f && sp.top_p < 1.0f) || sp.min_p > 0.0f));
     }
 
     // Last-row (or single generated row) pass + token pick.
@@ -727,10 +771,17 @@ struct Qwen4Engine::Impl {
     // Slots / prompts
     // =========================================================================================================
     Status acquire(uint32_t seq_id, SequenceKVState** kv, Qwen4SlotState** st, uint32_t* idx) {
-        Q4_TRY(mgr->acquire_slot(seq_id, kv));
+        *kv = nullptr;
+        if (fail_next_acquire.exchange(false)) return Status::Err(ErrorCode::Busy, "qwen4: injected acquire failure");
+        Status as = mgr->acquire_slot(seq_id, kv);
+        if (!as.ok() || *kv == nullptr) {
+            *kv = nullptr;
+            return as.ok() ? Status::Err(ErrorCode::Busy, "qwen4: no KV slot") : as;
+        }
         if ((*kv)->family == nullptr) {
             if (next_state >= states.size()) {
                 mgr->release_slot(seq_id);
+                *kv = nullptr;
                 return Status::Err(ErrorCode::Busy, "qwen4: no free family slot state");
             }
             (*kv)->family = states[next_state++].get();
@@ -744,11 +795,41 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // Prefix reuse requires BOTH the prefix cache and the prompt-boundary ring snapshots: a Qwen4 resume without the
+    // codec snapshot would continue from zeroed GDN state / conv, PLE ring and QSA keys.
+    bool snapshots_enabled() const noexcept { return cfg.enable_prefix_cache && cfg.enable_ring_snapshots; }
+
     // Prefix lookup (when enabled) -> resume cursor. State was reset by acquire(); a hit restores it.
-    Status lookup(SequenceKVState* kv, const int32_t* ids, uint32_t n, PrefixMatch* m) {
+    //  - A hit without a restored leaf snapshot (pure-page match) is unusable: the slot (and with it every pinned
+    //    radix page ref) is released and re-acquired, and the prompt runs cold from 0.
+    //  - Exclusive resume page: when the cursor s is not page-aligned and the query covers the whole page s / pt,
+    //    lookup_and_restore may restore that page from the radix tree. Radix pages carry no baseline reference, so
+    //    with a single restoring slot ensure_capacity does NOT copy-on-write it, and the codec restore (PKVS
+    //    rows), the prefill's kv_append and the capture-time QSA mirror would write into a SHARED page (racing
+    //    the SSD writers / other slots' restores). The lookup is then repeated on a fresh slot with the query
+    //    truncated before that page's end: the same snapshot resumes, and page s / pt is freshly allocated.
+    // *kv / *st / *idx are updated accordingly (*kv is null if a re-acquire fails). `requeries` counts repeats.
+    Status lookup(uint32_t seq_id, SequenceKVState** kv, Qwen4SlotState** st, uint32_t* idx, const int32_t* ids,
+                  uint32_t n, PrefixMatch* m, uint32_t* requeries = nullptr) {
         *m = PrefixMatch{};
-        if (!cfg.enable_prefix_cache) return Status::Ok();
-        Q4_TRY(mgr->lookup_and_restore(*kv, *stream, ids, n, m));
+        if (requeries != nullptr) *requeries = 0;
+        if (!snapshots_enabled()) return Status::Ok();
+        uint32_t n_q = n;
+        for (;;) {
+            Q4_TRY(mgr->lookup_and_restore(**kv, *stream, ids, n_q, m));
+            const uint32_t s = m->matched_tokens;
+            const bool unusable = s > 0 && !m->has_leaf_snapshot;
+            const bool resume_page_maybe_shared = s > 0 && (s % pt) != 0 && n_q >= (s / pt + 1u) * pt;
+            if (!unusable && !resume_page_maybe_shared) break;
+            *m = PrefixMatch{};
+            mgr->release_slot(seq_id);
+            *kv = nullptr;
+            *st = nullptr;
+            Q4_TRY(acquire(seq_id, kv, st, idx));
+            if (unusable) break;               // cold from 0
+            n_q = (s / pt + 1u) * pt - 1u;     // > s (s is on the 64 grid, pt a multiple of 64); strictly shrinks
+            if (requeries != nullptr) *requeries += 1;
+        }
         std::lock_guard<std::mutex> lk(state_mu);
         metrics.prefix_cache_queries_tot += 1;
         if (m->matched_tokens > 0) metrics.prefix_cache_hits_total += 1;
@@ -763,7 +844,9 @@ struct Qwen4Engine::Impl {
                    bool capture, bool all_rows, bool collect, const SamplingParams* sp, uint64_t seed, int32_t* tok,
                    OnRows&& on_rows, DebugForwardResult* dbg = nullptr) {
         const uint32_t ns = (P / kResumeGranularity) * kResumeGranularity;
-        const uint32_t cap_at = (capture && cfg.enable_prefix_cache && ns > start) ? ns : 0u;
+        // Without ring snapshots a Qwen4 prefix is never resumable (GDN / conv / PLE / QSA state live only in the
+        // snapshot), so nothing is inserted into the radix tree at all (matches Inkling, roadmap §6.5).
+        const uint32_t cap_at = (capture && snapshots_enabled() && ns > start) ? ns : 0u;
         uint32_t pos = start;
         while (pos < P) {
             uint32_t end = std::min(P, pos + R);
@@ -852,7 +935,10 @@ struct Qwen4Engine::Impl {
                 }
             }
             if (cap_at != 0 && end == cap_at) {
-                Q4_TRY(codec->mirror_qsa_keys_to_pool(*kv, cap_at));
+                // Only the pages completed by THIS sequence ([start / pt, cap_at / pt)) are mirrored: full pages
+                // below start / pt are shared radix pages restored by the lookup and must never be written.
+                Q4_TRY(codec->mirror_qsa_keys_to_pool(*kv, start, cap_at,
+                                                      dbg != nullptr ? &dbg->mirrored_page_ids : nullptr));
                 Q4_TRY(mgr->capture_prompt_snapshot(*kv, *stream, ids, cap_at));
             }
             pos = end;
@@ -889,8 +975,13 @@ struct Qwen4Engine::Impl {
         ev.finish_reason = fr;
         ev.metrics = a.m;
         ev.error_message = std::move(err);
-        if (a.kv != nullptr) mgr->release_slot(a.seq_id);
-        set_status(a.state_idx, false, 0, 0, 0);
+        // Requests that never held a slot (empty / oversized prompt, acquire() Busy) own no /slots entry: they must
+        // not clobber the status of the live request bound to state_idx (default 0).
+        if (a.kv != nullptr) {
+            mgr->release_slot(a.seq_id);
+            a.kv = nullptr;
+            set_status(a.state_idx, false, 0, 0, 0);
+        }
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.requests_running = metrics.requests_running > 0 ? metrics.requests_running - 1 : 0;
@@ -947,12 +1038,12 @@ struct Qwen4Engine::Impl {
         a.seq_id = next_seq_id++;
         Status st = acquire(a.seq_id, &a.kv, &a.st, &a.state_idx);
         if (!st.ok()) {
-            a.kv = nullptr;
+            a.kv = nullptr; // acquire() already released anything it took
             finish(a, FinishReason::Error, {}, st.message);
             return;
         }
         PrefixMatch m;
-        st = lookup(a.kv, a.req.prompt_tokens.data(), P, &m);
+        st = lookup(a.seq_id, &a.kv, &a.st, &a.state_idx, a.req.prompt_tokens.data(), P, &m);
         if (st.ok()) {
             a.m.cached_tokens = m.matched_tokens;
             a.m.ssd_load_ms = m.ssd_load_ms;
@@ -1261,8 +1352,13 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
     Q4_TRY(I.acquire(seq, &kv, &st, &idx));
     Status s = Status::Ok();
     PrefixMatch m;
-    if (o.use_prefix_cache) s = I.lookup(kv, ids.data(), P, &m);
+    if (o.use_prefix_cache) s = I.lookup(seq, &kv, &st, &idx, ids.data(), P, &m, &out->lookup_requeries);
+    if (s.ok() && kv == nullptr) s = Status::Err(ErrorCode::Busy, "qwen4 debug_forward: slot lost");
     if (s.ok()) {
+        // Full pages below the resume cursor are shared radix pages (pinned by the lookup).
+        const uint32_t shared = std::min<uint32_t>(m.matched_tokens / I.pt, static_cast<uint32_t>(kv->full_page_ids.size()));
+        out->shared_page_ids.assign(kv->full_page_ids.begin(), kv->full_page_ids.begin() + shared);
+        out->resume_page_ids = kv->full_page_ids;
         out->cached_tokens = m.matched_tokens;
         out->first_row = m.matched_tokens;
         out->from_ram = m.from_ram;
@@ -1308,7 +1404,10 @@ EngineMemoryReport Qwen4Engine::memory_report() const noexcept {
     r.scratch_bytes = impl_->scratch_bytes;
     r.pass_rows = impl_->R;
     r.slots = static_cast<uint32_t>(impl_->states.size());
+    r.page_tokens = impl_->pt;
     return r;
 }
+
+void Qwen4Engine::debug_fail_next_acquire() noexcept { impl_->fail_next_acquire.store(true); }
 
 } // namespace dynamo::qwen4

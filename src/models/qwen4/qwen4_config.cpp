@@ -71,6 +71,7 @@ uint64_t splitmix64(uint64_t v) noexcept {
 
 Status compute_ple_hash(PleGeometry* g, uint64_t vocab_size) {
     if (g == nullptr || vocab_size == 0) return fmt_err("compute_ple_hash: bad arguments");
+    if (g->vocab_base == 0) return fmt_err("ngram_vocab_size_base must be > 0");
     if (g->ngram_size != 3 || g->num_heads != QW4_PLE_HEADS) {
         return fmt_err("PLE kernels require ngram_size 3 and 16 n-gram heads");
     }
@@ -265,6 +266,7 @@ Status parse_qwen4_config(const BundleInfo& info, Qwen4Config* out) {
         QW4C_TRY(get_u32(m, d + "heads_per_ngram", &g.heads_per_ngram));
         QW4C_TRY(get_u32(m, d + "ple_conv_kernel_size", &g.conv_kernel));
         QW4C_TRY(m.get_u64(d + "ngram_vocab_size_base", &g.vocab_base));
+        QW4C_REQUIRE(g.vocab_base > 0, "ngram_vocab_size_base must be > 0");
         QW4C_TRY(m.get_u64(d + "make_ngram_vocab_size_divisible_by", &g.make_divisible));
         QW4C_TRY(m.get_u64(d + "split_ngram_parts", &g.split_parts));
         g.seed = kDefaultPleSeed;
