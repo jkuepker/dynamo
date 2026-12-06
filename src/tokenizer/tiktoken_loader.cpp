@@ -408,11 +408,8 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
         case TokenizerKind::InklingTiktokenO200k:
             return load_inkling2_tokenizer(spec.dir, out);
         case TokenizerKind::Qwen4Tiktoken:
-            return Status::Err(ErrorCode::Unsupported,
-                               "TokenizerKind::Qwen4Tiktoken is not implemented yet (lands in M2)");
         case TokenizerKind::Qwen4HfTokenizerJson:
-            return Status::Err(ErrorCode::Unsupported,
-                               "TokenizerKind::Qwen4HfTokenizerJson is not implemented yet (lands in M2)");
+            return load_qwen4_tokenizer(spec.kind, spec.dir, out);
         case TokenizerKind::Unknown:
             break;
     }

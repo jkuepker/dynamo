@@ -42,6 +42,32 @@ Status create_inkling2_chat_template(const Tokenizer& tokenizer, std::unique_ptr
 std::unique_ptr<ReasoningStreamParser> create_inkling2_reasoning_parser(const Tokenizer& tokenizer,
                                                                         bool starts_in_reasoning);
 
+// Qwen4 (`src/tokenizer/hf_bpe_loader.cpp`), `kind` selects the backend:
+//   - `TokenizerKind::Qwen4Tiktoken` (canonical): `path` is a directory holding `tiktoken.model` (+ sibling
+//     `tokenizer_config.json`) or the `tiktoken.model` file itself.
+//   - `TokenizerKind::Qwen4HfTokenizerJson` (compatibility): `path` is a directory holding `tokenizer.json` or
+//     `vocab.json` + `merges.txt` (also probed under `<path>/tokenizer-compat/`), or one of those JSON files.
+// `require_canonical_vocab` enforces the reference tokenizer's hard-asserted vocabulary size; synthetic fixtures
+// pass false. Intended target of `Tokenizer::load` for both Qwen4 kinds.
+Status load_qwen4_tokenizer(TokenizerKind kind,
+                            const std::string& path,
+                            std::unique_ptr<Tokenizer>* out,
+                            bool require_canonical_vocab = true);
+
+// Qwen4 ChatML renderer (`templates/qwen4_template.cpp`, reference `encoding_qwen4.py` `Qwen4ChatEncoder`) bound to
+// `tokenizer` (which must outlive the renderer). `preserve_thinking` mirrors the reference keyword (default true;
+// false drops assistant reasoning before the last user turn). Fails with InvalidArgument if a protocol literal is
+// missing from `tokenizer`.
+Status create_qwen4_chat_template(const Tokenizer& tokenizer,
+                                  std::unique_ptr<ChatTemplateRenderer>* out,
+                                  bool preserve_thinking = true);
+
+// Qwen4 streaming `<think>` / `<tool_call>` parser (`parsers/qwen4_parser.cpp`) bound to `tokenizer` (which must
+// outlive the parser). Boundaries by token id; `starts_in_reasoning` = the template's generation prompt left the
+// model inside `<think>`. Never returns nullptr.
+std::unique_ptr<ReasoningStreamParser> create_qwen4_reasoning_parser(const Tokenizer& tokenizer,
+                                                                     bool starts_in_reasoning);
+
 namespace detail {
 
 // ============================================================================
