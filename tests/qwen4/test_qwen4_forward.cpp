@@ -1906,6 +1906,13 @@ void test_spec_serving(const fs::path& fx) {
     std::printf("  [A/B] spec off: T>0 == off engine: %s; cut k=2: steps=%u proposed=%u greedy == off: %s\n",
                 x_off == x_mtp ? "yes" : "NO", mk.spec_steps, mk.spec_proposed, k2 == t_off ? "yes" : "NO");
     CHECK(k2 == t_off && mk.spec_steps > 0 && mk.spec_proposed == 2u * mk.spec_steps);
+    // Fractional cut (dynamo-bench --abba default 0.50) does not pin k: the adaptive k (starts at 4) stays active.
+    CHECK_OK(mtp->set_runtime_ab_flags(true, true, 0.50f));
+    RequestMetrics mh;
+    const auto kh = run_submit(*mtp, ids, greedy, 10, &mh);
+    std::printf("  [A/B] cut 0.50: steps=%u proposed=%u (adaptive k kept: %s) greedy == off: %s\n", mh.spec_steps,
+                mh.spec_proposed, mh.spec_proposed > mh.spec_steps ? "yes" : "NO", kh == t_off ? "yes" : "NO");
+    CHECK(kh == t_off && mh.spec_steps > 0 && mh.spec_proposed > mh.spec_steps);
     CHECK_OK(mtp->set_runtime_ab_flags(true, true, -1.0f));
     CHECK(mtp->metrics_snapshot().spec_enabled);
     off->stop();

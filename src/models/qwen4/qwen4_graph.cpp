@@ -1424,7 +1424,9 @@ struct Qwen4Engine::Impl {
     uint32_t spec_k(uint32_t adaptive, const SequenceKVState& kv) const {
         const float cut = rt_cut.load(std::memory_order_relaxed);
         uint32_t kk = adaptive;
-        if (cut >= 0.0f) kk = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(kMaxSpecK)));
+        // cut_override >= 1 pins the draft length k (rounded); fractional cuts (e.g. dynamo-bench --abba's default
+        // 0.50, an Inkling cascade threshold) and negatives leave the adaptive k in 1..7 active.
+        if (cut >= 1.0f) kk = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(kMaxSpecK)));
         kk = std::clamp<uint32_t>(kk, 1u, kmax);
         return std::min<uint32_t>(kk, cfg.max_model_len - kv.seq_len - 1u);
     }

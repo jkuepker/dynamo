@@ -49,8 +49,9 @@ public:
         d.served_model_name        = "qwen4-35b-a3b";
         d.metallib_name            = "qwen4.metallib";
         d.tokenizer_dir_candidates = {".", "tokenizer", "Qwen/Qwen4-35B-A3B-FP8"};
-        // Stays Off by default (tests/test_registry.cpp pins it); `--spec mtp` enables MTP speculative decoding.
-        d.default_spec             = SpecMode::Off;
+        // MTP speculative decoding by default (the engine downgrades to Off when the bundle has no MTP module or
+        // DYNAMO_NO_M3_MTP is set); `--spec off` disables it.
+        d.default_spec             = SpecMode::Mtp;
         d.supported_spec_mask      = (1u << static_cast<uint32_t>(SpecMode::Off)) |
                                      (1u << static_cast<uint32_t>(SpecMode::SuffixOnly)) |
                                      (1u << static_cast<uint32_t>(SpecMode::Mtp));

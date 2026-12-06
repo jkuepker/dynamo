@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
             CHECK(qw->defaults(bi, &d).ok());
             CHECK(d.served_model_name == "qwen4-35b-a3b");
             CHECK(d.metallib_name == "qwen4.metallib");
-            CHECK(d.default_spec == SpecMode::Off);
+            CHECK(d.default_spec == SpecMode::Mtp);
             CHECK(d.default_kv_dtype == KVDtype::BF16);
             CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::Off))) != 0);
             CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::SuffixOnly))) != 0);
