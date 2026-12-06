@@ -802,6 +802,148 @@ void test_real_v1_bundle() {
                 static_cast<double>(m->wired_mapped_bytes()) / double(1ULL << 30), with_sum.size(), checked);
 }
 
+// ============================================================================
+// P5b — frozen_layout_p6
+// ============================================================================
+static_assert(sizeof(DynamoQMeta) == 40 && sizeof(FitqMeta) == 40, "overlays fill reserved[40]");
+static_assert(offsetof(DynamoQMeta, magic) == 0 && offsetof(DynamoQMeta, meta_version) == 4 && offsetof(DynamoQMeta, bits) == 5 &&
+                  offsetof(DynamoQMeta, scale_dtype) == 6 && offsetof(DynamoQMeta, rot_in_log2) == 7 &&
+                  offsetof(DynamoQMeta, rot_out_log2) == 8 && offsetof(DynamoQMeta, sign_mode) == 9 &&
+                  offsetof(DynamoQMeta, pack_order) == 10 && offsetof(DynamoQMeta, flags) == 11 &&
+                  offsetof(DynamoQMeta, sign_seed) == 12 && offsetof(DynamoQMeta, sign_tensor_index) == 20 &&
+                  offsetof(DynamoQMeta, act_group_id) == 24 && offsetof(DynamoQMeta, calib_dkl) == 28 &&
+                  offsetof(DynamoQMeta, reserved) == 32,
+              "DynamoQMeta layout");
+static_assert(offsetof(FitqMeta, magic) == 0 && offsetof(FitqMeta, meta_version) == 4 && offsetof(FitqMeta, code) == 5 &&
+                  offsetof(FitqMeta, rot_in) == 6 && offsetof(FitqMeta, rot_out) == 8 && offsetof(FitqMeta, reserved_u16) == 10 &&
+                  offsetof(FitqMeta, unit) == 12 && offsetof(FitqMeta, sign_tensor_index) == 16 && offsetof(FitqMeta, reserved) == 20,
+              "FitqMeta layout");
+static_assert(kDynamoQMetaMagic == 0x314D5144u && kFitqMetaMagic == 0x314D5146u, "overlay magics");
+static_assert(static_cast<uint16_t>(QuantKind::DynamoQ_WHT_Int8) == 13 && static_cast<uint16_t>(QuantKind::DynamoQ_Row_Int4) == 16 &&
+                  static_cast<uint16_t>(QuantKind::Fitq_Packed) == 17 && static_cast<uint16_t>(QuantKind::Fitq_Int8Row) == 19,
+              "QuantKind 13..19 append-only");
+static_assert(static_cast<uint16_t>(DType::F32) == 0 && static_cast<uint16_t>(DType::SIGN_BITS) == 16 &&
+                  static_cast<uint16_t>(DType::U4_PACKED) == 17,
+              "DType 0..17");
+static_assert(kLayoutNaxNativePacked == (1u << 4), "kLayoutNaxNativePacked");
+
+// Runs the Python packer and returns "<tag> <hex>" lines; empty when python3 is unavailable.
+std::vector<std::string> python_meta_golden() {
+    namespace fs = std::filesystem;
+    const fs::path script = fs::path(__FILE__).parent_path().parent_path() / "tools" / "common" / "fitq_format.py";
+    const std::string cmd = "python3 -I '" + script.string() + "' --emit-meta-golden 2>/dev/null";
+    std::vector<std::string> lines;
+    FILE* p = ::popen(cmd.c_str(), "r");
+    if (!p) return lines;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), p)) {
+        std::string s(buf);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!s.empty()) lines.push_back(s);
+    }
+    if (::pclose(p) != 0) lines.clear();
+    return lines;
+}
+
+std::string hex_of(const void* d, size_t n) {
+    return format::hex_encode(static_cast<const uint8_t*>(d), n);
+}
+
+void test_frozen_layout_p6(const std::string& dir) {
+    std::printf("[TEST 9] frozen_layout_p6 (overlays never read for quant_kind <= 12; Python == C++ overlays)...\n");
+
+    // (a) v1 + v2 descriptors carrying 0xDEADBEEF garbage in reserved[40] with quant_kind 0..12 load unchanged.
+    auto garbage = [](SynthBundle& b) {
+        uint16_t qk = 0;
+        for (auto& d : b.descs) {
+            for (size_t i = 0; i < sizeof(d.reserved); ++i) d.reserved[i] = static_cast<uint8_t>(0xDEADBEEFu >> (8 * (i & 3)));
+            d.quant_kind = qk++ % 13;  // every value 0..12 gets exercised across the descriptors below
+        }
+    };
+    SynthBundle v1 = make_v1_bundle();
+    v1.descs.push_back(make_desc("t2", 8192 + 640, 0));  // zero-length: keeps quant_kind sweep going
+    garbage(v1);
+    layout(v1);
+    write_bundle(dir + "/p6_v1.dynamo", v1);
+    {
+        std::unique_ptr<BundleMmap> m;
+        BundleLoadOptions o{};
+        o.wire_weights_on_start = false;
+        Status st = BundleMmap::load(dir + "/p6_v1.dynamo", nullptr, o, &m);
+        if (!st.ok()) std::fprintf(stderr, "  v1 load: %s\n", st.message.c_str());
+        TEST_ASSERT(st.ok(), "v1 bundle with reserved[40] garbage loads unchanged");
+        TEST_ASSERT(m->info().family == ModelFamily::Inkling2 && m->tensors().size() == 3, "v1 identity");
+        for (const auto& t : m->tensors()) {
+            TEST_ASSERT(static_cast<uint8_t>(t.desc.reserved[0]) == 0xEF && t.desc.reserved[39] == static_cast<uint8_t>(0xDE),
+                        "reserved[40] preserved, never rejected or interpreted");
+        }
+    }
+    if (format::json_meta_backend_available()) {
+        SynthBundle v2 = make_v2_bundle();
+        garbage(v2);
+        layout(v2);
+        for (auto& d : v2.descs) {
+            const auto& slab = (d.tensor_flags & kTensorUnwired) ? v2.unwired : v2.wired;
+            d.checksum_xxh64 = format::xxh64_hash(slab.data() + d.data_offset, static_cast<size_t>(d.byte_length));
+        }
+        write_bundle(dir + "/p6_v2.dynamo", v2);
+        std::unique_ptr<BundleMmap> m;
+        BundleLoadOptions o{};
+        o.wire_weights_on_start   = false;
+        o.verify_xxh64_checksums  = true;
+        Status st = BundleMmap::load(dir + "/p6_v2.dynamo", nullptr, o, &m);
+        if (!st.ok()) std::fprintf(stderr, "  v2 load: %s\n", st.message.c_str());
+        TEST_ASSERT(st.ok(), "v2 bundle with reserved[40] garbage loads unchanged");
+        TEST_ASSERT(m->info().family == ModelFamily::Qwen4 && m->find_tensor("ple.table")->unwired, "v2 identity");
+        for (const auto& t : m->tensors()) {
+            TEST_ASSERT(t.desc.quant_kind <= 12 && static_cast<uint8_t>(t.desc.reserved[1]) == 0xBE, "v2 reserved[40] preserved");
+        }
+    } else {
+        std::printf("  (v2 load skipped: simdjson unavailable)\n");
+    }
+
+    // (b) Python-packed overlays == C++ views, byte for byte.
+    const auto gold = python_meta_golden();
+    if (gold.empty()) {
+        std::printf("  -> overlay parity SKIP (python3 unavailable)\n");
+        return;
+    }
+    TEST_ASSERT(gold.size() == 6, "six golden overlays from fitq_format.py");
+    auto cpp_dq = [](uint8_t bits, uint8_t sdt, uint8_t rin, uint8_t rout, uint8_t sm, uint8_t flags, uint64_t seed, uint32_t sidx,
+                     uint32_t grp, float dkl) {
+        DynamoQMeta m{};
+        m.magic = kDynamoQMetaMagic; m.meta_version = 1; m.bits = bits; m.scale_dtype = sdt; m.rot_in_log2 = rin;
+        m.rot_out_log2 = rout; m.sign_mode = sm; m.pack_order = 0; m.flags = flags; m.sign_seed = seed;
+        m.sign_tensor_index = sidx; m.act_group_id = grp; m.calib_dkl = dkl;
+        return m;
+    };
+    auto cpp_fq = [](FitqCode code, uint16_t rin, uint16_t rout, float unit, uint32_t sidx) {
+        FitqMeta m{};
+        m.magic = kFitqMetaMagic; m.meta_version = 1; m.code = static_cast<uint8_t>(code); m.rot_in = rin; m.rot_out = rout;
+        m.unit = unit; m.sign_tensor_index = sidx;
+        return m;
+    };
+    const DynamoQMeta dq[3] = {cpp_dq(4, 2, 7, 0, 1, 0x5, 0, 1234, 77, 0.125f), cpp_dq(8, 1, 8, 0, 2, 0x2, 0x0123456789ABCDEFULL, 0xFFFFFFFFu, 3, -1.5f),
+                               cpp_dq(2, 2, 0, 0, 0, 0, 0, 0xFFFFFFFFu, 0, 0.0f)};
+    const FitqMeta fq[3] = {cpp_fq(FitqCode::T6, 2048, 128, 0.036778420209884644f, 42), cpp_fq(FitqCode::Plain8, 256, 1, 1.0f, 0xFFFFFFFFu),
+                            cpp_fq(FitqCode::Int8Row, 0, 0, 1.0f, 0xFFFFFFFFu)};
+    for (int i = 0; i < 3; ++i) {
+        TEST_ASSERT(gold[static_cast<size_t>(i)] == "dq" + std::to_string(i) + " " + hex_of(&dq[i], sizeof(DynamoQMeta)), "DynamoQMeta Python == C++");
+        TEST_ASSERT(gold[static_cast<size_t>(3 + i)] == "fq" + std::to_string(i) + " " + hex_of(&fq[i], sizeof(FitqMeta)), "FitqMeta Python == C++");
+    }
+    // C++ view of a descriptor whose reserved[40] holds the Python bytes.
+    DynamoTensorDesc d{};
+    for (size_t i = 0; i < 40; ++i) {
+        const std::string h = gold[3].substr(4 + 2 * i, 2);
+        d.reserved[i] = static_cast<uint8_t>(std::stoul(h, nullptr, 16));
+    }
+    const FitqMeta view = fitq_meta(d);
+    TEST_ASSERT(view.magic == kFitqMetaMagic && view.code == static_cast<uint8_t>(FitqCode::T6) && view.rot_in == 2048 &&
+                    view.rot_out == 128 && view.sign_tensor_index == 42 && view.unit == 0.036778420209884644f,
+                "fitq_meta(desc) decodes the Python overlay");
+    std::printf("  -> PASS\n");
+}
+
 std::string scratch_dir(const char* argv0) {
     if (const char* e = std::getenv("DYNAMO_TEST_SCRATCH_DIR"); e && e[0]) return e;
     std::filesystem::path p(argv0 ? argv0 : "");
@@ -828,6 +970,7 @@ int main(int argc, char** argv) {
     test_load_rejections(dir);
     test_many_shards(dir);
     test_real_v1_bundle();
+    test_frozen_layout_p6(dir);
 
     std::filesystem::remove_all(dir, ec);
     std::printf("=== ALL test_format SUITES PASSED ===\n");
