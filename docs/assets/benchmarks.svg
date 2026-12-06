@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="dynamo Metal 4 NAX Inference Benchmarks on Apple M5 Max">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="680" fill="#0D1117"/>
+
+  <!-- Header -->
+  <text x="40" y="54" class="sans" font-size="28" font-weight="700" fill="#E6EDF3" letter-spacing="-0.5">dynamo</text>
+  <rect x="154" y="32" width="186" height="24" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="247" y="48" class="mono" font-size="11" fill="#8B949E" text-anchor="middle">qwen4-v0.2.0 · v2.0.0-m1</text>
+
+  <text x="40" y="76" class="sans" font-size="13" fill="#8B949E">Apple M5 Max (40-Core Metal 4 NAX · 128 GB Unified Memory) · Pure C++20 / Objective-C++20 + Metal 4.0</text>
+
+  <rect x="854" y="32" width="306" height="26" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <circle cx="870" cy="45" r="3.5" fill="#3FB950"/>
+  <text x="882" y="49" class="mono" font-size="11" fill="#E6EDF3">0 Warnings · 0-Bit T=0 Parity · 1M Context</text>
+
+  <!-- KPI Row -->
+  <!-- KPI 1 -->
+  <rect x="40" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="58" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 4K PREFILL</text>
+  <text x="58" y="154" class="sans" font-size="25" font-weight="700" fill="#58A6FF">1,492 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
+  <text x="58" y="175" class="mono" font-size="10.5" fill="#8B949E">1,190 MTP · 10.6x vs M2</text>
+
+  <!-- KPI 2 -->
+  <rect x="324" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="342" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 DECODE (MTP)</text>
+  <text x="342" y="154" class="sans" font-size="25" font-weight="700" fill="#3FB950">68.1 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
+  <text x="342" y="175" class="mono" font-size="10.5" fill="#8B949E">69.1 GSM8K (96%) · 100.6 peak</text>
+
+  <!-- KPI 3 -->
+  <rect x="608" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="626" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 16-STREAM</text>
+  <text x="626" y="154" class="sans" font-size="25" font-weight="700" fill="#3FB950">99.7 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
+  <text x="626" y="175" class="mono" font-size="10.5" fill="#8B949E">88.8 c=4 · 7.7x vs M2</text>
+
+  <!-- KPI 4 -->
+  <rect x="892" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="910" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">INKLING-2-MINI</text>
+  <text x="910" y="153" class="sans" font-size="22" font-weight="700" fill="#E6EDF3">4,674 <tspan font-size="12" font-weight="500" fill="#8B949E">pf ·</tspan> 170.6 <tspan font-size="12" font-weight="500" fill="#8B949E">dec</tspan></text>
+  <text x="910" y="175" class="mono" font-size="10.5" fill="#8B949E">turbo-v5 · 357.5 c=16 agg</text>
+
+  <!-- Left Card: Qwen4-35B-A3B-FP8 -->
+  <rect x="40" y="206" width="552" height="424" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="62" y="234" class="sans" font-size="15.5" font-weight="600" fill="#E6EDF3">Qwen/Qwen4-35B-A3B-FP8</text>
+  <text x="62" y="253" class="mono" font-size="11" fill="#8B949E">qwen4-v0.2.0 · 36.1 GiB wired + 19.1 GiB unwired PLE</text>
+
+  <!-- Legend Left -->
+  <circle cx="448" cy="230" r="4" fill="#58A6FF"/>
+  <text x="458" y="234" class="sans" font-size="11" fill="#8B949E">Prefill</text>
+  <circle cx="510" cy="230" r="4" fill="#3FB950"/>
+  <text x="520" y="234" class="sans" font-size="11" fill="#8B949E">Decode</text>
+
+  <!-- Left Section 1: Prefill (max 1600 -> 258px) -->
+  <text x="62" y="280" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">PREFILL (tok/s)</text>
+
+  <text x="62" y="303" class="sans" font-size="12" fill="#C9D1D9">1K (spec off)</text>
+  <rect x="196" y="293" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="293" width="244" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="303" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">1,513 tok/s</text>
+
+  <text x="62" y="331" class="sans" font-size="12" fill="#C9D1D9">4K (spec off)</text>
+  <rect x="196" y="321" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="321" width="241" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="331" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">1,492 tok/s</text>
+
+  <text x="62" y="359" class="sans" font-size="12" fill="#C9D1D9">4K (mtp)</text>
+  <rect x="196" y="349" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="349" width="192" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="359" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">1,190 tok/s</text>
+
+  <text x="62" y="387" class="sans" font-size="12" fill="#C9D1D9">32K (mtp)</text>
+  <rect x="196" y="377" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="377" width="166" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="387" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">1,030 tok/s</text>
+
+  <text x="62" y="415" class="sans" font-size="12" fill="#C9D1D9">1M NIAH (922K)</text>
+  <rect x="196" y="405" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="405" width="110" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="415" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">681 tok/s</text>
+
+  <line x1="62" y1="435" x2="570" y2="435" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Left Section 2: Decode (max 110 -> 258px) -->
+  <text x="62" y="458" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">DECODE (tok/s)</text>
+
+  <text x="62" y="481" class="sans" font-size="12" fill="#C9D1D9">1K (mtp)</text>
+  <rect x="196" y="471" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="471" width="160" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="481" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">68.1 tok/s</text>
+
+  <text x="62" y="509" class="sans" font-size="12" fill="#C9D1D9">32K (mtp)</text>
+  <rect x="196" y="499" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="499" width="153" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="509" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">65.3 tok/s</text>
+
+  <text x="62" y="537" class="sans" font-size="12" fill="#C9D1D9">GSM8K-25 (96%)</text>
+  <rect x="196" y="527" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="527" width="162" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="537" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">69.1 tok/s</text>
+
+  <text x="62" y="565" class="sans" font-size="12" fill="#C9D1D9">4-Stream Agg</text>
+  <rect x="196" y="555" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="555" width="208" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="565" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">88.8 tok/s</text>
+
+  <text x="62" y="593" class="sans" font-size="12" fill="#C9D1D9">16-Stream Agg</text>
+  <rect x="196" y="583" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="196" y="583" width="234" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="593" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">99.7 tok/s</text>
+
+  <text x="62" y="616" class="mono" font-size="10.5" fill="#8B949E">Peak 32-tok burst: 100.6 tok/s median (104.9 max) · 70K–1M NIAH 100% PASS</text>
+
+  <!-- Right Card: Inkling-2-Mini -->
+  <rect x="608" y="206" width="552" height="424" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="630" y="234" class="sans" font-size="15.5" font-weight="600" fill="#E6EDF3">thinkingmachines/Inkling-2-Mini</text>
+  <text x="630" y="253" class="mono" font-size="11" fill="#8B949E">v2.0.0-m1 · turbo-v5 (16.2 GB NVFP4) + DFlash2</text>
+
+  <!-- Legend Right -->
+  <circle cx="1016" cy="230" r="4" fill="#58A6FF"/>
+  <text x="1026" y="234" class="sans" font-size="11" fill="#8B949E">Prefill</text>
+  <circle cx="1078" cy="230" r="4" fill="#3FB950"/>
+  <text x="1088" y="234" class="sans" font-size="11" fill="#8B949E">Decode</text>
+
+  <!-- Right Section 1: Prefill (max 5000 -> 258px) -->
+  <text x="630" y="280" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">PREFILL (tok/s)</text>
+
+  <text x="630" y="303" class="sans" font-size="12" fill="#C9D1D9">1K prompt</text>
+  <rect x="764" y="293" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="293" width="200" height="10" rx="5" fill="#58A6FF"/>
+  <text x="1036" y="303" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,881 tok/s</text>
+
+  <text x="630" y="331" class="sans" font-size="12" fill="#C9D1D9">4K prompt</text>
+  <rect x="764" y="321" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="321" width="241" height="10" rx="5" fill="#58A6FF"/>
+  <text x="1036" y="331" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">4,674 tok/s</text>
+
+  <text x="630" y="359" class="sans" font-size="12" fill="#C9D1D9">16K prompt</text>
+  <rect x="764" y="349" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="349" width="221" height="10" rx="5" fill="#58A6FF"/>
+  <text x="1036" y="359" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">4,281 tok/s</text>
+
+  <text x="630" y="395" class="mono" font-size="11" fill="#8B949E">Marginal prefill: 5,722 (1K) · 5,023 (4K) · 4,163 tok/s (16K)</text>
+
+  <line x1="630" y1="435" x2="1138" y2="435" stroke="#21262D" stroke-width="1"/>
+
+  <!-- Right Section 2: Decode (max 380 -> 258px) -->
+  <text x="630" y="458" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">DECODE (tok/s)</text>
+
+  <text x="630" y="481" class="sans" font-size="12" fill="#C9D1D9">128t prompt</text>
+  <rect x="764" y="471" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="471" width="96" height="10" rx="5" fill="#3FB950"/>
+  <text x="1036" y="481" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">141.1 tok/s</text>
+
+  <text x="630" y="509" class="sans" font-size="12" fill="#C9D1D9">16K prompt</text>
+  <rect x="764" y="499" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="499" width="92" height="10" rx="5" fill="#3FB950"/>
+  <text x="1036" y="509" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">135.1 tok/s</text>
+
+  <text x="630" y="537" class="sans" font-size="12" fill="#C9D1D9">GSM8K-25 (96%)</text>
+  <rect x="764" y="527" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="527" width="116" height="10" rx="5" fill="#3FB950"/>
+  <text x="1036" y="537" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">170.6 tok/s</text>
+
+  <text x="630" y="565" class="sans" font-size="12" fill="#C9D1D9">4-Stream Agg</text>
+  <rect x="764" y="555" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="555" width="162" height="10" rx="5" fill="#3FB950"/>
+  <text x="1036" y="565" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">238.2 tok/s</text>
+
+  <text x="630" y="593" class="sans" font-size="12" fill="#C9D1D9">16-Stream Agg</text>
+  <rect x="764" y="583" width="258" height="10" rx="5" fill="#21262D"/>
+  <rect x="764" y="583" width="243" height="10" rx="5" fill="#3FB950"/>
+  <text x="1036" y="593" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">357.5 tok/s</text>
+
+  <text x="630" y="616" class="mono" font-size="10.5" fill="#8B949E">Peak 32-tok burst: 236.3 tok/s · 0-bit parity vs v0.18.0 (turbo-v5 / p12 / exl3)</text>
+
+  <!-- Footer -->
+  <text x="40" y="656" class="mono" font-size="11" fill="#8B949E">Zero Python · Zero MLX · MTL4CommandQueue + NAX · Demand-Paged 1M KV &amp; 19.1 GiB PLE</text>
+  <text x="1160" y="656" class="mono" font-size="11" fill="#8B949E" text-anchor="end">Verified via localeval · Apple M5 Max (128 GB)</text>
+</svg>
