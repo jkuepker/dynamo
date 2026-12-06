@@ -1,12 +1,12 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
 **Last Updated:** 2026-12-06
-**Branch:** `main` (Milestone 4 COMPLETE & tagged `qwen4-v0.3.0`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
+**Branch:** `main` (Milestone 5 COMPLETE & tagged `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Milestone 4 (`qwen4-v0.3.0`, Roofline Kernels + Complete NAX Prefill + Fused Commit-Draft MTP): COMPLETE & VERIFIED.**
-Complete NAX prefill (`hc_read` + `encode_ple` + `encode_mtp` + Stage 4A `hc_up_mix`/2D MoE) hits **`3,135 tok/s`** at 4K `--spec mtp` (`5,414 tok/s` marginal at 1K, `22.2x` vs M2; **`2,863–2,946 tok/s`** `--spec off`), batched `c=16` decode reaches **`132.7 tok/s`** (`10.3x` vs M2, `+33.1%` vs M3; `c=4` **`108.5 tok/s`**), `1K` decode hits **`73.2 tok/s`** (`121.3 tok/s` max 32-tok burst), and `GSM8K-25` stays `96%` at `71.4 tok/s` in `34.5s` (`3.96x` faster than M2), with strict `0`-bit `T=0` `off == mtp` `10/10` parity and Inkling `0`-bit parity intact.
+**Milestone 5 (`qwen4-v0.4.0`, Full-Stack Squeeze: 2K Pass + NAX QSA + 2D GEMV + Q4-g64 Draft Head + Overlapped PLE): COMPLETE & VERIFIED.**
+At matched `macmon` telemetry (`1564–1615 MHz` median GPU, `1613–1617 MHz` p90), Qwen4-35B-A3B-FP8 hits **`3,822 tok/s`** at 4K `--spec off` (`5,920 tok/s` marginal at 1K; **`3,632 / 3,187 / 2,962 tok/s`** at 4K/16K/32K `--spec mtp`, up to **`+33.5%` / `+21.6%` vs M4** and **`27.1x` vs M2**), single-stream MTP decode reaches **`77.9 tok/s`** at 1K (**`118.2` peak**, **`72.9 tok/s`** at 32K), batched `c=16` hits **`154.3 tok/s`** (`--spec off`, **`+35.2%` vs M4**, **`12.0x` vs M2**) and **`140.1 tok/s`** (`--spec mtp`; `c=4` `115.5 / 112.0 tok/s`), and `GSM8K-25` hits `96%` at **`79.2 tok/s`** in **`32.9 s`** (`4.16x` faster than M2), with strict `0`-bit `T=0` `off == mtp` `10/10` parity and Inkling `0`-bit parity intact.
 
 ## Completed & Key Decisions
 
@@ -76,17 +76,33 @@ Complete NAX prefill (`hc_read` + `encode_ple` + `encode_mtp` + Stage 4A `hc_up_
     - M4 `--spec off` (`2026-12-06T05:10`, `/opt/code/deepeval/results/20261206-051021-adhoc-dynamo-v2-m4-qwen4-off-speed/result.json`, `unanimis` `2fccf0e3-ffb6-4c35-8aed-efb5cde83e5c`, `gen=128`): `121t` `pf=731 dec=64.1 (peak 65.5)`, `1002t` `pf=2946 (marg 5063) dec=62.4 (peak 64.7)`, `4098t` `pf=2863 (marg 2833) dec=61.7 (peak 63.9)`, `4-stream` **`agg=95.9`**, `16-stream` **`agg=114.1 tok/s`**.
   - **README & Chart (`AGENTS.md §7`):** Updated `docs/assets/benchmarks.svg` and `README.md` with M4 (`qwen4-v0.3.0`) stats and deleted temporary `.worktrees/logs/`.
 
+- **Milestone 5 Stage 5A (`8eb62b8`, `4d876ec`, `be8e1a4`, `fleetq #16260` gate PASS, `m5-reviewer-5a` SIGN-OFF):**
+  - **`m5-nax-prefill`:** NAX QSA indexer scoring (`qw4_qsa_score_nax{,_bm32}`, `8.01x` at `rows=64,ng=8192`, `11.74x` at `rows=1024,ng=8192`) and per-tile `xs_bf16` write skip (`qw4_fp8b128_moe_prefill_nax_gather_tile`, `2.81x` gather / `1.041x` MoE e2e at `T=2048`), `test_qwen4_nax` **371/371 PASS**. Rollback: `DYNAMO_NO_QW4_M5_NAX_OPT=1`.
+  - **`m5-decode-kernels`:** 2D GEMV + `r16_tgx` + tiny-N `r4_s1` (`1.05x–3.68x`), parallel multi-row QSA `qsa_topk` (`nch==1` `<= R=64` `3.38–3.99x`; `nch>1` `<= R=16` `1.41x`), batched exact FP8 `HeadScreen` (`1.326x`/`1.137x` at `R=2..3`), Q4-g64 MTP draft head (`1.92x` vs FP8 screen, `3.55x` vs BF16, `270.2 MB`, `32/32` spike/top-5), fused `rmsnorm_rope64` (`1.58–1.61x`), `qsa_compress/tail_commit_batch` (`1.602x` at `B=16`), `gdn_replay_all`/`ring_commit_all`/`qsa_tail_commit_all` (`1.041x`, 70->3 encodes), `test_qwen4_kernels` **624/624 PASS** across default + all 5 `DYNAMO_NO_QW4_M5_*=1`.
+- **Milestone 5 Stage 5B (`4ade3b7`, `fleetq #16278` gate PASS, `m5-reviewer-5b` SIGN-OFF):**
+  - **`m5-engine-wire` (`9ab8565` + `2eb46f3`):** Wired `kMaxPassRows=2048` (`"M5P2"`), `nax.qsa_score` (`"M5NA"`), `ple_bf16_lut[256]` + persistent 8-thread overlapped `ple_gather_rows`, prompt-end 1-row `HeadScreen` + batched `HeadScreen` (`R=2..3`), Q4-g64 MTP draft head, fused `rmsnorm_rope64`, batched QSA slot updates, `*_all` replay, `--cut` initialization fix, `M5DebugCounters`, and Tests 25–28 (`test_qwen4_forward` **2,574/2,574 PASS**). Release `-DDYNAMO_WERROR=ON` `0` warnings, `ctest` **13/13 PASS** (`176.79s`), `check_kernel_prefixes.sh` OK (`131`), `pytest` `110 passed, 1 skipped` (`9.42s`).
+- **Milestone 5 Stage 5C (`qwen4-v0.4.0` Gates, Controlled ABBA & Cool `localeval` + `macmon`, PASS):**
+  - **35B G1/G2, `test_qwen4_1m`, Live Parity & Inkling Non-Regression (`fleetq #16279` on `4ade3b7`):** `test_qwen4_1m --test-1m` **30/30 PASS** (`cos = 0.9999961`); `3× golden-dump` `0`-bit identical; G2 `KL21` (`short` `0.092996` `top1=90.42%`, `long` `0.023618` `top1=92.14%`, `0` nonfinite); Inkling M1 parity `PASS`; live `T=0` `off == mtp` **10/10 exact match** (`drafts=161, proposed=482, accepted=263`).
+  - **Adaptive `--cut` Sweep (`fleetq #16280`):** Adaptive `k` (`1..7`) beat fixed `cut=1..5` (`4,182.7` burst / `4,160.0` sust prefill; `166.4` burst / `94.9 tok/s` sust decode at `6.47` acc/step).
+  - **Controlled M4 vs M5 ABBA (`fleetq #16284` + `/Users/josef/bin/macmon`):** Separated thermal clamping during back-to-back runs (`#16281` ran uncooled right behind `#16278–#16280` at `1176–1189 MHz` / `75.5 °C`, with `23.2 GB` swap pressure from standing services) from true engine speed. At matched cool-start conditions under current host swap (`23.2 GB`), M5 beat M4 by **3.0x–3.9x prefill** (`2092–2670` mtp / `2443–3138` off vs M4 `695–799`) and **1.55x–1.68x `c=16`** (`117.3–118.4` / `59.4–67.2` vs `70.3–71.0` / `38.3–39.9`), and `M5_def` beat `DYNAMO_NO_M5_REPLAY_ALL=1` across all `--spec mtp` metrics.
+  - **Cool-Chassis Official `localeval` + `macmon` (`fleetq #16295`):**
+    - M5 `--spec mtp` (`2026-12-06T14:38`, `/opt/code/deepeval/results/20261206-143856-adhoc-dynamo-v2-m5-qwen4-mtp-speed-cool/result.json`, `unanimis` `da4e3c4b-3911-41b8-af3a-717057888d80`, `gen=256`, `macmon`: `1564 MHz` med / `1613` p90, `89.8 °C` med / `97.5 °C` max, `116.1 W`): `123t` `pf=794 dec=77.1 (peak 105.1, max 118.2)`, `1003t` `pf=3056 (marg 5058) dec=77.9 (peak 106.7)`, `4099t` `pf=3632 (marg 3870) dec=75.7 (peak 106.7)`, `16665t` `pf=3187 (marg 3065) dec=77.0 (peak 106.6)`, `33915t` `pf=2962 (marg 2773) dec=72.9 (peak 93.4)`, `4-stream` **`agg=112.0`**, `16-stream` **`agg=140.1 tok/s`**.
+    - M5 `--spec mtp` `GSM8K-25` (`2026-12-06T14:42`, `/opt/code/deepeval/results/20261206-144213-adhoc-dynamo-v2-m5-qwen4-mtp-gsm8k-cool/result.json`, `unanimis` `f45fa331-d81b-44b2-96cf-bc0329aa0775`, `macmon`: `1596.5 MHz` med / `1613` p90, `69.7 °C` med / `74.7 °C` max, `109.9 W`): **`gsm8k_flexible = 0.960`** (`gsm8k_bare_number = 0.880`), `25/25`, `0` errors, `0` truncated, `decode = 79.2 tok/s`, `TTFT = 0.26s`, wall **`32.9s`** (`4.16x` faster than M2).
+    - M5 `--spec off` (`2026-12-06T14:43`, `/opt/code/deepeval/results/20261206-144348-adhoc-dynamo-v2-m5-qwen4-off-speed-cool/result.json`, `unanimis` `94f57e4e-7c3a-45a1-a9cb-b9928552f5a8`, `gen=256`, `macmon`: `1615.0 MHz` med / `1617` p90, `82.9 °C` med / `97.2 °C` max, `115.7 W`): `121t` `pf=786 dec=63.0 (peak 65.2)`, `1003t` `pf=3304 (marg 5920) dec=63.7 (peak 64.9)`, `4100t` `pf=3822 (marg 4022) dec=62.2 (peak 63.2)`, `4-stream` **`agg=115.5`**, `16-stream` **`agg=154.3 tok/s`**.
+  - **README & Chart (`AGENTS.md §7`):** Updated `docs/assets/benchmarks.svg` and `README.md` with M5 (`qwen4-v0.4.0`) + `macmon` stats and cleaned temporary `.worktrees/logs/` & `.worktrees/m4-ref`.
+
 ## Open Questions / Remaining Items
 
 1. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until explicit user sign-off).
 2. Resolve G3 (SGLang `Qwen4-35B-A3B-FP8` golden fixture if/when an SGLang image supporting Qwen4 is brought up).
-3. Optional follow-ups: `Qwen/Qwen4-35B-A3B` BF16 -> NVFP4/EXL3 packer (note: `B=1` single-stream decode is DRAM-BW bound at ~35 GB wired FP8/BF16 weights; NVFP4/EXL3 cuts wired footprint ~2x); MTP multi-page branched resume (`P0` last-row dependency); `macmon` installation for thermal/clock logging.
+3. Optional follow-ups: `Qwen/Qwen4-35B-A3B` BF16 -> NVFP4/EXL3 packer (`B=1` single-stream decode is DRAM-BW bound at ~35 GB wired FP8/BF16 weights; NVFP4/EXL3 cuts wired footprint ~2x); MTP multi-page branched resume (`P0` last-row dependency).
 
 ## Next Steps
 
-1. Milestone 4 (`qwen4-v0.3.0`) is complete; ready for user direction on BF16/NVFP4/EXL3 repacks, SGLang G3 parity, or archiving `/opt/code/inkling-2-mini-dynamo`.
+1. Milestone 5 (`qwen4-v0.4.0`) is complete; ready for user direction on BF16/NVFP4/EXL3 repacks (`B=1` DRAM-BW relief), SGLang G3 parity, or archiving `/opt/code/inkling-2-mini-dynamo`.
 
 ## Reverted Losers (Do Not Retry)
 
 - Inkling carry-over (`v0.18.0`): `L1 EXL3 R=2,3 Ind98`, `L2 in_proj_split_v18/unified_v18`, `L3 dflash_v018_*_pf{2,4}`.
 - M4 Stage 4A kernel microbenchmarks (measured, kept on M3 paths): `R=1` `NR=2` GEMV on `[4096->2048]` (`0.947x`), `[2048->2048]` (`1.02–1.05x`), `[2048->8192]` (`1.001x`), `lm_head` (`1.007x`); `t4`/2D MoE at `R <= 4` (`0.79x–0.92x` vs M3 `RMAX=4`).
+- M5 Stage 5A kernel microbenchmarks (measured, kept on baseline/bounded paths): `O(n_assign)` chunked-histogram MoE bucketing (`0.998x`/`1.010x` end-to-end); tiny-N `r16_s1` (`0.98x–1.03x`); `r16_tgx` at `B=8` (`0.75x–0.81x`); multi-chunk QSA `nch>1` top-k at `R=32/64` (`0.72x`/`0.45x`); batched FP8 `HeadScreen` at `R>=4` (`0.41x–0.99x`, BF16 `R>=4` retained).

@@ -12,9 +12,9 @@ Zero Python, zero MLX, and zero garbage collection in the serving hot path — c
 
 ## Benchmarks (Apple M5 Max · 128 GB Unified Memory · macOS)
 
-All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeval) over streamed OpenAI HTTP (`/v1/completions` and `/v1/chat/completions`) using nonce-prefixed cold prompts (3 reps + 1 warmup) and pinned `GSM8K-25` (`T = 0`). *(Note: `macmon` is not installed on `$PATH` on the host, so GPU clock/temperature logs are omitted for Qwen4 runs.)*
+All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeval) over streamed OpenAI HTTP (`/v1/completions` and `/v1/chat/completions`) using nonce-prefixed cold prompts (3 reps + 1 warmup) and pinned `GSM8K-25` (`T = 0`), with GPU clocks and chassis temperatures logged via `macmon pipe -i 250` on M5 runs (`1564–1615 MHz` median GPU clock, `1613–1617 MHz` p90, `69.7–89.8 °C` median GPU).
 
-### 1. `Qwen/Qwen4-35B-A3B-FP8` (`qwen4-v0.3.0` · BF16 + 128×128 Block-FP8 MoE · BF16 KV)
+### 1. `Qwen/Qwen4-35B-A3B-FP8` (`qwen4-v0.4.0` · BF16 + 128×128 Block-FP8 MoE · BF16 KV)
 
 `36.119 GiB` wired weights (`35.270 GiB` trunk + `0.849 GiB` `mtp.layers.0`) + `19.074 GiB` unwired demand-paged N-gram PLE (`0 B` in `MTLResidencySet`) + unwired demand-paged KV (`23,232 B/tok`, `22.69 GiB` at `1M`).
 
@@ -24,7 +24,9 @@ All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeva
 | **M3 `--spec off`** *(NAX prefill + Split-KV + `HeadScreen` · `gen=128`)* | `652 / 1,513 / 1,492 / — / —` *(`— / 1,849 / 1,487`)* | `60.2 / 60.2 / 59.5 / — / —` *(`61.6 / 61.6 / 60.7`)* | `79.8 / 83.7 tok/s` | — |
 | **M3 `--spec mtp`** *(NAX + `B=1..16` + `mtp.layers.0` · `gen=256`)* | `585 / 1,030 / 1,190 / 1,053 / 1,030` *(`— / 1,149 / 1,253 / 1,015 / 1,010`)* | `65.0 / 68.1 / 66.3 / 66.9 / 65.3` *(`87.3 / 95.3 / 99.9 / 100.6 / 91.0`)* | `88.8 / 99.7 tok/s` | `96%` *(`69.1 tok/s` · `43.3 s`)* |
 | **M4 `--spec off`** *(Roofline GEMV/MoE/HC + Batch Conv/KV · `gen=128`)* | `731 / 2,946 / 2,863 / — / —` *(`— / 5,063 / 2,833`)* | `64.1 / 62.4 / 61.7 / — / —` *(`65.5 / 64.7 / 63.9`)* | `95.9 / 114.1 tok/s` | — |
-| **M4 `--spec mtp`** *(Default · Full NAX + Fused Commit-Draft · `gen=256`)* | **`696 / 2,927 / 3,135 / 2,620 / 2,445`** *(**`— / 5,414 / 3,208 / 2,486 / 2,297`**)* | **`72.4 / 73.2 / 69.1 / 72.0 / 68.5`** *(**`114.0 / 103.1 / 91.4 / 89.6 / 90.3`**)* | **`108.5 / 132.7 tok/s`** | **`96%`** *(**`71.4 tok/s`** · **`34.5 s`**)* |
+| **M4 `--spec mtp`** *(Full NAX + Fused Commit-Draft · `gen=256`)* | `696 / 2,927 / 3,135 / 2,620 / 2,445` *(`— / 5,414 / 3,208 / 2,486 / 2,297`)* | `72.4 / 73.2 / 69.1 / 72.0 / 68.5` *(`114.0 / 103.1 / 91.4 / 89.6 / 90.3`)* | `108.5 / 132.7 tok/s` | `96%` *(`71.4 tok/s` · `34.5 s`)* |
+| **M5 `--spec off`** *(2K Pass + NAX QSA + 2D GEMV + Batch QSA/Screen · `gen=256`, `1615 MHz`)* | **`786 / 3,304 / 3,822 / — / —`** *(**`— / 5,920 / 4,022`**)* | `63.0 / 63.7 / 62.2 / — / —` *(`65.2 / 64.9 / 63.2`)* | **`115.5 / 154.3 tok/s`** | — |
+| **M5 `--spec mtp`** *(Default · Q4-g64 Draft Head + Overlapped PLE + `*_all` Replay · `gen=256`, `1564–1597 MHz`)* | **`794 / 3,056 / 3,632 / 3,187 / 2,962`** *(**`— / 5,058 / 3,870 / 3,065 / 2,773`**)* | **`77.1 / 77.9 / 75.7 / 77.0 / 72.9`** *(**`105.1 / 106.7 / 106.7 / 106.6 / 93.4`**, `118.2` max)* | **`112.0 / 140.1 tok/s`** | **`96%`** *(**`79.2 tok/s`** · **`32.9 s`**)* |
 
 #### Live `1M` Context NIAH Ladder (`--max-model-len 1048576 --kv-dtype bf16 --spec mtp`)
 
@@ -74,14 +76,14 @@ Serve `Qwen4-35B-A3B-FP8` (auto-detects family, tokenizer, and `SpecMode::Mtp` f
   --max-model-len 65536
 ```
 
-Rollback environment flags (`AGENTS.md §7`): M3 (`DYNAMO_NO_M3_NAX_PREFILL=1`, `DYNAMO_NO_M3_BATCH_DECODE=1`, `DYNAMO_NO_M3_HEAD_SCREEN=1`, `DYNAMO_NO_M3_MTP=1`); M4 (`DYNAMO_NO_QW4_M4_SMALL_N=1`, `DYNAMO_NO_QW4_M4_MOE_2D=1`, `DYNAMO_NO_QW4_M4_HC_FUSE=1`, `DYNAMO_NO_M4_NAX_ALL=1`, `DYNAMO_NO_M4_FAST_MTP=1`, `DYNAMO_NO_M4_BATCH_CONV=1`).
+Rollback environment flags (`AGENTS.md §7`): M3 (`DYNAMO_NO_M3_NAX_PREFILL=1`, `DYNAMO_NO_M3_BATCH_DECODE=1`, `DYNAMO_NO_M3_HEAD_SCREEN=1`, `DYNAMO_NO_M3_MTP=1`); M4 (`DYNAMO_NO_QW4_M4_SMALL_N=1`, `DYNAMO_NO_QW4_M4_MOE_2D=1`, `DYNAMO_NO_QW4_M4_HC_FUSE=1`, `DYNAMO_NO_M4_NAX_ALL=1`, `DYNAMO_NO_M4_FAST_MTP=1`, `DYNAMO_NO_M4_BATCH_CONV=1`); M5 (`DYNAMO_NO_QW4_M5_NAX_OPT=1`, `DYNAMO_NO_QW4_M5_GEMV_2D=1`, `DYNAMO_NO_QW4_M5_BATCH_SCREEN=1`, `DYNAMO_NO_QW4_M5_Q4_DRAFT=1`, `DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_QW4_M5_REPLAY_ALL=1`, `DYNAMO_NO_M5_PASS2048=1`, `DYNAMO_NO_M5_NAX_QSA=1`, `DYNAMO_NO_M5_PLE_OPT=1`, `DYNAMO_NO_M5_BATCH_SCREEN=1`, `DYNAMO_NO_M5_MTP_Q4_HEAD=1`, `DYNAMO_NO_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_M5_REPLAY_ALL=1`).
 
 ---
 
-## Latest Verification (`qwen4-v0.3.0`)
+## Latest Verification (`qwen4-v0.4.0`)
 
-- **Build & C++ / Metal / Python Tests (`fleetq #16173` on `main` @ `3be4b49`):** Release `-DDYNAMO_WERROR=ON` `0` warnings; `ctest` **13/13 PASS** (`140.41s`); `check_kernel_prefixes.sh` OK (`104` declarations); `pytest tools/tests/` `110 passed, 1 skipped` (`4.54s`).
-- **Qwen4 35B G1 & G2 (`fleetq #16174`):** `test_qwen4_1m --test-1m` **30/30 PASS**; `3x golden-dump` `0`-bit deterministic; G2 `KL21` (`<= 0.213097` threshold): `short` (`n=501`) **`0.092996`** (`top1 = 90.42%`, `0` nonfinite), `long` (`n=407`) **`0.023618`** (`top1 = 92.14%`, `0` nonfinite).
-- **Live `off == mtp` `T=0` Parity (`fleetq #16174`):** **10/10 exact match** across short prompts + `143 / 2000 / 2051 / 32768` contexts; `/metrics` confirms `vllm:spec_decode_num_drafts_total 200`, `proposed 631`, `accepted 357`, and `dynamo_model_info{family="qwen4",format="v2"} 1`.
-- **Official `localeval` Sweep (`fleetq #16175`):** `--spec mtp` speed `e6dc44bc-9ffd-4363-ae34-533669941696`, `GSM8K-25` (`96%` @ `71.4 tok/s`, `34.5 s` wall) `3f2264e1-5595-435c-bc45-9411c8f5d35d`, `--spec off` speed `2fccf0e3-ffb6-4c35-8aed-efb5cde83e5c`.
-- **Inkling2 Parity (`fleetq #16174`):** `verify_m1_parity.py --golden-cmp` **0-bit PASS** across `turbo-v5`, `p12`, and `exl3`.
+- **Build & C++ / Metal / Python Tests (`fleetq #16278` on `main` @ `4ade3b7`):** Release `-DDYNAMO_WERROR=ON` `0` warnings; `ctest` **13/13 PASS** (`176.79s`, incl. `test_qwen4_forward` 2,574 checks, `test_qwen4_kernels` 624 checks, `test_qwen4_nax` 371 checks); `check_kernel_prefixes.sh` OK (`131` declarations); `pytest tools/tests/` `110 passed, 1 skipped` (`9.42s`).
+- **Qwen4 35B G1 & G2 (`fleetq #16279`):** `test_qwen4_1m --test-1m` **30/30 PASS** (`500K`/`1M` `cos = 0.9999961`); `3x golden-dump` `0`-bit deterministic; G2 `KL21` (`<= 0.213097` threshold): `short` (`n=501`) **`0.092996`** (`top1 = 90.42%`, `0` nonfinite), `long` (`n=407`) **`0.023618`** (`top1 = 92.14%`, `0` nonfinite).
+- **Live `off == mtp` `T=0` Parity (`fleetq #16279`):** **10/10 exact match** across short prompts + `143 / 2000 / 2051 / 32768` contexts; `/metrics` omits `vllm:spec_decode_*` when `off` and records `vllm:spec_decode_num_drafts_total 161`, `proposed 482`, `accepted 263` when `mtp`.
+- **Official `localeval` + `macmon` Sweep (`fleetq #16295`):** `--spec mtp` speed (`1564 MHz` med / `1613` p90, `89.8 °C`) `da4e3c4b-3911-41b8-af3a-717057888d80`, `GSM8K-25` (`96%` @ `79.2 tok/s`, `32.9 s` wall, `1596.5 MHz` med, `69.7 °C`) `f45fa331-d81b-44b2-96cf-bc0329aa0775`, `--spec off` speed (`1615 MHz` med / `1617` p90, `82.9 °C`) `94f57e4e-7c3a-45a1-a9cb-b9928552f5a8`.
+- **Inkling2 Parity (`fleetq #16279`):** `verify_m1_parity.py --golden-cmp` **0-bit PASS** across `turbo-v5`, `p12`, and `exl3`.
