@@ -1,0 +1,98 @@
+#pragma once
+
+// src/models/qwen4/qwen4_state_codec.hpp — Qwen4 per-slot recurrent state + `cache::RecurrentStateCodec`.
+//
+// Qwen4SlotState (roadmap §6.2), one per KV-manager slot, bound through `SequenceKVState::family`:
+//   gdn_state[2]  F32  [L_gdn, Hv, 128, 128]  (index `gdn_cur` = committed; the other half is the M3 verify buffer)
+//   gdn_conv[2]   BF16 [L_gdn, 3, C_gdn]      (ping-pong: gdn_conv requires state_out != state_in)
+//   gdn_tape      U8   [7, L_gdn, tape_row]   (M3 commit-by-replay; reserved so the wired budget matches §8.1)
+//   ple_ring[2]   BF16 [9, hc * D]            (ping-pong: ple_conv requires ring_out != ring_in)
+//   ple_ctx       I32  [2]                    (last two ids; [EOS, EOS] at sequence start)
+//   qsa_tail      BF16 [L_full, 4, 128]       (raw indexer k of the incomplete group, slot = pos % 4)
+//   qsa_keys[l]   BF16 [ceil(max_len/4), 128] per full layer (contiguous QSA pool read by the kernels; full pages are
+//                 mirrored into the paged KV pool's index plane before radix insertion, see mirror_qsa_keys_to_pool)
+// Wired state = everything except qsa_keys (unwired, demand-paged): ~129 MiB on 35B.
+//
+// Snapshot sections (layout v1, offsets 16 KiB aligned; captured exactly at a 64-token grid point N):
+//   GDNS gdn_state[cur] | GDNC gdn_conv[cur] | QSAT qsa_tail | PLEC ple_ring[cur] ++ ple_ctx |
+//   PKVS for each full layer: K rows [floor256(N), N) | V rows [floor256(N), N) | QSA keys of groups [floor256(N)/4, N/4)
+// Capture/restore are CPU memcpys on shared buffers; callers guarantee the GPU is idle for the slot.
+
+#include "qwen4_config.hpp"
+
+#include "dynamo/kv_cache.hpp"
+#include "dynamo/metal_ctx.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace dynamo::qwen4 {
+
+struct Qwen4SlotState final : FamilySlotState {
+    std::array<MetalBuffer, 2> gdn_state;
+    std::array<MetalBuffer, 2> gdn_conv;
+    MetalBuffer                gdn_tape;
+    std::array<MetalBuffer, 2> ple_ring;
+    MetalBuffer                qsa_tail;
+    std::vector<MetalBuffer>   qsa_keys;      // [L_full]
+    uint32_t gdn_cur  = 0;
+    uint32_t conv_cur = 0;
+    uint32_t ple_cur  = 0;
+    int32_t  ple_ctx[2] = {0, 0};
+    uint32_t qsa_groups_cap = 0;
+
+    static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
+                         std::unique_ptr<Qwen4SlotState>* out);
+    // Zero every recurrent buffer and reset cursors / n-gram context (cold admission).
+    void     reset(int32_t eos) noexcept;
+    uint64_t wired_bytes() const noexcept;
+    void     for_each_wired(void (*fn)(void*, const MetalBuffer&), void* ctx) const;
+};
+
+class Qwen4StateCodec final : public RecurrentStateCodec {
+public:
+    explicit Qwen4StateCodec(const Qwen4Config& cfg);
+
+    // The manager is created with this codec, so the back-pointer is bound right after KVCacheManager::create.
+    void set_manager(const KVCacheManager* mgr) noexcept { mgr_ = mgr; }
+
+    ModelFamily family() const noexcept override { return ModelFamily::Qwen4; }
+    uint16_t layout_version() const noexcept override;
+    uint32_t resume_granularity() const noexcept override;
+    uint32_t max_resume_backoff() const noexcept override { return 0; }
+    uint32_t min_pass_rows() const noexcept override { return 0; }
+    bool     is_snapshot_boundary(int32_t token_id) const noexcept override;
+    uint64_t snapshot_bytes(const SequenceKVState& slot, uint32_t prompt_len) const noexcept override;
+    Status   capture(const SequenceKVState& slot, MetalCommandStream& stream, uint32_t prompt_len,
+                     RecurrentStateSnapshot* out) override;
+    Status   restore(SequenceKVState& slot, MetalCommandStream& stream, const RecurrentStateSnapshot& snap,
+                     uint32_t resume_len) override;
+
+    // Copy the QSA keys of the FULL pages [first_token / pt, n_tokens / pt) into the pool's index plane (before
+    // radix insertion). `first_token` is the resume cursor of this sequence: every full page below
+    // first_token / pt was restored from the radix tree and is SHARED (pinned, readable concurrently by the SSD
+    // writers and other slots' restores), so it is never written. The page holding first_token (when it is not
+    // page-aligned) is exclusively owned: the engine's lookup re-queries with a truncated prompt whenever that page
+    // could have been restored from the radix tree (ensure_capacity does not copy-on-write a radix page held by a
+    // single slot), so it is always freshly allocated.
+    // `written` (optional) receives the physical page ids written.
+    Status mirror_qsa_keys_to_pool(const SequenceKVState& slot, uint32_t first_token, uint32_t n_tokens,
+                                   std::vector<int32_t>* written = nullptr) const;
+
+private:
+    struct Layout {
+        uint64_t gdn_state = 0, gdn_conv = 0, qsa_tail = 0, ple = 0, pkv = 0;
+        uint64_t off[5] = {0, 0, 0, 0, 0};
+        uint64_t total = 0;
+        uint32_t partial_rows = 0, partial_groups = 0, base = 0;
+    };
+    Layout   layout_for(uint32_t prompt_len) const noexcept;
+    uint32_t page_tokens() const noexcept;
+
+    Qwen4Config            cfg_;
+    const KVCacheManager*  mgr_ = nullptr;
+};
+
+} // namespace dynamo::qwen4

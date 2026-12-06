@@ -1,8 +1,13 @@
-// src/models/qwen4/qwen4_backend.cpp — Qwen4 `ModelBackend` (M1 STUB, roadmap §4.2 / §8.1 / §8.2).
+// src/models/qwen4/qwen4_backend.cpp — Qwen4 `ModelBackend` (roadmap §4.2 / §8.1 / §8.2).
 //
-// M1 ships only the family identity, defaults and paged-KV geometry so `ModelRegistry`, `dynamo-serve`
-// auto-detection and `/server_info` can name the family. Engine / tokenizer / template / parser creation
-// return `ErrorCode::Unsupported` until M2 (engine, tokenizer) and M3 (MTP).
+// M2: engine (Qwen4Engine, spec off), tokenizer (canonical Qwen4Tiktoken with Qwen4HfTokenizerJson fallback),
+// ChatML template and the <think>/<tool_call> streaming parser. MTP speculative decoding lands in M3.
+
+#include "qwen4_config.hpp"
+#include "qwen4_graph.hpp"
+
+#include "format/json_meta.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
 
 #include "dynamo/engine.hpp"
 #include "dynamo/kv_cache.hpp"
@@ -11,10 +16,21 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace dynamo::qwen4 {
 
 namespace {
+
+// The canonical tokenizer hard-asserts the 248,320-id vocabulary; synthetic (tiny) bundles declare their own size.
+bool canonical_vocab(const BundleInfo& info) {
+    if (info.json_meta.empty()) return true;
+    format::JsonMeta m;
+    if (!format::JsonMeta::parse(info.json_meta, &m).ok()) return true;
+    uint64_t v = 0;
+    if (!m.has("/tokenizer/vocab_size") || !m.get_u64("/tokenizer/vocab_size", &v).ok()) return true;
+    return v == 248320u;
+}
 
 class Qwen4Backend final : public ModelBackend {
 public:
@@ -57,33 +73,78 @@ public:
         if (info.family != ModelFamily::Qwen4) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4::kv_geometry_spec: bundle is not a Qwen4 bundle");
         }
+        const uint32_t mtp = cfg.spec.mode == SpecMode::Mtp ? 1u : 0u;
         KVGeometrySpec s{};
-        s.num_full_layers      = 10u + (cfg.spec.mode == SpecMode::Mtp ? 1u : 0u); // 10 full-attn layers (+1 MTP)
+        s.num_full_layers      = 10u + mtp; // 35B: 10 full-attn layers (+1 MTP)
         s.num_kv_heads         = 2;
         s.head_dim             = 256;
         s.sink_anchor_tokens   = 0;
         s.hot_tail_tokens      = 0;
         s.index_key_dim        = 128; // QSA compressed key row (BF16), one per group
         s.index_compress_ratio = 4;
+        // Config-driven geometry when the bundle carries v2 JSON metadata (e.g. tiny fixtures).
+        Qwen4Config c;
+        if (!info.json_meta.empty() && parse_qwen4_config(info, &c).ok()) {
+            s.num_full_layers = c.num_full() + mtp;
+            s.num_kv_heads    = c.num_kv_heads;
+            s.head_dim        = c.head_dim;
+        }
         *out = s;
         return Status::Ok();
     }
 
-    Status create_engine(const EngineConfig&, const BundleInfo&, std::unique_ptr<Engine>*) const override {
-        return Status::Err(ErrorCode::Unsupported, "qwen4: engine not implemented in M1 (lands in M2)");
+    Status create_engine(const EngineConfig& cfg, const BundleInfo& info, std::unique_ptr<Engine>* out) const override {
+        if (out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4::create_engine: null out pointer");
+        }
+        out->reset();
+        if (info.family != ModelFamily::Qwen4 || info.format_version != kDynamoFormatVersionV2) {
+            return Status::Err(ErrorCode::Unsupported, "qwen4: engine requires a Qwen4 .dynamo v2 bundle");
+        }
+        std::unique_ptr<Qwen4Engine> e;
+        Status st = Qwen4Engine::create(cfg, info, &e);
+        if (!st.ok()) return st;
+        *out = std::move(e);
+        return Status::Ok();
     }
 
-    Status create_tokenizer(const std::string&, const BundleInfo&, std::unique_ptr<Tokenizer>*) const override {
-        return Status::Err(ErrorCode::Unsupported, "qwen4: tokenizer backend not wired in M1 (lands in M2)");
+    Status create_tokenizer(const std::string& tokenizer_dir, const BundleInfo& info,
+                            std::unique_ptr<Tokenizer>* out) const override {
+        if (out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4::create_tokenizer: null out pointer");
+        }
+        out->reset();
+        const bool canonical = canonical_vocab(info);
+        const TokenizerKind kind = info.tokenizer_kind;
+        if (kind != TokenizerKind::Unknown && kind != TokenizerKind::Qwen4Tiktoken &&
+            kind != TokenizerKind::Qwen4HfTokenizerJson) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4::create_tokenizer: bundle tokenizer_kind is not Qwen4");
+        }
+        // Canonical tiktoken.model first (unless the bundle explicitly asks for tokenizer.json), then the
+        // HF tokenizer.json compatibility loader.
+        Status st = Status::Err(ErrorCode::IoError, "qwen4::create_tokenizer: not attempted");
+        if (kind != TokenizerKind::Qwen4HfTokenizerJson) {
+            st = load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, tokenizer_dir, out, canonical);
+            if (st.ok()) return st;
+        }
+        Status hf = load_qwen4_tokenizer(TokenizerKind::Qwen4HfTokenizerJson, tokenizer_dir, out, canonical);
+        if (hf.ok()) return hf;
+        if (kind == TokenizerKind::Qwen4HfTokenizerJson) {
+            Status tk = load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, tokenizer_dir, out, canonical);
+            if (tk.ok()) return tk;
+        }
+        return Status::Err(hf.code, "qwen4::create_tokenizer: " + st.message + "; fallback: " + hf.message);
     }
 
-    Status create_chat_template(const Tokenizer&, const BundleInfo&,
-                                std::unique_ptr<ChatTemplateRenderer>*) const override {
-        return Status::Err(ErrorCode::Unsupported, "qwen4: chat template not wired in M1 (lands in M2)");
+    Status create_chat_template(const Tokenizer& tok, const BundleInfo& info,
+                                std::unique_ptr<ChatTemplateRenderer>* out) const override {
+        (void)info;
+        return create_qwen4_chat_template(tok, out);
     }
 
-    std::unique_ptr<ReasoningStreamParser> create_reasoning_parser(const Tokenizer&, bool) const override {
-        return nullptr; // Unsupported in M1
+    std::unique_ptr<ReasoningStreamParser> create_reasoning_parser(const Tokenizer& tok,
+                                                                   bool starts_in_reasoning) const override {
+        return create_qwen4_reasoning_parser(tok, starts_in_reasoning);
     }
 };
 
