@@ -12,10 +12,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -144,10 +146,14 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
 
     // ---- 1. dense wired byte ranges -> islands -> wrapped spans ------------------------------------------------
     struct Range { uint64_t lo, hi; };
+    const bool want_mtp = opts.load_mtp && c.mtp_included && c.mtp_layers == 1;
+    auto skip_dense = [&](const TensorEntry& e, const std::string& name) {
+        return e.unwired || is_expert_tensor(name) || (!want_mtp && (e.desc.tensor_flags & kTensorMtpModule) != 0);
+    };
     std::vector<Range> ranges;
     for (const TensorEntry& e : I.bundle->tensors()) {
         const std::string name(e.desc.name);
-        if (e.unwired || is_expert_tensor(name) || (e.desc.tensor_flags & kTensorMtpModule) != 0) continue;
+        if (skip_dense(e, name)) continue;
         if (e.data.host_ptr == nullptr || e.desc.byte_length == 0) continue;
         const uint64_t off = static_cast<uint64_t>(static_cast<const uint8_t*>(e.data.host_ptr) - wbase);
         ranges.push_back({off, off + e.desc.byte_length});
@@ -188,7 +194,7 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
     };
     for (const TensorEntry& e : I.bundle->tensors()) {
         const std::string name(e.desc.name);
-        if (e.unwired || is_expert_tensor(name) || (e.desc.tensor_flags & kTensorMtpModule) != 0) continue;
+        if (skip_dense(e, name)) continue;
         if (e.data.host_ptr == nullptr || e.desc.byte_length == 0) continue;
         BufferView v;
         const uint64_t off = static_cast<uint64_t>(static_cast<const uint8_t*>(e.data.host_ptr) - wbase);
@@ -215,15 +221,15 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
     auto tensor_off = [&](const void* p) -> uint64_t {
         return static_cast<uint64_t>(static_cast<const uint8_t*>(p) - wbase);
     };
-    w->layers.resize(c.num_layers);
-    for (uint32_t l = 0; l < c.num_layers; ++l) {
-        LayerWeights& L = w->layers[l];
-        L.full = c.is_full[l] != 0;
-        L.sub  = c.sub_index[l];
-        QW4W_TRY(I.hc(names::attn_hc(l), c, true, &L.attn_hc));
-        QW4W_TRY(I.hc(names::mlp_hc(l), c, true, &L.mlp_hc));
+    // Dense per-layer tensors. `lp` = layer prefix ("model.language_model.layers.{l}." or "mtp.layers.0.").
+    auto load_layer = [&](const std::string& lp, bool full, uint32_t sub, LayerWeights* Lp) -> Status {
+        LayerWeights& L = *Lp;
+        L.full = full;
+        L.sub  = sub;
+        QW4W_TRY(I.hc(lp + "attn_hyper_connection.", c, true, &L.attn_hc));
+        QW4W_TRY(I.hc(lp + "mlp_hyper_connection.", c, true, &L.mlp_hc));
         if (L.full) {
-            const std::string p = names::self_attn(l);
+            const std::string p = lp + "self_attn.";
             const uint64_t hd = c.head_dim, Hq = c.num_heads, Hk = c.num_kv_heads;
             QW4W_TRY(I.bf16(p + "q_proj.weight", 2u * Hq * hd * D, &L.attn.q));
             QW4W_TRY(I.bf16(p + "k_proj.weight", Hk * hd * D, &L.attn.k));
@@ -236,7 +242,7 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
             QW4W_TRY(I.bf16(p + "indexer.q_layernorm.weight", c.idx_head_dim, &L.attn.idx_q_norm));
             QW4W_TRY(I.bf16(p + "indexer.k_layernorm.weight", c.idx_head_dim, &L.attn.idx_k_norm));
         } else {
-            const std::string p = names::linear_attn(l);
+            const std::string p = lp + "linear_attn.";
             const uint64_t C = c.gdn_conv_dim(), Hv = c.lin_v_heads;
             QW4W_TRY(I.bf16(p + "in_proj_qkv.weight", C * D, &L.gdn.qkv));
             QW4W_TRY(I.bf16(p + "in_proj_z.weight", Hv * 128u * D, &L.gdn.z));
@@ -248,25 +254,56 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
             QW4W_TRY(I.bf16(p + "norm.weight", 128u, &L.gdn.norm));
             QW4W_TRY(I.bf16(p + "out_proj.weight", D * Hv * 128u, &L.gdn.out));
         }
-        const std::string mp = names::mlp(l);
+        const std::string mp = lp + "mlp.";
         QW4W_TRY(I.bf16(mp + "gate.weight", E * D, &L.moe.router));
         QW4W_TRY(I.bf16(mp + "shared_expert.gate_proj.weight", Is * D, &L.moe.sh_gate));
         QW4W_TRY(I.bf16(mp + "shared_expert.up_proj.weight", Is * D, &L.moe.sh_up));
         QW4W_TRY(I.bf16(mp + "shared_expert.down_proj.weight", D * Is, &L.moe.sh_down));
         QW4W_TRY(I.bf16(mp + "shared_expert_gate.weight", D, &L.moe.sh_gate_scalar));
+        return Status::Ok();
+    };
 
-        // ---- restack routed experts [E, I, D] (+ scales) into one wired buffer per layer ----------------------
-        MetalBuffer eb;
-        QW4W_TRY(device.alloc_shared(expert_bytes, kPage, &eb));
-        auto* dst = static_cast<uint8_t*>(eb.host_ptr);
-        if (dst == nullptr) return werr("expert buffer has no host pointer");
-        struct ProjDesc { const char* name; uint64_t woff, soff; uint64_t n, k; };
-        const ProjDesc projs[3] = {{"gate_proj", off_gate, off_sg, Iff, D},
-                                   {"up_proj", off_up, off_su, Iff, D},
-                                   {"down_proj", off_down, off_sd, D, Iff}};
+    // ---- restack routed experts [E, I, D] (+ scales) into one wired buffer per layer ----------------------------
+    // One job per trunk layer (+ the MTP layer). Buffers are allocated serially (device bookkeeping); the memcpys
+    // run on min(jobs, 8) threads pulling job indices from an atomic counter. Same layout as the serial M2 loader.
+    struct RestackJob {
+        std::string        mlp_prefix;   // "...layers.{l}.mlp."
+        MoeExpertWeights*  ew = nullptr;
+        MetalBuffer        buf;
+        std::vector<Range> src;          // copied source ranges (relative to the wired slab)
+        Status             st = Status::Ok();
+    };
+    std::vector<RestackJob> jobs;
+    w->layers.resize(c.num_layers);
+    for (uint32_t l = 0; l < c.num_layers; ++l) {
+        QW4W_TRY(load_layer(names::layer(l), c.is_full[l] != 0, c.sub_index[l], &w->layers[l]));
+        jobs.push_back(RestackJob{names::mlp(l), &w->layers[l].moe.experts, {}, {}, Status::Ok()});
+    }
+    if (want_mtp) {
+        MtpWeights& M = w->mtp;
+        const std::string mp = names::kMtpPrefix;
+        QW4W_TRY(I.bf16(mp + "pre_fc_norm_embedding.weight", D, &M.pre_fc_norm_embedding));
+        QW4W_TRY(I.bf16(mp + "fc_embedding.weight", D * D, &M.fc_embedding));
+        QW4W_TRY(I.bf16(mp + "pre_fc_norm_hidden.weight", W, &M.pre_fc_norm_hidden));
+        QW4W_TRY(I.bf16(mp + "fc_hidden.weight", D * D, &M.fc_hidden));
+        QW4W_TRY(I.hc(mp + "hyper_connection_mixer.", c, /*inject=*/false, &M.mixer));
+        QW4W_TRY(load_layer(mp + "layers.0.", /*full=*/true, c.num_full(), &M.layer));
+        jobs.push_back(RestackJob{mp + "layers.0.mlp.", &M.layer.moe.experts, {}, {}, Status::Ok()});
+        M.present = true;
+    }
+    for (RestackJob& j : jobs) {
+        QW4W_TRY(device.alloc_shared(expert_bytes, kPage, &j.buf));
+        if (j.buf.host_ptr == nullptr) return werr("expert buffer has no host pointer");
+    }
+    struct ProjDesc { const char* name; uint64_t woff, soff; uint64_t n, k; };
+    const ProjDesc projs[3] = {{"gate_proj", off_gate, off_sg, Iff, D},
+                               {"up_proj", off_up, off_su, Iff, D},
+                               {"down_proj", off_down, off_sd, D, Iff}};
+    auto run_job = [&](RestackJob& j) -> Status {
+        auto* dst = static_cast<uint8_t*>(j.buf.host_ptr);
         for (uint64_t e = 0; e < E; ++e) {
             for (const ProjDesc& pd : projs) {
-                const std::string nm = names::expert(l, static_cast<uint32_t>(e), pd.name);
+                const std::string nm = j.mlp_prefix + "experts." + std::to_string(e) + "." + pd.name + ".weight";
                 const TensorEntry* te = I.bundle->find_tensor(nm);
                 if (te == nullptr) return werr("missing expert tensor " + nm);
                 if (te->desc.dtype != static_cast<uint16_t>(DType::FP8_E4M3) ||
@@ -280,22 +317,42 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
                 std::memcpy(dst + pd.woff + e * eg, te->data.host_ptr, eg);
                 std::memcpy(dst + pd.soff + e * es, te->aux.host_ptr, es);
                 const uint64_t wo = tensor_off(te->data.host_ptr), so = tensor_off(te->aux.host_ptr);
-                expert_src.push_back({wo, wo + eg});
-                expert_src.push_back({so, so + es});
+                j.src.push_back({wo, wo + eg});
+                j.src.push_back({so, so + es});
             }
         }
-        MoeExpertWeights& ew = L.moe.experts;
-        ew.w_gate = eb.view(off_gate, E * eg);
-        ew.w_up   = eb.view(off_up, E * eg);
-        ew.w_down = eb.view(off_down, E * eg);
-        ew.s_gate = eb.view(off_sg, E * es);
-        ew.s_up   = eb.view(off_su, E * es);
-        ew.s_down = eb.view(off_sd, E * es);
+        return Status::Ok();
+    };
+    {
+        const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
+        const uint32_t want = opts.restack_jobs != 0 ? opts.restack_jobs : hw;
+        const uint32_t nthreads = std::max(1u, std::min<uint32_t>({want, 8u, static_cast<uint32_t>(jobs.size())}));
+        std::atomic<size_t> next{0};
+        // Each job writes only its own RestackJob (status + ranges): no shared mutable state besides `next`.
+        auto worker = [&] {
+            for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) jobs[i].st = run_job(jobs[i]);
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(nthreads - 1u);
+        for (uint32_t t = 1; t < nthreads; ++t) pool.emplace_back(worker);
+        worker();
+        for (std::thread& t : pool) t.join();
+    }
+    for (RestackJob& j : jobs) {
+        if (!j.st.ok()) return j.st; // first failing job in layer order (deterministic)
+        MoeExpertWeights& ew = *j.ew;
+        ew.w_gate = j.buf.view(off_gate, E * eg);
+        ew.w_up   = j.buf.view(off_up, E * eg);
+        ew.w_down = j.buf.view(off_down, E * eg);
+        ew.s_gate = j.buf.view(off_sg, E * es);
+        ew.s_up   = j.buf.view(off_su, E * es);
+        ew.s_down = j.buf.view(off_sd, E * es);
         ew.n_experts = c.num_experts;
         ew.d_model   = c.hidden;
         ew.d_ff      = c.moe_inter;
-        I.experts.push_back(eb);
-        I.track(eb);
+        I.experts.push_back(j.buf);
+        I.track(j.buf);
+        expert_src.insert(expert_src.end(), j.src.begin(), j.src.end());
     }
 
     // ---- 2b. drop the copied expert source pages from the page cache ---------------------------------------------

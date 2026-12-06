@@ -79,6 +79,18 @@ struct PleWeights {
     Qw4PleHashConsts consts{};
 };
 
+// MTP module (contract §8.3): fusion (pre-fc norms + fc projections), one full-attention decoder layer and its own
+// final hyper-connection mixer (the head reuses the trunk lm_head).
+struct MtpWeights {
+    bool         present = false;
+    BufferView   pre_fc_norm_embedding;  // BF16 [D]
+    BufferView   fc_embedding;           // BF16 [D, D]
+    BufferView   pre_fc_norm_hidden;     // BF16 [hc * D] (global RMS over hc * D)
+    BufferView   fc_hidden;              // BF16 [D, D] (applied per stream)
+    LayerWeights layer;                  // full = true, sub = num_full() (paged KV plane f_mtp)
+    HcWeights    mixer;                  // mtp.hyper_connection_mixer (no inject)
+};
+
 struct ResidencyAudit {
     uint64_t unwired_bytes_in_residency_sets = 0; // MUST be 0
     uint32_t audited_buffers                 = 0; // engine-created Metal buffers checked for overlap
@@ -92,6 +104,8 @@ struct WeightLoadOptions {
     bool wire_weights_on_start = true;
     bool prefault_unwired      = false;
     bool verify_checksums      = false;
+    bool load_mtp              = false;   // resolve + wire the MTP module (needs mtp_included && mtp_layers == 1)
+    uint32_t restack_jobs      = 0;       // expert restack threads (0 => hardware concurrency); capped at 8
 };
 
 class Qwen4Weights final {
@@ -110,6 +124,7 @@ public:
     HcWeights                 mixer;
     std::vector<LayerWeights> layers;
     PleWeights                ple;
+    MtpWeights                mtp;
 
     // Register an engine-created Metal buffer for the residency audit (host-address overlap check).
     void track_buffer(const MetalBuffer& buf);

@@ -17,6 +17,7 @@ namespace dynamo::qwen4 {
 // ---------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kFamilyConfigVersion   = 1;   // JSON "family_config_version"
 inline constexpr uint16_t kCodecLayoutVersion    = 1;   // RecurrentStateCodec::layout_version (bump on any change)
+inline constexpr uint16_t kCodecLayoutVersionMtp = 2;   // with_mtp slots: + MTP paged layer, QSAT/PKVS +1 layer, MTPX
 inline constexpr uint32_t kResumeGranularity     = 64;  // absolute GDN chunk grid (contract §4.5, roadmap §6.6)
 inline constexpr uint32_t kBuildFingerprintVersion = 1; // salts the BLAKE3 build fingerprint
 
@@ -26,6 +27,7 @@ inline constexpr uint32_t kTagGdnConv   = snapshot_tag('G', 'D', 'N', 'C'); // B
 inline constexpr uint32_t kTagQsaTail   = snapshot_tag('Q', 'S', 'A', 'T'); // BF16 [L_full, 4, 128]
 inline constexpr uint32_t kTagPleConv   = snapshot_tag('P', 'L', 'E', 'C'); // BF16 [9, hc*D] ++ I32 ple_ngram_ctx[2]
 inline constexpr uint32_t kTagPartialKv = snapshot_tag('P', 'K', 'V', 'S'); // per full layer: K rows, V rows, QSA keys
+inline constexpr uint32_t kTagMtpX      = snapshot_tag('M', 'T', 'P', 'X'); // BF16 mtp_last_x [hc*D] ++ U32 [4] flags
 
 // ---------------------------------------------------------------------------------------------------------
 // Qwen4-35B-A3B-FP8 contract §1.1 dimensions (asserted when the bundle claims the 35B geometry)
@@ -61,7 +63,9 @@ inline constexpr uint64_t kDefaultPleSeed = 1234ULL;
 // ---------------------------------------------------------------------------------------------------------
 // Engine limits
 // ---------------------------------------------------------------------------------------------------------
-inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (sequential per slot in M2)
+inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (one batched frame, M3)
+inline constexpr uint32_t kMaxSpecK             = 7;    // MTP draft chain length k in 1..7 (verify rows R = k + 1 <= 8)
+inline constexpr uint32_t kNaxMinRows           = 16;   // prompt passes with >= 16 rows use the NAX prefill kernels
 inline constexpr uint32_t kMaxPassRows          = 1024; // activation scratch rows per prefill pass (multiple of 64)
 inline constexpr uint32_t kGdnChunkCallTokens   = 512;  // gdn_chunk tokens per dispatch (bounds the work scratch)
 inline constexpr uint32_t kQsaRowBlock          = 64;   // QSA score/topk/sparse-attention query rows per block
@@ -71,6 +75,6 @@ inline constexpr uint32_t kWeightShardCount     = 20;   // residency shards 0..1
 inline constexpr uint32_t kRuntimeShardFirst    = 20;   // shards 20..23 hold scratch / slot state / PLE staging
 inline constexpr uint32_t kRuntimeShardCount    = 4;
 inline constexpr uint32_t kPleStagingBuffers    = 2;    // double-buffered wired PLE staging ring
-inline constexpr uint32_t kGdnTapeRows          = 7;    // replay tape rows (R <= 8 verify; reserved for M3 spec)
+inline constexpr uint32_t kGdnTapeRows          = 7;    // replay tape rows (R <= 8 verify: rows - 1 tape rows)
 
 } // namespace dynamo::qwen4

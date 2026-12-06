@@ -8,7 +8,9 @@
 //   the out projection -> HcRead -> sparse MoE (8-row blocks, HcWrite fused in combine) } -> final mixer -> lm_head.
 // Prompt passes run on the absolute 64-token grid (resume granularity 64); every pass boundary except the prompt
 // end is a multiple of 64, and the prompt is split at floor64(P) where the prefix snapshot is captured.
-// Decode: B <= 16 slots, one R = 1 step per slot (sequential), speculative decoding off (M3).
+// Prompt passes of >= 16 rows use the Metal 4 NAX kernels (dense GEMM / grouped MoE / chunked GDN / attention).
+// Decode: B <= 16 slots in one rows-exact frame (0-bit identical to B = 1); B == 1 with MTP active runs the
+// speculative path (MTP draft chain -> R = k + 1 verify -> commit-by-replay), 0-bit identical to Off at T = 0.
 //
 // Hot-path rules (AGENTS.md §2.1): no virtual calls, std::function, per-layer heap allocation or string lookups
 // inside a pass (weights resolved to POD views at load, scratch preallocated, KV views cached per pass).
@@ -33,7 +35,13 @@ struct DebugForwardOptions {
     bool     use_prefix_cache = false; // lookup_and_restore before the prompt + capture at floor64(P)
     bool     all_logits       = false; // logits of every evaluated prompt row (else only the last prompt row)
     bool     collect_layers   = false; // per-layer X (after the MoE HcWrite) + final mixer output for prompt rows
-    uint32_t greedy_tokens    = 0;     // greedy R = 1 decode steps after the prompt (logits of each recorded)
+    uint32_t greedy_tokens    = 0;     // greedy tokens generated after the prompt (logits of each recorded)
+    bool     spec             = false; // greedy MTP speculative steps (when MTP is active) instead of R = 1 steps
+    uint32_t spec_k           = 0;     // draft length per spec step (0 = 4; clamped to 1..7)
+    std::vector<int32_t> oracle;       // test draft injection: expected generated tokens after the first one
+    uint32_t force_accept     = 0xFFFFFFFFu; // with oracle: drafts 1..force_accept follow it, later drafts are wrong
+    bool     collect_mtp      = false; // MTP logits of every prompt warm row (mtp_logits)
+    bool     head_screen      = false; // non-spec steps take the HeadScreen greedy path (gen_logits then empty)
 };
 
 struct DebugForwardResult {
@@ -55,9 +63,16 @@ struct DebugForwardResult {
     std::vector<int32_t>  shared_page_ids;   // radix-shared full pages restored by the lookup ([0, cached / pt))
     std::vector<int32_t>  mirrored_page_ids; // pool pages whose QSA index plane this prompt wrote at capture
     std::vector<int32_t>  resume_page_ids;   // every slot page right after the lookup (incl. the resume page)
+    std::vector<int32_t>  final_page_ids;    // every slot page at the end (after copy-on-write of shared pages)
     uint32_t              lookup_requeries = 0; // lookups repeated to get an exclusive (non-radix) resume page
     std::vector<int32_t>  gen_tokens;        // first token = argmax of the last prompt row, then greedy steps
     std::vector<float>    gen_logits;        // [greedy_tokens, V] logits of each decode step
+    // MTP (spec / collect_mtp)
+    uint32_t              spec_steps = 0, spec_proposed = 0, spec_accepted = 0;
+    std::vector<uint32_t> spec_m;            // committed rows per spec step (accepted + 1)
+    std::vector<float>    mtp_logits;        // [warm rows, V] MTP logits of prompt rows c = first..P-2 (collect_mtp)
+    std::vector<int32_t>  mtp_chain_ids;     // draft ids of the first spec step
+    std::vector<float>    mtp_chain_logits;  // [k, V] MTP step logits of the first spec step
 };
 
 // CPU sampling-filter scratch: sized to the vocabulary once per engine (no per-step heap allocation).
@@ -112,12 +127,23 @@ public:
     // ---- test hooks ----------------------------------------------------------------------------------------
     Status             debug_forward(const std::vector<int32_t>& ids, const DebugForwardOptions& opts,
                                      DebugForwardResult* out);
+    // Batched greedy decode of B <= 16 prompts in lockstep (one decode_batch frame per step, no HeadScreen):
+    // per prompt, gen_tokens (first = argmax of the last prompt row) + gen_logits [steps, V].
+    Status             debug_decode_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t steps,
+                                          std::vector<DebugForwardResult>* out);
     ResidencyAudit     residency_audit() const;
     uint64_t           unwired_ple_bytes_in_residency_sets() const;
     const Qwen4Config& config() const noexcept;
     EngineMemoryReport memory_report() const noexcept;
     // Fault injection: the next slot acquisition (serving admit or debug hook) fails with Busy.
     void               debug_fail_next_acquire() noexcept;
+    // M3: NAX prefill toggle (parity tests), availability of NAX / MTP / HeadScreen, largest decode batch seen.
+    void               debug_set_nax_enabled(bool on) noexcept;
+    bool               nax_available() const noexcept;
+    bool               mtp_active() const noexcept;
+    bool               head_screen_available() const noexcept;
+    uint32_t           debug_max_decode_batch() const noexcept;
+    void               debug_reset_max_decode_batch() noexcept;
 
     struct Impl;
 

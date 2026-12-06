@@ -11,11 +11,17 @@
 //   qsa_tail      BF16 [L_full, 4, 128]       (raw indexer k of the incomplete group, slot = pos % 4)
 //   qsa_keys[l]   BF16 [ceil(max_len/4), 128] per full layer (contiguous QSA pool read by the kernels; full pages are
 //                 mirrored into the paged KV pool's index plane before radix insertion, see mirror_qsa_keys_to_pool)
+//   mtp_last_x    BF16 [1, hc * D]            (with_mtp: trunk streams X[N - 1] of the last committed row; the MTP
+//                                              row N - 1 pairs it with the NEXT token, which is not known yet)
 // Wired state = everything except qsa_keys (unwired, demand-paged): ~129 MiB on 35B.
 //
-// Snapshot sections (layout v1, offsets 16 KiB aligned; captured exactly at a 64-token grid point N):
+// MTP (with_mtp, M3): the MTP layer is one more paged full-attention layer f_mtp = num_full(); qsa_tail / qsa_keys
+// cover num_full() + 1 layers. MTP KV row c holds (X[c], token[c + 1]) at RoPE position c + 1, QSA grouped by c.
+//
+// Snapshot sections (layout v1 / v2 = with_mtp, offsets 16 KiB aligned; captured exactly at a 64-token grid point N):
 //   GDNS gdn_state[cur] | GDNC gdn_conv[cur] | QSAT qsa_tail | PLEC ple_ring[cur] ++ ple_ctx |
-//   PKVS for each full layer: K rows [floor256(N), N) | V rows [floor256(N), N) | QSA keys of groups [floor256(N)/4, N/4)
+//   PKVS for each paged layer: K rows [floor256(N), N) | V rows [floor256(N), N) | QSA keys of groups [floor256(N)/4, N/4)
+//   | MTPX (v2 only) mtp_last_x ++ U32 {mtp_ready, 0, 0, 0}
 // Capture/restore are CPU memcpys on shared buffers; callers guarantee the GPU is idle for the slot.
 
 #include "qwen4_config.hpp"
@@ -36,15 +42,20 @@ struct Qwen4SlotState final : FamilySlotState {
     MetalBuffer                gdn_tape;
     std::array<MetalBuffer, 2> ple_ring;
     MetalBuffer                qsa_tail;
-    std::vector<MetalBuffer>   qsa_keys;      // [L_full]
+    std::vector<MetalBuffer>   qsa_keys;      // [L_full (+ 1 MTP)]
+    MetalBuffer                mtp_last_x;    // with_mtp: BF16 [1, hc * D]
     uint32_t gdn_cur  = 0;
     uint32_t conv_cur = 0;
     uint32_t ple_cur  = 0;
     int32_t  ple_ctx[2] = {0, 0};
     uint32_t qsa_groups_cap = 0;
+    bool     with_mtp  = false;
+    // MTP KV rows [0, seq_len - 1) are committed and mtp_last_x = X[seq_len - 1]. Cleared (sticky until the slot is
+    // reset) whenever the trunk advances without the MTP layer (batched decode B > 1, spec bypassed).
+    bool     mtp_ready = false;
 
     static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
-                         std::unique_ptr<Qwen4SlotState>* out);
+                         std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false);
     // Zero every recurrent buffer and reset cursors / n-gram context (cold admission).
     void     reset(int32_t eos) noexcept;
     uint64_t wired_bytes() const noexcept;
@@ -53,7 +64,10 @@ struct Qwen4SlotState final : FamilySlotState {
 
 class Qwen4StateCodec final : public RecurrentStateCodec {
 public:
-    explicit Qwen4StateCodec(const Qwen4Config& cfg);
+    explicit Qwen4StateCodec(const Qwen4Config& cfg, bool with_mtp = false);
+    bool with_mtp() const noexcept { return with_mtp_; }
+    // Paged full-attention layers handled by the codec: num_full() (+ 1 MTP layer when with_mtp).
+    uint32_t paged_layers() const noexcept { return cfg_.num_full() + (with_mtp_ ? 1u : 0u); }
 
     // The manager is created with this codec, so the back-pointer is bound right after KVCacheManager::create.
     void set_manager(const KVCacheManager* mgr) noexcept { mgr_ = mgr; }
@@ -82,9 +96,12 @@ public:
                                    std::vector<int32_t>* written = nullptr) const;
 
 private:
+    static constexpr uint32_t kMaxSections = 6;
     struct Layout {
-        uint64_t gdn_state = 0, gdn_conv = 0, qsa_tail = 0, ple = 0, pkv = 0;
-        uint64_t off[5] = {0, 0, 0, 0, 0};
+        uint32_t n = 5;                                  // section count (6 with MTPX)
+        uint32_t tag[kMaxSections]{};
+        uint64_t size[kMaxSections]{};
+        uint64_t off[kMaxSections]{};
         uint64_t total = 0;
         uint32_t partial_rows = 0, partial_groups = 0, base = 0;
     };
@@ -92,6 +109,7 @@ private:
     uint32_t page_tokens() const noexcept;
 
     Qwen4Config            cfg_;
+    bool                   with_mtp_ = false;
     const KVCacheManager*  mgr_ = nullptr;
 };
 

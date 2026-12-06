@@ -229,3 +229,53 @@ kernel void qw4_rope64(
         yr[d] = xr[d];
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_mtp_qsa_compress (M3 MTP layer). Same math and buffer ABI as qw4_qsa_compress (qw4_qsa_attn.metal) with the
+// groups taken over the MTP CACHE index c (pos0 = cache index of row 0) and the compressed key roped at the
+// group's first MTP position 4g + rope_offset (MTP cache row c sits at RoPE position c + 1).
+// Buffers: 0 k_rows BF16 [R, k_stride] | 1 tail BF16 [4, 128] | 2 k_layernorm w BF16 [128] | 3 inv_freq F32 [32]
+//   4 pool BF16 [G, 128] | 5 params. Grid (g_hi - g_lo) x 128.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_mtp_qsa_compress(
+    device const ushort*             k_rows   [[buffer(0)]],
+    device const ushort*             tail     [[buffer(1)]],
+    device const ushort*             w        [[buffer(2)]],
+    device const float*              inv_freq [[buffer(3)]],
+    device ushort*                   pool     [[buffer(4)]],
+    constant Qw4MtpQsaCompressParams& p       [[buffer(5)]],
+    uint                             tg       [[threadgroup_position_in_grid]],
+    uint                             tid      [[thread_index_in_threadgroup]],
+    uint                             sg       [[simdgroup_index_in_threadgroup]],
+    uint                             lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_red[4];
+    threadgroup float tg_kn[QW4_QSA_DIM];
+    const uint g = p.g_lo + tg;
+    const uint d = tid;
+
+    float sum = 0.0f;
+    for (uint i = 0u; i < QW4_QSA_RATIO; ++i) {
+        const uint c = g * QW4_QSA_RATIO + i;
+        const ushort b = (c < p.pos0) ? tail[(c % QW4_QSA_RATIO) * QW4_QSA_DIM + d]
+                                      : k_rows[ulong(c - p.pos0) * p.k_stride + d];
+        sum += qw4_bf2f(b);
+    }
+    const float kbar = qw4_rA(sum * 0.25f);
+    const float ss = qw4_tg_sum128(kbar * kbar, tg_red, sg, lane);
+    const float rs = precise::rsqrt(precise::divide(ss, float(QW4_QSA_DIM)) + p.eps);
+    tg_kn[d] = qw4_rA((kbar * rs) * (1.0f + qw4_bf2f(w[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device ushort* dst = pool + ulong(g) * QW4_QSA_DIM;
+    if (d < QW4_ROT_PAIRS) {
+        const float theta = float(g * QW4_QSA_RATIO + p.rope_offset) * inv_freq[d];
+        ushort y1;
+        ushort y2;
+        qw4_rope_pair(tg_kn[d], tg_kn[d + QW4_ROT_PAIRS], theta, y1, y2);
+        dst[d] = y1;
+        dst[d + QW4_ROT_PAIRS] = y2;
+    } else if (d >= QW4_ROT_DIM) {
+        dst[d] = qw4_f2bf(tg_kn[d]);
+    }
+}

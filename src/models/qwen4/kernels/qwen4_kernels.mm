@@ -882,6 +882,26 @@ Status Qwen4Kernels::qsa_compress(MetalCommandStream& s, const QsaCompressArgs& 
     return Status::Ok();
 }
 
+Status Qwen4Kernels::mtp_qsa_compress(MetalCommandStream& s, const QsaCompressArgs& a, uint32_t rope_offset) const {
+    QW4_REQUIRE(ready_, "mtp_qsa_compress: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.pos_offset == 0, "mtp_qsa_compress: rows must be > 0 and pos_offset 0");
+    const uint32_t ks = or_default(a.k_stride, QW4_QSA_DIM);
+    const uint32_t g_lo = a.pos0 / QW4_QSA_RATIO;
+    const uint32_t g_hi = (a.pos0 + a.rows) / QW4_QSA_RATIO;
+    if (g_hi <= g_lo) {
+        return Status::Ok(); // no group completes in this step
+    }
+    QW4_REQUIRE(has(a.k_rows, span(a.rows, ks, QW4_QSA_DIM, 2)), "mtp_qsa_compress: k_rows view too small");
+    QW4_REQUIRE(has(a.tail, QW4_QSA_RATIO * QW4_QSA_DIM * 2u) && has(a.w_norm, QW4_QSA_DIM * 2u) &&
+                    has(a.inv_freq, QW4_ROT_PAIRS * 4u),
+                "mtp_qsa_compress: tail / weight view too small");
+    QW4_REQUIRE(has(a.pool, uint64_t(g_hi) * QW4_QSA_DIM * 2u), "mtp_qsa_compress: pool view too small");
+    Qw4MtpQsaCompressParams p{a.pos0, a.rows, g_lo, ks, a.eps, rope_offset, 0, 0};
+    const std::array<BufferView, 5> bufs = {a.k_rows, a.tail, a.w_norm, a.inv_freq, a.pool};
+    encode(s, pipeline(Kernel::MtpQsaCompress), g_hi - g_lo, 1, 1, QW4_QSA_DIM, bufs, p);
+    return Status::Ok();
+}
+
 Status Qwen4Kernels::qsa_tail_commit(MetalCommandStream& s, const QsaTailCommitArgs& a) const {
     QW4_REQUIRE(ready_, "qsa_tail_commit: kernels not initialised");
     QW4_REQUIRE(a.accepted > 0, "qsa_tail_commit: accepted must be > 0");
