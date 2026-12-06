@@ -58,7 +58,7 @@ Xcode SDK `MetalPerformancePrimitives.framework/Headers/MPPTensorOpsMatMul2d.h` 
 | assets | §2.1, §2.6, §3.0 | `@p6a-stage-assets` #104 (`fleetq #16358`) |
 | `S-1..S-6` | §4.6 | `[ESTIMATE @p6a-spark-budget]` — planning estimates for Phase D, confirmed on `spark1`/`spark2` before Phase D starts (not part of the Phase B/C evidence) |
 
-Items that can only be known at run time (live scratch bytes, page-disjointness of a given `.fitq`, gate baselines) are
+Items that can only be known at run time (live scratch bytes, byte-disjointness / boundary pages of a given `.fitq`, gate baselines) are
 computed and enforced by the loader / gate (§2.2.4, §2.6, §3.6).
 
 <!-- END §0 -->
@@ -555,7 +555,7 @@ table test against magneto's values.
 | File | Role |
 |---|---|
 | `src/format/fitq_container.{hpp,cpp}` | strict JSON parse (header-only `pread`), record validation identical to [FQ-R] §11.1 rules, `FitqRecordView` POD table, signature + `weights_sha256` check (header-only, always on) |
-| `src/format/fitq_mmap.mm` | `FitqMmap` — dual-fd mapping, wired spans ≤ `kMaxWeightResidencyShards`, unwired PLE spans, `TensorEntry`-compatible views |
+| `src/format/fitq_mmap.mm` | `FitqMmap` — dual-fd mapping, wired spans ≤ `kMaxWeightResidencyShards`, `1..K` host-only unwired spans (`unwired_buffer_count() == 0`), residency classes from a caller-supplied `classify` callback (no family names in `src/format/`), `TensorEntry`-compatible views |
 | `src/format/bundle_open.cpp` | `open_any_bundle(path)` — sniffs magic `"DYNAMO01"` vs `"FITQ"`, returns `BundleInfo` + `std::unique_ptr<WeightSource>` |
 | `include/dynamo/format.hpp` (contract change) | `enum class BundleContainer : uint8_t { Dynamo = 0, Fitq = 1 }`; `BundleInfo::container` (default `Dynamo`); FITQ record POD `FitqTensorInfo` (kind, code, unit, rot_in, rot_out, part views) — family-agnostic |
 | `tools/common/fitq_format.py` | offline reader + `.fitq → .dynamo v2` repack fallback (§2.2.4) |
@@ -576,27 +576,66 @@ qwen4::WeightTier::Fitq (1)` (new family-scoped enum: `Fp8Block128 = 0, Fitq = 1
 
 #### 2.2.3 Dual-fd mapping & residency (normative)
 
+0. **Residency classification is family-supplied; `src/format/` stays family-agnostic (`AGENTS.md` §2.3).**
+   `fitq_mmap.mm` never contains a Qwen4 tensor name (no `layers.1.ple…`, no `model.visual.*`). Each record gets a
+   `enum class FitqResidency : uint8_t { Wired, UnwiredHostOnly, Skip }` from, in priority order: (a) a caller-supplied
+   load-time callback `FitqLoadOptions::classify` (`FitqResidency (*)(const FitqTensorInfo&, std::string_view name, void*
+   ctx)` + `ctx`; plain function pointer, called once per record at load, never on the hot path) passed in from
+   `src/models/qwen4/qwen4_weights_fitq.mm`, which owns the Qwen4 names (PLE `ngram_embedding.shard_*` →
+   `UnwiredHostOnly`; `model.visual.*` → `Skip`; records not referenced by the family plan → `Skip`); (b) without a
+   callback, a generic `role` tag on the FITQ record if the producer wrote one (`"table"` → `UnwiredHostOnly`,
+   `"vision"` → `Skip` when `FitqLoadOptions::skip_vision`); (c) otherwise `Wired`. The registry and the generic
+   `fitq-inspect` path use (b)/(c); Qwen4 loading always passes (a).
 1. `fd_w = open(O_RDONLY|O_CLOEXEC)`, `fcntl(F_NOCACHE, 1)`, `fcntl(F_RDAHEAD, 0)`: one `mmap(PROT_READ, MAP_PRIVATE)`
-   per wired span (16 KiB-aligned file offset/length); spans built by the existing `build_spans` algorithm over the
-   **wired part set** (every part of every record except PLE shards, `model.visual.*`, and records not referenced by the
-   family plan); `≤ 20` spans, each wrapped by `wrap_mmap_readonly`, added to residency shards 0..19, committed, warmed.
-2. `fd_u = open(O_RDONLY|O_CLOEXEC)` **without** `F_NOCACHE`/`F_RDAHEAD`: `mmap` of the PLE span set
-   (`layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight` `u8` + `scale` parts), `madvise(MADV_RANDOM)`
-   (or prefault with `--prefault-unwired`), wrapped with `wrap_mmap_readonly`, **never** added to any residency set,
-   never warmed, never counted as wired (`residency_audit()` PLE bytes == 0).
-3. Skipped (vision, unused) parts are never mapped.
-4. The Qwen4 PLE gather receives a 128-entry POD table `{u8_base, scale_base}` per shard (row `r` → shard
-   `r / 1,250,028`, local `r mod 1,250,028`), identical indexing to [MC §5.4].
+   per wired span (file offset/length rounded **outward** to 16 KiB); spans built by the existing `build_spans` algorithm
+   over the `Wired` part set, `≤ kMaxWeightResidencyShards = 20` spans. Following the existing Qwen4 residency model
+   (`qwen4_weights.hpp:5-15`), `FitqMmap::load` is called with `device = nullptr` and wraps nothing; the family loader
+   wraps only the wired byte ranges (`wrap_mmap_readonly`) into residency shards 0..19, commits and warms them.
+2. `fd_u = open(O_RDONLY|O_CLOEXEC)` **without** `F_NOCACHE`/`F_RDAHEAD`: one read-only `mmap(PROT_READ, MAP_PRIVATE)`
+   per contiguous `UnwiredHostOnly` span (`1..K` spans, §2.2.4), `madvise(MADV_RANDOM)` (or prefault with
+   `--prefault-unwired`). These slabs are exposed **only as CPU `const uint8_t* host_ptr`** views: `FitqMmap` never
+   calls `wrap_mmap_readonly` / `newBufferWithBytesNoCopy` on them, never adds them to a residency set, never warms them,
+   and guarantees **`unwired_buffer_count() == 0`** (same accessor and contract as `BundleMmap`,
+   `bundle_mmap.hpp:75`). `Qwen4Weights::load` keeps rejecting any non-zero count (`qwen4_weights.mm:141`), and
+   `ResidencyAudit` must show `bundle_unwired_buffers == 0` and `unwired_bytes_in_residency_sets == 0`.
+3. `Skip` parts are never mapped by `fd_u` (a skipped byte can only appear inside a wired span's rounded edge page,
+   §2.2.4).
+4. PLE is gathered exclusively on the CPU through those host pointers by the existing 8-thread persistent pool into the
+   double-buffered wired staging ring (`kPleStagingBuffers = 2`, `qwen4_constants.hpp:80`) — unchanged from M5. The
+   gather receives a 128-entry POD table `{u8_host_ptr, scale_host_ptr}` per shard (row `r` → shard `r / 1,250,028`,
+   local `r mod 1,250,028`), identical indexing to [MC §5.4], built once at load regardless of how the shards are split
+   across unwired spans.
 
-#### 2.2.4 Page-disjointness rule (enforced at load; no assumption about part order)
+#### 2.2.4 Byte-disjointness rule with permitted boundary pages (enforced at load; no assumption about part order)
 
-FITQ parts are only 64 B aligned. Let `pages(S) = ⋃_{p∈S} [⌊off_p/16384⌋, ⌈(off_p+nbytes_p)/16384⌉)` in absolute file
-offsets. The loader **requires** `pages(wired) ∩ pages(unwired) = ∅` and that the wired span set fits in ≤ 20 spans with
-no span covering an unwired or skipped page that would then be wired (a skipped vision page inside a wired span is
-tolerated only if `≤ 1 MiB` total; it is reported as `wired_waste_bytes`). Violation ⇒ `FormatError("fitq: wired/unwired
-page overlap; repack with tools/packers/qwen4/fitq_to_dynamo.py")`. The repack fallback writes a `.dynamo` v2 bundle
-whose descriptors carry `QuantKind::Fitq*` (§3.1.1, values 17–19 reserved for FITQ passthrough) with parts placed
-128 B-aligned in a wired slab and PLE in the unwired slab — byte-identical tensor payloads, so kernels are unchanged.
+FITQ parts are only 64 B aligned, so on the real staged asset the 16 KiB pages at class transitions are shared.
+Reviewer audit #108 measured on the staged `Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake.fitq` (#104) (`data_start = 14,671,296`): page `146682`
+(wired `ple.norm_query.weight` + `ple_embedding.layer_multipliers` ending at `2,403,252,184` vs PLE
+`ngram_embedding.shard_0.weight:scale` starting at `2,403,252,224`), page `1416242` (PLE `shard_99.weight:u8` ending at
+`23,203,723,264` vs wired `ngram_heads_offsets` + `ngram_heads_vocab_sizes`), and page `2669647` (wired → skipped
+vision). The rule therefore works on **bytes**, not pages:
+
+- Let `bytes(S) = ⋃_{p∈S} [off_p, off_p + nbytes_p)`. **Required:** `bytes(Wired)`, `bytes(UnwiredHostOnly)` and
+  `bytes(Skip)` pairwise disjoint (a part with two classes is a `FormatError`).
+- Group `UnwiredHostOnly` parts into maximal contiguous spans `U_1..U_K` (gaps of only padding allowed; any `Wired`
+  byte ends the span). `K` is not assumed to be 1: `ngram_heads_offsets`/`ngram_heads_vocab_sizes` sitting between
+  PLE shard parts simply split the table into two spans, and the per-shard POD table (§2.2.3 item 4) hides the split.
+  `K ≤ 8` (bounds the number of `fd_u` mappings; the staged asset needs 1 or 2, depending on whether shards ≥ 100
+  follow the `ngram_heads_*` tables — the loader does not care which).
+- **Permitted shared pages:** only the first and last 16 KiB page of each `U_k` (and of each `Skip` span) may also
+  contain `Wired` bytes — ≤ 2 per span, total ≤ `2·(K + K_skip)` pages. Such a page is mapped by both fds (read-only
+  `MAP_PRIVATE`, never written); because the wired mapping is made resident, the page is wired once and reported as
+  `boundary_pinned_bytes` (staged asset: 3 pages = 48 KiB — negligible against the §2.6 wired budget, but included in
+  the audited wired total). The `fd_u` mapping still covers its full span with the original `MADV_RANDOM` policy; `F_NOCACHE` on `fd_w`
+  affects only `read`/`write` I/O, not page sharing, so no coherency issue arises (both views are read-only).
+- **Rejected** (`FormatError("fitq: interleaved residency classes; repack with
+  tools/packers/qwen4/fitq_to_dynamo.py")`): any byte overlap; any **interior** page of a `U_k` containing a `Wired`
+  byte (pervasive interleaving); `K > 8`; more than 20 wired spans after splitting at unwired/skip gaps; or more than
+  `1 MiB` of `Skip` bytes inside wired spans (reported as `wired_waste_bytes`, same tolerance as before).
+- Consequence: **the staged `.fitq` loads directly with zero repacking.** The repack fallback (`.dynamo` v2 bundle
+  whose descriptors carry `QuantKind::Fitq*`, §3.1.1 values 17–19, parts 128 B-aligned in a wired slab and PLE in the
+  unwired slab — byte-identical payloads, kernels unchanged) exists only for third-party `.fitq` files that violate the
+  rule above.
 Metal device-pointer alignment: FITQ `streams` (u32) and `u8` parts are 64 B aligned ⇒ legal for `uint4` loads (16 B);
 direct NAX device operands follow the #105 descriptor rules (§1.1 consequence 5 / C8): extent 0 a multiple of 16
 (8-bit) and dynamo's row-stride policy `% 128 B == 0`, which every `plain8` FITQ tensor satisfies (`K ∈ {512, 2048}` B
@@ -768,12 +807,24 @@ and would be salted (`"P6DK"`).
 
 - `T = 0`: emitted tokens are the target's argmax under the rows-exact verify ⇒ `off == dflash2` (0-bit) regardless of
   drafter numerics, target format, or tap mode.
-- `T > 0`: the selector samples each draft from an explicit distribution `q_i` (temperature-scaled softmax over its 16
-  candidates, 0 elsewhere — the *same* `q_i` used for the draw is retained). Verify computes target `p_i` with the full
-  sampling filter ([MC §9.6], `filter_sampling_logits`). Accept `d_i` with prob `min(1, p_i(d_i)/q_i(d_i))`; on first
-  reject sample from `norm(max(0, p_i − q_i))`; if all accepted, sample the bonus from `p_{k+1}`. Uniforms from
-  Philox4x32-10 (`key = seed`, counter = (absolute position, draw purpose ∈ {accept, residual, bonus}, 0, 0)) — exactly
-  unbiased (zero-bias Mode B), reusing the M3 MTP Mode B code.
+- `T > 0`: the selector samples each draft from an explicit distribution `q_i` (temperature-scaled softmax over its
+  `K_sel = selector_top_k = 16` candidates, exactly 0 on the remaining `248,320 − 16 = 248,304` ids). **Sparse-q
+  retention contract:** for every proposed position `i` the drafter MUST write and keep all 16 pairs
+  `(cand_id_i[0..15] : uint32, q_prob_i[0..15] : float)` — the *same* FP32 probabilities used for the draw, summing to
+  1 — mirroring Inkling's `write_cand_probs` contract (`dflash_drafter.cpp:4311-4329`, `scratch_cand_probs_`
+  `[kMaxBlockRows × selector_top_k]` FP32). Passing `nullptr` for the candidate probabilities (as magneto's
+  `qwen4_dflash.cpp:825` does with `out_cand_probs = nullptr`) is **forbidden** for `T > 0`: the mode then refuses
+  `T > 0` with `ErrorCode::Unsupported` instead of approximating. This differs from M3 MTP, which materializes a dense
+  `[V]` `q_j` from full draft logits (`qwen4_graph.cpp:2136-2155`); DFlash2 never materializes a dense `q`.
+  Verify computes target `p_i` over the full vocabulary with the full sampling filter ([MC §9.6],
+  `filter_sampling_logits`). Accept `d_i` iff `u < min(1, p_i(d_i) / q_i(d_i))`, where `q_i(d_i)` is looked up in the
+  16 retained pairs (`d_i` is always one of them, so `q_i(d_i) > 0`). On the first reject: form the residual on the
+  dense `p_i[0..V−1]` by scattering `p_i[cand_id_i[c]] ← max(0, p_i[cand_id_i[c]] − q_prob_i[c])` for `c = 0..15`
+  (ids outside the support keep `p_i` unchanged, since `q = 0` there), renormalize `norm(max(0, p_i − q_i))` with the
+  same fixed ascending-id reduction as the M3 MTP residual, and sample from it. If all `k` drafts are accepted, sample the bonus from
+  `p_{k+1}`. Uniforms from Philox4x32-10 (`key = seed`, counter = (absolute position, draw purpose ∈ {accept, residual,
+  bonus}, 0, 0)) — exactly unbiased (zero-bias Mode B) over the sparse-support `q`. The M3 MTP Mode B code is reused
+  for accept/bonus/Philox; only its residual step gains the 16-entry scatter path (dense-`q` callers unchanged).
 
 #### 2.4.6 FITQ without MTP
 
@@ -834,7 +885,9 @@ PLE rings); DFlash2 ring 10.31 MiB/slot; shared tap buffer 40.2 MiB. `S_scr` = s
 
 Policy: the engine refuses a configuration whose `wired + PLE_max + KV_reserve > 78 GiB` on `endor` unless
 `--allow-overcommit`; KV auto-sizing uses the remaining headroom. Wired bytes are verified by `residency_audit()`
-(`unwired_ple_bytes_in_residency_sets() == 0`), and `iogpu.wired_limit_mb` is read at startup and logged.
+(`ResidencyAudit`: `unwired_bytes_in_residency_sets == 0`, `bundle_unwired_buffers == 0`; FITQ adds
+`boundary_pinned_bytes` from §2.2.4 to the audited wired total), and `iogpu.wired_limit_mb` is read at startup and
+logged.
 
 **`build_fp` salting** (appended to the existing BLAKE3 block, `qwen4_graph.cpp:2980-3009`; each salt only when active
 so FP8 fingerprints stay bit-identical): `info.weight_tier` (now 1 for FITQ) and `model_fp` (FITQ-derived, §2.2.2)
@@ -1262,7 +1315,7 @@ Labels: `common` (CPU/GPU kernel + format), `qwen4` (engine). "Seeds" = determin
 |---|---|---|---|---|
 | **P1a** | `T = 0` spec parity, tiny | `tests/qwen4/test_qwen4_dflash.cpp → parity_tiny` | `qwen4_tiny` (6 GDN + 2 full, PLE, MoE `E=8,k=2`) × tiers {BF16-fp8-emul, FITQ-synthetic, DynamoQ-synthetic} × spec {off, suffix, dflash2, suffix+dflash2, mtp, nax-draft-16(random weights)} × 64 prompts × 128 tokens, incl. oracle-forced accept `j = 0..7` | token ids 0-bit identical to `off` for every (tier, mode); commit-by-replay `S^{(j)}` == `j+1` sequential steps bitwise |
 | **P1b** | `T = 0` spec parity, 35B | `scripts/p6_parity_35b.sh` (G1) | FP8, FITQ (+MTP sidecar), DynamoQ × `hf-short-top20` + 143 / 2000 / 2051 / 32768-token prompts × 256 tokens | 100% bitwise vs `off`; `vllm:spec_decode_*` absent when off, present otherwise |
-| **P1c** | `T > 0` unbiasedness | `test_qwen4_dflash → mode_b_chi2` | synthetic `p`, `q` (incl. point-mass suffix `q`, shortlist-support `q`, multi-branch RRS) × 10⁶ draws | χ² p-value `≥ 1e-3` vs `p` for every position; residual never samples a rejected point-mass token with `p = 0` |
+| **P1c** | `T > 0` unbiasedness | `test_qwen4_dflash → mode_b_chi2` | synthetic `p`, `q` (incl. point-mass suffix `q`, shortlist-support `q`, **DFlash2 sparse 16-candidate `q` passed only as `(cand_id[16], q_prob[16])`** with candidates both inside and outside `p`'s filtered support, multi-branch RRS) × 10⁶ draws | χ² p-value `≥ 1e-3` vs `p` for every position; residual never samples a rejected point-mass token with `p = 0`; sparse-scatter residual == dense-`q` residual bitwise on the same inputs; DFlash2 with `T > 0` and no candidate probabilities returns `Unsupported` |
 | **P2a** | Rows-exact `R = 1..8` | `tests/test_kernels_fitq.mm → rows_exact`, `test_qwen4_dynamoq → rows_exact` | every FITQ code (`t2,t2p5,t3,t3p5,t4,t5,t6`), `plain8`, DynamoQ i8/i4/i2 × shapes `[2048→{2048,8192,512}]`, `[512→2048]`, `[2048→248320]` × `R = 1..8` × random `x` | row `t` of `R` rows == `R = 1` at `pos0 + t`, **0-bit**, under default and every rollback flag |
 | **P2b** | Batched invariance | `test_qwen4_forward → batch_invariance_p6` | `B = 1..16` × tiers × HeadScreen on/off | per-slot logits/tokens 0-bit == `B = 1` |
 | **P2c** | Tree rows-exact | `test_qwen4_dflash → tree_paths` (Phase D) | random trees `R ≤ 16`, ≤ 3 branch points | each node output == `R = 1` along its root path (0-bit); commit == sequential replay |
@@ -1272,7 +1325,7 @@ Labels: `common` (CPU/GPU kernel + format), `qwen4` (engine). "Seeds" = determin
 | **P3d** | WHT / sign flip | `test_kernels_common → wht_bitwise` | `b ∈ {128, 256, 2048}`, random signs, sign bits at word boundaries (`i = 31, 32, 63`), unused-bit violations | STRICT GPU == `fitq_hadamard_f32` / unnormalized CPU (0 ULP); unrotate∘rotate ≈ id (FP64 `≤ 1e-12`); wrong-seed σ detected |
 | **P4a** | Chunk-grid resume | `test_qwen4_forward → resume_grid_bitwise_p6` | FITQ & DynamoQ tiny × prompts `{320→390, 192→233, 64·k ± 1}`, chunk 64 vs 2048, SSD `.idt` round-trip | cold == resumed, 0-bit logits & tokens |
 | **P4b** | `build_fp` collision resistance | `test_qwen4_forward → build_fp_matrix` | Cartesian set {FP8, FITQ, DynamoQ} × {spec modes} × {each `DYNAMO_NO_P6*` flag} × {drafter A/B, ring snapshot on/off} | all fingerprints pairwise distinct where numerics differ; FP8 default fingerprint **byte-identical to M5** (no salt added when inactive) |
-| **P5a** | Unwired PLE fd & residency | `tests/test_format_fitq.cpp → dual_fd` + `test_qwen4_forward → residency_p6` | real FITQ asset (skips if absent) + synthetic `.fitq` with interleaved PLE parts | test hook `debug_fd_policy()` (records the `fcntl` calls issued per fd, plus distinct inode/fd identity) shows `F_NOCACHE` on the wired fd only; unwired fd has neither `F_NOCACHE` nor `F_RDAHEAD=0`; `residency_shard_count() ≤ 20` (+ ≤ 4 runtime); `unwired_ple_bytes_in_residency_sets() == 0`; page-overlap synthetic file → `FormatError` with repack hint |
+| **P5a** | Unwired PLE fd & residency | `tests/test_format_fitq.cpp → dual_fd` + `test_qwen4_forward → residency_p6` | real staged FITQ asset (skips if absent; must load **without repack** with 3 boundary pages = 48 KiB `boundary_pinned_bytes`) + synthetic `.fitq` files: (i) unwired span sharing first/last 16 KiB page with wired parts, (ii) PLE split into `K = 2` spans by a small wired table between shards (the `ngram_heads_offsets` case), (iii) wired→skip boundary page, (iv) byte overlap between classes, (v) a wired part inside an interior page of an unwired span, (vi) `K = 9` spans | test hook `debug_fd_policy()` (records the `fcntl` calls issued per fd, plus distinct inode/fd identity) shows `F_NOCACHE` on the wired fd only; unwired fd has neither `F_NOCACHE` nor `F_RDAHEAD=0`; (i)–(iii) load with the shared pages reported and every shard's host pointer correct; (iv)–(vi) → `FormatError` with repack hint; `residency_shard_count() ≤ 20` (+ ≤ 4 runtime); **`unwired_buffer_count() == 0`**, `ResidencyAudit::bundle_unwired_buffers == 0`, `unwired_bytes_in_residency_sets == 0`; a grep gate asserts `src/format/fitq_*` contains no Qwen4 tensor-name string literals (`"layers.`, `"model.visual`, `ngram_embedding`) |
 | **P5b** | Format compatibility | `tests/test_format.cpp → frozen_layout_p6` | every existing `static_assert` + overlay asserts; load an M2 Qwen4 FP8 v2 bundle and an Inkling v1 bundle (or their golden headers); descriptors with garbage in `reserved[40]` and `quant_kind ≤ 12` | loads unchanged; overlay never read for `quant_kind ≤ 12`; Python-packed `DynamoQMeta` == C++ view |
 | **P5c** | Inkling non-regression | `verify_m1_parity.py --golden-cmp --reps 1` | `turbo-v5`, `p12`, `exl3` | 0-bit canonical diff vs previous `main` (new `dyn_` AIR linked into `inkling2.metallib`) |
 
