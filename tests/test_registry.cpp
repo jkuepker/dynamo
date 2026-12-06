@@ -7,6 +7,7 @@
 #include "dynamo/kv_cache.hpp"
 #include "dynamo/model_registry.hpp"
 #include "dynamo/types.hpp"
+#include "format/fitq_container.hpp"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -69,6 +70,42 @@ void write_bundle(const fs::path& p, const DynamoHeader& h, const std::string& j
 void write_text(const fs::path& p, const std::string& s) {
     std::ofstream out(p, std::ios::binary);
     out << s;
+}
+
+const char* family_label_for_test(ModelFamily f) {
+    return f == ModelFamily::Qwen4 ? "qwen4" : (f == ModelFamily::Inkling2 ? "inkling2" : "unknown");
+}
+
+// Minimal valid FITQ v1.0 container (one 64 B exact record) with caller-supplied `meta` members, e.g.
+// `,"model":{"model_type":"qwen4_moe"}`. Header-only checks (signature + weights_sha256) are consistent.
+void write_fitq(const fs::path& p, const std::string& meta_extra) {
+    std::vector<uint8_t> payload(64);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 7u + 3u);
+    const std::string sha = format::sha256_hex(payload.data(), payload.size());
+    const std::string T   = "{\"w.exact\":\"" + sha + "\"}";
+    const std::string R   = "{\"w.exact\":{\"dtype\":\"BF16\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{\"data\":[0,64]},"
+                            "\"role\":\"x\",\"shape\":[32]}}";
+    const std::string preimage = "{\"tensor_sha256\":" + T + ",\"tensors\":" + R + "}";
+    const std::string weights  = format::sha256_hex(preimage.data(), preimage.size());
+    std::string hdr = "{\"format\":\"FITQ\",\"meta\":{\"names\":{\"embedding\":\"e\",\"experts\":\"x\",\"head\":\"h\","
+                      "\"layers\":\"l\"}" + meta_extra + ",\"signature\":\"" + std::string(64, '0') +
+                      "\",\"snapshot\":\"1.0\",\"tensor_sha256\":" + T + ",\"weights_sha256\":\"" + weights +
+                      "\"},\"tensors\":" + R + ",\"version\":1}";
+    const std::string marker = "\"signature\":\"";
+    const size_t      sig_at = hdr.find(marker) + marker.size();
+    hdr.replace(sig_at, 64, format::sha256_hex(hdr.data(), hdr.size()));
+    const uint64_t H_total = (16 + hdr.size() + 63) / 64 * 64;
+    const std::string padded = hdr + std::string(H_total - 16 - hdr.size(), ' ');
+    std::vector<uint8_t> file(static_cast<size_t>(H_total + payload.size()), 0);
+    std::memcpy(file.data(), "FITQ", 4);
+    const uint32_t ver = 1;
+    std::memcpy(file.data() + 4, &ver, 4);
+    const uint64_t H = padded.size();
+    std::memcpy(file.data() + 8, &H, 8);
+    std::memcpy(file.data() + 16, padded.data(), padded.size());
+    std::memcpy(file.data() + H_total, payload.data(), payload.size());
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
 }
 
 int run_bench_info(const fs::path& bench_bin, const fs::path& model_path) {
@@ -180,7 +217,10 @@ int main(int argc, char** argv) {
     }
 
     // ---- peek_bundle(): synthetic v2 Qwen4 with JSON metadata ----
-    const std::string json = R"({"schema":"dynamo.bundle/v2","family":"qwen4","family_config_version":1})";
+    // peek_any_bundle_info validates the v2 JSON schema (schema, family == header family, family_config_version,
+    // tokenizer.kind) in addition to the 4096 B header.
+    const std::string json =
+        R"({"schema":"dynamo.bundle/v2","family":"qwen4","family_config_version":1,"tokenizer":{"kind":"qwen4_tiktoken"}})";
     const fs::path v2 = tmp / "v2.dynamo";
     write_bundle(v2, make_header(kDynamoFormatVersionV2, ModelFamily::Qwen4, TokenizerKind::Qwen4Tiktoken, json.size()),
                  json);
@@ -255,6 +295,90 @@ int main(int argc, char** argv) {
         const fs::path empty = tmp / "hf_empty";
         fs::create_directories(empty);
         CHECK(!ModelRegistry::peek_bundle(empty.string(), &info).ok());
+    }
+
+    // ---- peek_bundle() / resolve(): FITQ containers (synthetic header fixtures) ----
+    {
+        const fs::path fq = tmp / "qwen4.fitq";
+        write_fitq(fq, R"(,"model":{"model_type":"qwen4_moe"})");
+        BundleInfo info;
+        const Status st = ModelRegistry::peek_bundle(fq.string(), &info);
+        CHECK(st.ok());
+        CHECK(info.container == BundleContainer::Fitq);
+        CHECK(info.family == ModelFamily::Qwen4);
+        CHECK(info.format_version == 1);  // FITQ container version; disambiguated by `container`
+        CHECK(info.path == fq.string());
+        CHECK(!info.json_meta.empty());
+
+        // nested meta.model.config.model_type is honoured too
+        const fs::path fq_cfg = tmp / "qwen4_cfg.fitq";
+        write_fitq(fq_cfg, R"(,"model":{"config":{"model_type":"qwen4_moe"}})");
+        BundleInfo info_cfg;
+        CHECK(ModelRegistry::peek_bundle(fq_cfg.string(), &info_cfg).ok());
+        CHECK(info_cfg.container == BundleContainer::Fitq && info_cfg.family == ModelFamily::Qwen4);
+
+        const ModelBackend* be = nullptr;
+        BundleInfo          ri;
+        CHECK(ModelRegistry::resolve(fq.string(), ModelFamily::Unknown, &be, &ri).ok());
+        CHECK(be == ModelRegistry::find(ModelFamily::Qwen4));
+        CHECK(ri.container == BundleContainer::Fitq && ri.family == ModelFamily::Qwen4);
+        be = nullptr;
+        CHECK(ModelRegistry::resolve(fq.string(), ModelFamily::Qwen4, &be, &ri).ok() && be != nullptr);
+        be = nullptr;
+        const Status mm = ModelRegistry::resolve(fq.string(), ModelFamily::Inkling2, &be, &ri);
+        CHECK(!mm.ok() && mm.code == ErrorCode::InvalidArgument && be == nullptr);
+
+        // Unsupported model_type => Unsupported (never silently mapped); missing model_type => FormatError.
+        const fs::path fq_llama = tmp / "llama.fitq";
+        write_fitq(fq_llama, R"(,"model":{"model_type":"llama"})");
+        BundleInfo bad;
+        const Status un = ModelRegistry::peek_bundle(fq_llama.string(), &bad);
+        CHECK(!un.ok() && un.code == ErrorCode::Unsupported);
+        be = nullptr;
+        CHECK(!ModelRegistry::resolve(fq_llama.string(), ModelFamily::Unknown, &be, &bad).ok() && be == nullptr);
+        const fs::path fq_none = tmp / "no_model_type.fitq";
+        write_fitq(fq_none, "");
+        const Status nm = ModelRegistry::peek_bundle(fq_none.string(), &bad);
+        CHECK(!nm.ok());
+
+        // Corrupt FITQ magic is neither `.dynamo` nor FITQ.
+        const fs::path fq_magic = tmp / "badmagic.fitq";
+        fs::copy_file(fq, fq_magic);
+        {
+            std::fstream f(fq_magic, std::ios::in | std::ios::out | std::ios::binary);
+            f.write("FITX", 4);
+        }
+        CHECK(!ModelRegistry::peek_bundle(fq_magic.string(), &bad).ok());
+    }
+
+    // ---- real staged FITQ asset (skipped cleanly when absent) ----
+    {
+        const fs::path real = "/opt/code/dynamo/.worktrees/weights/Qwen4-35B-A3B-FITQ-5.00bpw/"
+                              "Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake.fitq";
+        std::error_code rec;
+        if (fs::is_regular_file(real, rec)) {
+            BundleInfo info;
+            const Status st = ModelRegistry::peek_bundle(real.string(), &info);
+            CHECK(st.ok());
+            if (st.ok()) {
+                CHECK(info.container == BundleContainer::Fitq);
+                CHECK(info.family == ModelFamily::Qwen4);
+                CHECK(info.wired_data_bytes > 0);
+                CHECK(info.total_file_bytes > 0);
+                std::printf("real FITQ asset OK: container=fitq family=%s wired=%llu B unwired=%llu B file=%llu B\n",
+                            family_label_for_test(info.family),
+                            static_cast<unsigned long long>(info.wired_data_bytes),
+                            static_cast<unsigned long long>(info.unwired_data_bytes),
+                            static_cast<unsigned long long>(info.total_file_bytes));
+            }
+            const ModelBackend* be = nullptr;
+            BundleInfo          ri;
+            CHECK(ModelRegistry::resolve(real.string(), ModelFamily::Unknown, &be, &ri).ok());
+            CHECK(be == ModelRegistry::find(ModelFamily::Qwen4));
+            CHECK(!ModelRegistry::resolve(real.string(), ModelFamily::Inkling2, &be, &ri).ok());
+        } else {
+            std::fprintf(stderr, "NOTE: staged FITQ asset not found at %s; skipping real-asset checks\n", real.c_str());
+        }
     }
 
     // ---- resolve(): auto, matching force, mismatch rejection ----
