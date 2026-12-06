@@ -45,6 +45,7 @@ typedef uint64_t qw4_u64;
 // Fixed geometry (contract §1.1). Everything else is a runtime parameter so G0 can use reduced shapes.
 // ---------------------------------------------------------------------------------------------------------
 #define QW4_MAX_ROWS        8u     // kMaxTokensPerStep (rows-exact decode / verify)
+#define QW4_MAX_BATCH       16u    // batched decode slots (B = 1..16) for the M3 roofline / batch kernels
 #define QW4_GDN_DK          128u   // GatedDeltaNet d_k
 #define QW4_GDN_DV          128u   // GatedDeltaNet d_v
 #define QW4_GDN_CONV_K      4u     // causal conv taps
@@ -294,23 +295,24 @@ struct Qw4GdnChunkParams {
 };
 
 // qw4_qsa_compress: kbar = rA(mean(raw k of 4 tokens)); khat = rope64(k_layernorm(kbar), 4g)
+// Logical position of row r = pos0 + pos_offset + r (pos_offset = 0: M2 behaviour; MTP compresses at p + 1).
 struct Qw4QsaCompressParams {
-    qw4_u32 pos0;           // absolute position of row 0
+    qw4_u32 pos0;           // absolute position of row 0 (before pos_offset)
     qw4_u32 rows;
-    qw4_u32 g_lo;           // first group completing in this step (= pos0 / 4)
+    qw4_u32 g_lo;           // first group completing in this step (= (pos0 + pos_offset) / 4)
     qw4_u32 k_stride;       // elements between raw-k rows
     qw4_f32 eps;
-    qw4_u32 _pad0;
+    qw4_u32 pos_offset;     // logical position offset added to pos0 (default 0)
     qw4_u32 _pad1;
     qw4_u32 _pad2;
 };
 
-// qw4_qsa_tail_commit: tail[p % 4] = raw k of the accepted rows (in order)
+// qw4_qsa_tail_commit: tail[p % 4] = raw k of the accepted rows (in order), p = pos0 + pos_offset + i
 struct Qw4QsaTailParams {
     qw4_u32 pos0;
     qw4_u32 accepted;
     qw4_u32 k_stride;
-    qw4_u32 _pad0;
+    qw4_u32 pos_offset;     // logical position offset (default 0)
 };
 
 // qw4_qsa_score: score[t, g] = sum_h ReLU(q_h . khat_g) / sqrt(128), g < cg(t) = (t + 1) / 4
@@ -461,6 +463,111 @@ struct Qw4PhiloxParams {
     qw4_u32 _pad0;
 };
 
+// =========================================================================================================
+// M3 decode-optimisation structs (roofline GEMV / MoE, parallel QSA index, split-KV attention, batched GDN,
+// FP8 HeadScreen). Device-pointer members are `device T*` in Metal and raw 64-bit GPU addresses on the host.
+// =========================================================================================================
+#ifdef __METAL_VERSION__
+#define QW4_DPTR(T) device T*
+#else
+#define QW4_DPTR(T) qw4_u64
+#endif
+
+// qw4_moe_down_combine_rf: fused y_e = rA(rA(Wd_e . h) * w_k) + ascending-expert FP32 combine + shared + HcWrite
+struct Qw4MoeDownCombineParams {
+    qw4_u32 rows;           // R / B = 1..16
+    qw4_u32 top_k;
+    qw4_u32 d_model;
+    qw4_u32 d_ff;
+    qw4_u32 n_experts;
+    qw4_u32 hf_bitwise;
+    qw4_u32 has_shared;
+    qw4_u32 shared_stride;
+    qw4_u32 gate_stride;
+    qw4_u32 out_stride;
+    qw4_u32 hc_fuse;
+    qw4_u32 hc_count;
+    qw4_u32 hc_row_stride;
+    qw4_u32 inj_stride;
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+};
+
+// qw4_qsa_select_chunk / qw4_qsa_select_merge: exact top-budget over per-chunk candidates.
+struct Qw4QsaSelectParams {
+    qw4_u32 rows;
+    qw4_u32 pos0;
+    qw4_u32 budget_groups;  // 512
+    qw4_u32 score_stride;   // elements between score rows
+    qw4_u32 sel_stride;     // elements between output rows
+    qw4_u32 chunk;          // groups per chunk (QW4_QSA_CHUNK)
+    qw4_u32 n_chunks;       // chunk slots per row in the candidate scratch
+    qw4_u32 direct;         // 1: single chunk per row -> chunk kernel writes the final selection
+};
+
+// qw4_attn_split / qw4_attn_merge: split-KV FlashDecoding (fixed split partition per visible-set size).
+struct Qw4AttnSplitParams {
+    qw4_u32 rows;           // R (verify rows) or B (batched slots)
+    qw4_u32 pos0;           // non-batched: query row r sits at pos0 + r
+    qw4_u32 heads;
+    qw4_u32 hk;
+    qw4_u32 head_dim;
+    qw4_u32 page_tokens;
+    qw4_u32 q_row_stride;
+    qw4_u32 q_head_stride;
+    qw4_u32 g_row_stride;
+    qw4_u32 g_head_stride;
+    qw4_u32 o_row_stride;
+    qw4_u32 o_head_stride;
+    qw4_u32 sparse;         // non-batched: selection mode for every row
+    qw4_u32 sel_stride;
+    qw4_f32 scale;
+    qw4_u32 batched;        // 1: per-row Qw4AttnSlot descriptors (page table, selection, position)
+    qw4_u32 max_splits;     // split slots per (row, head) in the partial scratch
+    qw4_u32 min_chunk;      // keys per split lower bound (split size = max(min_chunk, ceil(nvis / max_splits)))
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+};
+
+// Per-slot descriptor for batched attention decode (device buffer, one per row).
+struct Qw4AttnSlot {
+    QW4_DPTR(const int)  page_table;  // I32 page ids
+    QW4_DPTR(const int)  sel;         // I32 selected groups (sparse)
+    QW4_DPTR(const uint) sel_count;   // U32 [1] (sparse)
+    qw4_u32              t;           // query position (0-based)
+    qw4_u32              sparse;      // 1: QSA-selected groups + tail, 0: dense causal {0..t}
+};
+
+// Per-slot descriptor for qw4_gdn_recurrent_batch (device buffer, one per slot).
+struct Qw4GdnBatchSlot {
+    QW4_DPTR(const ushort) qkv;       // BF16 [rows, qkv_stride] post-conv q | k | v
+    QW4_DPTR(const float)  beta;      // F32 [rows, hv]
+    QW4_DPTR(const float)  g;         // F32 [rows, hv]
+    QW4_DPTR(const float)  state_in;  // F32 [hv, 128, 128]
+    QW4_DPTR(float)        state_out; // F32 [hv, 128, 128] (may alias state_in)
+    QW4_DPTR(ushort)       out;       // BF16 [rows, hv, 128]
+};
+
+// qw4_head_quantize_fp8: per-row E4M3 + row scale + rigorous screen error coefficient.
+struct Qw4HeadQuantParams {
+    qw4_u32 vocab;
+    qw4_u32 d;
+    qw4_f32 gemv_gamma;     // unit-roundoff bound of the exact BF16 GEMV order (qw4_bf16_gemv)
+    qw4_f32 screen_gamma;   // unit-roundoff bound of the FP8 screen dot (any order)
+};
+
+// qw4_head_screen_fp8 / qw4_head_screen_collect / qw4_head_screen_compact / qw4_head_gather / argmax
+struct Qw4HeadScreenParams {
+    qw4_u32 vocab;
+    qw4_u32 d;
+    qw4_u32 cand_cap;       // 64
+    qw4_u32 n_blocks;       // screen threadgroups (per-block max-lo keys)
+    qw4_u32 n_chunks;       // collect threadgroups
+    qw4_u32 force_fallback; // test hook: always take the full-vocabulary exact path
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+};
+
 // PLE hash constants (device buffer, not inline params): multipliers, per-head primes and offsets.
 struct Qw4PleHashConsts {
     qw4_u64 mult[4];        // [0..2] used
@@ -501,6 +608,18 @@ static_assert(sizeof(Qw4SampleParams) == 32, "Qw4SampleParams layout");
 static_assert(sizeof(Qw4ModeBParams) == 48, "Qw4ModeBParams layout");
 static_assert(sizeof(Qw4PhiloxParams) == 32, "Qw4PhiloxParams layout");
 static_assert(sizeof(Qw4PleHashConsts) == 160, "Qw4PleHashConsts layout");
+static_assert(sizeof(Qw4MoeDownCombineParams) == 64, "Qw4MoeDownCombineParams layout");
+static_assert(sizeof(Qw4QsaSelectParams) == 32, "Qw4QsaSelectParams layout");
+static_assert(sizeof(Qw4AttnSplitParams) == 80, "Qw4AttnSplitParams layout");
+static_assert(sizeof(Qw4AttnSlot) == 32, "Qw4AttnSlot layout");
+static_assert(sizeof(Qw4GdnBatchSlot) == 48, "Qw4GdnBatchSlot layout");
+static_assert(sizeof(Qw4HeadQuantParams) == 16, "Qw4HeadQuantParams layout");
+static_assert(sizeof(Qw4HeadScreenParams) == 32, "Qw4HeadScreenParams layout");
+#ifndef __METAL_VERSION__
+static_assert(offsetof(Qw4AttnSlot, t) == 24 && offsetof(Qw4AttnSlot, sparse) == 28, "Qw4AttnSlot offsets");
+static_assert(offsetof(Qw4GdnBatchSlot, state_out) == 32 && offsetof(Qw4GdnBatchSlot, out) == 40,
+              "Qw4GdnBatchSlot offsets");
+#endif
 
 QW4_NS_END
 
@@ -675,12 +794,42 @@ static inline float qw4_gumbel(uint x) {
 }
 
 // Monotone FP32 -> uint key (larger float => larger key); NaN maps to the -inf key.
+// Integer-only NaN test, so the helper is identical (and warning-free) in `-ffast-math` screen TUs.
 static inline uint qw4_order_key(float f) {
-    if (isnan(f)) {
-        f = -INFINITY;
+    uint u = as_type<uint>(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        u = 0xFF800000u; // -inf
     }
-    const uint u = as_type<uint>(f);
     return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+// Integer-only IEEE classification (valid under -ffast-math, where isnan / isfinite may fold away).
+static inline bool qw4_bits_isnan(float f) {
+    return (as_type<uint>(f) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+static inline bool qw4_bits_isfinite(float f) {
+    return (as_type<uint>(f) & 0x7F800000u) != 0x7F800000u;
+}
+
+// ---- FP8 E4M3 x4 exact decode (16-byte lanes of the M3 roofline kernels) ---------------------------------
+// Branch-free per byte: normal codes build the FP32 bit pattern directly, subnormal codes are m * 2^-9
+// (an exact FP32 multiply producing a normal float, so FP32 denormal flushing can never affect it).
+// 0x7F / 0xFF decode to NaN exactly like qw4_e4m3_to_f32 (bit-identical for all 256 codes, G0-tested).
+static inline float qw4_e4m3_fast(uint v) {
+    const uint e = (v >> 3) & 0xFu;
+    const uint m = v & 7u;
+    const float nrm = as_type<float>(((e + 120u) << 23) | (m << 20));
+    const float sub = float(m) * 0x1p-9f;
+    float mag = (e != 0u) ? nrm : sub;
+    mag = (e == 15u && m == 7u) ? as_type<float>(0x7FC00000u) : mag;
+    return as_type<float>(as_type<uint>(mag) | ((v & 0x80u) << 24));
+}
+
+static inline void qw4_e4m3x4(uint w, thread float* f) {
+    f[0] = qw4_e4m3_fast(w & 0xFFu);
+    f[1] = qw4_e4m3_fast((w >> 8) & 0xFFu);
+    f[2] = qw4_e4m3_fast((w >> 16) & 0xFFu);
+    f[3] = qw4_e4m3_fast(w >> 24);
 }
 
 #endif // __METAL_VERSION__

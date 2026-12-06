@@ -550,3 +550,79 @@ kernel void qw4_gdn_chunk_scan(
         state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_gdn_recurrent_batch (M3 batched decode): B <= 16 independent sequences in ONE launch. Slot b reads its
+// own Qw4GdnBatchSlot (qkv / beta / g rows, state_in / state_out, out), so arbitrary `state_idx` slots batch
+// with zero copies. Per slot the instruction sequence is exactly qw4_gdn_recurrent's (same thread mapping,
+// same qw4_gdn_load_k / qw4_gdn_load_q / qw4_gdn_update / output reduction), so every slot's BF16 output and
+// FP32 state are bit-identical to a single-slot qw4_gdn_recurrent call (no tape: decode rows only).
+// Buffers: 0 slots Qw4GdnBatchSlot [B] | 1 params (Qw4GdnParams: rows, hv, hk, qkv_stride, write_out).
+// Grid (4, Hv, B) x 128.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_gdn_recurrent_batch(
+    device const Qw4GdnBatchSlot* slots [[buffer(0)]],
+    constant Qw4GdnParams&        p     [[buffer(1)]],
+    uint3                         tg    [[threadgroup_position_in_grid]],
+    uint                          tid   [[thread_index_in_threadgroup]],
+    uint                          sgi   [[simdgroup_index_in_threadgroup]],
+    uint                          lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_q[QW4_GDN_DK];
+    threadgroup float tg_red[4];
+    threadgroup float tg_part[4][32];
+
+    device const Qw4GdnBatchSlot& sl = slots[tg.z];
+    device const ushort* qkv = sl.qkv;
+    device const float*  beta = sl.beta;
+    device const float*  g = sl.g;
+    device const float*  state_in = sl.state_in;
+    device float*        state_out = sl.state_out;
+    device ushort*       out = sl.out;
+
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint hk    = j / max(p.hv / p.hk, 1u);
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+
+    const uint R = p.rows;
+    for (uint r = 0u; r < R; ++r) {
+        device const ushort* row = qkv + ulong(r) * p.qkv_stride;
+        const ushort kbits = row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid];
+        const ushort qbits = row[hk * QW4_GDN_DK + tid];
+        const ushort vbits = row[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+        qw4_gdn_load_k(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+        qw4_gdn_load_q(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float bt = beta[ulong(r) * p.hv + j];
+        const float gt = g[ulong(r) * p.hv + j];
+        qw4_gdn_update(S, tg_k, kb, qw4_bf2f(vbits), bt, precise::exp(gt), tg_part, sgi, lane);
+
+        if (p.write_out != 0u) {
+            float acc = 0.0f;
+            for (uint i = 0u; i < 32u; ++i) {
+                acc = fma(S[i], tg_q[kb + i], acc);
+            }
+            tg_part[sgi][lane] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                const float o = ((tg_part[0][lane] + tg_part[1][lane]) + tg_part[2][lane]) + tg_part[3][lane];
+                out[(ulong(r) * p.hv + j) * QW4_GDN_DV + v] = qw4_f2bf(o);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0u; i < 32u; ++i) {
+        state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
