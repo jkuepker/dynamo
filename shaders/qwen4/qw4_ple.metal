@@ -154,3 +154,52 @@ kernel void qw4_ple_conv(
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_ple_conv_batch (M4 batched decode): B <= 16 slots in ONE launch (Qw4PleConvBatchSlot: gn / ring_in / G /
+// X / ring_out / ple_out), shared conv weight. Per slot the instruction sequence is exactly qw4_ple_conv's, so
+// every slot is bit-identical to a single-slot qw4_ple_conv call.
+// Buffers: 0 w BF16 [C, 4] | 1 slots Qw4PleConvBatchSlot [B] | 2 params (Qw4PleConvParams).
+// Grid (ceil(C / 256), rows, B) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_ple_conv_batch(
+    device const ushort*              w     [[buffer(0)]],
+    device const Qw4PleConvBatchSlot* slots [[buffer(1)]],
+    constant Qw4PleConvParams&        p     [[buffer(2)]],
+    uint3                             gid   [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint r  = gid.y;
+    const uint C  = p.channels;
+    if (ch >= C || r >= p.rows) {
+        return;
+    }
+    device const Qw4PleConvBatchSlot& sl = slots[gid.z];
+    device const ushort* gn       = sl.gn;
+    device const ushort* ring_in  = sl.ring_in;
+    device const ushort* gv       = sl.g;
+    device ushort*       hx       = sl.x;
+    device ushort*       ring_out = sl.ring_out;
+    float acc = 0.0f;
+    for (uint j = 0u; j < 4u; ++j) {
+        const int src = int(r) - int(QW4_PLE_DILATION * (3u - j));
+        const float x = (src >= 0) ? qw4_bf2f(gn[ulong(src) * p.gn_stride + ch])
+                                   : qw4_bf2f(ring_in[ulong(int(QW4_PLE_CONV_LAGS) + src) * C + ch]);
+        acc = fma(qw4_bf2f(w[ulong(ch) * 4u + j]), x, acc);
+    }
+    const float cv = qw4_rA(qw4_silu(acc));
+    const float ple = qw4_rA(qw4_bf2f(gv[ulong(r) * p.g_stride + ch]) + cv);
+    const ulong xi = ulong(r) * p.x_stride + ch;
+    hx[xi] = qw4_f2bf(qw4_bf2f(hx[xi]) + ple);
+    if (p.write_ple != 0u) {
+        sl.ple_out[ulong(r) * p.ple_stride + ch] = qw4_f2bf(ple);
+    }
+    if (r == 0u) {
+        for (uint i = 0u; i < QW4_PLE_CONV_LAGS; ++i) {
+            const uint idx = p.rows + i;
+            ring_out[ulong(i) * C + ch] = (idx < QW4_PLE_CONV_LAGS)
+                                              ? ring_in[ulong(idx) * C + ch]
+                                              : gn[ulong(idx - QW4_PLE_CONV_LAGS) * p.gn_stride + ch];
+        }
+    }
+}

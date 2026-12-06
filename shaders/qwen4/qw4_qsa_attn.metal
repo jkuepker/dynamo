@@ -274,6 +274,34 @@ kernel void qw4_kv_append(
     v_pool[a] = v[ulong(r) * p.v_row_stride + e];
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// qw4_kv_append_batch (M4 batched decode): B <= 16 slots in ONE launch, each with its own k / v rows, page
+// table, pos0 and row count (Qw4KvAppendBatchSlot; rows 0 => params.rows), shared pools. Same 64-bit paged
+// addressing (qw4_kv_addr) as qw4_kv_append => bit-identical to B single-slot calls.
+// Buffers: 0 k_pool BF16 | 1 v_pool BF16 | 2 slots Qw4KvAppendBatchSlot [B] | 3 params (Qw4KvAppendParams,
+// pos0 unused). Grid (ceil(Hk * head_dim / 256), rows, B) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_kv_append_batch(
+    device ushort*                     k_pool [[buffer(0)]],
+    device ushort*                     v_pool [[buffer(1)]],
+    device const Qw4KvAppendBatchSlot* slots  [[buffer(2)]],
+    constant Qw4KvAppendParams&        p      [[buffer(3)]],
+    uint3                              gid    [[thread_position_in_grid]])
+{
+    const uint e = gid.x;
+    const uint r = gid.y;
+    device const Qw4KvAppendBatchSlot& sl = slots[gid.z];
+    const uint rows = (sl.rows != 0u) ? min(sl.rows, p.rows) : p.rows;
+    if (e >= p.hk * p.head_dim || r >= rows) {
+        return;
+    }
+    const uint kvh = e / p.head_dim;
+    const uint d = e % p.head_dim;
+    const ulong a = qw4_kv_addr(sl.page_table, sl.pos0 + r, p.page_tokens, p.hk, kvh, p.head_dim) + d;
+    k_pool[a] = sl.k[ulong(r) * p.k_row_stride + e];
+    v_pool[a] = sl.v[ulong(r) * p.v_row_stride + e];
+}
+
 // Visible-set enumeration (dense causal or QSA-selected groups + incomplete-group tail).
 struct Qw4Visible {
     uint nvis;

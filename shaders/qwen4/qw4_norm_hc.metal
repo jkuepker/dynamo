@@ -148,6 +148,103 @@ kernel void qw4_hc_mix(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// qw4_hc_up_mix (M4 fused HcRead tail, DYNAMO_NO_QW4_M4_HC_FUSE=1 restores qw4_bf16_gemv + qw4_hc_mix):
+//   u_s = rA(W_up[s*D + d] . a[r])  -- EXACTLY the qw4_bf16_gemv dot: lane l owns the 8-element chunks
+//         c = l, l + 32, .. (ascending), per-row fma chain over elements 0..7, then the qw4_simd_sum xor tree;
+//   M_s = rA(sigmoid(u_s)); P_s = rA(M_s * N[r, s*D + d]); x_in[r, d] = rA((P_0 + .. + P_{hc-1}) / hc)
+//         -- line-for-line qw4_hc_mix (FP32 acc from 0, ascending s, precise::divide by float(hc)).
+// u never touches memory. One simdgroup owns output column d for every stream s and every row r (the row's
+// activation chunk is re-read per stream from L1); after the per-row xor trees lane r finalises row r.
+// Buffers: 0 a BF16 [R, a_stride] | 1 W_up BF16 [hc * D, rank] | 2 N BF16 [R, n_row_stride]
+//          3 x_in BF16 [R, out_stride] | 4 params.  rank % 8 == 0 (AL: a / W_up 16-byte aligned).
+// Grid: ceil(D / 8) threadgroups x 256 threads (8 simdgroups = 8 columns).
+// ---------------------------------------------------------------------------------------------------------
+template <uint RMAX, bool AL>
+kernel void qw4_hc_up_mix(
+    device const ushort*       a    [[buffer(0)]],
+    device const ushort*       w    [[buffer(1)]],
+    device const ushort*       nrm  [[buffer(2)]],
+    device ushort*             out  [[buffer(3)]],
+    constant Qw4HcUpMixParams& p    [[buffer(4)]],
+    uint                       tg   [[threadgroup_position_in_grid]],
+    uint                       sg   [[simdgroup_index_in_threadgroup]],
+    uint                       lane [[thread_index_in_simdgroup]])
+{
+    const uint d = tg * 8u + sg;
+    if (d >= p.d_model) {
+        return; // uniform per simdgroup
+    }
+    const uint R  = min(p.rows, RMAX);
+    const uint K  = p.rank;
+    const uint kv = K >> 3;
+    float xacc = 0.0f; // lane r: FP32 stream sum of row r
+    for (uint s = 0u; s < p.hc_count; ++s) {
+        const ulong o = ulong(s) * p.d_model + d;
+        const ulong wbase = o * ulong(K);
+        float acc[RMAX];
+        for (uint r = 0u; r < RMAX; ++r) {
+            acc[r] = 0.0f;
+        }
+        for (uint c = lane; c < kv; c += 32u) {
+            float wf[8];
+            if (AL) {
+                qw4_unpack8(*reinterpret_cast<device const uint4*>(w + wbase + ulong(c) * 8u), wf);
+            } else {
+                for (uint e = 0u; e < 8u; ++e) {
+                    wf[e] = qw4_bf2f(w[wbase + ulong(c) * 8u + e]);
+                }
+            }
+            for (uint r = 0u; r < RMAX; ++r) {
+                if (r < R) {
+                    device const ushort* xr = a + ulong(r) * p.a_stride + ulong(c) * 8u;
+                    float xf[8];
+                    if (AL) {
+                        qw4_unpack8(*reinterpret_cast<device const uint4*>(xr), xf);
+                    } else {
+                        for (uint e = 0u; e < 8u; ++e) {
+                            xf[e] = qw4_bf2f(xr[e]);
+                        }
+                    }
+                    float t = acc[r];
+                    for (uint e = 0u; e < 8u; ++e) {
+                        t = fma(wf[e], xf[e], t);
+                    }
+                    acc[r] = t;
+                }
+            }
+        }
+        float mine = 0.0f;
+        for (uint r = 0u; r < RMAX; ++r) {
+            if (r < R) {
+                const float sm = qw4_simd_sum(acc[r]);
+                if (lane == r) {
+                    mine = sm;
+                }
+            }
+        }
+        if (lane < R) {
+            const float u  = qw4_rA(mine);                     // BF16 GEMV output u = rA(dot)
+            const float m  = qw4_rA(qw4_sigmoid(u));
+            const float pv = qw4_rA(m * qw4_bf2f(nrm[ulong(lane) * p.n_row_stride + o]));
+            xacc += pv;
+        }
+    }
+    if (lane < R) {
+        out[ulong(lane) * p.out_stride + d] = qw4_f2bf(precise::divide(xacc, float(p.hc_count)));
+    }
+}
+
+#define QW4_HC_UP_MIX_SIG                                                                                   \
+    device const ushort*, device const ushort*, device const ushort*, device ushort*,                      \
+    constant Qw4HcUpMixParams&, uint, uint, uint
+template [[host_name("qw4_hc_up_mix_r1")]]  kernel void qw4_hc_up_mix<1u, true>(QW4_HC_UP_MIX_SIG);
+template [[host_name("qw4_hc_up_mix_r4")]]  kernel void qw4_hc_up_mix<4u, true>(QW4_HC_UP_MIX_SIG);
+template [[host_name("qw4_hc_up_mix_r8")]]  kernel void qw4_hc_up_mix<8u, true>(QW4_HC_UP_MIX_SIG);
+template [[host_name("qw4_hc_up_mix_r16")]] kernel void qw4_hc_up_mix<16u, true>(QW4_HC_UP_MIX_SIG);
+template [[host_name("qw4_hc_up_mix_ua")]]  kernel void qw4_hc_up_mix<16u, false>(QW4_HC_UP_MIX_SIG);
+#undef QW4_HC_UP_MIX_SIG
+
+// ---------------------------------------------------------------------------------------------------------
 // qw4_hc_write. Buffers: 0 X BF16 [R, x_row_stride] (in/out) | 1 y BF16 [R, y_stride] | 2 inj BF16 | 3 params.
 // Grid (ceil(D / 256), rows) x 256.
 // ---------------------------------------------------------------------------------------------------------

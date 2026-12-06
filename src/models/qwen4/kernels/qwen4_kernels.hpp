@@ -137,6 +137,20 @@ enum class Kernel : uint32_t {
     Bf16GemvRfR4N1,
     Bf16GemvRfR8N1,
     MtpQsaCompress,     // M3 MTP layer (qw4_norm_hc.metal)
+    // ---- M4 decode optimisation (appended; M3 kernels above stay the rollback / ABBA baseline) ----
+    Bf16GemvRfR1S4,     // 40-core small-N R = 1 (4 simdgroups, 1 output each)
+    Bf16GemvRfR1N2,     // wide-N R = 1 NR = 2 candidate (ABBA vs NR = 4 rf_r1)
+    HcUpMixR1,
+    HcUpMixR4,
+    HcUpMixR8,
+    HcUpMixR16,
+    HcUpMixUa,
+    MoeGateUpRfT4,      // zero-spill tile-of-4 gate/up (R = 2..16)
+    MoeDownRf,          // 2D-parallel zero-spill routed down (R = 2..16) -> qw4_moe_combine
+    MoeDownCombineRfR1N1, // R = 1 NR = 1 candidate (ABBA vs NR = 2 rf_r1)
+    GdnConvBatch,
+    PleConvBatch,
+    KvAppendBatch,
     Count
 };
 
@@ -169,7 +183,22 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_head_gather",            "qw4_head_argmax",
     "qw4_bf16_gemv_rf_r4n1",      "qw4_bf16_gemv_rf_r8n1",
     "qw4_mtp_qsa_compress",
+    // M4
+    "qw4_bf16_gemv_rf_r1_s4",     "qw4_bf16_gemv_rf_r1n2",
+    "qw4_hc_up_mix_r1",           "qw4_hc_up_mix_r4",           "qw4_hc_up_mix_r8",
+    "qw4_hc_up_mix_r16",          "qw4_hc_up_mix_ua",
+    "qw4_moe_gate_up_rf_t4",      "qw4_moe_down_rf",            "qw4_moe_down_combine_rf_r1n1",
+    "qw4_gdn_conv_batch",         "qw4_ple_conv_batch",         "qw4_kv_append_batch",
 };
+
+// Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
+constexpr bool kernel_names_complete() {
+    for (const char* n : kKernelNames) {
+        if (n == nullptr) return false;
+    }
+    return true;
+}
+static_assert(kernel_names_complete(), "kKernelNames must name every Kernel enumerator");
 
 // ---------------------------------------------------------------------------------------------------------
 // M3 decode-optimisation switches (AGENTS.md §7 rollback flags). `init()` reads the env flags once; tests and
@@ -179,6 +208,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
 //   DYNAMO_NO_QW4_PARALLEL_QSA=1   -> M2 qw4_qsa_score / qw4_qsa_topk (parallel index is bit-identical)
 //   DYNAMO_NO_QW4_SPLIT_KV=1       -> M2 qw4_attn_decode           (split-KV: different but fixed FP32 order)
 //   DYNAMO_NO_QW4_HEAD_SCREEN=1    -> full BF16 lm_head GEMV + qw4_argmax in head_screen_argmax()
+// M4 (each bit-identical to the M3 path it replaces; =1 restores the exact M3 dispatch sequence):
+//   DYNAMO_NO_QW4_M4_SMALL_N=1     -> M3 R = 1 GEMV variant selection (no 4-simdgroup small-N / wide-N NR change)
+//   DYNAMO_NO_QW4_M4_MOE_2D=1      -> M3 MoE: rf gate_up RMAX = 8 / 16 + 1D down_combine for R >= 2
+//   DYNAMO_NO_QW4_M4_HC_FUSE=1     -> M3 hc_read: rmsnorm | GEMV d, inj_raw | lowrank_act | GEMV u | hc_mix
 // ---------------------------------------------------------------------------------------------------------
 struct Qwen4KernelOpts {
     bool roofline_gemv = true;
@@ -186,6 +219,9 @@ struct Qwen4KernelOpts {
     bool parallel_qsa  = true;
     bool split_kv      = true;
     bool head_screen   = true;
+    bool m4_small_n    = true;
+    bool m4_moe_2d     = true;
+    bool m4_hc_fuse    = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -225,6 +261,9 @@ struct Bf16GemvArgs {
     uint32_t   hc_count      = 4;
     uint32_t   hc_row_stride = 0; // 0 => hc_count * n
     uint32_t   inj_stride    = 0; // 0 => hc_count
+    // M4 fused HC low-rank activation epilogue (BF16 out, !hc_fuse; divisor hc_count in 1..8):
+    //   0 none | 1 hc_down: y = rA(silu(rA(rA(dot) / hc))) | 2 hc_inj: y = 2 * rA(sigmoid(rA(rA(dot) / hc)))
+    uint32_t   hc_act        = 0;
 };
 
 // Generic FP8_Block128 GEMV (W E4M3 [n, k], S F32 [n/128, k/128]). Any row count.
@@ -408,6 +447,51 @@ struct HcReadArgs {
     uint32_t   rank     = 256;
     float      eps      = kRmsEps;
     bool       has_inj  = true;
+};
+
+// M4 fused HcRead tail (qw4_hc_up_mix): x_in = hc_mix(N, rA(W_up . a)) without the u round trip.
+// Bit-identical to bf16_gemv(w_up, a -> u) + hc_mix(normed, u -> x_in). Any row count (<= 16-row dispatches).
+struct HcUpMixArgs {
+    BufferView a;          // BF16 [rows, a_stride] activated low-rank vector
+    BufferView w_up;       // BF16 [hc * D, rank]
+    BufferView normed;     // BF16 [rows, n_row_stride] hc_norm(X)
+    BufferView x_in;       // out BF16 [rows, out_stride]
+    uint32_t   rows         = 1;
+    uint32_t   d_model      = 2048;
+    uint32_t   hc_count     = 4;
+    uint32_t   rank         = 256;  // % 8 == 0
+    uint32_t   a_stride     = 0;    // 0 => rank
+    uint32_t   n_row_stride = 0;    // 0 => hc * D
+    uint32_t   out_stride   = 0;    // 0 => D
+};
+
+// qw4_hc_lowrank_act standalone (M3 hc_read stage 3): a = rA(silu(rA(d / hc))), inj = 2 rA(sigmoid(rA(raw / hc))).
+struct HcLowrankActArgs {
+    BufferView d;          // BF16 [rows, d_stride]
+    BufferView a;          // BF16 [rows, a_stride]
+    BufferView inj_raw;    // BF16 [rows, inj_in_stride]  (has_inj)
+    BufferView inj;        // BF16 [rows, inj_out_stride] (has_inj)
+    uint32_t   rows           = 1;
+    uint32_t   rank           = 256;
+    uint32_t   hc_count       = 4;
+    uint32_t   d_stride       = 0;  // 0 => rank
+    uint32_t   a_stride       = 0;  // 0 => rank
+    uint32_t   inj_in_stride  = 0;  // 0 => hc_count
+    uint32_t   inj_out_stride = 0;  // 0 => hc_count
+    bool       has_inj        = true;
+};
+
+// qw4_hc_mix standalone (M3 hc_read stage 5): x_in = rA((sum_s rA(rA(sigmoid(u_s)) * N_s)) / hc).
+struct HcMixArgs {
+    BufferView normed;     // BF16 [rows, n_row_stride]
+    BufferView u;          // BF16 [rows, u_row_stride]
+    BufferView x_in;       // BF16 [rows, out_stride]
+    uint32_t   rows         = 1;
+    uint32_t   d_model      = 2048;
+    uint32_t   hc_count     = 4;
+    uint32_t   n_row_stride = 0;    // 0 => hc * D
+    uint32_t   u_row_stride = 0;    // 0 => hc * D
+    uint32_t   out_stride   = 0;    // 0 => D
 };
 
 struct HcWriteArgs {
@@ -810,6 +894,45 @@ struct GdnRecurrentBatchArgs {
     bool       write_out  = true;
 };
 
+// ---------------------------------------------------------------------------------------------------------
+// M4 argument structs (batched decode descriptors: one launch for B <= 16 slots, each slot bit-identical to
+// the single-slot call; the slot buffers' pointers must be resident and must not alias as documented).
+// ---------------------------------------------------------------------------------------------------------
+struct GdnConvBatchArgs {
+    BufferView w;              // BF16 [channels, 4] shared conv weight
+    BufferView slots;          // Qw4GdnConvBatchSlot [batch] (per slot: mixed, state_in, y, state_out != state_in)
+    uint32_t   batch    = 1;   // 1..16
+    uint32_t   rows     = 1;   // rows per slot
+    uint32_t   channels = 8192;
+    uint32_t   x_stride = 0;   // 0 => channels
+    uint32_t   y_stride = 0;   // 0 => channels
+};
+
+struct PleConvBatchArgs {
+    BufferView w;              // BF16 [channels, 4] shared conv weight
+    BufferView slots;          // Qw4PleConvBatchSlot [batch] (per slot: gn, ring_in, g, x, ring_out != ring_in, ple_out)
+    uint32_t   batch      = 1; // 1..16
+    uint32_t   rows       = 1;
+    uint32_t   channels   = 8192;
+    uint32_t   gn_stride  = 0; // 0 => channels
+    uint32_t   g_stride   = 0;
+    uint32_t   x_stride   = 0;
+    bool       write_ple  = false;
+    uint32_t   ple_stride = 0;
+};
+
+struct KvAppendBatchArgs {
+    BufferView k_pool, v_pool; // BF16 paged pools (shared by all slots, 64-bit addressing)
+    BufferView slots;          // Qw4KvAppendBatchSlot [batch] (per slot: k, v, page_table, pos0, rows)
+    uint32_t   batch        = 1; // 1..16
+    uint32_t   rows         = 1; // max rows per slot (slot rows 0 => rows)
+    uint32_t   hk           = 2;
+    uint32_t   head_dim     = 256;
+    uint32_t   page_tokens  = 256;
+    uint32_t   k_row_stride = 0; // 0 => hk * head_dim
+    uint32_t   v_row_stride = 0;
+};
+
 // Startup quantisation of the BF16 lm_head into the FP8 screen operand (+ rigorous per-row error bound).
 struct HeadQuantArgs {
     BufferView w;              // BF16 [vocab, d]
@@ -925,9 +1048,25 @@ public:
     // roped at 4g + rope_offset. a.pos_offset must be 0.
     Status mtp_qsa_compress(MetalCommandStream& s, const QsaCompressArgs& a, uint32_t rope_offset) const;
 
+    // ---- M4 decode optimisation ----
+    Status hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) const;
+    Status hc_lowrank_act(MetalCommandStream& s, const HcLowrankActArgs& a) const;
+    Status hc_mix(MetalCommandStream& s, const HcMixArgs& a) const;
+    Status gdn_conv_batch(MetalCommandStream& s, const GdnConvBatchArgs& a) const;
+    Status ple_conv_batch(MetalCommandStream& s, const PleConvBatchArgs& a) const;
+    Status kv_append_batch(MetalCommandStream& s, const KvAppendBatchArgs& a) const;
+    // Test / paired-ABBA hooks: dispatch ONE specific roofline variant (same validation as the auto path).
+    //   bf16_gemv_pinned: any Bf16GemvRf* kernel (rows <= that variant's RMAX, aligned unless Bf16GemvRfUa).
+    //   moe_down_combine_pinned: any MoeDownCombineRf* kernel (rows <= that variant's RMAX).
+    Status bf16_gemv_pinned(MetalCommandStream& s, const Bf16GemvArgs& a, Kernel k) const;
+    Status moe_down_combine_pinned(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel k) const;
+
 private:
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
     Status gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const;
+    Status gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr, Kernel kk) const;
+    Status down_combine_dispatch(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel kk) const;
+    Status hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) const;
     Status attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b) const;
     bool   split_ok(const AttnArgs& a) const noexcept;
 

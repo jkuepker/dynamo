@@ -16,6 +16,8 @@
 // Buffers: 0 x BF16 [R, x_stride] | 1 W BF16 [N, K] | 2 y (BF16 or F32) [R, y_stride]
 //          3 X BF16 [R, hc_row_stride] (hc_fuse) | 4 inj BF16 [R, inj_stride] (hc_fuse) | 5 params
 // Grid: ceil(N / 8) threadgroups of 256 threads (8 simdgroups, one output feature each).
+//
+// M4 `hc_act` epilogue (BF16 out, hc_fuse = 0): y = qw4_hc_act_bits(rA(dot)) == qw4_bf16_gemv + qw4_hc_lowrank_act.
 
 #include "qw4_common.h"
 
@@ -68,7 +70,10 @@ kernel void qw4_bf16_gemv(
                 if (p.out_f32 != 0u) {
                     reinterpret_cast<device float*>(y)[ulong(r) * p.y_stride + n] = s;
                 } else {
-                    const ushort yb = qw4_f2bf(s);
+                    ushort yb = qw4_f2bf(s);
+                    if (p.hc_act != 0u) {
+                        yb = qw4_hc_act_bits(yb, p.hc_act, p.hc_count); // M4 fused HC low-rank activation
+                    }
                     reinterpret_cast<device ushort*>(y)[ulong(r) * p.y_stride + n] = yb;
                     if (p.hc_fuse != 0u) {
                         const float yv = qw4_bf2f(yb);
@@ -98,10 +103,13 @@ kernel void qw4_bf16_gemv(
 //     bit-identical to a 1-row call on that row (rows-exact and batch-exact);
 //   * AL = false handles K % 8 != 0 / unaligned strides with scalar loads: the partial tail chunk extends its
 //     lane's chain in order and elements >= K are skipped (never multiplied by 0).
-// Epilogue (out_f32 / BF16 / fused HcWrite) is unchanged, spread over lanes.
-// Buffers: identical to qw4_bf16_gemv. Grid: ceil(N / (8 * NR)) threadgroups x 256 threads.
+// Epilogue (out_f32 / BF16 / fused HcWrite / M4 hc_act) is unchanged, spread over lanes.
+// M4: SG simdgroups per threadgroup (8 for every M3 variant; 4 for the 40-core small-N R = 1 variant
+// qw4_bf16_gemv_rf_r1_s4: N = 256 -> 64 threadgroups instead of 8). SG only changes which simdgroup owns which
+// output feature, never the per-output lane chunking / fma chain / xor tree.
+// Buffers: identical to qw4_bf16_gemv. Grid: ceil(N / (SG * NR)) threadgroups x (32 * SG) threads.
 // =========================================================================================================
-template <uint RMAX, uint NR, bool AL>
+template <uint RMAX, uint NR, bool AL, uint SG>
 kernel void qw4_bf16_gemv_rf(
     device const ushort*        x      [[buffer(0)]],
     device const ushort*        w      [[buffer(1)]],
@@ -113,7 +121,7 @@ kernel void qw4_bf16_gemv_rf(
     uint                        sg     [[simdgroup_index_in_threadgroup]],
     uint                        lane   [[thread_index_in_simdgroup]])
 {
-    const uint n0 = (tg * 8u + sg) * NR;
+    const uint n0 = (tg * SG + sg) * NR;
     if (n0 >= p.n) {
         return; // uniform per simdgroup
     }
@@ -184,7 +192,10 @@ kernel void qw4_bf16_gemv_rf(
                     if (p.out_f32 != 0u) {
                         reinterpret_cast<device float*>(y)[ulong(r) * p.y_stride + n] = s;
                     } else {
-                        const ushort yb = qw4_f2bf(s);
+                        ushort yb = qw4_f2bf(s);
+                        if (p.hc_act != 0u) {
+                            yb = qw4_hc_act_bits(yb, p.hc_act, p.hc_count); // M4 fused HC low-rank activation
+                        }
                         reinterpret_cast<device ushort*>(y)[ulong(r) * p.y_stride + n] = yb;
                         if (p.hc_fuse != 0u) {
                             const float yv = qw4_bf2f(yb);
@@ -204,14 +215,18 @@ kernel void qw4_bf16_gemv_rf(
 #define QW4_GEMV_RF_SIG                                                                                     \
     device const ushort*, device const ushort*, device void*, device ushort*, device const ushort*,       \
     constant Qw4GemvParams&, uint, uint, uint
-template [[host_name("qw4_bf16_gemv_rf_r1")]]  kernel void qw4_bf16_gemv_rf<1u, 4u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r2")]]  kernel void qw4_bf16_gemv_rf<2u, 4u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r4")]]  kernel void qw4_bf16_gemv_rf<4u, 2u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r8")]]  kernel void qw4_bf16_gemv_rf<8u, 2u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r16")]] kernel void qw4_bf16_gemv_rf<16u, 1u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_ua")]]  kernel void qw4_bf16_gemv_rf<16u, 1u, false>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r4n1")]] kernel void qw4_bf16_gemv_rf<4u, 1u, true>(QW4_GEMV_RF_SIG);
-template [[host_name("qw4_bf16_gemv_rf_r8n1")]] kernel void qw4_bf16_gemv_rf<8u, 1u, true>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r1")]]  kernel void qw4_bf16_gemv_rf<1u, 4u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r2")]]  kernel void qw4_bf16_gemv_rf<2u, 4u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r4")]]  kernel void qw4_bf16_gemv_rf<4u, 2u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r8")]]  kernel void qw4_bf16_gemv_rf<8u, 2u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r16")]] kernel void qw4_bf16_gemv_rf<16u, 1u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_ua")]]  kernel void qw4_bf16_gemv_rf<16u, 1u, false, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r4n1")]] kernel void qw4_bf16_gemv_rf<4u, 1u, true, 8u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r8n1")]] kernel void qw4_bf16_gemv_rf<8u, 1u, true, 8u>(QW4_GEMV_RF_SIG);
+// M4: 40-core small-N R = 1 (4 simdgroups x 1 output = 4 outputs / 128-thread threadgroup) and the wide-N
+// R = 1 NR = 2 candidate (16 outputs / 256-thread threadgroup; ABBA vs NR = 4 rf_r1).
+template [[host_name("qw4_bf16_gemv_rf_r1_s4")]] kernel void qw4_bf16_gemv_rf<1u, 1u, true, 4u>(QW4_GEMV_RF_SIG);
+template [[host_name("qw4_bf16_gemv_rf_r1n2")]]  kernel void qw4_bf16_gemv_rf<1u, 2u, true, 8u>(QW4_GEMV_RF_SIG);
 #undef QW4_GEMV_RF_SIG
 
 // =========================================================================================================
