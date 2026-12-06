@@ -1,8 +1,8 @@
 // src/tokenizer/parsers/parser_factory.cpp — `ReasoningStreamParser::create` default factory.
 //
-// Selects the family parser by `tokenizer.kind()` (explicit switch, no self-registration). Families without
-// a dedicated parser yet (Qwen4 until M2) get a family-agnostic pass-through parser: every non-special token
-// streams on DeltaChannel::Content (UTF-8 buffered, never empty deltas); special / stop ids are swallowed.
+// Selects the family parser by `tokenizer.kind()` (explicit switch, no self-registration). Unknown kinds get a
+// family-agnostic pass-through parser: every non-special token streams on DeltaChannel::Content (UTF-8 buffered,
+// never empty deltas); special / stop ids are swallowed.
 
 #include "../tokenizer_internal.hpp"
 
@@ -69,7 +69,8 @@ std::unique_ptr<ReasoningStreamParser> ReasoningStreamParser::create(const Token
         case TokenizerKind::InklingTiktokenO200k:
             return create_inkling2_reasoning_parser(tokenizer, starts_in_reasoning);
         case TokenizerKind::Qwen4Tiktoken:
-        case TokenizerKind::Qwen4HfTokenizerJson:  // M2: parsers/qwen4_parser.cpp (<think>/<tool_call>)
+        case TokenizerKind::Qwen4HfTokenizerJson:
+            return create_qwen4_reasoning_parser(tokenizer, starts_in_reasoning);
         case TokenizerKind::Unknown:
             break;
     }
