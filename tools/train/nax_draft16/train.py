@@ -389,7 +389,7 @@ def train_from_taps(
     mask_token_id: int = 0,
     steps: int = 100,
     batch_size: int = 4,
-    max_ctx: int = 128,
+    max_ctx: int = 512,
     lr: float = 2.0e-4,
     gamma: float = 0.9,
     lambda_acc: float = 0.5,
@@ -543,8 +543,11 @@ def train_from_taps(
     qat_step = int(math.floor(float(steps) * float(qat_start_frac)))
     qat_initialized = False
 
-    def _make_batch(picks: Sequence[tuple[int, int]]) -> tuple[Any, Any, Any, Any, Any]:
-        """Return `(taps, x0, top_sids[B,15,K] i64, top_probs[B,15,K] f32, valid[B,15])` on `dev` (no `V_s` axis)."""
+    def _make_batch(picks: Sequence[tuple[int, int]]) -> tuple[Any, Any, Any, Any, Any, dict[str, Any]]:
+        """Return `(taps, x0, top_sids[B,15,K] i64, top_probs[B,15,K] f32, valid[B,15], pos_kw)` on `dev`.
+
+        `pos_kw` = `{ctx_valid, ctx_pos0, block_pos0}` for `NaxDraft16TorchModel.forward`: left-pad slots are masked
+        and every real tap / block row carries its true absolute position (live engine parity)."""
         B_cur = len(picks)
         ctx_len = max(min(max_ctx, max(a[1] for a in picks)), 1)
         k_top = shards[0].top_ids.shape[1]
@@ -557,11 +560,18 @@ def train_from_taps(
         x0_np[:, 1:, :] = mask_emb_np[None, None, :]
         sid_np = np.full((B_cur, n_pos, k_top), -1, dtype=np.int64)
         pr_np = np.zeros((B_cur, n_pos, k_top), dtype=np.float32)
+        valid_ctx_np = np.zeros((B_cur, ctx_len), dtype=bool)
+        ctx_pos0_np = np.zeros(B_cur, dtype=np.int64)
+        block_pos0_np = np.zeros(B_cur, dtype=np.int64)
 
         for bi, (s_idx, s_pos) in enumerate(picks):
             sh = shards[s_idx]
             lo = max(0, s_pos - ctx_len)
-            taps_np[bi, ctx_len - (s_pos - lo) :] = np.asarray(sh.f_t_u16[lo:s_pos]).view(np.int16)
+            pad = ctx_len - (s_pos - lo)
+            taps_np[bi, pad:] = np.asarray(sh.f_t_u16[lo:s_pos]).view(np.int16)
+            valid_ctx_np[bi, pad:] = True
+            ctx_pos0_np[bi] = lo - pad
+            block_pos0_np[bi] = s_pos
             x0_np[bi, 0] = emb_rows[id_to_row[int(sh.prompt_ids[s_pos])]]
             sids, pr = _sparse_rows(sh, s_pos, s_pos + n_pos)
             sid_np[bi] = sids
@@ -575,6 +585,11 @@ def train_from_taps(
             torch.from_numpy(sid_np).to(dev),
             torch.from_numpy(pr_np).to(dev),
             torch.from_numpy(valid_np).to(dev),
+            {
+                "ctx_valid": torch.from_numpy(valid_ctx_np).to(dev),
+                "ctx_pos0": torch.from_numpy(ctx_pos0_np).to(dev),
+                "block_pos0": torch.from_numpy(block_pos0_np).to(dev),
+            },
         )
 
     def _top1_hits(logits: Any, sid_b: Any) -> tuple[float, int]:
@@ -600,9 +615,9 @@ def train_from_taps(
         with torch.no_grad():
             for i in range(0, len(val_anchors), bs):
                 chunk = val_anchors[i : i + bs]
-                taps_b, x0_b, sid_b, pr_b, val_b = _make_batch(chunk)
+                taps_b, x0_b, sid_b, pr_b, val_b, pos_kw = _make_batch(chunk)
                 with _autocast():
-                    logits = model(taps_b, x0_b, qat_enabled=use_qat)
+                    logits = model(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
                 logits = logits.float()
                 kl_pos, alpha_pos = sparse_distill_terms_torch(sid_b, pr_b, logits[:, :-1, :])
                 wm = _position_weights(kl_pos.shape[1], gamma, kl_pos.device, val_b)
@@ -638,6 +653,7 @@ def train_from_taps(
             "shortlist_lut": torch.from_numpy(np.asarray(lut, dtype=np.int64)),
             "qat_initialized": bool(qat_initialized),
             "step": int(step_done),
+            "best_score": float(best_score),
             "metrics": {k: float(v) for k, v in metrics.items()},
             "optimizer": opt.state_dict(),
             "scheduler": sched.state_dict(),
@@ -647,10 +663,36 @@ def train_from_taps(
         tmp.replace(ckpt_path_dir / name)
 
     start_step = 0
+    best_score = math.inf
     if resume is not None:
         ck = torch.load(str(resume), map_location="cpu", weights_only=True)
         if ck.get("format") != "nax_draft16_ckpt_v1":
             raise ValueError(f"{resume}: not a nax_draft16 checkpoint")
+        ck_spec = ck.get("spec", {})
+        for key in ("layers", "hidden", "heads", "kv_heads", "head_dim", "inter", "fusion_in", "shortlist_size",
+                    "block_size", "sliding_window"):
+            if key in ck_spec and getattr(spec, key, ck_spec[key]) != ck_spec[key]:
+                raise ValueError(f"{resume}: spec.{key}={ck_spec[key]} != requested {getattr(spec, key)}")
+        # The shortlist head rows are tied to the checkpoint's LUT; never re-derive it from (possibly changed) shards.
+        ck_lut = np.asarray(ck["shortlist_lut"].cpu().numpy(), dtype=np.int64)
+        if ck_lut.shape != (eff_shortlist,) or int(ck_lut.min()) < 0 or int(ck_lut.max()) >= vocab:
+            raise ValueError(f"{resume}: shortlist_lut invalid for shortlist={eff_shortlist} vocab={vocab}")
+        lut = ck_lut.astype(np.uint32)
+        v2s = np.full(vocab, -1, dtype=np.int32)
+        v2s[lut] = np.arange(eff_shortlist, dtype=np.int32)
+        ck_best = ck.get("best_score")
+        if ck_best is not None and math.isfinite(float(ck_best)):
+            best_score = float(ck_best)
+        if ckpt_path_dir is not None and (ckpt_path_dir / "ckpt_best.pt").exists():
+            try:
+                bk = torch.load(str(ckpt_path_dir / "ckpt_best.pt"), map_location="cpu", weights_only=True)
+                cand_b = bk.get("best_score")
+                if cand_b is None or not math.isfinite(float(cand_b)):
+                    cand_b = bk.get("metrics", {}).get("val_loss", bk.get("metrics", {}).get("train_loss"))
+                if cand_b is not None and math.isfinite(float(cand_b)):
+                    best_score = min(best_score, float(cand_b))
+            except Exception:
+                pass
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         sched.load_state_dict(ck["scheduler"])
@@ -661,7 +703,6 @@ def train_from_taps(
     final_loss = 0.0
     final_top1 = 0.0
     qat_steps_run = 0
-    best_score = math.inf
     last_eval: dict[str, float] = {}
     history: list[dict[str, float]] = []
 
@@ -678,10 +719,10 @@ def train_from_taps(
 
             n_pick = min(batch_size, len(anchors))
             picks = [anchors[i] for i in np_rng.integers(0, len(anchors), size=n_pick).tolist()]
-            taps_b, x0_b, sid_b, pr_b, val_b = _make_batch(picks)
+            taps_b, x0_b, sid_b, pr_b, val_b, pos_kw = _make_batch(picks)
             opt.zero_grad(set_to_none=True)
             with _autocast():
-                logits = model(taps_b, x0_b, qat_enabled=use_qat)
+                logits = model(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
             logits = logits.float()
             loss = loss_fn(sid_b, pr_b, logits[:, :-1, :], valid_mask=val_b)  # float32 loss path (outside autocast)
             loss.backward()
@@ -769,7 +810,7 @@ def main() -> None:
     ap.add_argument("--out", type=str, default="", help="Output NAX-Draft-16 .dynamo path")
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=4)
-    ap.add_argument("--max-ctx", type=int, default=128)
+    ap.add_argument("--max-ctx", type=int, default=512)
     ap.add_argument("--lr", type=float, default=2.0e-4)
     ap.add_argument("--shortlist", type=int, default=65536)
     ap.add_argument("--layers", type=int, default=4)

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace dynamo::qwen4 {
@@ -729,7 +730,14 @@ Status Qwen4NaxDraft16::encode_ingest(MetalCommandStream& s, uint32_t slot, cons
     if (taps.size < uint64_t(rows) * Fin * 2ULL) return nd16_bad("encode_ingest: taps view too small");
 
     Slot& sl = slots_[slot];
-    if (pos0 > sl.kv_len) {
+    // Within one sequence ingest is always sequential (pos0 == kv_len). Any mismatch means a new request (cold
+    // pos0 == 0, or prefix-cache resume at pos0 > 0) reuses this slot: drop stale ring K/V from the previous owner.
+    // DYNAMO_NO_P6G_ND16_ALIGN=1 restores the legacy rule (only a forward jump invalidates).
+    if (legacy_align_) {
+        if (pos0 > sl.kv_len) sl.valid_pos_lo = pos0;
+    } else if (pos0 == 0u) {
+        sl.valid_pos_lo = 0u;
+    } else if (pos0 != sl.kv_len) {
         sl.valid_pos_lo = pos0;
     }
 
