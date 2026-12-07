@@ -3,8 +3,12 @@
 
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
+#include "dynamo/kernels.hpp"
+#include "dynamo/metal_ctx.hpp"
 #include "dynamo/model_registry.hpp"
 #include "dynamo/types.hpp"
+#include "format/fitq_container.hpp"   // family-agnostic FITQ container (no src/models/<family>/ headers here)
+#include "kernels/fitq_kernels.hpp"    // family-agnostic shared FITQ/WHT/NAX kernels (nax-probe mode)
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +22,8 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -119,7 +125,13 @@ dynamo::SpecMode parse_spec_mode(const std::string& s,
     if (s == "dspark") return dynamo::SpecMode::DSpark;
     if (s == "cascade") return dynamo::SpecMode::Cascade;
     if (s == "mtp") return dynamo::SpecMode::Mtp;
-    if (s == "dflash" || s == "dflash2" || s == "dflash-cascade") {
+    // Qwen4 (P6b) modes — names match `spec_mode_name` (main_serve.cpp) / spec §2.5.
+    if (s == "dflash2") return dynamo::SpecMode::DFlash2;
+    if (s == "suffix+dflash2") return dynamo::SpecMode::SuffixDFlash2;
+    if (s == "suffix+mtp") return dynamo::SpecMode::SuffixMtp;
+    if (s == "nax-draft-16") return dynamo::SpecMode::NaxDraft16;
+    // Legacy Inkling2 DFlash (Cascade + DYNAMO_DFLASH_MODE env). `dflash2` itself is now the Qwen4 SpecMode above.
+    if (s == "dflash" || s == "dflash-cascade") {
         if (out_is_dflash) *out_is_dflash = true;
         return dynamo::SpecMode::Cascade;
     }
@@ -422,6 +434,314 @@ int run_info_mode(const std::string& model_path) {
     return 0;
 }
 
+bool file_is_fitq(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[4] = {};
+    in.read(magic, sizeof(magic));
+    return in.gcount() == 4 && std::memcmp(magic, "FITQ", 4) == 0;
+}
+
+const char* fitq_code_name(dynamo::FitqCode c) {
+    switch (c) {
+        case dynamo::FitqCode::T2: return "t2";
+        case dynamo::FitqCode::T2p5: return "t2p5";
+        case dynamo::FitqCode::T3: return "t3";
+        case dynamo::FitqCode::T3p5: return "t3p5";
+        case dynamo::FitqCode::T4: return "t4";
+        case dynamo::FitqCode::T5: return "t5";
+        case dynamo::FitqCode::T6: return "t6";
+        case dynamo::FitqCode::Plain8: return "plain8";
+        case dynamo::FitqCode::Int8Row: return "int8row";
+        case dynamo::FitqCode::Bf16: return "bf16";
+        case dynamo::FitqCode::I64: return "i64";
+        case dynamo::FitqCode::SignBits: return "signbits";
+        case dynamo::FitqCode::Unknown: break;
+    }
+    return "unknown";
+}
+
+// `--mode info` for FITQ containers: header-only parse + integrity (+ payload checks with --verify-fitq-payload),
+// default (role-tag) residency plan, host-only mapping (no Metal device).
+int run_info_fitq(const std::string& model_path, bool verify_payload) {
+    dynamo::FitqLoadOptions lo{};
+    lo.verify_payload = verify_payload;
+    lo.wire_weights_on_start = false;
+    std::unique_ptr<dynamo::FitqMmap> fm;
+    const dynamo::Status st = dynamo::FitqMmap::load(model_path, nullptr, lo, &fm);
+    if (!st.ok() || !fm) {
+        std::cerr << "Invalid FITQ container " << model_path << ": " << st.message << "\n";
+        return 3;
+    }
+    const dynamo::BundleInfo& bi = fm->info();
+    const dynamo::FitqMetaSummary& meta = fm->meta();
+    const auto& plan = fm->plan();
+    std::map<std::string, uint32_t> by_code;
+    for (const auto& t : fm->fitq_tensors()) ++by_code[fitq_code_name(t.code)];
+    std::ostringstream codes;
+    for (const auto& kv : by_code) codes << (codes.tellp() > 0 ? " " : "") << kv.first << "=" << kv.second;
+
+    std::cout << "DYNAMO INFO PASS\n"
+              << "  file:         " << model_path << " (" << (static_cast<double>(bi.total_file_bytes) / 1e9) << " GB)\n"
+              << "  container:    " << (bi.container == dynamo::BundleContainer::Fitq ? "fitq" : "dynamo") << "\n"
+              << "  format:       fitq v1.0 (format_version=" << bi.format_version << ")\n"
+              << "  model_type:   " << (meta.model_type.empty() ? "(none)" : meta.model_type) << "\n"
+              << "  family:       " << family_name(bi.family) << " (registry-mapped from model_type)\n"
+              << "  drafter:      " << (meta.has_drafter ? "yes" : "no") << (meta.partial ? " (partial)" : "") << "\n"
+              << "  verify:       signature+weights_sha256 ok; payload " << (verify_payload ? "VERIFIED" : "not verified (--verify-fitq-payload)") << "\n"
+              << "  records:      " << fm->container().records().size() << " (tensors mapped: " << fm->tensors().size()
+              << ", skipped: " << fm->skipped_record_count() << ")\n"
+              << "  codes:        " << codes.str() << "\n"
+              << "  wired:        " << fm->wired_span_count() << " span(s), " << fm->wired_mapped_bytes() << " bytes"
+              << " (tensor payload " << plan.wired_part_bytes << " B)\n"
+              << "  unwired:      " << fm->unwired_span_count() << " span(s), " << fm->unwired_mapped_bytes() << " bytes"
+              << " (tensor payload " << plan.unwired_part_bytes << " B)\n"
+              << "  skipped:      " << fm->skipped_record_count() << " tensor(s), " << plan.skip_part_bytes << " bytes ("
+              << plan.skip_span_count << " run(s))\n"
+              << "  boundary_pinned_bytes: " << fm->boundary_pinned_bytes() << "\n"
+              << "  wired_waste_bytes:     " << fm->wired_waste_bytes() << "\n"
+              << "  unwired_buffer_count:  " << fm->unwired_buffer_count() << "\n"
+              << "  residency_shards:      " << fm->residency_shard_count() << "\n";
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// `--mode nax-probe`: silicon one-hot oracle (port of tests/test_kernels_common.mm::test_nax_probe, spec §1.2 / P3b).
+// A = e_{k_m} reads packed B[n, k_m] back through the NAX. LSB-first two's complement must match every output element;
+// every alternative decode (MSB-first / offset-binary / sign-magnitude) must mismatch (negative controls).
+// ---------------------------------------------------------------------------------------------------------------------
+uint64_t probe_splitmix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+struct ProbeCand {
+    int order;  // 0: LSB-first; 1: MSB-first
+    int sgn;    // 0 two's complement, 1 offset binary, 2 sign-magnitude
+};
+
+int64_t probe_decode(const uint8_t* row, uint32_t k, int bits, bool is_signed, ProbeCand c) {
+    const uint32_t per = 8u / static_cast<uint32_t>(bits);
+    const unsigned byte = row[k / per];
+    const int slot = static_cast<int>(k % per);
+    const int shift = c.order == 0 ? slot * bits : 8 - bits - slot * bits;
+    const int raw = static_cast<int>(byte >> shift) & ((1 << bits) - 1);
+    if (!is_signed) return raw;
+    const int half = 1 << (bits - 1);
+    if (c.sgn == 0) return raw >= half ? raw - (1 << bits) : raw;
+    if (c.sgn == 1) return raw - half;
+    return (raw & half) ? -(raw & (half - 1)) : (raw & (half - 1));
+}
+
+struct ProbeRow {
+    std::string name, metallib = "-", pipeline = "-", silicon = "-", oracle = "-", detail;
+    enum class Result { Pass, Skip, Fail } result = Result::Fail;
+};
+
+int run_nax_probe(const dynamo::EngineConfig& cfg_in) {
+    using namespace dynamo;
+    std::unique_ptr<MetalDevice> dev;
+    Status st = MetalDevice::create(&dev);
+    if (!st.ok() || !dev) {
+        std::cerr << "nax-probe: no Metal device: " << st.message << "\n";
+        return 4;
+    }
+
+    // Locate a metallib: explicit --metallib / $DYNAMO_METALLIB_PATH, else <family>.metallib via resolve_metallib_path.
+    // The probe kernels live in shaders/common, so they are present in every family library.
+    EngineConfig cfg = cfg_in;
+    if (cfg.metallib_path.empty()) {
+        if (const char* env = std::getenv("DYNAMO_METALLIB_PATH"); env && env[0] != '\0') cfg.metallib_path = env;
+    }
+    std::string lib;
+    std::string lib_err;
+    for (const char* name : {"qwen4.metallib", "inkling2.metallib"}) {
+        std::string p;
+        const Status rs = resolve_metallib_path(cfg, name, &p);
+        if (rs.ok() && std::filesystem::exists(p)) {
+            lib = p;
+            break;
+        }
+        lib_err = rs.ok() ? ("missing " + p) : rs.message;
+    }
+    if (lib.empty()) {
+        std::cerr << "nax-probe: cannot locate a metallib (" << lib_err << ")\n";
+        return 4;
+    }
+    st = dev->load_metallib(lib);
+    if (!st.ok()) {
+        std::cerr << "nax-probe: load_metallib(" << lib << ") failed: " << st.message << "\n";
+        return 4;
+    }
+    std::unique_ptr<MetalCommandStream> stream;
+    st = MetalCommandStream::create(*dev, kMaxArgTableSlots, &stream);
+    if (!st.ok()) {
+        std::cerr << "nax-probe: command stream failed: " << st.message << "\n";
+        return 4;
+    }
+    FitqKernels fk;
+    st = fk.init(*dev);
+    if (!st.ok()) {
+        std::cerr << "nax-probe: FitqKernels::init failed: " << st.message << "\n";
+        return 4;
+    }
+
+    std::cout << "NAX PROBE\n"
+              << "  device:   " << dev->caps().name << " (metal4=" << (dev->caps().supports_metal4 ? "yes" : "no")
+              << " nax=" << (dev->caps().supports_nax ? "yes" : "no") << ")\n"
+              << "  metallib: " << lib << "\n";
+
+    struct Fam {
+        FitqProbeFamily fam;
+        const char*     name;
+        int             bits;
+        bool            is_signed;
+        bool            int_a;
+    };
+    const Fam fams[] = {{FitqProbeFamily::BfI8, "bf x int8", 8, true, false},
+                        {FitqProbeFamily::BfU8, "bf x uint8", 8, false, false},
+                        {FitqProbeFamily::BfI4, "bf x int4b", 4, true, false},
+                        {FitqProbeFamily::BfU4, "bf x uint4b", 4, false, false},
+                        {FitqProbeFamily::I8I8, "i8 x int8", 8, true, true},
+                        {FitqProbeFamily::I8I4, "i8 x int4b", 4, true, true},
+                        {FitqProbeFamily::BfI2, "bf x int2b", 2, true, false},
+                        {FitqProbeFamily::BfU2, "bf x uint2b", 2, false, false},
+                        {FitqProbeFamily::I8I2, "i8 x int2b", 2, true, true}};
+
+    constexpr uint32_t PM = 128, PN = 64, PK = 512;
+    auto alloc = [&](uint64_t bytes, MetalBuffer* out) -> bool {
+        const Status as = dev->alloc_shared(std::max<uint64_t>(bytes, 16), 256, out);
+        if (!as.ok() || out->host_ptr == nullptr) return false;
+        std::memset(out->host_ptr, 0, static_cast<size_t>(out->size));
+        return true;
+    };
+    MetalBuffer A, Ai, B, C;
+    if (!alloc(uint64_t(PM) * PK * 2, &A) || !alloc(uint64_t(PM) * PK, &Ai) || !alloc(uint64_t(PN) * PK, &B) ||
+        !alloc(uint64_t(PM) * PN * 4, &C)) {
+        std::cerr << "nax-probe: buffer allocation failed\n";
+        return 4;
+    }
+    std::vector<uint32_t> k0(PM);
+    for (uint32_t m = 0; m < PM; ++m) {
+        k0[m] = m < 64 ? m : PK - 64 + (m - 64);  // both ends of K (incl. byte-straddling packed offsets)
+        const float one = 1.0f;
+        uint32_t u = 0;
+        std::memcpy(&u, &one, 4);
+        static_cast<uint16_t*>(A.host_ptr)[size_t(m) * PK + k0[m]] = static_cast<uint16_t>(u >> 16);
+        static_cast<int8_t*>(Ai.host_ptr)[size_t(m) * PK + k0[m]] = 1;
+    }
+
+    std::vector<ProbeRow> rows;
+    for (const Fam& f : fams) {
+        ProbeRow r;
+        const FitqKernel kk = static_cast<FitqKernel>(uint32_t(FitqKernel::ProbeBfI8) + uint32_t(f.fam));
+        r.name = fitq_kernel_name(kk);
+        r.detail = f.name;
+        const bool present = fk.has_kernel(kk);
+        r.metallib = present ? "present" : "absent";
+        if (!present) {
+            // 2-bit probes need `-std=metal4.1`; absence is only legal for them.
+            r.result = f.bits == 2 ? ProbeRow::Result::Skip : ProbeRow::Result::Fail;
+            r.detail += f.bits == 2 ? " (metal4.1-only 2-bit family not in this metallib)" : " (REQUIRED kernel missing)";
+            rows.push_back(std::move(r));
+            continue;
+        }
+        MetalPipeline pipe;
+        const Status ps = fk.pipeline(kk, &pipe);
+        r.pipeline = ps.ok() ? "ok" : "FAIL";
+        if (!ps.ok()) {
+            r.detail += ": " + ps.message;
+            rows.push_back(std::move(r));
+            continue;
+        }
+        if (!dev->caps().supports_nax) {
+            r.result = ProbeRow::Result::Skip;
+            r.detail += " (device has no NAX)";
+            rows.push_back(std::move(r));
+            continue;
+        }
+        const size_t bbytes = size_t(PN) * PK * size_t(f.bits) / 8;
+        uint8_t* bb = static_cast<uint8_t*>(B.host_ptr);
+        for (size_t i = 0; i < bbytes; ++i) bb[i] = static_cast<uint8_t>(probe_splitmix(0x5EED00ull + uint64_t(f.fam) * 977 + i) >> 17);
+        bb[0] = f.bits == 2 ? 0xDF : 0x0D;  // edge bytes: int4 (-3, 0) / int2 (-1,-1,1,-1)
+        bb[1] = f.bits == 2 ? 0x80 : 0x70;
+        std::memset(C.host_ptr, 0xFF, static_cast<size_t>(C.size));
+
+        Status es = stream->begin_frame();
+        if (es.ok()) {
+            es = fk.nax_probe(*stream, f.fam, f.int_a ? Ai.view() : A.view(), B.view(), C.view(), PM, PN, PK);
+            uint64_t v = 0;
+            const Status cs = stream->commit(&v);
+            const Status ws = cs.ok() ? stream->wait_event(v) : cs;
+            if (es.ok()) es = ws;
+        }
+        r.silicon = es.ok() ? "ok" : "FAIL";
+        if (!es.ok()) {
+            r.detail += ": " + es.message;
+            rows.push_back(std::move(r));
+            continue;
+        }
+
+        auto got = [&](uint32_t m, uint32_t n) -> double {
+            return f.int_a ? double(static_cast<const int32_t*>(C.host_ptr)[size_t(m) * PN + n])
+                           : double(static_cast<const float*>(C.host_ptr)[size_t(m) * PN + n]);
+        };
+        std::vector<ProbeCand> cands;
+        for (int ord = 0; ord < (f.bits < 8 ? 2 : 1); ++ord) {
+            for (int sg = 0; sg < (f.is_signed && f.bits < 8 ? 3 : 1); ++sg) cands.push_back({ord, sg});
+        }
+        std::vector<size_t> mism(cands.size(), 0);
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            for (uint32_t m = 0; m < PM; ++m) {
+                for (uint32_t n = 0; n < PN; ++n) {
+                    const uint8_t* row = bb + size_t(n) * PK * size_t(f.bits) / 8;
+                    const int64_t want = f.bits == 8 ? (f.is_signed ? int64_t(int8_t(row[k0[m]])) : int64_t(row[k0[m]]))
+                                                     : probe_decode(row, k0[m], f.bits, f.is_signed, cands[ci]);
+                    mism[ci] += got(m, n) != double(want) ? 1u : 0u;
+                }
+            }
+        }
+        size_t matching = 0;
+        for (size_t ci = 0; ci < cands.size(); ++ci) matching += mism[ci] == 0 ? 1u : 0u;
+        size_t ctl_detected = 0;
+        for (size_t ci = 1; ci < cands.size(); ++ci) ctl_detected += mism[ci] > 0 ? 1u : 0u;
+        const bool ok = mism[0] == 0 && matching == 1;
+        r.oracle = ok ? "PASS" : "FAIL";
+        r.result = ok ? ProbeRow::Result::Pass : ProbeRow::Result::Fail;
+        std::ostringstream d;
+        d << f.name << ": LSB-first " << (f.is_signed ? "two's-complement " : "") << "mismatch=" << mism[0] << "/"
+          << (PM * PN);
+        if (cands.size() > 1) d << ", neg-controls detected " << ctl_detected << "/" << (cands.size() - 1);
+        r.detail = d.str();
+        rows.push_back(std::move(r));
+    }
+
+    size_t w_name = 4;
+    for (const auto& r : rows) w_name = std::max(w_name, r.name.size());
+    auto line = [&](const std::string& a, const std::string& b, const std::string& c, const std::string& d,
+                    const std::string& e, const std::string& f) {
+        std::cout << "  " << std::left << std::setw(static_cast<int>(w_name)) << a << "  " << std::setw(8) << b << "  "
+                  << std::setw(8) << c << "  " << std::setw(8) << d << "  " << std::setw(7) << e << "  " << f << "\n";
+    };
+    std::cout << "\n";
+    line("PROBE", "METALLIB", "PIPELINE", "SILICON", "ORACLE", "DETAIL");
+    size_t n_pass = 0, n_skip = 0, n_fail = 0;
+    for (const auto& r : rows) {
+        std::string oracle = r.oracle;
+        if (r.result == ProbeRow::Result::Skip) oracle = "SKIP";
+        line(r.name, r.metallib, r.pipeline, r.silicon, oracle, r.detail);
+        switch (r.result) {
+            case ProbeRow::Result::Pass: ++n_pass; break;
+            case ProbeRow::Result::Skip: ++n_skip; break;
+            case ProbeRow::Result::Fail: ++n_fail; break;
+        }
+    }
+    std::cout << "\nNAX PROBE SUMMARY: total=" << rows.size() << " pass=" << n_pass << " skip=" << n_skip
+              << " fail=" << n_fail << " -> " << (n_fail == 0 ? "PASS" : "FAIL") << "\n";
+    return n_fail == 0 ? 0 : 1;
+}
+
 struct BenchCli {
     std::string mode = "speed";
     dynamo::EngineConfig engine_cfg{};
@@ -451,17 +771,30 @@ struct BenchCli {
     std::string prompt_ids_csv;
     uint32_t top_k = 20;
     std::string json_out;
+    // `--arm-{a,b}-spec <mode>` named SpecMode (applied to engine_cfg.spec.mode; A/B toggles spec on/off only).
+    bool arm_mode_set = false;
+    dynamo::SpecMode arm_mode = dynamo::SpecMode::Off;
+    // `--spec <mode>` as given (for arm-vs-flag conflict detection) and the raw `--spec-k` request (for the clamp note).
+    bool spec_flag_set = false;
+    dynamo::SpecMode spec_flag_mode = dynamo::SpecMode::Off;
+    uint32_t spec_k_requested = 0;
 };
 
 void print_usage() {
-    std::cout << "Usage: dynamo-bench --model <path.dynamo> [options]\n"
-              << "  --mode info|speed|golden-dump|ssd-bench|g0   (default: speed)\n"
-              << "  --tokenizer-dir <dir>  --metallib <path>  --ssd-cache-dir <dir>\n"
-              << "  --kv-dtype bf16|q8|wht_q8|wht_q4  --spec off|suffix|dspark|cascade|mtp\n"
+    std::cout << "Usage: dynamo-bench --model <path.dynamo|path.fitq> [options]\n"
+              << "  --mode info|speed|golden-dump|ssd-bench|g0|nax-probe   (default: speed)\n"
+              << "      info       header/geometry of a .dynamo or .fitq bundle (no Metal); FITQ shows residency plan\n"
+              << "      nax-probe  silicon NAX one-hot oracle for every dyn_nax_probe* kernel (no --model needed;\n"
+              << "                 metallib: --metallib | --metallib-dir | $DYNAMO_METALLIB_PATH | $DYNAMO_METALLIB_DIR)\n"
+              << "  --tokenizer-dir <dir>  --metallib <path>  --metallib-dir <dir>  --ssd-cache-dir <dir>\n"
+              << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
+              << "  --spec off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16\n"
+              << "         (legacy Inkling2 DFlash aliases: dflash|dflash-cascade|dflash2-tree|dflash2-chain)\n"
+              << "  --draft-model <.fitq|safetensors dir|.dynamo>  --mtp-sidecar <path>  --verify-fitq-payload\n"
               << "  --family auto|inkling2|qwen4  --prefault-unwired\n"
               << "  --draft-tier bf16|fp8|nvfp4_sidecar  --cut <f>  --no-adaptive-cut\n"
               << "  --sizes 128,1024,4096,16384  --concurrency 1,4,16  --gen 128  --reps 3  --temp 0.0  --seed 42\n"
-              << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1 --arm-b-spec 0|1\n"
+              << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1|<spec-mode> --arm-b-spec 0|1|<spec-mode>\n"
               << "  --arm-a-screen 0|1 --arm-b-screen 0|1 --arm-a-cut <f> --arm-b-cut <f>\n"
               << "  --golden <top20.safetensors> --prompt-ids 1,2,3 --top-k 20\n"
               << "  --int8-qk  --no-macro-fused  --strict-rows-exact  --json-out <file.json>\n";
@@ -469,6 +802,27 @@ void print_usage() {
 
 bool parse_bool_arg(const std::string& v) {
     return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+// `--arm-{a,b}-spec`: classic 0|1 booleans, or any `--spec` mode name (on iff the mode != off). A named non-off mode
+// also selects the engine SpecMode; both arms naming different modes is rejected (A/B can only toggle spec on/off).
+bool parse_arm_spec(const std::string& v, BenchCli* c) {
+    if (v == "0" || v == "1" || v == "true" || v == "false" || v == "on" || v == "yes" || v == "no") {
+        return parse_bool_arg(v);
+    }
+    bool legacy_dflash = false;
+    const dynamo::SpecMode m = parse_spec_mode(v, &legacy_dflash);  // throws on unknown names
+    if (legacy_dflash) {
+        throw std::invalid_argument("--arm-{a,b}-spec: legacy Inkling DFlash alias '" + v + "' needs --spec " + v);
+    }
+    if (m != dynamo::SpecMode::Off) {
+        if (c->arm_mode_set && c->arm_mode != m) {
+            throw std::invalid_argument("--arm-a-spec/--arm-b-spec name different spec modes; A/B toggles on/off only");
+        }
+        c->arm_mode_set = true;  // applied to engine_cfg after all flags are parsed (order-independent)
+        c->arm_mode = m;
+    }
+    return m != dynamo::SpecMode::Off;
 }
 
 BenchCli parse_cli(int argc, char** argv) {
@@ -512,6 +866,8 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.mode = parse_spec_mode(need(i, "--spec"), &is_df, &c.dflash_tree);
             c.dflash_requested = is_df;
             c.spec_explicit = true;
+            c.spec_flag_set = true;
+            c.spec_flag_mode = c.engine_cfg.spec.mode;
         } else if (a == "--dflash-tree") {
             c.spec_explicit = true;
             std::string tval = "1";
@@ -559,6 +915,10 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
         } else if (a == "--spec-k") {
             uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, "--spec-k")));
+            if (sk > 16u) throw std::invalid_argument("--spec-k must be in 0..16");
+            c.spec_k_requested = sk;
+            // EngineConfig contract (types.hpp SpecConfig): 1 + max_draft_k <= kMaxTokensPerStep (rows-exact verify,
+            // R <= 8). Qwen4 tree rows R <= 16 (nax-draft-16) are family-internal and never widen max_draft_k.
             c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, bench_wire::kMaxDraftK);
             if (c.dflash_k == 0) c.dflash_k = sk;
         } else if (a == "--cut") {
@@ -610,9 +970,17 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--abba-prompt") {
             c.abba_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--abba-prompt")));
         } else if (a == "--arm-a-spec") {
-            c.arm_a_spec = parse_bool_arg(need(i, "--arm-a-spec"));
+            c.arm_a_spec = parse_arm_spec(need(i, "--arm-a-spec"), &c);
         } else if (a == "--arm-b-spec") {
-            c.arm_b_spec = parse_bool_arg(need(i, "--arm-b-spec"));
+            c.arm_b_spec = parse_arm_spec(need(i, "--arm-b-spec"), &c);
+        } else if (a == "--draft-model") {
+            c.engine_cfg.draft_model_path = need(i, "--draft-model");
+        } else if (a == "--mtp-sidecar") {
+            c.engine_cfg.mtp_sidecar_path = need(i, "--mtp-sidecar");
+        } else if (a == "--verify-fitq-payload") {
+            c.engine_cfg.verify_fitq_payload = true;
+        } else if (a == "--metallib-dir") {
+            c.engine_cfg.metallib_dir = need(i, "--metallib-dir");
         } else if (a == "--arm-a-screen") {
             c.arm_a_screen = parse_bool_arg(need(i, "--arm-a-screen"));
         } else if (a == "--arm-b-screen") {
@@ -633,8 +1001,23 @@ BenchCli parse_cli(int argc, char** argv) {
             throw std::invalid_argument("Unknown flag: " + a);
         }
     }
-    if (c.engine_cfg.model_path.empty()) {
-        throw std::invalid_argument("--model is required");
+    if (c.engine_cfg.model_path.empty() && c.mode != "nax-probe") {
+        throw std::invalid_argument("--model is required (except for --mode nax-probe)");
+    }
+    // Resolve `--arm-{a,b}-spec <mode>` against `--spec` independent of flag order: `--spec off|<same mode>` is fine
+    // (arms then toggle that mode), a different non-off `--spec` mode is a conflict, never a silent override.
+    if (c.arm_mode_set) {
+        if (c.spec_flag_set && c.spec_flag_mode != dynamo::SpecMode::Off && c.spec_flag_mode != c.arm_mode) {
+            throw std::invalid_argument("--arm-{a,b}-spec names a spec mode different from --spec; "
+                                        "A/B toggles one mode on/off");
+        }
+        c.engine_cfg.spec.mode = c.arm_mode;
+        c.spec_explicit = true;
+    }
+    if (c.spec_k_requested > bench_wire::kMaxDraftK && !c.dflash_requested) {
+        std::cerr << "note: --spec-k " << c.spec_k_requested << " clamped to " << bench_wire::kMaxDraftK
+                  << " (EngineConfig spec.max_draft_k contract: 1 + k <= kMaxTokensPerStep; tree R <= 16 rows are "
+                     "family-internal)\n";
     }
     if (c.dflash_requested) {
         ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
@@ -1330,7 +1713,13 @@ int main(int argc, char** argv) {
     try {
         BenchCli cli = parse_cli(argc, argv);
         if (cli.mode == "info") {
+            if (std::filesystem::exists(cli.engine_cfg.model_path) && file_is_fitq(cli.engine_cfg.model_path)) {
+                return run_info_fitq(cli.engine_cfg.model_path, cli.engine_cfg.verify_fitq_payload);
+            }
             return run_info_mode(cli.engine_cfg.model_path);
+        }
+        if (cli.mode == "nax-probe") {
+            return run_nax_probe(cli.engine_cfg);
         }
         if (!cli.spec_explicit) {
             // Same resolution as dynamo-serve (main_serve.cpp): the backend's default_spec when no spec flag was
