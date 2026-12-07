@@ -227,14 +227,41 @@ def make_synthetic_weights(spec: NaxDraft16Spec, rng: np.random.Generator) -> di
     return w
 
 
+def pack_from_checkpoint(ckpt_path: str | Path, out_path: str | Path):
+    """Pack a `train.py` checkpoint (`ckpt_best.pt` / `ckpt_last.pt`) into a `.dynamo` v2 drafter bundle."""
+    import torch
+
+    from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
+
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+    if ck.get("format") != "nax_draft16_ckpt_v1":
+        raise ValueError(f"{ckpt_path}: not a nax_draft16 checkpoint (format={ck.get('format')!r})")
+    sd = dict(ck["spec"])
+    sd["tap_layers"] = tuple(int(x) for x in sd["tap_layers"])
+    spec = NaxDraft16Spec(**sd)
+    model = NaxDraft16TorchModel(spec)
+    model.load_state_dict(ck["model"])
+    raw, scales = model.export_for_pack()
+    lut = np.asarray(ck["shortlist_lut"].numpy(), dtype=np.uint32)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    return pack_nax_draft16_bundle(
+        out_path, spec, raw, lut, scales_override=scales if bool(ck["qat_initialized"]) else None
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pack Qwen4 NAX-Draft-16 `.dynamo` v2 bundle")
     ap.add_argument("--out", required=True, help="Output `.dynamo` file path")
     ap.add_argument("--synthetic-tiny", action="store_true", help="Emit a synthetic tiny bundle for testing")
+    ap.add_argument("--ckpt", type=str, default="", help="Pack a train.py checkpoint (ckpt_best.pt / ckpt_last.pt)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+    if args.ckpt:
+        hdr, _ = pack_from_checkpoint(args.ckpt, args.out)
+        print(f"Packed {args.ckpt} -> {args.out} ({int(hdr.total_file_bytes)} bytes)")
+        return
     if not args.synthetic_tiny:
-        raise SystemExit("Pass --synthetic-tiny or integrate trained checkpoint weights via pack_nax_draft16_bundle()")
+        raise SystemExit("Pass --ckpt <ckpt.pt> or --synthetic-tiny")
 
     spec = NaxDraft16Spec(
         layers=2,

@@ -301,6 +301,267 @@ def test_train_from_taps_overfits_and_packs(tmp_path: Path) -> None:
     assert meta is not None and meta["drafter"]["target_config_sha256"] == "cd" * 32
 
 
+def _random_sparse_case(rng: np.random.Generator, *, dup: bool, holes: bool, empty_rows: bool):
+    """Random `[B, D, K]` sparse teacher (ids, raw probs) + `[B, D, V_s]` student logits."""
+    b = int(rng.integers(1, 5))
+    d = int(rng.integers(1, 16))
+    vs = int(rng.integers(4, 97))
+    k = int(rng.integers(1, min(vs, 24) + 1))
+    sids = np.empty((b, d, k), dtype=np.int64)
+    for bi in range(b):
+        for di in range(d):
+            sids[bi, di] = rng.choice(vs, size=k, replace=False)
+    if dup:  # force duplicate shortlist indices inside a row
+        mask = rng.random((b, d, k)) < 0.3
+        sids = np.where(mask, sids[..., :1], sids)
+    if holes:  # tokens outside the shortlist (v2s == -1)
+        sids = np.where(rng.random((b, d, k)) < 0.3, -1, sids)
+    if empty_rows:  # whole rows outside the shortlist
+        sids[rng.random((b, d)) < 0.2] = -1
+    temp = float(rng.choice([0.5, 1.0, 2.0]))
+    tl = rng.standard_normal((b, d, k)) * 3.0
+    pr = np.exp(tl / temp - (tl / temp).max(-1, keepdims=True))
+    pr = (pr / pr.sum(-1, keepdims=True)).astype(np.float32)
+    logits = (rng.standard_normal((b, d, vs)) * 2.0).astype(np.float32)
+    valid = (sids >= 0).any(-1).astype(np.float32)
+    return sids, pr, logits, valid, vs
+
+
+@pytest.mark.parametrize("seed", list(range(40)))
+def test_sparse_topk_distill_loss_matches_dense_value_and_grad(seed: int) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.train import (
+        build_distill_loss_torch,
+        build_sparse_distill_loss_torch,
+        dense_targets_from_sparse,
+    )
+
+    rng = np.random.default_rng(1000 + seed)
+    sids, pr, logits, valid, vs = _random_sparse_case(
+        rng, dup=bool(seed % 2), holes=bool((seed // 2) % 2), empty_rows=bool((seed // 4) % 2)
+    )
+    gamma = float(rng.choice([0.5, 0.9, 1.0]))
+    lam = float(rng.choice([0.0, 0.5, 2.0]))
+    sids_t, pr_t, valid_t = torch.from_numpy(sids), torch.from_numpy(pr), torch.from_numpy(valid)
+    dense_t = dense_targets_from_sparse(sids_t, pr_t, vs)
+    assert dense_t.shape == (*sids.shape[:2], vs)
+
+    dense_fn = build_distill_loss_torch(gamma=gamma, lambda_acc=lam)
+    sparse_fn = build_sparse_distill_loss_torch(gamma=gamma, lambda_acc=lam)
+    for vm in (None, valid_t):
+        z_d = torch.from_numpy(logits).clone().requires_grad_(True)
+        z_s = torch.from_numpy(logits).clone().requires_grad_(True)
+        l_dense = dense_fn(dense_t, z_d, valid_mask=vm)
+        l_sparse = sparse_fn(sids_t, pr_t, z_s, valid_mask=vm)
+        l_dense.backward()
+        l_sparse.backward()
+        assert abs(l_dense.item() - l_sparse.item()) <= 1e-5
+        assert float((z_d.grad - z_s.grad).abs().max()) <= 1e-5
+
+
+def test_sparse_loss_matches_numpy_contract_and_acceptance_bounds() -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.train import (
+        build_sparse_distill_loss_torch,
+        dense_targets_from_sparse,
+        sparse_distill_terms_torch,
+    )
+
+    rng = np.random.default_rng(77)
+    sids, pr, logits, _, vs = _random_sparse_case(rng, dup=True, holes=False, empty_rows=False)
+    dense = dense_targets_from_sparse(torch.from_numpy(sids), torch.from_numpy(pr), vs).numpy()
+    tot_np, _, _ = nax_draft16_loss_np(dense, logits, gamma=0.9, lambda_acc=0.5)
+    tot_sp = float(
+        build_sparse_distill_loss_torch(0.9, 0.5)(torch.from_numpy(sids), torch.from_numpy(pr), torch.from_numpy(logits))
+    )
+    assert abs(tot_np - tot_sp) <= 1e-5
+
+    kl_pos, alpha_pos = sparse_distill_terms_torch(torch.from_numpy(sids), torch.from_numpy(pr), torch.from_numpy(logits))
+    assert float(kl_pos.min()) >= -1e-6
+    assert 0.0 <= float(alpha_pos.min()) and float(alpha_pos.max()) <= 1.0 + 1e-6
+
+    # Student == teacher (k == V_s, unique ids): zero loss, full acceptance.
+    ids = np.tile(np.arange(vs, dtype=np.int64), (2, 3, 1))
+    lg = rng.standard_normal((2, 3, vs)).astype(np.float32)
+    p = np.exp(lg - lg.max(-1, keepdims=True))
+    p = (p / p.sum(-1, keepdims=True)).astype(np.float32)
+    kl0, a0 = sparse_distill_terms_torch(torch.from_numpy(ids), torch.from_numpy(p), torch.from_numpy(lg))
+    assert float(kl0.abs().max()) <= 1e-5 and float((a0 - 1.0).abs().max()) <= 1e-5
+
+
+def test_bf16_bits_widening_matches_numpy_bit_for_bit() -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.train import _bf16_u16_to_f32, bf16_bits_to_f32_torch
+
+    devs = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    # Every one of the 65536 bit patterns (sign bit set, +-Inf, NaNs, subnormals included).
+    u16 = np.arange(65536, dtype=np.uint16)
+    want = _bf16_u16_to_f32(u16)
+    for dev in devs:
+        got = bf16_bits_to_f32_torch(torch.from_numpy(u16.view(np.int16)).to(dev)).cpu().numpy()
+        assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
+
+
+def _write_tap_shard(tap_dir: Path, *, vocab: int, hidden: int, n_tok: int, top_k: int, seed: int) -> None:
+    import json
+
+    from tools.train.nax_draft16 import pack_bf16_np
+
+    rng = np.random.default_rng(seed)
+    tap_dir.mkdir(parents=True, exist_ok=True)
+    prompt_ids = rng.integers(0, vocab, size=n_tok).astype(np.int32)
+    top_ids = np.zeros((n_tok, top_k), dtype=np.int32)
+    top_logits = np.full((n_tok, top_k), -5.0, dtype=np.float32)
+    for t in range(n_tok):
+        tgt = (t * 7 + 5) % vocab
+        top_ids[t] = [(tgt + j) % vocab for j in range(top_k)]
+        top_logits[t, 0] = 6.0
+    fusion_in = 3 * hidden
+    f_t = np.frombuffer(
+        pack_bf16_np(rng.standard_normal((n_tok, fusion_in)).astype(np.float32) * 0.1), dtype=np.uint16
+    ).reshape(n_tok, fusion_in)
+    prompt_ids.tofile(tap_dir / "prompt_ids.i32")
+    top_ids.tofile(tap_dir / f"top{top_k}_ids.i32")
+    top_logits.tofile(tap_dir / f"top{top_k}_logits.f32")
+    f_t.tofile(tap_dir / "f_t.bf16")
+    (tap_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format": "nax_draft16_taps_v1",
+                "num_tokens": n_tok,
+                "hidden": hidden,
+                "hc_count": 1,
+                "num_taps": 2,
+                "tap_layers": [0, 1],
+                "pre_mixer": True,
+                "fusion_in": fusion_in,
+                "vocab": vocab,
+                "top_k": top_k,
+                "target_config_sha256": "cd" * 32,
+                "files": {
+                    "f_t": "f_t.bf16",
+                    "top_ids": f"top{top_k}_ids.i32",
+                    "top_logits": f"top{top_k}_logits.f32",
+                    "prompt_ids": "prompt_ids.i32",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_train_batch_shards_validation_checkpoint_and_pack_from_ckpt(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16 import pack_bf16_np, train_from_taps
+    from tools.train.nax_draft16.pack_nd16 import pack_from_checkpoint
+
+    vocab, hidden = 256, 128
+    emb = np.random.default_rng(4).standard_normal((vocab, hidden)).astype(np.float32) * 0.1
+    tgt_path = tmp_path / "target.dynamo"
+    df.write_v2_bundle(
+        tgt_path,
+        [
+            df.TensorInput(
+                name="model.language_model.embed_tokens.weight",
+                dtype=int(df.DTypeId.BF16),
+                quant_kind=int(df.QuantKind.NONE),
+                shape=(vocab, hidden),
+                data=pack_bf16_np(emb),
+            )
+        ],
+        model_family=int(df.ModelFamily.QWEN4),
+        tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+    )
+    root = tmp_path / "taps"  # batch tap-dump root: shard_0000, shard_0001, ...
+    for i in range(3):
+        _write_tap_shard(root / f"shard_{i:04d}", vocab=vocab, hidden=hidden, n_tok=24, top_k=16, seed=30 + i)
+
+    ckpt_dir = tmp_path / "ckpt"
+    out_bundle = tmp_path / "trained.dynamo"
+    metrics = train_from_taps(
+        [root],
+        tgt_path,
+        out_bundle,
+        layers=2,
+        hidden=hidden,
+        heads=1,
+        kv_heads=1,
+        head_dim=128,
+        inter=256,
+        shortlist_size=256,
+        steps=12,
+        batch_size=4,
+        max_ctx=16,
+        lr=2e-3,
+        qat_start_frac=0.5,
+        device="cpu",
+        seed=3,
+        val_frac=0.2,
+        eval_every=6,
+        save_every=6,
+        ckpt_dir=ckpt_dir,
+    )
+    assert metrics["val_anchors"] > 0 and metrics["train_anchors"] > 0
+    assert len(metrics["val_history"]) == 2  # step 6 and the final step
+    v = metrics["val"]
+    assert np.isfinite(v["val_loss"]) and 0.0 <= v["val_top1"] <= 1.0
+    assert 0.0 <= v["val_accept_rate"] <= 1.0 + 1e-6
+    assert 0.0 <= v["val_expected_accept_len"] <= 15.0 + 1e-6
+    assert (ckpt_dir / "ckpt_best.pt").exists() and (ckpt_dir / "ckpt_last.pt").exists()
+
+    for name in ("ckpt_best.pt", "ckpt_last.pt"):
+        packed = tmp_path / f"{name}.dynamo"
+        hdr, _ = pack_from_checkpoint(ckpt_dir / name, packed)
+        assert hdr.format_version == df.FORMAT_VERSION_V2
+        assert (df.read_bundle_header(packed).flags & QW4_FLAG_DRAFTER_BUNDLE) != 0
+        assert df.read_json_meta(packed)["drafter"]["target_config_sha256"] == "cd" * 32
+
+    # `ckpt_best.pt` must be post-QAT (eval at step 6 happens before QAT turns on at step 6 -> never "best").
+    best = torch.load(str(ckpt_dir / "ckpt_best.pt"), map_location="cpu", weights_only=True)
+    assert best["qat_initialized"] is True and best["step"] > 6
+
+    # Embed-rows `.npz` (no 44 GB bundle needed) trains identically to reading the bundle.
+    from tools.train.nax_draft16.train import extract_embed_npz
+
+    npz = tmp_path / "embed_rows.npz"
+    info = extract_embed_npz(tgt_path, [root], npz)
+    assert info["hidden"] == hidden and 0 < info["rows"] <= vocab
+    kw = dict(layers=2, hidden=hidden, heads=1, kv_heads=1, head_dim=128, inter=256, shortlist_size=256, steps=4,
+              batch_size=4, max_ctx=16, lr=2e-3, qat_start_frac=0.5, device="cpu", seed=3, val_frac=0.2)
+    m_bundle = train_from_taps([root], tgt_path, tmp_path / "a.dynamo", **kw)
+    m_npz = train_from_taps([root], None, tmp_path / "b.dynamo", embed_npz=npz, **kw)
+    assert m_bundle["final_loss"] == m_npz["final_loss"]
+    assert (tmp_path / "a.dynamo").read_bytes() == (tmp_path / "b.dynamo").read_bytes()
+
+    # Packing the last checkpoint reproduces the bundle train_from_taps wrote (same weights + learned scales).
+    assert (tmp_path / "ckpt_last.pt.dynamo").read_bytes() == out_bundle.read_bytes()
+
+    # Resume continues from the stored step instead of restarting.
+    m2 = train_from_taps(
+        [root], tgt_path, tmp_path / "resumed.dynamo", layers=2, hidden=hidden, heads=1, kv_heads=1, head_dim=128,
+        inter=256, shortlist_size=256, steps=14, batch_size=4, max_ctx=16, lr=2e-3, qat_start_frac=0.5,
+        device="cpu", seed=3, val_frac=0.2, resume=ckpt_dir / "ckpt_last.pt",
+    )
+    assert m2["qat_steps"] == 2
+
+
+def test_sparse_loss_cuda_matches_cpu() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA only")
+
+    from tools.train.nax_draft16.train import build_sparse_distill_loss_torch
+
+    rng = np.random.default_rng(5)
+    sids, pr, logits, valid, _ = _random_sparse_case(rng, dup=True, holes=True, empty_rows=True)
+    fn = build_sparse_distill_loss_torch(0.9, 0.5)
+    cpu = float(fn(torch.from_numpy(sids), torch.from_numpy(pr), torch.from_numpy(logits), torch.from_numpy(valid)))
+    gpu = float(
+        fn(torch.from_numpy(sids).cuda(), torch.from_numpy(pr).cuda(), torch.from_numpy(logits).cuda(), torch.from_numpy(valid).cuda())
+    )
+    assert abs(cpu - gpu) <= 1e-5
+
+
 def test_quantize_wht_int4_tiny_and_zero_scale_safe() -> None:
     import warnings
 

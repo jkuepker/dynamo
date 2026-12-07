@@ -6,6 +6,7 @@
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/model_registry.hpp"
+#include "dynamo/tokenizer.hpp"
 #include "dynamo/types.hpp"
 #include "format/fitq_container.hpp"   // family-agnostic FITQ container (no src/models/<family>/ headers here)
 #include "kernels/fitq_kernels.hpp"    // family-agnostic shared FITQ/WHT/NAX kernels (nax-probe mode)
@@ -187,6 +188,214 @@ std::vector<int32_t> parse_i32_list(const std::string& csv) {
         }
     }
     return out;
+}
+
+// ---- Minimal single-line JSON scanner for `--prompts-file` JSONL (string escapes incl. \uXXXX + surrogate pairs). ----
+void json_skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+void json_append_utf8(std::string* out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out->push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+        out->push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out->push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out->push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out->push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+bool json_read_hex4(const std::string& s, size_t i, uint32_t* out) {
+    if (i + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (size_t k = 0; k < 4; ++k) {
+        const char c = s[i + k];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+    }
+    *out = v;
+    return true;
+}
+
+// `i` must point at the opening quote; on success `i` is one past the closing quote.
+bool json_parse_string(const std::string& s, size_t& i, std::string* out) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out->clear();
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '"') return true;
+        if (c != '\\') {
+            out->push_back(c);
+            continue;
+        }
+        if (i >= s.size()) return false;
+        const char e = s[i++];
+        switch (e) {
+            case '"': out->push_back('"'); break;
+            case '\\': out->push_back('\\'); break;
+            case '/': out->push_back('/'); break;
+            case 'b': out->push_back('\b'); break;
+            case 'f': out->push_back('\f'); break;
+            case 'n': out->push_back('\n'); break;
+            case 'r': out->push_back('\r'); break;
+            case 't': out->push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!json_read_hex4(s, i, &cp)) return false;
+                i += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    uint32_t lo = 0;
+                    if (i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u' && json_read_hex4(s, i + 2, &lo) &&
+                        lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        i += 6;
+                    } else {
+                        cp = 0xFFFDu;  // lone high surrogate
+                    }
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    cp = 0xFFFDu;      // lone low surrogate
+                }
+                json_append_utf8(out, cp);
+                break;
+            }
+            default: return false;
+        }
+    }
+    return false;  // unterminated
+}
+
+bool json_skip_value(const std::string& s, size_t& i, int depth = 0) {
+    if (depth > 64) return false;
+    json_skip_ws(s, i);
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    if (c == '"') {
+        std::string tmp;
+        return json_parse_string(s, i, &tmp);
+    }
+    if (c == '{' || c == '[') {
+        const char close = (c == '{') ? '}' : ']';
+        ++i;
+        json_skip_ws(s, i);
+        if (i < s.size() && s[i] == close) { ++i; return true; }
+        while (i < s.size()) {
+            if (c == '{') {
+                std::string key;
+                json_skip_ws(s, i);
+                if (!json_parse_string(s, i, &key)) return false;
+                json_skip_ws(s, i);
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
+            }
+            if (!json_skip_value(s, i, depth + 1)) return false;
+            json_skip_ws(s, i);
+            if (i >= s.size()) return false;
+            if (s[i] == ',') { ++i; continue; }
+            if (s[i] == close) { ++i; return true; }
+            return false;
+        }
+        return false;
+    }
+    // number / true / false / null
+    const size_t b = i;
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' &&
+           s[i] != '\r' && s[i] != '\n') ++i;
+    return i > b;
+}
+
+bool json_parse_int_array(const std::string& s, size_t& i, std::vector<int32_t>* out) {
+    json_skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out->clear();
+    json_skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        json_skip_ws(s, i);
+        const size_t b = i;
+        while (i < s.size() && (s[i] == '-' || (s[i] >= '0' && s[i] <= '9'))) ++i;
+        if (i == b) return false;
+        out->push_back(static_cast<int32_t>(std::stol(s.substr(b, i - b))));
+        json_skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ',') { ++i; continue; }
+        if (s[i] == ']') { ++i; return true; }
+        return false;
+    }
+    return false;
+}
+
+// One batch-prompt record: either pre-tokenized ids or text that still needs the tokenizer.
+struct BatchPrompt {
+    bool has_tokens = false;
+    std::vector<int32_t> tokens;
+    std::string text;
+};
+
+// Parses one JSON object line: "tokens"/"prompt_tokens" (int array) wins over "prompt"/"text" (string).
+bool parse_prompt_json_line(const std::string& line, BatchPrompt* out) {
+    size_t i = 0;
+    json_skip_ws(line, i);
+    if (i >= line.size() || line[i] != '{') return false;
+    ++i;
+    bool have_text = false;
+    json_skip_ws(line, i);
+    if (i < line.size() && line[i] == '}') return false;
+    while (i < line.size()) {
+        std::string key;
+        json_skip_ws(line, i);
+        if (!json_parse_string(line, i, &key)) return false;
+        json_skip_ws(line, i);
+        if (i >= line.size() || line[i] != ':') return false;
+        ++i;
+        json_skip_ws(line, i);
+        if ((key == "tokens" || key == "prompt_tokens") && i < line.size() && line[i] == '[') {
+            if (!json_parse_int_array(line, i, &out->tokens)) return false;
+            out->has_tokens = true;
+        } else if ((key == "prompt" || key == "text") && i < line.size() && line[i] == '"') {
+            std::string v;
+            if (!json_parse_string(line, i, &v)) return false;
+            if (key == "prompt" || !have_text) out->text = std::move(v);  // "prompt" takes precedence over "text"
+            have_text = true;
+        } else {
+            if (!json_skip_value(line, i)) return false;
+        }
+        json_skip_ws(line, i);
+        if (i >= line.size()) return false;
+        if (line[i] == ',') { ++i; continue; }
+        return line[i] == '}' && (out->has_tokens || have_text);
+    }
+    return false;
+}
+
+// `--prompt-tokens-file` line: JSON int array, or whitespace/comma separated ids.
+bool parse_token_line(const std::string& line, std::vector<int32_t>* out) {
+    size_t i = 0;
+    json_skip_ws(line, i);
+    if (i < line.size() && line[i] == '[') return json_parse_int_array(line, i, out);
+    out->clear();
+    while (i < line.size()) {
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == ',' || line[i] == '\r')) ++i;
+        if (i >= line.size()) break;
+        const size_t b = i;
+        if (line[i] == '-') ++i;
+        while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
+        if (i == b || (i == b + 1 && line[b] == '-')) return false;
+        out->push_back(static_cast<int32_t>(std::stol(line.substr(b, i - b))));
+    }
+    return !out->empty();
 }
 
 std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed) {
@@ -787,6 +996,12 @@ struct BenchCli {
     bool top_k_explicit = false;
     std::string out_dir;
     uint32_t tap_prompt_len = 256;
+    std::string prompts_file;        // tap-dump batch: JSONL / txt text prompts (needs --tokenizer-dir) or token lines
+    std::string prompt_tokens_file;  // tap-dump batch: one token-id sequence per line
+    uint32_t max_prompt_tokens = 0;  // tap-dump batch: truncate each prompt to this many tokens (0 = no limit)
+    uint32_t min_prompt_tokens = 0;  // tap-dump batch: skip prompts shorter than this (0 = 17 so a 16-row block fits)
+    uint32_t max_prompt_count = 0;   // gen-dump: stop after this many prompts (0 = all)
+    bool skip_existing = false;     // tap-dump batch: keep shards that already have a manifest.json (resume)
     std::string json_out;
     // `--arm-{a,b}-spec <mode>` named SpecMode (applied to engine_cfg.spec.mode; A/B toggles spec on/off only).
     bool arm_mode_set = false;
@@ -815,6 +1030,15 @@ void print_usage() {
               << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1|<spec-mode> --arm-b-spec 0|1|<spec-mode>\n"
               << "  --arm-a-screen 0|1 --arm-b-screen 0|1 --arm-a-cut <f> --arm-b-cut <f>\n"
               << "  --golden <top20.safetensors> --prompt-ids 1,2,3 --top-k 20 --out <dir> --prompt-len 256\n"
+              << "  tap-dump batch (one engine load, shards <out>/shard_0000, shard_0001, ...):\n"
+              << "      --prompts-file <jsonl|txt>   JSONL {\"prompt\"|\"text\": str} or {\"tokens\"|\"prompt_tokens\": [ids]};\n"
+              << "                                   non-JSON lines are text prompts (text needs --tokenizer-dir)\n"
+              << "      --prompt-tokens-file <path>  one token-id sequence per line (JSON array or space/comma separated)\n"
+              << "      --max-prompt-tokens N  --min-prompt-tokens N (default 17)   truncate / skip by length\n"
+              << "      --skip-existing              keep shards that already have manifest.json (resume a run)\n"
+              << "  --mode gen-dump --prompts-file <jsonl> --out <tokens.jsonl> --gen N --max-prompts N [--tokenizer-dir d]\n"
+              << "      greedy generation per chat prompt (cut after the first assistant marker); the token file is\n"
+              << "      timing-free so `cmp` of a spec-off vs spec-on run proves 0-bit T=0 parity\n"
               << "  --int8-qk  --no-macro-fused  --strict-rows-exact  --json-out <file.json>\n";
 }
 
@@ -1018,6 +1242,18 @@ BenchCli parse_cli(int argc, char** argv) {
             c.out_dir = need(i, "--out");
         } else if (a == "--prompt-len") {
             c.tap_prompt_len = static_cast<uint32_t>(std::stoul(need(i, "--prompt-len")));
+        } else if (a == "--prompts-file") {
+            c.prompts_file = need(i, "--prompts-file");
+        } else if (a == "--prompt-tokens-file") {
+            c.prompt_tokens_file = need(i, "--prompt-tokens-file");
+        } else if (a == "--max-prompts") {
+            c.max_prompt_count = static_cast<uint32_t>(std::stoul(need(i, "--max-prompts")));
+        } else if (a == "--skip-existing") {
+            c.skip_existing = true;
+        } else if (a == "--max-prompt-tokens") {
+            c.max_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--max-prompt-tokens")));
+        } else if (a == "--min-prompt-tokens") {
+            c.min_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--min-prompt-tokens")));
         } else if (a == "--json-out") {
             c.json_out = need(i, "--json-out");
         } else {
@@ -1730,10 +1966,229 @@ int run_g0_smoke(dynamo::Engine& engine) {
     return 0;
 }
 
+// Batch tap-dump: ONE engine load, many prompts -> `<out>/shard_%04zu/`. `Engine::dump_taps` acquires a fresh KV/DeltaNet
+// slot per call and releases it before returning, so no state leaks between prompts. A bad prompt (too long, tokenizer
+// error, engine error) is reported, its partial shard removed, and the batch continues; rc != 0 only if no shard
+// succeeded or a hard I/O error occurs.
+int run_tap_dump_batch(dynamo::Engine& engine, const BenchCli& cli) {
+    if (!cli.prompts_file.empty() && !cli.prompt_tokens_file.empty()) {
+        std::cerr << "--prompts-file and --prompt-tokens-file are mutually exclusive\n";
+        return 2;
+    }
+    const bool tokens_only = cli.prompts_file.empty();
+    const std::string& in_path = tokens_only ? cli.prompt_tokens_file : cli.prompts_file;
+    std::ifstream in(in_path);
+    if (!in) {
+        std::cerr << "tap-dump batch: cannot open " << in_path << "\n";
+        return 2;
+    }
+    const uint32_t top_k = cli.top_k_explicit ? cli.top_k : 64u;
+    const size_t min_tokens = cli.min_prompt_tokens > 0 ? cli.min_prompt_tokens : 17u;
+
+    std::unique_ptr<dynamo::Tokenizer> tokenizer;  // created lazily on the first text prompt
+    auto ensure_tokenizer = [&]() -> bool {
+        if (tokenizer) return true;
+        if (cli.engine_cfg.tokenizer_dir.empty()) {
+            std::cerr << "tap-dump batch: text prompts need --tokenizer-dir <dir> (or use token-id prompts)\n";
+            return false;
+        }
+        dynamo::BundleInfo binfo;
+        dynamo::Status st = dynamo::ModelRegistry::peek_bundle(cli.engine_cfg.model_path, &binfo);
+        const dynamo::ModelBackend* be = st.ok() ? dynamo::ModelRegistry::find(binfo.family) : nullptr;
+        if (be == nullptr) {
+            std::cerr << "tap-dump batch: cannot resolve model backend for tokenizer: " << st.message << "\n";
+            return false;
+        }
+        st = be->create_tokenizer(cli.engine_cfg.tokenizer_dir, binfo, &tokenizer);
+        if (!st.ok() || !tokenizer) {
+            std::cerr << "tap-dump batch: tokenizer load failed: " << st.message << "\n";
+            tokenizer.reset();
+            return false;
+        }
+        return true;
+    };
+
+    const std::filesystem::path out_root(cli.out_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(out_root, ec);
+    if (ec) {
+        std::cerr << "tap-dump batch: create_directories(" << cli.out_dir << ") failed: " << ec.message() << "\n";
+        return 5;
+    }
+
+    const auto t_all = Clock::now();
+    size_t line_no = 0, ok_shards = 0, skipped = 0, failed = 0, total_tokens = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t shard_idx = line_no++;  // shard index == 0-based line index, so reruns / gaps stay aligned
+        // Strip CR and skip blank lines (blank lines do not consume a shard index).
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        size_t first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        if (first == line.size()) { --line_no; continue; }
+
+        char shard_name[32];
+        std::snprintf(shard_name, sizeof(shard_name), "shard_%04zu", shard_idx);
+        const std::filesystem::path shard_dir = out_root / shard_name;
+        if (cli.skip_existing && std::filesystem::exists(shard_dir / "manifest.json")) {
+            ++skipped;
+            continue;
+        }
+
+        std::vector<int32_t> prompt;
+        bool parsed = false;
+        if (tokens_only) {
+            parsed = parse_token_line(line, &prompt);
+        } else if (line[first] == '{') {
+            BatchPrompt bp;
+            if (parse_prompt_json_line(line, &bp)) {
+                if (bp.has_tokens) {
+                    prompt = std::move(bp.tokens);
+                    parsed = true;
+                } else if (ensure_tokenizer()) {
+                    parsed = tokenizer->encode(bp.text, true, &prompt).ok();
+                } else {
+                    return 2;
+                }
+            }
+        } else if (ensure_tokenizer()) {
+            parsed = tokenizer->encode(line, true, &prompt).ok();
+        } else {
+            return 2;
+        }
+        if (!parsed) {
+            std::cerr << "[tap-dump " << shard_name << "] FAILED to parse/tokenize input line " << (shard_idx + 1) << "\n";
+            ++failed;
+            continue;
+        }
+        if (cli.max_prompt_tokens > 0 && prompt.size() > cli.max_prompt_tokens) prompt.resize(cli.max_prompt_tokens);
+        const bool neg = std::any_of(prompt.begin(), prompt.end(), [](int32_t t) { return t < 0; });
+        if (neg || prompt.size() < min_tokens) {
+            std::cerr << "[tap-dump " << shard_name << "] skipped: "
+                      << (neg ? "negative token id" : "fewer than min-prompt-tokens") << " (tokens=" << prompt.size()
+                      << ")\n";
+            ++skipped;
+            continue;
+        }
+
+        const auto t0 = Clock::now();
+        const dynamo::Status st = engine.dump_taps(prompt, top_k, shard_dir.string());
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!st.ok()) {
+            std::cerr << "[tap-dump " << shard_name << "] FAILED tokens=" << prompt.size() << ": " << st.message << "\n";
+            std::filesystem::remove_all(shard_dir, ec);  // never leave a half-written shard for the trainer
+            ++failed;
+            continue;
+        }
+        ++ok_shards;
+        total_tokens += prompt.size();
+        std::cout << "[tap-dump " << shard_name << "] tokens=" << prompt.size() << " elapsed_ms=" << std::fixed
+                  << std::setprecision(1) << ms << " tok_s="
+                  << (ms > 0.0 ? 1000.0 * static_cast<double>(prompt.size()) / ms : 0.0) << std::endl;
+    }
+    const double total_s = std::chrono::duration<double>(Clock::now() - t_all).count();
+    std::cout << "TAP DUMP BATCH " << (ok_shards > 0 ? "PASS" : "FAIL") << " shards_ok=" << ok_shards
+              << " skipped=" << skipped << " failed=" << failed << " tokens=" << total_tokens << " top_k=" << top_k
+              << " elapsed_s=" << std::fixed << std::setprecision(1) << total_s << " tok_s="
+              << (total_s > 0.0 ? static_cast<double>(total_tokens) / total_s : 0.0) << " out=" << cli.out_dir << "\n";
+    if (ok_shards == 0 && skipped == 0) return 5;
+    return failed > 0 && ok_shards == 0 ? 5 : 0;
+}
+
+// `--mode gen-dump`: greedy (or `--temp`) generation over a prompt file; writes the generated token ids per prompt
+// (`--out <tokens.jsonl>`, deterministic: no timing) so a spec-off run can be diffed 0-bit against a spec-on run, and
+// prints per-prompt decode tok/s + speculative acceptance. Chat prompts are cut right after the first
+// `<|im_start|>assistant\n` so the model writes its own answer (the distribution a drafter actually drafts).
+int run_gen_dump(dynamo::Engine& engine, const BenchCli& cli) {
+    if (cli.prompts_file.empty() || cli.out_dir.empty()) {
+        std::cerr << "--mode gen-dump requires --prompts-file <jsonl> and --out <tokens.jsonl>\n";
+        return 2;
+    }
+    std::ifstream in(cli.prompts_file);
+    if (!in) {
+        std::cerr << "gen-dump: cannot open " << cli.prompts_file << "\n";
+        return 2;
+    }
+    std::unique_ptr<dynamo::Tokenizer> tokenizer;
+    if (cli.engine_cfg.tokenizer_dir.empty()) {
+        std::cerr << "gen-dump: --tokenizer-dir is required\n";
+        return 2;
+    }
+    {
+        dynamo::BundleInfo binfo;
+        dynamo::Status st = dynamo::ModelRegistry::peek_bundle(cli.engine_cfg.model_path, &binfo);
+        const dynamo::ModelBackend* be = st.ok() ? dynamo::ModelRegistry::find(binfo.family) : nullptr;
+        if (be == nullptr || !(st = be->create_tokenizer(cli.engine_cfg.tokenizer_dir, binfo, &tokenizer)).ok()) {
+            std::cerr << "gen-dump: tokenizer load failed: " << st.message << "\n";
+            return 2;
+        }
+    }
+    std::ofstream tok_out(cli.out_dir, std::ios::trunc);
+    if (!tok_out) {
+        std::cerr << "gen-dump: cannot write " << cli.out_dir << "\n";
+        return 2;
+    }
+    const std::string marker = "<|im_start|>assistant\n";
+    dynamo::SamplingParams sp;
+    sp.temperature = cli.temperature;
+    sp.seed = cli.seed;
+    sp.max_tokens = cli.gen_tokens;
+    sp.min_tokens = cli.gen_tokens;
+    const size_t max_prompts = cli.max_prompt_count > 0 ? cli.max_prompt_count : SIZE_MAX;
+
+    std::string line;
+    size_t n = 0;
+    uint64_t sum_prop = 0, sum_acc = 0, sum_steps = 0, sum_gen = 0;
+    double sum_decode_ms = 0.0;
+    uint64_t req_id = 1;
+    while (n < max_prompts && std::getline(in, line)) {
+        BatchPrompt bp;
+        if (line.empty() || !parse_prompt_json_line(line, &bp) || bp.has_tokens) continue;
+        const size_t cut = bp.text.find(marker);
+        if (cut != std::string::npos) bp.text.resize(cut + marker.size());
+        std::vector<int32_t> prompt;
+        if (!tokenizer->encode(bp.text, true, &prompt).ok() || prompt.empty()) continue;
+        if (cli.max_prompt_tokens > 0 && prompt.size() > cli.max_prompt_tokens) prompt.resize(cli.max_prompt_tokens);
+        const size_t plen = prompt.size();
+        const RunOutcome r = run_sync_request(engine, req_id++, std::move(prompt), sp);
+        if (r.finish == dynamo::FinishReason::Error) {
+            std::cerr << "gen-dump prompt " << n << " failed: " << r.error << "\n";
+            return 5;
+        }
+        const SpecTelemetry st =
+            compute_spec_telemetry(r.metrics.spec_proposed, r.metrics.spec_accepted, r.metrics.spec_steps);
+        tok_out << "{\"i\":" << n << ",\"prompt_tokens\":" << plen << ",\"tokens\":[";
+        for (size_t k = 0; k < r.token_ids.size(); ++k) tok_out << (k ? "," : "") << r.token_ids[k];
+        tok_out << "]}\n";
+        std::cout << "[gen-dump " << n << "] prompt=" << plen << " gen=" << r.generated_tokens << std::fixed
+                  << std::setprecision(1) << " decode=" << r.decode_tok_s << "tok/s" << std::setprecision(2)
+                  << " accept_len=" << st.effective_tok_per_step << " spec_acc=" << st.spec_accepted << "/"
+                  << st.spec_proposed << " steps=" << st.spec_steps << "\n";
+        if (n > 0) {  // prompt 0 is warmup for decode-speed aggregation
+            sum_prop += st.spec_proposed;
+            sum_acc += st.spec_accepted;
+            sum_steps += st.spec_steps;
+            sum_gen += r.generated_tokens;
+            sum_decode_ms += r.decode_tok_s > 0.0 ? 1000.0 * static_cast<double>(r.generated_tokens - 1) / r.decode_tok_s : 0.0;
+        }
+        ++n;
+    }
+    const SpecTelemetry agg = compute_spec_telemetry(static_cast<uint32_t>(sum_prop), static_cast<uint32_t>(sum_acc),
+                                                     static_cast<uint32_t>(sum_steps));
+    std::cout << "GEN DUMP PASS prompts=" << n << " gen_tokens=" << sum_gen << std::fixed << std::setprecision(1)
+              << " agg_decode_tok_s=" << (sum_decode_ms > 0.0 ? 1000.0 * static_cast<double>(sum_gen) / sum_decode_ms : 0.0)
+              << std::setprecision(3) << " avg_accept=" << agg.avg_accept
+              << " effective_tok_per_step=" << agg.effective_tok_per_step << " out=" << cli.out_dir << "\n";
+    return n > 0 ? 0 : 5;
+}
+
 int run_tap_dump(dynamo::Engine& engine, const BenchCli& cli) {
     if (cli.out_dir.empty()) {
         std::cerr << "--mode tap-dump requires --out <dir>\n";
         return 2;
+    }
+    if (!cli.prompts_file.empty() || !cli.prompt_tokens_file.empty()) {
+        return run_tap_dump_batch(engine, cli);
     }
     std::vector<int32_t> prompt;
     if (!cli.prompt_ids_csv.empty()) {
@@ -1808,6 +2263,8 @@ int main(int argc, char** argv) {
             rc = run_g0_smoke(*engine);
         } else if (cli.mode == "tap-dump") {
             rc = run_tap_dump(*engine, cli);
+        } else if (cli.mode == "gen-dump") {
+            rc = run_gen_dump(*engine, cli);
         } else {
             std::cerr << "Unknown --mode: " << cli.mode << "\n";
             rc = 2;
