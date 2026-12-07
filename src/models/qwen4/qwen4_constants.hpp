@@ -144,4 +144,39 @@ inline constexpr const char* kEnvNoDqSharedRot = "DYNAMO_NO_P6C_DQ_SHARED_ROT";
 // DynamoQ routed-MoE decode plan bound: P = R * top_k (row, slot) pairs per qw4_dq_moe call (16 rows x top-8).
 inline constexpr uint32_t kDqMoeMaxPairs = 128;
 
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase D: NAX-Draft-16 hardware-aligned BM=16 dense drafter + R <= 16 tree verify (spec §4.1-§4.6)
+// ---------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kMaxTreeRows          = 16;   // R <= 16 tree verify exception (AGENTS.md §4)
+inline constexpr uint32_t kGdnTreeTapeRows      = 16;   // 16 rows in tree verify GDN tape buffer
+inline constexpr uint32_t kMaxTreeBranchPoints  = 3;    // <= 3 branch points, depth <= 15
+inline constexpr uint32_t kNd16BlockSize        = 16;   // 1 anchor + 15 mask/tree nodes = 1 NAX BM=16 tile wave
+inline constexpr uint32_t kNd16NumLayers        = 4;
+inline constexpr uint32_t kNd16Hidden           = 2048;
+inline constexpr uint32_t kNd16NumQHeads        = 16;
+inline constexpr uint32_t kNd16NumKVHeads       = 2;
+inline constexpr uint32_t kNd16HeadDim          = 128;
+inline constexpr uint32_t kNd16Intermediate     = 5632;
+inline constexpr uint32_t kNd16TapCount         = 5;    // AttnNext_{19,23,27,31,35}
+inline constexpr uint32_t kNd16PreMixerStreams  = 4;    // X_39[s=0..3]
+inline constexpr uint32_t kNd16FusionChunks     = kNd16TapCount + kNd16PreMixerStreams; // 9 chunks of 2048
+inline constexpr uint32_t kNd16FusionIn         = kNd16FusionChunks * kNd16Hidden;       // 18432
+inline constexpr uint32_t kNd16GroupSize        = 128;
+inline constexpr uint32_t kNd16SlidingWindow    = 2048;
+inline constexpr uint32_t kNd16KvRingCap        = 2112; // 2048 + 64
+inline constexpr uint32_t kNd16MaxIngestRows    = 64;
+inline constexpr uint32_t kNd16DefaultShortlist = 65536;
+inline constexpr uint32_t kNd16CompactShortlist = 32768;
+inline constexpr uint32_t kNd16NumSpecials      = 33;   // Chat specials 248044..248076 always included
+inline constexpr float    kNd16RopeTheta        = 1.0e7f;
+inline constexpr float    kNd16RmsEps           = 1.0e-6f;
+
+// Family-scoped drafter bundle flag (DynamoHeader::flags) written by tools/train/nax_draft16/pack_nd16.py.
+inline constexpr uint32_t kQw4FlagDrafterBundle = 1u << 5;
+
+// build_fp salts for Phase D (hashed ONLY when NAX-Draft-16 is active).
+inline constexpr uint32_t kSaltP6dNaxDraft16    = 0x50364E36u; // "P6N6": SpecMode::NaxDraft16 active
+inline constexpr uint32_t kSaltP6dNoTree16      = 0x50364E54u; // "P6NT": DYNAMO_NO_P6D_TREE16=1 linear trunk fallback
+inline constexpr const char* kEnvNoTree16       = "DYNAMO_NO_P6D_TREE16";
+
 } // namespace dynamo::qwen4

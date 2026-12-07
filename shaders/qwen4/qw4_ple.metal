@@ -203,3 +203,51 @@ kernel void qw4_ple_conv_batch(
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_ple_conv_tree: dilation-3 PLE conv across R <= 16 DFS-preorder tree nodes (ring committed separately).
+// Buffers: 0 Gn BF16 [R, gn_stride] | 1 ring_in BF16 [9, C] | 2 w BF16 [C, 4] | 3 G BF16 [R, g_stride]
+//   4 X BF16 [R, x_stride] (in/out) | 5 ple_out BF16 (write_ple) | 6 params. Grid (ceil(C / 256), R) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_ple_conv_tree(
+    device const ushort*          gn      [[buffer(0)]],
+    device const ushort*          ring_in [[buffer(1)]],
+    device const ushort*          w       [[buffer(2)]],
+    device const ushort*          gv      [[buffer(3)]],
+    device ushort*                hx      [[buffer(4)]],
+    device ushort*                ple_out [[buffer(5)]],
+    constant Qw4PleConvTreeParams& p      [[buffer(6)]],
+    uint2                         gid     [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint r  = gid.y;
+    const uint C  = p.channels;
+    if (ch >= C || r >= p.rows) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint steps = QW4_PLE_DILATION * (3u - j);
+        int cur = int(r);
+        int past_root = 0;
+        for (uint s = 0u; s < steps; ++s) {
+            if (cur >= 0) {
+                const uint wrd = p.parent_packed[uint(cur) >> 2u];
+                const uint byt = (wrd >> ((uint(cur) & 3u) * 8u)) & 0xFFu;
+                cur = (byt & 0x80u) != 0u ? int(byt) - 256 : int(byt);
+            }
+            if (cur < 0) ++past_root;
+        }
+        const float x = (past_root == 0)
+                            ? qw4_bf2f(gn[ulong(cur) * p.gn_stride + ch])
+                            : qw4_bf2f(ring_in[ulong(int(QW4_PLE_CONV_LAGS) - past_root) * C + ch]);
+        acc = fma(qw4_bf2f(w[ulong(ch) * 4u + j]), x, acc);
+    }
+    const float cv = qw4_rA(qw4_silu(acc));
+    const float ple = qw4_rA(qw4_bf2f(gv[ulong(r) * p.g_stride + ch]) + cv);
+    const ulong xi = ulong(r) * p.x_stride + ch;
+    hx[xi] = qw4_f2bf(qw4_bf2f(hx[xi]) + ple);
+    if (p.write_ple != 0u) {
+        ple_out[ulong(r) * p.ple_stride + ch] = qw4_f2bf(ple);
+    }
+}

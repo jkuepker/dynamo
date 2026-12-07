@@ -753,3 +753,237 @@ kernel void qw4_ring_commit_all(
     }
     new_state[ulong(i) * p.channels + ch] = v;
 }
+
+// =========================================================================================================
+// Phase D tree verify (R <= 16 DFS-preorder tree, parent_packed / chain_packed int8_t[16])
+// =========================================================================================================
+static inline int qw4_packed_i8(thread const uint* arr, uint idx) {
+    const uint w = arr[idx >> 2u];
+    const uint b = (w >> ((idx & 3u) * 8u)) & 0xFFu;
+    return (b & 0x80u) != 0u ? int(b) - 256 : int(b);
+}
+
+static inline uint qw4_packed_u8(thread const uint* arr, uint idx) {
+    const uint w = arr[idx >> 2u];
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+// qw4_gdn_conv_tree: tree causal conv4 (ancestors walk parent_packed into ring state_in[0..3]).
+// Does NOT modify state_in; ring commit happens via qw4_ring_commit_tree. Grid (ceil(C/256), R) x 256.
+kernel void qw4_gdn_conv_tree(
+    device const ushort*         mixed    [[buffer(0)]],
+    device const ushort*         state_in [[buffer(1)]],
+    device const ushort*         w        [[buffer(2)]],
+    device ushort*               y        [[buffer(3)]],
+    constant Qw4GdnConvTreeParams& p      [[buffer(4)]],
+    uint2                        gid      [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint r  = gid.y;
+    const uint C  = p.channels;
+    if (ch >= C || r >= p.rows) {
+        return;
+    }
+    const uint par[4] = {p.parent_packed[0], p.parent_packed[1], p.parent_packed[2], p.parent_packed[3]};
+    float acc = 0.0f;
+    for (uint j = 0u; j < QW4_GDN_CONV_K; ++j) {
+        const uint steps = 3u - j;
+        int cur = int(r);
+        int past_root = 0;
+        for (uint s = 0u; s < steps; ++s) {
+            if (cur >= 0) cur = qw4_packed_i8(par, uint(cur));
+            if (cur < 0) ++past_root;
+        }
+        const float v = (past_root == 0)
+                            ? qw4_bf2f(mixed[ulong(cur) * p.x_stride + ch])
+                            : qw4_bf2f(state_in[ulong(3 - past_root) * C + ch]);
+        acc = fma(qw4_bf2f(w[ulong(ch) * 4u + j]), v, acc);
+    }
+    y[ulong(r) * p.y_stride + ch] = qw4_f2bf(qw4_silu(qw4_rA(acc)));
+}
+
+// qw4_gdn_recurrent_tree: DFS preorder verify across R <= 16 nodes with register-only in-kernel ancestor
+// replay on branch switches (reading ancestor inputs from immutable qkv/beta/g so all TG slices stay coherent).
+// Writes node trunk_leaf's state directly into state_out and optional tape[0..R-1] for fallback commit replay.
+// Grid (4, Hv) x 128.
+kernel void qw4_gdn_recurrent_tree(
+    device const ushort*      qkv       [[buffer(0)]],
+    device const float*       beta      [[buffer(1)]],
+    device const float*       g         [[buffer(2)]],
+    device const float*       state_in  [[buffer(3)]],
+    device ushort*            out       [[buffer(4)]],
+    device float*             state_out [[buffer(5)]],
+    device uchar*             tape      [[buffer(6)]],
+    constant Qw4GdnTreeParams& p        [[buffer(7)]],
+    uint2                     tg        [[threadgroup_position_in_grid]],
+    uint                      tid       [[thread_index_in_threadgroup]],
+    uint                      sgi       [[simdgroup_index_in_threadgroup]],
+    uint                      lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_q[QW4_GDN_DK];
+    threadgroup float tg_red[4];
+    threadgroup float tg_part[4][32];
+
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint hk    = j / max(p.hv / p.hk, 1u);
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+    const uint par[4] = {p.parent_packed[0], p.parent_packed[1], p.parent_packed[2], p.parent_packed[3]};
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+
+    int prev = -1;
+    const uint R = p.rows;
+    for (uint r = 0u; r < R; ++r) {
+        const int parent_r = qw4_packed_i8(par, r);
+        if (r > 0u && parent_r != prev) {
+            // Branch switch: reload initial committed state and replay root -> ... -> parent_r from qkv/beta/g.
+            for (uint i = 0u; i < 32u; ++i) {
+                S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+            }
+            int path[16];
+            uint plen = 0u;
+            int cur = parent_r;
+            while (cur >= 0 && plen < 16u) {
+                path[plen++] = cur;
+                cur = qw4_packed_i8(par, uint(cur));
+            }
+            for (uint pi = plen; pi > 0u; --pi) {
+                const uint a = uint(path[pi - 1u]);
+                device const ushort* arow = qkv + ulong(a) * p.qkv_stride;
+                const ushort ak = arow[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid];
+                const ushort av = arow[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+                qw4_gdn_load_k(qw4_bf2f(ak), tg_k, tg_red, tid, sgi, lane);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                qw4_gdn_update(S, tg_k, kb, qw4_bf2f(av), beta[ulong(a) * p.hv + j],
+                               precise::exp(g[ulong(a) * p.hv + j]), tg_part, sgi, lane);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        device const ushort* row = qkv + ulong(r) * p.qkv_stride;
+        const ushort kbits = row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid];
+        const ushort qbits = row[hk * QW4_GDN_DK + tid];
+        const ushort vbits = row[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+        qw4_gdn_load_k(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+        qw4_gdn_load_q(qw4_bf2f(qbits), tg_q, tg_red, tid, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float bt = beta[ulong(r) * p.hv + j];
+        const float gt = g[ulong(r) * p.hv + j];
+        qw4_gdn_update(S, tg_k, kb, qw4_bf2f(vbits), bt, precise::exp(gt), tg_part, sgi, lane);
+
+        float acc = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            acc = fma(S[i], tg_q[kb + i], acc);
+        }
+        tg_part[sgi][lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            const float o = ((tg_part[0][lane] + tg_part[1][lane]) + tg_part[2][lane]) + tg_part[3][lane];
+            out[(ulong(r) * p.hv + j) * QW4_GDN_DV + v] = qw4_f2bf(o);
+        }
+
+        if (p.write_tape != 0u) {
+            device uchar* trow = tape + ulong(r) * p.tape_row_bytes;
+            if (sgi == 0u) {
+                reinterpret_cast<device ushort*>(trow + qw4_tape_v_off(p.hk))[j * QW4_GDN_DV + v] = vbits;
+                if ((j % max(p.hv / p.hk, 1u)) == 0u) {
+                    reinterpret_cast<device ushort*>(trow)[hk * QW4_GDN_DK + v] =
+                        row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + v];
+                }
+            }
+            if (slice == 0u && tid == 0u) {
+                reinterpret_cast<device float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j] = gt;
+                reinterpret_cast<device float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j] = bt;
+            }
+        }
+        if (r == p.trunk_leaf) {
+            for (uint i = 0u; i < 32u; ++i) {
+                state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prev = int(r);
+    }
+}
+
+// qw4_gdn_replay_tree: commit replay of accepted node chain chain_packed[0..rows-1]. Grid (4, Hv) x 128.
+kernel void qw4_gdn_replay_tree(
+    device const uchar*             tape      [[buffer(0)]],
+    device const float*             state_in  [[buffer(1)]],
+    device float*                   state_out [[buffer(2)]],
+    constant Qw4GdnReplayTreeParams& p        [[buffer(3)]],
+    uint2                           tg        [[threadgroup_position_in_grid]],
+    uint                            tid       [[thread_index_in_threadgroup]],
+    uint                            sgi       [[simdgroup_index_in_threadgroup]],
+    uint                            lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_red[4];
+    threadgroup float tg_part[4][32];
+
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint hk    = j / max(p.hv / p.hk, 1u);
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+    const uint chn[4] = {p.chain_packed[0], p.chain_packed[1], p.chain_packed[2], p.chain_packed[3]};
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+    for (uint step = 0u; step < p.rows; ++step) {
+        const uint r = qw4_packed_u8(chn, step);
+        device const uchar* trow = tape + ulong(r) * p.tape_row_bytes;
+        const ushort kbits = reinterpret_cast<device const ushort*>(trow)[hk * QW4_GDN_DK + tid];
+        const ushort vbits = reinterpret_cast<device const ushort*>(trow + qw4_tape_v_off(p.hk))[j * QW4_GDN_DV + v];
+        const float  gt = reinterpret_cast<device const float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j];
+        const float  bt = reinterpret_cast<device const float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j];
+        qw4_gdn_load_k(qw4_bf2f(kbits), tg_k, tg_red, tid, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw4_gdn_update(S, tg_k, kb, qw4_bf2f(vbits), bt, precise::exp(gt), tg_part, sgi, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < 32u; ++i) {
+        state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
+
+// qw4_ring_commit_tree: new[i] = (old[0..lags) ++ rows[chain[0..accepted)))[accepted + i].
+// Grid (ceil(C / 256), L) x 256.
+kernel void qw4_ring_commit_tree(
+    device const uchar*             old_buf [[buffer(0)]],
+    device const uchar*             rows    [[buffer(1)]],
+    device uchar*                   new_buf [[buffer(2)]],
+    constant Qw4RingCommitTreeParams& p     [[buffer(3)]],
+    uint2                           gid     [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint i  = gid.y;
+    if (ch >= p.channels || i >= p.lags) {
+        return;
+    }
+    device const ushort* old_state = reinterpret_cast<device const ushort*>(old_buf);
+    device ushort*       new_state = reinterpret_cast<device ushort*>(new_buf);
+    const uint idx = p.accepted + i;
+    ushort v;
+    if (idx < p.lags) {
+        v = old_state[ulong(idx) * p.channels + ch];
+    } else {
+        const uint chn[4] = {p.chain_packed[0], p.chain_packed[1], p.chain_packed[2], p.chain_packed[3]};
+        const uint r = qw4_packed_u8(chn, idx - p.lags);
+        device const ushort* src =
+            reinterpret_cast<device const ushort*>(rows + ulong(r) * p.src_row_bytes + p.src_off_bytes);
+        v = src[ch];
+    }
+    new_state[ulong(i) * p.channels + ch] = v;
+}

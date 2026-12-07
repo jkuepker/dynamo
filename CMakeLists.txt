@@ -217,7 +217,7 @@ if(DYNAMO_BUILD_TESTS)
             DIR tests/${_fam}
             DEPS dynamo_model_${_fam}
             METALLIB_TARGETS dynamo_metallib_${_fam}
-            GPU_TESTS test_model_forward test_${_fam}_forward test_${_fam}_dflash test_${_fam}_dynamoq
+            GPU_TESTS test_model_forward test_${_fam}_forward test_${_fam}_dflash test_${_fam}_dynamoq test_${_fam}_nax_draft16
         )
     endforeach()
 endif()

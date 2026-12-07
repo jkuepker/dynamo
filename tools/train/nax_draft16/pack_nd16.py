@@ -1,0 +1,260 @@
+"""Packer for Qwen4 NAX-Draft-16 `.dynamo` v2 drafter bundles (spec §4.5-§4.6)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import sys
+from pathlib import Path
+from typing import Mapping
+
+import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools.common import dynamo_format as df  # noqa: E402
+from tools.train.nax_draft16.model import NaxDraft16Spec  # noqa: E402
+from tools.train.nax_draft16.qat import pack_bf16_np, quantize_wht_int4_g128  # noqa: E402
+
+QW4_FLAG_DRAFTER_BUNDLE = 1 << 5
+QWEN4_CHAT_SPECIALS = tuple(range(248044, 248077))  # 33 specials (§4.5)
+
+
+def build_shortlist_lut(
+    freq_counts: np.ndarray,
+    shortlist_size: int,
+    *,
+    specials: tuple[int, ...] | list[int] = QWEN4_CHAT_SPECIALS,
+) -> np.ndarray:
+    """Build deterministic U32 [shortlist_size] LUT (frequency-ranked, guaranteed to contain valid `specials`)."""
+    counts = np.asarray(freq_counts, dtype=np.int64)
+    if counts.ndim != 1:
+        raise ValueError(f"freq_counts must be 1D, got {counts.shape}")
+    vocab = counts.shape[0]
+    if shortlist_size > vocab:
+        raise ValueError(f"shortlist_size={shortlist_size} > vocab={vocab}")
+
+    forced = [int(s) for s in specials if 0 <= int(s) < vocab]
+    forced = sorted(set(forced))
+    if len(forced) > shortlist_size:
+        raise ValueError(f"{len(forced)} specials exceed shortlist_size={shortlist_size}")
+
+    forced_set = set(forced)
+    others = [i for i in range(vocab) if i not in forced_set]
+    # Descending count, ascending id tie-break
+    others.sort(key=lambda idx: (-int(counts[idx]), idx))
+    chosen = forced + others[: shortlist_size - len(forced)]
+    chosen.sort()
+    return np.asarray(chosen, dtype=np.uint32)
+
+
+def pack_nax_draft16_bundle(
+    output_path: str | Path,
+    spec: NaxDraft16Spec,
+    raw_weights_f32: Mapping[str, np.ndarray],
+    shortlist_lut: np.ndarray,
+    *,
+    sign_seed_base: int = 0x5157344E44313600,
+    scale_dtype: str = "f16",
+    rotate: bool = True,
+) -> tuple[df.DynamoHeader, dict[str, dict[str, object]]]:
+    """Quantize linear layers to WHT-INT4-g128 and write a `.dynamo` v2 NAX-Draft-16 drafter bundle.
+
+    Returns `(header, q_ref_map)` where `q_ref_map[name]` holds the dequantized reference weights for G0 parity.
+    """
+    lut = np.asarray(shortlist_lut, dtype=np.uint32)
+    if lut.shape != (spec.shortlist_size,):
+        raise ValueError(f"shortlist_lut must have shape ({spec.shortlist_size},), got {lut.shape}")
+
+    tensors: list[df.TensorInput] = []
+    q_ref: dict[str, dict[str, object]] = {}
+
+    def add_bf16(name: str, expected_shape: tuple[int, ...]) -> None:
+        w = np.asarray(raw_weights_f32[name], dtype=np.float32)
+        if w.shape != expected_shape:
+            raise ValueError(f"{name}: expected {expected_shape}, got {w.shape}")
+        tensors.append(
+            df.TensorInput(
+                name=name,
+                dtype=int(df.DTypeId.BF16),
+                quant_kind=int(df.QuantKind.NONE),
+                shape=expected_shape,
+                data=pack_bf16_np(w),
+            )
+        )
+
+    def add_q4(name: str, expected_shape: tuple[int, int], idx_seed: int) -> None:
+        w = np.asarray(raw_weights_f32[name], dtype=np.float32)
+        if w.shape != expected_shape:
+            raise ValueError(f"{name}: expected {expected_shape}, got {w.shape}")
+        seed = (sign_seed_base + idx_seed * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        q_bytes, s_bytes, meta, w_dequant = quantize_wht_int4_g128(
+            w, sign_seed=seed, sign_mode=2, scale_dtype=scale_dtype, rotate=rotate
+        )
+        tensors.append(
+            df.TensorInput(
+                name=name,
+                dtype=int(df.DTypeId.I4_PACKED),
+                quant_kind=int(df.QuantKind.DynamoQ_WHT_Int4),
+                shape=expected_shape,
+                data=q_bytes,
+                aux=s_bytes,
+                layout_flags=df.TensorLayoutFlags.NAX_NATIVE_PACKED | df.TensorLayoutFlags.TRANSPOSED,
+                group_size=128,
+                reserved=meta,
+            )
+        )
+        q_ref[name] = {
+            "w_dequant": w_dequant,
+            "sign_seed": seed,
+            "sign_mode": 2,
+            "rotate": rotate,
+        }
+
+    H, I = spec.hidden, spec.inter
+    qd, kvd = spec.heads * spec.head_dim, spec.kv_heads * spec.head_dim
+    seed_i = 1
+    add_q4("fc.weight", (H, spec.fusion_in), seed_i); seed_i += 1
+    add_bf16("hidden_norm.weight", (H,))
+    for l in range(spec.layers):
+        p = f"layers.{l}."
+        add_bf16(p + "input_layernorm.weight", (H,))
+        qkv_seed = seed_i; seed_i += 1
+        add_q4(p + "self_attn.q_proj.weight", (qd, H), qkv_seed)
+        add_q4(p + "self_attn.k_proj.weight", (kvd, H), qkv_seed)
+        add_q4(p + "self_attn.v_proj.weight", (kvd, H), qkv_seed)
+        add_q4(p + "self_attn.o_proj.weight", (H, qd), seed_i); seed_i += 1
+        add_bf16(p + "self_attn.q_norm.weight", (spec.head_dim,))
+        add_bf16(p + "self_attn.k_norm.weight", (spec.head_dim,))
+        add_bf16(p + "post_attention_layernorm.weight", (H,))
+        gu_seed = seed_i; seed_i += 1
+        add_q4(p + "mlp.gate_proj.weight", (I, H), gu_seed)
+        add_q4(p + "mlp.up_proj.weight", (I, H), gu_seed)
+        add_q4(p + "mlp.down_proj.weight", (H, I), seed_i); seed_i += 1
+    add_bf16("norm.weight", (H,))
+    add_q4("shortlist_head.weight", (spec.shortlist_size, H), seed_i); seed_i += 1
+    tensors.append(
+        df.TensorInput(
+            name="shortlist_lut",
+            dtype=int(df.DTypeId.U32),
+            quant_kind=int(df.QuantKind.NONE),
+            shape=(spec.shortlist_size,),
+            data=np.ascontiguousarray(lut).tobytes(),
+        )
+    )
+
+    meta_json = {
+        "schema": "dynamo.bundle/v2",
+        "family": "qwen4",
+        "family_config_version": 1,
+        "tokenizer": {"kind": "qwen4_hf_tokenizer_json"},
+        "drafter": {
+            "kind": "nax-draft-16",
+            "target_config_sha256": spec.target_config_sha256,
+            "taps": list(spec.tap_layers),
+            "tap_mode": "attn_next",
+            "pre_mixer": bool(spec.pre_mixer),
+            "pre_mixer_streams": int(spec.pre_mixer_streams),
+            "target_hidden": int(spec.target_hidden),
+            "layers": int(spec.layers),
+            "hidden": int(spec.hidden),
+            "heads": int(spec.heads),
+            "kv_heads": int(spec.kv_heads),
+            "head_dim": int(spec.head_dim),
+            "inter": int(spec.inter),
+            "sliding_window": int(spec.sliding_window),
+            "rope_theta": float(spec.rope_theta),
+            "rms_eps": float(spec.rms_eps),
+            "block": int(spec.block_size),
+            "shortlist": int(spec.shortlist_size),
+            "mask_token_id": int(spec.mask_token_id),
+        },
+    }
+
+    h_obj = hashlib.blake2b(digest_size=32)
+    h_obj.update(b"dynamo.nax_draft16.model_fp")
+    for t in tensors:
+        h_obj.update(t.name.encode("utf-8"))
+        h_obj.update(t.data[:64])
+
+    header = df.write_v2_bundle(
+        output_path,
+        tensors,
+        model_family=int(df.ModelFamily.QWEN4),
+        tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+        weight_tier=2,  # WeightTier::DynamoQ
+        flags=QW4_FLAG_DRAFTER_BUNDLE,
+        dims=None,
+        metadata_json=meta_json,
+        model_fp=h_obj.digest(),
+    )
+    return header, q_ref
+
+
+def make_synthetic_weights(spec: NaxDraft16Spec, rng: np.random.Generator) -> dict[str, np.ndarray]:
+    """Generate deterministic small-variance test weights matching `spec`."""
+    H, I = spec.hidden, spec.inter
+    qd, kvd = spec.heads * spec.head_dim, spec.kv_heads * spec.head_dim
+    w: dict[str, np.ndarray] = {}
+
+    def mat(r: int, c: int, std: float = 0.04) -> np.ndarray:
+        return (rng.standard_normal((r, c)).astype(np.float32)) * std
+
+    def ones(n: int) -> np.ndarray:
+        return (0.9 + 0.2 * rng.random(n)).astype(np.float32)
+
+    w["fc.weight"] = mat(H, spec.fusion_in, 0.02)
+    w["hidden_norm.weight"] = ones(H)
+    for l in range(spec.layers):
+        p = f"layers.{l}."
+        w[p + "input_layernorm.weight"] = ones(H)
+        w[p + "self_attn.q_proj.weight"] = mat(qd, H)
+        w[p + "self_attn.k_proj.weight"] = mat(kvd, H)
+        w[p + "self_attn.v_proj.weight"] = mat(kvd, H)
+        w[p + "self_attn.o_proj.weight"] = mat(H, qd)
+        w[p + "self_attn.q_norm.weight"] = ones(spec.head_dim)
+        w[p + "self_attn.k_norm.weight"] = ones(spec.head_dim)
+        w[p + "post_attention_layernorm.weight"] = ones(H)
+        w[p + "mlp.gate_proj.weight"] = mat(I, H)
+        w[p + "mlp.up_proj.weight"] = mat(I, H)
+        w[p + "mlp.down_proj.weight"] = mat(H, I)
+    w["norm.weight"] = ones(H)
+    w["shortlist_head.weight"] = mat(spec.shortlist_size, H, 0.05)
+    return w
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Pack Qwen4 NAX-Draft-16 `.dynamo` v2 bundle")
+    ap.add_argument("--out", required=True, help="Output `.dynamo` file path")
+    ap.add_argument("--synthetic-tiny", action="store_true", help="Emit a synthetic tiny bundle for testing")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+    if not args.synthetic_tiny:
+        raise SystemExit("Pass --synthetic-tiny or integrate trained checkpoint weights via pack_nax_draft16_bundle()")
+
+    spec = NaxDraft16Spec(
+        layers=2,
+        hidden=256,
+        heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter=256,
+        block_size=16,
+        shortlist_size=256,
+        sliding_window=512,
+        tap_layers=(0, 1),
+        pre_mixer=True,
+        pre_mixer_streams=2,
+        target_hidden=128,
+    )
+    rng = np.random.default_rng(args.seed)
+    w = make_synthetic_weights(spec, rng)
+    lut = np.arange(spec.shortlist_size, dtype=np.uint32)
+    pack_nax_draft16_bundle(args.out, spec, w, lut)
+    print(f"Wrote synthetic NAX-Draft-16 bundle to {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -2459,4 +2459,151 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     return Status::Ok();
 }
 
+// =========================================================================================================
+// P6 Phase D: R <= 16 tree verify GDN / PLE / Ring host wrappers
+// =========================================================================================================
+namespace {
+
+template <typename ByteT>
+void pack_16_bytes(const std::array<ByteT, kMaxTreeRows>& src, qw4_u32 (&dst)[4]) noexcept {
+    dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+    for (uint32_t i = 0; i < kMaxTreeRows; ++i) {
+        dst[i >> 2u] |= uint32_t(static_cast<uint8_t>(src[i])) << ((i & 3u) * 8u);
+    }
+}
+
+} // namespace
+
+Status Qwen4Kernels::init_tree16(MetalDevice& dev) {
+    tree16_ready_ = false;
+    for (size_t i = 0; i < kTree16KernelNames.size(); ++i) {
+        Status st = dev.get_pipeline(kTree16KernelNames[i], &tree16_pipes_[i]);
+        if (!st.ok()) {
+            return Status::Err(st.code, std::string("Qwen4Kernels::init_tree16: ") + st.message);
+        }
+        if (!tree16_pipes_[i].valid()) {
+            return Status::Err(ErrorCode::MetalError,
+                               std::string("Qwen4Kernels::init_tree16: invalid pipeline ") + kTree16KernelNames[i]);
+        }
+    }
+    QW4_REQUIRE(tree16_pipes_[1].max_threads_per_threadgroup >= 128u &&
+                    tree16_pipes_[2].max_threads_per_threadgroup >= 128u,
+                "init_tree16: GDN tree pipelines below 128 threads");
+    tree16_ready_ = true;
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_conv_tree(MetalCommandStream& s, const GdnConvTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "gdn_conv_tree: kernels not initialised (call init_tree16)");
+    const uint32_t C = a.channels;
+    const uint32_t xs = or_default(a.x_stride, C), ys = or_default(a.y_stride, C);
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && C > 0, "gdn_conv_tree: bad shape");
+    QW4_REQUIRE(has(a.mixed, span(a.rows, xs, C, 2)) && has(a.y, span(a.rows, ys, C, 2)),
+                "gdn_conv_tree: x/y view too small");
+    QW4_REQUIRE(has(a.state_in, uint64_t(3u) * C * 2u) && has(a.w, uint64_t(C) * 4u * 2u),
+                "gdn_conv_tree: state_in/w view too small");
+    Qw4GdnConvTreeParams p{};
+    p.rows = a.rows; p.channels = C; p.x_stride = xs; p.y_stride = ys;
+    pack_16_bytes(a.parent, p.parent_packed);
+    const std::array<BufferView, 4> bufs = {a.mixed, a.state_in, a.w, a.y};
+    encode(s, tree16_pipes_[0], ceil_div(C, 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_recurrent_tree(MetalCommandStream& s, const GdnRecurrentTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "gdn_recurrent_tree: kernels not initialised (call init_tree16)");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && a.trunk_leaf < a.rows, "gdn_recurrent_tree: bad shape");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t qs = or_default(a.qkv_stride, width);
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    QW4_REQUIRE(has(a.qkv, span(a.rows, qs, width, 2)), "gdn_recurrent_tree: qkv view too small");
+    QW4_REQUIRE(has(a.beta, uint64_t(a.rows) * a.hv * 4u) && has(a.g, uint64_t(a.rows) * a.hv * 4u),
+                "gdn_recurrent_tree: gate views too small");
+    QW4_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes), "gdn_recurrent_tree: state views too small");
+    QW4_REQUIRE(!overlaps(a.state_in, a.state_out), "gdn_recurrent_tree: state_out must not alias state_in");
+    QW4_REQUIRE(has(a.out, uint64_t(a.rows) * a.hv * QW4_GDN_DV * 2u), "gdn_recurrent_tree: out view too small");
+    if (a.write_tape) {
+        QW4_REQUIRE(trb >= gdn_tape_mixed_off(a.hk, a.hv), "gdn_recurrent_tree: tape row too small");
+        QW4_REQUIRE(has(a.tape, uint64_t(a.rows) * trb), "gdn_recurrent_tree: tape view too small");
+    }
+    Qw4GdnTreeParams p{};
+    p.rows = a.rows; p.hv = a.hv; p.hk = a.hk; p.qkv_stride = qs;
+    p.tape_row_bytes = trb; p.trunk_leaf = a.trunk_leaf; p.write_tape = a.write_tape ? 1u : 0u;
+    pack_16_bytes(a.parent, p.parent_packed);
+    const std::array<BufferView, 7> bufs = {a.qkv, a.beta, a.g, a.state_in, a.out, a.state_out,
+                                            a.write_tape ? a.tape : BufferView{}};
+    encode(s, tree16_pipes_[1], 4, a.hv, 1, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_replay_tree(MetalCommandStream& s, const GdnReplayTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "gdn_replay_tree: kernels not initialised (call init_tree16)");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.chain_len > 0 && a.chain_len <= kMaxTreeRows, "gdn_replay_tree: chain_len out of range");
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    uint8_t max_node = 0;
+    for (uint32_t i = 0; i < a.chain_len; ++i) {
+        QW4_REQUIRE(a.chain[i] < kMaxTreeRows, "gdn_replay_tree: node index >= kMaxTreeRows");
+        max_node = std::max(max_node, a.chain[i]);
+    }
+    QW4_REQUIRE(has(a.tape, uint64_t(max_node + 1u) * trb), "gdn_replay_tree: tape view too small");
+    QW4_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes), "gdn_replay_tree: state views too small");
+    Qw4GdnReplayTreeParams p{};
+    p.rows = a.chain_len; p.hv = a.hv; p.hk = a.hk; p.tape_row_bytes = trb;
+    pack_16_bytes(a.chain, p.chain_packed);
+    const std::array<BufferView, 3> bufs = {a.tape, a.state_in, a.state_out};
+    encode(s, tree16_pipes_[2], 4, a.hv, 1, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::ring_commit_tree(MetalCommandStream& s, const RingCommitTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "ring_commit_tree: kernels not initialised (call init_tree16)");
+    QW4_REQUIRE(a.lags > 0 && a.channels > 0 && a.accepted > 0 && a.accepted <= kMaxTreeRows,
+                "ring_commit_tree: bad shape");
+    QW4_REQUIRE(has(a.old_state, uint64_t(a.lags) * a.channels * 2u) &&
+                    has(a.new_state, uint64_t(a.lags) * a.channels * 2u),
+                "ring_commit_tree: state view too small");
+    QW4_REQUIRE(!overlaps(a.old_state, a.new_state), "ring_commit_tree: new_state must not alias old_state");
+    uint8_t max_node = 0;
+    for (uint32_t i = 0; i < a.accepted; ++i) {
+        QW4_REQUIRE(a.chain[i] < kMaxTreeRows, "ring_commit_tree: node index >= kMaxTreeRows");
+        max_node = std::max(max_node, a.chain[i]);
+    }
+    QW4_REQUIRE(has(a.rows, uint64_t(max_node) * a.src_row_bytes + a.src_off_bytes + uint64_t(a.channels) * 2u),
+                "ring_commit_tree: rows view too small");
+    Qw4RingCommitTreeParams p{};
+    p.lags = a.lags; p.channels = a.channels; p.accepted = a.accepted;
+    p.src_row_bytes = a.src_row_bytes; p.src_off_bytes = a.src_off_bytes;
+    pack_16_bytes(a.chain, p.chain_packed);
+    const std::array<BufferView, 3> bufs = {a.old_state, a.rows, a.new_state};
+    encode(s, tree16_pipes_[3], ceil_div(a.channels, 256u), a.lags, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::ple_conv_tree(MetalCommandStream& s, const PleConvTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "ple_conv_tree: kernels not initialised (call init_tree16)");
+    const uint32_t C = a.channels;
+    const uint32_t gns = or_default(a.gn_stride, C), gs = or_default(a.g_stride, C);
+    const uint32_t xs = or_default(a.x_stride, C), ps = or_default(a.ple_stride, C);
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && C > 0, "ple_conv_tree: bad shape");
+    QW4_REQUIRE(has(a.gn, span(a.rows, gns, C, 2)) && has(a.g, span(a.rows, gs, C, 2)) &&
+                    has(a.x, span(a.rows, xs, C, 2)) && has(a.w, uint64_t(C) * 8u),
+                "ple_conv_tree: view too small");
+    QW4_REQUIRE(has(a.ring_in, uint64_t(QW4_PLE_CONV_LAGS) * C * 2u), "ple_conv_tree: ring_in view too small");
+    if (a.write_ple) {
+        QW4_REQUIRE(has(a.ple_out, span(a.rows, ps, C, 2)), "ple_conv_tree: ple_out view too small");
+    }
+    Qw4PleConvTreeParams p{};
+    p.rows = a.rows; p.channels = C; p.gn_stride = gns; p.g_stride = gs;
+    p.x_stride = xs; p.ple_stride = ps; p.write_ple = a.write_ple ? 1u : 0u;
+    pack_16_bytes(a.parent, p.parent_packed);
+    const std::array<BufferView, 6> bufs = {a.gn, a.ring_in, a.w, a.g, a.x,
+                                            a.write_ple ? a.ple_out : BufferView{}};
+    encode(s, tree16_pipes_[4], ceil_div(C, 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
 } // namespace dynamo::qwen4

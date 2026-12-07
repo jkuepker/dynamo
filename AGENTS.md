@@ -108,7 +108,8 @@ executables `dynamo-serve`, `dynamo-bench`, and the `ctest` suite (labels `commo
   1-row decode at `pos0 + t`.
   - The max is **`R = 1..8`** (`kMaxTokensPerStep = 8`) everywhere. That covers Inkling P12, and for Qwen4
     BF16 dense GEMV, FP8-Block128 expert GEMV, DeltaNet recurrence, QSA and attention decode, and MoE.
-  - The only exception is Inkling's migrated `R = 12` tree verify.
+  - The only exceptions are Inkling's migrated `R = 12` tree verify and Qwen4's `R <= 16` tree verify
+    (`qwen4::kMaxTreeRows = 16`).
 - **Qwen4 precision split:**
   - Only routed MoE experts (`FP8_Block128`, multiplicative `weight_scale_inv` 128×128 blocks) and the PLE
     table (`FP8_Embedding`, one scalar `weight_scale` in `scalar_scale`) are FP8. All other weights are BF16.

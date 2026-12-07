@@ -22,6 +22,7 @@
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
+#include "models/qwen4/qwen4_constants.hpp"
 
 #include "../../../../shaders/qwen4/qw4_common.h"
 #include "../../../../shaders/qwen4/qw4_dq_moe.h"
@@ -1483,6 +1484,47 @@ public:
     // The caller barriers, then runs Qwen4NaxKernels::moe_combine_inv(y_sorted, inv, ...).
     Status dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted, BufferView* inv) const;
 
+    // ---- P6 Phase D: R <= 16 tree verify GDN / PLE / Ring helpers ----
+    static constexpr uint32_t kTree16KernelCount = 5;
+    static constexpr std::array<const char*, kTree16KernelCount> kTree16KernelNames = {
+        "qw4_gdn_conv_tree", "qw4_gdn_recurrent_tree", "qw4_gdn_replay_tree",
+        "qw4_ring_commit_tree", "qw4_ple_conv_tree",
+    };
+    struct GdnConvTreeArgs {
+        BufferView mixed, state_in, w, y;
+        uint32_t rows = 1, channels = 0, x_stride = 0, y_stride = 0;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    struct GdnRecurrentTreeArgs {
+        BufferView qkv, beta, g, state_in, out, state_out, tape;
+        uint32_t rows = 1, hv = 32, hk = 16, qkv_stride = 0, tape_row_bytes = 0, trunk_leaf = 0;
+        bool write_tape = false;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    struct GdnReplayTreeArgs {
+        BufferView tape, state_in, state_out;
+        uint32_t chain_len = 1, hv = 32, hk = 16, tape_row_bytes = 0;
+        std::array<uint8_t, kMaxTreeRows> chain = {};
+    };
+    struct RingCommitTreeArgs {
+        BufferView old_state, rows, new_state;
+        uint32_t lags = 0, channels = 0, accepted = 1, src_row_bytes = 0, src_off_bytes = 0;
+        std::array<uint8_t, kMaxTreeRows> chain = {};
+    };
+    struct PleConvTreeArgs {
+        BufferView gn, ring_in, w, g, x, ple_out;
+        uint32_t rows = 1, channels = 0, gn_stride = 0, g_stride = 0, x_stride = 0, ple_stride = 0;
+        bool write_ple = false;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    Status init_tree16(MetalDevice& dev);
+    bool   tree16_ready() const noexcept { return tree16_ready_; }
+    Status gdn_conv_tree(MetalCommandStream& s, const GdnConvTreeArgs& a) const;
+    Status gdn_recurrent_tree(MetalCommandStream& s, const GdnRecurrentTreeArgs& a) const;
+    Status gdn_replay_tree(MetalCommandStream& s, const GdnReplayTreeArgs& a) const;
+    Status ring_commit_tree(MetalCommandStream& s, const RingCommitTreeArgs& a) const;
+    Status ple_conv_tree(MetalCommandStream& s, const PleConvTreeArgs& a) const;
+
 private:
     Status dq_moe_check(const DqMoeArgs& a) const;
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
@@ -1500,6 +1542,8 @@ private:
     bool ready_ = false;
     std::array<MetalPipeline, kDqMoeNaxKernelCount> dq_nax_pipes_{};
     bool dq_nax_ready_ = false;
+    std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
+    bool tree16_ready_ = false;
     Qwen4KernelOpts opts_{};
     // Internal 2-slot scratch rings (adjacent un-barriered calls never share a slot).
     MetalBuffer attn_part_[2];      // split-KV partials: o F32 [16, 16, 64, 256] + (m, l) F32 [16, 16, 64, 2]

@@ -748,6 +748,67 @@ struct Qw4QsaTailAllParams {
     qw4_u32 _pad0;
 };
 
+// =========================================================================================================
+// Phase D tree verify (R <= 16 nodes in DFS preorder, packed int8_t parents / node chain).
+// =========================================================================================================
+
+// qw4_gdn_conv_tree: parent_packed[0..3] holds 16 int8_t parent ids (node 0 = -1).
+struct Qw4GdnConvTreeParams {
+    qw4_u32 rows;
+    qw4_u32 channels;
+    qw4_u32 x_stride;
+    qw4_u32 y_stride;
+    qw4_u32 parent_packed[4];
+};
+
+// qw4_gdn_recurrent_tree: single-launch DFS-preorder verify with in-kernel ancestor re-replay on branches.
+struct Qw4GdnTreeParams {
+    qw4_u32 rows;
+    qw4_u32 hv;
+    qw4_u32 hk;
+    qw4_u32 qkv_stride;
+    qw4_u32 tape_row_bytes;
+    qw4_u32 trunk_leaf;
+    qw4_u32 write_tape;
+    qw4_u32 _pad0;
+    qw4_u32 parent_packed[4];
+};
+
+// qw4_gdn_replay_tree: commit replay of accepted chain chain_packed[0..3] (length rows <= 16).
+struct Qw4GdnReplayTreeParams {
+    qw4_u32 rows;           // accepted chain length (1..16)
+    qw4_u32 hv;
+    qw4_u32 hk;
+    qw4_u32 tape_row_bytes;
+    qw4_u32 chain_packed[4];
+};
+
+// qw4_ring_commit_tree: commit ring lags along accepted chain chain_packed[0..3] (length accepted <= 16).
+struct Qw4RingCommitTreeParams {
+    qw4_u32 lags;
+    qw4_u32 channels;
+    qw4_u32 accepted;
+    qw4_u32 src_row_bytes;
+    qw4_u32 src_off_bytes;
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+    qw4_u32 _pad2;
+    qw4_u32 chain_packed[4];
+};
+
+// qw4_ple_conv_tree: dilation-3 PLE conv over R <= 16 tree nodes using parent_packed[0..3].
+struct Qw4PleConvTreeParams {
+    qw4_u32 rows;
+    qw4_u32 channels;
+    qw4_u32 gn_stride;
+    qw4_u32 g_stride;
+    qw4_u32 x_stride;
+    qw4_u32 ple_stride;
+    qw4_u32 write_ple;
+    qw4_u32 _pad0;
+    qw4_u32 parent_packed[4];
+};
+
 // PLE hash constants (device buffer, not inline params): multipliers, per-head primes and offsets.
 struct Qw4PleHashConsts {
     qw4_u64 mult[4];        // [0..2] used
@@ -808,6 +869,11 @@ static_assert(sizeof(Qw4QsaBatchParams) == 16, "Qw4QsaBatchParams layout");
 static_assert(sizeof(Qw4GdnReplayAllParams) == 32, "Qw4GdnReplayAllParams layout");
 static_assert(sizeof(Qw4RingCommitAllParams) == 32, "Qw4RingCommitAllParams layout");
 static_assert(sizeof(Qw4QsaTailAllParams) == 32, "Qw4QsaTailAllParams layout");
+static_assert(sizeof(Qw4GdnConvTreeParams) == 32, "Qw4GdnConvTreeParams layout");
+static_assert(sizeof(Qw4GdnTreeParams) == 48, "Qw4GdnTreeParams layout");
+static_assert(sizeof(Qw4GdnReplayTreeParams) == 32, "Qw4GdnReplayTreeParams layout");
+static_assert(sizeof(Qw4RingCommitTreeParams) == 48, "Qw4RingCommitTreeParams layout");
+static_assert(sizeof(Qw4PleConvTreeParams) == 48, "Qw4PleConvTreeParams layout");
 #ifndef __METAL_VERSION__
 static_assert(offsetof(Qw4QsaBatchSlot, pool) == 16 && offsetof(Qw4QsaBatchSlot, pos0) == 24 &&
                   offsetof(Qw4QsaBatchSlot, rows) == 28 && offsetof(Qw4QsaBatchSlot, pos_offset) == 32,
