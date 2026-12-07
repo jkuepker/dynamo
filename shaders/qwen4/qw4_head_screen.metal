@@ -1096,6 +1096,114 @@ template [[host_name("qw4_head_q4_gemv_c2")]] kernel void qw4_head_q4_gemv<2u>(Q
 template [[host_name("qw4_head_q4_gemv_c4")]] kernel void qw4_head_q4_gemv<4u>(QW4_Q4G_SIG);
 #undef QW4_Q4G_SIG
 
+// ---------------------------------------------------------------------------------------------------------
+// Exact Q4-g64 HeadScreen for DynamoQ WHT-INT8 lm_head (greedy 1-row steps, C_cap = 64).
+// xt is ALREADY in the WHT-128 rotated FP32 basis (H_128(σ_lm ⊙ x)), and (q4, sc) are in the same basis.
+// Buffers: 0 xt F32 [D] | 1 q4 U8 [V, D/2] | 2 sc F16 [V, D/64] | 3 err F32 [V] | 4 hi F32 [V]
+//          5 blk U32 [n_blocks] | 6 Qw4HeadScreenParams. Grid n_blocks = ceil(V / 32) x 256.
+// ---------------------------------------------------------------------------------------------------------
+template <uint CPL>
+kernel void qw4_dq_head_screen_q4(
+    device const float*           xt   [[buffer(0)]],
+    device const uchar*           q4   [[buffer(1)]],
+    device const half*            sc   [[buffer(2)]],
+    device const float*           err  [[buffer(3)]],
+    device float*                 hi   [[buffer(4)]],
+    device uint*                  blk  [[buffer(5)]],
+    constant Qw4HeadScreenParams& p    [[buffer(6)]],
+    uint                          tg   [[threadgroup_position_in_grid]],
+    uint                          sg   [[simdgroup_index_in_threadgroup]],
+    uint                          lane [[thread_index_in_simdgroup]])
+{
+    threadgroup uint tg_key[8];
+    threadgroup uint tg_bad[8];
+    const uint D = p.d;
+
+    float xf[CPL][16];
+    float xs = 0.0f;
+    uint xbad = 0u;
+    for (uint i = 0u; i < CPL; ++i) {
+        device const float4* x4 = reinterpret_cast<device const float4*>(xt + (lane + 32u * i) * 16u);
+        const float4 a0 = x4[0];
+        const float4 a1 = x4[1];
+        const float4 a2 = x4[2];
+        const float4 a3 = x4[3];
+        xf[i][0]  = a0.x; xf[i][1]  = a0.y; xf[i][2]  = a0.z; xf[i][3]  = a0.w;
+        xf[i][4]  = a1.x; xf[i][5]  = a1.y; xf[i][6]  = a1.z; xf[i][7]  = a1.w;
+        xf[i][8]  = a2.x; xf[i][9]  = a2.y; xf[i][10] = a2.z; xf[i][11] = a2.w;
+        xf[i][12] = a3.x; xf[i][13] = a3.y; xf[i][14] = a3.z; xf[i][15] = a3.w;
+        for (uint e = 0u; e < 16u; ++e) {
+            xbad |= qw4_bits_isfinite(xf[i][e]) ? 0u : 1u;
+            xs = fma(xf[i][e], xf[i][e], xs);
+        }
+    }
+    xs = simd_sum(xs);
+    xbad = simd_max(xbad);
+    const float xn = sqrt(xs) * (1.0f + 0x1p-10f) + 0x1p-60f;
+
+    uint key = 0x00000000u;
+    uint bad = xbad | (qw4_bits_isfinite(xn) ? 0u : 1u);
+    bool any = false;
+    const ulong rb = ulong(D) / 2ul;
+    const uint groups = D / 64u;
+    const uint nb = (tg * 8u + sg) * kQw4HsRowsPerSg;
+    for (uint j = 0u; j < kQw4HsRowsPerSg; ++j) {
+        const uint n = nb + j;
+        if (n >= p.vocab) {
+            break; // uniform
+        }
+        device const uint2* qr = reinterpret_cast<device const uint2*>(q4 + ulong(n) * rb);
+        device const ushort* sr = reinterpret_cast<device const ushort*>(sc) + ulong(n) * groups;
+        float acc = 0.0f;
+        for (uint i = 0u; i < CPL; ++i) {
+            const uint c = lane + 32u * i;
+            const uint2 v = qr[c];
+            float f[16];
+            qw4_q4_unpack8(v.x, f);
+            qw4_q4_unpack8(v.y, f + 8);
+            float d = 0.0f;
+            for (uint e = 0u; e < 16u; ++e) {
+                d = fma(f[e], xf[i][e], d);
+            }
+            acc = fma(d, qw4_head_f16(sr[c >> 2]), acc);
+        }
+        const float a = simd_sum(acc);
+        const float bnd = (xn * err[n] + fabs(a) * 0x1p-16f + 0x1p-100f) * (1.0f + 0x1p-12f);
+        const float lo = a - bnd;
+        const float h = a + bnd;
+        const bool rb_row = !qw4_bits_isfinite(lo) || !qw4_bits_isfinite(h) || !qw4_bits_isfinite(a);
+        if (lane == 0u) {
+            hi[n] = rb_row ? as_type<float>(0x7F800000u) : h;
+        }
+        if (!rb_row) {
+            key = any ? max(key, qw4_hs_key(lo)) : qw4_hs_key(lo);
+            any = true;
+        }
+    }
+    if (lane == 0u) {
+        tg_key[sg] = any ? key : 0x00000001u;
+        tg_bad[sg] = bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        uint k = tg_key[0];
+        uint b = tg_bad[0];
+        for (uint i = 1u; i < 8u; ++i) {
+            k = max(k, tg_key[i]);
+            b |= tg_bad[i];
+        }
+        blk[tg] = (b != 0u) ? kQw4HsBadKey : k;
+    }
+}
+
+#define QW4_DQ_HS_SIG                                                                                       \
+    device const float*, device const uchar*, device const half*, device const float*, device float*,      \
+    device uint*, constant Qw4HeadScreenParams&, uint, uint, uint
+template [[host_name("qw4_dq_head_screen_q4_c1")]] kernel void qw4_dq_head_screen_q4<1u>(QW4_DQ_HS_SIG);
+template [[host_name("qw4_dq_head_screen_q4_c2")]] kernel void qw4_dq_head_screen_q4<2u>(QW4_DQ_HS_SIG);
+template [[host_name("qw4_dq_head_screen_q4_c4")]] kernel void qw4_dq_head_screen_q4<4u>(QW4_DQ_HS_SIG);
+#undef QW4_DQ_HS_SIG
+
 // Exact GPU top-16 Stage 1: grid (n_blocks, rows) x 256 -> per-block sorted top-16 (blk_val, blk_id).
 kernel void qw4_logits_top16_stage1(
     device const float*      logits  [[buffer(0)]],

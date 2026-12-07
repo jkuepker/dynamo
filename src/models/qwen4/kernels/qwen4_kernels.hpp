@@ -204,6 +204,14 @@ enum class Kernel : uint32_t {
     // ---- Stage E-4: fused routed down + combine + shared_down + HcWrite ----
     DqMoeDownCombineI8,
     DqMoeDownCombineI4,
+    // ---- P6 Phase F: R=1 MoE down_combine & DynamoQ Q4 HeadScreen ----
+    DqMoeDownCombineR1I8,
+    DqMoeDownCombineR1I4,
+    DqHeadQ4ErrI8,
+    DqHeadScreenQ4C1,
+    DqHeadScreenQ4C2,
+    DqHeadScreenQ4C4,
+    DqHeadGatherI8,
     Count
 };
 
@@ -271,6 +279,14 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     // ---- Stage E-4 ----
     "qw4_dq_moe_down_combine_i8",
     "qw4_dq_moe_down_combine_i4",
+    // ---- P6 Phase F ----
+    "qw4_dq_moe_down_combine_r1_i8",
+    "qw4_dq_moe_down_combine_r1_i4",
+    "qw4_dq_head_q4_err_i8",
+    "qw4_dq_head_screen_q4_c1",
+    "qw4_dq_head_screen_q4_c2",
+    "qw4_dq_head_screen_q4_c4",
+    "qw4_dq_head_gather_i8",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -295,7 +311,9 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::DqMoePlan, "qw4_dq_moe_plan") &&
                   kernel_name_is(Kernel::DqMoeGateUpI2, "qw4_dq_moe_gate_up_i2") &&
                   kernel_name_is(Kernel::DqMoeDownI2, "qw4_dq_moe_down_i2") &&
-                  kernel_name_is(Kernel::DqHeadQuantizeQ4G64I8, "qw4_dq_head_quantize_q4_g64_i8"),
+                  kernel_name_is(Kernel::DqHeadQuantizeQ4G64I8, "qw4_dq_head_quantize_q4_g64_i8") &&
+                  kernel_name_is(Kernel::DqMoeDownCombineR1I8, "qw4_dq_moe_down_combine_r1_i8") &&
+                  kernel_name_is(Kernel::DqHeadGatherI8, "qw4_dq_head_gather_i8"),
               "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
@@ -345,6 +363,10 @@ struct Qwen4KernelOpts {
     bool m5_fuse_norm_rope = true;
     bool m5_replay_all     = true;
     bool p6c_dq_moe_direct128 = true;  // !DYNAMO_NO_P6C_DQ_MOE_DIRECT128
+    bool p6f_moe_dc_r1        = true;  // !DYNAMO_NO_P6F_MOE_DC_R1
+    // Kernel kill-switch (!DYNAMO_NO_P6F_DQ_HEAD_SCREEN) for direct dq_head_screen_argmax calls; Qwen4Engine
+    // defaults Q4-g64 HeadScreen OFF and enables it only with opt-in DYNAMO_P6F_DQ_HEAD_SCREEN=1.
+    bool p6f_dq_head_screen   = true;
     // head_screen_argmax_batch routing (every route is 0-bit identical; see the M5 table in qwen4_kernels.mm):
     // R < lo -> 1-row head_screen_argmax, lo <= R <= hi -> batched screen, R > hi -> full BF16 lm_head + argmax.
     // The batched screen is ALU-bound beyond R = 3 (loses to BF16 at R >= 4 even with every row screened), and any
@@ -1359,16 +1381,43 @@ inline uint64_t dq_moe_nax_workspace_bytes(uint32_t tokens, uint32_t top_k, uint
     return dq_moe_nax_layout(tokens, top_k, n_experts, d_model, d_ff).total;
 }
 
-// DynamoQ WHT-INT8 lm_head -> Q4-g64 draft head (rotated basis).
+// DynamoQ WHT-INT8 lm_head -> Q4-g64 draft / HeadScreen operand (rotated basis).
 struct DqHeadQ4QuantArgs {
     BufferView q;              // INT8 [vocab, d]
     BufferView s;              // F16 | BF16 [vocab, d / group_size]
     BufferView q4;             // U8 [vocab, d / 2]
     BufferView scales;         // F16 [vocab, d / 64]
+    BufferView err;            // optional F32 [vocab] L2 error bound for exact HeadScreen
     uint32_t   vocab      = 0;
     uint32_t   d          = 0;
     uint32_t   group_size = 128;
     bool       scale_bf16 = false;
+};
+
+// Exact greedy DynamoQ WHT-INT8 lm_head for one row: Q4-g64 screen -> candidates (<= 64) -> IEEE-strict INT8 gather
+// -> argmax. out_id / out_val are bit-identical to dyn_dq_gemv_i8 (S=1, Q=1) + qw4_argmax over the full vocabulary.
+struct DqHeadScreenArgs {
+    BufferView xt;             // FP32 [d] pre-rotated hidden state H_128(σ_lm ⊙ x)
+    BufferView wq, ws;         // INT8 [vocab, d], F16|BF16 [vocab, d / group_size]
+    BufferView q4, scales, err;// dq_head_quantize_q4_g64 (with err) outputs
+    // scratch
+    BufferView hi;             // F32 [vocab]
+    BufferView blk;            // U32 [head_screen_blocks(vocab)]
+    BufferView cand;           // U32 [kHeadScreenChunks, kHeadScreenCap]
+    BufferView ccnt;           // U32 [kHeadScreenChunks]
+    BufferView list;           // U32 [kHeadScreenCap]
+    BufferView hdr;            // U32 [4] {count, fallback, n_candidates, 0}
+    BufferView indirect;       // U32 [3] indirect threadgroup counts
+    BufferView z;              // F32 [vocab] gathered logits
+    // outputs
+    BufferView out_id;         // I32 [1]
+    BufferView out_val;        // F32 [1]
+    BufferView out_info;       // U32 [2] {fallback, n_candidates}
+    uint32_t   vocab          = 0;
+    uint32_t   d              = 0;      // 512 / 1024 / 2048
+    uint32_t   group_size     = 128;    // 64 | 128
+    bool       scale_bf16     = false;
+    bool       force_fallback = false;
 };
 
 // Stage E-3: 0-bit WHT-128 fused epilogue kernels.
@@ -1557,6 +1606,7 @@ public:
     Status dq_moe(MetalCommandStream& s, const DqMoeArgs& a) const;
     uint32_t dq_moe_gate_up_threads() const noexcept;  // resolved gate_up width (1024 expected; tests / bench report)
     Status dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHeadQ4QuantArgs& a) const;
+    Status dq_head_screen_argmax(MetalCommandStream& s, const DqHeadScreenArgs& a) const;
     Status rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGatedWhtArgs& a) const;
     Status swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const;
     Status dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownCombineArgs& a) const;

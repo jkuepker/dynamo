@@ -401,6 +401,8 @@ struct Qwen4Engine::Impl {
     bool                                no_p6e_dq_hc_fuse = false; // DYNAMO_NO_P6E_DQ_HC_FUSE=1
     bool                                no_p6e_fused_wht = false;  // DYNAMO_NO_P6E_FUSED_WHT=1
     bool                                no_p6e_moe_fused_dn = false; // DYNAMO_NO_P6E_MOE_FUSED_DN=1
+    bool                                p6f_dq_head_screen = false;  // opt-in DYNAMO_P6F_DQ_HEAD_SCREEN=1 (default OFF)
+    bool                                dq_screen_ok = false;        // DynamoQ Q4-g64 exact HeadScreen ready
     bool                                q4_rotated = false;        // Q4 draft head quantised from the rotated INT8 head
     bool                                dq_moe_nax_ready = false;  // qw4_dq_moe_prefill_nax pipelines resolved
     bool                                dq_has_i2_nax = false;     // dyn_dq_gemm_nax_i2 present (metal4.1 build)
@@ -1205,33 +1207,47 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    // HeadScreen operand (contract M3 §HeadScreen): FP8 lm_head copy + per-row scale / error bound, quantised once
-    // at startup. Only the d in {512, 1024, 2048} screen kernels exist; other geometries keep the full GEMV path.
+    bool can_dq_screen_cfg() const noexcept {
+        const bool dim_ok = (D == 512u || D == 1024u || D == 2048u);
+        return !no_screen && p6f_dq_head_screen && k.opts().p6f_dq_head_screen && dynamoq &&
+               w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u && w->dq_lm_head.rot == 128u &&
+               dim_ok && (D % 128u) == 0 && a16(w->dq_lm_head.w.q) &&
+               dq_gemv_split_k(V, D, 8u) == 1u && dq_gemv_sg_split(V, D, 8u, 1u) == 1u;
+    }
+
+    // HeadScreen operand (contract M3 §HeadScreen): FP8 lm_head copy (or DynamoQ Q4-g64 + L2 err) + per-row
+    // error bound, quantised once at startup. Only the d in {512, 1024, 2048} screen kernels exist; other
+    // geometries keep the full GEMV path.
     // M5: the screen scratch holds kMaxDecodeBatch rows (head_screen_argmax_batch: verify R = k + 1 / decode_batch
     // B >= 2; 1 row under DYNAMO_NO_M5_BATCH_SCREEN), and with MTP active the Q4-g64 draft head is quantised once.
     Status init_head_screen() {
         screen_ok = false;
+        dq_screen_ok = false;
         q4_draft_ok = false;
         const bool dim_ok = (D == 512u || D == 1024u || D == 2048u);
         const bool can_screen = !no_screen && !w->fitq && w->lm_head.valid() && dim_ok && (D % 16u) == 0 &&
                                 a16(w->lm_head);
+        const bool can_dq_screen = can_dq_screen_cfg() && dq_xt_view(0, 0, 1, D).valid();
         const bool fitq_q4_head = w->fitq && w->fq_lm_head.valid() && w->fq_lm_head.w.code == FitqCode::Plain8 &&
                                   w->fq_lm_head.w.rot_out == 1u && a16(w->fq_lm_head.w.streams);
         const bool bf16_q4_head = !w->fitq && w->lm_head.valid() && a16(w->lm_head);
         // P6 Phase C: the WHT-INT8 lm_head is re-quantised to Q4-g64 (~270 MB on the 35B) IN ITS ROTATED BASIS; every
-        // Q4 consumer (MTP picks, DFlash2 block logits) rotates its input with σ_lm first. Target logits stay exact.
+        // Q4 consumer (MTP picks, DFlash2 block logits, DynamoQ HeadScreen) rotates its input with σ_lm first.
         const bool dq_q4_head = w->dynamoq && w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u &&
                                 w->dq_lm_head.rot == 128u && (D % 128u) == 0 && a16(w->dq_lm_head.w.q) &&
                                 sc.dq_head_x.valid();
         const bool want_q4 = ((mtp_active && !w->fitq && !no_m5_mtp_q4_head) || (df != nullptr && !no_p6b_df_opt)) &&
                              k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 &&
                              (fitq_q4_head || bf16_q4_head || dq_q4_head);
+        const bool have_q4 = want_q4 || can_dq_screen;
         q4_rotated = false;
-        if (!can_screen && !want_q4) return Status::Ok();
-        if (can_screen) {
-            const uint64_t hr = no_m5_batch_screen ? 1u : kMaxDecodeBatch;
-            Q4_TRY(alloc_rt(uint64_t(V) * D, &sc.head_q));
-            Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_scale));
+        if (!can_screen && !have_q4) return Status::Ok();
+        if (can_screen || can_dq_screen) {
+            const uint64_t hr = (can_dq_screen || no_m5_batch_screen) ? 1u : kMaxDecodeBatch;
+            if (can_screen) {
+                Q4_TRY(alloc_rt(uint64_t(V) * D, &sc.head_q));
+                Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_scale));
+            }
             Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_err));
             Q4_TRY(alloc_rt(hr * V * 4, &sc.hs_hi));
             Q4_TRY(alloc_rt(hr * head_screen_blocks(V) * 4, &sc.hs_blk));
@@ -1242,10 +1258,10 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_rt(16, &sc.hs_ind));
             Q4_TRY(alloc_rt(hr * 8, &sc.hs_info));
         }
-        if (want_q4) {
+        if (have_q4) {
             Q4_TRY(alloc_rt(head_q4_bytes(V, D), &sc.head_q4));
             Q4_TRY(alloc_rt(head_q4_scale_bytes(V, D), &sc.head_q4_scale));
-            if (mtp_active) {
+            if (want_q4 && mtp_active) {
                 Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_val));
                 Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_id));
             }
@@ -1255,17 +1271,18 @@ struct Qwen4Engine::Impl {
             HeadQuantArgs hq{w->lm_head, sc.head_q.view(), sc.head_scale.view(), sc.head_err.view(), V, D};
             Q4_TRY(k.head_quantize_fp8(*stream, hq));
         }
-        if (want_q4) {
+        if (have_q4) {
             if (fitq_q4_head) {
                 HeadQ4Plain8QuantArgs qp{};
                 qp.w_u8 = w->fq_lm_head.w.streams; qp.s_row = w->fq_lm_head.w.s_row;
                 qp.q4 = sc.head_q4.view(); qp.scales = sc.head_q4_scale.view();
                 qp.vocab = V; qp.d = D; qp.unit = w->fq_lm_head.w.unit;
                 Q4_TRY(k.head_quantize_q4_g64_plain8(*stream, qp));
-            } else if (dq_q4_head) {
+            } else if (dq_q4_head || can_dq_screen) {
                 const DqLin& h = w->dq_lm_head;
                 DqHeadQ4QuantArgs qd{};
                 qd.q = h.w.q; qd.s = h.w.scales; qd.q4 = sc.head_q4.view(); qd.scales = sc.head_q4_scale.view();
+                if (can_dq_screen) qd.err = sc.head_err.view();
                 qd.vocab = V; qd.d = D; qd.group_size = h.w.group_size; qd.scale_bf16 = h.w.scale_bf16;
                 Q4_TRY(k.dq_head_quantize_q4_g64(*stream, qd));
             } else {
@@ -1275,7 +1292,8 @@ struct Qwen4Engine::Impl {
             }
         }
         Q4_TRY(commit_wait());
-        screen_ok = can_screen;
+        screen_ok = can_screen || can_dq_screen;
+        dq_screen_ok = can_dq_screen;
         q4_draft_ok = want_q4;
         q4_rotated = want_q4 && dq_q4_head;
         return Status::Ok();
@@ -1291,6 +1309,27 @@ struct Qwen4Engine::Impl {
         hs.indirect = sc.hs_ind.view(); hs.z = z; hs.out_id = out_id; hs.out_val = out_val;
         hs.out_info = sc.hs_info.view(); hs.vocab = V; hs.d = D;
         return hs;
+    }
+
+    Status single_screen(const BufferView& x, const BufferView& z, const BufferView& out_id,
+                         const BufferView& out_val) {
+        if (dq_screen_ok) {
+            fq_reset();
+            BufferView xt;
+            Q4_TRY(dq_rotate(x, w->dq_lm_head, 1u, 0u, &xt));
+            fq_reset();
+            const DqLin& h = w->dq_lm_head;
+            DqHeadScreenArgs hs{};
+            hs.xt = xt; hs.wq = h.w.q; hs.ws = h.w.scales;
+            hs.q4 = sc.head_q4.view(); hs.scales = sc.head_q4_scale.view(); hs.err = sc.head_err.view();
+            hs.hi = sc.hs_hi.view(); hs.blk = sc.hs_blk.view(); hs.cand = sc.hs_cand.view();
+            hs.ccnt = sc.hs_ccnt.view(); hs.list = sc.hs_list.view(); hs.hdr = sc.hs_hdr.view();
+            hs.indirect = sc.hs_ind.view(); hs.z = z; hs.out_id = out_id; hs.out_val = out_val;
+            hs.out_info = sc.hs_info.view(); hs.vocab = V; hs.d = D;
+            hs.group_size = h.w.group_size; hs.scale_bf16 = h.w.scale_bf16;
+            return k.dq_head_screen_argmax(*stream, hs);
+        }
+        return k.head_screen_argmax(*stream, screen_args(x, z, out_id, out_val));
     }
 
     // Exact greedy lm_head of `rows` (2..16) mixer rows of sc.h in one FP8 weight pass -> sc.am_ids / sc.am_vals
@@ -2966,9 +3005,8 @@ struct Qwen4Engine::Impl {
                               !no_m5_batch_screen && screen_allowed();
             if (pscr) {
                 // M5: prompt-end greedy pick through the exact 1-row HeadScreen (0-bit == lm_head + argmax).
-                Q4_TRY(k.head_screen_argmax(*stream, screen_args(sc.h.view(0, uint64_t(D) * 2u),
-                                                                 sc.logits.view(0, uint64_t(V) * 4u),
-                                                                 sc.am_ids.view(0, 4u), sc.am_vals.view(0, 4u))));
+                Q4_TRY(single_screen(sc.h.view(0, uint64_t(D) * 2u), sc.logits.view(0, uint64_t(V) * 4u),
+                                     sc.am_ids.view(0, 4u), sc.am_vals.view(0, 4u)));
                 c_prompt_screened.fetch_add(1, std::memory_order_relaxed);
             } else if (p.head == Head::Last) {
                 Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), 1));
@@ -3258,7 +3296,7 @@ struct Qwen4Engine::Impl {
         const bool use_screen = screen && B == 1 && any_greedy && logits_out == nullptr && screen_allowed();
         // M5: B >= 2 all-greedy frames take the exact batched HeadScreen (one FP8 weight pass for every row).
         const bool use_bscreen = screen && B >= 2 && all_greedy && logits_out == nullptr && !no_m5_batch_screen &&
-                                 screen_allowed() && B <= k.opts().m5_batch_screen_hi;
+                                 !dq_screen_ok && screen_allowed() && B <= k.opts().m5_batch_screen_hi;
 
         Q4_TRY(stream->begin_frame());
         Fwd f{};
@@ -3272,8 +3310,7 @@ struct Qwen4Engine::Impl {
         Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view()));
         barrier();
         if (use_screen) {
-            Q4_TRY(k.head_screen_argmax(*stream, screen_args(sc.h.view(), sc.logits.view(), sc.am_ids.view(),
-                                                             sc.am_vals.view())));
+            Q4_TRY(single_screen(sc.h.view(), sc.logits.view(), sc.am_ids.view(), sc.am_vals.view()));
         } else if (use_bscreen) {
             Q4_TRY(batch_screen(B));
         } else {
@@ -3398,7 +3435,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(ple_gather_rows(ids, Rv, st->ple_ctx, ple_row_ids[si].data(),
                                    static_cast<uint16_t*>(sc.ple_e[si].host_ptr)));
         }
-        const bool vscr = greedy && !no_m5_batch_screen && screen_allowed() && Rv >= 2u &&
+        const bool vscr = greedy && !no_m5_batch_screen && !dq_screen_ok && screen_allowed() && Rv >= 2u &&
                           Rv <= k.opts().m5_batch_screen_hi && dbg_logits == nullptr;
         Q4_TRY(stream->begin_frame());
         Fwd f{};
@@ -4172,10 +4209,8 @@ struct Qwen4Engine::Impl {
             return k.head_q4_argmax(*stream, qa);
         }
         if (screen) {
-            return k.head_screen_argmax(*stream, screen_args(sc.mh.view(0, uint64_t(D) * 2u),
-                                                             sc.mlogits.view(0, uint64_t(V) * 4u),
-                                                             sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u),
-                                                             sc.am_vals.view(uint64_t(j) * 4u, 4u)));
+            return single_screen(sc.mh.view(0, uint64_t(D) * 2u), sc.mlogits.view(0, uint64_t(V) * 4u),
+                                 sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u), sc.am_vals.view(uint64_t(j) * 4u, 4u));
         }
         ArgmaxArgs am{};
         am.logits = logits; am.ids = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u);
@@ -4309,7 +4344,7 @@ struct Qwen4Engine::Impl {
         }
         // M5: greedy verify rows (R = k + 1 in the batched-screen range) through the exact batched HeadScreen,
         // unless the caller wants the verify logits.
-        const bool vscr = greedy && !no_m5_batch_screen && screen_allowed() && Rv >= 2u &&
+        const bool vscr = greedy && !no_m5_batch_screen && !dq_screen_ok && screen_allowed() && Rv >= 2u &&
                           Rv <= k.opts().m5_batch_screen_hi && (dbg == nullptr || dbg->logits == nullptr);
         Q4_TRY(stream->begin_frame());
         Fwd f{};
@@ -5176,6 +5211,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         I.no_p6e_dq_hc_fuse = env_flag("DYNAMO_NO_P6E_DQ_HC_FUSE");
         I.no_p6e_fused_wht = env_flag("DYNAMO_NO_P6E_FUSED_WHT");
         I.no_p6e_moe_fused_dn = env_flag("DYNAMO_NO_P6E_MOE_FUSED_DN");
+        I.p6f_dq_head_screen = env_flag("DYNAMO_P6F_DQ_HEAD_SCREEN") && !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
         I.dq_has_i2_nax = I.dq.has_kernel(DqKernel::NaxI2);
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
         // into build_fp via dq_no_nax).
@@ -5241,6 +5277,13 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         b.model_fp = I.w->model_fp(); b.json_sha = mc.json_sha;
         I.p6_fill_build_fp(&b);
         I.build_fp = compute_build_fp(b);
+        if (I.can_dq_screen_cfg()) {
+            format::Blake3Hasher bh;
+            bh.update(I.build_fp.data(), I.build_fp.size());
+            const uint32_t salt_hs = 0x50364648u; // "P6FH": DynamoQ Q4 HeadScreen active
+            bh.update(&salt_hs, sizeof(salt_hs));
+            I.build_fp = bh.finalize();
+        }
     }
     I.codec = std::make_unique<Qwen4StateCodec>(mc, I.mtp_active);
     Q4_TRY(KVCacheManager::create(*I.dev, I.cfg, geom, I.codec.get(), I.build_fp, &I.mgr));
