@@ -14,7 +14,7 @@ Zero Python, zero MLX, and zero garbage collection in the serving hot path — c
 
 All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeval) over streamed OpenAI HTTP (`/v1/completions` and `/v1/chat/completions`) using nonce-prefixed cold prompts (3 reps + 1 warmup) and pinned `GSM8K-25` (`T = 0`), with GPU clocks and chassis temperatures logged via `macmon pipe -i 250` (M5 / P6B runs: `1542.5–1616 MHz` median GPU clock; P6C `qwen4-v0.6.0` runs on shared host `endor`: `1151–1421 MHz` median GPU clock / `1294–1612 MHz` p90 / `70.2–75.1 °C` median GPU).
 
-### 1. `Qwen/Qwen4-35B-A3B` (`qwen4-v0.6.0` · `DynamoQ`, `FITQ-5.00bpw`, & `FP8-Block128` + Standalone `DFlash2` / `MTP` / `Suffix` · BF16 KV)
+### 1. `Qwen/Qwen4-35B-A3B` (`qwen4-v0.7.0` · `DynamoQ`, `FITQ-5.00bpw`, & `FP8-Block128` + `NAX-Draft-16` / `DFlash2` / `MTP` / `Suffix` · BF16 KV)
 
 - **FP8 bundle (`.dynamo` v2):** `36.119 GiB` wired (`35.270 GiB` trunk + `0.849 GiB` `mtp.layers.0`) + `19.074 GiB` unwired demand-paged N-gram PLE (`0 B` in `MTLResidencySet`) + unwired demand-paged KV (`23,232 B/tok`, `22.69 GiB` at `1M`).
 - **DynamoQ bundle (`.dynamo` v2, `-32.3%` wired RAM):** `24.456 GiB` (`26.260 GB`) wired (40L `gate/up` LDLQ `WHT-INT4-g128` + 40L `down_proj` & non-routed `WHT-INT8-g128` + BF16 `mtp.layers.0`, `24.88 GiB` with `0.424 GiB` DFlash2-6.00bpw drafter) + `19.372 GiB` (`20.800 GB`) unwired demand-paged `Fitq_Int8Row` PLE (`--prefault-unwired`).
@@ -35,6 +35,15 @@ All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeva
 | **P6C DynamoQ `--spec off`** *(`24.46 GiB` wired · `gen=256`, `1204.5 med / 1457 p90 MHz`)* | `694 / 2,006 / 1,795 / — / —` *(`— / 2,735 / 1,741`)* | `68.3 / 65.1 / 67.4 / — / —` *(`71.4 / 69.7 / 72.3`)* | `111.4 / 143.0 tok/s` | — |
 | **P6C DynamoQ `--spec mtp`** *(`24.46 GiB` wired · `gen=256`, `1151 med / 1294 p90 MHz`)* | `646 / 1,852 / 1,999 / 1,938 / 1,963` *(`— / 2,504 / 2,052 / 1,919 / 1,988`)* | **`88.8 / 85.4 / 88.7 / 90.0 / 84.3`** *(**`126.4 / 120.2 / 128.7 / 126.1 / 113.9`**, `144.9` max)* | `109.4 / 142.5 tok/s` | `96%` *(`92.9 tok/s` · `28.0 s`)* |
 | **P6C DynamoQ + DFlash2 (`suffix+dflash2`)** *(`24.88 GiB` wired · `gen=256`, `1421 med / 1612 p90 MHz`)* | `769 / 2,290 / 2,409 / — / —` *(`— / 3,173 / 2,452`)* | **`74.5 / 96.9 / 79.0 / — / —`** *(**`131.5 / 152.8 / 131.7`**, **`244.9`** max)* | `119.4 / 134.6 tok/s` | **`96%`** *(**`109.4 tok/s`** · **`25.0 s`**)* |
+
+#### Phase D: `NAX-Draft-16` Hardware-Aligned Drafter (Apple M5 Max, 35B Geometry)
+
+Custom `BM=16` WHT-INT4-g128 4-layer dense speculative drafter (`--spec nax-draft-16 --draft-model <nd16.dynamo>`) with `R <= 16` branched tree verification (GDN/PLE/Attention/QSA + unbiased `T > 0` Mode B RRS + Tier-0 Suffix cascade) and PyTorch MPS/CPU distillation from `dynamo-bench --mode tap-dump` (`tools/train/nax_draft16/train.py`):
+
+| Shortlist (`V_s`) | Weights | GPU Latency (`med / p90`) | Wall Latency (`med / p90`) | Effective BW | Verify Topology |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`32,768`** | `138.4 MiB` | **`0.918 / 0.926 ms`** | `1.056 / 1.077 ms` | `158.0 GB/s` | `R <= 16` branched (`<= 3` branch pts) |
+| **`65,536`** | `171.5 MiB` | **`1.057 / 1.067 ms`** | `1.213 / 1.230 ms` | `170.2 GB/s` | `R <= 16` branched (`<= 3` branch pts) |
 
 #### Live `1M` Context NIAH Ladder (`--max-model-len 1048576 --kv-dtype bf16 --spec mtp`)
 
@@ -84,12 +93,13 @@ Serve `Qwen4-35B-A3B-FP8` (auto-detects family, tokenizer, and `SpecMode::Mtp` f
   --max-model-len 65536
 ```
 
-Rollback environment flags (`AGENTS.md §7`): M3 (`DYNAMO_NO_M3_NAX_PREFILL=1`, `DYNAMO_NO_M3_BATCH_DECODE=1`, `DYNAMO_NO_M3_HEAD_SCREEN=1`, `DYNAMO_NO_M3_MTP=1`); M4 (`DYNAMO_NO_QW4_M4_SMALL_N=1`, `DYNAMO_NO_QW4_M4_MOE_2D=1`, `DYNAMO_NO_QW4_M4_HC_FUSE=1`, `DYNAMO_NO_M4_NAX_ALL=1`, `DYNAMO_NO_M4_FAST_MTP=1`, `DYNAMO_NO_M4_BATCH_CONV=1`); M5 (`DYNAMO_NO_QW4_M5_NAX_OPT=1`, `DYNAMO_NO_QW4_M5_GEMV_2D=1`, `DYNAMO_NO_QW4_M5_BATCH_SCREEN=1`, `DYNAMO_NO_QW4_M5_Q4_DRAFT=1`, `DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_QW4_M5_REPLAY_ALL=1`, `DYNAMO_NO_M5_PASS2048=1`, `DYNAMO_NO_M5_NAX_QSA=1`, `DYNAMO_NO_M5_PLE_OPT=1`, `DYNAMO_NO_M5_BATCH_SCREEN=1`, `DYNAMO_NO_M5_MTP_Q4_HEAD=1`, `DYNAMO_NO_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_M5_REPLAY_ALL=1`); Phase B (`DYNAMO_NO_P6B_FITQ_OPT=1`, `DYNAMO_NO_P6B_DF_OPT=1`, `DYNAMO_P6_DF_CUM_CUT`, `DYNAMO_NO_P6B_SUFFIX=1`, `DYNAMO_NO_P6B_DFLASH2=1`, `DYNAMO_NO_P6B_DF_WARM=1`, `DYNAMO_NO_P6B_TAP_FUSE=1`); Phase C (`DYNAMO_NO_P6C_DQ_NAX=1`, `DYNAMO_NO_P6C_DQ_I2_NAX=1`, `DYNAMO_NO_P6C_DQ_FUSED_WHT=1`, `DYNAMO_NO_P6C_DQ_SHARED_ROT=1`, `DYNAMO_P6_A8_PREFILL=1`, `DYNAMO_NO_P6C_DQ_MOE_DIRECT128=1`).
+Rollback environment flags (`AGENTS.md §7`): M3 (`DYNAMO_NO_M3_NAX_PREFILL=1`, `DYNAMO_NO_M3_BATCH_DECODE=1`, `DYNAMO_NO_M3_HEAD_SCREEN=1`, `DYNAMO_NO_M3_MTP=1`); M4 (`DYNAMO_NO_QW4_M4_SMALL_N=1`, `DYNAMO_NO_QW4_M4_MOE_2D=1`, `DYNAMO_NO_QW4_M4_HC_FUSE=1`, `DYNAMO_NO_M4_NAX_ALL=1`, `DYNAMO_NO_M4_FAST_MTP=1`, `DYNAMO_NO_M4_BATCH_CONV=1`); M5 (`DYNAMO_NO_QW4_M5_NAX_OPT=1`, `DYNAMO_NO_QW4_M5_GEMV_2D=1`, `DYNAMO_NO_QW4_M5_BATCH_SCREEN=1`, `DYNAMO_NO_QW4_M5_Q4_DRAFT=1`, `DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_QW4_M5_REPLAY_ALL=1`, `DYNAMO_NO_M5_PASS2048=1`, `DYNAMO_NO_M5_NAX_QSA=1`, `DYNAMO_NO_M5_PLE_OPT=1`, `DYNAMO_NO_M5_BATCH_SCREEN=1`, `DYNAMO_NO_M5_MTP_Q4_HEAD=1`, `DYNAMO_NO_M5_FUSE_NORM_ROPE=1`, `DYNAMO_NO_M5_REPLAY_ALL=1`); Phase B (`DYNAMO_NO_P6B_FITQ_OPT=1`, `DYNAMO_NO_P6B_DF_OPT=1`, `DYNAMO_P6_DF_CUM_CUT`, `DYNAMO_NO_P6B_SUFFIX=1`, `DYNAMO_NO_P6B_DFLASH2=1`, `DYNAMO_NO_P6B_DF_WARM=1`, `DYNAMO_NO_P6B_TAP_FUSE=1`); Phase C (`DYNAMO_NO_P6C_DQ_NAX=1`, `DYNAMO_NO_P6C_DQ_I2_NAX=1`, `DYNAMO_NO_P6C_DQ_FUSED_WHT=1`, `DYNAMO_NO_P6C_DQ_SHARED_ROT=1`, `DYNAMO_P6_A8_PREFILL=1`, `DYNAMO_NO_P6C_DQ_MOE_DIRECT128=1`); Phase D (`DYNAMO_NO_P6D_TREE16=1`, `DYNAMO_NO_P6D_TREE_BRANCH=1`, `DYNAMO_P6D_BRANCH_THRESH`).
 
 ---
 
-## Latest Verification (`qwen4-v0.6.0`)
+## Latest Verification (`qwen4-v0.7.0` · Phase D + `v0.6.0`)
 
+- **Phase D (`NAX-Draft-16`, Stages D-1–D-4, `fleetq #16714`, `#16715`, `#16718`):** Release `-DDYNAMO_WERROR=ON` `0` warnings; `check_kernel_prefixes.sh` OK (`224` declarations); `ctest` **20/20 PASS** (`203.91 s`, incl. `test_qwen4_nax_draft16` `2,035,799` checks across `BM=16` NAX WHT-INT4 GEMM, `R<=16` branched Attention/QSA/GDN/PLE/KV parity, `T>0` Mode B RRS `submit()`, and Suffix+NAX-Draft-16 cascade); `pytest tools/tests/` **`219 passed, 3 skipped`** (`15.26 s`); tiny E2E distillation `accepted=8/120` (`31.5 ms`, `0-bit PASS`); 35B Qwen4 DynamoQ `--mode tap-dump` (`128` tok, `190.27 ms`) -> 4-step MPS QAT (`6.914 -> 5.553`, `127.7 MB`) -> `--probe-35b` (`steps=15, drafted=225, accepted=1`, **`0-bit PASS`**, `1074.1 ms`).
 - **Build, C++, Metal & Python Tests (`fleetq #16698`, `fleetq #16658`):** Release `-DDYNAMO_WERROR=ON` `0` warnings; `ctest` **19/19 PASS** (`204.32 s`, incl. `test_kernels_dq`, `test_qwen4_dynamoq` `633/633`, `test_qwen4_forward`, `test_qwen4_kernels`, `test_qwen4_nax`, Inkling `test_model_forward`); `check_kernel_prefixes.sh` OK (`201` declarations); `pytest tools/tests/` **`210 passed, 3 skipped`** (`13.98 s`).
 - **Qwen4 35B DynamoQ G1/G2/G3 & `GSM8K-25` (`fleetq #16698`, `#16700`, `#16701`):** G1 determinism `3/3` canonical bit-identical (`short` & `long`); G2 `KL21` (`short` **`0.108683`**, `top1 = 87.62%`, `conf_miss = 2/312`, `0` nonfinite **PASS** vs `<= 0.122996`; `long` `0.058882`, `top1 = 87.22%`, `0` nonfinite — remaining delta over `<= 0.025` is in 40L INT4 `gate/up` weights); G3 live `T=0` **`10/10` 0-bit parity** across all 5 modes (`off == suffix == mtp == dflash2 == suffix+dflash2`) + `/metrics` & `/server_info` (`quant="dynamoq"`) contracts PASS; `GSM8K-25` **`96.0%`** at **`109.4 tok/s`** (`suffix+dflash2`, `25.0 s`) and **`92.9 tok/s`** (`mtp`, `28.0 s`); same-host `dynamo-bench --prefault-unwired --spec off` `4K` prefill **`2,904.2 tok/s`** (`1.042x` FP8 `2,786.0`) and decode **`73.4 tok/s`** (`1.50x` FP8 `48.9`).
 - **Inkling2 Parity (`fleetq #16565`):** `verify_m1_parity.py --golden-cmp` **0-bit PASS** across `turbo-v5`, `p12`, and `exl3`.

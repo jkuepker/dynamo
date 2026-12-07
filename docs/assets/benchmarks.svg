@@ -12,7 +12,7 @@
   <!-- Header -->
   <text x="40" y="54" class="sans" font-size="28" font-weight="700" fill="#E6EDF3" letter-spacing="-0.5">dynamo</text>
   <rect x="154" y="32" width="186" height="24" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
-  <text x="247" y="48" class="mono" font-size="11" fill="#8B949E" text-anchor="middle">qwen4-v0.6.0 · v2.0.0-m1</text>
+  <text x="247" y="48" class="mono" font-size="11" fill="#8B949E" text-anchor="middle">qwen4-v0.7.0 · v2.0.0-m1</text>
 
   <text x="40" y="76" class="sans" font-size="13" fill="#8B949E">Apple M5 Max (40-Core Metal 4 NAX · 128 GB Unified Memory) · Pure C++20 / Objective-C++20 + Metal 4.0</text>
 
@@ -48,7 +48,7 @@
   <!-- Left Card: Qwen4-35B-A3B -->
   <rect x="40" y="206" width="552" height="424" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
   <text x="62" y="234" class="sans" font-size="15.5" font-weight="600" fill="#E6EDF3">Qwen/Qwen4-35B-A3B</text>
-  <text x="62" y="253" class="mono" font-size="11" fill="#8B949E">qwen4-v0.6.0 · DynamoQ (24.5G, -32%) &amp; FP8 (36.1G)</text>
+  <text x="62" y="253" class="mono" font-size="11" fill="#8B949E">qwen4-v0.7.0 · DynamoQ (24.5G) &amp; FP8 (36.1G) · NAX-Draft-16 0.92–1.06 ms</text>
 
   <!-- Legend Left -->
   <circle cx="448" cy="230" r="4" fill="#58A6FF"/>
@@ -180,6 +180,6 @@
   <text x="630" y="616" class="mono" font-size="10.5" fill="#8B949E">Peak 32-tok burst: 236.3 tok/s · 0-bit parity vs v0.18.0 (turbo-v5 / p12 / exl3)</text>
 
   <!-- Footer -->
-  <text x="40" y="656" class="mono" font-size="11" fill="#8B949E">Zero Python · Zero MLX · MTL4CommandQueue + NAX · Demand-Paged 1M KV &amp; 19.1 GiB PLE</text>
+  <text x="40" y="656" class="mono" font-size="11" fill="#8B949E">Zero Python · Zero MLX · MTL4CommandQueue + NAX · NAX-Draft-16 0.918ms@32K / 1.057ms@64K · R≤16 Tree</text>
   <text x="1160" y="656" class="mono" font-size="11" fill="#8B949E" text-anchor="end">Verified via localeval + macmon (1.54–1.62 GHz) · Apple M5 Max</text>
 </svg>
