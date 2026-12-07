@@ -944,6 +944,267 @@ void test_frozen_layout_p6(const std::string& dir) {
     std::printf("  -> PASS\n");
 }
 
+void write_dq_meta(DynamoTensorDesc& d, const DynamoQMeta& m) {
+    std::memcpy(d.reserved, &m, sizeof(m));
+}
+
+DynamoTensorDesc make_valid_dq_desc(QuantKind qk, uint64_t n = 512, uint64_t k = 2048, uint16_t g = 128) {
+    DynamoTensorDesc d{};
+    std::snprintf(d.name, sizeof(d.name), "dq.test.%u", static_cast<unsigned>(qk));
+    d.quant_kind   = static_cast<uint16_t>(qk);
+    d.ndim         = 2;
+    d.layout_flags = kLayoutNaxNativePacked;
+    d.shape[0]     = n;
+    d.shape[1]     = k;
+    d.scalar_scale = 1.0f;
+
+    DynamoQMeta m{};
+    m.magic             = kDynamoQMetaMagic;
+    m.meta_version      = 1;
+    m.scale_dtype       = static_cast<uint8_t>(DType::F16);
+    m.rot_out_log2      = 0;
+    m.sign_mode         = 2;
+    m.pack_order        = 0;
+    m.flags             = kDynamoQFlagSymmetric | kDynamoQFlagWeightHasInvB;
+    m.sign_seed         = 0x0123456789ABCDEFULL;
+    m.sign_tensor_index = 0xFFFFFFFFu;
+    m.act_group_id      = 7;
+    m.calib_dkl         = 0.015625f;
+
+    switch (qk) {
+        case QuantKind::DynamoQ_WHT_Int8:
+            d.dtype       = static_cast<uint16_t>(DType::I8);
+            d.group_size  = g;
+            d.byte_length = n * k;
+            d.aux_bytes   = n * (k / g) * 2;
+            m.bits        = 8;
+            m.rot_in_log2 = 7;
+            break;
+        case QuantKind::DynamoQ_WHT_Int4:
+            d.dtype       = static_cast<uint16_t>(DType::I4_PACKED);
+            d.group_size  = g;
+            d.byte_length = n * (k / 2);
+            d.aux_bytes   = n * (k / g) * 2;
+            m.bits        = 4;
+            m.rot_in_log2 = 7;
+            break;
+        case QuantKind::DynamoQ_WHT_Int2:
+            d.dtype       = static_cast<uint16_t>(DType::I2_PACKED);
+            d.group_size  = g;
+            d.byte_length = n * (k / 4);
+            d.aux_bytes   = n * (k / g) * 2;
+            m.bits        = 2;
+            m.rot_in_log2 = 7;
+            break;
+        case QuantKind::DynamoQ_Row_Int4:
+            d.dtype       = static_cast<uint16_t>(DType::I4_PACKED);
+            d.group_size  = 0;
+            d.byte_length = n * (k / 2);
+            d.aux_bytes   = n * 2;
+            m.bits        = 4;
+            m.rot_in_log2 = 0;
+            m.sign_mode   = 0;
+            m.flags       = kDynamoQFlagSymmetric;
+            m.sign_seed   = 0;
+            break;
+        default:
+            break;
+    }
+    write_dq_meta(d, m);
+    return d;
+}
+
+void test_validate_dynamoq_meta() {
+    std::printf("[TEST 10] validate_dynamoq_meta (4 DynamoQ kinds, non-DynamoQ ignore, 40B Python parity)...\n");
+
+    auto expect_ok = [](const DynamoTensorDesc& d, uint32_t nt, const char* what) {
+        const Status st = validate_dynamoq_meta(d, nt);
+        if (!st.ok()) {
+            std::fprintf(stderr, "  unexpected failure '%s': code=%d msg=%s\n", what,
+                         static_cast<int>(st.code), st.message.c_str());
+        }
+        TEST_ASSERT(st.ok(), what);
+    };
+    auto expect_err = [](const DynamoTensorDesc& d, uint32_t nt, const char* what) {
+        const Status st = validate_dynamoq_meta(d, nt);
+        if (st.ok() || st.code != ErrorCode::FormatError) {
+            std::fprintf(stderr, "  expected FormatError '%s': ok=%d code=%d msg=%s\n", what,
+                         st.ok() ? 1 : 0, static_cast<int>(st.code), st.message.c_str());
+        }
+        TEST_ASSERT(!st.ok() && st.code == ErrorCode::FormatError, what);
+    };
+
+    // 1. quant_kind <= 12 (and >= 17) never inspects reserved[40] or DynamoQ shape invariants.
+    for (uint16_t qk : {uint16_t(0), uint16_t(1), uint16_t(2), uint16_t(3), uint16_t(4), uint16_t(5), uint16_t(6),
+                        uint16_t(7), uint16_t(8), uint16_t(9), uint16_t(10), uint16_t(11), uint16_t(12),
+                        uint16_t(17), uint16_t(18), uint16_t(19), uint16_t(20), uint16_t(0xFFFFu)}) {
+        DynamoTensorDesc d{};
+        std::snprintf(d.name, sizeof(d.name), "legacy.%u", static_cast<unsigned>(qk));
+        d.quant_kind  = qk;
+        d.ndim        = 1;
+        d.shape[0]    = 0;
+        d.byte_length = 777;
+        for (size_t i = 0; i < sizeof(d.reserved); ++i) {
+            d.reserved[i] = static_cast<uint8_t>(0xDEADBEEFu >> (8 * (i & 3)));
+        }
+        expect_ok(d, 0, "non-DynamoQ quant_kind ignores reserved[40] garbage");
+    }
+
+    // 2. Exact 40-byte binary parity against a known Python-packed `DynamoQMeta` byte vector:
+    //    pack_dynamoq_meta(bits=4, scale_dtype=2, rot_in_log2=7, rot_out_log2=0, sign_mode=2,
+    //                      pack_order=0, flags=0x07, sign_seed=0x0123456789ABCDEF,
+    //                      sign_tensor_index=0xFFFFFFFF, act_group_id=0x11223344, calib_dkl=0.125)
+    const uint8_t kKnownPyDqVec[40] = {
+        0x44, 0x51, 0x4D, 0x31,                          // magic 'DQM1' = 0x314D5144
+        0x01,                                            // meta_version = 1
+        0x04,                                            // bits = 4
+        0x02,                                            // scale_dtype = F16 (2)
+        0x07,                                            // rot_in_log2 = 7
+        0x00,                                            // rot_out_log2 = 0
+        0x02,                                            // sign_mode = 2
+        0x00,                                            // pack_order = 0
+        0x07,                                            // flags = 0x07
+        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,  // sign_seed = 0x0123456789ABCDEF
+        0xFF, 0xFF, 0xFF, 0xFF,                          // sign_tensor_index = 0xFFFFFFFF
+        0x44, 0x33, 0x22, 0x11,                          // act_group_id = 0x11223344
+        0x00, 0x00, 0x00, 0x3E,                          // calib_dkl = 0.125f (IEEE-754 0x3E000000)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // reserved[8]
+    };
+    {
+        DynamoTensorDesc d = make_valid_dq_desc(QuantKind::DynamoQ_WHT_Int4, 256, 1024, 128);
+        std::memcpy(d.reserved, kKnownPyDqVec, sizeof(kKnownPyDqVec));
+        const DynamoQMeta decoded = dynamoq_meta(d);
+        TEST_ASSERT(std::memcmp(&decoded, kKnownPyDqVec, 40) == 0, "40B binary roundtrip matches known Python vector");
+        TEST_ASSERT(decoded.magic == kDynamoQMetaMagic && decoded.meta_version == 1 && decoded.bits == 4 &&
+                        decoded.scale_dtype == static_cast<uint8_t>(DType::F16) && decoded.rot_in_log2 == 7 &&
+                        decoded.rot_out_log2 == 0 && decoded.sign_mode == 2 && decoded.pack_order == 0 &&
+                        decoded.flags == 0x07 && decoded.sign_seed == 0x0123456789ABCDEFULL &&
+                        decoded.sign_tensor_index == 0xFFFFFFFFu && decoded.act_group_id == 0x11223344u &&
+                        decoded.calib_dkl == 0.125f,
+                    "known Python vector decodes to exact DynamoQMeta fields");
+        expect_ok(d, 10, "known Python vector validates cleanly");
+    }
+
+    // 3. Valid configurations across all 4 DynamoQ kinds.
+    for (QuantKind qk : {QuantKind::DynamoQ_WHT_Int8, QuantKind::DynamoQ_WHT_Int4, QuantKind::DynamoQ_WHT_Int2}) {
+        for (uint16_t g : {uint16_t(64), uint16_t(128)}) {
+            for (uint8_t rin : {uint8_t(7), uint8_t(8)}) {
+                for (DType sdt : {DType::F16, DType::BF16}) {
+                    DynamoTensorDesc d = make_valid_dq_desc(qk, 64, 256, g);
+                    DynamoQMeta m      = dynamoq_meta(d);
+                    m.rot_in_log2      = rin;
+                    m.scale_dtype      = static_cast<uint8_t>(sdt);
+
+                    // sign_mode 0
+                    m.sign_mode         = 0;
+                    m.sign_tensor_index = 0xFFFFFFFFu;
+                    write_dq_meta(d, m);
+                    expect_ok(d, 0, "WHT valid sign_mode=0");
+
+                    // sign_mode 1
+                    m.sign_mode         = 1;
+                    m.sign_tensor_index = 4;
+                    write_dq_meta(d, m);
+                    expect_ok(d, 5, "WHT valid sign_mode=1");
+
+                    // sign_mode 2
+                    m.sign_mode         = 2;
+                    m.sign_tensor_index = 0xFFFFFFFFu;
+                    write_dq_meta(d, m);
+                    expect_ok(d, 5, "WHT valid sign_mode=2");
+                }
+            }
+        }
+    }
+    {
+        DynamoTensorDesc row = make_valid_dq_desc(QuantKind::DynamoQ_Row_Int4, 65536, 128);
+        expect_ok(row, 1, "DynamoQ_Row_Int4 valid [65536, 128]");
+        DynamoTensorDesc row_min = make_valid_dq_desc(QuantKind::DynamoQ_Row_Int4, 1, 2);
+        expect_ok(row_min, 0, "DynamoQ_Row_Int4 valid [1, 2]");
+    }
+
+    // 4. Common overlay & shape rejections.
+    {
+        const DynamoTensorDesc base = make_valid_dq_desc(QuantKind::DynamoQ_WHT_Int4);
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.magic = kFitqMetaMagic; write_dq_meta(d, m); expect_err(d, 8, "bad magic"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.meta_version = 0; write_dq_meta(d, m); expect_err(d, 8, "meta_version 0"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.meta_version = 2; write_dq_meta(d, m); expect_err(d, 8, "meta_version 2"); }
+        for (size_t i = 0; i < 8; ++i) {
+            DynamoTensorDesc d = base;
+            DynamoQMeta m      = dynamoq_meta(d);
+            m.reserved[i]      = 1;
+            write_dq_meta(d, m);
+            expect_err(d, 8, "nonzero DynamoQMeta::reserved byte");
+        }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.pack_order = 1; write_dq_meta(d, m); expect_err(d, 8, "pack_order != 0"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.flags = 0; write_dq_meta(d, m); expect_err(d, 8, "flags missing symmetric"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.flags = kDynamoQFlagWeightHasInvB; write_dq_meta(d, m); expect_err(d, 8, "flags without symmetric bit"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.rot_out_log2 = 7; write_dq_meta(d, m); expect_err(d, 8, "rot_out_log2 != 0"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.scale_dtype = static_cast<uint8_t>(DType::F32); write_dq_meta(d, m); expect_err(d, 8, "scale_dtype F32"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.scale_dtype = static_cast<uint8_t>(DType::FP8_E4M3); write_dq_meta(d, m); expect_err(d, 8, "scale_dtype FP8"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 0; m.sign_tensor_index = 0; write_dq_meta(d, m); expect_err(d, 8, "sign_mode 0 with index"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 2; m.sign_tensor_index = 0; write_dq_meta(d, m); expect_err(d, 8, "sign_mode 2 with index"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 1; m.sign_tensor_index = 0xFFFFFFFFu; write_dq_meta(d, m); expect_err(d, 8, "sign_mode 1 NO_INDEX"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 1; m.sign_tensor_index = 8; write_dq_meta(d, m); expect_err(d, 8, "sign_mode 1 index == num_tensors"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 1; m.sign_tensor_index = 0; write_dq_meta(d, m); expect_err(d, 0, "sign_mode 1 empty table"); }
+        { DynamoTensorDesc d = base; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 3; write_dq_meta(d, m); expect_err(d, 8, "sign_mode 3"); }
+        { DynamoTensorDesc d = base; d.ndim = 1; expect_err(d, 8, "ndim 1"); }
+        { DynamoTensorDesc d = base; d.ndim = 3; expect_err(d, 8, "ndim 3"); }
+        { DynamoTensorDesc d = base; d.shape[0] = 0; expect_err(d, 8, "N == 0"); }
+        { DynamoTensorDesc d = base; d.shape[1] = 0; expect_err(d, 8, "K == 0"); }
+    }
+
+    // 5. Kind-specific rejections + 64-bit overflow wrap-around rejections.
+    {
+        const DynamoTensorDesc b8 = make_valid_dq_desc(QuantKind::DynamoQ_WHT_Int8);
+        { DynamoTensorDesc d = b8; DynamoQMeta m = dynamoq_meta(d); m.bits = 4; write_dq_meta(d, m); expect_err(d, 8, "Int8 bits=4"); }
+        { DynamoTensorDesc d = b8; d.dtype = static_cast<uint16_t>(DType::U8); expect_err(d, 8, "Int8 dtype=U8"); }
+        { DynamoTensorDesc d = b8; DynamoQMeta m = dynamoq_meta(d); m.rot_in_log2 = 0; write_dq_meta(d, m); expect_err(d, 8, "Int8 rot_in_log2=0"); }
+        { DynamoTensorDesc d = b8; DynamoQMeta m = dynamoq_meta(d); m.rot_in_log2 = 6; write_dq_meta(d, m); expect_err(d, 8, "Int8 rot_in_log2=6"); }
+        { DynamoTensorDesc d = b8; d.group_size = 32; expect_err(d, 8, "Int8 group_size=32"); }
+        { DynamoTensorDesc d = b8; d.shape[1] = 192; d.byte_length = d.shape[0] * 192; expect_err(d, 8, "Int8 K % 128 != 0"); }
+        { DynamoTensorDesc d = b8; d.byte_length -= 1; expect_err(d, 8, "Int8 bad byte_length"); }
+        { DynamoTensorDesc d = b8; d.aux_bytes -= 2; expect_err(d, 8, "Int8 bad aux_bytes"); }
+        { DynamoTensorDesc d = b8; d.shape[0] = (1ULL << 56); d.shape[1] = 256; d.byte_length = 0; d.aux_bytes = (1ULL << 58); expect_err(d, 8, "Int8 N*K overflow"); }
+    }
+    {
+        const DynamoTensorDesc b4 = make_valid_dq_desc(QuantKind::DynamoQ_WHT_Int4);
+        { DynamoTensorDesc d = b4; DynamoQMeta m = dynamoq_meta(d); m.bits = 8; write_dq_meta(d, m); expect_err(d, 8, "Int4 bits=8"); }
+        { DynamoTensorDesc d = b4; d.dtype = static_cast<uint16_t>(DType::U4_PACKED); expect_err(d, 8, "Int4 dtype=U4_PACKED"); }
+        { DynamoTensorDesc d = b4; DynamoQMeta m = dynamoq_meta(d); m.rot_in_log2 = 9; write_dq_meta(d, m); expect_err(d, 8, "Int4 rot_in_log2=9"); }
+        { DynamoTensorDesc d = b4; d.group_size = 256; expect_err(d, 8, "Int4 group_size=256"); }
+        { DynamoTensorDesc d = b4; d.shape[1] = 192; d.byte_length = d.shape[0] * 96; expect_err(d, 8, "Int4 K % 128 != 0"); }
+        { DynamoTensorDesc d = b4; d.byte_length = b4.shape[0] * b4.shape[1]; expect_err(d, 8, "Int4 bad byte_length"); }
+        { DynamoTensorDesc d = b4; d.aux_bytes += 2; expect_err(d, 8, "Int4 bad aux_bytes"); }
+        { DynamoTensorDesc d = b4; d.shape[0] = (1ULL << 57); d.shape[1] = 256; d.byte_length = 0; expect_err(d, 8, "Int4 N*(K/2) overflow"); }
+    }
+    {
+        const DynamoTensorDesc b2 = make_valid_dq_desc(QuantKind::DynamoQ_WHT_Int2);
+        { DynamoTensorDesc d = b2; DynamoQMeta m = dynamoq_meta(d); m.bits = 4; write_dq_meta(d, m); expect_err(d, 8, "Int2 bits=4"); }
+        { DynamoTensorDesc d = b2; d.dtype = static_cast<uint16_t>(DType::I4_PACKED); expect_err(d, 8, "Int2 dtype=I4_PACKED"); }
+        { DynamoTensorDesc d = b2; DynamoQMeta m = dynamoq_meta(d); m.rot_in_log2 = 0; write_dq_meta(d, m); expect_err(d, 8, "Int2 rot_in_log2=0"); }
+        { DynamoTensorDesc d = b2; d.group_size = 0; expect_err(d, 8, "Int2 group_size=0"); }
+        { DynamoTensorDesc d = b2; d.shape[1] = 192; d.byte_length = d.shape[0] * 48; expect_err(d, 8, "Int2 K % 128 != 0"); }
+        { DynamoTensorDesc d = b2; d.byte_length += 1; expect_err(d, 8, "Int2 bad byte_length"); }
+        { DynamoTensorDesc d = b2; d.aux_bytes = 0; expect_err(d, 8, "Int2 bad aux_bytes"); }
+        { DynamoTensorDesc d = b2; d.shape[0] = (1ULL << 58); d.shape[1] = 256; d.byte_length = 0; expect_err(d, 8, "Int2 N*(K/4) overflow"); }
+    }
+    {
+        const DynamoTensorDesc br = make_valid_dq_desc(QuantKind::DynamoQ_Row_Int4, 1024, 128);
+        { DynamoTensorDesc d = br; DynamoQMeta m = dynamoq_meta(d); m.bits = 8; write_dq_meta(d, m); expect_err(d, 8, "Row_Int4 bits=8"); }
+        { DynamoTensorDesc d = br; d.dtype = static_cast<uint16_t>(DType::I8); expect_err(d, 8, "Row_Int4 dtype=I8"); }
+        { DynamoTensorDesc d = br; DynamoQMeta m = dynamoq_meta(d); m.rot_in_log2 = 7; write_dq_meta(d, m); expect_err(d, 8, "Row_Int4 rot_in_log2=7"); }
+        { DynamoTensorDesc d = br; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 1; m.sign_tensor_index = 0; write_dq_meta(d, m); expect_err(d, 8, "Row_Int4 sign_mode=1"); }
+        { DynamoTensorDesc d = br; DynamoQMeta m = dynamoq_meta(d); m.sign_mode = 2; m.sign_tensor_index = 0xFFFFFFFFu; write_dq_meta(d, m); expect_err(d, 8, "Row_Int4 sign_mode=2"); }
+        { DynamoTensorDesc d = br; DynamoQMeta m = dynamoq_meta(d); m.scale_dtype = static_cast<uint8_t>(DType::BF16); write_dq_meta(d, m); expect_err(d, 8, "Row_Int4 scale_dtype=BF16"); }
+        { DynamoTensorDesc d = br; d.shape[1] = 127; d.byte_length = 1024 * 63; expect_err(d, 8, "Row_Int4 odd K"); }
+        { DynamoTensorDesc d = br; d.byte_length -= 1; expect_err(d, 8, "Row_Int4 bad byte_length"); }
+        { DynamoTensorDesc d = br; d.aux_bytes = 1024 * 4; expect_err(d, 8, "Row_Int4 bad aux_bytes"); }
+        { DynamoTensorDesc d = br; d.shape[0] = (1ULL << 63); d.shape[1] = 2; d.byte_length = (1ULL << 63); d.aux_bytes = 0; expect_err(d, 8, "Row_Int4 N*2 aux overflow"); }
+    }
+    std::printf("  -> PASS\n");
+}
+
 std::string scratch_dir(const char* argv0) {
     if (const char* e = std::getenv("DYNAMO_TEST_SCRATCH_DIR"); e && e[0]) return e;
     std::filesystem::path p(argv0 ? argv0 : "");
@@ -971,6 +1232,7 @@ int main(int argc, char** argv) {
     test_many_shards(dir);
     test_real_v1_bundle();
     test_frozen_layout_p6(dir);
+    test_validate_dynamoq_meta();
 
     std::filesystem::remove_all(dir, ec);
     std::printf("=== ALL test_format SUITES PASSED ===\n");

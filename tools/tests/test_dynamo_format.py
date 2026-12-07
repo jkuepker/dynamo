@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from tools.common import dynamo_format as df
 from tools.packers.inkling2 import pack_weights as pw
 
@@ -47,6 +49,17 @@ class _CDesc(ctypes.LittleEndianStructure):
         ("aux_offset", ctypes.c_uint64), ("aux_bytes", ctypes.c_uint64), ("scalar_scale", ctypes.c_float),
         ("tensor_flags", ctypes.c_uint32), ("checksum_xxh64", ctypes.c_uint64),
         ("reserved", ctypes.c_uint8 * 40),
+    ]
+
+
+class _CDynamoQMeta(ctypes.LittleEndianStructure):
+    _pack_ = 1
+    _fields_ = [
+        ("magic", ctypes.c_uint32), ("meta_version", ctypes.c_uint8), ("bits", ctypes.c_uint8),
+        ("scale_dtype", ctypes.c_uint8), ("rot_in_log2", ctypes.c_uint8), ("rot_out_log2", ctypes.c_uint8),
+        ("sign_mode", ctypes.c_uint8), ("pack_order", ctypes.c_uint8), ("flags", ctypes.c_uint8),
+        ("sign_seed", ctypes.c_uint64), ("sign_tensor_index", ctypes.c_uint32),
+        ("act_group_id", ctypes.c_uint32), ("calib_dkl", ctypes.c_float), ("reserved", ctypes.c_uint8 * 8),
     ]
 
 
@@ -111,9 +124,30 @@ class TestSizesAndOffsets(unittest.TestCase):
         self.assertEqual(df.TensorFlags.MTP_MODULE, 2)
         self.assertEqual((df.ModelFamily.INKLING2, df.ModelFamily.QWEN4), (1, 2))
         self.assertEqual(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON, 3)
+        self.assertEqual(
+            (df.DTypeId.I4_PACKED, df.DTypeId.I2_PACKED, df.DTypeId.SIGN_BITS, df.DTypeId.U4_PACKED),
+            (14, 15, 16, 17),
+        )
+        self.assertEqual(df.TensorLayoutFlags.NAX_NATIVE_PACKED, 1 << 4)
+        self.assertEqual(
+            (
+                df.QuantKind.DYNAMOQ_WHT_INT8,
+                df.QuantKind.DYNAMOQ_WHT_INT4,
+                df.QuantKind.DYNAMOQ_WHT_INT2,
+                df.QuantKind.DYNAMOQ_ROW_INT4,
+                df.QuantKind.FITQ_PACKED,
+                df.QuantKind.FITQ_PLAIN8,
+                df.QuantKind.FITQ_INT8ROW,
+            ),
+            (13, 14, 15, 16, 17, 18, 19),
+        )
         if HPP.exists():
             text = HPP.read_text()
-            for name in ("FP8_Block128", "FP8_Embedding", "P12_Lossless"):
+            for name in (
+                "FP8_Block128", "FP8_Embedding", "P12_Lossless",
+                "DynamoQ_WHT_Int8", "DynamoQ_WHT_Int4", "DynamoQ_WHT_Int2", "DynamoQ_Row_Int4",
+                "Fitq_Packed", "Fitq_Plain8", "Fitq_Int8Row",
+            ):
                 m = re.search(name + r"\s*=\s*(\d+)", text)
                 self.assertEqual(int(m.group(1)), int(df.QuantKind[name]))
 
@@ -278,6 +312,223 @@ class TestV2RoundTrip(unittest.TestCase):
         self.assertEqual(got["vocab_size_padded"], 201024)
         self.assertEqual(got["dspark_tap_visits3"], 48)
         self.assertAlmostEqual(got["rms_norm_eps"], 1e-6, places=12)
+
+
+class TestDynamoQFormat(unittest.TestCase):
+    KNOWN_VEC = bytes([
+        0x44, 0x51, 0x4D, 0x31,                          # magic 'DQM1' = 0x314D5144
+        0x01, 0x04, 0x02, 0x07, 0x00, 0x02, 0x00, 0x07,  # ver=1, bits=4, f16, rin=7, rout=0, sm=2, po=0, flags=7
+        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,  # sign_seed = 0x0123456789ABCDEF
+        0xFF, 0xFF, 0xFF, 0xFF,                          # sign_tensor_index = 0xFFFFFFFF
+        0x44, 0x33, 0x22, 0x11,                          # act_group_id = 0x11223344
+        0x00, 0x00, 0x00, 0x3E,                          # calib_dkl = 0.125f
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  # reserved[8]
+    ])
+
+    def test_pack_unpack_dynamoq_meta(self):
+        self.assertEqual(ctypes.sizeof(_CDynamoQMeta), 40)
+        self.assertEqual(_CDynamoQMeta.sign_seed.offset, 12)
+        self.assertEqual(_CDynamoQMeta.reserved.offset, 32)
+        self.assertEqual(df.DYNAMOQ_META_MAGIC, 0x314D5144)
+        self.assertEqual(
+            (df.DYNAMOQ_FLAG_SYMMETRIC, df.DYNAMOQ_FLAG_WEIGHT_HAS_INV_B, df.DYNAMOQ_FLAG_SHARED_ACT_ROT),
+            (1, 2, 4),
+        )
+
+        raw = df.pack_dynamoq_meta(
+            bits=4,
+            scale_dtype=df.DTypeId.F16,
+            rot_in_log2=7,
+            rot_out_log2=0,
+            sign_mode=2,
+            pack_order=0,
+            flags=df.DYNAMOQ_FLAG_SYMMETRIC | df.DYNAMOQ_FLAG_WEIGHT_HAS_INV_B | df.DYNAMOQ_FLAG_SHARED_ACT_ROT,
+            sign_seed=0x0123456789ABCDEF,
+            sign_tensor_index=0xFFFFFFFF,
+            act_group_id=0x11223344,
+            calib_dkl=0.125,
+        )
+        self.assertEqual(raw, self.KNOWN_VEC)
+
+        c = _CDynamoQMeta.from_buffer_copy(raw)
+        self.assertEqual((c.magic, c.meta_version, c.bits, c.scale_dtype), (0x314D5144, 1, 4, 2))
+        self.assertEqual((c.rot_in_log2, c.rot_out_log2, c.sign_mode, c.pack_order, c.flags), (7, 0, 2, 0, 7))
+        self.assertEqual((c.sign_seed, c.sign_tensor_index, c.act_group_id), (0x0123456789ABCDEF, 0xFFFFFFFF, 0x11223344))
+        self.assertEqual(c.calib_dkl, 0.125)
+
+        unpacked = df.unpack_dynamoq_meta(raw)
+        self.assertEqual(unpacked["magic"], df.DYNAMOQ_META_MAGIC)
+        self.assertEqual(unpacked["meta_version"], 1)
+        self.assertEqual(unpacked["bits"], 4)
+        self.assertEqual(unpacked["scale_dtype"], df.DTypeId.F16)
+        self.assertEqual(unpacked["rot_in_log2"], 7)
+        self.assertEqual(unpacked["rot_out_log2"], 0)
+        self.assertEqual(unpacked["sign_mode"], 2)
+        self.assertEqual(unpacked["pack_order"], 0)
+        self.assertEqual(unpacked["flags"], 0x07)
+        self.assertEqual(unpacked["sign_seed"], 0x0123456789ABCDEF)
+        self.assertEqual(unpacked["sign_tensor_index"], 0xFFFFFFFF)
+        self.assertEqual(unpacked["act_group_id"], 0x11223344)
+        self.assertEqual(unpacked["calib_dkl"], 0.125)
+        self.assertEqual(unpacked["reserved"], b"\x00" * 8)
+
+        with self.assertRaises(ValueError):
+            df.unpack_dynamoq_meta(raw[:39])
+        bad = bytearray(raw)
+        bad[0] ^= 0xFF
+        with self.assertRaises(ValueError):
+            df.unpack_dynamoq_meta(bytes(bad))
+        with self.assertRaises(ValueError):
+            df.pack_dynamoq_meta(bits=4, reserved=b"\x00" * 7)
+
+    def test_pack_i4_lsb_ranges_and_order(self):
+        # Spec §1.2 silicon-verified example: [-3, 0, 0, 7] -> 0x0D, 0x70
+        self.assertEqual(df.pack_i4_lsb(np.array([-3, 0, 0, 7], dtype=np.int8)), b"\x0d\x70")
+
+        # Full signed range [-8..7] in 2D shape [2, 8]
+        vals = np.arange(-8, 8, dtype=np.int8).reshape(2, 8)
+        raw = df.pack_i4_lsb(vals)
+        self.assertEqual(len(raw), 8)
+        decoded = []
+        for b in raw:
+            for slot in (0, 1):
+                nib = (b >> (slot * 4)) & 0x0F
+                decoded.append(nib - 16 if nib >= 8 else nib)
+        self.assertEqual(decoded, list(range(-8, 8)))
+
+        with self.assertRaises(ValueError):
+            df.pack_i4_lsb(np.array([-9, 0], dtype=np.int16))
+        with self.assertRaises(ValueError):
+            df.pack_i4_lsb(np.array([0, 8], dtype=np.int16))
+        with self.assertRaises(ValueError):
+            df.pack_i4_lsb(np.zeros((2, 3), dtype=np.int8))
+
+    def test_pack_i2_lsb_ranges_and_order(self):
+        # Spec §1.2 silicon-verified example: [-1, -1, 1, -1, 0, 0, 0, -2] -> 0xDF, 0x80
+        self.assertEqual(df.pack_i2_lsb(np.array([-1, -1, 1, -1, 0, 0, 0, -2], dtype=np.int8)), b"\xdf\x80")
+
+        # Full signed range [-2..1] across slot permutations in 2D shape [4, 4]
+        vals = np.array(
+            [[-2, -1, 0, 1], [1, 0, -1, -2], [-2, -2, 1, 1], [0, -1, 1, -2]],
+            dtype=np.int8,
+        )
+        raw = df.pack_i2_lsb(vals)
+        self.assertEqual(len(raw), 4)
+        decoded = []
+        for b in raw:
+            for slot in range(4):
+                crumb = (b >> (slot * 2)) & 0x03
+                decoded.append(crumb - 4 if crumb >= 2 else crumb)
+        self.assertEqual(decoded, vals.reshape(-1).tolist())
+
+        with self.assertRaises(ValueError):
+            df.pack_i2_lsb(np.array([-3, 0, 0, 0], dtype=np.int8))
+        with self.assertRaises(ValueError):
+            df.pack_i2_lsb(np.array([0, 2, 0, 0], dtype=np.int8))
+        with self.assertRaises(ValueError):
+            df.pack_i2_lsb(np.zeros((2, 6), dtype=np.int8))
+
+    def test_splitmix64_signs_exact_reference(self):
+        mask = 0xFFFFFFFFFFFFFFFF
+
+        def py_splitmix64(x: int) -> int:
+            x = (x + 0x9E3779B97F4A7C15) & mask
+            z = x
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+            return (z ^ (z >> 31)) & mask
+
+        self.assertEqual(df.splitmix64_signs(0, 0).shape, (0,))
+        for seed in (0, 1, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF):
+            got = df.splitmix64_signs(seed, 256)
+            ref = [-1 if ((py_splitmix64((seed + i) & mask) >> 63) != 0) else 1 for i in range(256)]
+            self.assertEqual(got.tolist(), ref)
+            self.assertTrue(set(got.tolist()).issubset({-1, 1}))
+        with self.assertRaises(ValueError):
+            df.splitmix64_signs(0, -1)
+
+    def test_tensor_input_reserved_roundtrip_and_v1_zeros(self):
+        with self.assertRaises(ValueError):
+            df.DynamoTensorDesc("bad", df.DTypeId.I8, df.QuantKind.DynamoQ_WHT_Int8, (4, 128), reserved=b"\x00" * 39)
+        with self.assertRaises(ValueError):
+            df.TensorInput("bad", df.DTypeId.I8, df.QuantKind.DynamoQ_WHT_Int8, (4, 128), b"\x00" * 512, reserved=b"\x00" * 41)
+
+        meta_wht4 = df.pack_dynamoq_meta(
+            bits=4,
+            scale_dtype=df.DTypeId.F16,
+            rot_in_log2=7,
+            sign_mode=2,
+            flags=df.DYNAMOQ_FLAG_SYMMETRIC | df.DYNAMOQ_FLAG_WEIGHT_HAS_INV_B,
+            sign_seed=0xCAFEBABE12345678,
+            act_group_id=3,
+            calib_dkl=0.0025,
+        )
+        meta_ple = df.pack_dynamoq_meta(
+            bits=4,
+            scale_dtype=df.DTypeId.F16,
+            rot_in_log2=0,
+            sign_mode=0,
+            flags=df.DYNAMOQ_FLAG_SYMMETRIC,
+        )
+        w_q = np.arange(-8, 8, dtype=np.int8).reshape(1, 16).repeat(8, axis=1).repeat(4, axis=0)  # [4, 128]
+        w_bytes = df.pack_i4_lsb(w_q)
+        w_scales = np.ones((4, 1), dtype=np.float16).tobytes()
+        ple_bytes = df.pack_i4_lsb(np.zeros((8, 128), dtype=np.int8))
+        ple_scales = np.full((8,), 0.25, dtype=np.float16).tobytes()
+
+        # v1 packs 40 zero bytes in reserved[216:256] even if reserved is supplied on the input/desc.
+        d_v1 = df.DynamoTensorDesc("a", df.DTypeId.U8, df.QuantKind.NONE, (16,), reserved=meta_wht4)
+        self.assertEqual(d_v1.pack(df.FORMAT_VERSION_V1)[216:256], b"\x00" * 40)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            v1_path = td_p / "v1_res.dynamo"
+            df.write_v1_bundle(v1_path, [_t("t0", b"\xaa" * 64, reserved=meta_wht4)])
+            raw_v1 = v1_path.read_bytes()
+            self.assertEqual(raw_v1[4096 + 216:4096 + 256], b"\x00" * 40)
+
+            v2_path = td_p / "v2_dq.dynamo"
+            tensors = [
+                df.TensorInput(
+                    name="blk.0.mlp.experts.0.gate",
+                    dtype=df.DTypeId.I4_PACKED,
+                    quant_kind=df.QuantKind.DynamoQ_WHT_Int4,
+                    shape=(4, 128),
+                    data=w_bytes,
+                    aux=w_scales,
+                    layout_flags=df.TensorLayoutFlags.NAX_NATIVE_PACKED,
+                    group_size=128,
+                    reserved=meta_wht4,
+                ),
+                df.TensorInput(
+                    name="ple.embed_tokens",
+                    dtype=df.DTypeId.I4_PACKED,
+                    quant_kind=df.QuantKind.DynamoQ_Row_Int4,
+                    shape=(8, 128),
+                    data=ple_bytes,
+                    aux=ple_scales,
+                    tensor_flags=df.TensorFlags.UNWIRED,
+                    reserved=meta_ple,
+                ),
+            ]
+            hdr = df.write_v2_bundle(
+                v2_path,
+                tensors,
+                model_family=df.ModelFamily.QWEN4,
+                tokenizer_kind=df.TokenizerKind.QWEN4_TIKTOKEN,
+                weight_tier=2,
+                flags=1 << 4,
+                metadata_json={"schema": "dynamo.bundle/v2"},
+            )
+            descs = df.read_tensor_table(v2_path, hdr)
+            by = {d.name: d for d in descs}
+            self.assertEqual(by["blk.0.mlp.experts.0.gate"].reserved, meta_wht4)
+            self.assertEqual(by["blk.0.mlp.experts.0.gate"].layout_flags, df.TensorLayoutFlags.NAX_NATIVE_PACKED)
+            self.assertEqual(df.unpack_dynamoq_meta(by["blk.0.mlp.experts.0.gate"].reserved)["sign_seed"], 0xCAFEBABE12345678)
+            self.assertEqual(by["ple.embed_tokens"].reserved, meta_ple)
+            self.assertEqual(df.unpack_dynamoq_meta(by["ple.embed_tokens"].reserved)["rot_in_log2"], 0)
+            self.assertEqual(df.read_tensor_payload(v2_path, hdr, by["blk.0.mlp.experts.0.gate"]), w_bytes)
+            self.assertEqual(df.read_tensor_payload(v2_path, hdr, by["ple.embed_tokens"], aux=True), ple_scales)
 
 
 if __name__ == "__main__":
