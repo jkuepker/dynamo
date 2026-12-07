@@ -137,12 +137,42 @@ def decode_raw(dtype: str, shape: Sequence[int], raw: bytes) -> np.ndarray:
     raise ValueError(f"unsupported source dtype {dtype}")
 
 
+def expand_stacked_experts(tensors: Mapping[str, pq.SrcTensor]) -> dict[str, pq.SrcTensor]:
+    """Expand BF16 3D fused stacked experts (`mlp.experts.{gate_up,down}_proj`) into virtual per-expert slices."""
+    out: dict[str, pq.SrcTensor] = {}
+    for name, s in tensors.items():
+        if name.endswith(".mlp.experts.gate_up_proj") and len(s.shape) == 3:
+            e_cnt, two_i, d = s.shape
+            if two_i % 2 != 0:
+                raise SourceFormatError(f"{name}: gate_up_proj odd dim {two_i}")
+            inter = two_i // 2
+            isz = pq.ST_ITEMSIZE[s.dtype]
+            half_bytes = inter * d * isz
+            prefix = name[:-len("gate_up_proj")]
+            for e in range(e_cnt):
+                gname = f"{prefix}{e}.gate_proj.weight"
+                uname = f"{prefix}{e}.up_proj.weight"
+                out[gname] = pq.SrcTensor(gname, s.dtype, (inter, d), s.path, s.offset + (2 * e) * half_bytes, half_bytes)
+                out[uname] = pq.SrcTensor(uname, s.dtype, (inter, d), s.path, s.offset + (2 * e + 1) * half_bytes, half_bytes)
+        elif name.endswith(".mlp.experts.down_proj") and len(s.shape) == 3:
+            e_cnt, d, inter = s.shape
+            isz = pq.ST_ITEMSIZE[s.dtype]
+            ebytes = d * inter * isz
+            prefix = name[:-len("down_proj")]
+            for e in range(e_cnt):
+                dname = f"{prefix}{e}.down_proj.weight"
+                out[dname] = pq.SrcTensor(dname, s.dtype, (d, inter), s.path, s.offset + e * ebytes, ebytes)
+        else:
+            out[name] = s
+    return out
+
+
 class SourceReader:
     """Lazy tensor access over a scanned HF checkpoint (`pq.scan_checkpoint`)."""
 
     def __init__(self, ck: pq.Checkpoint, *, allow_fp8_source: bool = False):
         assert ck.tensors is not None
-        self.ck, self.t, self.allow_fp8 = ck, ck.tensors, allow_fp8_source
+        self.ck, self.t, self.allow_fp8 = ck, expand_stacked_experts(ck.tensors), allow_fp8_source
 
     def has(self, name: str) -> bool:
         return name in self.t
@@ -667,7 +697,7 @@ def build_dynamoq_tensors(
     ck = pq.scan_checkpoint(source_dir)
     reader = SourceReader(ck, allow_fp8_source=allow_fp8_source)
     tc = ck.text_config
-    names = [n for n in ck.tensors if not n.startswith(pq.VISUAL_PREFIX)]  # type: ignore[union-attr]
+    names = [n for n in reader.t if not n.startswith(pq.VISUAL_PREFIX)]  # type: ignore[union-attr]
     shapes = {n: tuple(reader.t[n].shape) for n in names}
     prepared: dict[str, DqTensor] = {}
     if shards_dir is not None:

@@ -920,3 +920,70 @@ def test_capture_refuses_when_planner_exceeds_budget(tiny_dir, tmp_path):
     with pytest.raises(MemoryError):
         ch.HessianCapture(tiny_dir, toks, tmp_path / "s", tmp_path / "o", ram_gib=0.05, expert_group=2,
                           allow_fp8_source=True)
+
+
+def test_stacked_bf16_experts_expand_bitwise_equal(tiny_dir, tmp_path):
+    """BF16 3D stacked experts (`gate_up_proj [E,2I,D]`, `down_proj [E,D,I]`) expand identically to split experts."""
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file as load_t, save_file as save_t
+    st_files = sorted(tiny_dir.glob("*.safetensors"))
+    assert st_files
+    raw_t = {}
+    for sf in st_files:
+        raw_t.update(load_t(str(sf)))
+    reader_src = pd.SourceReader(pq.scan_checkpoint(tiny_dir), allow_fp8_source=True)
+    grouped: dict[str, dict[int, dict[str, np.ndarray]]] = {}
+    out_t = {}
+    for k, v in raw_t.items():
+        if ".mlp.experts." in k:
+            if k.endswith(".weight_scale_inv"):
+                continue
+            head, rest = k.split(".mlp.experts.", 1)
+            e_s, proj_s = rest.split(".", 1)
+            proj = proj_s.split("_proj", 1)[0]
+            grouped.setdefault(head, {}).setdefault(int(e_s), {})[proj] = reader_src.linear_f32(k)
+        elif ".ngram_embedding.shard_" in k and v.dtype == torch.float8_e4m3fn:
+            sc_k = k.split(".ngram_embedding.")[0] + ".ngram_embedding.weight_scale"
+            sc = float(raw_t[sc_k].float().item()) if sc_k in raw_t else 1.0
+            out_t[k] = (v.float() * sc).bfloat16()
+        elif k.endswith(".ngram_embedding.weight_scale"):
+            continue
+        else:
+            out_t[k] = v
+
+    for head, exps in grouped.items():
+        E = len(exps)
+        gu = torch.stack([torch.cat([torch.from_numpy(exps[e]["gate"]).bfloat16(),
+                                     torch.from_numpy(exps[e]["up"]).bfloat16()], dim=0) for e in range(E)], dim=0)
+        dn = torch.stack([torch.from_numpy(exps[e]["down"]).bfloat16() for e in range(E)], dim=0)
+        out_t[f"{head}.mlp.experts.gate_up_proj"] = gu
+        out_t[f"{head}.mlp.experts.down_proj"] = dn
+    stacked_dir = tmp_path / "stacked_bf16"
+    stacked_dir.mkdir()
+    for fname in ("config.json", "tokenizer.json"):
+        if (tiny_dir / fname).exists():
+            (stacked_dir / fname).write_bytes((tiny_dir / fname).read_bytes())
+    save_t(out_t, str(stacked_dir / "model.safetensors"))
+
+    r_stacked = pd.SourceReader(pq.scan_checkpoint(stacked_dir), allow_fp8_source=False)
+    for e in range(8):
+        g_name = LM + f"layers.0.mlp.experts.{e}.gate_proj.weight"
+        u_name = LM + f"layers.0.mlp.experts.{e}.up_proj.weight"
+        d_name = LM + f"layers.0.mlp.experts.{e}.down_proj.weight"
+        assert np.array_equal(r_stacked.f32(g_name), out_t[LM + "layers.0.mlp.experts.gate_up_proj"][e, :len(r_stacked.f32(g_name))].float().numpy())
+        assert np.array_equal(r_stacked.f32(u_name), out_t[LM + "layers.0.mlp.experts.gate_up_proj"][e, len(r_stacked.f32(g_name)):].float().numpy())
+        assert np.array_equal(r_stacked.f32(d_name), out_t[LM + "layers.0.mlp.experts.down_proj"][e].float().numpy())
+
+    # Capture + quantize_inline must succeed on the stacked BF16 layout with < 8 GiB RAM.
+    corpus = cc.build_corpus(tokenizer=cc.ByteTokenizer(eos_id=500), seq_len=32, max_tokens=64, seed=2)
+    cap = ch.HessianCapture(stacked_dir, corpus.tokens.astype(np.int32), tmp_path / "sc", tmp_path / "out",
+                            quantize_inline=True, shards_dir=tmp_path / "sh", expert_group=4, ram_gib=8.0,
+                            corpus_sha256=corpus.sha256())
+    try:
+        stats = cap.run()
+    finally:
+        cap.close(remove_scratch=True)
+    assert stats["peak_rss_gib"] < 8.0
+    out_bundle = tmp_path / "stacked.dynamo"
+    hdr, _ = pd.pack_dynamoq(stacked_dir, out_bundle, shards_dir=tmp_path / "sh", checksums=False, fingerprint=False)
+    assert hdr.weight_tier == 2 and hdr.num_tensors > 20

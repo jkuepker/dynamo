@@ -219,7 +219,7 @@ class StreamingWeights:
         self.ck = pq.scan_checkpoint(model_dir)
         self.reader = pd.SourceReader(self.ck, allow_fp8_source=allow_fp8_source)
         self.config = self.ck.config
-        self.t = self.ck.tensors
+        self.t = self.reader.t
         assert self.t is not None
         self._f32: dict[str, np.ndarray] = {}
         self._u16: dict[str, np.ndarray] = {}
