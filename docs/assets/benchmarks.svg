@@ -12,32 +12,32 @@
   <!-- Header -->
   <text x="40" y="54" class="sans" font-size="28" font-weight="700" fill="#E6EDF3" letter-spacing="-0.5">dynamo</text>
   <rect x="154" y="32" width="186" height="24" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
-  <text x="247" y="48" class="mono" font-size="11" fill="#8B949E" text-anchor="middle">qwen4-v0.4.0 · v2.0.0-m1</text>
+  <text x="247" y="48" class="mono" font-size="11" fill="#8B949E" text-anchor="middle">qwen4-v0.5.0 · v2.0.0-m1</text>
 
   <text x="40" y="76" class="sans" font-size="13" fill="#8B949E">Apple M5 Max (40-Core Metal 4 NAX · 128 GB Unified Memory) · Pure C++20 / Objective-C++20 + Metal 4.0</text>
 
   <rect x="814" y="32" width="346" height="26" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
   <circle cx="830" cy="45" r="3.5" fill="#3FB950"/>
-  <text x="842" y="49" class="mono" font-size="11" fill="#E6EDF3">0 Warnings · 0-Bit T=0 Parity · 1.56–1.62 GHz</text>
+  <text x="842" y="49" class="mono" font-size="11" fill="#E6EDF3">0 Warnings · 0-Bit T=0 Parity · 1.54–1.62 GHz</text>
 
   <!-- KPI Row -->
   <!-- KPI 1 -->
   <rect x="40" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
   <text x="58" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 4K PREFILL</text>
   <text x="58" y="154" class="sans" font-size="25" font-weight="700" fill="#58A6FF">3,822 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
-  <text x="58" y="175" class="mono" font-size="10.5" fill="#8B949E">3,632 mtp · 5,920 marg · 27.1x M2</text>
+  <text x="58" y="175" class="mono" font-size="10.5" fill="#8B949E">3,632 mtp · 5,920 marg · 2,310 FITQ</text>
 
   <!-- KPI 2 -->
   <rect x="324" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
-  <text x="342" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 DECODE (MTP)</text>
-  <text x="342" y="154" class="sans" font-size="25" font-weight="700" fill="#3FB950">77.9 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
-  <text x="342" y="175" class="mono" font-size="10.5" fill="#8B949E">79.2 GSM8K (96%) · 118.2 peak</text>
+  <text x="342" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 GSM8K (DFLASH2)</text>
+  <text x="342" y="154" class="sans" font-size="25" font-weight="700" fill="#3FB950">86.7 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
+  <text x="342" y="175" class="mono" font-size="10.5" fill="#8B949E">96% FITQ-5b (21.8G) · 79.2 MTP</text>
 
   <!-- KPI 3 -->
   <rect x="608" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
   <text x="626" y="124" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.6">QWEN4 16-STREAM</text>
   <text x="626" y="154" class="sans" font-size="25" font-weight="700" fill="#3FB950">154.3 <tspan font-size="13" font-weight="500" fill="#8B949E">tok/s</tspan></text>
-  <text x="626" y="175" class="mono" font-size="10.5" fill="#8B949E">140.1 mtp · 115.5 c=4 · 12.0x M2</text>
+  <text x="626" y="175" class="mono" font-size="10.5" fill="#8B949E">140.1 mtp · 121.7 df2 · 113.3 FITQ</text>
 
   <!-- KPI 4 -->
   <rect x="892" y="100" width="268" height="88" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
@@ -45,10 +45,10 @@
   <text x="910" y="153" class="sans" font-size="22" font-weight="700" fill="#E6EDF3">4,674 <tspan font-size="12" font-weight="500" fill="#8B949E">pf ·</tspan> 170.6 <tspan font-size="12" font-weight="500" fill="#8B949E">dec</tspan></text>
   <text x="910" y="175" class="mono" font-size="10.5" fill="#8B949E">turbo-v5 · 357.5 c=16 agg</text>
 
-  <!-- Left Card: Qwen4-35B-A3B-FP8 -->
+  <!-- Left Card: Qwen4-35B-A3B -->
   <rect x="40" y="206" width="552" height="424" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
-  <text x="62" y="234" class="sans" font-size="15.5" font-weight="600" fill="#E6EDF3">Qwen/Qwen4-35B-A3B-FP8</text>
-  <text x="62" y="253" class="mono" font-size="11" fill="#8B949E">qwen4-v0.4.0 · 36.1 GiB wired + 19.1 GiB unwired PLE</text>
+  <text x="62" y="234" class="sans" font-size="15.5" font-weight="600" fill="#E6EDF3">Qwen/Qwen4-35B-A3B</text>
+  <text x="62" y="253" class="mono" font-size="11" fill="#8B949E">qwen4-v0.5.0 · FP8 (36.1G) &amp; FITQ-5b+DF2 (21.8G, -40%)</text>
 
   <!-- Legend Left -->
   <circle cx="448" cy="230" r="4" fill="#58A6FF"/>
@@ -59,62 +59,62 @@
   <!-- Left Section 1: Prefill (max 4000 -> 258px) -->
   <text x="62" y="280" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">PREFILL (tok/s)</text>
 
-  <text x="62" y="303" class="sans" font-size="12" fill="#C9D1D9">1K (mtp)</text>
+  <text x="62" y="303" class="sans" font-size="12" fill="#C9D1D9">4K FP8 (off)</text>
   <rect x="196" y="293" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="293" width="197" height="10" rx="5" fill="#58A6FF"/>
-  <text x="468" y="303" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,056 tok/s</text>
+  <rect x="196" y="293" width="247" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="303" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,822 tok/s</text>
 
-  <text x="62" y="331" class="sans" font-size="12" fill="#C9D1D9">4K (mtp)</text>
+  <text x="62" y="331" class="sans" font-size="12" fill="#C9D1D9">4K FP8 (mtp)</text>
   <rect x="196" y="321" width="258" height="10" rx="5" fill="#21262D"/>
   <rect x="196" y="321" width="234" height="10" rx="5" fill="#58A6FF"/>
   <text x="468" y="331" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,632 tok/s</text>
 
-  <text x="62" y="359" class="sans" font-size="12" fill="#C9D1D9">4K (spec off)</text>
+  <text x="62" y="359" class="sans" font-size="12" fill="#C9D1D9">32K FP8 (mtp)</text>
   <rect x="196" y="349" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="349" width="247" height="10" rx="5" fill="#58A6FF"/>
-  <text x="468" y="359" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,822 tok/s</text>
+  <rect x="196" y="349" width="191" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="359" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">2,962 tok/s</text>
 
-  <text x="62" y="387" class="sans" font-size="12" fill="#C9D1D9">16K (mtp)</text>
+  <text x="62" y="387" class="sans" font-size="12" fill="#C9D1D9">4K FP8+DF2</text>
   <rect x="196" y="377" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="377" width="206" height="10" rx="5" fill="#58A6FF"/>
-  <text x="468" y="387" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">3,187 tok/s</text>
+  <rect x="196" y="377" width="168" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="387" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">2,607 tok/s</text>
 
-  <text x="62" y="415" class="sans" font-size="12" fill="#C9D1D9">32K (mtp)</text>
+  <text x="62" y="415" class="sans" font-size="12" fill="#C9D1D9">4K FITQ-5b (off)</text>
   <rect x="196" y="405" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="405" width="191" height="10" rx="5" fill="#58A6FF"/>
-  <text x="468" y="415" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">2,962 tok/s</text>
+  <rect x="196" y="405" width="149" height="10" rx="5" fill="#58A6FF"/>
+  <text x="468" y="415" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">2,310 tok/s</text>
 
   <line x1="62" y1="435" x2="570" y2="435" stroke="#21262D" stroke-width="1"/>
 
   <!-- Left Section 2: Decode (max 160 -> 258px) -->
   <text x="62" y="458" class="mono" font-size="10.5" fill="#8B949E" letter-spacing="0.8">DECODE (tok/s)</text>
 
-  <text x="62" y="481" class="sans" font-size="12" fill="#C9D1D9">1K (mtp)</text>
+  <text x="62" y="481" class="sans" font-size="12" fill="#C9D1D9">GSM8K FITQ+DF2</text>
   <rect x="196" y="471" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="471" width="126" height="10" rx="5" fill="#3FB950"/>
-  <text x="468" y="481" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">77.9 tok/s</text>
+  <rect x="196" y="471" width="140" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="481" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">86.7 tok/s</text>
 
-  <text x="62" y="509" class="sans" font-size="12" fill="#C9D1D9">32K (mtp)</text>
+  <text x="62" y="509" class="sans" font-size="12" fill="#C9D1D9">1K FP8 (mtp)</text>
   <rect x="196" y="499" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="499" width="118" height="10" rx="5" fill="#3FB950"/>
-  <text x="468" y="509" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">72.9 tok/s</text>
+  <rect x="196" y="499" width="126" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="509" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">77.9 tok/s</text>
 
-  <text x="62" y="537" class="sans" font-size="12" fill="#C9D1D9">GSM8K-25 (96%)</text>
+  <text x="62" y="537" class="sans" font-size="12" fill="#C9D1D9">1K FITQ+DF2</text>
   <rect x="196" y="527" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="527" width="128" height="10" rx="5" fill="#3FB950"/>
-  <text x="468" y="537" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">79.2 tok/s</text>
+  <rect x="196" y="527" width="105" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="537" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">65.2 tok/s</text>
 
-  <text x="62" y="565" class="sans" font-size="12" fill="#C9D1D9">4-Stream Agg (off)</text>
+  <text x="62" y="565" class="sans" font-size="12" fill="#C9D1D9">16-Stream FITQ (off)</text>
   <rect x="196" y="555" width="258" height="10" rx="5" fill="#21262D"/>
-  <rect x="196" y="555" width="186" height="10" rx="5" fill="#3FB950"/>
-  <text x="468" y="565" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">115.5 tok/s</text>
+  <rect x="196" y="555" width="183" height="10" rx="5" fill="#3FB950"/>
+  <text x="468" y="565" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">113.3 tok/s</text>
 
-  <text x="62" y="593" class="sans" font-size="12" fill="#C9D1D9">16-Stream Agg (off)</text>
+  <text x="62" y="593" class="sans" font-size="12" fill="#C9D1D9">16-Stream FP8 (off)</text>
   <rect x="196" y="583" width="258" height="10" rx="5" fill="#21262D"/>
   <rect x="196" y="583" width="249" height="10" rx="5" fill="#3FB950"/>
   <text x="468" y="593" class="mono" font-size="11.5" font-weight="600" fill="#E6EDF3">154.3 tok/s</text>
 
-  <text x="62" y="616" class="mono" font-size="10.5" fill="#8B949E">MTP batch: 112.0 c=4 / 140.1 c=16 · Peak 118.2 · 1M NIAH: 681 tok/s PASS</text>
+  <text x="62" y="616" class="mono" font-size="10.5" fill="#8B949E">GSM8K 96% · Peaks: 126.5 FITQ+DF2 / 131.0 FP8+DF2 · 1M NIAH 681 tok/s</text>
 
   <!-- Right Card: Inkling-2-Mini -->
   <rect x="608" y="206" width="552" height="424" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
@@ -181,5 +181,5 @@
 
   <!-- Footer -->
   <text x="40" y="656" class="mono" font-size="11" fill="#8B949E">Zero Python · Zero MLX · MTL4CommandQueue + NAX · Demand-Paged 1M KV &amp; 19.1 GiB PLE</text>
-  <text x="1160" y="656" class="mono" font-size="11" fill="#8B949E" text-anchor="end">Verified via localeval + macmon (1.56–1.62 GHz) · Apple M5 Max</text>
+  <text x="1160" y="656" class="mono" font-size="11" fill="#8B949E" text-anchor="end">Verified via localeval + macmon (1.54–1.62 GHz) · Apple M5 Max</text>
 </svg>
