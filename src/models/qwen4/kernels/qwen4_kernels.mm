@@ -2472,6 +2472,36 @@ void pack_16_bytes(const std::array<ByteT, kMaxTreeRows>& src, qw4_u32 (&dst)[4]
     }
 }
 
+Status build_tree_routing(const std::array<int8_t, kMaxTreeRows>& parent, uint32_t rows, Qw4TreeRouting* out) {
+    QW4_REQUIRE(rows > 0 && rows <= kMaxTreeRows, "tree_routing: rows must be 1..16");
+    QW4_REQUIRE(parent[0] == -1, "tree_routing: root parent[0] must be -1");
+    std::array<uint8_t, kMaxTreeRows> depth{};
+    std::array<uint32_t, kMaxTreeRows> dp{};
+    std::memset(out, 0, sizeof(*out));
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint8_t rev[kMaxTreeRows] = {};
+        uint32_t dlen = 0;
+        int cur = int(r);
+        while (cur >= 0) {
+            QW4_REQUIRE(dlen < kMaxTreeRows, "tree_routing: cycle in parent[]");
+            rev[dlen++] = uint8_t(cur);
+            const int p = parent[cur];
+            QW4_REQUIRE(p < cur, "tree_routing: parent must be < child (DFS preorder)");
+            cur = p;
+        }
+        depth[r] = static_cast<uint8_t>(dlen - 1u);
+        for (uint32_t j = 0; j < dlen; ++j) {
+            const uint8_t node = rev[dlen - 1u - j];
+            out->path_packed[(r << 2u) + (j >> 2u)] |= uint32_t(node) << ((j & 3u) * 8u);
+        }
+    }
+    for (uint32_t i = 0; i < kMaxTreeRows; ++i) {
+        dp[i >> 2u] |= uint32_t(depth[i]) << ((i & 3u) * 8u);
+    }
+    std::memcpy(out->depth_packed, dp.data(), sizeof(out->depth_packed));
+    return Status::Ok();
+}
+
 } // namespace
 
 Status Qwen4Kernels::init_tree16(MetalDevice& dev) {
@@ -2603,6 +2633,172 @@ Status Qwen4Kernels::ple_conv_tree(MetalCommandStream& s, const PleConvTreeArgs&
     const std::array<BufferView, 6> bufs = {a.gn, a.ring_in, a.w, a.g, a.x,
                                             a.write_ple ? a.ple_out : BufferView{}};
     encode(s, tree16_pipes_[4], ceil_div(C, 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::qsa_compress_tree(MetalCommandStream& s, const QsaCompressTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "qsa_compress_tree: kernels not initialised (call init_tree16)");
+    const uint32_t ks = or_default(a.k_stride, QW4_QSA_DIM);
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && ks >= QW4_QSA_DIM, "qsa_compress_tree: bad shape");
+    QW4_REQUIRE(has(a.k_rows, span(a.rows, ks, QW4_QSA_DIM, 2)) &&
+                    has(a.tail, QW4_QSA_RATIO * QW4_QSA_DIM * 2u) &&
+                    has(a.w, QW4_QSA_DIM * 2u) && has(a.inv_freq, QW4_ROT_PAIRS * 4u) &&
+                    has(a.virt_pool, uint64_t(a.rows) * 4u * QW4_QSA_DIM * 2u),
+                "qsa_compress_tree: view too small");
+    Qw4QsaCompressTreeParams p{};
+    p.rows = a.rows; p.pos0 = a.pos0; p.k_stride = ks; p.eps = a.eps;
+    QW4_TRY(build_tree_routing(a.parent, a.rows, &p.rt));
+    const std::array<BufferView, 5> bufs = {a.k_rows, a.tail, a.w, a.inv_freq, a.virt_pool};
+    encode(s, tree16_pipes_[5], 4u, a.rows, 1u, QW4_QSA_DIM, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::qsa_score_tree(MetalCommandStream& s, const QsaScoreTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "qsa_score_tree: kernels not initialised (call init_tree16)");
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && a.n_heads > 0, "qsa_score_tree: bad shape");
+    const uint32_t qhs = or_default(a.q_head_stride, QW4_QSA_DIM);
+    const uint32_t qrs = or_default(a.q_row_stride, a.n_heads * qhs);
+    const uint32_t cg_base = a.pos0 / QW4_QSA_RATIO;
+    uint32_t max_depth = 0;
+    for (uint32_t r = 0; r < a.rows; ++r) {
+        int cur = int(r);
+        uint32_t d = 0;
+        while (cur > 0) {
+            cur = a.parent[cur];
+            ++d;
+        }
+        max_depth = std::max(max_depth, d);
+    }
+    const uint32_t ng = (a.pos0 + max_depth + 1u) / QW4_QSA_RATIO;
+    if (ng == 0u) return Status::Ok();
+    const uint32_t ss = or_default(a.score_stride, ng);
+    QW4_REQUIRE(has(a.q, span(a.rows, qrs, 0, 2) + span(a.n_heads, qhs, QW4_QSA_DIM, 2)) &&
+                    has(a.virt_pool, uint64_t(a.rows) * 4u * QW4_QSA_DIM * 2u) &&
+                    has(a.scores, uint64_t(a.rows) * ss * 4u),
+                "qsa_score_tree: view too small");
+    QW4_REQUIRE(cg_base == 0u || has(a.pool, uint64_t(cg_base) * QW4_QSA_DIM * 2u),
+                "qsa_score_tree: pool view too small");
+    Qw4QsaScoreTreeParams p{};
+    p.rows = a.rows; p.pos0 = a.pos0; p.n_groups = ng; p.n_heads = a.n_heads;
+    p.q_row_stride = qrs; p.q_head_stride = qhs; p.score_stride = ss;
+    QW4_TRY(build_tree_routing(a.parent, a.rows, &p.rt));
+    const std::array<BufferView, 4> bufs = {a.q, a.pool, a.virt_pool, a.scores};
+    encode(s, tree16_pipes_[6], ceil_div(ng, 256u), a.rows, 1u, 256u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::attn_decode_tree(MetalCommandStream& s, const AttnDecodeTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "attn_decode_tree: kernels not initialised (call init_tree16)");
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && a.heads > 0 && a.hk > 0 && (a.heads % a.hk) == 0,
+                "attn_decode_tree: bad head geometry");
+    QW4_REQUIRE(a.head_dim >= 32u && a.head_dim <= QW4_ATTN_MAX_HEAD_DIM && (a.head_dim % 32u) == 0 &&
+                    a.page_tokens > 0,
+                "attn_decode_tree: bad head_dim / page_tokens");
+    const uint32_t qhs = or_default(a.q_head_stride, a.head_dim);
+    const uint32_t ghs = or_default(a.g_head_stride, a.head_dim);
+    const uint32_t ohs = or_default(a.o_head_stride, a.head_dim);
+    const uint32_t qrs = or_default(a.q_row_stride, a.heads * qhs);
+    const uint32_t grs = or_default(a.g_row_stride, a.heads * ghs);
+    const uint32_t ors = or_default(a.o_row_stride, a.heads * ohs);
+    QW4_REQUIRE(has(a.q, span(a.rows, qrs, 0, 2) + span(a.heads, qhs, a.head_dim, 2)) &&
+                    has(a.gate, span(a.rows, grs, 0, 2) + span(a.heads, ghs, a.head_dim, 2)) &&
+                    has(a.out, span(a.rows, ors, 0, 2) + span(a.heads, ohs, a.head_dim, 2)) &&
+                    has(a.tree_k, uint64_t(a.rows) * a.hk * a.head_dim * 2u) &&
+                    has(a.tree_v, uint64_t(a.rows) * a.hk * a.head_dim * 2u) &&
+                    a.k_pool.valid() && a.v_pool.valid(),
+                "attn_decode_tree: view too small");
+    const float sc = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(static_cast<float>(a.head_dim));
+    Qw4TreeRouting rt{};
+    QW4_TRY(build_tree_routing(a.parent, a.rows, &rt));
+
+    const bool use_split = opts_.split_kv && a.rows <= kAttnPartRows && a.heads <= kAttnPartHeads &&
+                           (a.head_dim % 8u) == 0 && (qhs % 8u) == 0 && (qrs % 8u) == 0 &&
+                           a16(a.q) && a16(a.k_pool) && a16(a.v_pool) &&
+                           a16(a.tree_k) && a16(a.tree_v) && a.slots.valid() &&
+                           has(a.slots, uint64_t(a.rows) * sizeof(Qw4AttnSlot));
+    if (use_split) {
+        Qw4AttnSplitTreeParams p{};
+        p.base.rows = a.rows; p.base.pos0 = a.pos0; p.base.heads = a.heads; p.base.hk = a.hk;
+        p.base.head_dim = a.head_dim; p.base.page_tokens = a.page_tokens;
+        p.base.q_row_stride = qrs; p.base.q_head_stride = qhs;
+        p.base.g_row_stride = grs; p.base.g_head_stride = ghs;
+        p.base.o_row_stride = ors; p.base.o_head_stride = ohs;
+        p.base.sparse = 0u; p.base.sel_stride = a.sel_stride; p.base.scale = sc;
+        p.base.batched = 1u; p.base.max_splits = kAttnMaxSplits; p.base.min_chunk = kAttnMinChunk;
+        p.rt = rt;
+
+        const MetalBuffer& pb = attn_part_[attn_ring_];
+        attn_ring_ ^= 1u;
+        const BufferView po = pb.view(0, kAttnPartOBytes);
+        const BufferView pml = pb.view(kAttnPartOBytes, kAttnPartBytes - kAttnPartOBytes);
+        const std::array<BufferView, 8> sb = {a.q, a.k_pool, a.v_pool, a.tree_k, a.tree_v, a.slots, po, pml};
+        encode(s, tree16_pipes_[7], a.hk, kAttnMaxSplits, a.rows, 256u, sb, p);
+        barrier(s);
+        const std::array<BufferView, 6> mb = {a.gate, a.sel_count, a.slots, po, pml, a.out};
+        encode(s, pipeline(Kernel::AttnMerge), a.heads, a.rows, 1u, 256u, mb, p.base);
+        return Status::Ok();
+    }
+
+    const uint32_t last_page = a.pos0 > 0 ? (a.pos0 - 1u) / a.page_tokens : 0u;
+    QW4_REQUIRE(has(a.page_table, uint64_t(last_page + 1u) * 4u), "attn_decode_tree: page_table too small");
+    Qw4AttnDecodeTreeParams p{};
+    p.base.rows = a.rows; p.base.pos0 = a.pos0; p.base.heads = a.heads; p.base.hk = a.hk;
+    p.base.head_dim = a.head_dim; p.base.page_tokens = a.page_tokens;
+    p.base.q_row_stride = qrs; p.base.q_head_stride = qhs;
+    p.base.g_row_stride = grs; p.base.g_head_stride = ghs;
+    p.base.o_row_stride = ors; p.base.o_head_stride = ohs;
+    p.base.sparse = 0u; p.base.sel_stride = a.sel_stride; p.base.scale = sc;
+    p.budget_groups = a.budget_groups;
+    p.rt = rt;
+    const std::array<BufferView, 10> bufs = {a.q, a.gate, a.k_pool, a.v_pool, a.page_table,
+                                             a.sel, a.sel_count, a.tree_k, a.tree_v, a.out};
+    encode(s, tree16_pipes_[8], a.heads, a.rows, 1u, 256u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::kv_append_tree(MetalCommandStream& s, const KvAppendTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "kv_append_tree: kernels not initialised (call init_tree16)");
+    QW4_REQUIRE(a.accepted > 0 && a.accepted <= kMaxTreeRows && a.hk > 0 && a.head_dim > 0 && a.page_tokens > 0,
+                "kv_append_tree: bad shape");
+    const uint32_t width = a.hk * a.head_dim;
+    const uint32_t krs = or_default(a.k_row_stride, width), vrs = or_default(a.v_row_stride, width);
+    uint8_t max_node = 0;
+    for (uint32_t i = 0; i < a.accepted; ++i) {
+        QW4_REQUIRE(a.chain[i] < kMaxTreeRows, "kv_append_tree: chain node >= 16");
+        max_node = std::max(max_node, a.chain[i]);
+    }
+    const uint32_t last_page = (a.pos0 + a.accepted - 1u) / a.page_tokens;
+    QW4_REQUIRE(has(a.tree_k, span(max_node + 1u, krs, width, 2)) &&
+                    has(a.tree_v, span(max_node + 1u, vrs, width, 2)) &&
+                    has(a.page_table, uint64_t(last_page + 1u) * 4u) &&
+                    a.k_pool.valid() && a.v_pool.valid(),
+                "kv_append_tree: view too small");
+    Qw4KvAppendTreeParams p{};
+    p.accepted = a.accepted; p.pos0 = a.pos0; p.hk = a.hk; p.head_dim = a.head_dim;
+    p.page_tokens = a.page_tokens; p.k_row_stride = krs; p.v_row_stride = vrs;
+    pack_16_bytes(a.chain, p.chain_packed);
+    const std::array<BufferView, 5> bufs = {a.tree_k, a.tree_v, a.page_table, a.k_pool, a.v_pool};
+    encode(s, tree16_pipes_[9], ceil_div(width, 256u), a.accepted, 1u, 256u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gather_rows_bf16(MetalCommandStream& s, const GatherRowsArgs& a) const {
+    QW4_REQUIRE(tree16_ready_, "gather_rows_bf16: kernels not initialised (call init_tree16)");
+    QW4_REQUIRE(a.accepted > 0 && a.accepted <= kMaxTreeRows && a.cols > 0, "gather_rows_bf16: bad shape");
+    const uint32_t ss = or_default(a.src_stride, a.cols), ds = or_default(a.dst_stride, a.cols);
+    uint8_t max_node = 0;
+    for (uint32_t i = 0; i < a.accepted; ++i) {
+        QW4_REQUIRE(a.chain[i] < kMaxTreeRows, "gather_rows_bf16: chain node >= 16");
+        max_node = std::max(max_node, a.chain[i]);
+    }
+    QW4_REQUIRE(!overlaps(a.src, a.dst), "gather_rows_bf16: dst must not alias src");
+    QW4_REQUIRE(has(a.src, span(max_node + 1u, ss, a.cols, 2)) && has(a.dst, span(a.accepted, ds, a.cols, 2)),
+                "gather_rows_bf16: view too small");
+    Qw4GatherRowsParams p{};
+    p.accepted = a.accepted; p.cols = a.cols; p.src_stride = ss; p.dst_stride = ds;
+    pack_16_bytes(a.chain, p.chain_packed);
+    const std::array<BufferView, 2> bufs = {a.src, a.dst};
+    encode(s, tree16_pipes_[10], ceil_div(a.cols, 256u), a.accepted, 1u, 256u, bufs, p);
     return Status::Ok();
 }
 

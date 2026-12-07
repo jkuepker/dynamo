@@ -809,6 +809,68 @@ struct Qw4PleConvTreeParams {
     qw4_u32 parent_packed[4];
 };
 
+// Shared tree routing table (272 B) for R <= 16 branched tree verify kernels:
+//   depth_packed[4]   = 16 uint8_t depths (depth[0] == 0)
+//   path_packed[64]   = 16 * 16 uint8_t node indices (path[r][d] = node at depth d on root -> r)
+struct Qw4TreeRouting {
+    qw4_u32 depth_packed[4];
+    qw4_u32 path_packed[64];
+};
+
+struct Qw4QsaCompressTreeParams {
+    qw4_u32        rows;
+    qw4_u32        pos0;
+    qw4_u32        k_stride;
+    float          eps;
+    Qw4TreeRouting rt;
+};
+
+struct Qw4QsaScoreTreeParams {
+    qw4_u32        rows;
+    qw4_u32        pos0;
+    qw4_u32        n_groups;
+    qw4_u32        n_heads;
+    qw4_u32        q_row_stride;
+    qw4_u32        q_head_stride;
+    qw4_u32        score_stride;
+    qw4_u32        _pad0;
+    Qw4TreeRouting rt;
+};
+
+struct Qw4AttnSplitTreeParams {
+    Qw4AttnSplitParams base;
+    Qw4TreeRouting     rt;
+};
+
+struct Qw4AttnDecodeTreeParams {
+    Qw4AttnParams  base;
+    qw4_u32        budget_groups;
+    qw4_u32        _pad0;
+    qw4_u32        _pad1;
+    qw4_u32        _pad2;
+    Qw4TreeRouting rt;
+};
+
+struct Qw4KvAppendTreeParams {
+    qw4_u32 accepted;
+    qw4_u32 pos0;
+    qw4_u32 hk;
+    qw4_u32 head_dim;
+    qw4_u32 page_tokens;
+    qw4_u32 k_row_stride;
+    qw4_u32 v_row_stride;
+    qw4_u32 _pad0;
+    qw4_u32 chain_packed[4];
+};
+
+struct Qw4GatherRowsParams {
+    qw4_u32 accepted;
+    qw4_u32 cols;
+    qw4_u32 src_stride;
+    qw4_u32 dst_stride;
+    qw4_u32 chain_packed[4];
+};
+
 // PLE hash constants (device buffer, not inline params): multipliers, per-head primes and offsets.
 struct Qw4PleHashConsts {
     qw4_u64 mult[4];        // [0..2] used
@@ -874,6 +936,13 @@ static_assert(sizeof(Qw4GdnTreeParams) == 48, "Qw4GdnTreeParams layout");
 static_assert(sizeof(Qw4GdnReplayTreeParams) == 32, "Qw4GdnReplayTreeParams layout");
 static_assert(sizeof(Qw4RingCommitTreeParams) == 48, "Qw4RingCommitTreeParams layout");
 static_assert(sizeof(Qw4PleConvTreeParams) == 48, "Qw4PleConvTreeParams layout");
+static_assert(sizeof(Qw4TreeRouting) == 272, "Qw4TreeRouting layout");
+static_assert(sizeof(Qw4QsaCompressTreeParams) == 288, "Qw4QsaCompressTreeParams layout");
+static_assert(sizeof(Qw4QsaScoreTreeParams) == 304, "Qw4QsaScoreTreeParams layout");
+static_assert(sizeof(Qw4AttnSplitTreeParams) == 352, "Qw4AttnSplitTreeParams layout");
+static_assert(sizeof(Qw4AttnDecodeTreeParams) == 352, "Qw4AttnDecodeTreeParams layout");
+static_assert(sizeof(Qw4KvAppendTreeParams) == 48, "Qw4KvAppendTreeParams layout");
+static_assert(sizeof(Qw4GatherRowsParams) == 32, "Qw4GatherRowsParams layout");
 #ifndef __METAL_VERSION__
 static_assert(offsetof(Qw4QsaBatchSlot, pool) == 16 && offsetof(Qw4QsaBatchSlot, pos0) == 24 &&
                   offsetof(Qw4QsaBatchSlot, rows) == 28 && offsetof(Qw4QsaBatchSlot, pos_offset) == 32,

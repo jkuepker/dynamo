@@ -136,6 +136,7 @@ struct Fwd {
     BufferView       positions;        // I32 [3, RX] RoPE positions of row 0..
     bool             taps = false;     // P6: capture the drafter AttnNext taps of every row into sc.taps
     bool             capture_pre_mixer = false; // Phase D: also capture X_39 pre-mixer streams into sc.taps
+    const TreePlan*  tree = nullptr;   // Phase D Stage D-3: branched/tree verify routing (null = linear)
 };
 
 // Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k). NaN logits are
@@ -292,6 +293,7 @@ Hash256 compute_build_fp(const BuildFpInputs& in) {
     }
     if (in.p6_nd16) salt(kSaltP6dNaxDraft16);
     if (in.p6_no_tree16) salt(kSaltP6dNoTree16);
+    if (in.p6_no_tree_branch) salt(kSaltP6dNoTreeBranch);
     return h.finalize();
 }
 
@@ -471,6 +473,8 @@ struct Qwen4Engine::Impl {
         MetalBuffer fq_moe_dec_ws;      // P6b fast MoE decode workspace (plan + h_rot + split-K part_gu)
         MetalBuffer taps, df_ids;       // P6 DFlash2: AttnNext taps [RX, taps * D] + block ids [8] (drafter only)
         MetalBuffer df_t16_bval, df_t16_bid, df_t16_val, df_t16_id; // P6b DFlash2 GPU top-16 scratch + outputs
+        // Phase D Stage D-3 branched tree verify scratch + compacted commit buffers
+        MetalBuffer tree_k, tree_v, tree_virt_qsa, tree_attn_slots, tree_taps_tmp;
         // P6 Phase C DynamoQ: x~ rotation cache slots (FP32 / BF16 [RX, Kmax]), split-K partial ring, DqKernels::linear
         // workspace (no-shared-rot / A8 routes), routed-MoE plan + h~ [128, I], rotated Q4-head rows [16, D] BF16.
         MetalBuffer dq_xf[2], dq_xb[2], dq_part[2], dq_lin_ws, dq_moe_plan, dq_moe_ht, dq_head_x;
@@ -601,6 +605,8 @@ struct Qwen4Engine::Impl {
     bool     p6_tap_fuse   = true;   // !DYNAMO_NO_P6B_TAP_FUSE: AttnNext tap store fused into hc_read
     bool     no_p6b_df_opt = false;  // DYNAMO_NO_P6B_DF_OPT: legacy DFlash2 full lm_head + CPU top-16 + cum_cut 0
     bool     no_p6d_tree16 = false;  // DYNAMO_NO_P6D_TREE16: force NAX-Draft-16 R <= 8 verify rollback
+    bool     no_p6d_tree_branch = false; // DYNAMO_NO_P6D_TREE_BRANCH: force linear R=16 (no branching)
+    float    p6d_branch_thresh = 0.15f;  // DYNAMO_P6D_BRANCH_THRESH: secondary child probability threshold
     float    p6_df_cum_cut = 0.20f;  // DYNAMO_P6_DF_CUM_CUT: draft cumulative confidence cutoff (0 = off)
     SpecMode p6_mode       = SpecMode::Off; // effective spec mode (resolve_spec_mode)
     Qwen4Engine::P6Counters p6c{};          // state_mu
@@ -609,7 +615,8 @@ struct Qwen4Engine::Impl {
     }
     bool p6_has_nd16() const noexcept { return p6_mode == SpecMode::NaxDraft16; }
     bool p6_has_suffix() const noexcept {
-        return p6_mode == SpecMode::SuffixOnly || p6_mode == SpecMode::SuffixDFlash2 || p6_mode == SpecMode::SuffixMtp;
+        return p6_mode == SpecMode::SuffixOnly || p6_mode == SpecMode::SuffixDFlash2 ||
+               p6_mode == SpecMode::SuffixMtp || p6_mode == SpecMode::NaxDraft16;
     }
     bool p6_spec_active() const noexcept { return p6_has_dflash2() || p6_has_suffix() || p6_has_nd16(); }
 
@@ -819,6 +826,7 @@ struct Qwen4Engine::Impl {
         b->tap_fuse = p6_tap_fuse;
         b->p6_nd16 = p6_has_nd16();
         b->p6_no_tree16 = no_p6d_tree16;
+        b->p6_no_tree_branch = no_p6d_tree_branch;
         p6_fill_drafter_fp(b);
     }
 
@@ -1158,6 +1166,16 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_rt(t16_r * t16_b * 16u * 4u, &sc.df_t16_bid));
                 Q4_TRY(alloc_rt(t16_r * 16u * 4u, &sc.df_t16_val));
                 Q4_TRY(alloc_rt(t16_r * 16u * 4u, &sc.df_t16_id));
+            }
+            if (p6_has_nd16() && !no_p6d_tree16) {
+                if (mc.num_full() > 0) {
+                    const uint64_t frows = uint64_t(mc.num_full()) * kMaxTreeRows;
+                    Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_k));
+                    Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_v));
+                    Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * 4u * QW4_QSA_DIM * 2u, &sc.tree_virt_qsa));
+                    Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * sizeof(Qw4AttnSlot), &sc.tree_attn_slots));
+                }
+                Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * effective_tap_stride() * 2u, &sc.tree_taps_tmp));
             }
         }
         if (mtp_active) {
@@ -1927,6 +1945,13 @@ struct Qwen4Engine::Impl {
                 ca.rows = 1; ca.channels = W;
                 Q4_TRY(k.ple_conv(*stream, ca));
             }
+        } else if (f.tree != nullptr && (f.tree->is_tree != 0 || f.rows > QW4_MAX_ROWS)) {
+            std::array<int8_t, kMaxTreeRows> par{};
+            std::memcpy(par.data(), f.tree->parent, kMaxTreeRows);
+            Qwen4Kernels::PleConvTreeArgs ca{};
+            ca.gn = sc.ple_gn.view(); ca.ring_in = f.st->ple_ring[f.st->ple_cur].view(); ca.w = P.conv;
+            ca.g = sc.ple_g.view(); ca.x = sc.X.view(); ca.rows = rows; ca.channels = W; ca.parent = par;
+            Q4_TRY(k.ple_conv_tree(*stream, ca));
         } else {
             PleConvArgs ca{};
             ca.gn = sc.ple_gn.view(); ca.ring_in = f.st->ple_ring[f.st->ple_cur].view(); ca.w = P.conv;
@@ -1965,11 +1990,15 @@ struct Qwen4Engine::Impl {
                 ca.rows = 1; ca.channels = C;
                 Q4_TRY(k.gdn_conv(*stream, ca));
             }
-        } else if (f.mode == Mode::Verify && rows > QW4_MAX_ROWS) {
-            // Phase D (9..16 verify rows): linear DFS parent chain {-1, 0, 1, ..., rows - 2} via tree kernels.
+        } else if (f.mode == Mode::Verify && (rows > QW4_MAX_ROWS || (f.tree != nullptr && f.tree->is_tree != 0))) {
+            // Phase D (9..16 verify rows or branched <=16 tree): parent-indexed GDN conv tree kernel.
             Qwen4SlotState& st = *f.st;
             std::array<int8_t, kMaxTreeRows> par{};
-            for (uint32_t i = 0; i < kMaxTreeRows; ++i) par[i] = static_cast<int8_t>(int(i) - 1);
+            if (f.tree != nullptr) {
+                std::memcpy(par.data(), f.tree->parent, kMaxTreeRows);
+            } else {
+                for (uint32_t i = 0; i < kMaxTreeRows; ++i) par[i] = static_cast<int8_t>(int(i) - 1);
+            }
             Qwen4Kernels::GdnConvTreeArgs ca{};
             ca.mixed = sc.mixed.view(); ca.state_in = st.gdn_conv[st.conv_cur].view(L.sub * cs, cs);
             ca.w = G.conv; ca.y = sc.conv_out.view(); ca.rows = rows; ca.channels = C; ca.parent = par;
@@ -2020,14 +2049,19 @@ struct Qwen4Engine::Impl {
                         barrier();
                     }
                 }
-            } else if (f.mode == Mode::Verify && rows > QW4_MAX_ROWS) {
+            } else if (f.mode == Mode::Verify && (rows > QW4_MAX_ROWS || (f.tree != nullptr && f.tree->is_tree != 0))) {
                 std::array<int8_t, kMaxTreeRows> par{};
-                for (uint32_t i = 0; i < kMaxTreeRows; ++i) par[i] = static_cast<int8_t>(int(i) - 1);
+                if (f.tree != nullptr) {
+                    std::memcpy(par.data(), f.tree->parent, kMaxTreeRows);
+                } else {
+                    for (uint32_t i = 0; i < kMaxTreeRows; ++i) par[i] = static_cast<int8_t>(int(i) - 1);
+                }
                 Qwen4Kernels::GdnRecurrentTreeArgs ra{};
                 ra.qkv = sc.conv_out.view(); ra.beta = sc.beta.view(); ra.g = sc.g.view(); ra.state_in = S;
                 ra.out = sc.gout.view(); ra.state_out = st.gdn_state[st.gdn_cur ^ 1u].view(L.sub * ss, ss);
                 ra.tape = tape_view(st, L.sub); ra.rows = rows; ra.hv = Hv; ra.hk = Hk;
-                ra.tape_row_bytes = trb; ra.trunk_leaf = rows - 1u; ra.write_tape = true; ra.parent = par;
+                ra.tape_row_bytes = trb; ra.trunk_leaf = f.tree != nullptr ? f.tree->trunk_leaf : (rows - 1u);
+                ra.write_tape = true; ra.parent = par;
                 Q4_TRY(k.gdn_recurrent_tree(*stream, ra));
             } else {
                 GdnRecurrentArgs ra{};
@@ -2112,7 +2146,7 @@ struct Qwen4Engine::Impl {
                 qc.k_stride = qk_w;
                 Q4_TRY(k.qsa_compress(*stream, qc));
             }
-        } else {
+        } else if (f.tree == nullptr) {
             QsaCompressArgs qc{};
             qc.k_rows = sc.qk.view(koff); qc.tail = tail_view(*f.st, fl); qc.w_norm = A.idx_k_norm;
             qc.inv_freq = sc.inv_freq.view(); qc.pool = f.st->qsa_keys[fl].view(); qc.pos0 = f.pos0; qc.rows = rows;
@@ -2162,6 +2196,15 @@ struct Qwen4Engine::Impl {
                 ba.batch = rows; ba.rows = 1; ba.hk = Hk; ba.head_dim = hd; ba.page_tokens = pt;
                 Q4_TRY(k.kv_append_batch(*stream, ba));
             }
+        } else if (f.tree != nullptr) {
+            // Tree verify: stash tree keys/values & indexer keys in scratch until commit compacts the accepted chain.
+            const uint64_t layer_kv_bytes = uint64_t(kMaxTreeRows) * kvr;
+            barrier(StageBarrier::DispatchToBlit);
+            stream->copy_buffer(sc.kn.view(), sc.tree_k.view(uint64_t(fl) * layer_kv_bytes), uint64_t(rows) * kvr);
+            stream->copy_buffer(sc.v.view(), sc.tree_v.view(uint64_t(fl) * layer_kv_bytes), uint64_t(rows) * kvr);
+            stream->copy_buffer(sc.qk.view(), sc.ikeep.view(uint64_t(fl) * verify_keep_rows() * qk_row),
+                                uint64_t(rows) * qk_row);
+            barrier(StageBarrier::BlitToDispatch);
         } else {
             if (f.mode != Mode::Verify) {
                 // Verify keeps the committed tail: the accepted rows are committed from sc.ikeep afterwards.
@@ -2177,7 +2220,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(k.kv_append(*stream, ka));
         }
         barrier();
-        if (f.mode == Mode::Verify) {
+        if (f.mode == Mode::Verify && f.tree == nullptr) {
             barrier(StageBarrier::DispatchToBlit);
             stream->copy_buffer(sc.qk.view(), sc.ikeep.view(uint64_t(fl) * verify_keep_rows() * qk_row),
                                 uint64_t(rows) * qk_row);
@@ -2259,7 +2302,56 @@ struct Qwen4Engine::Impl {
                 return Status::Ok();
             };
             const uint32_t cg_last = (f.pos0 + rows) / QW4_QSA_RATIO;
-            if (cg_last <= bg) {
+            if (f.tree != nullptr) {
+                std::array<int8_t, kMaxTreeRows> par{};
+                std::memcpy(par.data(), f.tree->parent, kMaxTreeRows);
+                uint32_t max_depth = 0;
+                for (uint32_t r = 0; r < rows; ++r) max_depth = std::max(max_depth, f.tree->depth[r]);
+                if ((f.pos0 + max_depth + 1u) / QW4_QSA_RATIO > bg) {
+                    Qwen4Kernels::QsaCompressTreeArgs qct{};
+                    qct.k_rows = sc.qk.view(koff); qct.tail = tail_view(st, fl); qct.w = A.idx_k_norm;
+                    qct.inv_freq = sc.inv_freq.view(); qct.virt_pool = sc.tree_virt_qsa.view();
+                    qct.rows = rows; qct.pos0 = f.pos0; qct.k_stride = qk_w; qct.parent = par;
+                    Q4_TRY(k.qsa_compress_tree(*stream, qct));
+                    barrier();
+                    Qwen4Kernels::QsaScoreTreeArgs qst{};
+                    qst.q = sc.qi.view(); qst.pool = st.qsa_keys[fl].view();
+                    qst.virt_pool = sc.tree_virt_qsa.view(); qst.scores = sc.scores.view();
+                    qst.rows = rows; qst.pos0 = f.pos0; qst.n_heads = ih;
+                    qst.q_row_stride = ih * 128u; qst.q_head_stride = 128u; qst.score_stride = Gcap;
+                    qst.parent = par;
+                    Q4_TRY(k.qsa_score_tree(*stream, qst));
+                    barrier();
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const uint32_t tr = f.pos0 + f.tree->depth[r];
+                        if ((tr + 1u) / QW4_QSA_RATIO <= bg) continue;
+                        QsaTopkArgs tk{};
+                        tk.scores = sc.scores.view(uint64_t(r) * Gcap * 4u);
+                        tk.sel = sc.sel.view(uint64_t(r) * bg * 4u);
+                        tk.sel_count = sc.sel_count.view(uint64_t(r) * 4u);
+                        tk.rows = 1; tk.pos0 = tr; tk.budget_groups = bg; tk.sel_stride = bg;
+                        Q4_TRY(k.qsa_topk(*stream, tk));
+                        barrier();
+                    }
+                }
+                const uint64_t layer_kv_bytes = uint64_t(kMaxTreeRows) * kvr;
+                Qwen4Kernels::AttnDecodeTreeArgs ad{};
+                ad.q = sc.q.view(); ad.gate = sc.qg.view(uint64_t(hd) * 2u);
+                ad.k_pool = kv.kv_cache_k; ad.v_pool = kv.kv_cache_v;
+                ad.page_table = f.kv->full_page_table_gpu; ad.sel = sc.sel.view();
+                ad.sel_count = sc.sel_count.view();
+                ad.tree_k = sc.tree_k.view(uint64_t(fl) * layer_kv_bytes);
+                ad.tree_v = sc.tree_v.view(uint64_t(fl) * layer_kv_bytes);
+                ad.slots = sc.tree_attn_slots.view(); ad.out = sc.attn_out.view();
+                ad.rows = rows; ad.pos0 = f.pos0; ad.heads = Hq; ad.hk = Hk; ad.head_dim = hd;
+                ad.page_tokens = pt; ad.budget_groups = bg;
+                ad.q_row_stride = Hq * hd; ad.q_head_stride = hd;
+                ad.g_row_stride = 2u * Hq * hd; ad.g_head_stride = 2u * hd;
+                ad.o_row_stride = Hq * hd; ad.o_head_stride = hd; ad.sel_stride = bg;
+                ad.parent = par;
+                Q4_TRY(k.attn_decode_tree(*stream, ad));
+                barrier();
+            } else if (cg_last <= bg) {
                 // Dense regime for every row (cg(t) <= budget groups): plain causal attention.
                 aa.q = sc.q.view(); aa.gate = sc.qg.view(uint64_t(hd) * 2u); aa.out = sc.attn_out.view();
                 aa.rows = rows; aa.pos0 = f.pos0; aa.sparse = false;
@@ -2519,10 +2611,9 @@ struct Qwen4Engine::Impl {
     // CPU n-gram row ids + FP8 dequant from the UNWIRED mmap into the wired BF16 staging rows (contract §5.3-§5.4).
     // M5: precomputed BF16 LUT (== the per-element math bit for bit) and, for >= 64 rows, the rows sharded over the
     // persistent pool. DYNAMO_NO_M5_PLE_OPT=1: the M4 single-threaded per-element loop.
-    Status ple_gather_rows(const int32_t* ids, uint32_t rows, const int32_t ctx[2], uint32_t* row_ids, uint16_t* out) {
+    Status ple_dequant_slice(uint32_t rows, const uint32_t* row_ids, uint16_t* out) {
         const auto t0 = Clock::now();
         const PleWeights& P = w->ple;
-        ple_ngram_row_ids_cpu(ids, rows, ctx, mc.eos_id, P.consts, row_ids);
         bool ok = true;
         if (no_m5_ple_opt && (w->fitq || w->dynamoq)) {
             ok = ple_dequant_rows(row_ids, 0, rows, out);  // FITQ int8row / DynamoQ Row_Int4: one exact decode path
@@ -2550,6 +2641,30 @@ struct Qwen4Engine::Impl {
         add_ple_ns(t0, Clock::now());
         if (!ok) return Status::Err(ErrorCode::FormatError, "qwen4 PLE row id out of range");
         return Status::Ok();
+    }
+
+    Status ple_gather_rows(const int32_t* ids, uint32_t rows, const int32_t ctx[2], uint32_t* row_ids, uint16_t* out) {
+        const auto t0 = Clock::now();
+        ple_ngram_row_ids_cpu(ids, rows, ctx, mc.eos_id, w->ple.consts, row_ids);
+        add_ple_ns(t0, Clock::now());
+        return ple_dequant_slice(rows, row_ids, out);
+    }
+
+    Status ple_gather_rows_tree(const TreePlan& plan, const int32_t ctx[2], uint32_t* row_ids, uint16_t* out) {
+        const auto t0 = Clock::now();
+        const PleWeights& P = w->ple;
+        for (uint32_t r = 0; r < plan.R; ++r) {
+            const int32_t p1 = plan.parent[r];
+            const int32_t p2 = p1 >= 0 ? plan.parent[p1] : -1;
+            const int32_t node_ctx[2] = {
+                p2 >= 0 ? plan.token_ids[p2] : (p1 >= 0 ? ctx[1] : ctx[0]),
+                p1 >= 0 ? plan.token_ids[p1] : ctx[1],
+            };
+            ple_ngram_row_ids_cpu(&plan.token_ids[r], 1u, node_ctx, mc.eos_id, P.consts,
+                                  row_ids + size_t(r) * QW4_PLE_HEADS);
+        }
+        add_ple_ns(t0, Clock::now());
+        return ple_dequant_slice(plan.R, row_ids, out);
     }
 
     // Next PLE staging buffer index (double-buffered ring). Any user other than a prefetch consumer drops a pending
@@ -2583,6 +2698,15 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void set_positions_tree(MetalBuffer& buf, const TreePlan& plan, uint32_t pos0) {
+        auto* pos = static_cast<int32_t*>(buf.host_ptr);
+        for (uint32_t a = 0; a < 3; ++a) {
+            for (uint32_t r = 0; r < plan.R; ++r) {
+                pos[size_t(a) * RX + r] = static_cast<int32_t>(pos0 + plan.depth[r]);
+            }
+        }
+    }
+
     void record_gpu_time(Clock::time_point tg) {
         std::lock_guard<std::mutex> lk(state_mu);
         metrics.gpu_step_seconds_sum += std::chrono::duration<double>(Clock::now() - tg).count();
@@ -2608,6 +2732,12 @@ struct Qwen4Engine::Impl {
         compute_ple_ctx(st.ple_ctx, ids, rows, nc);
         st.ple_ctx[0] = nc[0];
         st.ple_ctx[1] = nc[1];
+    }
+
+    static void advance_ple_ctx_tree(Qwen4SlotState& st, const TreePlan& plan, const uint32_t* nodes, uint32_t m) {
+        int32_t toks[kMaxTreeRows] = {};
+        for (uint32_t i = 0; i < m; ++i) toks[i] = plan.token_ids[nodes[i]];
+        advance_ple_ctx(st, toks, m);
     }
 
     Status check_ids(const int32_t* ids, uint32_t n) const {
@@ -3073,8 +3203,6 @@ struct Qwen4Engine::Impl {
         if (!p6_spec_active() || !rt_spec.load(std::memory_order_relaxed)) return false;
         if (kv.seq_len == 0 || kv.seq_len + 2u > cfg.max_model_len) return false;
         if (sp == nullptr) return true;
-        // Phase D Stage D-2: T > 0 NAX-Draft-16 falls back to exact R = 1 sampling until Stage D-3 Mode B export.
-        if (p6_has_nd16() && sp->temperature > 0.0f) return false;
         return !needs_cpu_pick(*sp) && (sp->temperature <= 0.0f || cfg.spec.sampled_spec);
     }
 
@@ -3276,100 +3404,157 @@ struct Qwen4Engine::Impl {
         return cc;
     }
 
-    // Phase D: R <= 16 greedy linear verify for NAX-Draft-16. Delegates R <= 8 to p6_verify_step (identical
-    // kernels and rollback) and handles 9 <= R <= 16 through tree16 verify/replay kernels.
-    Status p6_verify_tree16_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const int32_t* drafts,
-                                 uint32_t kk, SpecOut* out, std::vector<float>* dbg_logits = nullptr) {
-        const uint32_t Rv = kk + 1u;
-        if (Rv <= QW4_MAX_ROWS) {
-            return p6_verify_step(kv, st, t0, nullptr, 0, drafts, kk, nullptr, out, /*ingest=*/true, dbg_logits);
+    // Phase D Stage D-3: R <= 16 branched/linear verify for NAX-Draft-16 (T = 0 greedy & T > 0 Mode B RRS).
+    // Delegates unbranched greedy R <= 8 to p6_verify_step (identical M5 path); handles branched <=16 or 9..16 or T > 0
+    // through tree16 verify/replay/compaction kernels.
+    Status p6_verify_tree16_step(SequenceKVState* kv, Qwen4SlotState* st, const TreePlan& plan,
+                                 const SamplingParams* sp, uint64_t seed, const DraftQ* q_nodes, SpecOut* out,
+                                 std::vector<float>* dbg_logits = nullptr) {
+        Q4_TRY(validate_tree_plan(plan));
+        const uint32_t Rv = plan.R, kk = Rv - 1u;
+        const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
+        if (plan.is_tree == 0u && Rv <= QW4_MAX_ROWS && greedy) {
+            int32_t lin[kMaxTreeRows] = {};
+            for (uint32_t i = 0; i < kk; ++i) lin[i] = plan.token_ids[i + 1u];
+            return p6_verify_step(kv, st, plan.token_ids[0], nullptr, 0, lin, kk, nullptr, out, /*ingest=*/true,
+                                  dbg_logits);
         }
         out->toks.clear();
-        const uint32_t S = kv->seq_len, fm = mc.num_full();
-        Q4_TRY(check_ids(&t0, 1));
-        if (kk < 1 || Rv > kMaxTreeRows || S == 0 || S + Rv > cfg.max_model_len) {
+        const uint32_t S = kv->seq_len, fm = mc.num_full(), bg = mc.budget_groups();
+        Q4_TRY(check_ids(plan.token_ids, Rv));
+        uint32_t max_depth = 0;
+        for (uint32_t r = 0; r < Rv; ++r) max_depth = std::max(max_depth, plan.depth[r]);
+        if (kk < 1 || Rv > kMaxTreeRows || S == 0 || S + max_depth + 1u > cfg.max_model_len) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad tree16 verify step");
         }
         if (!k.tree16_ready()) {
             return Status::Err(ErrorCode::Unsupported, "qwen4: tree16 kernels not initialised");
         }
+        if (!greedy && q_nodes == nullptr) {
+            return Status::Err(ErrorCode::Unsupported, "qwen4: tree16 T > 0 requires draft distributions");
+        }
         st->cached_mtp_valid = false;
-        Q4_TRY(ensure_cap(*kv, S + Rv, S - 1u));
+        Q4_TRY(ensure_cap(*kv, S + max_depth + 1u, S - 1u));
         refresh_kv_views(*kv);
         auto* ids = static_cast<int32_t*>(sc.ids.host_ptr);
-        ids[0] = t0;
-        for (uint32_t j = 1; j <= kk; ++j) ids[j] = drafts[j - 1u];
-        Q4_TRY(check_ids(ids, Rv));
-        set_positions(sc.pos, 0, Rv, S);
+        for (uint32_t r = 0; r < Rv; ++r) ids[r] = plan.token_ids[r];
+        set_positions_tree(sc.pos, plan, S);
+        if (fm > 0 && sc.tree_attn_slots.valid()) {
+            auto* ad = static_cast<Qw4AttnSlot*>(sc.tree_attn_slots.host_ptr);
+            for (uint32_t r = 0; r < Rv; ++r) {
+                ad[r].page_table = kv->full_page_table_gpu.gpu_addr;
+                ad[r].sel = sc.sel.gpu_addr + uint64_t(r) * bg * 4u;
+                ad[r].sel_count = sc.sel_count.gpu_addr + uint64_t(r) * 4u;
+                ad[r].t = S + plan.depth[r];
+                ad[r].sparse = ((ad[r].t + 1u) / QW4_QSA_RATIO > bg) ? 1u : 0u;
+            }
+        }
         BufferView E{};
         if (mc.ple.present) {
             const uint32_t si = next_ple_stage();
             E = sc.ple_e[si].view();
-            Q4_TRY(ple_gather_rows(ids, Rv, st->ple_ctx, ple_row_ids[si].data(),
-                                   static_cast<uint16_t*>(sc.ple_e[si].host_ptr)));
+            Q4_TRY(ple_gather_rows_tree(plan, st->ple_ctx, ple_row_ids[si].data(),
+                                        static_cast<uint16_t*>(sc.ple_e[si].host_ptr)));
         }
+
         Q4_TRY(stream->begin_frame());
         Fwd f{};
         f.mode = Mode::Verify; f.rows = Rv; f.kv = kv; f.st = st; f.pos0 = S; f.positions = sc.pos.view();
-        f.taps = p6_taps_on(); f.capture_pre_mixer = f.taps && tap_pre_mixer;
+        f.taps = p6_taps_on(); f.capture_pre_mixer = f.taps && tap_pre_mixer; f.tree = &plan;
         Q4_TRY(encode_trunk(f, E));
         Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view()));
         barrier();
         Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), Rv));
         barrier();
-        ArgmaxArgs am{};
-        am.logits = sc.logits.view(); am.ids = sc.am_ids.view(); am.vals = sc.am_vals.view();
-        am.rows = Rv; am.vocab = V;
-        Q4_TRY(k.argmax(*stream, am));
+        if (greedy) {
+            ArgmaxArgs am{};
+            am.logits = sc.logits.view(); am.ids = sc.am_ids.view(); am.vals = sc.am_vals.view();
+            am.rows = Rv; am.vocab = V;
+            Q4_TRY(k.argmax(*stream, am));
+        }
         auto tg = Clock::now();
         Q4_TRY(commit_wait());
         record_gpu_time(tg);
 
-        TreePlan plan{};
-        Q4_TRY(build_tree_plan_linear(ids, Rv, &plan));
         TreeVerifyOutcome tvo{};
-        Q4_TRY(tree_verify_greedy(plan, static_cast<const int32_t*>(sc.am_ids.host_ptr), V, &tvo));
+        if (greedy) {
+            Q4_TRY(tree_verify_greedy(plan, static_cast<const int32_t*>(sc.am_ids.host_ptr), V, &tvo));
+        } else {
+            p6_prows.resize(size_t(Rv) * V);
+            const float* l = static_cast<const float*>(sc.logits.host_ptr);
+            std::vector<float> row(V);
+            for (uint32_t r = 0; r < Rv; ++r) {
+                std::memcpy(row.data(), l + size_t(r) * V, size_t(V) * 4u);
+                target_probs_from_logits(row.data(), V, *sp, &filt, p6_prows.data() + size_t(r) * V);
+            }
+            Q4_TRY(tree_verify_mode_b_rrs(plan, p6_prows.data(), V, q_nodes, seed, S, &p6_scratch, &tvo));
+        }
         const uint32_t m = tvo.emitted_count;
         out->toks.assign(tvo.emitted_tokens, tvo.emitted_tokens + m);
         Q4_TRY(check_ids(out->toks.data(), m));
         if (dbg_logits != nullptr) {
             const float* l = static_cast<const float*>(sc.logits.host_ptr);
-            dbg_logits->insert(dbg_logits->end(), l, l + size_t(m) * V);
+            for (uint32_t i = 0; i < m; ++i) {
+                const uint32_t u = tvo.accepted_nodes[i];
+                dbg_logits->insert(dbg_logits->end(), l + size_t(u) * V, l + size_t(u + 1u) * V);
+            }
         }
 
         // ---- commit frame ----------------------------------------------------------------------------------------
         const bool with_mtp = mtp_active && st->with_mtp && st->mtp_ready;
         auto* mi = static_cast<int32_t*>(sc.mids.host_ptr);
         if (with_mtp) {
-            for (uint32_t j = 0; j < m; ++j) mi[j] = ids[j];
+            for (uint32_t j = 0; j < m; ++j) mi[j] = plan.token_ids[tvo.accepted_nodes[j]];
             set_positions(sc.mpos, 0, m, S);
         }
         std::array<uint8_t, kMaxTreeRows> chain{};
-        for (uint32_t i = 0; i < m; ++i) chain[i] = static_cast<uint8_t>(tvo.accepted_nodes[i]);
+        bool chain_cont = true;
+        for (uint32_t i = 0; i < m; ++i) {
+            chain[i] = static_cast<uint8_t>(tvo.accepted_nodes[i]);
+            if (tvo.accepted_nodes[i] != i) chain_cont = false;
+        }
 
         Q4_TRY(stream->begin_frame());
-        const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), ih = mc.idx_heads;
+        const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, Hkv = mc.num_kv_heads;
+        const uint32_t C = mc.gdn_conv_dim(), ih = mc.idx_heads, hd = mc.head_dim;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv), qk_w = (ih + 1u) * 128u;
+        const uint64_t koff = uint64_t(ih) * 128u * 2u, qk_row = uint64_t(qk_w) * 2u;
+        const uint64_t kvr = uint64_t(Hkv) * hd * 2u, layer_kv_bytes = uint64_t(kMaxTreeRows) * kvr;
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
-        if (!no_m5_replay_all && fm > 0) {
-            QsaTailCommitAllArgs ta{};
-            ta.k_rows = sc.ikeep.view(uint64_t(ih) * 128u * 2u); ta.tail = st->qsa_tail.view();
-            ta.layers = fm; ta.k_layer_stride = verify_keep_rows() * qk_w * 2u;
-            ta.tail_layer_stride = QW4_QSA_RATIO * QW4_QSA_DIM * 2u; ta.pos0 = S; ta.accepted = m; ta.k_stride = qk_w;
-            Q4_TRY(k.qsa_tail_commit_all(*stream, ta));
-        }
+
         for (uint32_t l = 0; l < mc.num_layers; ++l) {
             const LayerWeights& L = w->layers[l];
             if (L.full) {
-                if (no_m5_replay_all) {
-                    QsaTailCommitArgs tc{};
-                    tc.k_rows = sc.ikeep.view(uint64_t(L.sub) * verify_keep_rows() * qk_w * 2u +
-                                              uint64_t(ih) * 128u * 2u);
-                    tc.tail = tail_view(*st, L.sub); tc.pos0 = S; tc.accepted = m; tc.k_stride = qk_w;
-                    Q4_TRY(k.qsa_tail_commit(*stream, tc));
-                }
+                const uint32_t fl = L.sub;
+                Qwen4Kernels::KvAppendTreeArgs ka{};
+                ka.tree_k = sc.tree_k.view(uint64_t(fl) * layer_kv_bytes);
+                ka.tree_v = sc.tree_v.view(uint64_t(fl) * layer_kv_bytes);
+                ka.page_table = kv->full_page_table_gpu;
+                ka.k_pool = kvv[fl].kv_cache_k; ka.v_pool = kvv[fl].kv_cache_v;
+                ka.accepted = m; ka.pos0 = S; ka.hk = Hkv; ka.head_dim = hd; ka.page_tokens = pt;
+                ka.chain = chain;
+                Q4_TRY(k.kv_append_tree(*stream, ka));
+
+                Qwen4Kernels::GatherRowsArgs ga{};
+                ga.src = sc.ikeep.view(uint64_t(fl) * verify_keep_rows() * qk_row);
+                ga.dst = sc.qk.view(); ga.accepted = m; ga.cols = qk_w;
+                ga.src_stride = qk_w; ga.dst_stride = qk_w; ga.chain = chain;
+                Q4_TRY(k.gather_rows_bf16(*stream, ga));
+                barrier();
+
+                QsaCompressArgs qc{};
+                qc.k_rows = sc.qk.view(koff); qc.tail = tail_view(*st, fl); qc.w_norm = L.attn.idx_k_norm;
+                qc.inv_freq = sc.inv_freq.view(); qc.pool = st->qsa_keys[fl].view(); qc.pos0 = S; qc.rows = m;
+                qc.k_stride = qk_w;
+                Q4_TRY(k.qsa_compress(*stream, qc));
+                barrier();
+
+                QsaTailCommitArgs tc{};
+                tc.k_rows = sc.qk.view(koff); tc.tail = tail_view(*st, fl); tc.pos0 = S; tc.accepted = m;
+                tc.k_stride = qk_w;
+                Q4_TRY(k.qsa_tail_commit(*stream, tc));
+                barrier();
             } else {
-                // gdn_conv_tree leaves conv[conv_cur] untouched, so ring_commit_tree ALWAYS advances conv[1 - cur].
                 Qwen4Kernels::RingCommitTreeArgs rc{};
                 rc.old_state = st->gdn_conv[st->conv_cur].view(L.sub * cs, cs); rc.rows = tape_view(*st, L.sub);
                 rc.new_state = st->gdn_conv[st->conv_cur ^ 1u].view(L.sub * cs, cs); rc.lags = 3; rc.channels = C;
@@ -3385,16 +3570,40 @@ struct Qwen4Engine::Impl {
                 }
             }
         }
-        if (mc.ple.present && m < Rv) {
-            RingCommitArgs rc{};
+        if (mc.ple.present) {
+            Qwen4Kernels::RingCommitTreeArgs rc{};
             rc.old_state = st->ple_ring[st->ple_cur].view(); rc.rows = sc.ple_gn.view();
             rc.new_state = st->ple_ring[st->ple_cur ^ 1u].view(); rc.lags = QW4_PLE_CONV_LAGS; rc.channels = W;
-            rc.accepted = m; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0;
-            Q4_TRY(k.ring_commit(*stream, rc));
+            rc.accepted = m; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0; rc.chain = chain;
+            Q4_TRY(k.ring_commit_tree(*stream, rc));
         }
-        if (f.taps) Q4_TRY(p6_ingest(st, 0, m, S));
+        if (f.taps) {
+            if (chain_cont || nd16 == nullptr) {
+                Q4_TRY(p6_ingest(st, 0, m, S));
+            } else {
+                const uint32_t ts = effective_tap_stride();
+                Qwen4Kernels::GatherRowsArgs gt{};
+                gt.src = sc.taps.view(); gt.dst = sc.tree_taps_tmp.view();
+                gt.accepted = m; gt.cols = ts; gt.src_stride = ts; gt.dst_stride = ts; gt.chain = chain;
+                Q4_TRY(k.gather_rows_bf16(*stream, gt));
+                barrier();
+                Q4_TRY(nd16->encode_ingest(*stream, state_index(st), sc.tree_taps_tmp.view(), ts, m, S));
+                std::lock_guard<std::mutex> lk(state_mu);
+                p6c.df_ingests += 1;
+                p6c.df_ingest_rows += m;
+            }
+        }
         if (with_mtp) {
             barrier();
+            if (!chain_cont) {
+                Qwen4Kernels::GatherRowsArgs gx{};
+                gx.src = sc.X.view(); gx.dst = sc.normed.view();
+                gx.accepted = m; gx.cols = W; gx.src_stride = W; gx.dst_stride = W; gx.chain = chain;
+                Q4_TRY(k.gather_rows_bf16(*stream, gx));
+                barrier(StageBarrier::DispatchToBlit);
+                stream->copy_buffer(sc.normed.view(), sc.X.view(), uint64_t(m) * W * 2u);
+                barrier(StageBarrier::BlitToDispatch);
+            }
             MtpReq r{};
             r.kv = kv; r.st = st; r.c0 = S - 1u; r.n = m; r.from_last_x = true; r.x_row0 = 0;
             r.save_row = static_cast<int32_t>(m - 1u); r.ids = sc.mids.view(); r.positions = sc.mpos.view();
@@ -3410,7 +3619,7 @@ struct Qwen4Engine::Impl {
             st->conv_cur ^= 1u;
         }
         if (mc.ple.present) st->ple_cur ^= 1u;
-        advance_ple_ctx(*st, ids, m);
+        advance_ple_ctx_tree(*st, plan, tvo.accepted_nodes, m);
         if (with_mtp) st->mtp_ready = true;
         out->k = kk;
         out->accepted = m - 1u;
@@ -3424,10 +3633,24 @@ struct Qwen4Engine::Impl {
                            std::vector<float>* dbg_logits = nullptr) {
         *tier_out = DraftTier::None;
         if (p6_nd16_ready()) {
+            const uint32_t sfx_max_k = std::min<uint32_t>(kmax, cfg.max_model_len - kv->seq_len - 1u);
+            const CascadeDecision d = cas.decide(sfx_max_k, /*dflash2_ok=*/false, /*mtp_ok=*/false);
+            if (d.tier == DraftTier::Suffix && d.n >= 1) {
+                *tier_out = DraftTier::Suffix;
+                const uint32_t kk = std::min<uint32_t>(d.n, sfx_max_k);
+                DraftQ q[kMaxSpecK];
+                for (uint32_t j = 0; j < kk; ++j) q[j].kind = DraftQ::Kind::PointMass;
+                Q4_TRY(p6_verify_step(kv, st, t0, sp, seed, d.drafts, kk, q, out, p6_df_warm, dbg_logits));
+                cas.record_outcome(d, out->accepted);
+                std::lock_guard<std::mutex> lk(state_mu);
+                p6c.suffix_steps += 1; p6c.suffix_drafted += kk; p6c.suffix_accepted += out->accepted;
+                return Status::Ok();
+            }
             const uint32_t cap = no_p6d_tree16 ? kMaxSpecK : (kMaxTreeRows - 1u);
             const uint32_t max_k = std::min<uint32_t>(cap, cfg.max_model_len - kv->seq_len - 1u);
             *tier_out = DraftTier::NaxDraft16;
             Q4_TRY(p6_nd16_step(kv, st, t0, sp, seed, max_k, out, dbg_logits));
+            cas.record_outcome(d, 0);
             std::lock_guard<std::mutex> lk(state_mu);
             p6c.dflash2_steps += 1; p6c.dflash2_drafted += out->k; p6c.dflash2_accepted += out->accepted;
             return Status::Ok();
@@ -3463,14 +3686,16 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    // NAX-Draft-16 tier step (Phase D §4.4): embed [t0, MASK x (B-1)] -> propose_tree (BM=16, top-1 linear chain in
-    // Stage D-2) -> p6_verify_tree16_step -> overwrite S..S+m-1 in drafter KV ring.
-    Status p6_nd16_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams*, uint64_t,
+    // NAX-Draft-16 tier step (Phase D §4.4): embed [t0, MASK x (B-1)] -> multi-branch tree propose (T=0 greedy or
+    // T>0 exact top-16 shortlist Mode B RRS without replacement) -> p6_verify_tree16_step -> overwrite S..S+m-1.
+    Status p6_nd16_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams* sp, uint64_t seed,
                         uint32_t max_k, SpecOut* out, std::vector<float>* dbg_logits) {
         if (nd16 == nullptr) return Status::Err(ErrorCode::Unsupported, "qwen4: NAX-Draft-16 drafter not loaded");
         const uint32_t S = kv->seq_len, slot = state_index(st);
         const uint32_t B = nd16->config().block_size;
         const uint32_t cap_k = no_p6d_tree16 ? std::min<uint32_t>(max_k, kMaxSpecK) : std::min<uint32_t>(max_k, B - 1u);
+        const uint32_t max_br = (no_p6d_tree16 || no_p6d_tree_branch) ? 0u : kMaxTreeBranchPoints;
+        const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
         if (cap_k == 0 || B < 2u) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4: NAX-Draft-16 step without room for a draft");
         }
@@ -3482,17 +3707,172 @@ struct Qwen4Engine::Impl {
         Q4_TRY(stream->begin_frame());
         Q4_TRY(embed_rows(sc.df_ids.view(), nd16->x0_scratch(), B, 1));
         barrier();
-        TreePlan plan{};
+
+        if (greedy) {
+            TreePlan plan{};
+            auto tg = Clock::now();
+            Q4_TRY(nd16->propose_tree(*stream, slot, nd16->x0_scratch(), t0, S, max_br, p6d_branch_thresh, &plan,
+                                      /*manage_frame=*/false));
+            record_gpu_time(tg);
+            if (plan.R - 1u > cap_k) {
+                int32_t lin[kMaxTreeRows] = {};
+                uint32_t len = 1u;
+                uint32_t u = 0u;
+                lin[0] = plan.token_ids[0];
+                while (len <= cap_k && plan.child_count[u] > 0u) {
+                    u = plan.children[u][0];
+                    lin[len++] = plan.token_ids[u];
+                }
+                Q4_TRY(build_tree_plan_linear(lin, len, &plan));
+            }
+            Q4_TRY(check_ids(plan.token_ids, plan.R));
+            return p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits);
+        }
+
+        // T > 0 exact shortlist top-K Mode B sampling + multi-branch tree construction
+        Q4_TRY(nd16->encode_block(*stream, slot, nd16->x0_scratch(), S, B, nullptr, nullptr));
         auto tg = Clock::now();
-        Q4_TRY(nd16->propose_tree(*stream, slot, nd16->x0_scratch(), t0, S, /*max_branches=*/0u, 0.15f, &plan,
-                                  /*manage_frame=*/false));
+        Q4_TRY(commit_wait());
         record_gpu_time(tg);
-        const uint32_t kk = std::min<uint32_t>(cap_k, plan.R > 1u ? plan.R - 1u : 0u);
-        if (kk == 0) return Status::Err(ErrorCode::InvalidArgument, "qwen4: NAX-Draft-16 proposed nothing");
-        int32_t drafts[kMaxTreeRows - 1u] = {};
-        for (uint32_t j = 0; j < kk; ++j) drafts[j] = plan.token_ids[j + 1u];
-        Q4_TRY(check_ids(drafts, kk));
-        return p6_verify_tree16_step(kv, st, t0, drafts, kk, out, dbg_logits);
+
+        const uint32_t Vs = nd16->config().shortlist_size;
+        const uint32_t K = std::min<uint32_t>(16u, Vs);
+        const uint32_t avail = std::min<uint32_t>(cap_k, B - 1u);
+        const float* all_lg = nd16->logits_host();
+        const uint32_t* lut = nd16->shortlist_lut_host();
+        const double inv_t = 1.0 / double(sp->temperature);
+
+        std::array<std::array<int32_t, 16>, kMaxTreeRows> c_ids{};
+        std::array<std::array<float, 16>, kMaxTreeRows> c_probs{};
+        std::array<uint32_t, kMaxTreeRows> c_cnt{};
+        std::array<int32_t, kMaxTreeRows> primary{};
+        std::array<int32_t, kMaxTreeRows> branch_alt{};
+        branch_alt.fill(-1);
+        std::vector<uint32_t> ord(Vs);
+        std::vector<uint32_t> br_rows;
+        for (uint32_t r = 0; r < avail; ++r) {
+            const float* row = all_lg + size_t(r) * Vs;
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [row](uint32_t a, uint32_t b) {
+                if (std::isnan(row[a])) return false;
+                if (std::isnan(row[b])) return true;
+                return row[a] > row[b] || (row[a] == row[b] && a < b);
+            });
+            const double mx = double(row[ord[0]]) * inv_t;
+            double wsum = 0.0;
+            double w[16] = {};
+            uint32_t n = 0;
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t sid = ord[j];
+                if (!std::isfinite(row[sid])) continue;
+                const int32_t vid = static_cast<int32_t>(lut[sid]);
+                bool dup = false;
+                for (uint32_t p = 0; p < n; ++p) {
+                    if (c_ids[r][p] == vid) dup = true;
+                }
+                if (dup) continue;
+                const double e = std::exp(double(row[sid]) * inv_t - mx);
+                if (!(e > 0.0) || !std::isfinite(e)) continue;
+                c_ids[r][n] = vid;
+                w[n] = e;
+                wsum += e;
+                ++n;
+            }
+            if (n == 0 || !(wsum > 0.0)) return Status::Err(ErrorCode::InvalidArgument, "qwen4: nd16 bad logits");
+            for (uint32_t j = 0; j < n; ++j) c_probs[r][j] = static_cast<float>(w[j] / wsum);
+            c_cnt[r] = n;
+
+            // Sample primary child without replacement via Philox
+            const double u0 = tree_mode_b_uniform(seed ^ kDraftSeedSalt, S + r, r, ModeBPurpose::Accept, 0u);
+            double acc = 0.0;
+            uint32_t p_idx = n - 1u;
+            for (uint32_t j = 0; j < n; ++j) {
+                acc += double(c_probs[r][j]);
+                if (u0 < acc) {
+                    p_idx = j;
+                    break;
+                }
+            }
+            primary[r] = c_ids[r][p_idx];
+            if (n >= 2u && br_rows.size() < max_br && (avail - br_rows.size()) > r + 1u) {
+                const double rem = std::max(0.0, 1.0 - double(c_probs[r][p_idx]));
+                double best_rem = 0.0;
+                for (uint32_t j = 0; j < n; ++j) {
+                    if (j != p_idx) best_rem = std::max(best_rem, double(c_probs[r][j]) / rem);
+                }
+                if (rem > 1e-6 && best_rem >= double(p6d_branch_thresh)) {
+                    const double u1 = tree_mode_b_uniform(seed ^ kDraftSeedSalt, S + r, r, ModeBPurpose::Accept, 1u);
+                    double a2 = 0.0;
+                    uint32_t alt_idx = (p_idx == 0u) ? 1u : 0u;
+                    for (uint32_t j = 0; j < n; ++j) {
+                        if (j == p_idx) continue;
+                        a2 += double(c_probs[r][j]) / rem;
+                        if (u1 < a2) {
+                            alt_idx = j;
+                            break;
+                        }
+                    }
+                    branch_alt[r] = c_ids[r][alt_idx];
+                    br_rows.push_back(r);
+                }
+            }
+        }
+
+        const uint32_t trunk_len = avail - static_cast<uint32_t>(br_rows.size());
+        struct TNode {
+            int32_t tok = 0;
+            int32_t c0 = -1;
+            int32_t c1 = -1;
+            int32_t logits_row = -1;
+        };
+        std::array<TNode, kMaxTreeRows> tnodes{};
+        tnodes[0] = TNode{t0, -1, -1, 0};
+        uint32_t total = 1u;
+        int32_t trunk_nid[kMaxTreeRows] = {};
+        trunk_nid[0] = 0;
+        for (uint32_t d = 0; d < trunk_len; ++d) {
+            const int32_t cid = static_cast<int32_t>(total++);
+            tnodes[cid] = TNode{primary[d], -1, -1, (d + 1u < trunk_len) ? static_cast<int32_t>(d + 1u) : -1};
+            tnodes[trunk_nid[d]].c0 = cid;
+            trunk_nid[d + 1u] = cid;
+        }
+        for (uint32_t r : br_rows) {
+            if (r >= trunk_len || total >= avail + 1u || branch_alt[r] < 0) continue;
+            const int32_t aid = static_cast<int32_t>(total++);
+            tnodes[aid] = TNode{branch_alt[r], -1, -1, -1};
+            tnodes[trunk_nid[r]].c1 = aid;
+        }
+
+        int32_t out_toks[kMaxTreeRows] = {};
+        int8_t out_par[kMaxTreeRows] = {};
+        int32_t dfs_row[kMaxTreeRows] = {};
+        uint32_t out_idx = 0;
+        auto emit_dfs = [&](auto& self, int32_t u, int8_t par_out) -> void {
+            const uint32_t cur = out_idx++;
+            out_toks[cur] = tnodes[u].tok;
+            out_par[cur] = par_out;
+            dfs_row[cur] = tnodes[u].logits_row;
+            if (tnodes[u].c0 >= 0) self(self, tnodes[u].c0, static_cast<int8_t>(cur));
+            if (tnodes[u].c1 >= 0) self(self, tnodes[u].c1, static_cast<int8_t>(cur));
+        };
+        emit_dfs(emit_dfs, 0, int8_t(-1));
+
+        TreePlan plan{};
+        Q4_TRY(build_tree_plan_branched(out_toks, out_par, out_idx, &plan));
+        Q4_TRY(check_ids(plan.token_ids, plan.R));
+        DraftQ q_nodes[kMaxTreeRows]{};
+        for (uint32_t u = 0; u < plan.R; ++u) {
+            if (plan.child_count[u] == 0u) continue;
+            const int32_t rr = dfs_row[u];
+            if (rr < 0 || static_cast<uint32_t>(rr) >= avail) {
+                return Status::Err(ErrorCode::InvalidArgument, "qwen4: nd16 internal node missing logits row");
+            }
+            q_nodes[u].kind = DraftQ::Kind::Sparse;
+            q_nodes[u].n_cand = c_cnt[rr];
+            q_nodes[u].cand_ids = c_ids[rr].data();
+            q_nodes[u].cand_probs = c_probs[rr].data();
+        }
+        return p6_verify_tree16_step(kv, st, plan, sp, seed, q_nodes, out, dbg_logits);
     }
 
     // DFlash2 tier step (spec §2.4.4): draft frame (x0 = target embeddings of [t0, MASK x k] -> drafter block ->
@@ -4605,6 +4985,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.p6_tap_fuse   = !env_flag(kEnvNoTapFuse);
     I.no_p6b_df_opt = env_flag("DYNAMO_NO_P6B_DF_OPT");
     I.no_p6d_tree16 = env_flag(kEnvNoTree16);
+    I.no_p6d_tree_branch = env_flag(kEnvNoTreeBranch);
+    if (const char* ev = std::getenv("DYNAMO_P6D_BRANCH_THRESH"); ev != nullptr && ev[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(ev, &end);
+        if (end != ev && std::isfinite(v) && v >= 0.0f) I.p6d_branch_thresh = v;
+    }
     I.p6_df_cum_cut = I.no_p6b_df_opt ? 0.0f : 0.20f;
     if (const char* ev = std::getenv("DYNAMO_P6_DF_CUM_CUT"); ev != nullptr && ev[0] != '\0') {
         char* end = nullptr;

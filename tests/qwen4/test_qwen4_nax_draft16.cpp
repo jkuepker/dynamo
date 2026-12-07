@@ -26,6 +26,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
@@ -834,6 +836,318 @@ void test_p2c_tree_gpu_parity(Gpu& g) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Stage D-3 GPU tests: 10 random R=12..16 branched trees across dense / straddling / sparse QSA & split_kv on/off
+// ---------------------------------------------------------------------------------------------------------
+void test_tree16_attn_qsa_gpu_parity(Gpu& g) {
+    constexpr uint32_t H = 8u, Hk = 2u, hd = 256u, ih = 4u, pt = 64u, bg = 8u, ss = 64u;
+    constexpr uint32_t kMaxPos = 64u, kPages = 2u;
+    constexpr uint64_t kKvPoolBytes = uint64_t(kPages) * pt * Hk * hd * 2u;
+    constexpr uint64_t kQsaPoolBytes = uint64_t(kMaxPos / QW4_QSA_RATIO + 4u) * QW4_QSA_DIM * 2u;
+    constexpr uint64_t kTreeKvBytes = uint64_t(kMaxTreeRows) * Hk * hd * 2u;
+
+    std::mt19937 rng(424242u);
+    auto fill_bf = [&](void* ptr, size_t n, float scale) {
+        std::normal_distribution<float> d(0.0f, scale);
+        auto* p = static_cast<uint16_t*>(ptr);
+        for (size_t i = 0; i < n; ++i) p[i] = f32_to_bf16_u16(d(rng));
+    };
+
+    MetalBuffer b_pt, b_init_kp, b_init_vp, b_init_qsa, b_init_tail, b_w_qsa, b_inv_freq;
+    MetalBuffer b_tree_q, b_tree_g, b_tree_k, b_tree_v, b_tree_qi, b_tree_qk;
+    MetalBuffer b_tree_virt, b_tree_scores, b_tree_sel, b_tree_sel_cnt, b_tree_slots, b_tree_out;
+    MetalBuffer b_commit_kp, b_commit_vp, b_gathered;
+    MetalBuffer b_seq_kp, b_seq_vp, b_seq_qsa, b_seq_tail, b_seq_q, b_seq_g, b_seq_k, b_seq_v;
+    MetalBuffer b_seq_qi, b_seq_qk, b_seq_scores, b_seq_sel, b_seq_sel_cnt, b_seq_out;
+
+    CHECK_OK(g.dev->alloc_shared(4u * 4u, 128, &b_pt));
+    for (uint32_t i = 0; i < 4u; ++i) static_cast<int32_t*>(b_pt.host_ptr)[i] = static_cast<int32_t>(i);
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_init_kp));
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_init_vp));
+    CHECK_OK(g.dev->alloc_shared(kQsaPoolBytes, 128, &b_init_qsa));
+    CHECK_OK(g.dev->alloc_shared(QW4_QSA_RATIO * QW4_QSA_DIM * 2u, 128, &b_init_tail));
+    CHECK_OK(g.dev->alloc_shared(QW4_QSA_DIM * 2u, 128, &b_w_qsa));
+    CHECK_OK(g.dev->alloc_shared(QW4_ROT_PAIRS * 4u, 128, &b_inv_freq));
+    {
+        auto* inv = static_cast<float*>(b_inv_freq.host_ptr);
+        for (uint32_t i = 0; i < QW4_ROT_PAIRS; ++i) {
+            inv[i] = 1.0f / std::pow(1.0e6f, float(2u * i) / float(QW4_ROT_DIM));
+        }
+    }
+
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * H * hd * 2u, 128, &b_tree_q));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * H * hd * 2u, 128, &b_tree_g));
+    CHECK_OK(g.dev->alloc_shared(kTreeKvBytes, 128, &b_tree_k));
+    CHECK_OK(g.dev->alloc_shared(kTreeKvBytes, 128, &b_tree_v));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * ih * QW4_QSA_DIM * 2u, 128, &b_tree_qi));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * QW4_QSA_DIM * 2u, 128, &b_tree_qk));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * 4u * QW4_QSA_DIM * 2u, 128, &b_tree_virt));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * ss * 4u, 128, &b_tree_scores));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * bg * 4u, 128, &b_tree_sel));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * 4u, 128, &b_tree_sel_cnt));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * sizeof(Qw4AttnSlot), 128, &b_tree_slots));
+    CHECK_OK(g.dev->alloc_shared(kMaxTreeRows * H * hd * 2u, 128, &b_tree_out));
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_commit_kp));
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_commit_vp));
+    CHECK_OK(g.dev->alloc_shared(kTreeKvBytes, 128, &b_gathered));
+
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_seq_kp));
+    CHECK_OK(g.dev->alloc_shared(kKvPoolBytes, 128, &b_seq_vp));
+    CHECK_OK(g.dev->alloc_shared(kQsaPoolBytes, 128, &b_seq_qsa));
+    CHECK_OK(g.dev->alloc_shared(QW4_QSA_RATIO * QW4_QSA_DIM * 2u, 128, &b_seq_tail));
+    CHECK_OK(g.dev->alloc_shared(H * hd * 2u, 128, &b_seq_q));
+    CHECK_OK(g.dev->alloc_shared(H * hd * 2u, 128, &b_seq_g));
+    CHECK_OK(g.dev->alloc_shared(Hk * hd * 2u, 128, &b_seq_k));
+    CHECK_OK(g.dev->alloc_shared(Hk * hd * 2u, 128, &b_seq_v));
+    CHECK_OK(g.dev->alloc_shared(ih * QW4_QSA_DIM * 2u, 128, &b_seq_qi));
+    CHECK_OK(g.dev->alloc_shared(QW4_QSA_DIM * 2u, 128, &b_seq_qk));
+    CHECK_OK(g.dev->alloc_shared(ss * 4u, 128, &b_seq_scores));
+    CHECK_OK(g.dev->alloc_shared(bg * 4u, 128, &b_seq_sel));
+    CHECK_OK(g.dev->alloc_shared(4u, 128, &b_seq_sel_cnt));
+    CHECK_OK(g.dev->alloc_shared(H * hd * 2u, 128, &b_seq_out));
+
+    const Qwen4KernelOpts orig_opts = g.k.opts();
+    const std::array<uint32_t, 3> pos_regimes = {12u, 26u, 38u};
+
+    for (uint32_t t = 0; t < 10u; ++t) {
+        const uint32_t R = 12u + (rng() % 5u);
+        std::vector<int8_t> pars(R, -1);
+        std::vector<int32_t> toks(R, 100);
+        uint32_t next_id = 1u, bpts = 0u;
+        auto gen = [&](auto& self, uint32_t u, uint32_t budget) -> void {
+            if (next_id >= R || budget == 0u) return;
+            const bool force_br = (bpts == 0u && budget >= 2u);
+            uint32_t nc = (force_br || (bpts < 3u && budget >= 2u && (rng() % 2u) == 0u)) ? (++bpts, 2u) : 1u;
+            for (uint32_t c = 0; c < nc && next_id < R; ++c) {
+                uint32_t cid = next_id++;
+                pars[cid] = static_cast<int8_t>(u);
+                toks[cid] = 200 + int32_t(cid);
+                const uint32_t rem = budget - 1u;
+                const uint32_t child_budget = (c + 1u == nc) ? rem : std::min<uint32_t>(3u, rem);
+                self(self, cid, child_budget);
+                budget -= std::min<uint32_t>(budget, 1u + child_budget);
+            }
+        };
+        gen(gen, 0u, R - 1u);
+        TreePlan plan{};
+        CHECK_OK(build_tree_plan_branched(toks.data(), pars.data(), next_id, &plan));
+        CHECK(plan.is_tree == 1u);
+
+        std::array<int8_t, kMaxTreeRows> par_arr{};
+        std::memcpy(par_arr.data(), plan.parent, kMaxTreeRows);
+
+        fill_bf(b_init_kp.host_ptr, kKvPoolBytes / 2u, 0.25f);
+        fill_bf(b_init_vp.host_ptr, kKvPoolBytes / 2u, 0.25f);
+        fill_bf(b_init_qsa.host_ptr, kQsaPoolBytes / 2u, 0.25f);
+        fill_bf(b_init_tail.host_ptr, QW4_QSA_RATIO * QW4_QSA_DIM, 0.3f);
+        fill_bf(b_w_qsa.host_ptr, QW4_QSA_DIM, 0.2f);
+        fill_bf(b_tree_q.host_ptr, size_t(plan.R) * H * hd, 0.3f);
+        fill_bf(b_tree_g.host_ptr, size_t(plan.R) * H * hd, 0.5f);
+        fill_bf(b_tree_k.host_ptr, size_t(plan.R) * Hk * hd, 0.25f);
+        fill_bf(b_tree_v.host_ptr, size_t(plan.R) * Hk * hd, 0.25f);
+        fill_bf(b_tree_qi.host_ptr, size_t(plan.R) * ih * QW4_QSA_DIM, 0.3f);
+        fill_bf(b_tree_qk.host_ptr, size_t(plan.R) * QW4_QSA_DIM, 0.3f);
+
+        for (uint32_t pos0 : pos_regimes) {
+            uint32_t max_depth = 0u, deep_leaf = 0u;
+            for (uint32_t r = 0; r < plan.R; ++r) {
+                if (plan.depth[r] > max_depth) {
+                    max_depth = plan.depth[r];
+                    deep_leaf = r;
+                }
+            }
+
+            for (bool split_on : {false, true}) {
+                Qwen4KernelOpts o = orig_opts;
+                o.split_kv = split_on;
+                g.k.set_opts(o);
+
+                auto* slots = static_cast<Qw4AttnSlot*>(b_tree_slots.host_ptr);
+                for (uint32_t r = 0; r < plan.R; ++r) {
+                    slots[r].page_table = b_pt.gpu_addr;
+                    slots[r].sel = b_tree_sel.gpu_addr + uint64_t(r) * bg * 4u;
+                    slots[r].sel_count = b_tree_sel_cnt.gpu_addr + uint64_t(r) * 4u;
+                    slots[r].t = pos0 + plan.depth[r];
+                    slots[r].sparse = ((slots[r].t + 1u) / QW4_QSA_RATIO > bg) ? 1u : 0u;
+                }
+
+                CHECK_OK(g.s->begin_frame());
+                if ((pos0 + max_depth + 1u) / QW4_QSA_RATIO > bg) {
+                    Qwen4Kernels::QsaCompressTreeArgs qct{};
+                    qct.k_rows = b_tree_qk.view(); qct.tail = b_init_tail.view(); qct.w = b_w_qsa.view();
+                    qct.inv_freq = b_inv_freq.view(); qct.virt_pool = b_tree_virt.view();
+                    qct.rows = plan.R; qct.pos0 = pos0; qct.k_stride = QW4_QSA_DIM; qct.parent = par_arr;
+                    CHECK_OK(g.k.qsa_compress_tree(*g.s, qct));
+                    g.s->stage_barrier();
+
+                    Qwen4Kernels::QsaScoreTreeArgs qst{};
+                    qst.q = b_tree_qi.view(); qst.pool = b_init_qsa.view(); qst.virt_pool = b_tree_virt.view();
+                    qst.scores = b_tree_scores.view(); qst.rows = plan.R; qst.pos0 = pos0; qst.n_heads = ih;
+                    qst.q_row_stride = ih * QW4_QSA_DIM; qst.q_head_stride = QW4_QSA_DIM; qst.score_stride = ss;
+                    qst.parent = par_arr;
+                    CHECK_OK(g.k.qsa_score_tree(*g.s, qst));
+                    g.s->stage_barrier();
+
+                    for (uint32_t r = 0; r < plan.R; ++r) {
+                        const uint32_t tr = pos0 + plan.depth[r];
+                        if ((tr + 1u) / QW4_QSA_RATIO <= bg) continue;
+                        QsaTopkArgs tk{};
+                        tk.scores = b_tree_scores.view(uint64_t(r) * ss * 4u);
+                        tk.sel = b_tree_sel.view(uint64_t(r) * bg * 4u);
+                        tk.sel_count = b_tree_sel_cnt.view(uint64_t(r) * 4u);
+                        tk.rows = 1u; tk.pos0 = tr; tk.budget_groups = bg; tk.score_stride = ss; tk.sel_stride = bg;
+                        CHECK_OK(g.k.qsa_topk(*g.s, tk));
+                        g.s->stage_barrier();
+                    }
+                }
+                Qwen4Kernels::AttnDecodeTreeArgs ad{};
+                ad.q = b_tree_q.view(); ad.gate = b_tree_g.view();
+                ad.k_pool = b_init_kp.view(); ad.v_pool = b_init_vp.view(); ad.page_table = b_pt.view();
+                ad.sel = b_tree_sel.view(); ad.sel_count = b_tree_sel_cnt.view();
+                ad.tree_k = b_tree_k.view(); ad.tree_v = b_tree_v.view(); ad.slots = b_tree_slots.view();
+                ad.out = b_tree_out.view();
+                ad.rows = plan.R; ad.pos0 = pos0; ad.heads = H; ad.hk = Hk; ad.head_dim = hd;
+                ad.page_tokens = pt; ad.budget_groups = bg;
+                ad.q_row_stride = H * hd; ad.q_head_stride = hd;
+                ad.g_row_stride = H * hd; ad.g_head_stride = hd;
+                ad.o_row_stride = H * hd; ad.o_head_stride = hd; ad.sel_stride = bg;
+                ad.parent = par_arr;
+                CHECK_OK(g.k.attn_decode_tree(*g.s, ad));
+                uint64_t ev = 0;
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+
+                // Verify every node u's attention output against sequential R=1 runs along root->u
+                for (uint32_t u = 0; u < plan.R; ++u) {
+                    std::vector<uint8_t> path;
+                    for (int cur = int(u); cur >= 0; cur = plan.parent[cur]) path.push_back(uint8_t(cur));
+                    std::reverse(path.begin(), path.end());
+
+                    std::memcpy(b_seq_kp.host_ptr, b_init_kp.host_ptr, kKvPoolBytes);
+                    std::memcpy(b_seq_vp.host_ptr, b_init_vp.host_ptr, kKvPoolBytes);
+                    std::memcpy(b_seq_qsa.host_ptr, b_init_qsa.host_ptr, kQsaPoolBytes);
+                    std::memcpy(b_seq_tail.host_ptr, b_init_tail.host_ptr, QW4_QSA_RATIO * QW4_QSA_DIM * 2u);
+
+                    for (size_t step = 0; step < path.size(); ++step) {
+                        const uint32_t node = path[step];
+                        const uint32_t p = pos0 + static_cast<uint32_t>(step);
+                        std::memcpy(b_seq_k.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_k.host_ptr) + size_t(node) * Hk * hd * 2u,
+                                    Hk * hd * 2u);
+                        std::memcpy(b_seq_v.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_v.host_ptr) + size_t(node) * Hk * hd * 2u,
+                                    Hk * hd * 2u);
+                        std::memcpy(b_seq_qk.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_qk.host_ptr) + size_t(node) * QW4_QSA_DIM * 2u,
+                                    QW4_QSA_DIM * 2u);
+                        std::memcpy(b_seq_qi.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_qi.host_ptr) +
+                                        size_t(node) * ih * QW4_QSA_DIM * 2u,
+                                    ih * QW4_QSA_DIM * 2u);
+                        std::memcpy(b_seq_q.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_q.host_ptr) + size_t(node) * H * hd * 2u,
+                                    H * hd * 2u);
+                        std::memcpy(b_seq_g.host_ptr,
+                                    static_cast<const uint8_t*>(b_tree_g.host_ptr) + size_t(node) * H * hd * 2u,
+                                    H * hd * 2u);
+
+                        const bool need_sparse = (p + 1u) / QW4_QSA_RATIO > bg;
+                        CHECK_OK(g.s->begin_frame());
+                        {
+                            QsaCompressArgs qc{};
+                            qc.k_rows = b_seq_qk.view(); qc.tail = b_seq_tail.view(); qc.w_norm = b_w_qsa.view();
+                            qc.inv_freq = b_inv_freq.view(); qc.pool = b_seq_qsa.view(); qc.pos0 = p; qc.rows = 1u;
+                            qc.k_stride = QW4_QSA_DIM;
+                            CHECK_OK(g.k.qsa_compress(*g.s, qc));
+                            g.s->stage_barrier();
+
+                            QsaTailCommitArgs tc{};
+                            tc.k_rows = b_seq_qk.view(); tc.tail = b_seq_tail.view(); tc.pos0 = p; tc.accepted = 1u;
+                            tc.k_stride = QW4_QSA_DIM;
+                            CHECK_OK(g.k.qsa_tail_commit(*g.s, tc));
+
+                            KvAppendArgs ka{};
+                            ka.k = b_seq_k.view(); ka.v = b_seq_v.view(); ka.page_table = b_pt.view();
+                            ka.k_pool = b_seq_kp.view(); ka.v_pool = b_seq_vp.view(); ka.rows = 1u; ka.pos0 = p;
+                            ka.hk = Hk; ka.head_dim = hd; ka.page_tokens = pt;
+                            CHECK_OK(g.k.kv_append(*g.s, ka));
+                            g.s->stage_barrier();
+
+                            if (step + 1u == path.size()) {
+                                if (need_sparse) {
+                                    QsaScoreArgs qs{};
+                                    qs.q = b_seq_qi.view(); qs.pool = b_seq_qsa.view(); qs.scores = b_seq_scores.view();
+                                    qs.rows = 1u; qs.pos0 = p; qs.n_heads = ih;
+                                    qs.q_row_stride = ih * QW4_QSA_DIM; qs.q_head_stride = QW4_QSA_DIM;
+                                    qs.score_stride = ss;
+                                    CHECK_OK(g.k.qsa_score(*g.s, qs));
+                                    g.s->stage_barrier();
+
+                                    QsaTopkArgs tk{};
+                                    tk.scores = b_seq_scores.view(); tk.sel = b_seq_sel.view();
+                                    tk.sel_count = b_seq_sel_cnt.view(); tk.rows = 1u; tk.pos0 = p;
+                                    tk.budget_groups = bg; tk.score_stride = ss; tk.sel_stride = bg;
+                                    CHECK_OK(g.k.qsa_topk(*g.s, tk));
+                                    g.s->stage_barrier();
+                                }
+                                AttnArgs aa{};
+                                aa.q = b_seq_q.view(); aa.gate = b_seq_g.view();
+                                aa.k_pool = b_seq_kp.view(); aa.v_pool = b_seq_vp.view(); aa.page_table = b_pt.view();
+                                aa.sel = b_seq_sel.view(); aa.sel_count = b_seq_sel_cnt.view();
+                                aa.out = b_seq_out.view(); aa.rows = 1u; aa.pos0 = p; aa.heads = H; aa.hk = Hk;
+                                aa.head_dim = hd; aa.page_tokens = pt;
+                                aa.q_row_stride = H * hd; aa.q_head_stride = hd;
+                                aa.g_row_stride = H * hd; aa.g_head_stride = hd;
+                                aa.o_row_stride = H * hd; aa.o_head_stride = hd;
+                                aa.sparse = need_sparse; aa.sel_stride = bg;
+                                CHECK_OK(g.k.attn_decode(*g.s, aa));
+                            }
+                        }
+                        CHECK_OK(g.s->commit(&ev));
+                        CHECK_OK(g.s->wait_event(ev));
+                    }
+
+                    const uint8_t* tout = static_cast<const uint8_t*>(b_tree_out.host_ptr) + size_t(u) * H * hd * 2u;
+                    CHECK(std::memcmp(tout, b_seq_out.host_ptr, H * hd * 2u) == 0);
+
+                    if (!split_on && u == deep_leaf) {
+                        std::memcpy(b_commit_kp.host_ptr, b_init_kp.host_ptr, kKvPoolBytes);
+                        std::memcpy(b_commit_vp.host_ptr, b_init_vp.host_ptr, kKvPoolBytes);
+                        CHECK_OK(g.s->begin_frame());
+                        {
+                            Qwen4Kernels::KvAppendTreeArgs ka{};
+                            ka.tree_k = b_tree_k.view(); ka.tree_v = b_tree_v.view(); ka.page_table = b_pt.view();
+                            ka.k_pool = b_commit_kp.view(); ka.v_pool = b_commit_vp.view();
+                            ka.accepted = static_cast<uint32_t>(path.size()); ka.pos0 = pos0;
+                            ka.hk = Hk; ka.head_dim = hd; ka.page_tokens = pt;
+                            for (size_t i = 0; i < path.size(); ++i) ka.chain[i] = path[i];
+                            CHECK_OK(g.k.kv_append_tree(*g.s, ka));
+
+                            Qwen4Kernels::GatherRowsArgs ga{};
+                            ga.src = b_tree_k.view(); ga.dst = b_gathered.view();
+                            ga.accepted = static_cast<uint32_t>(path.size()); ga.cols = Hk * hd;
+                            for (size_t i = 0; i < path.size(); ++i) ga.chain[i] = path[i];
+                            CHECK_OK(g.k.gather_rows_bf16(*g.s, ga));
+                        }
+                        CHECK_OK(g.s->commit(&ev));
+                        CHECK_OK(g.s->wait_event(ev));
+                        CHECK(std::memcmp(b_commit_kp.host_ptr, b_seq_kp.host_ptr, kKvPoolBytes) == 0);
+                        CHECK(std::memcmp(b_commit_vp.host_ptr, b_seq_vp.host_ptr, kKvPoolBytes) == 0);
+                        for (size_t i = 0; i < path.size(); ++i) {
+                            const uint8_t* exp = static_cast<const uint8_t*>(b_tree_k.host_ptr) +
+                                                 size_t(path[i]) * Hk * hd * 2u;
+                            const uint8_t* got = static_cast<const uint8_t*>(b_gathered.host_ptr) + i * Hk * hd * 2u;
+                            CHECK(std::memcmp(got, exp, Hk * hd * 2u) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g.k.set_opts(orig_opts);
+    std::printf("[d3] 10 random R=12..16 branched trees x {dense, straddle, sparse} x {split off/on}: 0-bit QSA+Attn+KV parity PASS\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Synthetic tiny `.dynamo` v2 bundle writer + E2E GPU test
 // ---------------------------------------------------------------------------------------------------------
 struct BundleTensorSpec {
@@ -1156,8 +1470,8 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
         return c;
     };
 
-    std::vector<int32_t> prompt(32);
-    for (uint32_t i = 0; i < 32; ++i) prompt[i] = static_cast<int32_t>((i * 37u + 13u) % 256u);
+    std::vector<int32_t> prompt(40);
+    for (uint32_t i = 0; i < 40; ++i) prompt[i] = static_cast<int32_t>((i * 37u + 13u) % 256u);
 
     // 1. Baseline SpecMode::Off + standalone dump_taps
     auto open_qwen4 = [](const EngineConfig& cfg, std::unique_ptr<Qwen4Engine>* out) -> Status {
@@ -1166,6 +1480,13 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
         if (!st.ok()) return st;
         return Qwen4Engine::create(cfg, info, out);
     };
+    auto clear_d3_env = []() {
+        ::unsetenv("DYNAMO_NO_P6D_TREE16");
+        ::unsetenv("DYNAMO_NO_P6D_TREE_BRANCH");
+        ::unsetenv("DYNAMO_NO_P6B_SUFFIX");
+        ::unsetenv("DYNAMO_P6D_BRANCH_THRESH");
+    };
+    clear_d3_env();
 
     DebugForwardResult r_off{};
     {
@@ -1179,22 +1500,22 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
 
         CHECK_OK(eng->dump_taps(prompt, 32u, tap_dir.string()));
         CHECK(std::filesystem::exists(tap_dir / "manifest.json"));
-        CHECK(std::filesystem::file_size(tap_dir / "prompt_ids.i32") == 32u * 4u);
-        CHECK(std::filesystem::file_size(tap_dir / "top32_ids.i32") == 32u * 32u * 4u);
-        CHECK(std::filesystem::file_size(tap_dir / "top32_logits.f32") == 32u * 32u * 4u);
-        CHECK(std::filesystem::file_size(tap_dir / "f_t.bf16") == 32u * (3u + 4u) * 128u * 2u);
+        CHECK(std::filesystem::file_size(tap_dir / "prompt_ids.i32") == 40u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "top32_ids.i32") == 40u * 32u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "top32_logits.f32") == 40u * 32u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "f_t.bf16") == 40u * (3u + 4u) * 128u * 2u);
 
         std::ifstream f_ids(tap_dir / "top32_ids.i32", std::ios::binary);
         std::ifstream f_lg(tap_dir / "top32_logits.f32", std::ios::binary);
         std::ifstream f_ft(tap_dir / "f_t.bf16", std::ios::binary);
-        std::vector<int32_t> tids(32u * 32u);
-        std::vector<float> tlgs(32u * 32u);
-        std::vector<uint16_t> taps(32u * 7u * 128u);
+        std::vector<int32_t> tids(40u * 32u);
+        std::vector<float> tlgs(40u * 32u);
+        std::vector<uint16_t> taps(40u * 7u * 128u);
         f_ids.read(reinterpret_cast<char*>(tids.data()), std::streamsize(tids.size() * 4u));
         f_lg.read(reinterpret_cast<char*>(tlgs.data()), std::streamsize(tlgs.size() * 4u));
         f_ft.read(reinterpret_cast<char*>(taps.data()), std::streamsize(taps.size() * 2u));
         bool ids_ok = true, lg_ok = true, ft_finite = true, ft_nonzero = false;
-        for (uint32_t r = 0; r < 32u; ++r) {
+        for (uint32_t r = 0; r < 40u; ++r) {
             for (uint32_t k = 0; k < 32u; ++k) {
                 const int32_t id = tids[size_t(r) * 32u + k];
                 const float lg = tlgs[size_t(r) * 32u + k];
@@ -1211,9 +1532,11 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
         CHECK(ids_ok && lg_ok && ft_finite && ft_nonzero);
     }
 
-    // 2. SpecMode::NaxDraft16 (R = 16 verify)
+    // 2. SpecMode::NaxDraft16 branched tree (R <= 16, sparse QSA pos > 32)
     {
-        ::unsetenv("DYNAMO_NO_P6D_TREE16");
+        clear_d3_env();
+        ::setenv("DYNAMO_P6D_BRANCH_THRESH", "0.001", 1);
+        ::setenv("DYNAMO_NO_P6B_SUFFIX", "1", 1);
         std::unique_ptr<Qwen4Engine> eng;
         CHECK_OK(open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng));
         CHECK(eng->effective_spec_mode() == SpecMode::NaxDraft16);
@@ -1226,17 +1549,37 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
         CHECK(r_nd16.gen_tokens == r_off.gen_tokens);
         const auto pc = eng->debug_p6_counters();
         CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
-        std::printf("[e2e-d2] SpecMode::NaxDraft16 (R=16): steps=%llu drafted=%llu accepted=%llu parity=0-bit PASS\n",
+        std::printf("[e2e-d3] SpecMode::NaxDraft16 branched (R<=16, sparse QSA): steps=%llu drafted=%llu accepted=%llu parity=0-bit PASS\n",
                     (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted,
                     (unsigned long long)pc.dflash2_accepted);
     }
 
-    // 3. SpecMode::NaxDraft16 rollback with DYNAMO_NO_P6D_TREE16=1 (R = 8 verify)
+    // 3. Linear R=16 override (DYNAMO_NO_P6D_TREE_BRANCH=1)
     {
+        clear_d3_env();
+        ::setenv("DYNAMO_NO_P6D_TREE_BRANCH", "1", 1);
+        ::setenv("DYNAMO_NO_P6B_SUFFIX", "1", 1);
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng));
+        DebugForwardOptions o;
+        o.greedy_tokens = 24;
+        o.spec = true;
+        DebugForwardResult r_lin{};
+        CHECK_OK(eng->debug_forward(prompt, o, &r_lin));
+        CHECK(r_lin.gen_tokens == r_off.gen_tokens);
+        const auto pc = eng->debug_p6_counters();
+        CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
+        std::printf("[e2e-d3] DYNAMO_NO_P6D_TREE_BRANCH=1 (linear R=16): steps=%llu drafted=%llu parity=0-bit PASS\n",
+                    (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted);
+    }
+
+    // 4. Rollback with DYNAMO_NO_P6D_TREE16=1 (R = 8)
+    {
+        clear_d3_env();
         ::setenv("DYNAMO_NO_P6D_TREE16", "1", 1);
+        ::setenv("DYNAMO_NO_P6B_SUFFIX", "1", 1);
         std::unique_ptr<Qwen4Engine> eng;
         Status cs = open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng);
-        ::unsetenv("DYNAMO_NO_P6D_TREE16");
         CHECK_OK(cs);
         if (eng) {
             DebugForwardOptions o;
@@ -1247,12 +1590,192 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
             CHECK(r_rb.gen_tokens == r_off.gen_tokens);
             const auto pc = eng->debug_p6_counters();
             CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
-            std::printf("[e2e-d2] DYNAMO_NO_P6D_TREE16=1 (R=8 rollback): steps=%llu drafted=%llu parity=0-bit PASS\n",
+            std::printf("[e2e-d3] DYNAMO_NO_P6D_TREE16=1 (R=8 rollback): steps=%llu drafted=%llu parity=0-bit PASS\n",
                         (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted);
         }
     }
 
+    // 5. T > 0 Mode B RRS via serving path (start + submit), seeded determinism
+    {
+        struct TestCollector {
+            std::mutex m;
+            std::condition_variable cv;
+            std::vector<int32_t> toks;
+            FinishReason fr = FinishReason::None;
+            RequestMetrics metrics;
+            std::string err;
+            bool done = false;
+            TokenCallback cb() {
+                return [this](const TokenStreamEvent& ev) {
+                    std::lock_guard<std::mutex> lk(m);
+                    toks.insert(toks.end(), ev.token_ids.begin(), ev.token_ids.end());
+                    if (ev.finish_reason != FinishReason::None) {
+                        fr = ev.finish_reason;
+                        metrics = ev.metrics;
+                        err = ev.error_message;
+                        done = true;
+                        cv.notify_all();
+                    }
+                };
+            }
+            bool wait() {
+                std::unique_lock<std::mutex> lk(m);
+                return cv.wait_for(lk, std::chrono::seconds(120), [&] { return done; });
+            }
+        };
+
+        clear_d3_env();
+        ::setenv("DYNAMO_P6D_BRANCH_THRESH", "0.001", 1);
+        ::setenv("DYNAMO_NO_P6B_SUFFIX", "1", 1);
+        EngineConfig cfg = make_cfg(SpecMode::NaxDraft16, nd16_path);
+        cfg.spec.sampled_spec = true;
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_qwen4(cfg, &eng));
+        CHECK_OK(eng->start());
+
+        SamplingParams sp;
+        sp.temperature = 0.8f;
+        sp.seed = 42;
+        sp.has_seed = true;
+        sp.max_tokens = 24;
+        sp.ignore_eos = true;
+
+        auto run_one = [&](uint64_t id) {
+            TestCollector c;
+            GenerationRequest req;
+            req.request_id = id;
+            req.prompt_tokens = prompt;
+            req.sampling = sp;
+            CHECK_OK(eng->submit(req, c.cb()));
+            CHECK(c.wait());
+            CHECK(c.fr == FinishReason::Length);
+            return c.toks;
+        };
+        const auto s1 = run_one(1u);
+        const auto s2 = run_one(2u);
+        bool valid = (s1.size() == 24u);
+        for (int32_t id : s1) valid = valid && (id >= 0 && id < 640);
+        CHECK(valid);
+        CHECK(s1 == s2);
+        const auto pc = eng->debug_p6_counters();
+        CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
+        eng->stop();
+        std::printf("[e2e-d3] T>0 Mode B RRS (submit, seed=42): tokens=%zu repeatable=%d steps=%llu PASS\n",
+                    s1.size(), int(s1 == s2), (unsigned long long)pc.dflash2_steps);
+    }
+
+    // 6. Tier-0 Suffix + NAX-Draft-16 cascade on suffix-friendly 58-token prompt
+    {
+        clear_d3_env();
+        ::setenv("DYNAMO_P6D_BRANCH_THRESH", "0.001", 1);
+        std::vector<int32_t> rep_prompt = prompt;
+        bool fixed = false;
+        DebugForwardResult r_rep_off{};
+        {
+            std::unique_ptr<Qwen4Engine> eng;
+            CHECK_OK(open_qwen4(make_cfg(SpecMode::Off, ""), &eng));
+            DebugForwardOptions o0;
+            DebugForwardResult rt;
+            CHECK_OK(eng->debug_forward(prompt, o0, &rt));
+            int32_t z = rt.gen_tokens[0];
+            for (int it = 0; it < 12; ++it) {
+                std::vector<int32_t> q(prompt.end() - 6, prompt.end());
+                q.push_back(z);
+                q.insert(q.end(), prompt.begin(), prompt.begin() + 11);
+                q.insert(q.end(), prompt.begin(), prompt.end());
+                CHECK_OK(eng->debug_forward(q, o0, &rt));
+                rep_prompt = std::move(q);
+                if (rt.gen_tokens[0] == z) {
+                    fixed = true;
+                    break;
+                }
+                z = rt.gen_tokens[0];
+            }
+            CHECK(fixed);
+            DebugForwardOptions o;
+            o.greedy_tokens = 24;
+            o.spec = false;
+            CHECK_OK(eng->debug_forward(rep_prompt, o, &r_rep_off));
+        }
+        DebugForwardResult r_rep_cas{};
+        {
+            std::unique_ptr<Qwen4Engine> eng;
+            CHECK_OK(open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng));
+            DebugForwardOptions o;
+            o.greedy_tokens = 24;
+            o.spec = true;
+            CHECK_OK(eng->debug_forward(rep_prompt, o, &r_rep_cas));
+            CHECK(r_rep_cas.gen_tokens == r_rep_off.gen_tokens);
+            const auto pc = eng->debug_p6_counters();
+            CHECK(pc.suffix_steps > 0 && pc.suffix_drafted > 0);
+            std::printf("[e2e-d3] Tier-0 Suffix + NAX-Draft-16 cascade: suffix_steps=%llu nd16_steps=%llu parity=0-bit PASS\n",
+                        (unsigned long long)pc.suffix_steps, (unsigned long long)pc.dflash2_steps);
+        }
+    }
+
+    clear_d3_env();
     std::filesystem::remove_all(work_dir, ec);
+}
+
+void probe_35b_dynamoq(const std::filesystem::path& repo_root, const std::string& model_path,
+                       const std::string& tok_dir, const std::string& draft_path) {
+    auto open_cfg = [&](SpecMode sm, const std::string& dp) {
+        EngineConfig c;
+        c.model_path = model_path;
+        c.tokenizer_dir = tok_dir;
+        c.draft_model_path = dp;
+        c.spec.mode = sm;
+        c.max_model_len = 512;
+        c.max_num_seqs = 1;
+        c.prefill_chunk = 64;
+        c.enable_prefix_cache = false;
+        c.wire_weights_on_start = true;
+        if (const char* md = std::getenv("DYNAMO_METALLIB_DIR")) c.metallib_dir = md;
+        else c.metallib_dir = (repo_root / "build" / "metallib").string();
+        return c;
+    };
+    auto open_q4 = [](const EngineConfig& cfg, std::unique_ptr<Qwen4Engine>* out) -> Status {
+        BundleInfo info;
+        Status st = peek_bundle_info(cfg.model_path, &info);
+        if (!st.ok()) return st;
+        return Qwen4Engine::create(cfg, info, out);
+    };
+
+    std::vector<int32_t> prompt(40);
+    for (uint32_t i = 0; i < 40u; ++i) prompt[i] = static_cast<int32_t>(100u + (i * 97u) % 5000u);
+
+    DebugForwardResult r_off{};
+    {
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_q4(open_cfg(SpecMode::Off, ""), &eng));
+        DebugForwardOptions o;
+        o.greedy_tokens = 16;
+        o.spec = false;
+        CHECK_OK(eng->debug_forward(prompt, o, &r_off));
+        CHECK(r_off.gen_tokens.size() == 17u);
+    }
+    ::setenv("DYNAMO_P6D_BRANCH_THRESH", "0.001", 1);
+    ::setenv("DYNAMO_NO_P6B_SUFFIX", "1", 1);
+    {
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_q4(open_cfg(SpecMode::NaxDraft16, draft_path), &eng));
+        DebugForwardOptions o;
+        o.greedy_tokens = 16;
+        o.spec = true;
+        DebugForwardResult r_nd16{};
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK_OK(eng->debug_forward(prompt, o, &r_nd16));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(r_nd16.gen_tokens == r_off.gen_tokens);
+        const auto pc = eng->debug_p6_counters();
+        CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
+        std::printf("[35b-probe] Qwen4-35B DynamoQ + NAX-Draft-16 (branched R<=16): steps=%llu drafted=%llu accepted=%llu parity=%s (%.1f ms)\n",
+                    (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted,
+                    (unsigned long long)pc.dflash2_accepted,
+                    (r_nd16.gen_tokens == r_off.gen_tokens ? "0-bit PASS" : "FAIL"), ms);
+    }
+    ::unsetenv("DYNAMO_P6D_BRANCH_THRESH");
+    ::unsetenv("DYNAMO_NO_P6B_SUFFIX");
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1295,8 +1818,22 @@ void bench_nd16_35b(Gpu& g) {
 
 int main(int argc, char** argv) {
     bool do_bench = false;
+    std::string probe_model, probe_tok, probe_draft;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench") do_bench = true;
+        const std::string a = argv[i];
+        if (a == "--bench") do_bench = true;
+        else if (a == "--probe-35b" && i + 3 < argc) {
+            probe_model = argv[++i];
+            probe_tok = argv[++i];
+            probe_draft = argv[++i];
+        }
+    }
+
+    const std::filesystem::path repo_root = find_repo_root();
+    if (!probe_model.empty()) {
+        probe_35b_dynamoq(repo_root, probe_model, probe_tok, probe_draft);
+        std::printf("test_qwen4_nax_draft16 --probe-35b: %d checks, %d failed\n", g_checks, g_fail);
+        return g_fail == 0 ? 0 : 1;
     }
 
     test_p1c_tree_verify();
@@ -1309,8 +1846,8 @@ int main(int argc, char** argv) {
 
     test_g0_nd16_kernels(g);
     test_p2c_tree_gpu_parity(g);
+    test_tree16_attn_qsa_gpu_parity(g);
 
-    const std::filesystem::path repo_root = find_repo_root();
     test_nd16_tiny_bundle_e2e(g, repo_root / ".worktrees" / "nd16_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 

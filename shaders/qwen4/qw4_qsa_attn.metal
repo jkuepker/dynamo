@@ -1239,3 +1239,384 @@ kernel void qw4_qsa_tail_commit_all(
         tail[(ps % QW4_QSA_RATIO) * QW4_QSA_DIM + tid] = k_rows[ulong(i) * p.k_stride + tid];
     }
 }
+
+// =========================================================================================================
+// Phase D Stage D-3: R <= 16 branched tree verify QSA, Attention, KV compaction, and BF16 row gather
+// =========================================================================================================
+static inline uint qw4_tree_depth(constant const Qw4TreeRouting& rt, uint r) {
+    return (rt.depth_packed[r >> 2u] >> ((r & 3u) * 8u)) & 0xFFu;
+}
+
+static inline uint qw4_tree_node(constant const Qw4TreeRouting& rt, uint r, uint rel_d) {
+    return (rt.path_packed[(r << 2u) + (rel_d >> 2u)] >> ((rel_d & 3u) * 8u)) & 0xFFu;
+}
+
+static inline uint qw4_chain_node(constant const uint* chain_packed, uint i) {
+    return (chain_packed[i >> 2u] >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
+// qw4_qsa_compress_tree: computes virtual QSA groups [pos0 / 4 .. pos0 / 4 + 3] per tree row r along root->r.
+// Grid (4, R) x 128. virt_pool: BF16 [R, 4, 128].
+kernel void qw4_qsa_compress_tree(
+    device const ushort*             k_rows    [[buffer(0)]],
+    device const ushort*             tail      [[buffer(1)]],
+    device const ushort*             w         [[buffer(2)]],
+    device const float*              inv_freq  [[buffer(3)]],
+    device ushort*                   virt_pool [[buffer(4)]],
+    constant Qw4QsaCompressTreeParams& p       [[buffer(5)]],
+    uint2                            tg        [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]],
+    uint                             sg        [[simdgroup_index_in_threadgroup]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_red[4];
+    threadgroup float tg_kn[QW4_QSA_DIM];
+    const uint vg = tg.x;
+    const uint r = tg.y;
+    if (vg >= 4u || r >= p.rows) {
+        return;
+    }
+    const uint d = tid;
+    const uint cg_base = p.pos0 / QW4_QSA_RATIO;
+    const uint g = cg_base + vg;
+    const uint depth_r = qw4_tree_depth(p.rt, r);
+    const uint cg = (p.pos0 + depth_r + 1u) / QW4_QSA_RATIO;
+    if (g >= cg) {
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint i = 0u; i < QW4_QSA_RATIO; ++i) {
+        const uint pos = g * QW4_QSA_RATIO + i;
+        ushort b;
+        if (pos < p.pos0) {
+            b = tail[(pos % QW4_QSA_RATIO) * QW4_QSA_DIM + d];
+        } else {
+            const uint node = qw4_tree_node(p.rt, r, pos - p.pos0);
+            b = k_rows[ulong(node) * p.k_stride + d];
+        }
+        sum += qw4_bf2f(b);
+    }
+    const float kbar = qw4_rA(sum * 0.25f);
+    const float ss = qw4_tg_sum128(kbar * kbar, tg_red, sg, lane);
+    const float rs = precise::rsqrt(precise::divide(ss, float(QW4_QSA_DIM)) + p.eps);
+    tg_kn[d] = qw4_rA((kbar * rs) * (1.0f + qw4_bf2f(w[d])));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device ushort* dst = virt_pool + (ulong(r) * 4u + vg) * QW4_QSA_DIM;
+    if (d < QW4_ROT_PAIRS) {
+        const float theta = float(g * QW4_QSA_RATIO) * inv_freq[d];
+        ushort y1;
+        ushort y2;
+        qw4_rope_pair(tg_kn[d], tg_kn[d + QW4_ROT_PAIRS], theta, y1, y2);
+        dst[d] = y1;
+        dst[d + QW4_ROT_PAIRS] = y2;
+    } else if (d >= QW4_ROT_DIM) {
+        dst[d] = qw4_f2bf(tg_kn[d]);
+    }
+}
+
+// qw4_qsa_score_tree: scores committed pool[0..cg_base) + virt_pool[r][0..3] per tree row r.
+// Grid (ceil(n_groups / 256), R) x 256.
+kernel void qw4_qsa_score_tree(
+    device const ushort*           q         [[buffer(0)]],
+    device const ushort*           pool      [[buffer(1)]],
+    device const ushort*           virt_pool [[buffer(2)]],
+    device float*                  scores    [[buffer(3)]],
+    constant Qw4QsaScoreTreeParams& p        [[buffer(4)]],
+    uint2                          gid       [[thread_position_in_grid]])
+{
+    const uint g = gid.x;
+    const uint r = gid.y;
+    if (g >= p.n_groups || r >= p.rows) {
+        return;
+    }
+    const uint depth_r = qw4_tree_depth(p.rt, r);
+    const uint cg = (p.pos0 + depth_r + 1u) / QW4_QSA_RATIO;
+    const uint cg_base = p.pos0 / QW4_QSA_RATIO;
+    float score = -INFINITY;
+    if (g < cg) {
+        device const ushort* kg = (g < cg_base)
+                                      ? (pool + ulong(g) * QW4_QSA_DIM)
+                                      : (virt_pool + (ulong(r) * 4u + (g - cg_base)) * QW4_QSA_DIM);
+        float tot = 0.0f;
+        for (uint h = 0u; h < p.n_heads; ++h) {
+            device const ushort* qh = q + ulong(r) * p.q_row_stride + ulong(h) * p.q_head_stride;
+            float dot = 0.0f;
+            for (uint d = 0u; d < QW4_QSA_DIM; ++d) {
+                dot = fma(qw4_bf2f(qh[d]), qw4_bf2f(kg[d]), dot);
+            }
+            tot += max(dot, 0.0f);
+        }
+        score = precise::divide(tot, kQw4SqrtQsaDim);
+    }
+    scores[ulong(r) * p.score_stride + g] = score;
+}
+
+// qw4_attn_split_tree: FlashDecoding split pass for R <= 16 branched tree verify (paired with qw4_attn_merge).
+// slots[r] provides t = pos0 + depth[r], sparse flag, sel, sel_count, page_table; pos >= base.pos0 reads tree_{k,v}.
+// Grid (Hk, max_splits, R) x 256.
+kernel void qw4_attn_split_tree(
+    device const ushort*            q       [[buffer(0)]],
+    device const ushort*            k_pool  [[buffer(1)]],
+    device const ushort*            v_pool  [[buffer(2)]],
+    device const ushort*            tree_k  [[buffer(3)]],
+    device const ushort*            tree_v  [[buffer(4)]],
+    device const Qw4AttnSlot*       slots   [[buffer(5)]],
+    device float*                   part_o  [[buffer(6)]],
+    device float*                   part_ml [[buffer(7)]],
+    constant Qw4AttnSplitTreeParams& p      [[buffer(8)]],
+    uint3                           tg      [[threadgroup_position_in_grid]],
+    uint                            sg      [[simdgroup_index_in_threadgroup]],
+    uint                            lane    [[thread_index_in_simdgroup]])
+{
+    const uint kvh = tg.x;
+    const uint s = tg.y;
+    const uint r = tg.z;
+    const Qw4VisRow vr = qw4_vis_row(p.base, nullptr, nullptr, nullptr, slots, r);
+    const uint chunk = qw4_split_chunk(p.base, vr.nvis);
+    const uint nsplit = (vr.nvis + chunk - 1u) / chunk;
+    if (s >= nsplit) {
+        return;
+    }
+    const uint i0 = s * chunk;
+    const uint i1 = min(vr.nvis, i0 + chunk);
+    const uint G = max(p.base.heads / p.base.hk, 1u);
+    const uint lanes = p.base.head_dim / 8u;
+    const bool la = lane < lanes;
+    const float sl2 = p.base.scale * kQw4Log2e;
+
+    for (uint hh = sg; hh < G; hh += 8u) {
+        const uint h = kvh * G + hh;
+        float qf[8];
+        float o[8];
+        for (uint e = 0u; e < 8u; ++e) {
+            qf[e] = 0.0f;
+            o[e] = 0.0f;
+        }
+        if (la) {
+            qw4_unpack8(*reinterpret_cast<device const uint4*>(q + ulong(r) * p.base.q_row_stride +
+                                                              ulong(h) * p.base.q_head_stride + lane * 8u),
+                        qf);
+        }
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (uint i = i0; i < i1; i += 4u) {
+            const uint nb = min(4u, i1 - i);
+            uint4 kq[4];
+            uint4 vq[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                kq[b] = uint4(0u);
+                vq[b] = uint4(0u);
+                if (b < nb && la) {
+                    const uint pos = qw4_vis_pos(vr, i + b);
+                    if (pos < p.base.pos0) {
+                        const ulong a =
+                            qw4_kv_addr(vr.pt, pos, p.base.page_tokens, p.base.hk, kvh, p.base.head_dim) + lane * 8u;
+                        kq[b] = *reinterpret_cast<device const uint4*>(k_pool + a);
+                        vq[b] = *reinterpret_cast<device const uint4*>(v_pool + a);
+                    } else {
+                        const uint node = qw4_tree_node(p.rt, r, pos - p.base.pos0);
+                        const ulong a = (ulong(node) * p.base.hk + kvh) * p.base.head_dim + lane * 8u;
+                        kq[b] = *reinterpret_cast<device const uint4*>(tree_k + a);
+                        vq[b] = *reinterpret_cast<device const uint4*>(tree_v + a);
+                    }
+                }
+            }
+            float sc[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                float kf[8];
+                qw4_unpack8(kq[b], kf);
+                float acc = 0.0f;
+                for (uint e = 0u; e < 8u; ++e) {
+                    acc = fma(qf[e], kf[e], acc);
+                }
+                sc[b] = (b < nb) ? qw4_simd_sum(acc) * sl2 : -INFINITY;
+            }
+            const float mn = max(max(m, max(sc[0], sc[1])), max(sc[2], sc[3]));
+            const float corr = (m == -INFINITY) ? 0.0f : precise::exp2(m - mn);
+            float pe[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                pe[b] = (b < nb) ? precise::exp2(sc[b] - mn) : 0.0f;
+            }
+            l = (((l * corr + pe[0]) + pe[1]) + pe[2]) + pe[3];
+            for (uint e = 0u; e < 8u; ++e) {
+                o[e] *= corr;
+            }
+            for (uint b = 0u; b < 4u; ++b) {
+                float vf[8];
+                qw4_unpack8(vq[b], vf);
+                for (uint e = 0u; e < 8u; ++e) {
+                    o[e] = fma(pe[b], vf[e], o[e]);
+                }
+            }
+            m = mn;
+        }
+        const ulong slot = (ulong(r) * p.base.heads + h) * p.base.max_splits + s;
+        if (la) {
+            device float4* po = reinterpret_cast<device float4*>(part_o + slot * p.base.head_dim + lane * 8u);
+            po[0] = float4(o[0], o[1], o[2], o[3]);
+            po[1] = float4(o[4], o[5], o[6], o[7]);
+        }
+        if (lane == 0u) {
+            part_ml[slot * 2u] = m;
+            part_ml[slot * 2u + 1u] = l;
+        }
+    }
+}
+
+// qw4_attn_decode_tree: fallback tree attention for geometry where split_ok is false.
+// Grid (H, R) x 256.
+kernel void qw4_attn_decode_tree(
+    device const ushort*             q          [[buffer(0)]],
+    device const ushort*             gate       [[buffer(1)]],
+    device const ushort*             k_pool     [[buffer(2)]],
+    device const ushort*             v_pool     [[buffer(3)]],
+    device const int*                page_table [[buffer(4)]],
+    device const int*                sel        [[buffer(5)]],
+    device const uint*               sel_count  [[buffer(6)]],
+    device const ushort*             tree_k     [[buffer(7)]],
+    device const ushort*             tree_v     [[buffer(8)]],
+    device ushort*                   out        [[buffer(9)]],
+    constant Qw4AttnDecodeTreeParams& p         [[buffer(10)]],
+    uint2                            tg         [[threadgroup_position_in_grid]],
+    uint                             tid        [[thread_index_in_threadgroup]],
+    uint                             sg         [[simdgroup_index_in_threadgroup]],
+    uint                             lane       [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_o[8][QW4_ATTN_MAX_HEAD_DIM];
+
+    const uint h = tg.x;
+    const uint r = tg.y;
+    if (h >= p.base.heads || r >= p.base.rows) {
+        return;
+    }
+    const uint depth_r = qw4_tree_depth(p.rt, r);
+    const uint t = p.base.pos0 + depth_r;
+    const uint kvh = h / max(p.base.heads / p.base.hk, 1u);
+    const uint per = p.base.head_dim / 32u;
+    device const ushort* qr = q + ulong(r) * p.base.q_row_stride + ulong(h) * p.base.q_head_stride;
+
+    float qf[8];
+    float o[8];
+    for (uint i = 0u; i < 8u; ++i) {
+        qf[i] = (i < per) ? qw4_bf2f(qr[lane + 32u * i]) : 0.0f;
+        o[i] = 0.0f;
+    }
+    const float sl2 = p.base.scale * kQw4Log2e;
+
+    Qw4Visible vis;
+    vis.selrow = sel + ulong(r) * p.base.sel_stride;
+    const uint cg = (t + 1u) / QW4_QSA_RATIO;
+    if (cg > p.budget_groups) {
+        const uint nsel = sel_count[r];
+        vis.nsel4 = nsel * QW4_QSA_RATIO;
+        vis.tail0 = cg * QW4_QSA_RATIO;
+        vis.nvis = vis.nsel4 + (t + 1u - vis.tail0);
+    } else {
+        vis.nsel4 = 0u;
+        vis.tail0 = 0u;
+        vis.nvis = t + 1u;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    for (uint i = sg; i < vis.nvis; i += 8u) {
+        const uint pos = qw4_visible_pos(vis, i);
+        const bool in_tree = (pos >= p.base.pos0);
+        device const ushort* k_ptr;
+        device const ushort* v_ptr;
+        if (in_tree) {
+            const uint node = qw4_tree_node(p.rt, r, pos - p.base.pos0);
+            const ulong a = (ulong(node) * p.base.hk + kvh) * p.base.head_dim;
+            k_ptr = tree_k + a;
+            v_ptr = tree_v + a;
+        } else {
+            const ulong a = qw4_kv_addr(page_table, pos, p.base.page_tokens, p.base.hk, kvh, p.base.head_dim);
+            k_ptr = k_pool + a;
+            v_ptr = v_pool + a;
+        }
+        float acc = 0.0f;
+        for (uint e = 0u; e < per; ++e) {
+            acc = fma(qf[e], qw4_bf2f(k_ptr[lane + 32u * e]), acc);
+        }
+        const float s2 = qw4_simd_sum(acc) * sl2;
+        const float mn = max(m, s2);
+        const float corr = precise::exp2(m - mn);
+        const float pe = precise::exp2(s2 - mn);
+        l = fma(l, corr, pe);
+        for (uint e = 0u; e < per; ++e) {
+            o[e] = fma(pe, qw4_bf2f(v_ptr[lane + 32u * e]), o[e] * corr);
+        }
+        m = mn;
+    }
+    if (lane == 0u) {
+        tg_m[sg] = m;
+        tg_l[sg] = l;
+    }
+    for (uint e = 0u; e < per; ++e) {
+        tg_o[sg][lane + 32u * e] = o[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint d = tid; d < p.base.head_dim; d += 256u) {
+        float M = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            M = max(M, tg_m[s]);
+        }
+        float L = 0.0f;
+        float O = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            const float f = (tg_m[s] == -INFINITY) ? 0.0f : precise::exp2(tg_m[s] - M);
+            L = fma(tg_l[s], f, L);
+            O = fma(tg_o[s][d], f, O);
+        }
+        const float ov = qw4_rA(precise::divide(O, L));
+        const float gv = qw4_rA(qw4_sigmoid(qw4_bf2f(
+            gate[ulong(r) * p.base.g_row_stride + ulong(h) * p.base.g_head_stride + d])));
+        out[ulong(r) * p.base.o_row_stride + ulong(h) * p.base.o_head_stride + d] = qw4_f2bf(ov * gv);
+    }
+}
+
+// qw4_kv_append_tree: compacts accepted chain[0..accepted-1] from tree_{k,v} into paged {k,v}_pool at pos0..
+// Grid (ceil(Hk * head_dim / 256), accepted) x 256.
+kernel void qw4_kv_append_tree(
+    device const ushort*           tree_k     [[buffer(0)]],
+    device const ushort*           tree_v     [[buffer(1)]],
+    device const int*              page_table [[buffer(2)]],
+    device ushort*                 k_pool     [[buffer(3)]],
+    device ushort*                 v_pool     [[buffer(4)]],
+    constant Qw4KvAppendTreeParams& p         [[buffer(5)]],
+    uint2                          gid        [[thread_position_in_grid]])
+{
+    const uint e = gid.x;
+    const uint r = gid.y;
+    if (e >= p.hk * p.head_dim || r >= p.accepted) {
+        return;
+    }
+    const uint node = qw4_chain_node(p.chain_packed, r);
+    const uint kvh = e / p.head_dim;
+    const uint d = e % p.head_dim;
+    const ulong a = qw4_kv_addr(page_table, p.pos0 + r, p.page_tokens, p.hk, kvh, p.head_dim) + d;
+    k_pool[a] = tree_k[ulong(node) * p.k_row_stride + e];
+    v_pool[a] = tree_v[ulong(node) * p.v_row_stride + e];
+}
+
+// qw4_gather_rows_bf16: gathers BF16 rows dst[r] = src[chain[r]] (for ikeep & sc.taps compaction on tree commit).
+// Grid (ceil(cols / 256), accepted) x 256.
+kernel void qw4_gather_rows_bf16(
+    device const ushort*         src [[buffer(0)]],
+    device ushort*               dst [[buffer(1)]],
+    constant Qw4GatherRowsParams& p  [[buffer(2)]],
+    uint2                        gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= p.cols || r >= p.accepted) {
+        return;
+    }
+    const uint node = qw4_chain_node(p.chain_packed, r);
+    dst[ulong(r) * p.dst_stride + c] = src[ulong(node) * p.src_stride + c];
+}

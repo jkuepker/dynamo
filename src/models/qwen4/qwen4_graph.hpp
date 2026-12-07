@@ -144,8 +144,9 @@ struct BuildFpInputs {
     bool        dq_no_shared_rot = false; // "P6QR": DYNAMO_NO_P6C_DQ_SHARED_ROT
     bool        dq_a8_prefill    = false; // "P6A8": DYNAMO_P6_A8_PREFILL on a DynamoQ bundle
     // ---- P6 Phase D NAX-Draft-16 (salted ONLY when active: M5 / B / C fingerprints are unchanged) ----
-    bool        p6_nd16          = false; // "P6N6": SpecMode::NaxDraft16 active
-    bool        p6_no_tree16     = false; // "P6NT": DYNAMO_NO_P6D_TREE16=1
+    bool        p6_nd16           = false; // "P6N6": SpecMode::NaxDraft16 active
+    bool        p6_no_tree16      = false; // "P6NT": DYNAMO_NO_P6D_TREE16=1
+    bool        p6_no_tree_branch = false; // "P6NB": DYNAMO_NO_P6D_TREE_BRANCH=1
 };
 Hash256 compute_build_fp(const BuildFpInputs& in);
 

@@ -177,6 +177,8 @@ inline constexpr uint32_t kQw4FlagDrafterBundle = 1u << 5;
 // build_fp salts for Phase D (hashed ONLY when NAX-Draft-16 is active).
 inline constexpr uint32_t kSaltP6dNaxDraft16    = 0x50364E36u; // "P6N6": SpecMode::NaxDraft16 active
 inline constexpr uint32_t kSaltP6dNoTree16      = 0x50364E54u; // "P6NT": DYNAMO_NO_P6D_TREE16=1 linear trunk fallback
+inline constexpr uint32_t kSaltP6dNoTreeBranch  = 0x50364E42u; // "P6NB": DYNAMO_NO_P6D_TREE_BRANCH=1 linear R=16
 inline constexpr const char* kEnvNoTree16       = "DYNAMO_NO_P6D_TREE16";
+inline constexpr const char* kEnvNoTreeBranch   = "DYNAMO_NO_P6D_TREE_BRANCH";
 
 } // namespace dynamo::qwen4

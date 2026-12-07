@@ -85,12 +85,18 @@ public:
     uint32_t slot_valid_pos_lo(uint32_t slot) const noexcept;
     void     reset_slot(uint32_t slot, uint32_t pos = 0u) noexcept;
 
-    // Host accessors to scratch views (caller-visible on shared UM buffers).
-    BufferView x0_scratch() const noexcept { return x0_.view(); }
-    BufferView hfinal_view() const noexcept { return hfinal_.view(); }
-    BufferView logits_view() const noexcept { return logits_.view(); }
-    BufferView top_ids_view() const noexcept { return top_ids_.view(); }
-    BufferView top_probs_view() const noexcept { return top_probs_.view(); }
+    // Host accessors to scratch & LUT views (caller-visible on shared UM buffers).
+    BufferView      x0_scratch() const noexcept { return x0_.view(); }
+    BufferView      hfinal_view() const noexcept { return hfinal_.view(); }
+    BufferView      logits_view() const noexcept { return logits_.view(); }
+    BufferView      top_ids_view() const noexcept { return top_ids_.view(); }
+    BufferView      top_probs_view() const noexcept { return top_probs_.view(); }
+    const uint32_t* shortlist_lut_host() const noexcept {
+        return static_cast<const uint32_t*>(shortlist_lut_.host_ptr);
+    }
+    const float*    logits_host() const noexcept { return static_cast<const float*>(logits_.host_ptr); }
+    const int32_t*  top_ids_host() const noexcept { return static_cast<const int32_t*>(top_ids_.host_ptr); }
+    const float*    top_probs_host() const noexcept { return static_cast<const float*>(top_probs_.host_ptr); }
 
     // Encodes context tap ingest into `slot` starting at `pos0` (`rows <= kNd16MaxIngestRows`).
     // `taps` is BF16 [rows, fusion_in] (row stride `tap_row_stride_elems`, 0 = dense `fusion_in`).

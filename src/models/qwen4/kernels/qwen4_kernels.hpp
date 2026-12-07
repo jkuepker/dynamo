@@ -1485,10 +1485,12 @@ public:
     Status dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted, BufferView* inv) const;
 
     // ---- P6 Phase D: R <= 16 tree verify GDN / PLE / Ring helpers ----
-    static constexpr uint32_t kTree16KernelCount = 5;
+    static constexpr uint32_t kTree16KernelCount = 11;
     static constexpr std::array<const char*, kTree16KernelCount> kTree16KernelNames = {
-        "qw4_gdn_conv_tree", "qw4_gdn_recurrent_tree", "qw4_gdn_replay_tree",
-        "qw4_ring_commit_tree", "qw4_ple_conv_tree",
+        "qw4_gdn_conv_tree",     "qw4_gdn_recurrent_tree", "qw4_gdn_replay_tree",
+        "qw4_ring_commit_tree",  "qw4_ple_conv_tree",      "qw4_qsa_compress_tree",
+        "qw4_qsa_score_tree",    "qw4_attn_split_tree",    "qw4_attn_decode_tree",
+        "qw4_kv_append_tree",    "qw4_gather_rows_bf16",
     };
     struct GdnConvTreeArgs {
         BufferView mixed, state_in, w, y;
@@ -1517,6 +1519,35 @@ public:
         bool write_ple = false;
         std::array<int8_t, kMaxTreeRows> parent = {};
     };
+    struct QsaCompressTreeArgs {
+        BufferView k_rows, tail, w, inv_freq, virt_pool;
+        uint32_t rows = 1, pos0 = 0, k_stride = 0;
+        float eps = 1e-6f;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    struct QsaScoreTreeArgs {
+        BufferView q, pool, virt_pool, scores;
+        uint32_t rows = 1, pos0 = 0, n_heads = 0, q_row_stride = 0, q_head_stride = 0, score_stride = 0;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    struct AttnDecodeTreeArgs {
+        BufferView q, gate, k_pool, v_pool, page_table, sel, sel_count, tree_k, tree_v, slots, out;
+        uint32_t rows = 1, pos0 = 0, heads = 0, hk = 0, head_dim = 0, page_tokens = 0, budget_groups = 0;
+        uint32_t q_row_stride = 0, q_head_stride = 0, g_row_stride = 0, g_head_stride = 0, o_row_stride = 0,
+                 o_head_stride = 0, sel_stride = 0;
+        float scale = 0.0f;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    struct KvAppendTreeArgs {
+        BufferView tree_k, tree_v, page_table, k_pool, v_pool;
+        uint32_t accepted = 1, pos0 = 0, hk = 0, head_dim = 0, page_tokens = 0, k_row_stride = 0, v_row_stride = 0;
+        std::array<uint8_t, kMaxTreeRows> chain = {};
+    };
+    struct GatherRowsArgs {
+        BufferView src, dst;
+        uint32_t accepted = 1, cols = 0, src_stride = 0, dst_stride = 0;
+        std::array<uint8_t, kMaxTreeRows> chain = {};
+    };
     Status init_tree16(MetalDevice& dev);
     bool   tree16_ready() const noexcept { return tree16_ready_; }
     Status gdn_conv_tree(MetalCommandStream& s, const GdnConvTreeArgs& a) const;
@@ -1524,6 +1555,11 @@ public:
     Status gdn_replay_tree(MetalCommandStream& s, const GdnReplayTreeArgs& a) const;
     Status ring_commit_tree(MetalCommandStream& s, const RingCommitTreeArgs& a) const;
     Status ple_conv_tree(MetalCommandStream& s, const PleConvTreeArgs& a) const;
+    Status qsa_compress_tree(MetalCommandStream& s, const QsaCompressTreeArgs& a) const;
+    Status qsa_score_tree(MetalCommandStream& s, const QsaScoreTreeArgs& a) const;
+    Status attn_decode_tree(MetalCommandStream& s, const AttnDecodeTreeArgs& a) const;
+    Status kv_append_tree(MetalCommandStream& s, const KvAppendTreeArgs& a) const;
+    Status gather_rows_bf16(MetalCommandStream& s, const GatherRowsArgs& a) const;
 
 private:
     Status dq_moe_check(const DqMoeArgs& a) const;
