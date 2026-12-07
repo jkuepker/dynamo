@@ -2217,7 +2217,9 @@ Status Qwen4Kernels::dq_moe_check(const DqMoeArgs& a) const {
     QW4_REQUIRE((a.flags & ~(QW4_DQ_MOE_FLAG_NO_WHT | QW4_DQ_MOE_FLAG_USE_PLAN | QW4_DQ_MOE_FLAG_FORCE_DIRECT)) == 0u &&
                     !((a.flags & QW4_DQ_MOE_FLAG_USE_PLAN) && (a.flags & QW4_DQ_MOE_FLAG_FORCE_DIRECT)),
                 "dq_moe: bad flags");
-    QW4_REQUIRE((a.bucket_mask & ~7u) == 0 && a.bucket_mask != 0u, "dq_moe: bad bucket mask");
+    const uint32_t mgu = a.bucket_mask_gu != 0u ? a.bucket_mask_gu : a.bucket_mask;
+    const uint32_t mdn = a.bucket_mask_dn != 0u ? a.bucket_mask_dn : a.bucket_mask;
+    QW4_REQUIRE((mgu & ~7u) == 0 && mgu != 0u && (mdn & ~7u) == 0 && mdn != 0u, "dq_moe: bad bucket mask");
     QW4_REQUIRE(has(a.refs, uint64_t(a.n_experts) * sizeof(Qw4DqExpertRef)) && (a.refs.gpu_addr & 7u) == 0,
                 "dq_moe: refs view too small / misaligned");
     QW4_REQUIRE(has(a.ids, uint64_t(P) * 4u) && has(a.weights, uint64_t(P) * 2u), "dq_moe: ids / weights view too small");
@@ -2251,9 +2253,10 @@ Status Qwen4Kernels::dq_moe_gate_up(MetalCommandStream& s, const DqMoeArgs& a) c
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
     const std::array<BufferView, 6> bufs = {a.refs, a.xt, use_plan ? a.plan : a.refs, a.ht, sb, a.ids};
     const uint32_t P = a.rows * a.top_k;
+    const uint32_t mgu = a.bucket_mask_gu != 0u ? a.bucket_mask_gu : a.bucket_mask;
     const uint32_t gx = a.d_ff / QW4_DQ_MOE_BLOCK;
     for (uint32_t b = 0; b < QW4_DQ_MOE_BUCKETS; ++b) {
-        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        if ((mgu & (1u << b)) == 0u) continue;
         const MetalPipeline& pso = pipeline(ks[b]);
         const uint32_t threads = dq_gu_threads(pso);
         QW4_REQUIRE(threads >= QW4_DQ_MOE_GU_MIN_THREADS, "dq_moe_gate_up: pipeline < 256 threads");
@@ -2274,8 +2277,9 @@ Status Qwen4Kernels::dq_moe_down(MetalCommandStream& s, const DqMoeArgs& a) cons
     const uint32_t bits_of[QW4_DQ_MOE_BUCKETS] = {8u, 4u, 2u};
     const std::array<BufferView, 6> bufs = {a.refs, a.ht, use_plan ? a.plan : a.refs, a.weights, a.ye, a.ids};
     const uint32_t P = a.rows * a.top_k;
+    const uint32_t mdn = a.bucket_mask_dn != 0u ? a.bucket_mask_dn : a.bucket_mask;
     for (uint32_t b = 0; b < QW4_DQ_MOE_BUCKETS; ++b) {
-        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        if ((mdn & (1u << b)) == 0u) continue;
         const MetalPipeline& pso = pipeline(ks[b]);
         const uint32_t threads = dq_dn_threads(pso);
         QW4_REQUIRE(threads >= QW4_DQ_MOE_DN_MIN_THREADS, "dq_moe_down: pipeline < 256 threads");
@@ -2313,6 +2317,131 @@ Status Qwen4Kernels::dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHead
     const std::array<BufferView, 4> bufs = {a.q, a.s, a.q4, a.scales};
     encode(s, pipeline(Kernel::DqHeadQuantizeQ4G64I8), static_cast<uint32_t>((groups + 255u) / 256u), 1, 1, 256, bufs,
            p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGatedWhtArgs& a) const {
+    QW4_REQUIRE(ready_, "rmsnorm_gated_wht128: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.heads > 0 && a.sign_mode <= 2u, "rmsnorm_gated_wht128: bad rows / heads / sign_mode");
+    const uint32_t w = a.heads * 128u;
+    const uint32_t xrs = or_default(a.x_row_stride, w);
+    const uint32_t zrs = or_default(a.z_row_stride, w);
+    const uint32_t os = or_default(a.out_stride, w);
+    const uint32_t osz = a.out_bf16 ? 2u : 4u;
+    QW4_REQUIRE(xrs >= w && zrs >= w && os >= w && (os % 4u) == 0, "rmsnorm_gated_wht128: bad strides");
+    QW4_REQUIRE(has(a.x, span(a.rows, xrs, w, 2)) && has(a.z, span(a.rows, zrs, w, 2)) &&
+                    has(a.w, 128u * 2u) && has(a.out, span(a.rows, os, w, osz)),
+                "rmsnorm_gated_wht128: view too small");
+    QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, (w / 32u) * 4u), "rmsnorm_gated_wht128: sign_bits too small");
+    Qw4GatedNormWhtParams p{};
+    p.rows = a.rows; p.heads = a.heads; p.x_row_stride = xrs; p.z_row_stride = zrs; p.out_stride = os;
+    p.sign_mode = a.sign_mode; p.seed_lo = static_cast<uint32_t>(a.seed);
+    p.seed_hi = static_cast<uint32_t>(a.seed >> 32); p.flags = a.out_bf16 ? 1u : 0u; p.eps = a.eps;
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.w;
+    const std::array<BufferView, 5> bufs = {a.x, a.z, a.w, sb, a.out};
+    encode(s, pipeline(Kernel::RmsNormGatedWht128), a.heads, a.rows, 1u, 32u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const {
+    QW4_REQUIRE(ready_, "swiglu_wht128: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.n > 0 && (a.n % 128u) == 0 && a.sign_mode <= 2u,
+                "swiglu_wht128: bad rows / n / sign_mode");
+    const uint32_t gs = or_default(a.g_stride, a.n);
+    const uint32_t us = or_default(a.u_stride, a.n);
+    const uint32_t os = or_default(a.out_stride, a.n);
+    const uint32_t osz = a.out_bf16 ? 2u : 4u;
+    QW4_REQUIRE(gs >= a.n && us >= a.n && os >= a.n && (os % 4u) == 0, "swiglu_wht128: bad strides");
+    QW4_REQUIRE(has(a.g, span(a.rows, gs, a.n, 2)) && has(a.u, span(a.rows, us, a.n, 2)) &&
+                    has(a.out, span(a.rows, os, a.n, osz)),
+                "swiglu_wht128: view too small");
+    QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, (a.n / 32u) * 4u), "swiglu_wht128: sign_bits too small");
+    Qw4SwigluWhtParams p{};
+    p.rows = a.rows; p.n = a.n; p.g_stride = gs; p.u_stride = us; p.out_stride = os;
+    p.sign_mode = a.sign_mode; p.seed_lo = static_cast<uint32_t>(a.seed);
+    p.seed_hi = static_cast<uint32_t>(a.seed >> 32); p.flags = a.out_bf16 ? 1u : 0u;
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.g;
+    const std::array<BufferView, 4> bufs = {a.g, a.u, sb, a.out};
+    encode(s, pipeline(Kernel::SwigluWht128), a.n / 128u, a.rows, 1u, 32u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownCombineArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_moe_down_combine: kernels not initialised");
+    QW4_REQUIRE(a.bits == 8u || a.bits == 4u, "dq_moe_down_combine: bits must be 8 | 4");
+    const uint32_t P = a.rows * a.top_k;
+    QW4_REQUIRE(a.rows >= 1u && a.top_k >= 1u && a.top_k <= 16u && P <= QW4_DQ_MOE_MAX_PAIRS,
+                "dq_moe_down_combine: rows * top_k must be 1..128");
+    QW4_REQUIRE(a.d_model > 0 && a.d_ff > 0 && (a.d_model % 8u) == 0 && (a.d_ff % 128u) == 0,
+                "dq_moe_down_combine: bad d_model / d_ff");
+    QW4_REQUIRE(a.n_experts > 0 && a.n_experts <= (1u << 20), "dq_moe_down_combine: bad n_experts");
+    QW4_REQUIRE(!(a.has_shared_buf && a.has_shared_dq),
+                "dq_moe_down_combine: has_shared_buf and has_shared_dq are mutually exclusive");
+    const uint32_t os = or_default(a.out_stride, a.d_model);
+    const uint32_t ss = or_default(a.shared_stride, a.d_model);
+    const uint32_t gs = or_default(a.gate_stride, 1u);
+    const uint32_t hcrs = or_default(a.hc_row_stride, a.hc_count * a.d_model);
+    const uint32_t injs = or_default(a.inj_stride, a.hc_count);
+    QW4_REQUIRE(os >= a.d_model && ss >= a.d_model && gs >= 1u, "dq_moe_down_combine: bad strides");
+    QW4_REQUIRE(has(a.refs, uint64_t(a.n_experts) * sizeof(Qw4DqExpertRef)) && (a.refs.gpu_addr & 7u) == 0,
+                "dq_moe_down_combine: refs view too small / misaligned");
+    QW4_REQUIRE(has(a.ht, uint64_t(P) * a.d_ff * 4u) && a16(a.ht),
+                "dq_moe_down_combine: ht view too small / misaligned");
+    QW4_REQUIRE(has(a.ids, uint64_t(P) * 4u) && has(a.weights, uint64_t(P) * 2u),
+                "dq_moe_down_combine: ids / weights view too small");
+    QW4_REQUIRE(has(a.out, span(a.rows, os, a.d_model, 2)), "dq_moe_down_combine: out view too small");
+
+    auto lg_of = [](uint32_t b, uint32_t k) {
+        const uint32_t cpr = k * b / 8u / 16u;
+        uint32_t l = QW4_DQ_MOE_LG_MAX;
+        while (l > cpr && l > 1u) l >>= 1;
+        return l;
+    };
+    const uint32_t lg = lg_of(a.bits, a.d_ff);
+    if (a.has_shared_buf) {
+        QW4_REQUIRE(has(a.shared, span(a.rows, ss, a.d_model, 2)) && has(a.shared_gate, span(a.rows, gs, 1u, 2)),
+                    "dq_moe_down_combine: shared / gate view too small");
+    } else if (a.has_shared_dq) {
+        QW4_REQUIRE(a.sh_d_ff > 0 && (a.sh_d_ff % 128u) == 0 && (a.sh_group == 64u || a.sh_group == 128u),
+                    "dq_moe_down_combine: bad shared_dq sh_d_ff / sh_group");
+        QW4_REQUIRE(lg_of(a.bits, a.sh_d_ff) == lg,
+                    "dq_moe_down_combine: shared_dq LG must match routed LG");
+        QW4_REQUIRE(has(a.sh_q, uint64_t(a.d_model) * a.sh_d_ff * a.bits / 8u) &&
+                        has(a.sh_s, uint64_t(a.d_model) * (a.sh_d_ff / a.sh_group) * 2u) &&
+                        has(a.sh_ht, uint64_t(a.rows) * a.sh_d_ff * 4u) && a16(a.sh_ht) &&
+                        has(a.shared_gate, span(a.rows, gs, 1u, 2)),
+                    "dq_moe_down_combine: shared_dq buffers too small");
+    }
+    if (a.hc_fuse) {
+        QW4_REQUIRE(a.hc_count > 0 && a.hc_count <= 8u &&
+                        has(a.hc_x, span(a.rows, hcrs, a.hc_count * a.d_model, 2)) &&
+                        has(a.hc_inj, span(a.rows, injs, a.hc_count, 2)),
+                    "dq_moe_down_combine: hc_fuse views too small");
+    }
+
+    Qw4DqMoeDownCombineParams p{};
+    p.rows = a.rows; p.top_k = a.top_k; p.d_model = a.d_model; p.d_ff = a.d_ff; p.n_experts = a.n_experts;
+    p.out_stride = os; p.shared_stride = ss; p.gate_stride = gs;
+    p.hc_count = a.hc_count; p.hc_row_stride = hcrs; p.inj_stride = injs;
+    p.flags = (a.has_shared_buf ? QW4_DQ_DC_HAS_SHARED_BUF : 0u) |
+              (a.has_shared_dq ? QW4_DQ_DC_HAS_SHARED_DQ : 0u) |
+              (a.sh_bf16 ? QW4_DQ_DC_SH_BF16 : 0u) |
+              (a.hc_fuse ? QW4_DQ_DC_HC_FUSE : 0u) |
+              (a.hf_bitwise ? QW4_DQ_DC_HF_BITWISE : 0u);
+    p.sh_d_ff = a.sh_d_ff;
+    p.sh_group = a.sh_group;
+
+    const BufferView ph = a.out;
+    const BufferView b4 = a.has_shared_dq ? a.sh_q : (a.has_shared_buf ? a.shared : ph);
+    const BufferView b5 = a.has_shared_dq ? a.sh_s : ph;
+    const BufferView b6 = a.has_shared_dq ? a.sh_ht : ph;
+    const BufferView b7 = (a.has_shared_dq || a.has_shared_buf) ? a.shared_gate : ph;
+    const BufferView b9 = a.hc_fuse ? a.hc_x : ph;
+    const BufferView b10 = a.hc_fuse ? a.hc_inj : ph;
+    const std::array<BufferView, 11> bufs = {a.refs, a.ht, a.ids, a.weights, b4, b5, b6, b7, a.out, b9, b10};
+    const uint32_t rpt = 4u * (32u / lg) * 2u;
+    const Kernel kk = (a.bits == 8u) ? Kernel::DqMoeDownCombineI8 : Kernel::DqMoeDownCombineI4;
+    encode(s, pipeline(kk), ceil_div(a.d_model, rpt), a.rows, 1u, 128u, bufs, p);
     return Status::Ok();
 }
 
@@ -2377,7 +2506,10 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     QW4_REQUIRE(a.d_model > 0 && a.d_ff > 0 && (a.d_model % 128u) == 0 && (a.d_ff % 128u) == 0,
                 "dq_moe_nax: d_model and d_ff must be multiples of 128");
     QW4_REQUIRE(a.n_experts > 0 && a.n_experts <= 1024u && a.sign_mode <= 2u, "dq_moe_nax: bad n_experts / sign_mode");
-    QW4_REQUIRE((a.bucket_mask & kDqBucketMaskI2) == 0u && (a.bucket_mask & ~3u) == 0u && a.bucket_mask != 0u,
+    const uint32_t mgu = a.bucket_mask_gu != 0u ? a.bucket_mask_gu : a.bucket_mask;
+    const uint32_t mdn = a.bucket_mask_dn != 0u ? a.bucket_mask_dn : a.bucket_mask;
+    QW4_REQUIRE((mgu & kDqBucketMaskI2) == 0u && (mgu & ~3u) == 0u && mgu != 0u &&
+                    (mdn & kDqBucketMaskI2) == 0u && (mdn & ~3u) == 0u && mdn != 0u,
                 "dq_moe_nax: INT2 experts must take the STRICT path");
     const uint32_t xs = or_default(a.x_stride, a.d_model);
     QW4_REQUIRE(xs >= a.d_model && (xs % 8u) == 0, "dq_moe_nax: x_stride must be >= d_model and a multiple of 8");
@@ -2438,7 +2570,7 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     barrier(s);
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
     for (uint32_t b = 0; b < 2u; ++b) {
-        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        if (((mgu & 3u) & (1u << b)) == 0u) continue;
         p.bucket = b;
         const std::array<BufferView, 5> bufs = {a.refs, xsv, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u), hs, sb};
         s.dispatch_threadgroups_indirect(dq_nax_pipes_[3u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
@@ -2446,7 +2578,7 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     }
     barrier(s);
     for (uint32_t b = 0; b < 2u; ++b) {
-        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        if (((mdn & 3u) & (1u << b)) == 0u) continue;
         p.bucket = b;
         const std::array<BufferView, 6> bufs = {
             a.refs, hs, tiles_dn.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),

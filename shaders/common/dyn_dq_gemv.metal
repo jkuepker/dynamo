@@ -53,15 +53,24 @@ static inline uint dq_gemv_lg(uint chunks) {
     return l;
 }
 
-static inline void dq_gemv_store(device void* y, uint y_stride, uint r, uint n, float v, uint mode) {
-    const ulong i = ulong(r) * ulong(y_stride) + n;
-    if ((mode & DQ_MODE_OUT_F32) != 0u) {
+static inline void dq_gemv_store(device void* y, device ushort* hc_x, device const ushort* hc_inj,
+                                 constant DqGemvParams& p, uint r, uint n, float v) {
+    const ulong i = ulong(r) * ulong(p.y_stride) + n;
+    if ((p.mode & DQ_MODE_OUT_F32) != 0u) {
         reinterpret_cast<device float*>(y)[i] = v;
-    } else if ((mode & DQ_MODE_RESIDUAL) != 0u) {
+    } else if ((p.mode & DQ_MODE_RESIDUAL) != 0u) {
         device ushort* yb = reinterpret_cast<device ushort*>(y);
         yb[i] = dq_f2bf(dq_bf16_to_f32(yb[i]) + dq_rA(v));
     } else {
-        reinterpret_cast<device ushort*>(y)[i] = dq_f2bf(v);
+        const ushort ob = dq_f2bf(v);
+        reinterpret_cast<device ushort*>(y)[i] = ob;
+        if ((p.mode & DQ_MODE_HC_FUSE) != 0u) {
+            const float yv = dq_bf16_to_f32(ob);
+            for (uint st = 0u; st < p.hc_count; ++st) {
+                const ulong xi = ulong(r) * ulong(p.hc_row_stride) + ulong(st) * ulong(p.N) + n;
+                hc_x[xi] = dq_hc_write_elem(hc_x[xi], yv, dq_bf16_to_f32(hc_inj[ulong(r) * ulong(p.inj_stride) + st]));
+            }
+        }
     }
 }
 
@@ -150,7 +159,8 @@ static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, device const floa
 
 template <uint BITS, uint RMAX>
 static inline void dq_gemv_run(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
-                               device float* part, constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
+                               device float* part, device ushort* hc_x, device const ushort* hc_inj,
+                               constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
                                threadgroup float* red) {
     constexpr uint EPC = 128u / BITS;  // elements per 16-byte chunk
     constexpr uint NR = DqGemvTraits<BITS>::NR;
@@ -268,7 +278,7 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
             for (uint r = 0u; r < RMAX; ++r) {
                 if (RMAX == 1u || r < R) {
                     if (S == 1u) {
-                        dq_gemv_store(y, p.y_stride, r, n, acc[nr][r], p.mode);
+                        dq_gemv_store(y, hc_x, hc_inj, p, r, n, acc[nr][r]);
                     } else {
                         part[(ulong(tg.y) * ulong(R) + r) * ulong(N) + n] = acc[nr][r];
                     }
@@ -280,29 +290,32 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
 
 template <uint BITS>
 static inline void dq_gemv_impl(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
-                                device float* part, constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
+                                device float* part, device ushort* hc_x, device const ushort* hc_inj,
+                                constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
                                 threadgroup float* red) {
     const uint R = p.R;
     if (R <= 1u) {
-        dq_gemv_run<BITS, 1u>(w, s, xt, y, part, p, tg, sg, lane, red);
+        dq_gemv_run<BITS, 1u>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
     } else if (R == 2u) {
-        dq_gemv_run<BITS, 2u>(w, s, xt, y, part, p, tg, sg, lane, red);
+        dq_gemv_run<BITS, 2u>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
     } else if (R <= 4u) {
-        dq_gemv_run<BITS, 4u>(w, s, xt, y, part, p, tg, sg, lane, red);
+        dq_gemv_run<BITS, 4u>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
     } else {
-        dq_gemv_run<BITS, 8u>(w, s, xt, y, part, p, tg, sg, lane, red);
+        dq_gemv_run<BITS, 8u>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
     }
 }
 
 #define DQ_GEMV_KERNEL(SUF, BITS)                                                                                    \
     kernel void dyn_dq_gemv_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],       \
                                   device const float* xt [[buffer(2)]], device void* y [[buffer(3)]],              \
-                                  device float* part [[buffer(4)]], constant DqGemvParams& p [[buffer(5)]],        \
+                                  device float* part [[buffer(4)]], device ushort* hc_x [[buffer(5)]],             \
+                                  device const ushort* hc_inj [[buffer(6)]],                                       \
+                                  constant DqGemvParams& p [[buffer(7)]],                                          \
                                   threadgroup float* red [[threadgroup(0)]],                                       \
                                   uint2 tg [[threadgroup_position_in_grid]],                                       \
                                   uint sg [[simdgroup_index_in_threadgroup]],                                      \
                                   uint lane [[thread_index_in_simdgroup]]) {                                       \
-        dq_gemv_impl<BITS>(w, s, xt, y, part, p, tg, sg, lane, red);                                                \
+        dq_gemv_impl<BITS>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);                                 \
     }
 
 DQ_GEMV_KERNEL(i8, 8u)
@@ -310,9 +323,10 @@ DQ_GEMV_KERNEL(i4, 4u)
 DQ_GEMV_KERNEL(i2, 2u)
 
 // Split-K combine: v = part[0] + part[1] + ... (s ascending), then the GEMV epilogue.
-// Grid (ceil(N / 256), R) x 256 threads. Buffers: 0 part | 1 y | 2 DqGemvParams.
+// Grid (ceil(N / 256), R) x 256 threads. Buffers: 0 part | 1 y | 2 hc_x | 3 hc_inj | 4 DqGemvParams.
 kernel void dyn_dq_gemv_reduce(device const float* part [[buffer(0)]], device void* y [[buffer(1)]],
-                               constant DqGemvParams& p [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                               device ushort* hc_x [[buffer(2)]], device const ushort* hc_inj [[buffer(3)]],
+                               constant DqGemvParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     const uint n = tg.x * 256u + tid;
     const uint r = tg.y;
@@ -325,5 +339,5 @@ kernel void dyn_dq_gemv_reduce(device const float* part [[buffer(0)]], device vo
     for (uint s = 1u; s < S; ++s) {
         v += part[(ulong(s) * ulong(R) + r) * ulong(p.N) + n];
     }
-    dq_gemv_store(y, p.y_stride, r, n, v, p.mode);
+    dq_gemv_store(y, hc_x, hc_inj, p, r, n, v);
 }

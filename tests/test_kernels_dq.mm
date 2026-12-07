@@ -1170,6 +1170,96 @@ void test_linear() {
     }
 }
 
+void test_hc_fuse() {
+    std::printf("\n-- hc_fuse: fused HcWrite epilogue (GEMV R=1..8 split_k={1,4} + NAX M=72) == CPU HcWrite 0-bit --\n");
+    constexpr uint32_t K = 512, N = 256, HC = 4, HCRS = HC * N;
+    auto cpu_hc = [&](std::vector<uint16_t>* x, const uint16_t* y, const uint16_t* inj, uint32_t rows) {
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t st = 0; st < HC; ++st) {
+                const float iv = bf2f(inj[size_t(r) * HC + st]);
+                for (uint32_t n = 0; n < N; ++n) {
+                    const size_t xi = size_t(r) * HCRS + size_t(st) * N + n;
+                    (*x)[xi] = f2bf(bf2f((*x)[xi]) + bf2f(f2bf(bf2f(y[size_t(r) * N + n]) * iv)));
+                }
+            }
+        }
+    };
+    uint64_t seed = 0x4C46555345ull;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        HostW w = make_w(N, K, bits, 128, ++seed);
+        DevW d = upload(w);
+        for (uint32_t sk : {1u, 4u}) {
+            for (uint32_t R : {1u, 3u, 8u}) {
+                const std::vector<float> xt = rand_vec(size_t(R) * K, ++seed, 2.0);
+                std::vector<uint16_t> x0_bf(size_t(R) * HCRS), inj_bf(size_t(R) * HC);
+                Rng rr(++seed);
+                for (auto& v : x0_bf) v = f2bf(float(rr.sym()));
+                for (auto& v : inj_bf) v = f2bf(float(rr.uni() * 2.0));
+                Buf dxt = upload_vec(xt);
+                Buf y_ref = make_buf(uint64_t(R) * N * 2);
+                Buf y_fus = make_buf(uint64_t(R) * N * 2);
+                Buf part = make_buf(uint64_t(sk) * R * N * 4);
+                Buf hx = upload_vec(x0_bf);
+                Buf hinj = upload_vec(inj_bf);
+                RUN_OK("hc_fuse ref gemv", {
+                    DqGemvArgs g;
+                    g.w = d.w; g.xt = dxt.view(); g.y = y_ref.view(); g.part = part.view();
+                    g.rows = R; g.split_k = sk;
+                    return DK().gemv(s, g);
+                });
+                RUN_OK("hc_fuse gemv", {
+                    DqGemvArgs g;
+                    g.w = d.w; g.xt = dxt.view(); g.y = y_fus.view(); g.part = part.view();
+                    g.hc_x = hx.view(); g.hc_inj = hinj.view();
+                    g.rows = R; g.split_k = sk;
+                    g.hc_fuse = true; g.hc_count = HC; g.hc_row_stride = HCRS; g.inj_stride = HC;
+                    return DK().gemv(s, g);
+                });
+                std::vector<uint16_t> x_ref = x0_bf;
+                cpu_hc(&x_ref, y_ref.as<uint16_t>(), inj_bf.data(), R);
+                const bool same_y = std::memcmp(y_ref.as<void>(), y_fus.as<void>(), size_t(R) * N * 2) == 0;
+                const bool same_x = std::memcmp(x_ref.data(), hx.as<void>(), size_t(R) * HCRS * 2) == 0;
+                report(same_y && same_x, "%s gemv hc_fuse split=%u R=%u: y==ref %d, X==cpu_hc %d (0-bit)",
+                       bits_name(bits), sk, R, int(same_y), int(same_x));
+            }
+        }
+        // NAX GEMM hc_fuse at M = 72 (interior + ragged edge tile).
+        if (bits != 2u || DK().has_kernel(DqKernel::NaxI2)) {
+            constexpr uint32_t M = 72;
+            const std::vector<uint16_t> xb = to_bf(rand_vec(size_t(M) * K, ++seed, 2.0));
+            std::vector<uint16_t> x0_bf(size_t(M) * HCRS), inj_bf(size_t(M) * HC);
+            Rng rr(++seed);
+            for (auto& v : x0_bf) v = f2bf(float(rr.sym()));
+            for (auto& v : inj_bf) v = f2bf(float(rr.uni() * 2.0));
+            Buf dxb = upload_vec(xb);
+            Buf y_ref = make_buf(uint64_t(M) * N * 2);
+            Buf y_fus = make_buf(uint64_t(M) * N * 2);
+            Buf hx = upload_vec(x0_bf);
+            Buf hinj = upload_vec(inj_bf);
+            RUN_OK("hc_fuse ref nax", {
+                DqGemmNaxArgs g;
+                g.w = d.w; g.x = dxb.view(); g.y = y_ref.view();
+                g.rows = M; g.amode = DqAMode::Bf16;
+                return DK().gemm_nax(s, g);
+            });
+            RUN_OK("hc_fuse nax", {
+                DqGemmNaxArgs g;
+                g.w = d.w; g.x = dxb.view(); g.y = y_fus.view();
+                g.hc_x = hx.view(); g.hc_inj = hinj.view();
+                g.rows = M; g.amode = DqAMode::Bf16;
+                g.hc_fuse = true; g.hc_count = HC; g.hc_row_stride = HCRS; g.inj_stride = HC;
+                return DK().gemm_nax(s, g);
+            });
+            std::vector<uint16_t> x_ref = x0_bf;
+            cpu_hc(&x_ref, y_ref.as<uint16_t>(), inj_bf.data(), M);
+            const bool same_y = std::memcmp(y_ref.as<void>(), y_fus.as<void>(), size_t(M) * N * 2) == 0;
+            const bool same_x = std::memcmp(x_ref.data(), hx.as<void>(), size_t(M) * HCRS * 2) == 0;
+            report(same_y && same_x, "%s nax M=%u hc_fuse: y==ref %d, X==cpu_hc %d (0-bit)",
+                   bits_name(bits), M, int(same_y), int(same_x));
+        }
+    }
+}
+
 // =====================================================================================================================
 // gather
 // =====================================================================================================================
@@ -1246,64 +1336,75 @@ void test_bench() {
         uint32_t k, n;
     };
     const Shape shapes[] = {{2048, 8192}, {2048, 2048}};
-    for (const Shape& sh : shapes) {
-        const uint32_t K = sh.k, N = sh.n, bits = 4, G = 128;
-        const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
-        const uint64_t per = align_up(wb, 16384) + align_up(sb, 16384);
-        const uint32_t copies = uint32_t(std::max<uint64_t>(1, (768ull << 20) / per));  // > SLC => DRAM-bound
-        Buf big = make_buf(per * copies);
-        std::memset(big.as<void>(), 0x5A, size_t(per * copies));
-        for (uint32_t c = 0; c < copies; ++c) {
-            uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * per + align_up(wb, 16384));
-            for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;  // fp16 0.0625
-        }
-        auto weight = [&](uint32_t c) {
-            DqWeight w;
-            w.q = big.at(c * per, wb);
-            w.scales = big.at(c * per + align_up(wb, 16384), sb);
-            w.n = N;
-            w.k = K;
-            w.bits = bits;
-            w.group_size = G;
-            return w;
-        };
-        Buf xt = upload_vec(rand_vec(size_t(8) * K, 1, 4.0));
-        Buf y = make_buf(uint64_t(8) * N * 2);
-        Buf part = make_buf(uint64_t(8) * 8 * N * 4);
-        const uint32_t S = dq_gemv_split_k(N, K, bits);
-        for (uint32_t R : {1u, 4u, 8u}) {
-            double us[4] = {0, 0, 0, 0};  // hot serial, hot pipelined, cold serial, cold pipelined
-            for (int v = 0; v < 4; ++v) {
-                const bool cold = v >= 2, serial = (v % 2) == 0;
-                const uint32_t iters = cold ? std::min<uint32_t>(copies, 200) : 200;
-                auto enc = [&](MetalCommandStream& s) -> Status {
-                    for (uint32_t i = 0; i < iters; ++i) {
-                        DqGemvArgs g;
-                        g.w = weight(cold ? i % copies : 0);
-                        g.xt = xt.view();
-                        g.y = y.view();
-                        g.part = part.view();
-                        g.rows = R;
-                        const Status st = DK().gemv(s, g);
-                        if (!st.ok()) return st;
-                        if (serial || S > 1) s.stage_barrier(StageBarrier::DispatchToDispatch);
-                    }
-                    return Status::Ok();
-                };
-                time_frame(enc, iters, &ok);  // warm-up
-                us[v] = time_frame(enc, iters, &ok);
+    for (uint32_t bits : {4u, 8u}) {
+        const Shape shapes_i4[] = {{2048, 8192}, {2048, 2048}};
+        const Shape shapes_i8[] = {{2048, 8192}, {4096, 2048}, {512, 2048}, {2048, 248320}};
+        const Shape* sh_ptr = (bits == 4u) ? shapes_i4 : shapes_i8;
+        const size_t sh_cnt = (bits == 4u) ? 2u : 4u;
+        for (size_t si = 0; si < sh_cnt; ++si) {
+            const Shape& sh = sh_ptr[si];
+            const uint32_t K = sh.k, N = sh.n, G = 128;
+            const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+            const uint64_t per = align_up(wb, 16384) + align_up(sb, 16384);
+            const uint32_t copies = uint32_t(std::max<uint64_t>(N > 65536u ? 2u : 1u, (1024ull << 20) / per));  // > SLC => DRAM-bound
+            Buf big = make_buf(per * copies);
+            std::memset(big.as<void>(), 0x5A, size_t(per * copies));
+            for (uint32_t c = 0; c < copies; ++c) {
+                uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * per + align_up(wb, 16384));
+                for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;  // fp16 0.0625
             }
-            const double bytes = double(wb + sb);
-            std::printf("  [BENCH] dyn_dq_gemv_i4 [%u->%u] R=%u split=%u sg=%u: hot %.2f us (%.0f GB/s) | hot-pipelined "
-                        "%.2f us (%.0f GB/s) | cold %.2f us (%.0f GB/s) | cold-pipelined %.2f us (%.0f GB/s)\n",
-                        K, N, R, S, dq_gemv_sg_split(N, K, bits, S), us[0], bytes / us[0] / 1e3, us[1],
-                        bytes / us[1] / 1e3, us[2], bytes / us[2] / 1e3, us[3], bytes / us[3] / 1e3);
+            auto weight = [&](uint32_t c) {
+                DqWeight w;
+                w.q = big.at(c * per, wb);
+                w.scales = big.at(c * per + align_up(wb, 16384), sb);
+                w.n = N;
+                w.k = K;
+                w.bits = bits;
+                w.group_size = G;
+                return w;
+            };
+            Buf xt = upload_vec(rand_vec(size_t(8) * K, 1, 4.0));
+            Buf y = make_buf(uint64_t(8) * N * 2);
+            Buf part = make_buf(uint64_t(8) * 8 * N * 4);
+            const uint32_t S = dq_gemv_split_k(N, K, bits);
+            const std::vector<uint32_t> rs = (N > 65536u) ? std::vector<uint32_t>{1u, 4u}
+                                                          : std::vector<uint32_t>{1u, 4u, 8u};
+            for (uint32_t R : rs) {
+                double us[4] = {0, 0, 0, 0};  // hot serial, hot pipelined, cold serial, cold pipelined
+                for (int v = 0; v < 4; ++v) {
+                    const bool cold = v >= 2, serial = (v % 2) == 0;
+                    const uint32_t base_it = (N > 65536u) ? 20u : 200u;
+                    const uint32_t iters = cold ? std::min<uint32_t>(copies, base_it) : base_it;
+                    auto enc = [&](MetalCommandStream& s) -> Status {
+                        for (uint32_t i = 0; i < iters; ++i) {
+                            DqGemvArgs g;
+                            g.w = weight(cold ? i % copies : 0);
+                            g.xt = xt.view();
+                            g.y = y.view();
+                            g.part = part.view();
+                            g.rows = R;
+                            const Status st = DK().gemv(s, g);
+                            if (!st.ok()) return st;
+                            if (serial || S > 1) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        }
+                        return Status::Ok();
+                    };
+                    time_frame(enc, iters, &ok);  // warm-up
+                    us[v] = time_frame(enc, iters, &ok);
+                }
+                const double bytes = double(wb + sb);
+                std::printf("  [BENCH] dyn_dq_gemv_i%u [%u->%u] R=%u split=%u sg=%u: hot %.2f us (%.0f GB/s) | hot-pipelined "
+                            "%.2f us (%.0f GB/s) | cold %.2f us (%.0f GB/s) | cold-pipelined %.2f us (%.0f GB/s)\n",
+                            bits, K, N, R, S, dq_gemv_sg_split(N, K, bits, S), us[0], bytes / us[0] / 1e3, us[1],
+                            bytes / us[1] / 1e3, us[2], bytes / us[2] / 1e3, us[3], bytes / us[3] / 1e3);
+            }
         }
     }
-    // NAX prefill M = 2048: device-A GEMM only vs fused WHT-128 vs standalone pre-pass (+ A8 route).
+    // NAX prefill M = 2048 (INT4 and INT8): device-A GEMM only vs fused WHT-128 vs standalone pre-pass (+ A8 route).
+    for (uint32_t bits : {4u, 8u}) {
     for (const Shape& sh : shapes) {
         const uint32_t K = sh.k, N = sh.n, M = 2048;
-        HostW hw = make_w(N, K, 4, 128, 77);
+        HostW hw = make_w(N, K, bits, 128, 77);
         DevW d = upload(hw);
         Buf x = upload_vec(to_bf(rand_vec(size_t(M) * K, 2, 2.0)));
         Buf xtb = make_buf(uint64_t(M) * K * 2);
@@ -1379,14 +1480,15 @@ void test_bench() {
             us[v] = time_frame(loop(v), iters, &ok);
         }
         const double flop = 2.0 * M * N * K;
-        std::printf("  [BENCH] dyn_dq_gemm_nax_i4 [%u->%u] M=%u: GEMM(bf16 x~ device-A) %.1f us (%.1f TFLOPS) | fused WHT "
-                    "%.1f us (+%.1f%%) | pre-pass rot %.1f + GEMM = %.1f us (+%.1f%%) | A8 (i8s + a8_i4) %.1f us (%.2fx)\n",
-                    K, N, M, us[0], flop / us[0] / 1e6, us[1], 100.0 * (us[1] / us[0] - 1.0), us[3], us[2],
-                    100.0 * (us[2] / us[0] - 1.0), us[4], us[2] / us[4]);
+        std::printf("  [BENCH] dyn_dq_gemm_nax_i%u [%u->%u] M=%u: GEMM(bf16 x~ device-A) %.1f us (%.1f TFLOPS) | fused WHT "
+                    "%.1f us (+%.1f%%) | pre-pass rot %.1f + GEMM = %.1f us (+%.1f%%) | A8 (i8s + a8_i%u) %.1f us (%.2fx)\n",
+                    bits, K, N, M, us[0], flop / us[0] / 1e6, us[1], 100.0 * (us[1] / us[0] - 1.0), us[3], us[2],
+                    100.0 * (us[2] / us[0] - 1.0), bits, us[4], us[2] / us[4]);
         std::printf("  [BENCH]   spec §1.3.3 gate: fused overhead must be <= 15%% and not worse than the pre-pass "
                     "(fused %.1f%% vs pre-pass %.1f%%) => %s\n",
                     100.0 * (us[1] / us[0] - 1.0), 100.0 * (us[2] / us[0] - 1.0),
                     (us[1] <= 1.15 * us[0] && us[1] <= us[2]) ? "fused OK" : "fused LOSES (consider default pre-pass)");
+    }
     }
     report(ok, "bench dispatches completed (timings are informational)");
 }
@@ -1437,7 +1539,8 @@ int main(int argc, char** argv) {
         };
         const T tests[] = {{"splitmix", test_splitmix}, {"pack_probe", test_pack_probe}, {"wht", test_wht},
                            {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
-                           {"linear", test_linear},     {"gather", test_gather},         {"bench", test_bench}};
+                           {"linear", test_linear},     {"hc_fuse", test_hc_fuse},       {"gather", test_gather},
+                           {"bench", test_bench}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

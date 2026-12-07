@@ -24,14 +24,16 @@
 #define DQ_NAX_BF_KERNEL(SUF, TB)                                                                                   \
     kernel void dyn_dq_gemm_nax_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],  \
                                       device const void* x [[buffer(2)]], device const uint* sign_bits [[buffer(3)]], \
-                                      device void* y [[buffer(4)]], constant DqNaxParams& p [[buffer(5)]],         \
+                                      device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],             \
+                                      device const ushort* hc_inj [[buffer(6)]],                                   \
+                                      constant DqNaxParams& p [[buffer(7)]],                                       \
                                       threadgroup bfloat* stage [[threadgroup(0)]],                                \
                                       uint2 tg [[threadgroup_position_in_grid]],                                   \
                                       uint sg [[simdgroup_index_in_threadgroup]],                                  \
                                       uint lane [[thread_index_in_simdgroup]]) {                                   \
         threadgroup float tg_s0[DQ_NAX_BN];                                                                        \
         threadgroup float tg_s1[DQ_NAX_BN];                                                                        \
-        dq_nax_gemm_bf_dispatch<TB>(w, s, x, sign_bits, y, p, tg, sg, lane, stage, tg_s0, tg_s1);                  \
+        dq_nax_gemm_bf_dispatch<TB>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0, tg_s1);    \
     }
 
 DQ_NAX_BF_KERNEL(i8, int8_t)

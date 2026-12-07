@@ -111,8 +111,68 @@ struct Qw4DqHeadQ4Params {
     qw4_u32 _pad2;
 };
 
+// qw4_rmsnorm_gated_wht128 / qw4_swiglu_wht128 (Stage E-3 0-bit WHT-128 fusions)
+struct Qw4GatedNormWhtParams {
+    qw4_u32 rows;
+    qw4_u32 heads;
+    qw4_u32 x_row_stride;
+    qw4_u32 z_row_stride;
+    qw4_u32 out_stride;
+    qw4_u32 sign_mode;
+    qw4_u32 seed_lo;
+    qw4_u32 seed_hi;
+    qw4_u32 flags;      // bit 0: out_bf16 (default FP32)
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+    float   eps;
+};
+
+struct Qw4SwigluWhtParams {
+    qw4_u32 rows;
+    qw4_u32 n;
+    qw4_u32 g_stride;
+    qw4_u32 u_stride;
+    qw4_u32 out_stride;
+    qw4_u32 sign_mode;
+    qw4_u32 seed_lo;
+    qw4_u32 seed_hi;
+    qw4_u32 flags;      // bit 0: out_bf16 (default FP32)
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+    qw4_u32 _pad2;
+};
+
+// Stage E-4: fused qw4_dq_moe_down_combine_{i8,i4} (+ optional shared-expert down + HcWrite)
+#define QW4_DQ_DC_HAS_SHARED_BUF 1u
+#define QW4_DQ_DC_HAS_SHARED_DQ  2u
+#define QW4_DQ_DC_SH_BF16        4u
+#define QW4_DQ_DC_HC_FUSE        8u
+#define QW4_DQ_DC_HF_BITWISE    16u
+
+struct Qw4DqMoeDownCombineParams {
+    qw4_u32 rows;
+    qw4_u32 top_k;
+    qw4_u32 d_model;
+    qw4_u32 d_ff;
+    qw4_u32 n_experts;
+    qw4_u32 out_stride;
+    qw4_u32 shared_stride;
+    qw4_u32 gate_stride;
+    qw4_u32 hc_count;
+    qw4_u32 hc_row_stride;
+    qw4_u32 inj_stride;
+    qw4_u32 flags;      // QW4_DQ_DC_*
+    qw4_u32 sh_d_ff;    // shared expert d_ff (HAS_SHARED_DQ)
+    qw4_u32 sh_group;   // shared expert group size 64 | 128 (HAS_SHARED_DQ)
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Qw4DqHeadQ4Params) == 32, "Qw4DqHeadQ4Params size");
+static_assert(sizeof(Qw4GatedNormWhtParams) == 48, "Qw4GatedNormWhtParams size");
+static_assert(sizeof(Qw4SwigluWhtParams) == 48, "Qw4SwigluWhtParams size");
+static_assert(sizeof(Qw4DqMoeDownCombineParams) == 64, "Qw4DqMoeDownCombineParams size");
 static_assert(sizeof(Qw4DqExpertRef) == 72, "Qw4DqExpertRef must be 72 B on host and GPU");
 static_assert(offsetof(Qw4DqExpertRef, bits_gu) == 48 && offsetof(Qw4DqExpertRef, scale_flags) == 64,
               "Qw4DqExpertRef layout");

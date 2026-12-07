@@ -178,7 +178,7 @@ template <typename TB, bool FULL, bool PASS_UP>
 static inline void qw4_dq_nax_gu_pass(device const Qw4DqExpertRef& ref, device const bfloat* xs,
                                       threadgroup ushort* st_h, constant Qw4DqMoeNaxParams& p, uint row0,
                                       uint mrows, uint n0, uint tid, threadgroup float* tg_s0,
-                                      threadgroup float* tg_s1) {
+                                      threadgroup float* tg_s1, threadgroup float* tg_s_all) {
     using namespace mpp::tensor_ops;
     constexpr int GK = 128;
     constexpr int BM = int(QW4_DQ_NAX_BM);
@@ -206,46 +206,86 @@ static inline void qw4_dq_nax_gu_pass(device const Qw4DqExpertRef& ref, device c
             acc[i] = 0.0f;
         }
     }
-    uint g = 0u;
-    for (; g + 1u < KG; g += 2u) {
-        if (g > 0u) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid < QW4_DQ_NAX_GU_BN) {
-            tg_s0[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + g], bf);
-            tg_s1[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + (g + 1u)], bf);
+    if (KG <= 16u) {
+        for (uint i = tid; i < KG * QW4_DQ_NAX_GU_BN; i += 128u) {
+            const uint kg = i / QW4_DQ_NAX_GU_BN;
+            const uint c = i % QW4_DQ_NAX_GU_BN;
+            tg_s_all[i] = dq_scale(w_s[ulong(n0 + c) * ulong(KG) + kg], bf);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
-        auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
-        auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
-        auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
-        op.run(tA0, tB0, p0);
-        op.run(tA1, tB1, p1);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                const uint cn = uint(acc.get_multidimensional_index(i)[0]);
-                acc[i] = fma(p1[i], tg_s1[cn], fma(p0[i], tg_s0[cn], acc[i]));
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_GU_BN;
+            threadgroup const float* s1p = tg_s_all + (g + 1u) * QW4_DQ_NAX_GU_BN;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], s1p[cn], fma(p0[i], s0p[cn], acc[i]));
+                }
             }
         }
-    }
-    if (g < KG) {
-        if (g > 0u) {
+        if (g < KG) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_GU_BN;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], s0p[cn], acc[i]);
+                }
+            }
+        }
+    } else {
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            if (g > 0u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < QW4_DQ_NAX_GU_BN) {
+                tg_s0[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+                tg_s1[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + (g + 1u)], bf);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], tg_s1[cn], fma(p0[i], tg_s0[cn], acc[i]));
+                }
+            }
         }
-        if (tid < QW4_DQ_NAX_GU_BN) {
-            tg_s0[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + g], bf);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
-        auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
-        op.run(tA0, tB0, p0);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                const uint cn = uint(acc.get_multidimensional_index(i)[0]);
-                acc[i] = fma(p0[i], tg_s0[cn], acc[i]);
+        if (g < KG) {
+            if (g > 0u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < QW4_DQ_NAX_GU_BN) {
+                tg_s0[tid] = dq_scale(w_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], tg_s0[cn], acc[i]);
+                }
             }
         }
     }
@@ -273,10 +313,11 @@ template <typename TB, bool FULL>
 static inline void qw4_dq_nax_gu_tile(device const Qw4DqExpertRef& ref, device const bfloat* xs, device ushort* hs,
                                       device const uint* sign_bits, constant Qw4DqMoeNaxParams& p, uint row0,
                                       uint mrows, uint n0, uint tid, threadgroup ushort* st_h,
-                                      threadgroup float* tg_s0, threadgroup float* tg_s1) {
-    qw4_dq_nax_gu_pass<TB, FULL, false>(ref, xs, st_h, p, row0, mrows, n0, tid, tg_s0, tg_s1);
+                                      threadgroup float* tg_s0, threadgroup float* tg_s1,
+                                      threadgroup float* tg_s_all) {
+    qw4_dq_nax_gu_pass<TB, FULL, false>(ref, xs, st_h, p, row0, mrows, n0, tid, tg_s0, tg_s1, tg_s_all);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qw4_dq_nax_gu_pass<TB, FULL, true>(ref, xs, st_h, p, row0, mrows, n0, tid, tg_s0, tg_s1);
+    qw4_dq_nax_gu_pass<TB, FULL, true>(ref, xs, st_h, p, row0, mrows, n0, tid, tg_s0, tg_s1, tg_s_all);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint lane = tid & 31u;
     const uint sg = tid >> 5u;
@@ -306,7 +347,8 @@ template <typename TB, bool FULL>
 static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device const bfloat* hs,
                                       device const uint* sorted, device const ushort* wts, device ushort* ys,
                                       constant Qw4DqMoeNaxParams& p, uint row0, uint mrows, uint n0, uint tid,
-                                      threadgroup float* tg_s0, threadgroup float* tg_s1, threadgroup float* tg_wt) {
+                                      threadgroup float* tg_s0, threadgroup float* tg_s1, threadgroup float* tg_wt,
+                                      threadgroup float* tg_s_all) {
     using namespace mpp::tensor_ops;
     constexpr int GK = 128;
     constexpr int BM = int(QW4_DQ_NAX_BM);
@@ -336,44 +378,84 @@ static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device c
             acc[i] = 0.0f;
         }
     }
-    uint g = 0u;
-    for (; g + 1u < KG; g += 2u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < QW4_DQ_NAX_DN_BN) {
-            tg_s0[tid] = dq_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
-        } else {
-            const uint c = tid - QW4_DQ_NAX_DN_BN;
-            tg_s1[c] = dq_scale(ref.down_s[ulong(n0 + c) * ulong(KG) + (g + 1u)], bf);
+    if (KG <= 8u) {
+        for (uint i = tid; i < KG * QW4_DQ_NAX_DN_BN; i += 128u) {
+            const uint kg = i / QW4_DQ_NAX_DN_BN;
+            const uint c = i % QW4_DQ_NAX_DN_BN;
+            tg_s_all[i] = dq_scale(ref.down_s[ulong(n0 + c) * ulong(KG) + kg], bf);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
-        auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
-        auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
-        auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
-        op.run(tA0, tB0, p0);
-        op.run(tA1, tB1, p1);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                const uint cn = uint(acc.get_multidimensional_index(i)[0]);
-                acc[i] = fma(p1[i], tg_s1[cn], fma(p0[i], tg_s0[cn], acc[i]));
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_DN_BN;
+            threadgroup const float* s1p = tg_s_all + (g + 1u) * QW4_DQ_NAX_DN_BN;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], s1p[cn], fma(p0[i], s0p[cn], acc[i]));
+                }
             }
         }
-    }
-    if (g < KG) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < QW4_DQ_NAX_DN_BN) {
-            tg_s0[tid] = dq_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+        if (g < KG) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_DN_BN;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], s0p[cn], acc[i]);
+                }
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
-        auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
-        op.run(tA0, tB0, p0);
-        _Pragma("clang loop unroll(full)")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                const uint cn = uint(acc.get_multidimensional_index(i)[0]);
-                acc[i] = fma(p0[i], tg_s0[cn], acc[i]);
+    } else {
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < QW4_DQ_NAX_DN_BN) {
+                tg_s0[tid] = dq_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+            } else {
+                const uint c = tid - QW4_DQ_NAX_DN_BN;
+                tg_s1[c] = dq_scale(ref.down_s[ulong(n0 + c) * ulong(KG) + (g + 1u)], bf);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], tg_s1[cn], fma(p0[i], tg_s0[cn], acc[i]));
+                }
+            }
+        }
+        if (g < KG) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < QW4_DQ_NAX_DN_BN) {
+                tg_s0[tid] = dq_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], tg_s0[cn], acc[i]);
+                }
             }
         }
     }
@@ -402,6 +484,7 @@ static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device c
         threadgroup ushort4 st_h4[QW4_DQ_NAX_BM * (QW4_DQ_NAX_GU_BN / 4u)];                                         \
         threadgroup float tg_s0[QW4_DQ_NAX_GU_BN];                                                                  \
         threadgroup float tg_s1[QW4_DQ_NAX_GU_BN];                                                                  \
+        threadgroup float tg_s_all[16u * QW4_DQ_NAX_GU_BN];                                                         \
         threadgroup ushort* st_h = reinterpret_cast<threadgroup ushort*>(st_h4);                                    \
         const uint4 t = tiles[tg.x];                                                                                \
         device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
@@ -410,9 +493,11 @@ static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device c
         }                                                                                                           \
         const uint n0 = tg.y * QW4_DQ_NAX_GU_BN;                                                                    \
         if (t.y + QW4_DQ_NAX_BM <= p.n_assign) {                                                                    \
-            qw4_dq_nax_gu_tile<TB, true>(ref, xs, hs, sign_bits, p, t.y, t.z, n0, tid, st_h, tg_s0, tg_s1);         \
+            qw4_dq_nax_gu_tile<TB, true>(ref, xs, hs, sign_bits, p, t.y, t.z, n0, tid, st_h, tg_s0, tg_s1,         \
+                                         tg_s_all);                                                                 \
         } else {                                                                                                    \
-            qw4_dq_nax_gu_tile<TB, false>(ref, xs, hs, sign_bits, p, t.y, t.z, n0, tid, st_h, tg_s0, tg_s1);        \
+            qw4_dq_nax_gu_tile<TB, false>(ref, xs, hs, sign_bits, p, t.y, t.z, n0, tid, st_h, tg_s0, tg_s1,        \
+                                          tg_s_all);                                                                \
         }                                                                                                           \
     }                                                                                                               \
     kernel void qw4_dq_moe_nax_down_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                          \
@@ -427,6 +512,7 @@ static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device c
         threadgroup float tg_s0[QW4_DQ_NAX_DN_BN];                                                                  \
         threadgroup float tg_s1[QW4_DQ_NAX_DN_BN];                                                                  \
         threadgroup float tg_wt[QW4_DQ_NAX_BM];                                                                     \
+        threadgroup float tg_s_all[8u * QW4_DQ_NAX_DN_BN];                                                          \
         const uint4 t = tiles[tg.x];                                                                                \
         device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
         if (t.z == 0u || ref.bits_dn != BITS || ref.group_dn != 128u) {                                             \
@@ -434,9 +520,11 @@ static inline void qw4_dq_nax_dn_tile(device const Qw4DqExpertRef& ref, device c
         }                                                                                                           \
         const uint n0 = tg.y * QW4_DQ_NAX_DN_BN;                                                                    \
         if (t.y + QW4_DQ_NAX_BM <= p.n_assign) {                                                                    \
-            qw4_dq_nax_dn_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0, tg_s1, tg_wt);      \
+            qw4_dq_nax_dn_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0, tg_s1, tg_wt,      \
+                                         tg_s_all);                                                                 \
         } else {                                                                                                    \
-            qw4_dq_nax_dn_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0, tg_s1, tg_wt);     \
+            qw4_dq_nax_dn_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0, tg_s1, tg_wt,     \
+                                          tg_s_all);                                                                \
         }                                                                                                           \
     }
 

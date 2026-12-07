@@ -84,13 +84,15 @@ struct DqRotParams {  // DqRotParams
 inline constexpr uint32_t kDqRotInF32   = 1u;  // DQ_ROT_IN_F32
 inline constexpr uint32_t kDqRotOutBf16 = 2u;  // DQ_ROT_OUT_BF16
 
-struct DqGemvParams {  // DqGemvParams (spec §3.4)
+struct DqGemvParams {  // DqGemvParams (spec §3.4 + P6E hc_fuse)
     uint32_t N = 0, K = 0, G = 0, R = 0, x_stride = 0, y_stride = 0, split_k = 1, mode = 0;
+    uint32_t hc_count = 0, hc_row_stride = 0, inj_stride = 0, pad0 = 0;
 };
 
 struct DqNaxParams {  // DqNaxParams
     uint32_t M = 0, N = 0, K = 0, G = 0, x_stride = 0, y_stride = 0, mode = 0, amode = 0;
     uint32_t sign_mode = 0, seed_lo = 0, seed_hi = 0, pad0 = 0;
+    uint32_t hc_count = 0, hc_row_stride = 0, inj_stride = 0, pad1 = 0;
 };
 
 struct DqGatherParams {  // DqGatherParams
@@ -100,6 +102,7 @@ struct DqGatherParams {  // DqGatherParams
 inline constexpr uint32_t kDqModeOutF32   = 1u;  // DQ_MODE_OUT_F32
 inline constexpr uint32_t kDqModeResidual = 2u;  // DQ_MODE_RESIDUAL
 inline constexpr uint32_t kDqScaleBf16    = 4u;  // kDqScaleBf16 (shader `constant uint`)
+inline constexpr uint32_t kDqModeHcFuse   = 8u;  // DQ_MODE_HC_FUSE
 
 // NAX A-operand source (DqNaxParams::amode).
 enum class DqAMode : uint32_t {
@@ -196,15 +199,17 @@ struct DqWhtArgs {
     bool       x_f32 = false, out_bf16 = false;
 };
 
-// STRICT rows-exact GEMV, rows = 1..8.
+// STRICT GEMV, rows = 1..8.
 struct DqGemvArgs {
     DqWeight   w;
     BufferView xt;     // FP32 [rows, x_stride] (x_stride % 4 == 0)
     BufferView y;      // BF16 | FP32 [rows, y_stride]
     BufferView part;   // FP32 [split_k, rows, n] (split_k > 1)
+    BufferView hc_x, hc_inj;  // Optional HcWrite buffers (when hc_fuse)
     uint32_t   rows = 0, x_stride = 0, y_stride = 0;
     uint32_t   split_k = 0;  // 0 = dq_gemv_split_k(n, k, bits) (the production value); 1|2|4|8 forced (tests)
-    bool       out_f32 = false, residual = false;
+    bool       out_f32 = false, residual = false, hc_fuse = false;
+    uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
 };
 
 // FAST NAX GEMM (bfloat x int{8,4,2}).
@@ -213,9 +218,11 @@ struct DqGemmNaxArgs {
     BufferView x;      // Bf16: BF16 x~ | F32: FP32 x~ | Fused: BF16 x (unrotated)
     DqSigns    signs;  // Fused only
     BufferView y;
+    BufferView hc_x, hc_inj;
     uint32_t   rows = 0, x_stride = 0, y_stride = 0;
     DqAMode    amode = DqAMode::Fused;
-    bool       out_f32 = false, residual = false;
+    bool       out_f32 = false, residual = false, hc_fuse = false;
+    uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
 };
 
 // A8 activations: q int8 [rows, x_stride], s_x FP32 [rows, k/128].
@@ -236,8 +243,10 @@ struct DqGemmNaxA8Args {
     DqWeight   w;
     DqA8Act    act;
     BufferView y;
+    BufferView hc_x, hc_inj;
     uint32_t   rows = 0, y_stride = 0;
-    bool       out_f32 = false, residual = false;
+    bool       out_f32 = false, residual = false, hc_fuse = false;
+    uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
 };
 
 // y[rows, n] = W'' · H_rot(σ ⊙ x) for BF16 x — the routed entry point (see DqKernels::route()).
@@ -248,9 +257,11 @@ struct DqLinearArgs {
     uint32_t   rot = 128;  // input rotation block (DynamoQMeta::rot_in_log2: 7 | 8)
     BufferView y;          // BF16 | FP32 [rows, y_stride]
     BufferView workspace;  // >= DqKernels::workspace_bytes(rows, k, n, bits)
+    BufferView hc_x, hc_inj;
     uint32_t   rows = 0, x_stride = 0, y_stride = 0;
     uint32_t   split_k = 0;  // STRICT GEMV split (0 = dq_gemv_split_k)
-    bool       out_f32 = false, residual = false;
+    bool       out_f32 = false, residual = false, hc_fuse = false;
+    uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
 };
 
 // DynamoQ_Row_Int4 gather (PLE / embeddings): out[t, c*heads*dim + h*dim + d] = rA(q[id,d] * s_r[id]).

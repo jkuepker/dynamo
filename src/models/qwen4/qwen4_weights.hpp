@@ -83,6 +83,8 @@ struct DqMoeWeights {
     std::vector<DqExpertRef> host_refs;
     std::vector<DqLin>       gate, up, down;      // per expert (NAX prefill + tests)
     uint32_t                 bits_mask = 0;       // kDqBucketMask* of every gate/up/down bit width present
+    uint32_t                 bits_mask_gu = 0;    // kDqBucketMask* of gate/up experts
+    uint32_t                 bits_mask_dn = 0;    // kDqBucketMask* of down experts
     uint32_t                 sign_mode_gu = 2, sign_mode_dn = 2;
     uint64_t                 sign_seed_gu = 0, sign_seed_dn = 0;
     uint32_t                 act_group_id_gu = 0xFFFFFFFFu, act_group_id_dn = 0xFFFFFFFFu;

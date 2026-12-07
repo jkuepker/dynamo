@@ -15,21 +15,23 @@
 
 kernel void dyn_dq_gemm_nax_i2(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],
                                device const void* x [[buffer(2)]], device const uint* sign_bits [[buffer(3)]],
-                               device void* y [[buffer(4)]], constant DqNaxParams& p [[buffer(5)]],
+                               device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],
+                               device const ushort* hc_inj [[buffer(6)]], constant DqNaxParams& p [[buffer(7)]],
                                threadgroup bfloat* stage [[threadgroup(0)]],
                                uint2 tg [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float tg_s0[DQ_NAX_BN];
     threadgroup float tg_s1[DQ_NAX_BN];
-    dq_nax_gemm_bf_dispatch<int2b_format>(w, s, x, sign_bits, y, p, tg, sg, lane, stage, tg_s0, tg_s1);
+    dq_nax_gemm_bf_dispatch<int2b_format>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0, tg_s1);
 }
 
 kernel void dyn_dq_gemm_nax_a8_i2(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],
                                   device const char* q [[buffer(2)]], device const float* s_x [[buffer(3)]],
-                                  device void* y [[buffer(4)]], constant DqNaxParams& p [[buffer(5)]],
+                                  device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],
+                                  device const ushort* hc_inj [[buffer(6)]], constant DqNaxParams& p [[buffer(7)]],
                                   uint2 tg [[threadgroup_position_in_grid]]) {
-    dq_nax_gemm_a8_dispatch<int2b_format>(w, s, q, s_x, y, p, tg);
+    dq_nax_gemm_a8_dispatch<int2b_format>(w, s, q, s_x, y, hc_x, hc_inj, p, tg);
 }
 #else
 #include <metal_stdlib>

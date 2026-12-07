@@ -323,7 +323,9 @@ Status Qwen4Weights::load_dynamoq(MetalDevice& device, const Qwen4Config& c, con
             if (!same_rot(g, u) || !same_rot(g, X.gate[0])) return werr(ep + "gate/up σ_gu differs within the layer");
             if (!same_rot(dn, X.down[0])) return werr(ep + "down σ_dn differs within the layer");
             if (g.w.group_size != 128u || dn.w.group_size != 128u) X.uniform_group128 = false;
-            X.bits_mask |= bucket_mask_of(g.w.bits) | bucket_mask_of(dn.w.bits);
+            X.bits_mask_gu |= bucket_mask_of(g.w.bits);
+            X.bits_mask_dn |= bucket_mask_of(dn.w.bits);
+            X.bits_mask = X.bits_mask_gu | X.bits_mask_dn;
             DqExpertRef r{};
             r.gate_q = g.w.q.gpu_addr;
             r.up_q = u.w.q.gpu_addr;

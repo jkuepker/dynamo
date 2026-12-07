@@ -21,7 +21,7 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 
-static_assert(sizeof(DqRotParams) == 32 && sizeof(DqGemvParams) == 32 && sizeof(DqNaxParams) == 48 &&
+static_assert(sizeof(DqRotParams) == 32 && sizeof(DqGemvParams) == 48 && sizeof(DqNaxParams) == 64 &&
                   sizeof(DqGatherParams) == 32,
               "shader parameter PODs must match the Metal structs in shaders/common/dyn_dq.h");
 static_assert(dq_gemv_lanes_per_row(64) == 8 && dq_gemv_lanes_per_row(8) == 8 && dq_gemv_lanes_per_row(7) == 4 &&
@@ -66,9 +66,22 @@ Status check_signs(const DqSigns& sg, uint32_t cols, const char* who) {
     return Status::Ok();
 }
 
-uint32_t out_mode(bool out_f32, bool residual, bool scale_bf16) {
+uint32_t out_mode(bool out_f32, bool residual, bool scale_bf16, bool hc_fuse = false) {
     return (out_f32 ? kDqModeOutF32 : 0u) | (residual && !out_f32 ? kDqModeResidual : 0u) |
-           (scale_bf16 ? kDqScaleBf16 : 0u);
+           (scale_bf16 ? kDqScaleBf16 : 0u) | (hc_fuse && !out_f32 && !residual ? kDqModeHcFuse : 0u);
+}
+
+template <typename Args, typename Params>
+Status fill_hc(const Args& a, Params* p, const char* who) {
+    if (!a.hc_fuse) return Status::Ok();
+    if (a.out_f32 || a.residual) return bad(std::string(who) + ": hc_fuse incompatible with out_f32 / residual");
+    if (a.hc_count == 0 || !a.hc_x.valid() || !a.hc_inj.valid()) {
+        return bad(std::string(who) + ": hc_fuse requires hc_count > 0, hc_x and hc_inj");
+    }
+    p->hc_count = a.hc_count;
+    p->hc_row_stride = a.hc_row_stride ? a.hc_row_stride : a.hc_count * a.w.n;
+    p->inj_stride = a.inj_stride ? a.inj_stride : a.hc_count;
+    return Status::Ok();
 }
 
 struct LinearWs {
@@ -272,17 +285,21 @@ Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
     p.split_k = S;
     const uint32_t Q = dq_gemv_sg_split(a.w.n, a.w.k, a.w.bits, S);
     const uint32_t log2q = Q == 4 ? 2u : Q == 2 ? 1u : 0u;
-    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16) | (log2q << kDqGemvSgSplitShift);
+    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16, a.hc_fuse) | (log2q << kDqGemvSgSplitShift);
+    st = fill_hc(a, &p, "gemv");
+    if (!st.ok()) return st;
     if (S > 1 && (!a.part.valid() || a.part.size < uint64_t(S) * a.rows * a.w.n * 4)) {
         return bad("gemv: split_k > 1 needs part [split_k, rows, n] FP32");
     }
-    const BufferView b[5] = {a.w.q, a.w.scales, a.xt, a.y, pick(a.part, a.y)};
+    const BufferView hc_x = a.hc_fuse ? a.hc_x : a.y;
+    const BufferView hc_inj = a.hc_fuse ? a.hc_inj : a.y;
+    const BufferView b[7] = {a.w.q, a.w.scales, a.xt, a.y, pick(a.part, a.y), hc_x, hc_inj};
     st = dispatch(s, dq_gemv_kernel(a.w.bits), div_up(a.w.n, dq_gemv_rows_per_tg(a.w.k, a.w.bits, S, Q)), S,
-                  kDqGemvThreads, b, 5, &p, sizeof p, dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
+                  kDqGemvThreads, b, 7, &p, sizeof p, dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
     if (!st.ok() || S == 1) return st;
     s.stage_barrier(StageBarrier::DispatchToDispatch);
-    const BufferView c[2] = {a.part, a.y};
-    return dispatch(s, DqKernel::GemvReduce, div_up(a.w.n, 256), a.rows, 256, c, 2, &p, sizeof p);
+    const BufferView c[4] = {a.part, a.y, hc_x, hc_inj};
+    return dispatch(s, DqKernel::GemvReduce, div_up(a.w.n, 256), a.rows, 256, c, 4, &p, sizeof p);
 }
 
 // ---------------------------------------------------------------- STRICT row gather
@@ -323,15 +340,19 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     p.x_stride = a.x_stride ? a.x_stride : a.w.k;
     p.y_stride = a.y_stride ? a.y_stride : a.w.n;
     if (staged && p.x_stride % 4) return bad("gemm_nax: x_stride must be a multiple of 4 for staged A");
-    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16);
+    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16, a.hc_fuse);
+    st = fill_hc(a, &p, "gemm_nax");
+    if (!st.ok()) return st;
     p.amode = static_cast<uint32_t>(a.amode);
     p.sign_mode = a.amode == DqAMode::Fused ? a.signs.mode : 0u;
     p.seed_lo = uint32_t(a.signs.seed);
     p.seed_hi = uint32_t(a.signs.seed >> 32);
-    const BufferView b[5] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.y};
+    const BufferView b[7] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.y,
+                             a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
     // [[threadgroup(0)]] is always bound (>= 16 B) so the encoder never carries a stale length into this kernel.
-    return dispatch(s, dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b, 5,
-                    &p, sizeof p, staged ? kDqNaxStageBytes : 16u);
+    const uint32_t tg_bytes = staged ? kDqNaxStageBytes : 8192u;  // 32 * 64 * 4 B preloaded scales for DQ_A_BF16
+    return dispatch(s, dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b, 7,
+                    &p, sizeof p, tg_bytes);
 }
 
 Status DqKernels::wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a) {
@@ -363,10 +384,13 @@ Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
     p.G = a.w.group_size;
     p.x_stride = a.act.x_stride ? a.act.x_stride : a.w.k;
     p.y_stride = a.y_stride ? a.y_stride : a.w.n;
-    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16);
-    const BufferView b[5] = {a.w.q, a.w.scales, a.act.q, a.act.s_x, a.y};
+    p.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16, a.hc_fuse);
+    const Status hst = fill_hc(a, &p, "gemm_nax_a8");
+    if (!hst.ok()) return hst;
+    const BufferView b[7] = {a.w.q, a.w.scales, a.act.q, a.act.s_x, a.y,
+                             a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
     return dispatch(s, dq_nax_a8_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b,
-                    5, &p, sizeof p);
+                    7, &p, sizeof p);
 }
 
 // ---------------------------------------------------------------- routed linear
@@ -422,6 +446,16 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
             g.split_k = S;
             g.out_f32 = a.out_f32;
             g.residual = a.residual;
+            g.hc_fuse = a.hc_fuse;
+            if (a.hc_fuse) {
+                const uint32_t hcrs = a.hc_row_stride ? a.hc_row_stride : a.hc_count * N;
+                const uint32_t injs = a.inj_stride ? a.inj_stride : a.hc_count;
+                g.hc_x = a.hc_x.slice(uint64_t(t0) * hcrs * 2u, a.hc_x.size - uint64_t(t0) * hcrs * 2u);
+                g.hc_inj = a.hc_inj.slice(uint64_t(t0) * injs * 2u, a.hc_inj.size - uint64_t(t0) * injs * 2u);
+                g.hc_count = a.hc_count;
+                g.hc_row_stride = hcrs;
+                g.inj_stride = injs;
+            }
             st = gemv(s, g);
             if (!st.ok()) return st;
             if (S > 1 && t0 + R < M) s.stage_barrier(StageBarrier::DispatchToDispatch);  // `part` is reused
@@ -449,6 +483,12 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
         g.y_stride = ys;
         g.out_f32 = a.out_f32;
         g.residual = a.residual;
+        g.hc_fuse = a.hc_fuse;
+        g.hc_x = a.hc_x;
+        g.hc_inj = a.hc_inj;
+        g.hc_count = a.hc_count;
+        g.hc_row_stride = a.hc_row_stride;
+        g.inj_stride = a.inj_stride;
         return gemm_nax_a8(s, g);
     }
     DqGemmNaxArgs g;
@@ -458,6 +498,12 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
     g.y_stride = ys;
     g.out_f32 = a.out_f32;
     g.residual = a.residual;
+    g.hc_fuse = a.hc_fuse;
+    g.hc_x = a.hc_x;
+    g.hc_inj = a.hc_inj;
+    g.hc_count = a.hc_count;
+    g.hc_row_stride = a.hc_row_stride;
+    g.inj_stride = a.inj_stride;
     if (r == DqRoute::NaxFused) {
         g.x = a.x;
         g.signs = a.signs;

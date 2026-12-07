@@ -198,6 +198,12 @@ enum class Kernel : uint32_t {
     DqMoeDownI4,
     DqMoeDownI2,
     DqHeadQuantizeQ4G64I8,
+    // ---- Stage E-3: 0-bit WHT-128 fusions ----
+    RmsNormGatedWht128,
+    SwigluWht128,
+    // ---- Stage E-4: fused routed down + combine + shared_down + HcWrite ----
+    DqMoeDownCombineI8,
+    DqMoeDownCombineI4,
     Count
 };
 
@@ -259,6 +265,12 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_dq_moe_gate_up_i8",      "qw4_dq_moe_gate_up_i4",      "qw4_dq_moe_gate_up_i2",
     "qw4_dq_moe_down_i8",         "qw4_dq_moe_down_i4",         "qw4_dq_moe_down_i2",
     "qw4_dq_head_quantize_q4_g64_i8",
+    // ---- Stage E-3 ----
+    "qw4_rmsnorm_gated_wht128",
+    "qw4_swiglu_wht128",
+    // ---- Stage E-4 ----
+    "qw4_dq_moe_down_combine_i8",
+    "qw4_dq_moe_down_combine_i4",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -1302,6 +1314,8 @@ struct DqMoeArgs {
     uint32_t   sign_mode = 2;  // σ_dn
     uint64_t   seed      = 0;  // σ_dn sign seed (expert_down act group)
     uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4 | kDqBucketMaskI2; // bit-width buckets present
+    uint32_t   bucket_mask_gu = 0;  // 0 => use bucket_mask
+    uint32_t   bucket_mask_dn = 0;  // 0 => use bucket_mask
     uint32_t   flags     = 0;  // QW4_DQ_MOE_FLAG_* (tests only)
 };
 
@@ -1330,6 +1344,8 @@ struct DqMoeNaxArgs {
     uint32_t   sign_mode   = 2;
     uint64_t   seed        = 0;
     uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4;  // must not contain kDqBucketMaskI2
+    uint32_t   bucket_mask_gu = 0;  // 0 => use bucket_mask
+    uint32_t   bucket_mask_dn = 0;  // 0 => use bucket_mask
 };
 
 struct DqMoeNaxLayout {
@@ -1353,6 +1369,71 @@ struct DqHeadQ4QuantArgs {
     uint32_t   d          = 0;
     uint32_t   group_size = 128;
     bool       scale_bf16 = false;
+};
+
+// Stage E-3: 0-bit WHT-128 fused epilogue kernels.
+struct RmsNormGatedWhtArgs {
+    BufferView x, z, w;        // BF16: [rows, heads*128], [rows, heads*128], [128]
+    BufferView sign_bits;      // U32 [(heads*128)/32] when sign_mode == 1
+    BufferView out;            // FP32 or BF16 [rows, out_stride]
+    uint32_t   rows         = 1;
+    uint32_t   heads        = 32;
+    uint32_t   x_row_stride = 0;
+    uint32_t   z_row_stride = 0;
+    uint32_t   out_stride   = 0;
+    uint32_t   sign_mode    = 2;
+    uint64_t   seed         = 0;
+    bool       out_bf16     = false;
+    float      eps          = kRmsEps;
+};
+
+struct SwigluWhtArgs {
+    BufferView g, u;           // BF16 [rows, n]
+    BufferView sign_bits;      // U32 [n/32] when sign_mode == 1
+    BufferView out;            // FP32 or BF16 [rows, out_stride]
+    uint32_t   rows         = 1;
+    uint32_t   n            = 0;  // multiple of 128
+    uint32_t   g_stride     = 0;
+    uint32_t   u_stride     = 0;
+    uint32_t   out_stride   = 0;
+    uint32_t   sign_mode    = 2;
+    uint64_t   seed         = 0;
+    bool       out_bf16     = false;
+};
+
+// Stage E-4: fused DynamoQ down + combine + optional shared expert + HcWrite (0-bit == dq_moe_down + moe_combine).
+struct DqMoeDownCombineArgs {
+    BufferView refs;             // Qw4DqExpertRef [n_experts]
+    BufferView ht;               // FP32 [rows * top_k, d_ff]
+    BufferView ids;              // I32 [rows * top_k]
+    BufferView weights;          // BF16 [rows * top_k]
+    BufferView shared;           // BF16 [rows, shared_stride] (when has_shared_buf)
+    BufferView sh_q;             // U8 [d_model, sh_d_ff * bits / 8] (when has_shared_dq)
+    BufferView sh_s;             // F16 | BF16 [d_model, sh_d_ff / sh_group] (when has_shared_dq)
+    BufferView sh_ht;            // FP32 [rows, sh_d_ff] (when has_shared_dq)
+    BufferView shared_gate;      // BF16 [rows, gate_stride] (when has_shared_buf || has_shared_dq)
+    BufferView out;              // BF16 [rows, out_stride]
+    BufferView hc_x;             // BF16 [rows, hc_row_stride] (when hc_fuse)
+    BufferView hc_inj;           // BF16 [rows, inj_stride] (when hc_fuse)
+    uint32_t   bits          = 8;  // 8 | 4
+    uint32_t   rows          = 1;
+    uint32_t   top_k         = 8;
+    uint32_t   d_model       = 0;
+    uint32_t   d_ff          = 0;
+    uint32_t   n_experts     = 0;
+    uint32_t   out_stride    = 0;
+    uint32_t   shared_stride = 0;
+    uint32_t   gate_stride   = 1;
+    uint32_t   sh_d_ff       = 0;
+    uint32_t   sh_group      = 128;
+    bool       sh_bf16       = false;
+    bool       has_shared_buf = false;
+    bool       has_shared_dq  = false;
+    bool       hf_bitwise    = false;
+    bool       hc_fuse       = false;
+    uint32_t   hc_count      = 4;
+    uint32_t   hc_row_stride = 0;
+    uint32_t   inj_stride    = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1476,6 +1557,9 @@ public:
     Status dq_moe(MetalCommandStream& s, const DqMoeArgs& a) const;
     uint32_t dq_moe_gate_up_threads() const noexcept;  // resolved gate_up width (1024 expected; tests / bench report)
     Status dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHeadQ4QuantArgs& a) const;
+    Status rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGatedWhtArgs& a) const;
+    Status swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const;
+    Status dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownCombineArgs& a) const;
     // FAST NAX MoE prefill pipelines resolve lazily and OUTSIDE the all-or-nothing Kernel table (a miss only
     // disables this path; the FP8 / FITQ engines never call it).
     Status init_dq_nax(MetalDevice& dev);

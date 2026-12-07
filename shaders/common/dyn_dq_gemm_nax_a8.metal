@@ -50,9 +50,11 @@ kernel void dyn_dq_wht128_i8s_prefill(device const void* x [[buffer(0)]], device
 #define DQ_NAX_A8_KERNEL(SUF, TB)                                                                                   \
     kernel void dyn_dq_gemm_nax_a8_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]], \
                                          device const char* q [[buffer(2)]], device const float* s_x [[buffer(3)]], \
-                                         device void* y [[buffer(4)]], constant DqNaxParams& p [[buffer(5)]],      \
+                                         device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],           \
+                                         device const ushort* hc_inj [[buffer(6)]],                                 \
+                                         constant DqNaxParams& p [[buffer(7)]],                                     \
                                          uint2 tg [[threadgroup_position_in_grid]]) {                              \
-        dq_nax_gemm_a8_dispatch<TB>(w, s, q, s_x, y, p, tg);                                                        \
+        dq_nax_gemm_a8_dispatch<TB>(w, s, q, s_x, y, hc_x, hc_inj, p, tg);                                          \
     }
 
 DQ_NAX_A8_KERNEL(i8, int8_t)
