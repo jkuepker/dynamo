@@ -1481,26 +1481,26 @@ void test_dq_moe_p6g(Gpu& g) {
         CHECK(exact_ok);
     }
 
-    // (2) Shared gate+up+wht128 (INT8 & INT4) + mixed down_combine (r1_i4_sh8 == i4_sh8, 0-bit, rows-exact R=1..16)
+    // (2) Shared gate+up+wht128 (INT8 & INT4): rows-exact R=1..20 (> kMaxDecodeBatch) + oracle vs dq.gemv
     for (uint32_t sh_bits : {8u, 4u}) {
-        const uint32_t Is = 256, Gsh = 128;
+        const uint32_t Is = 256, Gsh = 128, RSH = 20;
         std::mt19937_64 rsh(0x9876 + sh_bits);
         MetalBuffer bg_q = alloc(g, uint64_t(Is) * D * sh_bits / 8u), bg_s = alloc(g, uint64_t(Is) * (D / Gsh) * 2u);
         MetalBuffer bu_q = alloc(g, uint64_t(Is) * D * sh_bits / 8u), bu_s = alloc(g, uint64_t(Is) * (D / Gsh) * 2u);
-        MetalBuffer bxt = alloc(g, uint64_t(RMAX) * D * 4u), bh = alloc(g, uint64_t(RMAX) * Is * 2u);
-        MetalBuffer bht = alloc(g, uint64_t(RMAX) * Is * 4u), bg_ref = alloc(g, uint64_t(RMAX) * Is * 2u);
-        MetalBuffer bu_ref = alloc(g, uint64_t(RMAX) * Is * 2u), bpart = alloc(g, 8ull * RMAX * Is * 4u);
-        MetalBuffer bht_ref = alloc(g, uint64_t(RMAX) * Is * 4u);
+        MetalBuffer bxt = alloc(g, uint64_t(RSH) * D * 4u), bh = alloc(g, uint64_t(RSH) * Is * 2u);
+        MetalBuffer bht = alloc(g, uint64_t(RSH) * Is * 4u), bg_ref = alloc(g, uint64_t(RSH) * Is * 2u);
+        MetalBuffer bu_ref = alloc(g, uint64_t(RSH) * Is * 2u), bpart = alloc(g, 8ull * RSH * Is * 4u);
+        MetalBuffer bht_ref = alloc(g, uint64_t(RSH) * Is * 4u);
         for (uint64_t i = 0; i < bg_q.size; ++i) static_cast<uint8_t*>(bg_q.host_ptr)[i] = uint8_t(rsh());
         for (uint64_t i = 0; i < bu_q.size; ++i) static_cast<uint8_t*>(bu_q.host_ptr)[i] = uint8_t(rsh());
         for (uint64_t i = 0; i < bg_s.size / 2; ++i) static_cast<uint16_t*>(bg_s.host_ptr)[i] = make_scale(rsh, 0.02f, true);
         for (uint64_t i = 0; i < bu_s.size / 2; ++i) static_cast<uint16_t*>(bu_s.host_ptr)[i] = make_scale(rsh, 0.02f, true);
-        for (uint64_t i = 0; i < uint64_t(RMAX) * D; ++i)
+        for (uint64_t i = 0; i < uint64_t(RSH) * D; ++i)
             static_cast<float*>(bxt.host_ptr)[i] = float(int(rsh() % 100) - 50) * 0.02f;
 
-        std::vector<float> single_sh_ht(size_t(RMAX) * Is);
+        std::vector<float> single_sh_ht(size_t(RSH) * Is);
         const uint32_t lg_sh = dq_gemv_lanes_per_row((D * sh_bits / 8u) / 16u);
-        for (uint32_t r = 0; r < RMAX; ++r) {
+        for (uint32_t r = 0; r < RSH; ++r) {
             Qw4DqMoeParams p{};
             p.rows = 1u; p.d_model = D; p.d_ff = Is; p.x_stride = D; p.n_experts = Gsh;
             p.sign_mode = 2u; p.seed_lo = 0xAAu; p.seed_hi = 0u; p.flags = 1u;
@@ -1518,7 +1518,7 @@ void test_dq_moe_p6g(Gpu& g) {
             std::memcpy(single_sh_ht.data() + size_t(r) * Is, bht.host_ptr, size_t(Is) * 4u);
         }
 
-        for (uint32_t R : {1u, 4u, 8u, 16u}) {
+        for (uint32_t R : {1u, 4u, 8u, 16u, 20u}) {
             const uint32_t th = (R == 1u) ? 32u : 64u;
             const uint32_t rows_tg = (th / 32u) * (32u / lg_sh);
             Qw4DqMoeParams p{};
@@ -1626,7 +1626,8 @@ void test_dq_moe_p6g(Gpu& g) {
             std::memcpy(row1_out.data() + size_t(r) * D3, bo0.host_ptr, size_t(D3) * 2u);
             std::memcpy(row1_hc.data() + size_t(r) * 4u * D3, bhc0.host_ptr, size_t(4u) * D3 * 2u);
         }
-        bool dc_exact = true;
+        bool dc_exact = true, dc_oracle = true;
+        MetalBuffer bsh_out = alloc(g, uint64_t(RMAX) * D3 * 2u), bpart_dn = alloc(g, 8ull * RMAX * D3 * 4u);
         for (uint32_t R : {1u, 3u, 8u, 16u}) {
             upload(io, ids, wts, xt, 0, R, D3);
             std::memcpy(io.ht.host_ptr, ht_all.data(), size_t(R) * K * I3 * 4u);
@@ -1658,10 +1659,40 @@ void test_dq_moe_p6g(Gpu& g) {
                 std::memcmp(bhc0.host_ptr, row1_hc.data(), size_t(R) * 4u * D3 * 2u) != 0) {
                 dc_exact = false;
             }
+            // Reference-tolerance oracle in ctest: compare vs dq.gemv(split_k=1) + dq_moe_down_combine(has_shared_buf).
+            std::memcpy(bhc1.host_ptr, hc_init.data(), size_t(R) * 4u * D3 * 2u);
+            CHECK_OK(run_frame(g, [&] {
+                for (uint32_t t0 = 0; t0 < R; t0 += 8u) {
+                    const uint32_t rr = std::min(8u, R - t0);
+                    DqGemvArgs gv{};
+                    gv.w = DqWeight{bsh_q.view(), bsh_s.view(), D3, Is, 8u, 128u, true};
+                    gv.xt = bsh_ht.view(uint64_t(t0) * Is * 4u, uint64_t(rr) * Is * 4u);
+                    gv.y = bsh_out.view(uint64_t(t0) * D3 * 2u, uint64_t(rr) * D3 * 2u);
+                    gv.part = bpart_dn.view(); gv.rows = rr; gv.split_k = 1u;
+                    if (Status st = g.dq.gemv(*g.s, gv); !st.ok()) return st;
+                }
+                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                DqMoeDownCombineArgs dc{};
+                dc.refs = es.refs.view(); dc.ht = io.ht; dc.ids = io.ids; dc.weights = io.wts;
+                dc.shared = bsh_out.view(); dc.shared_gate = bshg.view(); dc.out = bo1.view();
+                dc.hc_x = bhc1.view(); dc.hc_inj = binj.view();
+                dc.bits = 4u; dc.rows = R; dc.top_k = K; dc.d_model = D3; dc.d_ff = I3; dc.n_experts = E;
+                dc.has_shared_buf = true; dc.hc_fuse = true; dc.hc_count = 4u;
+                return g.k.dq_moe_down_combine(*g.s, dc);
+            }));
+            const auto* got_o = static_cast<const uint16_t*>(bo0.host_ptr);
+            const auto* ref_o = static_cast<const uint16_t*>(bo1.host_ptr);
+            float max_rel = 0.0f;
+            for (uint32_t i = 0; i < R * D3; ++i) {
+                const float gv = bf2f(got_o[i]), rv = bf2f(ref_o[i]);
+                max_rel = std::max(max_rel, std::fabs(gv - rv) / std::max(1.0f, std::fabs(rv)));
+            }
+            if (max_rel > 1e-2f) dc_oracle = false;
         }
         CHECK(dc_exact);
+        CHECK(dc_oracle);
     }
-    std::printf("[p6g_dq_moe] unit + R=1..16 0-bit rows-exact + duplicate/invalid ids + oracle PASS\n");
+    std::printf("[p6g_dq_moe] unit + R=1..20 0-bit rows-exact + duplicate/invalid ids + oracle PASS\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2967,44 +2998,57 @@ void test_e2e_p5a(const fs::path& fx) {
                 kWeightShardCount, kRuntimeShardCount, (unsigned long long)a.wired_weight_bytes, a.weight_spans);
 }
 
-// P6g rollback: DYNAMO_NO_P6G_MOE_OPT=1 e2e parity (FP8 0-bit exact; DynamoQ matching tokens + small logit diff).
+// P6g rollback + strict >16-row invariance:
+//   * tiny-dq (D=128, Is=128 -> dq_linear Q=1,S=1): verify 0-bit parity vs DYNAMO_NO_P6G_MOE_OPT=1 AND verify
+//     strict (>16 rows: R=20 vs R=16) prefix invariance under DYNAMO_NO_P6C_DQ_NAX=1 (B1).
+//   * tiny-fp8 under DYNAMO_NO_QW4_NAX=1 (exercises multi-row p6g_2d n>=2 AND decode p6g_gu n=1): 0-bit parity.
 void test_e2e_p6g_rollback(const fs::path& fx, bool have_fp8) {
-    const auto prompt = make_ids(16, 701, 273, {});
+    const auto prompt16 = make_ids(16, 701, 273, {});
+    const auto prompt20 = make_ids(20, 701, 273, {});
     DebugForwardOptions opts;
     opts.all_logits = true;
     opts.greedy_tokens = 8;
 
-    auto run_pair = [&](const fs::path& bundle, bool expect_zero_bit, const char* tag) {
+    auto run_pair = [&](const fs::path& bundle, const char* disable_nax_env, const char* tag) {
+        ScopedEnv sn(disable_nax_env, "1");
         std::unique_ptr<Qwen4Engine> e0, e1;
         CHECK_OK(open_engine(make_cfg(bundle, 64, false), &e0));
         if (!e0) return;
         DebugForwardResult r0, r1;
-        CHECK_OK(e0->debug_forward(prompt, opts, &r0));
+        CHECK_OK(e0->debug_forward(prompt16, opts, &r0));
         {
             ScopedEnv se("DYNAMO_NO_P6G_MOE_OPT", "1");
             CHECK_OK(open_engine(make_cfg(bundle, 64, false), &e1));
             if (!e1) return;
             CHECK(e1->debug_build_fp() == e0->debug_build_fp());
-            CHECK_OK(e1->debug_forward(prompt, opts, &r1));
+            CHECK_OK(e1->debug_forward(prompt16, opts, &r1));
         }
         CHECK(r0.gen_tokens == r1.gen_tokens);
-        CHECK(r0.logits.size() == r1.logits.size());
-        CHECK(r0.gen_logits.size() == r1.gen_logits.size());
-        float max_diff = 0.0f;
-        for (size_t i = 0; i < std::min(r0.logits.size(), r1.logits.size()); ++i)
-            max_diff = std::max(max_diff, std::fabs(r0.logits[i] - r1.logits[i]));
-        for (size_t i = 0; i < std::min(r0.gen_logits.size(), r1.gen_logits.size()); ++i)
-            max_diff = std::max(max_diff, std::fabs(r0.gen_logits[i] - r1.gen_logits[i]));
-        if (expect_zero_bit) {
-            CHECK(r0.logits == r1.logits && r0.gen_logits == r1.gen_logits);
-        } else {
-            CHECK(max_diff < 5e-2f);
-        }
-        std::printf("[P6g rollback] %-5s gen_tokens=%zu/%zu match, max|logit_diff|=%.3e\n", tag, r0.gen_tokens.size(),
-                    r1.gen_tokens.size(), max_diff);
+        CHECK(r0.logits.size() == r1.logits.size() && r0.gen_logits.size() == r1.gen_logits.size());
+        CHECK(r0.logits == r1.logits && r0.gen_logits == r1.gen_logits);
+        std::printf("[P6g rollback] %-5s (nax off: %s) gen_tokens=%zu/%zu match, 0-bit exact PASS\n",
+                    tag, disable_nax_env, r0.gen_tokens.size(), r1.gen_tokens.size());
     };
-    run_pair(fx / "tiny-dq.dynamo", false, "dq");
-    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", true, "fp8");
+    run_pair(fx / "tiny-dq.dynamo", "DYNAMO_NO_P6C_DQ_NAX", "dq");
+    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", "DYNAMO_NO_QW4_NAX", "fp8");
+
+    // B1 strict >16-row causal prefix invariance on DynamoQ (R=20 prompt rows 0..15 == R=16 prompt, 0-bit).
+    {
+        ScopedEnv sn("DYNAMO_NO_P6C_DQ_NAX", "1");
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+        if (e) {
+            DebugForwardOptions po;
+            po.all_logits = true;
+            DebugForwardResult r16, r20;
+            CHECK_OK(e->debug_forward(prompt16, po, &r16));
+            CHECK_OK(e->debug_forward(prompt20, po, &r20));
+            const size_t n16 = r16.logits.size();
+            CHECK(n16 > 0 && r20.logits.size() >= n16);
+            CHECK(std::memcmp(r16.logits.data(), r20.logits.data(), n16 * sizeof(float)) == 0);
+            std::printf("[P6g strict>16] dq R=20 vs R=16 causal prefix (16xV logits): 0-bit exact PASS\n");
+        }
+    }
 }
 
 // Returns 77 when the fixture could not be produced for environmental reasons.

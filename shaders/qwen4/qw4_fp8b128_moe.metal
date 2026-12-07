@@ -550,18 +550,8 @@ static inline void qw4_bf16x16(device const ushort* src, thread float* f) {
     qw4_unpack8(s4[1], f + 8);
 }
 
-// M2-identical block-128 sum for the calling lane's 8-lane group (see header comment).
-static inline float qw4_blk128_sum16(thread const float* wf, thread const float* xf) {
-    float p0 = 0.0f;
-    float p1 = 0.0f;
-    float p2 = 0.0f;
-    float p3 = 0.0f;
-    for (uint j = 0u; j < 4u; ++j) {
-        p0 = fma(wf[j], xf[j], p0);
-        p1 = fma(wf[4u + j], xf[4u + j], p1);
-        p2 = fma(wf[8u + j], xf[8u + j], p2);
-        p3 = fma(wf[12u + j], xf[12u + j], p3);
-    }
+// Shared 8-lane xor reduction across 4 SIMD partials for block-128 dots.
+static inline float qw4_blk128_reduce4(float p0, float p1, float p2, float p3) {
     p0 += simd_shuffle_xor(p0, 4u);
     p1 += simd_shuffle_xor(p1, 4u);
     p2 += simd_shuffle_xor(p2, 4u);
@@ -575,6 +565,51 @@ static inline float qw4_blk128_sum16(thread const float* wf, thread const float*
     p2 += simd_shuffle_xor(p2, 1u);
     p3 += simd_shuffle_xor(p3, 1u);
     return (p0 + p2) + (p1 + p3);
+}
+
+// M2-identical block-128 sum for the calling lane's 8-lane group (see header comment).
+static inline float qw4_blk128_sum16(thread const float* wf, thread const float* xf) {
+    float p0 = 0.0f;
+    float p1 = 0.0f;
+    float p2 = 0.0f;
+    float p3 = 0.0f;
+    for (uint j = 0u; j < 4u; ++j) {
+        p0 = fma(wf[j], xf[j], p0);
+        p1 = fma(wf[4u + j], xf[4u + j], p1);
+        p2 = fma(wf[8u + j], xf[8u + j], p2);
+        p3 = fma(wf[12u + j], xf[12u + j], p3);
+    }
+    return qw4_blk128_reduce4(p0, p1, p2, p3);
+}
+
+// Streaming 4-at-a-time E4M3 decode + block-128 sum (cuts live VGPRs vs materializing float[16]).
+static inline float qw4_blk128_sum16_u4(uint4 q, thread const float* xf) {
+    float f[4];
+    qw4_e4m3x4(q.x, f);
+    float p0 = 0.0f;
+    p0 = fma(f[0], xf[0], p0);
+    p0 = fma(f[1], xf[1], p0);
+    p0 = fma(f[2], xf[2], p0);
+    p0 = fma(f[3], xf[3], p0);
+    qw4_e4m3x4(q.y, f);
+    float p1 = 0.0f;
+    p1 = fma(f[0], xf[4], p1);
+    p1 = fma(f[1], xf[5], p1);
+    p1 = fma(f[2], xf[6], p1);
+    p1 = fma(f[3], xf[7], p1);
+    qw4_e4m3x4(q.z, f);
+    float p2 = 0.0f;
+    p2 = fma(f[0], xf[8], p2);
+    p2 = fma(f[1], xf[9], p2);
+    p2 = fma(f[2], xf[10], p2);
+    p2 = fma(f[3], xf[11], p2);
+    qw4_e4m3x4(q.w, f);
+    float p3 = 0.0f;
+    p3 = fma(f[0], xf[12], p3);
+    p3 = fma(f[1], xf[13], p3);
+    p3 = fma(f[2], xf[14], p3);
+    p3 = fma(f[3], xf[15], p3);
+    return qw4_blk128_reduce4(p0, p1, p2, p3);
 }
 
 // Ascending-block FP32 scale chain over the 4 blocks of one simdgroup step.
@@ -1034,9 +1069,10 @@ template [[host_name("qw4_moe_gate_up_rf_t4")]] kernel void qw4_moe_gate_up_rf_t
 
 // ---------------------------------------------------------------------------------------------------------
 // qw4_moe_down_rf: y[r, s, n] = rA(rA(Wd_e . h[r, s]) * w[r, s]) for every row r selecting e (2D-parallel over
-// (output block, union expert); rows in tiles of 4). Bit-identical to qw4_moe_down; feeds qw4_moe_combine.
+// (output block, union expert); rows in tiles of 4). Uses qw4_blk128_sum16_u4 (low VGPRs) and `nsg` so
+// NR=1 (qw4_moe_down_rf) and NR=2 (qw4_moe_down_p6g_n2) share one body (0-bit identical to M2/M4).
 // Buffers: as qw4_moe_down (0 h | 1 ids | 2 w | 3 union_ids | 4 union_count | 5 Wd | 6 Sd | 7 y | 8 params).
-// Grid: (ceil(D / (8 * NR)), R * k) threadgroups x 256 threads; groups beyond union_count exit at once.
+// Grid: (ceil(D / (nsg * NR)), R * k) threadgroups x (nsg * 32) threads; groups beyond union_count exit at once.
 // Requires h / Wd 16-byte aligned, rows <= 16.
 // ---------------------------------------------------------------------------------------------------------
 template <uint NR>
@@ -1052,13 +1088,14 @@ kernel void qw4_moe_down_rf(
     constant Qw4MoeExpertParams& p           [[buffer(8)]],
     uint2                        tg          [[threadgroup_position_in_grid]],
     uint                         sg          [[simdgroup_index_in_threadgroup]],
+    uint                         nsg         [[simdgroups_per_threadgroup]],
     uint                         lane        [[thread_index_in_simdgroup]])
 {
     if (tg.y >= union_count[0]) {
         return;
     }
     const int e = union_ids[tg.y];
-    const uint n0 = (tg.x * 8u + sg) * NR;
+    const uint n0 = (tg.x * nsg + sg) * NR;
     if (e < 0 || uint(e) >= p.n_experts || n0 >= p.d_model) {
         return;
     }
@@ -1101,10 +1138,9 @@ kernel void qw4_moe_down_rf(
             const uint kb = it * 4u + grp;
             const bool act = kb < nkb;
             const ulong off = ulong(kb) * 128u + li * 16u;
-            float wf[NR][16];
+            uint4 qd[NR];
             for (uint j = 0u; j < NR; ++j) {
-                const uint4 q = act ? *reinterpret_cast<device const uint4*>(wd + wrow[j] + off) : uint4(0u);
-                qw4_e4m3x16(q, wf[j]);
+                qd[j] = act ? *reinterpret_cast<device const uint4*>(wd + wrow[j] + off) : uint4(0u);
             }
             for (uint t = 0u; t < 4u; ++t) {
                 if (t < cnt) {
@@ -1117,7 +1153,7 @@ kernel void qw4_moe_down_rf(
                         }
                     }
                     for (uint j = 0u; j < NR; ++j) {
-                        acc[j][t] = qw4_blk_chain(qw4_blk128_sum16(wf[j], xf), sds + srow[j], it, nkb, acc[j][t]);
+                        acc[j][t] = qw4_blk_chain(qw4_blk128_sum16_u4(qd[j], xf), sds + srow[j], it, nkb, acc[j][t]);
                     }
                 }
             }
@@ -1139,58 +1175,18 @@ kernel void qw4_moe_down_rf(
     }
 }
 
-template [[host_name("qw4_moe_down_rf")]] kernel void qw4_moe_down_rf<1u>(
-    device const ushort*, device const int*, device const ushort*, device const int*, device const uint*,
-    device const uchar*, device const float*, device ushort*, constant Qw4MoeExpertParams&, uint2, uint, uint);
+#define QW4_DN_RF_SIG                                                                                      \
+    device const ushort*, device const int*, device const ushort*, device const int*, device const uint*,  \
+    device const uchar*, device const float*, device ushort*, constant Qw4MoeExpertParams&, uint2, uint,   \
+    uint, uint
+template [[host_name("qw4_moe_down_rf")]] kernel void qw4_moe_down_rf<1u>(QW4_DN_RF_SIG);
+template [[host_name("qw4_moe_down_p6g_n2")]] kernel void qw4_moe_down_rf<2u>(QW4_DN_RF_SIG);
+#undef QW4_DN_RF_SIG
 
 // =========================================================================================================
-// Phase G FP8-Block128 MoE decode optimizations (0-bit identical to M4/M3, rollback: DYNAMO_NO_P6G_MOE_OPT=1).
-//   * qw4_blk128_sum16_u4: decodes 4 E4M3 bytes at a time from uint4 instead of materializing float[16] arrays
-//     (low VGPRs for higher threadgroup occupancy on R=1 gate_up and NR=2 2D down).
-//   * qw4_moe_gate_up_p6g_r1n1: R=1 gate_up at 256t NR=1 (512 TGs vs 256 TGs, ~1.59x speedup).
-//   * qw4_moe_down_p6g_n2: R>=2 2D down at 256t NR=2 (2x fewer TGs, ~1.25-1.36x speedup).
+// Phase G FP8-Block128 MoE decode optimization (0-bit identical to M4/M3, rollback: DYNAMO_NO_P6G_MOE_OPT=1).
+//   * qw4_moe_gate_up_p6g_r1n1: R=1 gate_up at 256t NR=1 using qw4_blk128_sum16_u4 (512 TGs, ~1.63x speedup).
 // =========================================================================================================
-
-static inline float qw4_blk128_sum16_u4(uint4 q, thread const float* xf) {
-    float f[4];
-    qw4_e4m3x4(q.x, f);
-    float p0 = 0.0f;
-    p0 = fma(f[0], xf[0], p0);
-    p0 = fma(f[1], xf[1], p0);
-    p0 = fma(f[2], xf[2], p0);
-    p0 = fma(f[3], xf[3], p0);
-    qw4_e4m3x4(q.y, f);
-    float p1 = 0.0f;
-    p1 = fma(f[0], xf[4], p1);
-    p1 = fma(f[1], xf[5], p1);
-    p1 = fma(f[2], xf[6], p1);
-    p1 = fma(f[3], xf[7], p1);
-    qw4_e4m3x4(q.z, f);
-    float p2 = 0.0f;
-    p2 = fma(f[0], xf[8], p2);
-    p2 = fma(f[1], xf[9], p2);
-    p2 = fma(f[2], xf[10], p2);
-    p2 = fma(f[3], xf[11], p2);
-    qw4_e4m3x4(q.w, f);
-    float p3 = 0.0f;
-    p3 = fma(f[0], xf[12], p3);
-    p3 = fma(f[1], xf[13], p3);
-    p3 = fma(f[2], xf[14], p3);
-    p3 = fma(f[3], xf[15], p3);
-    p0 += simd_shuffle_xor(p0, 4u);
-    p1 += simd_shuffle_xor(p1, 4u);
-    p2 += simd_shuffle_xor(p2, 4u);
-    p3 += simd_shuffle_xor(p3, 4u);
-    p0 += simd_shuffle_xor(p0, 2u);
-    p1 += simd_shuffle_xor(p1, 2u);
-    p2 += simd_shuffle_xor(p2, 2u);
-    p3 += simd_shuffle_xor(p3, 2u);
-    p0 += simd_shuffle_xor(p0, 1u);
-    p1 += simd_shuffle_xor(p1, 1u);
-    p2 += simd_shuffle_xor(p2, 1u);
-    p3 += simd_shuffle_xor(p3, 1u);
-    return (p0 + p2) + (p1 + p3);
-}
 
 // Low-VGPR R=1 gate_up (union; grid ceil(I / (nsg * NR)) x (R * K) x (nsg * 32) threads).
 template <uint NR>
@@ -1274,120 +1270,12 @@ kernel void qw4_moe_gate_up_p6g_r1(
     }
 }
 
-// Low-VGPR 2D down with NR output features per simdgroup (cuts TG count and amortizes ids/h).
-template <uint NR>
-kernel void qw4_moe_down_p6g(
-    device const ushort*         h           [[buffer(0)]],
-    device const int*            ids         [[buffer(1)]],
-    device const ushort*         wts         [[buffer(2)]],
-    device const int*            union_ids   [[buffer(3)]],
-    device const uint*           union_count [[buffer(4)]],
-    device const uchar*          wd          [[buffer(5)]],
-    device const float*          sds         [[buffer(6)]],
-    device ushort*               y           [[buffer(7)]],
-    constant Qw4MoeExpertParams& p           [[buffer(8)]],
-    uint2                        tg          [[threadgroup_position_in_grid]],
-    uint                         sg          [[simdgroup_index_in_threadgroup]],
-    uint                         nsg         [[simdgroups_per_threadgroup]],
-    uint                         lane        [[thread_index_in_simdgroup]])
-{
-    if (tg.y >= union_count[0]) {
-        return;
-    }
-    const int e = union_ids[tg.y];
-    const uint n0 = (tg.x * nsg + sg) * NR;
-    if (e < 0 || uint(e) >= p.n_experts || n0 >= p.d_model) {
-        return;
-    }
-    const uint R = min(p.rows, QW4_MAX_BATCH);
-    const uint K = min(p.top_k, 16u);
-    const uint rk = R * K;
-    int myid[8];
-    qw4_moe_load_ids(ids, rk, lane, myid);
-    uint slo = 0u;
-    uint shi = 0u;
-    uint m = qw4_moe_expert_rows(myid, rk, K, e, lane, slo, shi);
-
-    const uint D = p.d_model;
-    const uint F = p.d_ff;
-    const uint nkb = F >> 7;
-    const uint grp = lane >> 3;
-    const uint li = lane & 7u;
-    ulong wrow[NR];
-    ulong srow[NR];
-    for (uint j = 0u; j < NR; ++j) {
-        const uint n = min(n0 + j, D - 1u);
-        wrow[j] = (ulong(e) * D + n) * ulong(F);
-        srow[j] = (ulong(e) * (D >> 7) + (n >> 7)) * ulong(nkb);
-    }
-
-    while (m != 0u) {
-        uint tr[4];
-        const uint cnt = qw4_take4(m, tr);
-        ulong hoff[4];
-        for (uint t = 0u; t < 4u; ++t) {
-            hoff[t] = (ulong(tr[t]) * K + qw4_moe_slot(slo, shi, tr[t])) * F;
-        }
-        float acc[NR][4];
-        for (uint j = 0u; j < NR; ++j) {
-            for (uint t = 0u; t < 4u; ++t) {
-                acc[j][t] = 0.0f;
-            }
-        }
-        for (uint it = 0u; it * 4u < nkb; ++it) {
-            const uint kb = it * 4u + grp;
-            const bool act = kb < nkb;
-            const ulong off = ulong(kb) * 128u + li * 16u;
-            uint4 qd[NR];
-            for (uint j = 0u; j < NR; ++j) {
-                qd[j] = act ? *reinterpret_cast<device const uint4*>(wd + wrow[j] + off) : uint4(0u);
-            }
-            for (uint t = 0u; t < 4u; ++t) {
-                if (t < cnt) {
-                    float xf[16];
-                    if (act) {
-                        qw4_bf16x16(h + hoff[t] + off, xf);
-                    } else {
-                        for (uint i = 0u; i < 16u; ++i) {
-                            xf[i] = 0.0f;
-                        }
-                    }
-                    for (uint j = 0u; j < NR; ++j) {
-                        acc[j][t] = qw4_blk_chain(qw4_blk128_sum16_u4(qd[j], xf), sds + srow[j], it, nkb, acc[j][t]);
-                    }
-                }
-            }
-        }
-        for (uint j = 0u; j < NR; ++j) {
-            const uint n = n0 + j;
-            if (n >= D) {
-                break;
-            }
-            for (uint t = 0u; t < 4u; ++t) {
-                if (t < cnt && lane == ((j * 4u + t) & 31u)) {
-                    const uint r = tr[t];
-                    const uint sl = qw4_moe_slot(slo, shi, r);
-                    const float wk = qw4_bf2f(wts[ulong(r) * K + sl]);
-                    y[(ulong(r) * K + sl) * D + n] = qw4_f2bf(qw4_rA(acc[j][t]) * wk);
-                }
-            }
-        }
-    }
-}
-
 #define QW4_P6G_GU_SIG                                                                                      \
     device const ushort*, device const int*, device const int*, device const uint*, device const uchar*,   \
     device const float*, device const uchar*, device const float*, device ushort*,                        \
     constant Qw4MoeExpertParams&, uint2, uint, uint, uint
 template [[host_name("qw4_moe_gate_up_p6g_r1n1")]] kernel void qw4_moe_gate_up_p6g_r1<1u>(QW4_P6G_GU_SIG);
 #undef QW4_P6G_GU_SIG
-
-#define QW4_P6G_DN_SIG                                                                                      \
-    device const ushort*, device const int*, device const ushort*, device const int*, device const uint*,  \
-    device const uchar*, device const float*, device ushort*, constant Qw4MoeExpertParams&, uint2, uint,   \
-    uint, uint
-template [[host_name("qw4_moe_down_p6g_n2")]] kernel void qw4_moe_down_p6g<2u>(QW4_P6G_DN_SIG);
-#undef QW4_P6G_DN_SIG
 
 // ---------------------------------------------------------------------------------------------------------
 // qw4_e4m3_probe: decodes all 256 E4M3 codes with qw4_e4m3_to_f32 (M2) and qw4_e4m3_fast (M3 lanes) for the

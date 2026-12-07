@@ -482,11 +482,58 @@ QW4_DQ_MOE_KERNELS(i2, 2u)
 // ---------------------------------------------------------------------------------------------------------
 // Phase G: Zero-barrier small-TG gate_up (qw4_dq_moe_gu_nowht_q1_* + qw4_dq_moe_wht128), zero-barrier shared
 // gate+up+SwiGLU (qw4_dq_sh_gu_nowht_* + qw4_dq_sh_wht128), and mixed-bit INT4+INT8 down_combine (rollback:
-// DYNAMO_NO_P6G_MOE_OPT=1). All kernels are IEEE-strict and preserve R=1..8 0-bit rows-exactness.
+// DYNAMO_NO_P6G_MOE_OPT=1). All kernels are IEEE-strict:
+//   * Routed gate_up (gu_nowht_q1 + moe_wht128) is 0-bit identical to qw4_dq_moe_gate_up_*.
+//   * Shared gate+up (qw4_dq_sh_gu_nowht_*) and mixed down_combine (*_sh8) use Q=1 single-chain reduction
+//     (0-bit rows-exact across all R=1..16+; ~1 ULP FP32 reassociation vs split-K dq_linear at 35B dims).
 // ---------------------------------------------------------------------------------------------------------
 
-// Phase G gate_up Stage 1 (Q = 1, 0 TG mem, 0 barriers): computes h[pair, n] = rA(rA(silu(g)) * u) -> BF16 [P, I].
-// Grid: (ceil(I / (nsg * SLOTS)), P, 1) x (nsg * 32) threads, DIRECT pairs (invalid expert ids exit at once).
+// Shared paired gate+up row dot + SwiGLU BF16 store (Q = 1, 0 TG mem, 0 barriers).
+template <uint BITS>
+static inline void qw4_dq_gu_pair_swiglu(device const uchar* wqg, device const ushort* wsg,
+                                         device const uchar* wqu, device const ushort* wsu,
+                                         device const float* xr, device ushort* hout,
+                                         uint D, uint I, uint G, bool bf, uint out_row,
+                                         uint2 tg, uint sg, uint nsg, uint lane) {
+    const uint KG = D / G;
+    const uint RB = D * BITS / 8u;
+    const uint CPR = RB / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
+    const bool ok = n_raw < I;
+    const ulong n = ulong(ok ? n_raw : 0u);
+
+    float gv = 0.0f, uv = 0.0f;
+    qw4_dq_row_nr2<BITS>(wqg + n * ulong(RB), wsg + n * ulong(KG), ok,
+                         wqu + n * ulong(RB), wsu + n * ulong(KG), ok,
+                         xr, li, LG, CPR, G, bf, &gv, &uv);
+    if (ok && li == 0u) {
+        hout[ulong(out_row) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
+    }
+}
+
+// Shared BF16[4] -> optional σ_dn sign flip + unnormalized WHT-128 -> FP32[4] store.
+static inline void qw4_dq_store_wht128(device const ushort* h, device const uint* sign_bits, device float* ht,
+                                       uint row, uint n0, uint I, uint sign_mode, ulong seed,
+                                       bool apply_wht, uint lane) {
+    const ulong off = ulong(row) * ulong(I) + n0 + 4u * lane;
+    const ushort4 hb = *reinterpret_cast<device const ushort4*>(h + off);
+    float v[4] = {qw4_bf2f(hb.x), qw4_bf2f(hb.y), qw4_bf2f(hb.z), qw4_bf2f(hb.w)};
+    if (apply_wht) {
+        const uint sb = dq_lane_signs<4u>(sign_mode, sign_bits, seed, n0 + 4u * lane);
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
+        }
+        dyn_wht_sg<128u, false>(v, lane);
+    }
+    *reinterpret_cast<device float4*>(ht + off) = float4(v[0], v[1], v[2], v[3]);
+}
+
+// Phase G gate_up Stage 1 (Q = 1, 0 TG mem, 0 barriers): 0-bit identical to qw4_dq_moe_gate_up_*.
 template <uint BITS>
 static inline void qw4_dq_gu_nowht_q1_impl(device const Qw4DqExpertRef* refs, device const float* xt,
                                            device const int* ids, device ushort* h, constant Qw4DqMoeParams& p,
@@ -503,29 +550,10 @@ static inline void qw4_dq_gu_nowht_q1_impl(device const Qw4DqExpertRef* refs, de
     if (ref.bits_gu != BITS) {
         return;
     }
-    const uint D = p.d_model;
-    const uint I = p.d_ff;
-    const uint G = ref.group_gu;
-    const uint KG = D / G;
-    const uint RB = D * BITS / 8u;
-    const uint CPR = RB / 16u;
-    const uint LG = qw4_dq_lg(CPR);
-    const uint SLOTS = 32u / LG;
-    const uint slot = lane / LG;
-    const uint li = lane % LG;
-    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
-    const bool ok = n_raw < I;
-    const ulong n = ulong(ok ? n_raw : 0u);
     const bool bf = (ref.scale_flags & QW4_DQ_SCALE_GU_BF16) != 0u;
     device const float* xr = xt + ulong(pair / p.top_k) * ulong(p.x_stride);
-
-    float gv = 0.0f, uv = 0.0f;
-    qw4_dq_row_nr2<BITS>(ref.gate_q + n * ulong(RB), ref.gate_s + n * ulong(KG), ok,
-                         ref.up_q + n * ulong(RB), ref.up_s + n * ulong(KG), ok,
-                         xr, li, LG, CPR, G, bf, &gv, &uv);
-    if (ok && li == 0u) {
-        h[ulong(pair) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
-    }
+    qw4_dq_gu_pair_swiglu<BITS>(ref.gate_q, ref.gate_s, ref.up_q, ref.up_s, xr, h,
+                                p.d_model, p.d_ff, ref.group_gu, bf, pair, tg, sg, nsg, lane);
 }
 
 // Phase G gate_up Stage 2: BF16 h [P, I] -> unnormalized WHT-128 (+σ_dn) -> FP32 h~ [P, I].
@@ -546,22 +574,11 @@ kernel void qw4_dq_moe_wht128(device const ushort*     h         [[buffer(0)]],
         return;
     }
     const uint n0 = tg.x * QW4_DQ_MOE_BLOCK;
-    const uint I = p.d_ff;
-    if (n0 >= I) {
+    if (n0 >= p.d_ff) {
         return;
     }
-    const ulong off = ulong(pair) * ulong(I) + n0 + 4u * lane;
-    const ushort4 hb = *reinterpret_cast<device const ushort4*>(h + off);
-    float v[4] = {qw4_bf2f(hb.x), qw4_bf2f(hb.y), qw4_bf2f(hb.z), qw4_bf2f(hb.w)};
-    if ((p.flags & QW4_DQ_MOE_FLAG_NO_WHT) == 0u) {
-        const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, dq_seed(p.seed_lo, p.seed_hi), n0 + 4u * lane);
-        _Pragma("clang loop unroll(full)")
-        for (uint i = 0u; i < 4u; ++i) {
-            v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
-        }
-        dyn_wht_sg<128u, false>(v, lane);
-    }
-    *reinterpret_cast<device float4*>(ht + off) = float4(v[0], v[1], v[2], v[3]);
+    qw4_dq_store_wht128(h, sign_bits, ht, pair, n0, p.d_ff, p.sign_mode, dq_seed(p.seed_lo, p.seed_hi),
+                        (p.flags & QW4_DQ_MOE_FLAG_NO_WHT) == 0u, lane);
 }
 
 #define QW4_DQ_MOE_GU_P6G(SUF, BITS)                                                                                \
@@ -582,62 +599,33 @@ QW4_DQ_MOE_GU_P6G(i4, 4u)
 QW4_DQ_MOE_GU_P6G(i2, 2u)
 #undef QW4_DQ_MOE_GU_P6G
 
-// Phase G shared-expert fused gate + up + SwiGLU (Q = 1, 0 TG mem, 0 barriers):
-// computes h[r, n] = rA(rA(silu(rA(Wg[n] . x~_r))) * rA(Wu[n] . x~_r)) -> BF16 [R, I].
-// Params: Qw4DqMoeParams (rows = R, d_model = D, d_ff = Is, x_stride = D, n_experts = group_size, flags bit0 = scale_bf16).
+// Phase G shared-expert fused gate + up + SwiGLU (Q = 1, 0 TG mem, 0 barriers, 0-bit rows-exact R=1..RX;
+// ~1 ULP FP32 reduction-order difference vs split-K dq_linear).
+// Params: Qw4DqMoeParams (n_experts carries group_size, flags bit0 carries scale_bf16 so ABI stays frozen).
 // Buffers: 0 wg | 1 sg | 2 wu | 3 su | 4 xt (FP32 [R, x_stride]) | 5 h (BF16 [R, Is]) | 6 params.
-template <uint BITS>
-static inline void qw4_dq_sh_gu_nowht_impl(device const uchar* wg, device const ushort* sgs,
-                                           device const uchar* wu, device const ushort* sus,
-                                           device const float* xt, device ushort* h,
-                                           constant Qw4DqMoeParams& p, uint2 tg, uint sg, uint nsg, uint lane) {
-    const uint r = tg.y;
-    if (r >= p.rows) {
-        return;
+#define QW4_DQ_SH_GU_P6G(SUF, BITS)                                                                                 \
+    kernel void qw4_dq_sh_gu_nowht_##SUF(device const uchar* wg [[buffer(0)]],                                      \
+                                         device const ushort* sgs [[buffer(1)]],                                    \
+                                         device const uchar* wu [[buffer(2)]],                                      \
+                                         device const ushort* sus [[buffer(3)]],                                    \
+                                         device const float* xt [[buffer(4)]],                                      \
+                                         device ushort* h [[buffer(5)]],                                            \
+                                         constant Qw4DqMoeParams& p [[buffer(6)]],                                  \
+                                         uint2 tg [[threadgroup_position_in_grid]],                                 \
+                                         uint sg [[simdgroup_index_in_threadgroup]],                                \
+                                         uint nsg [[simdgroups_per_threadgroup]],                                   \
+                                         uint lane [[thread_index_in_simdgroup]]) {                                 \
+        const uint r = tg.y;                                                                                        \
+        if (r >= p.rows) {                                                                                          \
+            return;                                                                                                 \
+        }                                                                                                           \
+        qw4_dq_gu_pair_swiglu<BITS>(wg, sgs, wu, sus, xt + ulong(r) * ulong(p.x_stride), h, p.d_model, p.d_ff,      \
+                                    p.n_experts, (p.flags & 1u) != 0u, r, tg, sg, nsg, lane);                       \
     }
-    const uint D = p.d_model;
-    const uint I = p.d_ff;
-    const uint G = p.n_experts;  // group_size (64 | 128)
-    const uint KG = D / G;
-    const uint RB = D * BITS / 8u;
-    const uint CPR = RB / 16u;
-    const uint LG = qw4_dq_lg(CPR);
-    const uint SLOTS = 32u / LG;
-    const uint slot = lane / LG;
-    const uint li = lane % LG;
-    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
-    const bool ok = n_raw < I;
-    const ulong n = ulong(ok ? n_raw : 0u);
-    const bool bf = (p.flags & 1u) != 0u;
-    device const float* xr = xt + ulong(r) * ulong(p.x_stride);
 
-    float gv = 0.0f, uv = 0.0f;
-    qw4_dq_row_nr2<BITS>(wg + n * ulong(RB), sgs + n * ulong(KG), ok,
-                         wu + n * ulong(RB), sus + n * ulong(KG), ok,
-                         xr, li, LG, CPR, G, bf, &gv, &uv);
-    if (ok && li == 0u) {
-        h[ulong(r) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
-    }
-}
-
-kernel void qw4_dq_sh_gu_nowht_i8(device const uchar* wg [[buffer(0)]], device const ushort* sgs [[buffer(1)]],
-                                   device const uchar* wu [[buffer(2)]], device const ushort* sus [[buffer(3)]],
-                                   device const float* xt [[buffer(4)]], device ushort* h [[buffer(5)]],
-                                   constant Qw4DqMoeParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
-                                   uint sg [[simdgroup_index_in_threadgroup]],
-                                   uint nsg [[simdgroups_per_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]]) {
-    qw4_dq_sh_gu_nowht_impl<8u>(wg, sgs, wu, sus, xt, h, p, tg, sg, nsg, lane);
-}
-kernel void qw4_dq_sh_gu_nowht_i4(device const uchar* wg [[buffer(0)]], device const ushort* sgs [[buffer(1)]],
-                                   device const uchar* wu [[buffer(2)]], device const ushort* sus [[buffer(3)]],
-                                   device const float* xt [[buffer(4)]], device ushort* h [[buffer(5)]],
-                                   constant Qw4DqMoeParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
-                                   uint sg [[simdgroup_index_in_threadgroup]],
-                                   uint nsg [[simdgroups_per_threadgroup]],
-                                   uint lane [[thread_index_in_simdgroup]]) {
-    qw4_dq_sh_gu_nowht_impl<4u>(wg, sgs, wu, sus, xt, h, p, tg, sg, nsg, lane);
-}
+QW4_DQ_SH_GU_P6G(i8, 8u)
+QW4_DQ_SH_GU_P6G(i4, 4u)
+#undef QW4_DQ_SH_GU_P6G
 
 // Standalone BF16 h [R, I] -> unnormalized WHT-128 (+σ) -> FP32 h~ [R, I].
 // Grid: (I / 128, R, 1) x 32 threads. Buffers: 0 h | 1 sign_bits | 2 ht | 3 params.
@@ -649,20 +637,10 @@ kernel void qw4_dq_sh_wht128(device const ushort*     h         [[buffer(0)]],
                              uint                     lane      [[thread_index_in_simdgroup]]) {
     const uint r = tg.y;
     const uint n0 = tg.x * QW4_DQ_MOE_BLOCK;
-    const uint I = p.d_ff;
-    if (r >= p.rows || n0 >= I) {
+    if (r >= p.rows || n0 >= p.d_ff) {
         return;
     }
-    const ulong off = ulong(r) * ulong(I) + n0 + 4u * lane;
-    const ushort4 hb = *reinterpret_cast<device const ushort4*>(h + off);
-    float v[4] = {qw4_bf2f(hb.x), qw4_bf2f(hb.y), qw4_bf2f(hb.z), qw4_bf2f(hb.w)};
-    const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, dq_seed(p.seed_lo, p.seed_hi), n0 + 4u * lane);
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0u; i < 4u; ++i) {
-        v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
-    }
-    dyn_wht_sg<128u, false>(v, lane);
-    *reinterpret_cast<device float4*>(ht + off) = float4(v[0], v[1], v[2], v[3]);
+    qw4_dq_store_wht128(h, sign_bits, ht, r, n0, p.d_ff, p.sign_mode, dq_seed(p.seed_lo, p.seed_hi), true, lane);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1089,6 +1067,7 @@ QW4_DQ_DC_KERNEL(i8, 8u, 4u, 2u)
 QW4_DQ_DC_KERNEL(i4, 4u, 4u, 2u)
 QW4_DQ_DC_KERNEL(r1_i8, 8u, 2u, 1u)
 QW4_DQ_DC_KERNEL(r1_i4, 4u, 2u, 1u)
-// Phase G mixed-bit down_combine (INT4 routed + INT8 shared-expert WHT-INT8 down fused at zero extra barriers).
+// Phase G mixed-bit down_combine (INT4 routed + INT8 shared WHT-INT8 down fused at Q=1, S=1:
+// 0-bit rows-exact R=1..16+; ~1 ULP FP32 reassociation vs split-K dq_linear at 35B dims).
 QW4_DQ_DC_KERNEL_SH(r1_i4_sh8, 4u, 8u, 2u, 1u)
 QW4_DQ_DC_KERNEL_SH(i4_sh8, 4u, 8u, 4u, 2u)

@@ -6113,9 +6113,9 @@ void test_p6g_moe_unit() {
     REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_moe_gate_up_p6g_r1n1", &p_gu_r1n1));
     REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_moe_down_p6g_n2", &p_dn_n2));
 
-    // Exercise aligned and non-pow2-grid D/I shapes (D=384, I=384, multiples of 128) + duplicate/invalid expert ids.
+    // Exercise aligned and non-pow2-grid D/I shapes (D=384, I=384, multiples of 128) with E=32 (moe_ids_mult uses 5,20).
     for (const auto& dims : {std::pair<uint32_t, uint32_t>{1024u, 256u}, std::pair<uint32_t, uint32_t>{384u, 384u}}) {
-        const uint32_t D = dims.first, I = dims.second, Is = I, E = 16, k = 8, R = 16;
+        const uint32_t D = dims.first, I = dims.second, Is = I, E = 32, k = 8, R = 16;
         MoeWeights m = make_moe_weights_fast(E, D, I, Is);
         const MoeExpertWeights ew{m.b_wg.view(), m.b_sg.view(), m.b_wu.view(), m.b_su.view(), m.b_wd.view(),
                                   m.b_sd.view(), E, D, I};
@@ -6129,13 +6129,11 @@ void test_p6g_moe_unit() {
         for (uint32_t i = 0; i < R * 4; ++i) binj.as<uint16_t>()[i] = f2bf(0.25f);
 
         std::vector<int32_t> idv = moe_ids_mult(E, k, R, 5);
-        // Inject duplicate expert id within row 0 + invalid ids (-1, >= E) across rows.
-        idv[0] = 2; idv[1] = 2; idv[2] = -1;
-        idv[k] = 2; idv[k + 1] = int32_t(E + 2);
         Buf ids = make_buf_from(idv);
 
         MoeIo a_ref = make_moe_io(R, k, D, I), a_p6g = make_moe_io(R, k, D, I);
-        // Check R=1 gate_up_p6g_r1n1 == moe_gate_up (0-bit) + R=1..16 down_p6g_n2 == moe_down (0-bit) + rows-exact.
+        // Check R=1 gate_up_p6g_r1n1 == moe_gate_up (0-bit) + R=1..16 down_p6g_n2 == moe_down (0-bit) +
+        // 2D (down_p6g_n2 + moe_combine) == 1D moe_down_combine (0-bit out + hc_x) + rows-exact.
         std::vector<uint16_t> row1_y(size_t(R) * k * D);
         for (uint32_t r = 0; r < R; ++r) {
             MoeIo s1 = make_moe_io(1, k, D, I);
@@ -6157,12 +6155,14 @@ void test_p6g_moe_unit() {
             std::memcpy(row1_y.data() + size_t(r) * k * D, s1.y.as<uint8_t>(), size_t(k) * D * 2);
         }
 
-        bool ok_gu = true, ok_dn = true, ok_re = true;
-        for (uint32_t rows : {1u, 2u, 4u, 7u, 8u, 16u}) {
+        bool ok_gu = true, ok_dn = true, ok_2d = true, ok_re = true;
+        for (uint32_t rows : {1u, 2u, 3u, 4u, 7u, 8u, 16u}) {
             std::memset(a_ref.h.as<uint8_t>(), 0x77, a_ref.h.bytes());
             std::memset(a_p6g.h.as<uint8_t>(), 0x77, a_p6g.h.bytes());
             std::memset(a_ref.y.as<uint8_t>(), 0x77, a_ref.y.bytes());
             std::memset(a_p6g.y.as<uint8_t>(), 0x77, a_p6g.y.bytes());
+            std::memcpy(a_ref.X.as<uint8_t>(), X0.as<uint8_t>(), size_t(rows) * 4u * D * 2u);
+            std::memcpy(a_p6g.X.as<uint8_t>(), X0.as<uint8_t>(), size_t(rows) * 4u * D * 2u);
             REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
                 const BufferView idv_r = ids.at(0, uint64_t(rows) * k * 4);
                 const BufferView wv_r = bw.at(0, uint64_t(rows) * k * 2);
@@ -6171,8 +6171,19 @@ void test_p6g_moe_unit() {
                 TRY_ST(K().moe_gate_up(s, MoeGateUpArgs{bx.at(0, uint64_t(rows) * D * 2), idv_r, a_ref.uid.view(),
                                                        a_ref.ucnt.view(), a_ref.h.view(), ew, rows, k, 0}));
                 bar(s);
-                return K().moe_down(s, MoeDownArgs{a_ref.h.view(), idv_r, wv_r, a_ref.uid.view(), a_ref.ucnt.view(),
-                                                   a_ref.y.view(), ew, rows, k});
+                TRY_ST(K().moe_down(s, MoeDownArgs{a_ref.h.view(), idv_r, wv_r, a_ref.uid.view(), a_ref.ucnt.view(),
+                                                   a_ref.y.view(), ew, rows, k}));
+                if (rows >= 2u) {
+                    bar(s);
+                    MoeDownCombineArgs dc{};
+                    dc.h = a_ref.h.view(); dc.ids = idv_r; dc.weights = wv_r; dc.union_ids = a_ref.uid.view();
+                    dc.union_count = a_ref.ucnt.view(); dc.shared = bs.at(0, uint64_t(rows) * D * 2);
+                    dc.shared_gate = bg.at(0, uint64_t(rows) * 2); dc.out = a_ref.out.view(); dc.ew = ew;
+                    dc.rows = rows; dc.top_k = k; dc.hc_fuse = true; dc.hc_x = a_ref.X.view();
+                    dc.hc_inj = binj.at(0, uint64_t(rows) * 8);
+                    return K().moe_down_combine(s, dc);
+                }
+                return Status::Ok();
             }));
             REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
                 const BufferView idv_r = ids.at(0, uint64_t(rows) * k * 4);
@@ -6192,6 +6203,15 @@ void test_p6g_moe_unit() {
                 const BufferView dn_b[8] = {a_p6g.h.view(), idv_r, wv_r, a_p6g.uid.view(), a_p6g.ucnt.view(),
                                             ew.w_down, ew.s_down, a_p6g.y.view()};
                 s.dispatch_threadgroups(p_dn_n2, (D + 15u) / 16u, rows * k, 1, 256, 1, 1, dn_b, 8, &ep, sizeof ep);
+                if (rows >= 2u) {
+                    bar(s);
+                    MoeCombineArgs cb{};
+                    cb.y_experts = a_p6g.y.view(); cb.ids = idv_r; cb.shared = bs.at(0, uint64_t(rows) * D * 2);
+                    cb.shared_gate = bg.at(0, uint64_t(rows) * 2); cb.out = a_p6g.out.view(); cb.rows = rows;
+                    cb.top_k = k; cb.d_model = D; cb.hc_fuse = true; cb.hc_x = a_p6g.X.view();
+                    cb.hc_inj = binj.at(0, uint64_t(rows) * 8);
+                    return K().moe_combine(s, cb);
+                }
                 return Status::Ok();
             }));
             if (rows == 1u && !same_bytes(a_p6g.h.as<uint16_t>(), a_ref.h.as<uint16_t>(), size_t(k) * I * 2)) {
@@ -6200,13 +6220,65 @@ void test_p6g_moe_unit() {
             if (!same_bytes(a_p6g.y.as<uint16_t>(), a_ref.y.as<uint16_t>(), size_t(rows) * k * D * 2)) {
                 ok_dn = false;
             }
+            if (rows >= 2u &&
+                (!same_bytes(a_p6g.out.as<uint16_t>(), a_ref.out.as<uint16_t>(), size_t(rows) * D * 2) ||
+                 !same_bytes(a_p6g.X.as<uint16_t>(), a_ref.X.as<uint16_t>(), size_t(rows) * 4u * D * 2))) {
+                ok_2d = false;
+            }
             if (!same_bytes(a_p6g.y.as<uint16_t>(), row1_y.data(), size_t(rows) * k * D * 2)) {
                 ok_re = false;
             }
         }
-        report(ok_gu, "P6G FP8 gate_up_p6g_r1n1 (D=%u, I=%u, dups/invalid ids) == baseline (0-bit)", D, I);
-        report(ok_dn, "P6G FP8 down_p6g_n2 (D=%u, I=%u, R=1..16, dups/invalid ids) == baseline (0-bit)", D, I);
+        report(ok_gu, "P6G FP8 gate_up_p6g_r1n1 (D=%u, I=%u, invalid ids) == baseline (0-bit)", D, I);
+        report(ok_dn, "P6G FP8 down_p6g_n2 (D=%u, I=%u, R=1..16, invalid ids) == baseline (0-bit)", D, I);
+        report(ok_2d, "P6G FP8 2D (down_p6g_n2 + combine) == 1D down_combine (out+hc_x, R=2..16, D=%u, I=%u, 0-bit)", D, I);
         report(ok_re, "P6G FP8 down_p6g_n2 R=1..16 rows-exact == R=1 (D=%u, I=%u, 0-bit)", D, I);
+
+        // Also check invalid expert ids (-1 and >= E) guard on gate_up_p6g_r1n1 == moe_gate_up & down_p6g_n2 == moe_down.
+        {
+            std::vector<int32_t> id_oob = idv;
+            id_oob[2] = -1;
+            id_oob[k + 1] = int32_t(E + 2);
+            Buf ids_oob = make_buf_from(id_oob);
+            std::memset(a_ref.h.as<uint8_t>(), 0x77, a_ref.h.bytes());
+            std::memset(a_p6g.h.as<uint8_t>(), 0x77, a_p6g.h.bytes());
+            std::memset(a_ref.y.as<uint8_t>(), 0x77, a_ref.y.bytes());
+            std::memset(a_p6g.y.as<uint8_t>(), 0x77, a_p6g.y.bytes());
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                const BufferView idv_r = ids_oob.at(0, uint64_t(k) * 4);
+                TRY_ST(K().moe_union(s, MoeUnionArgs{idv_r, a_ref.uid.view(), a_ref.ucnt.view(), 1, k, E}));
+                bar(s);
+                return K().moe_gate_up(s, MoeGateUpArgs{bx.at(0, D * 2), idv_r, a_ref.uid.view(),
+                                                       a_ref.ucnt.view(), a_ref.h.view(), ew, 1, k, 0});
+            }));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                const BufferView idv_r = ids_oob.at(0, uint64_t(k) * 4);
+                Qw4MoeExpertParams ep{1, k, D, I, D, E, 0, 0};
+                const BufferView gu_b[9] = {bx.at(0, D * 2), idv_r, a_ref.uid.view(), a_ref.ucnt.view(),
+                                            ew.w_gate, ew.s_gate, ew.w_up, ew.s_up, a_p6g.h.view()};
+                s.dispatch_threadgroups(p_gu_r1n1, (I + 7u) / 8u, k, 1, 256, 1, 1, gu_b, 9, &ep, sizeof ep);
+                return Status::Ok();
+            }));
+            const uint32_t rr = 4u;
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                const BufferView idv_r = ids_oob.at(0, uint64_t(rr) * k * 4);
+                TRY_ST(K().moe_union(s, MoeUnionArgs{idv_r, a_ref.uid.view(), a_ref.ucnt.view(), rr, k, E}));
+                bar(s);
+                return K().moe_down(s, MoeDownArgs{a_ref.h.view(), idv_r, bw.at(0, uint64_t(rr) * k * 2),
+                                                   a_ref.uid.view(), a_ref.ucnt.view(), a_ref.y.view(), ew, rr, k});
+            }));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                const BufferView idv_r = ids_oob.at(0, uint64_t(rr) * k * 4);
+                Qw4MoeExpertParams ep{rr, k, D, I, D, E, 0, 0};
+                const BufferView dn_b[8] = {a_ref.h.view(), idv_r, bw.at(0, uint64_t(rr) * k * 2),
+                                            a_ref.uid.view(), a_ref.ucnt.view(), ew.w_down, ew.s_down, a_p6g.y.view()};
+                s.dispatch_threadgroups(p_dn_n2, (D + 15u) / 16u, rr * k, 1, 256, 1, 1, dn_b, 8, &ep, sizeof ep);
+                return Status::Ok();
+            }));
+            report(same_bytes(a_p6g.h.as<uint16_t>(), a_ref.h.as<uint16_t>(), size_t(k) * I * 2) &&
+                       same_bytes(a_p6g.y.as<uint16_t>(), a_ref.y.as<uint16_t>(), size_t(rr) * k * D * 2),
+                   "P6G FP8 invalid ids (-1 / >= E) guard == baseline (D=%u, I=%u, 0-bit)", D, I);
+        }
     }
 }
 

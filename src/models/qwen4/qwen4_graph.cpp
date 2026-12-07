@@ -451,6 +451,8 @@ struct Qwen4Engine::Impl {
     bool no_m5_pass2048 = false, no_m5_nax_qsa = false, no_m5_ple_opt = false, no_m5_batch_screen = false;
     bool no_m5_mtp_q4_head = false, no_m5_fuse_norm_rope = false, no_m5_replay_all = false;
     bool no_p6g_moe_opt = false;   // DYNAMO_NO_P6G_MOE_OPT=1 -> rollback Phase G MoE optimizations
+    bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
+    bool p6g_dq_ready = false;     // Phase G DynamoQ MoE pipelines resolved
     bool q4_draft_ok = false;      // Q4-g64 MTP draft head quantised (init_head_screen)
     std::atomic<uint64_t> c_nax_qsa{0}, c_batch_screened{0}, c_prompt_screened{0}, c_q4_drafts{0};
     std::atomic<uint64_t> c_fused_norm_rope{0}, c_batched_qsa{0}, c_replay_all{0}, c_ple_async_hits{0};
@@ -1925,17 +1927,19 @@ struct Qwen4Engine::Impl {
                                    Mw.dq_sh_down.valid() && Mw.dq_sh_down.rot == 128u && (Is % 128u) == 0 &&
                                    Mw.dq_sh_down.w.k == Is && Mw.dq_sh_down.sign_mode != 1u &&
                                    rows <= RX && Is <= dq_kmax && (use_nax_moe || !f.nax);
-        const bool p6g_sh_gu = !no_p6g_moe_opt && !f.nax && !use_nax_moe && overlap_moe && fuse_shdn_wht &&
-                               rows <= kMaxDecodeBatch && Mw.dq_sh_up.valid() && Mw.dq_sh_up.rot == 128u &&
+        const bool p6g_sh_gu = p6g_dq_ready && !f.nax && !use_nax_moe && overlap_moe && fuse_shdn_wht &&
+                               Mw.dq_sh_up.valid() && Mw.dq_sh_up.rot == 128u &&
+                               Mw.dq_sh_gate.w.k == D && Mw.dq_sh_up.w.k == D &&
+                               Mw.dq_sh_gate.w.n == Is && Mw.dq_sh_up.w.n == Is &&
                                Mw.dq_sh_gate.w.bits == Mw.dq_sh_up.w.bits &&
                                (Mw.dq_sh_gate.w.bits == 8u || Mw.dq_sh_gate.w.bits == 4u) &&
+                               Mw.dq_sh_gate.w.group_size >= (128u / Mw.dq_sh_gate.w.bits) &&
                                Mw.dq_sh_gate.act_group_id == Mw.dq_sh_up.act_group_id &&
                                Mw.dq_sh_gate.sign_mode == Mw.dq_sh_up.sign_mode &&
                                Mw.dq_sh_gate.sign_seed == Mw.dq_sh_up.sign_seed &&
                                Mw.dq_sh_gate.w.group_size == Mw.dq_sh_up.w.group_size &&
                                Mw.dq_sh_gate.w.scale_bf16 == Mw.dq_sh_up.w.scale_bf16 &&
-                               (D % 128u) == 0 && (D % Mw.dq_sh_gate.w.group_size) == 0 &&
-                               (Is % 128u) == 0 && p_dq_sh_wht128.valid();
+                               (D % 128u) == 0 && (D % Mw.dq_sh_gate.w.group_size) == 0 && (Is % 128u) == 0;
         const uint32_t mgu = no_p6e_schedule ? X.bits_mask : X.bits_mask_gu;
         const bool gu_uniform = (mgu == kDqBucketMaskI8 || mgu == kDqBucketMaskI4 || mgu == kDqBucketMaskI2);
         const uint32_t mdn = no_p6e_schedule ? X.bits_mask : X.bits_mask_dn;
@@ -1943,10 +1947,9 @@ struct Qwen4Engine::Impl {
         const uint32_t dn_bits = (mdn == kDqBucketMaskI8) ? 8u : 4u;
         const uint32_t blk = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxDecodeBatch, kDqMoeMaxPairs / K));
         const bool fused_dn = !no_p6e_moe_fused_dn && dn_uniform && K <= 16u;
-        const bool p6g_routed_gu = !no_p6g_moe_opt && !f.nax && !use_nax_moe && fused_dn && gu_uniform &&
+        const bool p6g_routed_gu = p6g_dq_ready && !f.nax && !use_nax_moe && fused_dn && gu_uniform &&
                                    (D % 128u) == 0 && (Iff % 128u) == 0 && Iff > 0 && X.sign_mode_dn != 1u &&
-                                   rows <= blk && p_dq_wht128.valid() &&
-                                   sc.m_h.size >= uint64_t(rows) * K * Iff * 2u;
+                                   rows <= blk && sc.m_h.size >= uint64_t(rows) * K * Iff * 2u;
         bool sh_wht_pending = false;
 
         if (p6g_sh_gu) {
@@ -1961,6 +1964,7 @@ struct Qwen4Engine::Impl {
             const uint32_t rows_tg = (sh_th / 32u) * (32u / lg);
             Qw4DqMoeParams sp{};
             sp.rows = rows; sp.d_model = D; sp.d_ff = Is; sp.x_stride = D;
+            // Qw4DqMoeParams.{n_experts, flags} carry {group_size, scale_bf16} so qw4_dq_moe.h ABI stays frozen.
             sp.n_experts = Mw.dq_sh_gate.w.group_size;
             sp.flags = Mw.dq_sh_gate.w.scale_bf16 ? 1u : 0u;
             const BufferView shb[6] = {Mw.dq_sh_gate.w.q, Mw.dq_sh_gate.w.scales, Mw.dq_sh_up.w.q,
@@ -2038,10 +2042,9 @@ struct Qwen4Engine::Impl {
         } else {
             BufferView xt;
             Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 0, &xt));  // σ_gu (act group moe_in), FP32
-            const bool fuse_shdn_mixed_i4_sh8 = !no_p6g_moe_opt && fused_dn && fuse_shdn_wht && dn_bits == 4u &&
+            const bool fuse_shdn_mixed_i4_sh8 = p6g_dq_ready && fused_dn && fuse_shdn_wht && dn_bits == 4u &&
                                                 Mw.dq_sh_down.valid() && Mw.dq_sh_down.w.bits == 8u &&
-                                                Iff >= 256u && Is >= 128u && p_dq_dc_r1_sh8.valid() &&
-                                                p_dq_dc_i4_sh8.valid();
+                                                Iff >= 256u && Is >= 128u;
             const bool fuse_shdn_in_dc = (fused_dn && fuse_shdn_wht && Mw.dq_sh_down.valid() &&
                                           Mw.dq_sh_down.w.bits == dn_bits &&
                                           (dn_bits == 8u ? (Iff >= 128u && Is >= 128u) : (Iff >= 256u && Is >= 256u))) ||
@@ -2764,9 +2767,9 @@ struct Qwen4Engine::Impl {
             a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
             const MoeExpertWeights& ew = a.experts;
             const uint32_t E = ew.n_experts, K = a.top_k, Iff = ew.d_ff, Is = a.shared_ff;
-            const bool p6g_gu = !no_p6g_moe_opt && rf && n == 1u && p_fp8_gu_r1n1.valid() &&
+            const bool p6g_gu = p6g_fp8_ready && rf && n == 1u &&
                                 a16(ew.w_gate) && a16(ew.w_up) && (D % 128u) == 0 && (Iff % 128u) == 0;
-            const bool p6g_2d = !no_p6g_moe_opt && rf && k.opts().m4_moe_2d && n >= 2u && p_fp8_dn_n2.valid() &&
+            const bool p6g_2d = p6g_fp8_ready && rf && k.opts().m4_moe_2d && n >= 4u &&
                                 sc.m_ye.size >= uint64_t(n) * K * D * 2u && (Iff % 128u) == 0 && (D % 16u) == 0;
             if (p6g_gu || p6g_2d) {
                 Bf16GemvArgs g{};
@@ -5386,6 +5389,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     if (!I.no_p6g_moe_opt) {
         Q4_TRY(I.dev->get_pipeline("qw4_moe_gate_up_p6g_r1n1", &I.p_fp8_gu_r1n1));
         Q4_TRY(I.dev->get_pipeline("qw4_moe_down_p6g_n2", &I.p_fp8_dn_n2));
+        I.p6g_fp8_ready = true;
     }
     if (I.p6_has_nd16() && !I.no_p6d_tree16) {
         Q4_TRY(I.k.init_tree16(*I.dev));
@@ -5414,6 +5418,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
             Q4_TRY(I.dev->get_pipeline("qw4_dq_sh_wht128", &I.p_dq_sh_wht128));
             Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_r1_i4_sh8", &I.p_dq_dc_r1_sh8));
             Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_i4_sh8", &I.p_dq_dc_i4_sh8));
+            I.p6g_dq_ready = true;
         }
         I.dq_has_i2_nax = I.dq.has_kernel(DqKernel::NaxI2);
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
