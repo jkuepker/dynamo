@@ -106,8 +106,8 @@ struct Qw4DqHeadQ4Params {
     qw4_u32 groups;      // D / 64
     qw4_u32 group_size;  // DynamoQ scale group (64 | 128)
     qw4_u32 scale_bf16;  // 1: scales are bf16, 0: fp16
-    qw4_u32 _pad0;
-    qw4_u32 _pad1;
+    qw4_f32 gemv_gamma;   // unit-roundoff bound for dyn_dq_gemv_i8 / qw4_dq_head_gather_i8
+    qw4_f32 screen_gamma; // unit-roundoff bound for qw4_dq_head_screen_q4
     qw4_u32 _pad2;
 };
 

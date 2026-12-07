@@ -249,6 +249,8 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.m5_fuse_norm_rope = !env_flag("DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE");
     opts_.m5_replay_all     = !env_flag("DYNAMO_NO_QW4_M5_REPLAY_ALL");
     opts_.p6c_dq_moe_direct128 = !env_flag("DYNAMO_NO_P6C_DQ_MOE_DIRECT128");
+    opts_.p6f_moe_dc_r1        = !env_flag("DYNAMO_NO_P6F_MOE_DC_R1");
+    opts_.p6f_dq_head_screen   = !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -2311,12 +2313,77 @@ Status Qwen4Kernels::dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHead
     QW4_REQUIRE(has(a.q, uint64_t(a.vocab) * a.d) && has(a.s, uint64_t(a.vocab) * (a.d / a.group_size) * 2u) &&
                     has(a.q4, head_q4_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
                 "dq_head_quantize_q4_g64: view too small");
+    if (a.err.valid()) {
+        QW4_REQUIRE(has(a.err, uint64_t(a.vocab) * 4u), "dq_head_quantize_q4_g64: err view too small");
+    }
     const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
     QW4_REQUIRE(groups <= 0xFFFFFF00ull, "dq_head_quantize_q4_g64: too many groups for a 1D grid");
-    Qw4DqHeadQ4Params p{a.vocab, a.d, a.d / 64u, a.group_size, a.scale_bf16 ? 1u : 0u, 0u, 0u, 0u};
+    Qw4DqHeadQ4Params p{
+        a.vocab,
+        a.d,
+        a.d / 64u,
+        a.group_size,
+        a.scale_bf16 ? 1u : 0u,
+        static_cast<float>((double(a.d) / 128.0 + 16.0) * 0x1p-24 * 1.0625),
+        static_cast<float>((double(a.d) + 32.0) * 0x1p-24 * 1.0625),
+        0u,
+    };
     const std::array<BufferView, 4> bufs = {a.q, a.s, a.q4, a.scales};
     encode(s, pipeline(Kernel::DqHeadQuantizeQ4G64I8), static_cast<uint32_t>((groups + 255u) / 256u), 1, 1, 256, bufs,
            p);
+    if (a.err.valid()) {
+        barrier(s);
+        const std::array<BufferView, 5> ebufs = {a.q, a.s, a.q4, a.scales, a.err};
+        encode(s, pipeline(Kernel::DqHeadQ4ErrI8), ceil_div(a.vocab, 8u), 1, 1, 256, ebufs, p);
+    }
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_head_screen_argmax(MetalCommandStream& s, const DqHeadScreenArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_head_screen_argmax: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && (a.group_size == 64u || a.group_size == 128u),
+                "dq_head_screen_argmax: bad vocab / group_size");
+    Kernel ks = Kernel::Count;
+    if (a.d == 512u) {
+        ks = Kernel::DqHeadScreenQ4C1;
+    } else if (a.d == 1024u) {
+        ks = Kernel::DqHeadScreenQ4C2;
+    } else if (a.d == 2048u) {
+        ks = Kernel::DqHeadScreenQ4C4;
+    }
+    QW4_REQUIRE(ks != Kernel::Count, "dq_head_screen_argmax: d must be 512, 1024 or 2048");
+    const uint32_t nb = head_screen_blocks(a.vocab);
+    QW4_REQUIRE(a16(a.xt) && a16(a.wq) && a16(a.q4) && (a.ws.gpu_addr & 1u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "dq_head_screen_argmax: misaligned views");
+    QW4_REQUIRE(has(a.xt, uint64_t(a.d) * 4u) && has(a.wq, uint64_t(a.vocab) * a.d) &&
+                    has(a.ws, uint64_t(a.vocab) * (a.d / a.group_size) * 2u) &&
+                    has(a.q4, head_q4_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)) &&
+                    has(a.err, uint64_t(a.vocab) * 4u) && has(a.hi, uint64_t(a.vocab) * 4u) &&
+                    has(a.blk, uint64_t(nb) * 4u),
+                "dq_head_screen_argmax: screen views too small");
+    QW4_REQUIRE(has(a.cand, uint64_t(kHeadScreenChunks) * kHeadScreenCap * 4u) &&
+                    has(a.ccnt, kHeadScreenChunks * 4u) && has(a.list, kHeadScreenCap * 4u) && has(a.hdr, 16u) &&
+                    has(a.indirect, 12u) && has(a.z, uint64_t(a.vocab) * 4u) && has(a.out_id, 4u) &&
+                    has(a.out_val, 4u) && has(a.out_info, 8u),
+                "dq_head_screen_argmax: candidate / output views too small");
+    const bool ff = a.force_fallback || !opts_.p6f_dq_head_screen;
+    Qw4HeadScreenParams p{a.vocab, a.d, kHeadScreenCap, nb, kHeadScreenChunks, ff ? 1u : 0u, 0, 0};
+    const std::array<BufferView, 6> sb = {a.xt, a.q4, a.scales, a.err, a.hi, a.blk};
+    encode(s, pipeline(ks), nb, 1, 1, 256, sb, p);
+    barrier(s);
+    const std::array<BufferView, 4> cb = {a.hi, a.blk, a.cand, a.ccnt};
+    encode(s, pipeline(Kernel::HeadScreenCollect), kHeadScreenChunks, 1, 1, 256, cb, p);
+    barrier(s);
+    const std::array<BufferView, 5> mb = {a.cand, a.ccnt, a.list, a.hdr, a.indirect};
+    encode(s, pipeline(Kernel::HeadScreenCompact), 1, 1, 1, 64, mb, p);
+    barrier(s);
+    Qw4DqHeadQ4Params gp{a.vocab, a.d, a.d / 64u, a.group_size, a.scale_bf16 ? 1u : 0u, 0.0f, 0.0f, 0u};
+    const std::array<BufferView, 6> gb = {a.xt, a.wq, a.ws, a.list, a.hdr, a.z};
+    s.dispatch_threadgroups_indirect(pipeline(Kernel::DqHeadGatherI8), a.indirect.gpu_addr, 64, 1, 1, gb.data(),
+                                     static_cast<uint32_t>(gb.size()), &gp, static_cast<uint32_t>(sizeof(gp)), 0);
+    barrier(s);
+    const std::array<BufferView, 6> ab = {a.z, a.list, a.hdr, a.out_id, a.out_val, a.out_info};
+    encode(s, pipeline(Kernel::HeadArgmax), 1, 1, 1, 1024, ab, p);
     return Status::Ok();
 }
 
@@ -2439,9 +2506,13 @@ Status Qwen4Kernels::dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownC
     const BufferView b9 = a.hc_fuse ? a.hc_x : ph;
     const BufferView b10 = a.hc_fuse ? a.hc_inj : ph;
     const std::array<BufferView, 11> bufs = {a.refs, a.ht, a.ids, a.weights, b4, b5, b6, b7, a.out, b9, b10};
-    const uint32_t rpt = 4u * (32u / lg) * 2u;
-    const Kernel kk = (a.bits == 8u) ? Kernel::DqMoeDownCombineI8 : Kernel::DqMoeDownCombineI4;
-    encode(s, pipeline(kk), ceil_div(a.d_model, rpt), a.rows, 1u, 128u, bufs, p);
+    const bool use_r1 = (a.rows == 1u) && opts_.p6f_moe_dc_r1;
+    const uint32_t sg = use_r1 ? 2u : 4u;
+    const uint32_t nr = use_r1 ? 1u : 2u;
+    const uint32_t rpt = sg * (32u / lg) * nr;
+    const Kernel kk = use_r1 ? ((a.bits == 8u) ? Kernel::DqMoeDownCombineR1I8 : Kernel::DqMoeDownCombineR1I4)
+                             : ((a.bits == 8u) ? Kernel::DqMoeDownCombineI8 : Kernel::DqMoeDownCombineI4);
+    encode(s, pipeline(kk), ceil_div(a.d_model, rpt), a.rows, 1u, sg * 32u, bufs, p);
     return Status::Ok();
 }
 

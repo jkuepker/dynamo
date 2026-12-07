@@ -782,6 +782,14 @@ void bench_dq_moe(Gpu& g) {
         };
         run_dc(false);
         run_dc(true);
+        if (R == 1u) {
+            const Qwen4KernelOpts orig = g.k.opts();
+            Qwen4KernelOpts nr2_opts = orig;
+            nr2_opts.p6f_moe_dc_r1 = false;
+            g.k.set_opts(nr2_opts);
+            run_dc(true);
+            g.k.set_opts(orig);
+        }
     }
 }
 
@@ -1275,8 +1283,7 @@ void test_dq_moe_down_combine(Gpu& g) {
         for (uint32_t R : {1u, 8u, 16u}) {
             ++tot_dq;
             DqWeight sh_w{b_sh_q.view(), b_sh_s.view(), D, I, bits, 128u, sh_bf16};
-            // dyn_dq_gemv runs R <= 8 rows with split_k=1 (at D=256, I=256, cpr=16/8 -> Q=1 since 16/(1*2) not >= 8 or grid < 160?
-            // Wait: D=256 with bits=8, I=256 => use N>=1280 or directly verify vs R=1..8 chunks when Q=1!).
+            // Verify against R <= 8 dyn_dq_gemv chunks (bitwise when sg_split == 1, <= 1 ULP when sg_split > 1).
             std::memcpy(b_hcx1.host_ptr, b_hcx0.host_ptr, uint64_t(R) * HC * D * 2u);
             DqMoeArgs da = moe_args(es, io, R, seed_dn, QW4_DQ_MOE_FLAG_FORCE_DIRECT);
             CHECK_OK(run_frame(g, [&] {
@@ -1329,9 +1336,419 @@ void test_dq_moe_down_combine(Gpu& g) {
             CHECK(close);
             if (close) ++ok_dq;
         }
+
+        // 3) R=1 64-thread NR=1 (p6f_moe_dc_r1=true) vs R=1 128-thread NR=2 (p6f_moe_dc_r1=false), 0-bit parity.
+        {
+            const Qwen4KernelOpts orig = g.k.opts();
+            for (bool sh_dq : {false, true}) {
+                for (bool hc_fuse : {false, true}) {
+                    ++tot_re;
+                    MetalBuffer b_hc_a = alloc(g, uint64_t(HC) * D * 2), b_hc_b = alloc(g, uint64_t(HC) * D * 2);
+                    MetalBuffer b_out_a = alloc(g, uint64_t(D) * 2), b_out_b = alloc(g, uint64_t(D) * 2);
+                    std::memcpy(b_hc_a.host_ptr, b_hcx0.host_ptr, uint64_t(HC) * D * 2u);
+                    std::memcpy(b_hc_b.host_ptr, b_hcx0.host_ptr, uint64_t(HC) * D * 2u);
+                    auto run_r1 = [&](bool r1_opt, MetalBuffer& bo, MetalBuffer& bhc) {
+                        Qwen4KernelOpts o = orig;
+                        o.p6f_moe_dc_r1 = r1_opt;
+                        g.k.set_opts(o);
+                        DqMoeDownCombineArgs dc{};
+                        dc.refs = es.refs.view(); dc.ht = io.ht; dc.ids = io.ids; dc.weights = io.wts;
+                        if (sh_dq) {
+                            dc.sh_q = b_sh_q.view(); dc.sh_s = b_sh_s.view(); dc.sh_ht = b_sh_ht.view();
+                            dc.sh_d_ff = I; dc.sh_group = 128u; dc.sh_bf16 = sh_bf16; dc.has_shared_dq = true;
+                        } else {
+                            dc.shared = b_sh.view(); dc.has_shared_buf = true;
+                        }
+                        dc.shared_gate = b_shg.view(); dc.out = bo.view(); dc.hc_x = bhc.view(); dc.hc_inj = b_inj.view();
+                        dc.bits = bits; dc.rows = 1u; dc.top_k = K; dc.d_model = D; dc.d_ff = I; dc.n_experts = E;
+                        dc.hc_fuse = hc_fuse; dc.hc_count = HC;
+                        return run_frame(g, [&] { return g.k.dq_moe_down_combine(*g.s, dc); });
+                    };
+                    CHECK_OK(run_r1(false, b_out_a, b_hc_a));
+                    CHECK_OK(run_r1(true, b_out_b, b_hc_b));
+                    const bool ok_r1 = std::memcmp(b_out_a.host_ptr, b_out_b.host_ptr, D * 2u) == 0 &&
+                                       (!hc_fuse || std::memcmp(b_hc_a.host_ptr, b_hc_b.host_ptr, HC * D * 2u) == 0);
+                    CHECK(ok_r1);
+                    if (ok_r1) ++ok_re;
+                }
+            }
+            g.k.set_opts(orig);
+        }
     }
     std::printf("[dq_moe_down_combine] shared_buf %u/%u (0-bit), shared_dq %u/%u, rows-exact %u/%u (0-bit)\n",
                 ok_buf, tot_buf, ok_dq, tot_dq, ok_re, tot_re);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// g. Exact Q4-g64 HeadScreen for DynamoQ WHT-INT8 lm_head (0-bit greedy parity + edge cases + bench)
+// ---------------------------------------------------------------------------------------------------------
+struct DqHeadScreenBufs {
+    MetalBuffer wq, ws, q4, sc, err, hi, blk, cand, ccnt, list, hdr, ind, z, id, val, info;
+    MetalBuffer z_ref, id_ref, val_ref;
+};
+
+DqHeadScreenBufs make_dq_head_screen_bufs(Gpu& g, uint32_t V, uint32_t D, uint32_t G) {
+    DqHeadScreenBufs b;
+    b.wq = alloc(g, uint64_t(V) * D);
+    b.ws = alloc(g, uint64_t(V) * (D / G) * 2u);
+    b.q4 = alloc(g, head_q4_bytes(V, D));
+    b.sc = alloc(g, head_q4_scale_bytes(V, D));
+    b.err = alloc(g, uint64_t(V) * 4u);
+    b.hi = alloc(g, uint64_t(V) * 4u);
+    b.blk = alloc(g, uint64_t(head_screen_blocks(V)) * 4u);
+    b.cand = alloc(g, uint64_t(kHeadScreenChunks) * kHeadScreenCap * 4u);
+    b.ccnt = alloc(g, uint64_t(kHeadScreenChunks) * 4u);
+    b.list = alloc(g, uint64_t(kHeadScreenCap) * 4u);
+    b.hdr = alloc(g, 16u);
+    b.ind = alloc(g, 16u);
+    b.z = alloc(g, uint64_t(V) * 4u);
+    b.id = alloc(g, 4u);
+    b.val = alloc(g, 4u);
+    b.info = alloc(g, 8u);
+    b.z_ref = alloc(g, uint64_t(V) * 4u);
+    b.id_ref = alloc(g, 4u);
+    b.val_ref = alloc(g, 4u);
+    return b;
+}
+
+void fill_dq_head_weights(DqHeadScreenBufs& b, uint32_t V, uint32_t D, uint32_t G, bool bf, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    auto* wqp = static_cast<int8_t*>(b.wq.host_ptr);
+    auto* wsp = static_cast<uint16_t*>(b.ws.host_ptr);
+    for (uint64_t i = 0; i < uint64_t(V) * D; ++i) {
+        wqp[i] = static_cast<int8_t>(int(rng() % 199ull) - 99);
+    }
+    const uint32_t kg = D / G;
+    for (uint64_t i = 0; i < uint64_t(V) * kg; ++i) {
+        wsp[i] = make_scale(rng, 2e-4f, bf);
+    }
+}
+
+void plant_dq_head_row(DqHeadScreenBufs& b, uint32_t row, uint32_t D, uint32_t G, bool bf,
+                       const std::vector<float>& xt, float target) {
+    double n2 = 0.0;
+    for (uint32_t d = 0; d < D; ++d) n2 += double(xt[d]) * double(xt[d]);
+    if (n2 <= 0.0) n2 = 1.0;
+    auto* wqp = static_cast<int8_t*>(b.wq.host_ptr) + size_t(row) * D;
+    auto* wsp = static_cast<uint16_t*>(b.ws.host_ptr) + size_t(row) * (D / G);
+    const uint32_t kg = D / G;
+    for (uint32_t g = 0; g < kg; ++g) {
+        double amax = 0.0;
+        for (uint32_t i = 0; i < G; ++i) {
+            const double w = (double(target) / n2) * double(xt[g * G + i]);
+            amax = std::max(amax, std::fabs(w));
+        }
+        const float s = float(amax / 120.0);
+        const uint16_t sraw = bf ? f2bf(s) : f2h(s);
+        const float sf = bf ? bf2f(sraw) : h2f(sraw);
+        wsp[g] = sraw;
+        for (uint32_t i = 0; i < G; ++i) {
+            const double w = (double(target) / n2) * double(xt[g * G + i]);
+            const int q = sf > 0.0f ? std::clamp(int(std::llround(w / double(sf))), -127, 127) : 0;
+            wqp[g * G + i] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+uint32_t hs_key(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) == 0u) return 0x80000000u;
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+void check_dq_head_err_bound(const DqHeadScreenBufs& b, uint32_t V, uint32_t D, uint32_t G, bool bf, uint32_t stride) {
+    bool err_ok = true;
+    const auto* wqp = static_cast<const int8_t*>(b.wq.host_ptr);
+    const auto* wsp = static_cast<const uint16_t*>(b.ws.host_ptr);
+    const auto* q4p = static_cast<const uint8_t*>(b.q4.host_ptr);
+    const auto* scp = static_cast<const uint16_t*>(b.sc.host_ptr);
+    const auto* ep = static_cast<const float*>(b.err.host_ptr);
+    for (uint32_t n = 0; n < V && err_ok; n += stride) {
+        double e2 = 0.0;
+        for (uint32_t d = 0; d < D; ++d) {
+            const uint16_t sraw = wsp[size_t(n) * (D / G) + d / G];
+            const double w8 = double(wqp[size_t(n) * D + d]) * double(bf ? bf2f(sraw) : h2f(sraw));
+            const size_t idx = size_t(n) * D + d;
+            const int q4v = int(((q4p[idx >> 1] >> (4u * (idx & 1u))) & 0xFu) ^ 0x8u) - 8;
+            const double w4 = double(q4v) * double(h2f(scp[size_t(n) * (D / 64u) + d / 64u]));
+            const double diff = w8 - w4;
+            e2 += diff * diff;
+        }
+        if (!std::isfinite(ep[n]) || double(ep[n]) < std::sqrt(e2)) err_ok = false;
+    }
+    CHECK(err_ok);
+}
+
+bool run_dq_head_case(Gpu& g, const char* name, DqHeadScreenBufs& b, const MetalBuffer& xt, uint32_t V, uint32_t D,
+                      uint32_t G, bool bf, bool force_fb, bool expect_screened, bool check_bound = true,
+                      uint32_t* ncand_out = nullptr) {
+    DqWeight w{b.wq.view(), b.ws.view(), V, D, 8u, G, bf};
+    CHECK(dq_gemv_split_k(V, D, 8u) == 1u && dq_gemv_sg_split(V, D, 8u, 1u) == 1u);
+    CHECK_OK(run_frame(g, [&] {
+        DqGemvArgs ga{};
+        ga.w = w; ga.xt = xt.view(); ga.y = b.z_ref.view(); ga.rows = 1u; ga.split_k = 1u; ga.out_f32 = true;
+        Status st = g.dq.gemv(*g.s, ga);
+        if (!st.ok()) return st;
+        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+        ArgmaxArgs am{b.z_ref.view(), b.id_ref.view(), b.val_ref.view(), 1u, V, V};
+        return g.k.argmax(*g.s, am);
+    }));
+    std::memset(b.id.host_ptr, 0xA5, 4);
+    std::memset(b.val.host_ptr, 0xA5, 4);
+    std::memset(b.info.host_ptr, 0xA5, 8);
+    CHECK_OK(run_frame(g, [&] {
+        DqHeadScreenArgs hs{};
+        hs.xt = xt.view(); hs.wq = b.wq.view(); hs.ws = b.ws.view();
+        hs.q4 = b.q4.view(); hs.scales = b.sc.view(); hs.err = b.err.view();
+        hs.hi = b.hi.view(); hs.blk = b.blk.view(); hs.cand = b.cand.view(); hs.ccnt = b.ccnt.view();
+        hs.list = b.list.view(); hs.hdr = b.hdr.view(); hs.indirect = b.ind.view(); hs.z = b.z.view();
+        hs.out_id = b.id.view(); hs.out_val = b.val.view(); hs.out_info = b.info.view();
+        hs.vocab = V; hs.d = D; hs.group_size = G; hs.scale_bf16 = bf; hs.force_fallback = force_fb;
+        return g.k.dq_head_screen_argmax(*g.s, hs);
+    }));
+    const int32_t id = static_cast<const int32_t*>(b.id.host_ptr)[0];
+    const int32_t idref = static_cast<const int32_t*>(b.id_ref.host_ptr)[0];
+    const bool val_eq = std::memcmp(b.val.host_ptr, b.val_ref.host_ptr, 4) == 0;
+    const uint32_t fb = static_cast<const uint32_t*>(b.info.host_ptr)[0];
+    const uint32_t ncand = static_cast<const uint32_t*>(b.info.host_ptr)[1];
+    const uint32_t count = static_cast<const uint32_t*>(b.hdr.host_ptr)[0];
+    if (ncand_out != nullptr) *ncand_out = ncand;
+    bool z_eq = true;
+    const auto* z = static_cast<const float*>(b.z.host_ptr);
+    const auto* zref = static_cast<const float*>(b.z_ref.host_ptr);
+    const auto* list = static_cast<const uint32_t*>(b.list.host_ptr);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t row = (fb != 0u) ? i : list[i];
+        if (row >= V || std::memcmp(&z[i], &zref[row], 4) != 0) {
+            z_eq = false;
+            break;
+        }
+    }
+    bool bnd_ok = true;
+    if (check_bound) {
+        const auto* hip = static_cast<const float*>(b.hi.host_ptr);
+        const auto* blkp = static_cast<const uint32_t*>(b.blk.host_ptr);
+        float max_z = -std::numeric_limits<float>::infinity();
+        for (uint32_t n = 0; n < V; ++n) {
+            if (std::isnan(hip[n]) || (!std::isnan(zref[n]) && hip[n] < zref[n])) {
+                bnd_ok = false;
+                break;
+            }
+            if (!std::isnan(zref[n]) && zref[n] > max_z) max_z = zref[n];
+        }
+        const uint32_t nb = head_screen_blocks(V);
+        uint32_t max_blk = 0u;
+        for (uint32_t t = 0; t < nb; ++t) {
+            if (blkp[t] == 0u) bnd_ok = false;
+            max_blk = std::max(max_blk, blkp[t]);
+        }
+        if (max_blk > hs_key(max_z)) bnd_ok = false;
+    }
+    const bool scr_ok = !expect_screened || (fb == 0u && ncand <= kHeadScreenCap);
+    const bool ok = (id == idref) && val_eq && z_eq && bnd_ok && scr_ok;
+    if (!ok) {
+        std::fprintf(stderr,
+                     "  [dq_head_screen FAIL] %s: id=%d ref=%d val_eq=%d z_eq=%d bnd_ok=%d fb=%u ncand=%u count=%u\n",
+                     name, id, idref, int(val_eq), int(z_eq), int(bnd_ok), fb, ncand, count);
+    }
+    CHECK(ok);
+    return ok;
+}
+
+void test_dq_head_screen(Gpu& g) {
+    auto quant = [&](DqHeadScreenBufs& b, uint32_t V, uint32_t D, uint32_t G, bool bf) {
+        CHECK_OK(run_frame(g, [&] {
+            DqHeadQ4QuantArgs qa{};
+            qa.q = b.wq.view(); qa.s = b.ws.view(); qa.q4 = b.q4.view(); qa.scales = b.sc.view(); qa.err = b.err.view();
+            qa.vocab = V; qa.d = D; qa.group_size = G; qa.scale_bf16 = bf;
+            return g.k.dq_head_quantize_q4_g64(*g.s, qa);
+        }));
+    };
+    auto make_xt = [&](uint32_t D, uint64_t seed) {
+        MetalBuffer xt = alloc(g, uint64_t(D) * 4u);
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        auto* xp = static_cast<float*>(xt.host_ptr);
+        for (uint32_t d = 0; d < D; ++d) xp[d] = ud(rng);
+        return xt;
+    };
+
+    // 1. Full Qwen4-35B geometry: D = 2048, V = 248320, G = 128, FP16 scales
+    {
+        constexpr uint32_t V = 248320, D = 2048, G = 128;
+        DqHeadScreenBufs b = make_dq_head_screen_bufs(g, V, D, G);
+        fill_dq_head_weights(b, V, D, G, false, 0xD045C1ull);
+        std::vector<MetalBuffer> xts;
+        for (uint32_t c = 0; c < 8; ++c) xts.push_back(make_xt(D, 0xAA00ull + c));
+        auto xt_vec = [&](uint32_t c) {
+            const auto* p = static_cast<const float*>(xts[c].host_ptr);
+            return std::vector<float>(p, p + D);
+        };
+        plant_dq_head_row(b, 123457u, D, G, false, xt_vec(0), 16.0f);
+        plant_dq_head_row(b, 5000u, D, G, false, xt_vec(1), 16.0f);
+        std::memcpy(static_cast<uint8_t*>(b.wq.host_ptr) + size_t(200000u) * D,
+                    static_cast<const uint8_t*>(b.wq.host_ptr) + size_t(5000u) * D, D);
+        std::memcpy(static_cast<uint16_t*>(b.ws.host_ptr) + size_t(200000u) * (D / G),
+                    static_cast<const uint16_t*>(b.ws.host_ptr) + size_t(5000u) * (D / G), (D / G) * 2u);
+        plant_dq_head_row(b, 1000u, D, G, false, xt_vec(2), 14.0f);
+        plant_dq_head_row(b, 240000u, D, G, false, xt_vec(2), 14.5f);
+        plant_dq_head_row(b, V - 1u, D, G, false, xt_vec(3), 16.0f);
+        plant_dq_head_row(b, 9u, D, G, false, xt_vec(4), 16.0f);
+        static_cast<float*>(xts[4].host_ptr)[100] = std::numeric_limits<float>::quiet_NaN();
+        plant_dq_head_row(b, 77u, D, G, false, xt_vec(5), 16.0f);
+        static_cast<float*>(xts[5].host_ptr)[50] = std::numeric_limits<float>::infinity();
+        // > C_cap (64) overflow: plant 80 identical rows for case 6
+        plant_dq_head_row(b, 100u, D, G, false, xt_vec(6), 16.0f);
+        for (uint32_t k = 1; k < 80u; ++k) {
+            const uint32_t r = 100u + k * 500u;
+            std::memcpy(static_cast<uint8_t*>(b.wq.host_ptr) + size_t(r) * D,
+                        static_cast<const uint8_t*>(b.wq.host_ptr) + size_t(100u) * D, D);
+            std::memcpy(static_cast<uint16_t*>(b.ws.host_ptr) + size_t(r) * (D / G),
+                        static_cast<const uint16_t*>(b.ws.host_ptr) + size_t(100u) * (D / G), (D / G) * 2u);
+        }
+        plant_dq_head_row(b, 31u, D, G, false, xt_vec(7), 16.0f);
+
+        quant(b, V, D, G, false);
+
+        // Verify err_n >= ||W_n - Q4_n||_2 in FP64 on sampled rows.
+        check_dq_head_err_bound(b, V, D, G, false, 193u);
+
+        uint32_t nc = 0;
+        run_dq_head_case(g, "D=2048 planted winner", b, xts[0], V, D, G, false, false, true, true, &nc);
+        run_dq_head_case(g, "D=2048 exact tie 5000 vs 200000", b, xts[1], V, D, G, false, false, true, true);
+        CHECK(static_cast<const int32_t*>(b.id.host_ptr)[0] == 5000);
+        run_dq_head_case(g, "D=2048 near tie 1000 vs 240000", b, xts[2], V, D, G, false, false, true, true);
+        CHECK(static_cast<const int32_t*>(b.id.host_ptr)[0] == 240000);
+        run_dq_head_case(g, "D=2048 last id V-1", b, xts[3], V, D, G, false, false, true, true);
+        CHECK(static_cast<const int32_t*>(b.id.host_ptr)[0] == int32_t(V - 1u));
+        run_dq_head_case(g, "D=2048 NaN activation", b, xts[4], V, D, G, false, false, false, false);
+        CHECK(static_cast<const uint32_t*>(b.info.host_ptr)[0] == 1u);
+        run_dq_head_case(g, "D=2048 +Inf activation", b, xts[5], V, D, G, false, false, false, false);
+        CHECK(static_cast<const uint32_t*>(b.info.host_ptr)[0] == 1u);
+        run_dq_head_case(g, "D=2048 >C_cap overflow fallback", b, xts[6], V, D, G, false, false, false, true);
+        CHECK(static_cast<const uint32_t*>(b.info.host_ptr)[0] == 1u &&
+              static_cast<const uint32_t*>(b.info.host_ptr)[1] >= 80u);
+        run_dq_head_case(g, "D=2048 force_fallback", b, xts[7], V, D, G, false, true, false, true);
+        CHECK(static_cast<const uint32_t*>(b.info.host_ptr)[0] == 1u);
+
+        // End-to-end WHT-128 rotation -> dq_head_screen_argmax vs dyn_dq_gemv_i8
+        MetalBuffer x_bf = alloc(g, uint64_t(D) * 2u);
+        MetalBuffer xt_wht = alloc(g, uint64_t(D) * 4u);
+        std::mt19937_64 rbf(0x7712u);
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        for (uint32_t d = 0; d < D; ++d) static_cast<uint16_t*>(x_bf.host_ptr)[d] = f2bf(ud(rbf));
+        DqWhtArgs wa{};
+        wa.x = x_bf.view(); wa.xt = xt_wht.view(); wa.signs = DqSigns{2u, {}, 0xCAFEBABE1234ull};
+        wa.rows = 1u; wa.cols = D; wa.block = 128u;
+        CHECK_OK(run_frame(g, [&] { return g.dq.wht_rows(*g.s, wa); }));
+        const auto* xp = static_cast<const float*>(xt_wht.host_ptr);
+        plant_dq_head_row(b, 88888u, D, G, false, std::vector<float>(xp, xp + D), 64.0f);
+        quant(b, V, D, G, false);
+        run_dq_head_case(g, "D=2048 WHT-128 rotated end-to-end", b, xt_wht, V, D, G, false, false, true, true);
+        CHECK(static_cast<const int32_t*>(b.id.host_ptr)[0] == 88888);
+    }
+
+    // 2. C1 (D=512, G=64, BF16 scales + non-finite weight row) & C2 (D=1024, G=128, FP16 scales)
+    for (uint32_t D2 : {512u, 1024u}) {
+        const uint32_t V2 = 5000u;
+        const uint32_t G2 = (D2 == 512u) ? 64u : 128u;
+        const bool bf2 = (D2 == 512u);
+        DqHeadScreenBufs b2 = make_dq_head_screen_bufs(g, V2, D2, G2);
+        fill_dq_head_weights(b2, V2, D2, G2, bf2, 0xC1C200ull + D2);
+        MetalBuffer xt2 = make_xt(D2, 0x3344ull + D2);
+        const auto* xp = static_cast<const float*>(xt2.host_ptr);
+        plant_dq_head_row(b2, 4321u, D2, G2, bf2, std::vector<float>(xp, xp + D2), 14.0f);
+        quant(b2, V2, D2, G2, bf2);
+        check_dq_head_err_bound(b2, V2, D2, G2, bf2, 37u);
+        run_dq_head_case(g, D2 == 512u ? "D=512 BF16 G=64" : "D=1024 FP16 G=128", b2, xt2, V2, D2, G2, bf2, false,
+                         true, true);
+        if (D2 == 512u) {
+            static_cast<uint16_t*>(b2.ws.host_ptr)[size_t(17u) * (D2 / G2) + 2u] = 0x7F80u;  // BF16 +Inf scale
+            quant(b2, V2, D2, G2, bf2);
+            run_dq_head_case(g, "D=512 +Inf weight scale row", b2, xt2, V2, D2, G2, bf2, false, false, false);
+            bool forced = static_cast<const uint32_t*>(b2.info.host_ptr)[0] == 1u;
+            const uint32_t cnt = static_cast<const uint32_t*>(b2.hdr.host_ptr)[0];
+            for (uint32_t i = 0; i < cnt && !forced; ++i) {
+                if (static_cast<const uint32_t*>(b2.list.host_ptr)[i] == 17u) forced = true;
+            }
+            CHECK(static_cast<const float*>(b2.err.host_ptr)[17] == INFINITY && forced);
+        }
+    }
+    std::printf("[dq_head_screen] D=512/1024/2048 0-bit parity + ties/NaN/Inf/overflow/non-finite weight: OK\n");
+}
+
+void bench_dq_head_screen(Gpu& g) {
+    constexpr uint32_t V = 248320, D = 2048, G = 128, ITERS = 32;
+    DqHeadScreenBufs b = make_dq_head_screen_bufs(g, V, D, G);
+    fill_dq_head_weights(b, V, D, G, false, 0xB3004Dull);
+    MetalBuffer xt = alloc(g, uint64_t(D) * 4u);
+    std::mt19937_64 rng(0xB3004Eull);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (uint32_t d = 0; d < D; ++d) static_cast<float*>(xt.host_ptr)[d] = ud(rng);
+    const auto* xp = static_cast<const float*>(xt.host_ptr);
+    plant_dq_head_row(b, 123457u, D, G, false, std::vector<float>(xp, xp + D), 16.0f);
+    CHECK_OK(run_frame(g, [&] {
+        DqHeadQ4QuantArgs qa{};
+        qa.q = b.wq.view(); qa.s = b.ws.view(); qa.q4 = b.q4.view(); qa.scales = b.sc.view(); qa.err = b.err.view();
+        qa.vocab = V; qa.d = D; qa.group_size = G; qa.scale_bf16 = false;
+        return g.k.dq_head_quantize_q4_g64(*g.s, qa);
+    }));
+    constexpr uint32_t kBenchShard = 3;
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, b.wq));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, b.ws));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, b.q4));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, b.sc));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, b.err));
+    CHECK_OK(g.dev->commit_residency_shards());
+    CHECK_OK(g.dev->warmup_wire_buffer(b.wq.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(b.q4.view()));
+
+    DqWeight w{b.wq.view(), b.ws.view(), V, D, 8u, G, false};
+    auto enc_full = [&]() -> Status {
+        for (uint32_t it = 0; it < ITERS; ++it) {
+            DqGemvArgs ga{};
+            ga.w = w; ga.xt = xt.view(); ga.y = b.z_ref.view(); ga.rows = 1u; ga.split_k = 1u; ga.out_f32 = true;
+            Status st = g.dq.gemv(*g.s, ga);
+            if (!st.ok()) return st;
+            g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+            ArgmaxArgs am{b.z_ref.view(), b.id_ref.view(), b.val_ref.view(), 1u, V, V};
+            st = g.k.argmax(*g.s, am);
+            if (!st.ok()) return st;
+            g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        return Status::Ok();
+    };
+    auto enc_screen = [&]() -> Status {
+        for (uint32_t it = 0; it < ITERS; ++it) {
+            DqHeadScreenArgs hs{};
+            hs.xt = xt.view(); hs.wq = b.wq.view(); hs.ws = b.ws.view();
+            hs.q4 = b.q4.view(); hs.scales = b.sc.view(); hs.err = b.err.view();
+            hs.hi = b.hi.view(); hs.blk = b.blk.view(); hs.cand = b.cand.view(); hs.ccnt = b.ccnt.view();
+            hs.list = b.list.view(); hs.hdr = b.hdr.view(); hs.indirect = b.ind.view(); hs.z = b.z.view();
+            hs.out_id = b.id.view(); hs.out_val = b.val.view(); hs.out_info = b.info.view();
+            hs.vocab = V; hs.d = D; hs.group_size = G; hs.scale_bf16 = false;
+            Status st = g.k.dq_head_screen_argmax(*g.s, hs);
+            if (!st.ok()) return st;
+            g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        return Status::Ok();
+    };
+    double us = 0.0, best_full = 1e30, best_scr = 1e30;
+    CHECK_OK(run_frame(g, enc_full, &us));
+    CHECK_OK(run_frame(g, enc_screen, &us));
+    for (int rep = 0; rep < 5; ++rep) {
+        CHECK_OK(run_frame(g, enc_full, &us));
+        best_full = std::min(best_full, us);
+        CHECK_OK(run_frame(g, enc_screen, &us));
+        best_scr = std::min(best_scr, us);
+    }
+    const double full_ms = best_full / ITERS / 1e3;
+    const double scr_ms = best_scr / ITERS / 1e3;
+    const uint32_t fb = static_cast<const uint32_t*>(b.info.host_ptr)[0];
+    const uint32_t ncand = static_cast<const uint32_t*>(b.info.host_ptr)[1];
+    std::printf("[dq_head_screen_bench] V=%u D=%u: full INT8 %.3f ms (516 MB) vs Q4 HeadScreen %.3f ms (270 MB, fb=%u, cand=%u) -> %.2fx\n",
+                V, D, full_ms, scr_ms, fb, ncand, full_ms / scr_ms);
 }
 
 // =========================================================================================================
@@ -1992,10 +2409,12 @@ int main(int argc, char** argv) {
             test_dq_fused_wht(g);
             test_dq_moe_down_combine(g);
             test_dq_head_q4(g);
+            test_dq_head_screen(g);
         }
         if (bench) {
             bench_dq_moe(g);
             bench_dq_moe_nax(g);
+            bench_dq_head_screen(g);
         }
     }
     if (e2e) e2e_rc = test_e2e(keep);
