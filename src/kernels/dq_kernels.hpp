@@ -48,11 +48,24 @@ struct DqOpts {
     bool fused_wht  = true;   // !DYNAMO_NO_P6C_DQ_FUSED_WHT
     bool i2_nax     = true;   // !DYNAMO_NO_P6C_DQ_I2_NAX
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
+    bool p6f_dq_nax_bm16 = true;   // !DYNAMO_NO_P6F_DQ_NAX_BM16: BM=16 NAX tile for M <= 16 (else the 64 x 64 tile)
+    // true (default): route() keeps rows <= 8 on the rows-exact STRICT GEMV (G0: bitwise R-row == 1-row decode). A
+    // caller that does not need the exactness contract (e.g. T > 0 batched decode) clears it to let the BM=16 NAX
+    // tile serve rows >= dq_nax_bm16_min_rows(bits, n).
+    bool strict_rows_exact = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
 
 inline constexpr uint32_t kDqNaxMinRows = kMaxTokensPerStep + 1;  // M > 8 => NAX (unless rolled back)
+inline constexpr uint32_t kDqNaxBm16MaxRows = 16;                 // BM=16 NAX tile serves rows <= 16
+// !strict_rows_exact: first R at which the BM=16 NAX tile beats the <= 8-row GEMV (cold + hot, M5 Max, K = 2048,
+// fleetq #16773 / #16780): i4 from R >= 6 (both N = 2048 / 8192); i8 from R >= 6 for wide N (>= 4096), R >= 14 for
+// N = 2048 (hot 11..12, cold 14..15; the 8-row-chunk GEMV is bandwidth-optimal there). n == 0 (unknown) takes the
+// conservative narrow-N value.
+constexpr uint32_t dq_nax_bm16_min_rows(uint32_t bits, uint32_t n) noexcept {
+    return bits == 4 ? 6u : (n >= 4096 ? 6u : 14u);
+}
 inline constexpr uint32_t kDqA8MinRows  = 64;                     // spec §1.6 rule 2
 inline constexpr uint32_t kDqA8Block    = 128;                    // activation-scale block b_x (DynamoQ)
 
@@ -66,6 +79,7 @@ enum class DqKernel : uint32_t {
     NaxI2, NaxA8I2,                         // dyn_dq_gemm_nax_i2.metal (FAST, metal4.1; absent from a 4.0 build)
     Wht128I8sPrefill, NaxA8I8, NaxA8I4,     // dyn_dq_gemm_nax_a8.metal (FAST, metal4.0)
     RowI4Gather,                            // dyn_dq_row_gather.metal (STRICT)
+    NaxBm16I8, NaxBm16I4,                   // dyn_dq_gemm_nax.metal: BM=16 x BN=64 small-M tile (FAST)
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -74,6 +88,7 @@ const char* dq_kernel_name(DqKernel k) noexcept;
 DqKernel    dq_gemv_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
+DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
 
 // =====================================================================================================================
 // Shader parameter PODs (byte-identical to the `constant` structs in shaders/common/dyn_dq.h)
@@ -120,6 +135,7 @@ inline constexpr uint32_t kDqGemvSgSplitShift = 8;   // DQ_GEMV_SG_SPLIT_SHIFT (
 inline constexpr uint32_t kDqGemvThreads     = 32 * kDqGemvSimdgroups;
 inline constexpr uint32_t kDqNaxBM           = 64;   // DQ_NAX_BM
 inline constexpr uint32_t kDqNaxBN           = 64;   // DQ_NAX_BN
+inline constexpr uint32_t kDqNaxBm16         = 16;   // small-M tile rows (dyn_dq_gemm_nax_bm16_*)
 inline constexpr uint32_t kDqNaxThreads      = 128;  // 4 simdgroups
 inline constexpr uint32_t kDqNaxStageBytes   = kDqNaxBM * 128 * 2;  // 64 x 128 bfloat A staging tile
 
@@ -303,12 +319,17 @@ public:
     Status row_i4_gather(MetalCommandStream& s, const DqRowGatherArgs& a);
 
     // ---------------- FAST ----------------
+    // gemm_nax picks the tile from `rows`: BM=16 for rows <= 16 (bits 8 | 4, p6f_dq_nax_bm16), else 64 x 64.
+    // `nax_tile` reports the choice (tests / benchmarks).
+    enum class NaxTile : uint32_t { T64x64 = 0, Bm16 = 1 };
+    NaxTile nax_tile(uint32_t rows, uint32_t bits);
     Status gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a);
     Status wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a);
     Status gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a);
 
     // ---------------- Routed composite (honors DqOpts) ----------------
-    DqRoute route(uint32_t rows, uint32_t bits, uint32_t rot);
+    // `n` (output width) refines the !strict_rows_exact BM=16 crossover (dq_nax_bm16_min_rows); 0 = unknown.
+    DqRoute route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n = 0);
     Status  linear(MetalCommandStream& s, const DqLinearArgs& a);
 
     // Scratch for linear(): x~ FP32 + x~ BF16 + split-K partials + A8 q / s_x (each 256-B aligned).

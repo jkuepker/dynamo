@@ -16,6 +16,9 @@
 //                WHT-128 with sign_mode 0/1/2) x ragged M / N vs FP64 oracle; output bounds respected.
 //   a8         : dyn_dq_wht128_i8s_prefill vs CPU (q within 1, s_x rel 1e-6) + dyn_dq_gemm_nax_a8_{i8,i4,i2} vs an
 //                FP64 oracle on the GPU's own int8 activations (exact int32 chunks) and vs the unquantized oracle.
+//   nax_tiles  : P6F BM=16 small-M tile (dyn_dq_gemm_nax_bm16_{i8,i4}) x G x ragged shapes x A modes x M = 1..17, 63..65
+//                vs the FP64 oracle; p6f_dq_nax_bm16 gating; route() under strict_rows_exact / the G0 waiver.
+//   bench_bm16 : BM=16 vs 64x64 vs <=8-row GEMV at R = 5..16 (hot + cold, within-process ABBA x6, cycle 0 dropped).
 //   linear     : routed DqKernels::linear under default / DYNAMO_NO_P6C_DQ_NAX / _FUSED_WHT / _I2_NAX / A8 opt-in;
 //                route selection; rows <= 8 chunk parity with 1-row decode (0-bit) under every flag.
 //   gather     : dyn_dq_row_i4_gather exact rA(q * f16(s)) (+ bf16 scales, invalid ids -> 0, copies).
@@ -1493,6 +1496,312 @@ void test_bench() {
     report(ok, "bench dispatches completed (timings are informational)");
 }
 
+// =====================================================================================================================
+// nax_tiles (P6F): BM=16 small-M tile (dyn_dq_gemm_nax_bm16_{i8,i4})
+// =====================================================================================================================
+void test_nax_tiles() {
+    std::printf("\n-- nax_tiles: dyn_dq_gemm_nax_bm16_{i8,i4} vs FP64 oracle, gating, routing --\n");
+    const DqOpts saved = DK().opts();
+    const DqOpts def;  // p6f_dq_nax_bm16 = true, strict_rows_exact = true
+    DqOpts off_bm16 = def;
+    off_bm16.p6f_dq_nax_bm16 = false;
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {512, 2048}, {384, 200}, {2048, 520}};
+    uint64_t seed = 9000;
+    for (uint32_t bits : {8u, 4u}) {
+        if (!DK().has_kernel(dq_nax_bm16_kernel(bits))) {
+            report(false, "dyn_dq_gemm_nax_bm16_%s missing from the metallib", bits_name(bits));
+            continue;
+        }
+        for (uint32_t G : {64u, 128u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n, Mmax = 65;
+                ++seed;
+                HostW w = make_w(N, K, bits, G, seed, (seed % 3) == 0);
+                DevW d = upload(w);
+                const std::vector<float> xf = rand_vec(size_t(Mmax) * K, ++seed, 2.0);
+                const std::vector<uint16_t> xb = to_bf(xf);
+                const std::vector<float> xr = from_bf(xb);
+                Buf dx = upload_vec(xb);
+                const HostSigns hs = make_signs(1, K, 0x7F000000ull + seed);
+                Buf dbits = upload_vec(hs.bits);
+                std::vector<float> xt(size_t(Mmax) * K), xa(size_t(Mmax) * K);
+                for (uint32_t m = 0; m < Mmax; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+                for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+                const std::vector<uint32_t> ns = all_rows(N);
+                const std::vector<double> ref = oracle(w, xa, Mmax, K, ns);
+                Buf dxa = upload_vec(to_bf(xt));
+                struct Case {
+                    uint32_t    M;
+                    const DqOpts* o;
+                    const char* tag;
+                };
+                std::vector<Case> cases;
+                for (uint32_t M = 1; M <= 17; ++M) cases.push_back({M, &def, "default"});
+                for (uint32_t M : {63u, 64u, 65u}) cases.push_back({M, &def, "default"});
+                for (uint32_t M : {5u, 8u, 16u}) cases.push_back({M, &off_bm16, "NO_BM16"});
+                for (DqAMode am : {DqAMode::Bf16, DqAMode::Fused, DqAMode::F32}) {
+                    double worst_rel = 0, worst_ratio = 0;
+                    bool bounds_ok = true, tile_ok = true;
+                    uint32_t n_bm16 = 0;
+                    Buf dxt = upload_vec(xt);
+                    for (const Case& c : cases) {
+                        DK().set_opts(*c.o);
+                        const DqKernels::NaxTile t = DK().nax_tile(c.M, bits);
+                        const bool want_bm16 = c.o->p6f_dq_nax_bm16 && c.M <= kDqNaxBm16MaxRows;
+                        tile_ok &= t == (want_bm16 ? DqKernels::NaxTile::Bm16 : DqKernels::NaxTile::T64x64);
+                        n_bm16 += t == DqKernels::NaxTile::Bm16;
+                        Buf yf = make_buf(uint64_t(Mmax) * N * 4);
+                        Buf yb = make_buf(uint64_t(Mmax) * N * 2);
+                        std::memset(yb.as<void>(), 0x7B, size_t(Mmax) * N * 2);
+                        RUN_OK("nax_tiles", {
+                            DqGemmNaxArgs g;
+                            g.w = d.w;
+                            g.rows = c.M;
+                            g.amode = am;
+                            g.signs = dev_signs(hs, &dbits);
+                            g.x = am == DqAMode::Fused ? dx.view() : am == DqAMode::Bf16 ? dxa.view() : dxt.view();
+                            g.y = yf.view();
+                            g.out_f32 = true;
+                            Status st = DK().gemm_nax(s, g);
+                            if (!st.ok()) return st;
+                            g.y = yb.view();
+                            g.out_f32 = false;
+                            return DK().gemm_nax(s, g);
+                        });
+                        const std::vector<double> refM(ref.begin(), ref.begin() + size_t(c.M) * N);
+                        const Err ef = compare(refM, gather_rows(yf.as<float>(), c.M, N, ns));
+                        const Err eb = compare(refM, gather_rows_bf(yb.as<uint16_t>(), c.M, N, ns));
+                        worst_rel = std::max({worst_rel, ef.rel_l2 * 20.0, eb.rel_l2});
+                        worst_ratio = std::max(worst_ratio, eb.worst_ratio);
+                        for (size_t i = size_t(c.M) * N; i < size_t(Mmax) * N; ++i) bounds_ok &= yb.as<uint16_t>()[i] == 0x7B7B;
+                    }
+                    DK().set_opts(saved);
+                    const char* an = am == DqAMode::Fused ? "fused" : am == DqAMode::Bf16 ? "bf16x~" : "f32x~";
+                    report(worst_rel <= 2e-3 && worst_ratio <= 1.0 && bounds_ok && tile_ok && n_bm16 > 0,
+                           "%s G=%-3u [%4u->%4u] A=%-6s M={1..17,63..65}: rel_l2 %.1e, max ratio %.2f, bounds %s, tile "
+                           "gating %s (%u bm16 runs)%s",
+                           bits_name(bits), G, K, N, an, worst_rel, worst_ratio, bounds_ok ? "ok" : "VIOLATED",
+                           tile_ok ? "ok" : "WRONG", n_bm16, w.bf ? " (bf16 scales)" : "");
+                }
+            }
+        }
+    }
+    // Routing: strict_rows_exact keeps R <= 8 on the rows-exact GEMV; BM=16 NAX only after the G0 waiver.
+    {
+        bool ok = true;
+        for (uint32_t bits : {8u, 4u, 2u}) {
+            for (uint32_t N : {2048u, 8192u}) {
+                for (uint32_t R = 1; R <= 16; ++R) {
+                    DqOpts o = def;
+                    DK().set_opts(o);  // default: strict_rows_exact
+                    ok &= (DK().route(R, bits, 128, N) == DqRoute::StrictGemv) == (R <= 8);
+                    o.strict_rows_exact = false;
+                    DK().set_opts(o);
+                    const bool nax_exp = R >= 9 || (bits != 2 && R >= dq_nax_bm16_min_rows(bits, N));
+                    ok &= (DK().route(R, bits, 128, N) == DqRoute::StrictGemv) == !nax_exp;
+                    o.p6f_dq_nax_bm16 = false;  // rollback flag: back to rows-exact below 9
+                    DK().set_opts(o);
+                    ok &= (DK().route(R, bits, 128, N) == DqRoute::StrictGemv) == (R <= 8);
+                    o.p6f_dq_nax_bm16 = true;
+                    o.nax = false;
+                    DK().set_opts(o);
+                    ok &= DK().route(R, bits, 128, N) == DqRoute::StrictGemv;
+                }
+            }
+        }
+        DK().set_opts(saved);
+        report(ok, "route(): strict_rows_exact => R <= 8 STRICT GEMV; !strict_rows_exact => BM16 NAX from "
+                   "dq_nax_bm16_min_rows (i4 R>=%u; i8 R>=%u wide-N / R>=%u narrow-N), i2 stays strict; NO_BM16 / NO_NAX "
+                   "roll back",
+               dq_nax_bm16_min_rows(4, 2048), dq_nax_bm16_min_rows(8, 8192), dq_nax_bm16_min_rows(8, 2048));
+    }
+    // linear() under the G0 waiver: rows 5..16 through the BM=16 tile vs the oracle on rA(x~).
+    {
+        const uint32_t K = 2048, N = 1024, Mmax = 16;
+        for (uint32_t bits : {8u, 4u}) {
+            HostW w = make_w(N, K, bits, 128, 0x6F + bits);
+            DevW d = upload(w);
+            const std::vector<uint16_t> xb = to_bf(rand_vec(size_t(Mmax) * K, 0x7F + bits, 2.0));
+            const std::vector<float> xr = from_bf(xb);
+            const HostSigns hs = make_signs(1, K, 0x8F + bits);
+            Buf dbits = upload_vec(hs.bits);
+            Buf dx = upload_vec(xb);
+            std::vector<float> xt(size_t(Mmax) * K), xa(xt.size());
+            for (uint32_t m = 0; m < Mmax; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+            for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+            const std::vector<double> ref = oracle(w, xa, Mmax, K, all_rows(N));
+            Buf ws = make_buf(DqKernels::workspace_bytes(Mmax, K, N, bits));
+            DqOpts o = def;
+            o.strict_rows_exact = false;
+            DK().set_opts(o);
+            double worst = 0, ratio = 0;
+            bool routes_ok = true;
+            const uint32_t m_lo = dq_nax_bm16_min_rows(bits, N);
+            for (uint32_t M = m_lo; M <= 16; ++M) {
+                routes_ok &= DK().route(M, bits, 128, N) == DqRoute::NaxFused;
+                Buf y = make_buf(uint64_t(Mmax) * N * 2);
+                RUN_OK("linear !strict_rows_exact", {
+                    DqLinearArgs a;
+                    a.w = d.w;
+                    a.x = dx.view();
+                    a.signs = dev_signs(hs, &dbits);
+                    a.y = y.view();
+                    a.workspace = ws.view();
+                    a.rows = M;
+                    return DK().linear(s, a);
+                });
+                const Err e = compare(std::vector<double>(ref.begin(), ref.begin() + size_t(M) * N),
+                                      gather_rows_bf(y.as<uint16_t>(), M, N, all_rows(N)));
+                worst = std::max(worst, e.rel_l2);
+                ratio = std::max(ratio, e.worst_ratio);
+            }
+            DK().set_opts(saved);
+            report(worst <= 2e-3 && ratio <= 1.0 && routes_ok, "%s linear() !strict_rows_exact M=%u..16 (fused BM16): rel_l2 %.1e, "
+                   "max ratio %.2f, route nax_fused %s",
+                   bits_name(bits), m_lo, worst, ratio, routes_ok ? "ok" : "WRONG");
+        }
+    }
+}
+
+// Within-process paired ABBA over `nv` variants: each cycle runs v0..vN-1 then vN-1..v0 and averages the two; cycle 0 is
+// dropped (AGENTS.md §6). Returns per-variant median / min / max of the per-cycle means.
+struct AbRes {
+    std::vector<double> med, lo, hi;
+};
+template <typename F> AbRes abba(uint32_t nv, uint32_t cycles, F&& run) {
+    std::vector<std::vector<double>> samples(nv);
+    for (uint32_t c = 0; c < cycles; ++c) {
+        std::vector<double> acc(nv, 0.0);
+        for (uint32_t v = 0; v < nv; ++v) acc[v] += run(v);
+        for (uint32_t v = nv; v-- > 0;) acc[v] += run(v);
+        if (c > 0) {
+            for (uint32_t v = 0; v < nv; ++v) samples[v].push_back(acc[v] / 2.0);
+        }
+    }
+    AbRes r;
+    for (auto& s : samples) {
+        std::sort(s.begin(), s.end());
+        r.med.push_back(s[s.size() / 2]);
+        r.lo.push_back(s.front());
+        r.hi.push_back(s.back());
+    }
+    return r;
+}
+
+// BM=16 vs 64 x 64 vs the rows-exact GEMV for batched decode R = 5..16 (device-A BF16 x~, the Qwen4 `dq_linear` path).
+void test_bench_bm16() {
+    std::printf("\n-- bench_bm16: dyn_dq_gemm_nax_bm16 vs 64x64 vs GEMV (<=8-row chunks), R = 5..16, hot + cold weights, "
+                "within-process ABBA x6 (cycle 0 dropped); log macmon alongside --\n");
+    bool ok = true;
+    const DqOpts saved = DK().opts();
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 8192}, {2048, 2048}};
+    for (uint32_t bits : {8u, 4u}) {
+        for (const Shape& sh : shapes) {
+            const uint32_t K = sh.k, N = sh.n, G = 128;
+            const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+            const uint64_t per = align_up(wb, 16384) + align_up(sb, 16384);
+            const uint32_t copies = uint32_t(std::max<uint64_t>(1u, (1024ull << 20) / per));
+            Buf big = make_buf(per * copies);
+            std::memset(big.as<void>(), 0x5A, size_t(per * copies));
+            for (uint32_t c = 0; c < copies; ++c) {
+                uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * per + align_up(wb, 16384));
+                for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;
+            }
+            auto weight = [&](uint32_t c) {
+                DqWeight w;
+                w.q = big.at(c * per, wb);
+                w.scales = big.at(c * per + align_up(wb, 16384), sb);
+                w.n = N;
+                w.k = K;
+                w.bits = bits;
+                w.group_size = G;
+                return w;
+            };
+            Buf xt = upload_vec(rand_vec(size_t(16) * K, 1, 4.0));
+            Buf xb = upload_vec(to_bf(rand_vec(size_t(16) * K, 2, 2.0)));
+            Buf y = make_buf(uint64_t(16) * N * 2);
+            Buf part = make_buf(uint64_t(8) * 8 * N * 4);
+            const uint32_t S = dq_gemv_split_k(N, K, bits);
+            double us_cold[17][3] = {}, us_hot[17][3] = {};
+            for (int cold = 0; cold < 2; ++cold) {
+                const uint32_t iters = cold ? std::min<uint32_t>(copies, 128u) : 128u;
+                for (uint32_t R = 5; R <= 16; ++R) {
+                    auto run = [&](uint32_t v) -> double {
+                        DqOpts o = saved;
+                        o.p6f_dq_nax_bm16 = v == 2;
+                        DK().set_opts(o);
+                        auto enc = [&](MetalCommandStream& s) -> Status {
+                            for (uint32_t i = 0; i < iters; ++i) {
+                                const DqWeight w = weight(cold ? i % copies : 0);
+                                if (v == 0) {
+                                    for (uint32_t t0 = 0; t0 < R; t0 += kMaxTokensPerStep) {
+                                        const uint32_t Rr = std::min(kMaxTokensPerStep, R - t0);
+                                        DqGemvArgs g;
+                                        g.w = w;
+                                        g.xt = xt.at(uint64_t(t0) * K * 4, uint64_t(Rr) * K * 4);
+                                        g.y = y.at(uint64_t(t0) * N * 2, uint64_t(Rr) * N * 2);
+                                        g.part = part.view();
+                                        g.rows = Rr;
+                                        const Status st = DK().gemv(s, g);
+                                        if (!st.ok()) return st;
+                                        if (S > 1 && t0 + Rr < R) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                                    }
+                                } else {
+                                    DqGemmNaxArgs g;
+                                    g.w = w;
+                                    g.rows = R;
+                                    g.amode = DqAMode::Bf16;
+                                    g.x = xb.view();
+                                    g.y = y.view();
+                                    const Status st = DK().gemm_nax(s, g);
+                                    if (!st.ok()) return st;
+                                }
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            return Status::Ok();
+                        };
+                        time_frame(enc, iters, &ok);  // warm-up (also pages the weights in)
+                        return time_frame(enc, iters, &ok);
+                    };
+                    DK().set_opts(saved);
+                    ok &= DK().nax_tile(R, bits) == (saved.p6f_dq_nax_bm16 ? DqKernels::NaxTile::Bm16
+                                                                               : DqKernels::NaxTile::T64x64);
+                    const AbRes r = abba(3, 6, run);
+                    for (int v = 0; v < 3; ++v) (cold ? us_cold : us_hot)[R][v] = r.med[v];
+                    std::printf("  [BENCH] bm16 i%u [%u->%u] R=%2u %s: GEMV %.2f us | 64x64 %.2f us | BM16 %.2f us  => BM16 "
+                                "%.2fx vs 64x64, %.2fx vs GEMV (cycle spread BM16 %.2f..%.2f us)\n",
+                                bits, K, N, R, cold ? "cold" : "hot ", r.med[0], r.med[1], r.med[2], r.med[1] / r.med[2],
+                                r.med[0] / r.med[2], r.lo[2], r.hi[2]);
+                }
+            }
+            DK().set_opts(saved);
+            for (int cold = 0; cold < 2; ++cold) {
+                double (*us)[3] = cold ? us_cold : us_hot;
+                uint32_t cross = 17;  // smallest R from which BM16 beats the GEMV at every larger R
+                for (uint32_t R = 16; R >= 5; --R) {
+                    if (us[R][2] < us[R][0]) cross = R; else break;
+                }
+                uint32_t cross64 = 17;
+                for (uint32_t R = 16; R >= 5; --R) {
+                    if (us[R][2] < us[R][1]) cross64 = R; else break;
+                }
+                std::printf("  [BENCH] bm16 i%u [%u->%u] %s: crossover BM16 < GEMV from R >= %u; BM16 < 64x64 from R >= %u "
+                            "(R=8: %.2f vs GEMV %.2f vs 64x64 %.2f us; R=16: %.2f vs %.2f vs %.2f us)\n",
+                            bits, K, N, cold ? "cold" : "hot ", cross, cross64, us[8][2], us[8][0], us[8][1], us[16][2],
+                            us[16][0], us[16][1]);
+            }
+        }
+    }
+    DK().set_opts(saved);
+    report(ok, "bench_bm16 dispatches completed, tile selection as expected (timings are informational)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1540,7 +1849,8 @@ int main(int argc, char** argv) {
         const T tests[] = {{"splitmix", test_splitmix}, {"pack_probe", test_pack_probe}, {"wht", test_wht},
                            {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
                            {"linear", test_linear},     {"hc_fuse", test_hc_fuse},       {"gather", test_gather},
-                           {"bench", test_bench}};
+                           {"nax_tiles", test_nax_tiles}, {"bench", test_bench},
+                           {"bench_bm16", test_bench_bm16}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

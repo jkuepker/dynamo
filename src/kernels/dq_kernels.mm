@@ -18,6 +18,7 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemm_nax_i2", "dyn_dq_gemm_nax_a8_i2",
     "dyn_dq_wht128_i8s_prefill", "dyn_dq_gemm_nax_a8_i8", "dyn_dq_gemm_nax_a8_i4",
     "dyn_dq_row_i4_gather",
+    "dyn_dq_gemm_nax_bm16_i8", "dyn_dq_gemm_nax_bm16_i4",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 
@@ -116,6 +117,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.fused_wht = !env_on("DYNAMO_NO_P6C_DQ_FUSED_WHT");
     o.i2_nax = !env_on("DYNAMO_NO_P6C_DQ_I2_NAX");
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
+    o.p6f_dq_nax_bm16 = !env_on("DYNAMO_NO_P6F_DQ_NAX_BM16");
     return o;
 }
 
@@ -132,6 +134,10 @@ DqKernel dq_nax_kernel(uint32_t bits) noexcept {
 }
 DqKernel dq_nax_a8_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::NaxA8I8 : bits == 4 ? DqKernel::NaxA8I4 : DqKernel::NaxA8I2;
+}
+
+DqKernel dq_nax_bm16_kernel(uint32_t bits) noexcept {
+    return bits == 8 ? DqKernel::NaxBm16I8 : bits == 4 ? DqKernel::NaxBm16I4 : DqKernel::NaxI2;
 }
 
 const char* dq_route_name(DqRoute r) noexcept {
@@ -350,9 +356,20 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     const BufferView b[7] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.y,
                              a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
     // [[threadgroup(0)]] is always bound (>= 16 B) so the encoder never carries a stale length into this kernel.
-    const uint32_t tg_bytes = staged ? kDqNaxStageBytes : 8192u;  // 32 * 64 * 4 B preloaded scales for DQ_A_BF16
-    return dispatch(s, dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b, 7,
-                    &p, sizeof p, tg_bytes);
+    const bool bm16 = nax_tile(a.rows, a.w.bits) == NaxTile::Bm16;
+    const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
+    // staged: BM x 128 bfloat A tile; Bf16: 32 * 64 * 4 B preloaded scales.
+    const uint32_t tg_bytes = staged ? bm * 128u * 2u : 8192u;
+    return dispatch(s, bm16 ? dq_nax_bm16_kernel(a.w.bits) : dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN),
+                    div_up(a.rows, bm), kDqNaxThreads, b, 7, &p, sizeof p, tg_bytes);
+}
+
+DqKernels::NaxTile DqKernels::nax_tile(uint32_t rows, uint32_t bits) {
+    if ((bits == 8 || bits == 4) && opts_.p6f_dq_nax_bm16 && rows <= kDqNaxBm16MaxRows &&
+        has_kernel(dq_nax_bm16_kernel(bits))) {
+        return NaxTile::Bm16;
+    }
+    return NaxTile::T64x64;
 }
 
 Status DqKernels::wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a) {
@@ -394,8 +411,15 @@ Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
 }
 
 // ---------------------------------------------------------------- routed linear
-DqRoute DqKernels::route(uint32_t rows, uint32_t bits, uint32_t rot) {
-    if (rows < kDqNaxMinRows || !opts_.nax) return DqRoute::StrictGemv;
+DqRoute DqKernels::route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n) {
+    if (!opts_.nax) return DqRoute::StrictGemv;
+    if (rows < kDqNaxMinRows) {
+        // rows <= 8 stay on the rows-exact GEMV unless the caller waived G0 (!strict_rows_exact) and the BM=16 tile
+        // is on / present for this width and past its measured crossover vs the GEMV.
+        const bool bm16 = !opts_.strict_rows_exact && rows >= dq_nax_bm16_min_rows(bits, n) &&
+                          nax_tile(rows, bits) == NaxTile::Bm16;
+        if (!bm16) return DqRoute::StrictGemv;
+    }
     if (bits == 2 && (!opts_.i2_nax || !has_kernel(DqKernel::NaxI2))) return DqRoute::StrictGemv;
     if (opts_.a8_prefill && rows >= kDqA8MinRows && rot == 128 && has_kernel(dq_nax_a8_kernel(bits)) &&
         has_kernel(DqKernel::Wht128I8sPrefill)) {
@@ -417,7 +441,7 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
     const uint32_t xs = a.x_stride ? a.x_stride : K;
     const uint32_t ys = a.y_stride ? a.y_stride : N;
     const uint64_t esz = a.out_f32 ? 4 : 2;
-    const DqRoute r = route(M, a.w.bits, a.rot);
+    const DqRoute r = route(M, a.w.bits, a.rot, N);
 
     DqWhtArgs wa;
     wa.x = a.x;
