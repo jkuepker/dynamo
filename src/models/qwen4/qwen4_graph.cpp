@@ -450,6 +450,7 @@ struct Qwen4Engine::Impl {
     //   no_m5_replay_all     : DYNAMO_NO_M5_REPLAY_ALL=1     -> per-layer commit replay / per-slot QSA key updates
     bool no_m5_pass2048 = false, no_m5_nax_qsa = false, no_m5_ple_opt = false, no_m5_batch_screen = false;
     bool no_m5_mtp_q4_head = false, no_m5_fuse_norm_rope = false, no_m5_replay_all = false;
+    bool no_p6g_moe_opt = false;   // DYNAMO_NO_P6G_MOE_OPT=1 -> rollback Phase G MoE optimizations
     bool q4_draft_ok = false;      // Q4-g64 MTP draft head quantised (init_head_screen)
     std::atomic<uint64_t> c_nax_qsa{0}, c_batch_screened{0}, c_prompt_screened{0}, c_q4_drafts{0};
     std::atomic<uint64_t> c_fused_norm_rope{0}, c_batched_qsa{0}, c_replay_all{0}, c_ple_async_hits{0};
@@ -633,6 +634,14 @@ struct Qwen4Engine::Impl {
     uint32_t                      tap_row_stride = 0; // BF16 elems per tap row in sc.taps
     bool                          tap_pre_mixer = false;
     MetalPipeline                 p_tap_copy;         // qw4_nd16_copy_strided (lazy for dump_taps / tree16)
+    MetalPipeline                 p_fp8_gu_r1n1;      // Phase G: qw4_moe_gate_up_p6g_r1n1
+    MetalPipeline                 p_fp8_dn_n2;        // Phase G: qw4_moe_down_p6g_n2
+    std::array<MetalPipeline, 3>  p_dq_gu_q1{};       // Phase G: qw4_dq_moe_gu_nowht_q1_{i8,i4,i2}
+    std::array<MetalPipeline, 2>  p_dq_sh_gu{};       // Phase G: qw4_dq_sh_gu_nowht_{i8,i4}
+    MetalPipeline                 p_dq_wht128;        // Phase G: qw4_dq_moe_wht128
+    MetalPipeline                 p_dq_sh_wht128;     // Phase G: qw4_dq_sh_wht128
+    MetalPipeline                 p_dq_dc_r1_sh8;     // Phase G: qw4_dq_moe_down_combine_r1_i4_sh8
+    MetalPipeline                 p_dq_dc_i4_sh8;     // Phase G: qw4_dq_moe_down_combine_i4_sh8
     std::vector<int32_t>          df_tap_of_layer;  // [num_layers]: tap index captured at this layer's attn HcRead
     std::string                   target_cfg_sha;   // SHA-256 hex of the target config.json (pairing key)
 
@@ -1911,44 +1920,108 @@ struct Qwen4Engine::Impl {
         Q4_TRY(gemv(sc.x_in.view(), Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
         const bool overlap_moe = !no_p6e_schedule && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                  Mw.dq_sh_gate.valid() && Mw.dq_sh_gate.rot == 128u;
-        if (overlap_moe) {
-            // Overlap router + sh_gate_scalar with x_in's WHT-128 rotation, then run moe_route in parallel with
-            // sh_gate + sh_up (same x_in rotation slot).
-            BufferView xt_rot;
-            const uint32_t tier = (f.nax && dq_nax_ok(Mw.dq_sh_gate)) ? 1u : 0u;
-            Q4_TRY(dq_rotate(sc.x_in.view(), Mw.dq_sh_gate, rows, tier, &xt_rot));
-            MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
-            Q4_TRY(k.moe_route(*stream, ra));
-            Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
-            Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
-            barrier();
-        } else {
-            Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
-            Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
-            barrier();
-            MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
-            Q4_TRY(k.moe_route(*stream, ra));
-        }
         const bool use_nax_moe = f.nax && dq_moe_nax_ok(X, rows);
         const bool fuse_shdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                    Mw.dq_sh_down.valid() && Mw.dq_sh_down.rot == 128u && (Is % 128u) == 0 &&
                                    Mw.dq_sh_down.w.k == Is && Mw.dq_sh_down.sign_mode != 1u &&
                                    rows <= RX && Is <= dq_kmax && (use_nax_moe || !f.nax);
-        if (fuse_shdn_wht) {
-            const bool shdn_nax = use_nax_moe && rows >= kDqNaxMinRows && dq_nax_ok(Mw.dq_sh_down);
-            const uint32_t tier = shdn_nax ? 1u : 0u;
-            SwigluWhtArgs sw{};
-            sw.g = sc.m_shg.view(); sw.u = sc.m_shu.view();
-            sw.out = dq_xt_view(1u, tier, rows, Is);
-            sw.rows = rows; sw.n = Is; sw.sign_mode = Mw.dq_sh_down.sign_mode; sw.seed = Mw.dq_sh_down.sign_seed;
-            sw.out_bf16 = (tier == 1u);
-            Q4_TRY(k.swiglu_wht128(*stream, sw));
-            dq_seed_rot_cache(1u, sc.m_shh.view(), Mw.dq_sh_down, rows, tier);
+        const bool p6g_sh_gu = !no_p6g_moe_opt && !f.nax && !use_nax_moe && overlap_moe && fuse_shdn_wht &&
+                               rows <= kMaxDecodeBatch && Mw.dq_sh_up.valid() && Mw.dq_sh_up.rot == 128u &&
+                               Mw.dq_sh_gate.w.bits == Mw.dq_sh_up.w.bits &&
+                               (Mw.dq_sh_gate.w.bits == 8u || Mw.dq_sh_gate.w.bits == 4u) &&
+                               Mw.dq_sh_gate.act_group_id == Mw.dq_sh_up.act_group_id &&
+                               Mw.dq_sh_gate.sign_mode == Mw.dq_sh_up.sign_mode &&
+                               Mw.dq_sh_gate.sign_seed == Mw.dq_sh_up.sign_seed &&
+                               Mw.dq_sh_gate.w.group_size == Mw.dq_sh_up.w.group_size &&
+                               Mw.dq_sh_gate.w.scale_bf16 == Mw.dq_sh_up.w.scale_bf16 &&
+                               (D % 128u) == 0 && (D % Mw.dq_sh_gate.w.group_size) == 0 &&
+                               (Is % 128u) == 0 && p_dq_sh_wht128.valid();
+        const uint32_t mgu = no_p6e_schedule ? X.bits_mask : X.bits_mask_gu;
+        const bool gu_uniform = (mgu == kDqBucketMaskI8 || mgu == kDqBucketMaskI4 || mgu == kDqBucketMaskI2);
+        const uint32_t mdn = no_p6e_schedule ? X.bits_mask : X.bits_mask_dn;
+        const bool dn_uniform = (mdn == kDqBucketMaskI8 || mdn == kDqBucketMaskI4);
+        const uint32_t dn_bits = (mdn == kDqBucketMaskI8) ? 8u : 4u;
+        const uint32_t blk = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxDecodeBatch, kDqMoeMaxPairs / K));
+        const bool fused_dn = !no_p6e_moe_fused_dn && dn_uniform && K <= 16u;
+        const bool p6g_routed_gu = !no_p6g_moe_opt && !f.nax && !use_nax_moe && fused_dn && gu_uniform &&
+                                   (D % 128u) == 0 && (Iff % 128u) == 0 && Iff > 0 && X.sign_mode_dn != 1u &&
+                                   rows <= blk && p_dq_wht128.valid() &&
+                                   sc.m_h.size >= uint64_t(rows) * K * Iff * 2u;
+        bool sh_wht_pending = false;
+
+        if (p6g_sh_gu) {
+            BufferView xt_rot;
+            Q4_TRY(dq_rotate(sc.x_in.view(), Mw.dq_sh_gate, rows, 0u, &xt_rot));  // ends with barrier()
+            MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
+            Q4_TRY(k.moe_route(*stream, ra));
+            const uint32_t sh_bits = Mw.dq_sh_gate.w.bits;
+            const uint32_t sh_th = (rows == 1u) ? 32u : 64u;
+            const uint32_t cpr = (D * sh_bits / 8u) / 16u;
+            const uint32_t lg = dq_gemv_lanes_per_row(cpr);
+            const uint32_t rows_tg = (sh_th / 32u) * (32u / lg);
+            Qw4DqMoeParams sp{};
+            sp.rows = rows; sp.d_model = D; sp.d_ff = Is; sp.x_stride = D;
+            sp.n_experts = Mw.dq_sh_gate.w.group_size;
+            sp.flags = Mw.dq_sh_gate.w.scale_bf16 ? 1u : 0u;
+            const BufferView shb[6] = {Mw.dq_sh_gate.w.q, Mw.dq_sh_gate.w.scales, Mw.dq_sh_up.w.q,
+                                       Mw.dq_sh_up.w.scales, xt_rot, sc.m_shh.view()};
+            stream->dispatch_threadgroups(p_dq_sh_gu[sh_bits == 8u ? 0u : 1u], (Is + rows_tg - 1u) / rows_tg, rows,
+                                          1u, sh_th, 1u, 1u, shb, 6u, &sp, sizeof sp);
+            barrier();
+            // Same-group check lets us launch sh_wht128 immediately alongside routed gate_up (zero extra barrier).
+            const bool same_rot = !X.gate.empty() && X.gate[0].valid() &&
+                                  X.gate[0].act_group_id == Mw.dq_sh_gate.act_group_id &&
+                                  X.gate[0].sign_mode == Mw.dq_sh_gate.sign_mode &&
+                                  X.gate[0].sign_seed == Mw.dq_sh_gate.sign_seed &&
+                                  X.gate[0].rot == Mw.dq_sh_gate.rot && X.gate[0].w.k == D;
+            Qw4DqMoeParams wp{};
+            wp.rows = rows; wp.d_model = D; wp.d_ff = Is; wp.x_stride = D;
+            wp.sign_mode = Mw.dq_sh_down.sign_mode;
+            wp.seed_lo = uint32_t(Mw.dq_sh_down.sign_seed);
+            wp.seed_hi = uint32_t(Mw.dq_sh_down.sign_seed >> 32);
+            const BufferView swb[3] = {sc.m_shh.view(), sc.m_shh.view(), dq_xt_view(1u, 0u, rows, Is)};
+            stream->dispatch_threadgroups(p_dq_sh_wht128, Is / 128u, rows, 1u, 32u, 1u, 1u, swb, 3u, &wp, sizeof wp);
+            dq_seed_rot_cache(1u, sc.m_shh.view(), Mw.dq_sh_down, rows, 0u);
+            sh_wht_pending = true;
+            if (!same_rot || !p6g_routed_gu) {
+                barrier();
+                sh_wht_pending = false;
+            }
         } else {
-            SwigluArgs sw{sc.m_shg.view(), sc.m_shu.view(), sc.m_shh.view(), rows, Is, 0, 0, 0};
-            Q4_TRY(k.swiglu(*stream, sw));
+            if (overlap_moe) {
+                // Overlap router + sh_gate_scalar with x_in's WHT-128 rotation, then run moe_route in parallel with
+                // sh_gate + sh_up (same x_in rotation slot).
+                BufferView xt_rot;
+                const uint32_t tier = (f.nax && dq_nax_ok(Mw.dq_sh_gate)) ? 1u : 0u;
+                Q4_TRY(dq_rotate(sc.x_in.view(), Mw.dq_sh_gate, rows, tier, &xt_rot));
+                MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
+                Q4_TRY(k.moe_route(*stream, ra));
+                Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
+                Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
+                barrier();
+            } else {
+                Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
+                Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
+                barrier();
+                MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
+                Q4_TRY(k.moe_route(*stream, ra));
+            }
+            if (fuse_shdn_wht) {
+                const bool shdn_nax = use_nax_moe && rows >= kDqNaxMinRows && dq_nax_ok(Mw.dq_sh_down);
+                const uint32_t tier = shdn_nax ? 1u : 0u;
+                SwigluWhtArgs sw{};
+                sw.g = sc.m_shg.view(); sw.u = sc.m_shu.view();
+                sw.out = dq_xt_view(1u, tier, rows, Is);
+                sw.rows = rows; sw.n = Is; sw.sign_mode = Mw.dq_sh_down.sign_mode; sw.seed = Mw.dq_sh_down.sign_seed;
+                sw.out_bf16 = (tier == 1u);
+                Q4_TRY(k.swiglu_wht128(*stream, sw));
+                dq_seed_rot_cache(1u, sc.m_shh.view(), Mw.dq_sh_down, rows, tier);
+            } else {
+                SwigluArgs sw{sc.m_shg.view(), sc.m_shu.view(), sc.m_shh.view(), rows, Is, 0, 0, 0};
+                Q4_TRY(k.swiglu(*stream, sw));
+            }
+            barrier();
         }
-        barrier();
         const bool overlap_shdn = !no_p6e_schedule && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                   Mw.dq_sh_down.valid() && (rows <= kMaxDecodeBatch || use_nax_moe);
         if (use_nax_moe) {
@@ -1965,15 +2038,19 @@ struct Qwen4Engine::Impl {
         } else {
             BufferView xt;
             Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 0, &xt));  // σ_gu (act group moe_in), FP32
-            const uint32_t mdn = no_p6e_schedule ? X.bits_mask : X.bits_mask_dn;
-            const bool dn_uniform = (mdn == kDqBucketMaskI8 || mdn == kDqBucketMaskI4);
-            const uint32_t dn_bits = (mdn == kDqBucketMaskI8) ? 8u : 4u;
-            const uint32_t blk = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxDecodeBatch, kDqMoeMaxPairs / K));
-            const bool fused_dn = !no_p6e_moe_fused_dn && dn_uniform && K <= 16u;
-            const bool fuse_shdn_in_dc = fused_dn && fuse_shdn_wht && Mw.dq_sh_down.valid() &&
-                                         Mw.dq_sh_down.w.bits == dn_bits &&
-                                         (dn_bits == 8u ? (Iff >= 128u && Is >= 128u) : (Iff >= 256u && Is >= 256u));
+            const bool fuse_shdn_mixed_i4_sh8 = !no_p6g_moe_opt && fused_dn && fuse_shdn_wht && dn_bits == 4u &&
+                                                Mw.dq_sh_down.valid() && Mw.dq_sh_down.w.bits == 8u &&
+                                                Iff >= 256u && Is >= 128u && p_dq_dc_r1_sh8.valid() &&
+                                                p_dq_dc_i4_sh8.valid();
+            const bool fuse_shdn_in_dc = (fused_dn && fuse_shdn_wht && Mw.dq_sh_down.valid() &&
+                                          Mw.dq_sh_down.w.bits == dn_bits &&
+                                          (dn_bits == 8u ? (Iff >= 128u && Is >= 128u) : (Iff >= 256u && Is >= 256u))) ||
+                                         fuse_shdn_mixed_i4_sh8;
             if (!fuse_shdn_in_dc) {
+                if (sh_wht_pending) {
+                    barrier();
+                    sh_wht_pending = false;
+                }
                 Q4_TRY(lin(f, sc.m_shh.view(), Mw.fq_sh_down, Mw.dq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
                 if (!overlap_shdn) barrier();
             }
@@ -1993,14 +2070,36 @@ struct Qwen4Engine::Impl {
                 a.bucket_mask_gu = no_p6e_schedule ? 0u : X.bits_mask_gu;
                 a.bucket_mask_dn = no_p6e_schedule ? 0u : X.bits_mask_dn;
                 if (fused_dn) {
-                    if ((n * K > QW4_DQ_MOE_DIRECT_MAX_PAIRS && !k.opts().p6c_dq_moe_direct128) ||
-                        (n * K > QW4_DQ_MOE_MAX_PAIRS)) {
-                        Q4_TRY(k.dq_moe_plan(*stream, a));
+                    if (p6g_routed_gu) {
+                        const uint32_t gu_idx = (mgu == kDqBucketMaskI8) ? 0u : (mgu == kDqBucketMaskI4 ? 1u : 2u);
+                        const uint32_t gu_bits = (mgu == kDqBucketMaskI8) ? 8u : (mgu == kDqBucketMaskI4 ? 4u : 2u);
+                        const uint32_t cpr = (D * gu_bits / 8u) / 16u;
+                        const uint32_t lg = dq_gemv_lanes_per_row(cpr);
+                        const uint32_t rows_tg = 2u * (32u / lg);  // 64 threads = 2 simdgroups
+                        Qw4DqMoeParams p{};
+                        p.rows = n; p.top_k = K; p.d_model = D; p.d_ff = Iff; p.x_stride = D; p.n_pairs = n * K;
+                        p.sign_mode = X.sign_mode_dn; p.seed_lo = uint32_t(X.sign_seed_dn);
+                        p.seed_hi = uint32_t(X.sign_seed_dn >> 32); p.n_experts = E;
+                        const BufferView b1[4] = {X.refs, a.xt, a.ids, sc.m_h.view()};
+                        stream->dispatch_threadgroups(p_dq_gu_q1[gu_idx], (Iff + rows_tg - 1u) / rows_tg, n * K, 1u,
+                                                      64u, 1u, 1u, b1, 4u, &p, sizeof p);
+                        barrier();
+                        const BufferView b2[4] = {sc.m_h.view(), a.ids, X.refs, a.ht};
+                        stream->dispatch_threadgroups(p_dq_wht128, Iff / 128u, n * K, 1u, 32u, 1u, 1u, b2, 4u, &p,
+                                                      sizeof p);
+                        sh_wht_pending = false;
+                        c_dq_moe_strict.fetch_add(1, std::memory_order_relaxed);
+                        barrier();
+                    } else {
+                        if ((n * K > QW4_DQ_MOE_DIRECT_MAX_PAIRS && !k.opts().p6c_dq_moe_direct128) ||
+                            (n * K > QW4_DQ_MOE_MAX_PAIRS)) {
+                            Q4_TRY(k.dq_moe_plan(*stream, a));
+                            barrier();
+                        }
+                        Q4_TRY(k.dq_moe_gate_up(*stream, a));
+                        c_dq_moe_strict.fetch_add(1, std::memory_order_relaxed);
                         barrier();
                     }
-                    Q4_TRY(k.dq_moe_gate_up(*stream, a));
-                    c_dq_moe_strict.fetch_add(1, std::memory_order_relaxed);
-                    barrier();
                     DqMoeDownCombineArgs dc{};
                     dc.refs = X.refs; dc.ht = a.ht; dc.ids = a.ids; dc.weights = a.weights;
                     dc.shared_gate = sc.m_shgate.view(uint64_t(t0) * 2u);
@@ -2009,7 +2108,27 @@ struct Qwen4Engine::Impl {
                     dc.hc_inj = sc.inj.view(uint64_t(t0) * HC * 2u);
                     dc.bits = dn_bits; dc.rows = n; dc.top_k = K; dc.d_model = D; dc.d_ff = Iff; dc.n_experts = E;
                     dc.hc_fuse = true; dc.hc_count = HC;
-                    if (fuse_shdn_in_dc) {
+                    if (fuse_shdn_mixed_i4_sh8) {
+                        Qw4DqMoeDownCombineParams dp{};
+                        dp.rows = n; dp.top_k = K; dp.d_model = D; dp.d_ff = Iff; dp.n_experts = E;
+                        dp.out_stride = D; dp.shared_stride = D; dp.gate_stride = 1u;
+                        dp.hc_count = HC; dp.hc_row_stride = W; dp.inj_stride = HC;
+                        dp.flags = QW4_DQ_DC_HAS_SHARED_DQ | QW4_DQ_DC_HC_FUSE |
+                                   (Mw.dq_sh_down.w.scale_bf16 ? QW4_DQ_DC_SH_BF16 : 0u);
+                        dp.sh_d_ff = Is; dp.sh_group = Mw.dq_sh_down.w.group_size;
+                        const BufferView sh_ht =
+                            dq_xt_view(1u, 0u, rows, Is).slice(uint64_t(t0) * Is * 4u, uint64_t(n) * Is * 4u);
+                        const BufferView dcb[11] = {
+                            X.refs, a.ht, a.ids, a.weights, Mw.dq_sh_down.w.q, Mw.dq_sh_down.w.scales, sh_ht,
+                            dc.shared_gate, dc.out, dc.hc_x, dc.hc_inj};
+                        const uint32_t lg = dq_gemv_lanes_per_row((Iff * dn_bits / 8u) / 16u);
+                        const uint32_t sg = (n == 1u) ? 2u : 4u;
+                        const uint32_t nr = (n == 1u) ? 1u : 2u;
+                        const uint32_t rows_tg = sg * (32u / lg) * nr;
+                        const MetalPipeline& pdc = (n == 1u) ? p_dq_dc_r1_sh8 : p_dq_dc_i4_sh8;
+                        stream->dispatch_threadgroups(pdc, (D + rows_tg - 1u) / rows_tg, n, 1u, sg * 32u, 1u, 1u,
+                                                      dcb, 11u, &dp, sizeof dp);
+                    } else if (fuse_shdn_in_dc) {
                         dc.has_shared_dq = true;
                         dc.sh_q = Mw.dq_sh_down.w.q;
                         dc.sh_s = Mw.dq_sh_down.w.scales;
@@ -2017,11 +2136,12 @@ struct Qwen4Engine::Impl {
                         dc.sh_d_ff = Is;
                         dc.sh_group = Mw.dq_sh_down.w.group_size;
                         dc.sh_bf16 = Mw.dq_sh_down.w.scale_bf16;
+                        Q4_TRY(k.dq_moe_down_combine(*stream, dc));
                     } else {
                         dc.has_shared_buf = true;
                         dc.shared = sc.m_sho.view(uint64_t(t0) * D * 2u);
+                        Q4_TRY(k.dq_moe_down_combine(*stream, dc));
                     }
-                    Q4_TRY(k.dq_moe_down_combine(*stream, dc));
                     barrier();
                 } else {
                     Q4_TRY(k.dq_moe(*stream, a));
@@ -2642,7 +2762,74 @@ struct Qwen4Engine::Impl {
             a.out = sc.y.view(uint64_t(r0) * D * 2u); a.hc_x = sc.X.view(uint64_t(r0) * W * 2u);
             a.hc_inj = sc.inj.view(uint64_t(r0) * HC * 2u); a.rows = n; a.top_k = mc.top_k;
             a.hf_bitwise = false; a.hc_fuse = true; a.hc_count = HC;
-            Q4_TRY(k.moe_layer(*stream, a));
+            const MoeExpertWeights& ew = a.experts;
+            const uint32_t E = ew.n_experts, K = a.top_k, Iff = ew.d_ff, Is = a.shared_ff;
+            const bool p6g_gu = !no_p6g_moe_opt && rf && n == 1u && p_fp8_gu_r1n1.valid() &&
+                                a16(ew.w_gate) && a16(ew.w_up) && (D % 128u) == 0 && (Iff % 128u) == 0;
+            const bool p6g_2d = !no_p6g_moe_opt && rf && k.opts().m4_moe_2d && n >= 2u && p_fp8_dn_n2.valid() &&
+                                sc.m_ye.size >= uint64_t(n) * K * D * 2u && (Iff % 128u) == 0 && (D % 16u) == 0;
+            if (p6g_gu || p6g_2d) {
+                Bf16GemvArgs g{};
+                g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = n; g.n = E; g.k = D;
+                Q4_TRY(k.bf16_gemv(*stream, g));
+                g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
+                Q4_TRY(k.bf16_gemv(*stream, g));
+                g.w = a.w_sh_up; g.y = a.sh_u;
+                Q4_TRY(k.bf16_gemv(*stream, g));
+                g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1;
+                Q4_TRY(k.bf16_gemv(*stream, g));
+                barrier();
+
+                MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, n, E, K, E};
+                Q4_TRY(k.moe_route(*stream, ra));
+                SwigluArgs sw{a.sh_g, a.sh_u, a.sh_h, n, Is, 0, 0, 0};
+                Q4_TRY(k.swiglu(*stream, sw));
+                barrier();
+
+                MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, n, K, E};
+                Q4_TRY(k.moe_union(*stream, ua));
+                Bf16GemvArgs gd{};
+                gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = n; gd.n = D; gd.k = Is;
+                Q4_TRY(k.bf16_gemv(*stream, gd));
+                barrier();
+
+                if (p6g_gu) {
+                    Qw4MoeExpertParams ep{1u, K, D, Iff, D, E, 0u, 0u};
+                    const BufferView gu_b[9] = {a.x, a.ids, a.union_ids, a.union_count, ew.w_gate, ew.s_gate, ew.w_up,
+                                                ew.s_up, a.h};
+                    stream->dispatch_threadgroups(p_fp8_gu_r1n1, (Iff + 7u) / 8u, K, 1u, 256u, 1u, 1u, gu_b, 9u, &ep,
+                                                  sizeof ep);
+                } else {
+                    MoeGateUpArgs gu{a.x, a.ids, a.union_ids, a.union_count, a.h, ew, n, K, 0};
+                    Q4_TRY(k.moe_gate_up(*stream, gu));
+                }
+                barrier();
+
+                if (p6g_2d) {
+                    Qw4MoeExpertParams ep{n, K, D, Iff, D, E, 0u, 0u};
+                    const BufferView dn_b[8] = {a.h, a.ids, a.weights, a.union_ids, a.union_count, ew.w_down,
+                                                ew.s_down, a.y_experts};
+                    stream->dispatch_threadgroups(p_fp8_dn_n2, (D + 15u) / 16u, n * K, 1u, 256u, 1u, 1u, dn_b, 8u, &ep,
+                                                  sizeof ep);
+                    barrier();
+                    MoeCombineArgs cb{};
+                    cb.y_experts = a.y_experts; cb.ids = a.ids; cb.shared = a.sh_out; cb.shared_gate = a.sh_gate;
+                    cb.out = a.out; cb.hc_x = a.hc_x; cb.hc_inj = a.hc_inj; cb.rows = n; cb.top_k = K;
+                    cb.d_model = D; cb.gate_stride = 1; cb.has_shared = true; cb.hf_bitwise = false;
+                    cb.hc_fuse = true; cb.hc_count = HC;
+                    Q4_TRY(k.moe_combine(*stream, cb));
+                } else {
+                    MoeDownCombineArgs dc{};
+                    dc.h = a.h; dc.ids = a.ids; dc.weights = a.weights; dc.union_ids = a.union_ids;
+                    dc.union_count = a.union_count; dc.shared = a.sh_out; dc.shared_gate = a.sh_gate; dc.out = a.out;
+                    dc.hc_x = a.hc_x; dc.hc_inj = a.hc_inj; dc.ew = ew; dc.rows = n; dc.top_k = K;
+                    dc.gate_stride = 1; dc.has_shared = true; dc.hf_bitwise = false; dc.hc_fuse = true;
+                    dc.hc_count = HC;
+                    Q4_TRY(k.moe_down_combine(*stream, dc));
+                }
+            } else {
+                Q4_TRY(k.moe_layer(*stream, a));
+            }
             if (f.collect) {
                 const uint64_t kk = mc.top_k;
                 barrier(StageBarrier::DispatchToBlit);
@@ -5165,6 +5352,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.p6_df_warm    = !env_flag(kEnvNoDfWarm);
     I.p6_tap_fuse   = !env_flag(kEnvNoTapFuse);
     I.no_p6b_df_opt = env_flag("DYNAMO_NO_P6B_DF_OPT");
+    I.no_p6g_moe_opt = env_flag("DYNAMO_NO_P6G_MOE_OPT");
     I.no_p6d_tree16 = env_flag(kEnvNoTree16);
     I.no_p6d_tree_branch = env_flag(kEnvNoTreeBranch);
     if (const char* ev = std::getenv("DYNAMO_P6D_BRANCH_THRESH"); ev != nullptr && ev[0] != '\0') {
@@ -5195,6 +5383,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(MetalDevice::create(&I.dev));
     Q4_TRY(load_qwen4_metallib(*I.dev, I.cfg));
     Q4_TRY(I.k.init(*I.dev));
+    if (!I.no_p6g_moe_opt) {
+        Q4_TRY(I.dev->get_pipeline("qw4_moe_gate_up_p6g_r1n1", &I.p_fp8_gu_r1n1));
+        Q4_TRY(I.dev->get_pipeline("qw4_moe_down_p6g_n2", &I.p_fp8_dn_n2));
+    }
     if (I.p6_has_nd16() && !I.no_p6d_tree16) {
         Q4_TRY(I.k.init_tree16(*I.dev));
         Q4_TRY(I.ensure_tap_copy_pipe());
@@ -5212,6 +5404,17 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         I.no_p6e_fused_wht = env_flag("DYNAMO_NO_P6E_FUSED_WHT");
         I.no_p6e_moe_fused_dn = env_flag("DYNAMO_NO_P6E_MOE_FUSED_DN");
         I.p6f_dq_head_screen = env_flag("DYNAMO_P6F_DQ_HEAD_SCREEN") && !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
+        if (!I.no_p6g_moe_opt) {
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_gu_nowht_q1_i8", &I.p_dq_gu_q1[0]));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_gu_nowht_q1_i4", &I.p_dq_gu_q1[1]));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_gu_nowht_q1_i2", &I.p_dq_gu_q1[2]));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_wht128", &I.p_dq_wht128));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_sh_gu_nowht_i8", &I.p_dq_sh_gu[0]));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_sh_gu_nowht_i4", &I.p_dq_sh_gu[1]));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_sh_wht128", &I.p_dq_sh_wht128));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_r1_i4_sh8", &I.p_dq_dc_r1_sh8));
+            Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_i4_sh8", &I.p_dq_dc_i4_sh8));
+        }
         I.dq_has_i2_nax = I.dq.has_kernel(DqKernel::NaxI2);
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
         // into build_fp via dq_no_nax).

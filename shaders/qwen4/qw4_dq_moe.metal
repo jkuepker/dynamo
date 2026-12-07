@@ -287,6 +287,51 @@ static inline void qw4_dq_row_nr2(device const uchar* wrow0, device const ushort
     *out1 = acc1;
 }
 
+// Multi-row weight dot sharing ONE xr load across NR consecutive rows n0 .. n0+NR-1: exact same per-row fma chain
+// and xor tree => 0-bit identical to qw4_dq_row<BITS> for any NR in {1, 2, 4}.
+template <uint BITS, uint NR>
+static inline void qw4_dq_row_n(device const uchar* wbase, device const ushort* sbase, uint n0, uint D, uint RB,
+                                uint KG, device const float* xr, uint li, uint LG, uint CPR, uint G, bool bf,
+                                thread float* out) {
+    constexpr uint EPC = 128u / BITS;
+    float acc[NR];
+    bool ok[NR];
+    _Pragma("clang loop unroll(full)")
+    for (uint nr = 0u; nr < NR; ++nr) {
+        acc[nr] = 0.0f;
+        ok[nr] = (n0 + nr) < D;
+    }
+    for (uint c = li; c < CPR; c += LG) {
+        const uint k0 = c * EPC;
+        const uint sidx = k0 / G;
+        uint4 w[NR];
+        float sc[NR];
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            const ulong n = ulong(ok[nr] ? (n0 + nr) : 0u);
+            w[nr] = ok[nr] ? *reinterpret_cast<device const uint4*>(wbase + n * ulong(RB) + ulong(c) * 16ul)
+                           : uint4(0u);
+            sc[nr] = ok[nr] ? dq_scale(sbase[n * ulong(KG) + sidx], bf) : 0.0f;
+        }
+        float d[NR];
+        qw4_dq_dot<BITS, NR>(w, reinterpret_cast<device const float4*>(xr + k0), d);
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            acc[nr] = fma(d[nr], sc[nr], acc[nr]);
+        }
+    }
+    for (uint o = 1u; o < LG; o <<= 1) {
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            acc[nr] += simd_shuffle_xor(acc[nr], ushort(o));
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint nr = 0u; nr < NR; ++nr) {
+        out[nr] = acc[nr];
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // gate_up + SwiGLU + fused down-input WHT-128.
 // Direct grid {I / 128, P, 1} x 1024 threads (the host falls back to 512 / 256 if the pipeline cannot run 1024; the
@@ -433,6 +478,192 @@ static inline void qw4_dq_dn(device const Qw4DqExpertRef* refs, device const flo
 QW4_DQ_MOE_KERNELS(i8, 8u)
 QW4_DQ_MOE_KERNELS(i4, 4u)
 QW4_DQ_MOE_KERNELS(i2, 2u)
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase G: Zero-barrier small-TG gate_up (qw4_dq_moe_gu_nowht_q1_* + qw4_dq_moe_wht128), zero-barrier shared
+// gate+up+SwiGLU (qw4_dq_sh_gu_nowht_* + qw4_dq_sh_wht128), and mixed-bit INT4+INT8 down_combine (rollback:
+// DYNAMO_NO_P6G_MOE_OPT=1). All kernels are IEEE-strict and preserve R=1..8 0-bit rows-exactness.
+// ---------------------------------------------------------------------------------------------------------
+
+// Phase G gate_up Stage 1 (Q = 1, 0 TG mem, 0 barriers): computes h[pair, n] = rA(rA(silu(g)) * u) -> BF16 [P, I].
+// Grid: (ceil(I / (nsg * SLOTS)), P, 1) x (nsg * 32) threads, DIRECT pairs (invalid expert ids exit at once).
+template <uint BITS>
+static inline void qw4_dq_gu_nowht_q1_impl(device const Qw4DqExpertRef* refs, device const float* xt,
+                                           device const int* ids, device ushort* h, constant Qw4DqMoeParams& p,
+                                           uint2 tg, uint sg, uint nsg, uint lane) {
+    const uint pair = tg.y;
+    if (pair >= min(p.n_pairs, QW4_DQ_MOE_MAX_PAIRS)) {
+        return;
+    }
+    const int e = ids[pair];
+    if (e < 0 || uint(e) >= p.n_experts) {
+        return;
+    }
+    device const Qw4DqExpertRef& ref = refs[uint(e)];
+    if (ref.bits_gu != BITS) {
+        return;
+    }
+    const uint D = p.d_model;
+    const uint I = p.d_ff;
+    const uint G = ref.group_gu;
+    const uint KG = D / G;
+    const uint RB = D * BITS / 8u;
+    const uint CPR = RB / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
+    const bool ok = n_raw < I;
+    const ulong n = ulong(ok ? n_raw : 0u);
+    const bool bf = (ref.scale_flags & QW4_DQ_SCALE_GU_BF16) != 0u;
+    device const float* xr = xt + ulong(pair / p.top_k) * ulong(p.x_stride);
+
+    float gv = 0.0f, uv = 0.0f;
+    qw4_dq_row_nr2<BITS>(ref.gate_q + n * ulong(RB), ref.gate_s + n * ulong(KG), ok,
+                         ref.up_q + n * ulong(RB), ref.up_s + n * ulong(KG), ok,
+                         xr, li, LG, CPR, G, bf, &gv, &uv);
+    if (ok && li == 0u) {
+        h[ulong(pair) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
+    }
+}
+
+// Phase G gate_up Stage 2: BF16 h [P, I] -> unnormalized WHT-128 (+σ_dn) -> FP32 h~ [P, I].
+// Grid: (I / 128, P, 1) x 32 threads (1 simdgroup, 0 TG mem, 0 barriers).
+kernel void qw4_dq_moe_wht128(device const ushort*     h         [[buffer(0)]],
+                              device const int*        ids       [[buffer(1)]],
+                              device const uint*       sign_bits [[buffer(2)]],
+                              device float*            ht        [[buffer(3)]],
+                              constant Qw4DqMoeParams& p         [[buffer(4)]],
+                              uint2                    tg        [[threadgroup_position_in_grid]],
+                              uint                     lane      [[thread_index_in_simdgroup]]) {
+    const uint pair = tg.y;
+    if (pair >= min(p.n_pairs, QW4_DQ_MOE_MAX_PAIRS)) {
+        return;
+    }
+    const int e = ids[pair];
+    if (e < 0 || uint(e) >= p.n_experts) {
+        return;
+    }
+    const uint n0 = tg.x * QW4_DQ_MOE_BLOCK;
+    const uint I = p.d_ff;
+    if (n0 >= I) {
+        return;
+    }
+    const ulong off = ulong(pair) * ulong(I) + n0 + 4u * lane;
+    const ushort4 hb = *reinterpret_cast<device const ushort4*>(h + off);
+    float v[4] = {qw4_bf2f(hb.x), qw4_bf2f(hb.y), qw4_bf2f(hb.z), qw4_bf2f(hb.w)};
+    if ((p.flags & QW4_DQ_MOE_FLAG_NO_WHT) == 0u) {
+        const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, dq_seed(p.seed_lo, p.seed_hi), n0 + 4u * lane);
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
+        }
+        dyn_wht_sg<128u, false>(v, lane);
+    }
+    *reinterpret_cast<device float4*>(ht + off) = float4(v[0], v[1], v[2], v[3]);
+}
+
+#define QW4_DQ_MOE_GU_P6G(SUF, BITS)                                                                                \
+    kernel void qw4_dq_moe_gu_nowht_q1_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                       \
+                                             device const float* xt [[buffer(1)]],                                  \
+                                             device const int* ids [[buffer(2)]],                                   \
+                                             device ushort* h [[buffer(3)]],                                        \
+                                             constant Qw4DqMoeParams& p [[buffer(4)]],                              \
+                                             uint2 tg [[threadgroup_position_in_grid]],                             \
+                                             uint sg [[simdgroup_index_in_threadgroup]],                            \
+                                             uint nsg [[simdgroups_per_threadgroup]],                               \
+                                             uint lane [[thread_index_in_simdgroup]]) {                             \
+        qw4_dq_gu_nowht_q1_impl<BITS>(refs, xt, ids, h, p, tg, sg, nsg, lane);                                      \
+    }
+
+QW4_DQ_MOE_GU_P6G(i8, 8u)
+QW4_DQ_MOE_GU_P6G(i4, 4u)
+QW4_DQ_MOE_GU_P6G(i2, 2u)
+#undef QW4_DQ_MOE_GU_P6G
+
+// Phase G shared-expert fused gate + up + SwiGLU (Q = 1, 0 TG mem, 0 barriers):
+// computes h[r, n] = rA(rA(silu(rA(Wg[n] . x~_r))) * rA(Wu[n] . x~_r)) -> BF16 [R, I].
+// Params: Qw4DqMoeParams (rows = R, d_model = D, d_ff = Is, x_stride = D, n_experts = group_size, flags bit0 = scale_bf16).
+// Buffers: 0 wg | 1 sg | 2 wu | 3 su | 4 xt (FP32 [R, x_stride]) | 5 h (BF16 [R, Is]) | 6 params.
+template <uint BITS>
+static inline void qw4_dq_sh_gu_nowht_impl(device const uchar* wg, device const ushort* sgs,
+                                           device const uchar* wu, device const ushort* sus,
+                                           device const float* xt, device ushort* h,
+                                           constant Qw4DqMoeParams& p, uint2 tg, uint sg, uint nsg, uint lane) {
+    const uint r = tg.y;
+    if (r >= p.rows) {
+        return;
+    }
+    const uint D = p.d_model;
+    const uint I = p.d_ff;
+    const uint G = p.n_experts;  // group_size (64 | 128)
+    const uint KG = D / G;
+    const uint RB = D * BITS / 8u;
+    const uint CPR = RB / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
+    const bool ok = n_raw < I;
+    const ulong n = ulong(ok ? n_raw : 0u);
+    const bool bf = (p.flags & 1u) != 0u;
+    device const float* xr = xt + ulong(r) * ulong(p.x_stride);
+
+    float gv = 0.0f, uv = 0.0f;
+    qw4_dq_row_nr2<BITS>(wg + n * ulong(RB), sgs + n * ulong(KG), ok,
+                         wu + n * ulong(RB), sus + n * ulong(KG), ok,
+                         xr, li, LG, CPR, G, bf, &gv, &uv);
+    if (ok && li == 0u) {
+        h[ulong(r) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
+    }
+}
+
+kernel void qw4_dq_sh_gu_nowht_i8(device const uchar* wg [[buffer(0)]], device const ushort* sgs [[buffer(1)]],
+                                   device const uchar* wu [[buffer(2)]], device const ushort* sus [[buffer(3)]],
+                                   device const float* xt [[buffer(4)]], device ushort* h [[buffer(5)]],
+                                   constant Qw4DqMoeParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint nsg [[simdgroups_per_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    qw4_dq_sh_gu_nowht_impl<8u>(wg, sgs, wu, sus, xt, h, p, tg, sg, nsg, lane);
+}
+kernel void qw4_dq_sh_gu_nowht_i4(device const uchar* wg [[buffer(0)]], device const ushort* sgs [[buffer(1)]],
+                                   device const uchar* wu [[buffer(2)]], device const ushort* sus [[buffer(3)]],
+                                   device const float* xt [[buffer(4)]], device ushort* h [[buffer(5)]],
+                                   constant Qw4DqMoeParams& p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint nsg [[simdgroups_per_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    qw4_dq_sh_gu_nowht_impl<4u>(wg, sgs, wu, sus, xt, h, p, tg, sg, nsg, lane);
+}
+
+// Standalone BF16 h [R, I] -> unnormalized WHT-128 (+σ) -> FP32 h~ [R, I].
+// Grid: (I / 128, R, 1) x 32 threads. Buffers: 0 h | 1 sign_bits | 2 ht | 3 params.
+kernel void qw4_dq_sh_wht128(device const ushort*     h         [[buffer(0)]],
+                             device const uint*       sign_bits [[buffer(1)]],
+                             device float*            ht        [[buffer(2)]],
+                             constant Qw4DqMoeParams& p         [[buffer(3)]],
+                             uint2                    tg        [[threadgroup_position_in_grid]],
+                             uint                     lane      [[thread_index_in_simdgroup]]) {
+    const uint r = tg.y;
+    const uint n0 = tg.x * QW4_DQ_MOE_BLOCK;
+    const uint I = p.d_ff;
+    if (r >= p.rows || n0 >= I) {
+        return;
+    }
+    const ulong off = ulong(r) * ulong(I) + n0 + 4u * lane;
+    const ushort4 hb = *reinterpret_cast<device const ushort4*>(h + off);
+    float v[4] = {qw4_bf2f(hb.x), qw4_bf2f(hb.y), qw4_bf2f(hb.z), qw4_bf2f(hb.w)};
+    const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, dq_seed(p.seed_lo, p.seed_hi), n0 + 4u * lane);
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
+    }
+    dyn_wht_sg<128u, false>(v, lane);
+    *reinterpret_cast<device float4*>(ht + off) = float4(v[0], v[1], v[2], v[3]);
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // DynamoQ WHT-INT8 lm_head -> Q4-g64 draft head (load time, once). The Q4 head lives in the SAME rotated basis as
@@ -705,7 +936,7 @@ kernel void qw4_swiglu_wht128(
 //   * R == 1 (qw4_dq_moe_down_combine_r1_{i8,i4}): 64 threads (2 simdgroups x (32 / LG) slots x NR=1 output row/slot)
 //     -> 4x more threadgroups across all 40 M5 Max cores, 0-bit identical arithmetic.
 // ---------------------------------------------------------------------------------------------------------
-template <uint BITS, uint SG, uint NR>
+template <uint BITS, uint SH_BITS, uint SG, uint NR>
 static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
                                   device const float*                  ht,
                                   device const int*                    ids,
@@ -734,9 +965,7 @@ static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
     const uint slot = lane / LG;
     const uint li = lane % LG;
     const uint n0 = tg.x * (SG * SLOTS * NR) + (sg * SLOTS + slot) * NR;
-    const bool ok0 = n0 < D;
-    const bool ok1 = (NR > 1u) && ((n0 + 1u) < D);
-    if (!ok0 && !ok1) {
+    if (n0 >= D) {
         return;  // LG-slot uniform
     }
 
@@ -772,19 +1001,9 @@ static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
         const uint KG = I / G;
         const uint RB = I * BITS / 8u;
         const bool bf = (ref.scale_flags & QW4_DQ_SCALE_DN_BF16) != 0u;
-        const ulong n_0 = ok0 ? ulong(n0) : 0ul;
         float yv[NR];
-        if constexpr (NR == 1u) {
-            yv[0] = qw4_dq_row<BITS>(ref.down_q + n_0 * ulong(RB), ref.down_s + n_0 * ulong(KG), ok0,
-                                     ht + ulong(pair) * ulong(I), li, LG, CPR, G, bf);
-        } else {
-            const ulong n_1 = ok1 ? ulong(n0 + 1u) : 0ul;
-            yv[0] = 0.0f;
-            yv[1] = 0.0f;
-            qw4_dq_row_nr2<BITS>(ref.down_q + n_0 * ulong(RB), ref.down_s + n_0 * ulong(KG), ok0,
-                                 ref.down_q + n_1 * ulong(RB), ref.down_s + n_1 * ulong(KG), ok1,
-                                 ht + ulong(pair) * ulong(I), li, LG, CPR, G, bf, &yv[0], &yv[1]);
-        }
+        qw4_dq_row_n<BITS, NR>(ref.down_q, ref.down_s, n0, D, RB, KG,
+                               ht + ulong(pair) * ulong(I), li, LG, CPR, G, bf, yv);
         const float wk = qw4_bf2f(wts[pair]);
         _Pragma("clang loop unroll(full)")
         for (uint nr = 0u; nr < NR; ++nr) {
@@ -803,31 +1022,24 @@ static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
         const uint sh_I = p.sh_d_ff;
         const uint sh_G = p.sh_group;
         const uint sh_KG = sh_I / sh_G;
-        const uint sh_RB = sh_I * BITS / 8u;
+        const uint sh_RB = sh_I * SH_BITS / 8u;
         const uint sh_CPR = sh_RB / 16u;
         const bool sh_bf = (p.flags & QW4_DQ_DC_SH_BF16) != 0u;
-        const ulong n_0 = ok0 ? ulong(n0) : 0ul;
-        if constexpr (NR == 1u) {
-            const float sy = qw4_dq_row<BITS>(sh_buf_or_q + n_0 * ulong(sh_RB), sh_s + n_0 * ulong(sh_KG), ok0,
-                                              sh_ht + ulong(r) * ulong(sh_I), li, LG, sh_CPR, sh_G, sh_bf);
-            shv[0] = qw4_rA(sig * qw4_rA(sy));
-        } else {
-            const ulong n_1 = ok1 ? ulong(n0 + 1u) : 0ul;
-            float sy[2] = {0.0f, 0.0f};
-            qw4_dq_row_nr2<BITS>(sh_buf_or_q + n_0 * ulong(sh_RB), sh_s + n_0 * ulong(sh_KG), ok0,
-                                 sh_buf_or_q + n_1 * ulong(sh_RB), sh_s + n_1 * ulong(sh_KG), ok1,
-                                 sh_ht + ulong(r) * ulong(sh_I), li, LG, sh_CPR, sh_G, sh_bf, &sy[0], &sy[1]);
-            shv[0] = qw4_rA(sig * qw4_rA(sy[0]));
-            shv[1] = qw4_rA(sig * qw4_rA(sy[1]));
+        float sy[NR];
+        qw4_dq_row_n<SH_BITS, NR>(sh_buf_or_q, sh_s, n0, D, sh_RB, sh_KG,
+                                  sh_ht + ulong(r) * ulong(sh_I), li, LG, sh_CPR, sh_G, sh_bf, sy);
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            shv[nr] = qw4_rA(sig * qw4_rA(sy[nr]));
         }
     } else if ((p.flags & QW4_DQ_DC_HAS_SHARED_BUF) != 0u) {
         const float sig = qw4_rA(qw4_sigmoid(qw4_bf2f(sh_gate[ulong(r) * p.gate_stride])));
         device const ushort* sb = reinterpret_cast<device const ushort*>(sh_buf_or_q);
-        if (ok0) {
-            shv[0] = qw4_rA(sig * qw4_bf2f(sb[ulong(r) * p.shared_stride + n0]));
-        }
-        if (NR > 1u && ok1) {
-            shv[1] = qw4_rA(sig * qw4_bf2f(sb[ulong(r) * p.shared_stride + n0 + 1u]));
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            if (n0 + nr < D) {
+                shv[nr] = qw4_rA(sig * qw4_bf2f(sb[ulong(r) * p.shared_stride + n0 + nr]));
+            }
         }
     }
 
@@ -851,7 +1063,7 @@ static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
     }
 }
 
-#define QW4_DQ_DC_KERNEL(SUF, BITS, SG, NR)                                                                         \
+#define QW4_DQ_DC_KERNEL_SH(SUF, BITS, SH_BITS, SG, NR)                                                             \
     kernel void qw4_dq_moe_down_combine_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                      \
                                               device const float* ht [[buffer(1)]],                                 \
                                               device const int* ids [[buffer(2)]],                                  \
@@ -867,11 +1079,16 @@ static inline void qw4_dq_dc_impl(device const Qw4DqExpertRef*         refs,
                                               uint2 tg [[threadgroup_position_in_grid]],                            \
                                               uint sg [[simdgroup_index_in_threadgroup]],                           \
                                               uint lane [[thread_index_in_simdgroup]]) {                            \
-        qw4_dq_dc_impl<BITS, SG, NR>(refs, ht, ids, wts, sh_buf_or_q, sh_s, sh_ht, sh_gate, out, hc_x, hc_inj, p,   \
-                                     tg, sg, lane);                                                                 \
+        qw4_dq_dc_impl<BITS, SH_BITS, SG, NR>(refs, ht, ids, wts, sh_buf_or_q, sh_s, sh_ht, sh_gate, out, hc_x,    \
+                                              hc_inj, p, tg, sg, lane);                                             \
     }
+
+#define QW4_DQ_DC_KERNEL(SUF, BITS, SG, NR) QW4_DQ_DC_KERNEL_SH(SUF, BITS, BITS, SG, NR)
 
 QW4_DQ_DC_KERNEL(i8, 8u, 4u, 2u)
 QW4_DQ_DC_KERNEL(i4, 4u, 4u, 2u)
 QW4_DQ_DC_KERNEL(r1_i8, 8u, 2u, 1u)
 QW4_DQ_DC_KERNEL(r1_i4, 4u, 2u, 1u)
+// Phase G mixed-bit down_combine (INT4 routed + INT8 shared-expert WHT-INT8 down fused at zero extra barriers).
+QW4_DQ_DC_KERNEL_SH(r1_i4_sh8, 4u, 8u, 2u, 1u)
+QW4_DQ_DC_KERNEL_SH(i4_sh8, 4u, 8u, 4u, 2u)
