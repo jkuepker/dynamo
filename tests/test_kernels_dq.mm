@@ -18,9 +18,10 @@
 //                FP64 oracle on the GPU's own int8 activations (exact int32 chunks) and vs the unquantized oracle.
 //   nax_tiles  : P6F BM=16 small-M tile (dyn_dq_gemm_nax_bm16_{i8,i4}) x G x ragged shapes x A modes x M = 1..17, 63..65
 //                vs the FP64 oracle; p6f_dq_nax_bm16 gating; route() under strict_rows_exact / the G0 waiver.
-//   gemv_r16   : Phase G — R = 1..16 rows-exact (R<=8 / R16 / unified u16 kernels), FP64 oracle, FP32 / residual epilogues,
-//                [2048->248320] at R = 16.  r16_opts: DYNAMO_NO_P6G_GEMV_R16, max_gemv_rows(), gemv() bounds, linear()
-//                strict chunking.  bench_r16: R16 NR=4 vs NR=2 + GEMV-2x8 vs GEMV-R16 vs NaxBm16 (ABBA x6).
+//   gemv_r16   : Phase G — R = 1..16 rows-exact (R<=8 / monomorphic r6..r16 kernels / tiered wave plan), FP64 oracle,
+//                FP32 / residual epilogues, [2048->248320] at R = 16.  r16_opts: DYNAMO_NO_P6G_GEMV_R16, max_gemv_rows(),
+//                gemv() row + buffer-extent bounds, linear() strict chunking.  bench_r16: 2x8 vs single pass vs auto plan
+//                + GEMV-2x8 vs GEMV-R16 vs NaxBm16 (ABBA x6).
 //   bench_bm16 : BM=16 vs 64x64 vs <=8-row GEMV at R = 5..16 (hot + cold, within-process ABBA x6, cycle 0 dropped).
 //   linear     : routed DqKernels::linear under default / DYNAMO_NO_P6C_DQ_NAX / _FUSED_WHT / _I2_NAX / A8 opt-in;
 //                route selection; rows <= 8 chunk parity with 1-row decode (0-bit) under every flag.
@@ -1830,7 +1831,8 @@ void test_bench_bm16() {
 }
 
 // =====================================================================================================================
-// Phase G: STRICT GEMV R = 1..16 (dyn_dq_gemv_{i8,i4,i2} R <= 8 | dyn_dq_gemv_r16_* R = 9..16 | dyn_dq_gemv_u16_*)
+// Phase G: STRICT GEMV R = 1..16 (dyn_dq_gemv_{i8,i4,i2} R <= 8 | monomorphic dyn_dq_gemv_r{6,8,10,12,16}_* + the tiered
+// wave plan for R = 9..16)
 // =====================================================================================================================
 #define CHECK_ST(expr, what)                                                \
     do {                                                                    \
@@ -1844,7 +1846,7 @@ void test_bench_bm16() {
 struct GemvOpt {
     uint32_t rows = 1, split_k = 0;
     bool     out_f32 = false, residual = false;
-    uint32_t variant = 0;  // DqGemvArgs::r16_variant: 0 auto | 1 R16 NR=4 | 2 R16 NR=2
+    uint32_t variant = 0;  // DqGemvArgs::r16_variant: 0 auto plan | 1 smallest-fit single pass | 6|8|10|12|16 forced RMAX
 };
 
 // One frame: gemv of `o.rows` rows from x row `xrow0` into y row `yrow0` (y elements: FP32 if out_f32 else BF16).
@@ -1875,7 +1877,7 @@ bool tail_untouched(const Buf& y, uint64_t row_bytes, uint32_t rows, uint32_t to
 }
 
 void test_gemv_r16() {
-    std::printf("\n-- gemv_r16: R = 1..16 rows-exact (R<=8 kernels / R16 NR=4 / R16 NR=2) + FP64 oracle --\n");
+    std::printf("\n-- gemv_r16: R = 1..16 rows-exact (R<=8 kernels / monomorphic r6..r16 / tiered wave plan) + FP64 oracle --\n");
     constexpr uint32_t RM = 16;
     struct Shape {
         uint32_t k, n;
@@ -1923,7 +1925,6 @@ void test_gemv_r16() {
                         }
                         tail_ok &= tail_untouched(yR, uint64_t(N) * 2, R, RM, 0xA5);
                     }
-                    // cand 1 (single pass; 10 / 12 / 16 force that RMAX) and cand 2 (outer-Z) == 1-row reference.
                     // Every monomorphic kernel (6 | 8 | 10 | 12 | 16 force that RMAX, R = 1..RMAX) and the smallest-fit
                     // single pass (1); the default auto path (waves for R > 8) is the R = 2..16 loop above.
                     for (uint32_t variant : {1u, 6u, 8u, 10u, 12u, 16u}) {
@@ -1955,7 +1956,7 @@ void test_gemv_r16() {
                 const Err ef = compare(ref, gather_rows(yf.as<float>(), RM, N, ns));
                 const Err eb = compare(ref, gather_rows_bf(y1.as<uint16_t>(), RM, N, ns));
                 report(rows_ok && uni_ok && tail_ok && ef.rel_l2 <= 1e-5 && eb.rel_l2 <= 2e-3 && eb.worst_ratio <= 1.0,
-                       "%s G=%-3u [%5u->%6u] split auto=%u sg=%u (+%zu forced): R=1..16 rows-exact %s, R16 cand1/cand2 %s, tail %s | "
+                       "%s G=%-3u [%5u->%6u] split auto=%u sg=%u (+%zu forced): R=1..16 rows-exact %s, monomorphic r6..r16 %s, tail %s | "
                        "FP32 rel_l2 %.1e | BF16 rel_l2 %.1e max_abs %.1e%s",
                        bits_name(bits), G, K, N, auto_s, dq_gemv_sg_split(N, K, bits, auto_s), splits.size() - 1,
                        rows_ok ? "0-bit" : bad_at.c_str(), uni_ok ? "0-bit" : bad_at.c_str(), tail_ok ? "ok" : "VIOLATED",
@@ -2094,6 +2095,48 @@ void test_r16_opts() {
         report(off_ok, "gemv() without p6g_gemv_r16: accepts rows 1..8, rejects 0, 9 and 16");
     }
 
+    // Negative bounds: undersized xt / y at R=12 must be rejected (no unsigned underflow in slice()).
+    {
+        const uint32_t K = 512, N = 256, R = 12;
+        HostW w = make_w(N, K, 4, 128, 0x16B2);
+        DevW d = upload(w);
+        Buf dxt = upload_vec(rand_vec(size_t(R) * K, 0x16B3, 2.0));
+        Buf y = make_buf(uint64_t(R) * N * 2), part = make_buf(uint64_t(8) * R * N * 4);
+        DqOpts o = saved;
+        o.p6g_gemv_r16 = true;
+        DK().set_opts(o);
+        auto try_sizes = [&](uint64_t xt_bytes, uint64_t y_bytes) -> bool {  // true <=> accepted
+            Status got = Status::Ok();
+            const Status fst = run_frame([&](MetalCommandStream& s) -> Status {
+                DqGemvArgs g0;  // valid dispatch so the frame is never empty
+                g0.w = d.w;
+                g0.xt = dxt.at(0, uint64_t(K) * 4);
+                g0.y = y.at(0, uint64_t(N) * 2);
+                g0.part = part.view();
+                g0.rows = 1;
+                const Status st0 = DK().gemv(s, g0);
+                if (!st0.ok()) return st0;
+                DqGemvArgs g;
+                g.w = d.w;
+                g.xt = dxt.at(0, xt_bytes);
+                g.y = y.at(0, y_bytes);
+                g.part = part.view();
+                g.rows = R;
+                got = DK().gemv(s, g);
+                return Status::Ok();
+            });
+            if (!fst.ok()) std::printf("  [INFO] try_sizes frame error: %s\n", fst.message.c_str());
+            return got.ok();
+        };
+        const uint64_t xt_full = uint64_t(R) * K * 4, y_full = uint64_t(R) * N * 2;
+        const bool full_ok = try_sizes(xt_full, y_full);
+        const bool xt_bad = !try_sizes(xt_full - 4, y_full);
+        const bool y_bad = !try_sizes(xt_full, y_full - 2);
+        DK().set_opts(saved);
+        report(full_ok && xt_bad && y_bad, "gemv() R=12 extents: exact accepted %d, undersized xt rejected %d, undersized y rejected %d",
+               int(full_ok), int(xt_bad), int(y_bad));
+    }
+
     // linear() StrictGemv fallback (nax = false): rows == 1-row decode (0-bit) for M > 8, p6g on (single <=16 pass) / off (2 x <=8).
     {
         const uint32_t K = 2048, N = 1024, Mmax = 25;
@@ -2167,8 +2210,8 @@ void test_r16_opts() {
     DK().set_opts(saved);
 }
 
-// Within-process paired ABBA (6 cycles, cycle 0 dropped): dual R<=8 / R16 kernels vs unified u16, then GEMV-2x8 vs
-// GEMV-R16 vs NAX BM=16 over the Qwen4 shape grid. Informational (never fails on speed).
+// Within-process paired ABBA (6 cycles, cycle 0 dropped): R<=8 with the flag off/on, 2x8 vs single-pass vs tiered auto
+// plan for R = 9..16, then GEMV-2x8 vs GEMV-R16 vs NAX BM=16 over the Qwen4 shape grid. Informational (never fails on speed).
 void test_bench_r16() {
     std::printf("\n-- bench_r16: R<=8 p6g off/on; R16 single-pass vs tiered auto plan; GEMV-2x8 vs GEMV-R16 vs NaxBm16 (ABBA x6, "
                 "cycle 0 dropped; log macmon alongside) --\n");
@@ -2246,7 +2289,7 @@ void test_bench_r16() {
         return Status::Ok();
     };
 
-    // ---- Part 1: dual specialization vs unified RMAX=16 ladder ----
+    // ---- Part 1: R <= 8 flag off/on; R = 9..16 2x8 vs single pass vs auto plan ----
     struct Shape {
         uint32_t k, n;
     };
@@ -2282,7 +2325,7 @@ void test_bench_r16() {
                     std::printf("  [BENCH] r16 i%u [%u->%u] R=%2u %s: p6g off %.2f us | p6g on %.2f us => on/off %.3fx\n",
                                 bits, K, N, R, cold ? "cold" : "hot ", r.med[0], r.med[1], r.med[1] / r.med[0]);
                 }
-                // (b) R = 9..16: 2x8 vs cand 1 (single pass, monomorphic RMAX 10 / 12 / 16) vs cand 2 (outer-Z slices).
+                // (b) R = 9..16: 2x8 vs single pass (smallest monomorphic RMAX) vs the tiered auto plan.
                 for (uint32_t R : {9u, 12u, 16u}) {
                     // variants: 0 = 2x8 (two separate <= 8-row gemv calls), 1 = single pass (smallest monomorphic RMAX),
                     // 2 = production auto plan (tiered waves, one shared part / reduce when split_k > 1).

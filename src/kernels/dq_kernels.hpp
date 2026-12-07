@@ -208,15 +208,9 @@ constexpr DqGemvPlan dq_gemv_plan([[maybe_unused]] uint32_t bits, uint32_t rows,
     }
     return p;
 }
-constexpr uint32_t dq_gemv_r16_rows_per_tg(uint32_t k, uint32_t bits, uint32_t split_k, uint32_t sg_split,
-                                           uint32_t nr) noexcept {
-    const uint32_t s = split_k == 0 ? 1 : split_k;
-    const uint32_t q = sg_split == 0 ? 1 : sg_split;
-    return (kDqGemvSimdgroups / q) * (32 / dq_gemv_lanes_per_row(dq_gemv_chunks_per_row(k, bits) / s / q)) * nr;
-}
-// Threadgroup memory: only the Q > 1 combine (Q x rows_per_tg x BR FP32).
-constexpr uint32_t dq_gemv_r16_tg_bytes(uint32_t rows_per_tg, uint32_t sg_split, uint32_t br) noexcept {
-    return sg_split > 1 ? sg_split * rows_per_tg * br * 4 : 16;
+// Threadgroup memory of the monomorphic kernels: only the Q > 1 combine (Q x rows_per_tg x rmax FP32).
+constexpr uint32_t dq_gemv_r16_tg_bytes(uint32_t rows_per_tg, uint32_t sg_split, uint32_t rmax) noexcept {
+    return sg_split > 1 ? sg_split * rows_per_tg * rmax * 4 : 16;
 }
 // STRICT GEMV K-splits, fixed per (N, K, bits) — NEVER a function of R (rows-exact contract):
 //   dq_gemv_sg_split(n, k, bits, S): Q in {1, 2, 4} simdgroups of one threadgroup split each row's K slice (combined
@@ -402,7 +396,7 @@ public:
 private:
     Status dispatch(MetalCommandStream& s, DqKernel k, uint32_t gx, uint32_t gy, uint32_t threads,
                     const BufferView* bufs, uint32_t nbufs, const void* params, uint32_t param_bytes,
-                    uint32_t tg_mem = 0, uint32_t gz = 1);
+                    uint32_t tg_mem = 0);
 
     MetalDevice*                              dev_ = nullptr;
     DqOpts                                    opts_{};

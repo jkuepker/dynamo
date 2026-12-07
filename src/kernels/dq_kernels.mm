@@ -251,15 +251,15 @@ bool DqKernels::has_kernel(DqKernel k) {
 
 Status DqKernels::dispatch(MetalCommandStream& s, DqKernel k, uint32_t gx, uint32_t gy, uint32_t threads,
                            const BufferView* bufs, uint32_t nbufs, const void* params, uint32_t param_bytes,
-                           uint32_t tg_mem, uint32_t gz) {
+                           uint32_t tg_mem) {
     MetalPipeline p;
     const Status st = pipeline(k, &p);
     if (!st.ok()) return st;
     for (uint32_t i = 0; i < nbufs; ++i) {
         if (!bufs[i].valid()) return bad(std::string(kNames[size_t(k)]) + ": buffer " + std::to_string(i) + " invalid");
     }
-    if (gx == 0 || gy == 0 || gz == 0) return Status::Ok();
-    s.dispatch_threadgroups(p, gx, gy, gz, threads, 1, 1, bufs, nbufs, params, param_bytes, tg_mem);
+    if (gx == 0 || gy == 0) return Status::Ok();
+    s.dispatch_threadgroups(p, gx, gy, 1, threads, 1, 1, bufs, nbufs, params, param_bytes, tg_mem);
     return Status::Ok();
 }
 
@@ -312,6 +312,25 @@ Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
     if (S > 1 && (!a.part.valid() || a.part.size < uint64_t(S) * a.rows * a.w.n * 4)) {
         return bad("gemv: split_k > 1 needs part [split_k, rows, n] FP32");
     }
+    // Buffer extents (strided last row: (rows - 1) strides + the row width). Checked once for the whole dispatch, so every
+    // per-wave slice below stays inside its buffer (no unsigned wrap in `size - offset`).
+    {
+        const uint64_t xrow = uint64_t(p.x_stride) * 4, yesz = a.out_f32 ? 4 : 2, yrow = uint64_t(p.y_stride) * yesz;
+        if (!a.xt.valid() || a.xt.size < uint64_t(a.rows - 1) * xrow + uint64_t(a.w.k) * 4) {
+            return bad("gemv: xt buffer too small");
+        }
+        if (!a.y.valid() || a.y.size < uint64_t(a.rows - 1) * yrow + uint64_t(a.w.n) * yesz) {
+            return bad("gemv: y buffer too small");
+        }
+        if (a.hc_fuse) {
+            if (a.hc_x.size < (uint64_t(a.rows - 1) * p.hc_row_stride + uint64_t(p.hc_count) * a.w.n) * 2) {
+                return bad("gemv: hc_x buffer too small");
+            }
+            if (a.hc_inj.size < (uint64_t(a.rows - 1) * p.inj_stride + p.hc_count) * 2) {
+                return bad("gemv: hc_inj buffer too small");
+            }
+        }
+    }
     const BufferView hc_x = a.hc_fuse ? a.hc_x : a.y;
     const BufferView hc_inj = a.hc_fuse ? a.hc_inj : a.y;
     const BufferView b[7] = {a.w.q, a.w.scales, a.xt, a.y, pick(a.part, a.y), hc_x, hc_inj};
@@ -346,6 +365,7 @@ Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
             const DqGemvWave& wv = plan.wave[wi];
             DqGemvParams pw = p;
             pw.R = wv.rows;
+            // Offsets are < the buffer size: r_off + wv.rows <= rows and the extents were validated above.
             BufferView bw[7] = {b[0], b[1], a.xt.slice(uint64_t(r_off) * xrow, a.xt.size - uint64_t(r_off) * xrow),
                                 b[3], b[4], b[5], b[6]};
             if (S > 1) {
