@@ -1,0 +1,284 @@
+"""PyTorch WHT-INT4 QAT model for Qwen4 NAX-Draft-16 matching `model.py` and Metal 4 shaders 1-to-1."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tools.train.nax_draft16.model import NaxDraft16Spec
+from tools.train.nax_draft16.qat import make_wht_int4_qat_linear
+
+DEFAULT_SIGN_SEED_BASE = 0x5157344E44313600
+
+
+def _group_rms_torch(x: torch.Tensor, n_chunks: int, chunk_dim: int, eps: float) -> torch.Tensor:
+    orig_shape = x.shape
+    xg = x.reshape(*orig_shape[:-1], n_chunks, chunk_dim).float()
+    inv = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xg * inv).to(torch.bfloat16).reshape(orig_shape)
+
+
+def _rmsnorm_torch(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    xn = (xf * inv).to(torch.bfloat16).float()
+    wf = w.to(torch.bfloat16).float()
+    return (xn * wf).to(torch.bfloat16)
+
+
+def _qk_rope_torch(
+    q_bf: torch.Tensor,
+    k_bf: torch.Tensor,
+    qn_w: torch.Tensor,
+    kn_w: torch.Tensor,
+    inv_freq: torch.Tensor,
+    pos: torch.Tensor,
+    heads: int,
+    kv_heads: int,
+    hd: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T, _ = q_bf.shape
+    half = hd // 2
+    angles = pos.float()[:, None] * inv_freq[None, :]  # [T, half]
+    cs = torch.cos(angles)[None, None, :, :]
+    sn = torch.sin(angles)[None, None, :, :]
+
+    def _apply(inp: torch.Tensor, n_h: int, w: torch.Tensor) -> torch.Tensor:
+        x = inp.reshape(B, T, n_h, hd).permute(0, 2, 1, 3)  # [B, H, T, hd]
+        xn = _rmsnorm_torch(x, w, eps).float()
+        x0 = xn[..., :half]
+        x1 = xn[..., half:]
+        r0 = x0 * cs - x1 * sn
+        r1 = x1 * cs + x0 * sn
+        return torch.cat((r0, r1), dim=-1).to(torch.bfloat16)  # [B, H, T, hd]
+
+    return _apply(q_bf, heads, qn_w), _apply(k_bf, kv_heads, kn_w)
+
+
+class _DrafterLayer(nn.Module):
+    def __init__(
+        self,
+        spec: NaxDraft16Spec,
+        qkv_seed: int,
+        o_seed: int,
+        gu_seed: int,
+        down_seed: int,
+    ) -> None:
+        super().__init__()
+        H, I = spec.hidden, spec.inter
+        qd = spec.heads * spec.head_dim
+        kvd = spec.kv_heads * spec.head_dim
+        self.heads = spec.heads
+        self.kv_heads = spec.kv_heads
+        self.head_dim = spec.head_dim
+        self.sliding_window = spec.sliding_window
+        self.rms_eps = spec.rms_eps
+
+        self.input_layernorm_weight = nn.Parameter(torch.ones(H, dtype=torch.float32))
+        self.q_proj = make_wht_int4_qat_linear(H, qd, sign_seed=qkv_seed)
+        self.k_proj = make_wht_int4_qat_linear(H, kvd, sign_seed=qkv_seed)
+        self.v_proj = make_wht_int4_qat_linear(H, kvd, sign_seed=qkv_seed)
+        self.o_proj = make_wht_int4_qat_linear(qd, H, sign_seed=o_seed)
+        self.q_norm_weight = nn.Parameter(torch.ones(spec.head_dim, dtype=torch.float32))
+        self.k_norm_weight = nn.Parameter(torch.ones(spec.head_dim, dtype=torch.float32))
+        self.post_attention_layernorm_weight = nn.Parameter(torch.ones(H, dtype=torch.float32))
+        self.gate_proj = make_wht_int4_qat_linear(H, I, sign_seed=gu_seed)
+        self.up_proj = make_wht_int4_qat_linear(H, I, sign_seed=gu_seed)
+        self.down_proj = make_wht_int4_qat_linear(I, H, sign_seed=down_seed)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        inv_freq: torch.Tensor,
+        pos_offset: int,
+        *,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        qat_enabled: bool = True,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        B, T, _ = h.shape
+        device = h.device
+        xn = _rmsnorm_torch(h, self.input_layernorm_weight, self.rms_eps)
+        ql = self.q_proj(xn, qat_enabled=qat_enabled)
+        kl = self.k_proj(xn, qat_enabled=qat_enabled)
+        vl = self.v_proj(xn, qat_enabled=qat_enabled)
+
+        pos = torch.arange(pos_offset, pos_offset + T, device=device, dtype=torch.long)
+        qr, kr = _qk_rope_torch(
+            ql,
+            kl,
+            self.q_norm_weight,
+            self.k_norm_weight,
+            inv_freq,
+            pos,
+            self.heads,
+            self.kv_heads,
+            self.head_dim,
+            self.rms_eps,
+        )
+        v_h = vl.reshape(B, T, self.kv_heads, self.head_dim).permute(0, 2, 1, 3)
+
+        if past_kv is not None and past_kv[0].shape[2] > 0:
+            k_all = torch.cat((past_kv[0], kr), dim=2)
+            v_all = torch.cat((past_kv[1], v_h), dim=2)
+            ctx_len = past_kv[0].shape[2]
+        else:
+            k_all, v_all = kr, v_h
+            ctx_len = 0
+
+        # Keep KV cache only when running the context ingest phase (matches nax_draft16_forward_np)
+        present_kv = (kr, v_h) if past_kv is None else (k_all, v_all)
+
+        g_ratio = self.heads // self.kv_heads
+        if g_ratio > 1:
+            k_exp = k_all.repeat_interleave(g_ratio, dim=1)
+            v_exp = v_all.repeat_interleave(g_ratio, dim=1)
+        else:
+            k_exp, v_exp = k_all, v_all
+
+        scale = 1.0 / math.sqrt(float(self.head_dim))
+        scores = torch.matmul(qr.float(), k_exp.float().transpose(-2, -1)) * scale  # [B, H, T, K_tot]
+
+        total_k = k_all.shape[2]
+        q_pos = torch.arange(pos_offset, pos_offset + T, device=device, dtype=torch.long)[:, None]
+        k_pos = torch.arange(0, total_k, device=device, dtype=torch.long)[None, :] + (pos_offset - ctx_len)
+        causal = k_pos <= q_pos
+        if self.sliding_window > 0:
+            # In block mode match nax_draft16_forward_np (`max_pos = pos0 + T - 1`), in ingest match `pos0 + r`
+            win_ref = (pos_offset + T - 1) if past_kv is not None else q_pos
+            causal = causal & (k_pos >= (win_ref + 1 - self.sliding_window))
+        scores = scores.masked_fill(~causal[None, None, :, :], float("-inf"))
+        w_soft = torch.softmax(scores, dim=-1)
+        ao = torch.matmul(w_soft, v_exp.float()).permute(0, 2, 1, 3).reshape(B, T, self.heads * self.head_dim)
+        attn_bf = ao.to(torch.bfloat16)
+
+        o_res = self.o_proj(attn_bf, qat_enabled=qat_enabled)
+        h = (h.float() + o_res.float()).to(torch.bfloat16)
+
+        pn = _rmsnorm_torch(h, self.post_attention_layernorm_weight, self.rms_eps)
+        g_bf = self.gate_proj(pn, qat_enabled=qat_enabled).float()
+        u_bf = self.up_proj(pn, qat_enabled=qat_enabled).float()
+        sg = (g_bf * torch.sigmoid(g_bf)).to(torch.bfloat16).float()
+        sw = (sg * u_bf).to(torch.bfloat16)
+        dn = self.down_proj(sw, qat_enabled=qat_enabled)
+        h = (h.float() + dn.float()).to(torch.bfloat16)
+        return h, present_kv
+
+
+class NaxDraft16TorchModel(nn.Module):
+    """Differentiable WHT-INT4 QAT model paired with `NaxDraft16Spec` and `pack_nax_draft16_bundle`."""
+
+    def __init__(self, spec: NaxDraft16Spec, *, sign_seed_base: int = DEFAULT_SIGN_SEED_BASE) -> None:
+        super().__init__()
+        self.spec = spec
+        self.sign_seed_base = sign_seed_base
+
+        def _seed(idx: int) -> int:
+            return (sign_seed_base + idx * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+
+        seed_i = 1
+        self.fc = make_wht_int4_qat_linear(spec.fusion_in, spec.hidden, sign_seed=_seed(seed_i))
+        seed_i += 1
+        self.hidden_norm_weight = nn.Parameter(torch.ones(spec.hidden, dtype=torch.float32))
+
+        layers: list[_DrafterLayer] = []
+        for _ in range(spec.layers):
+            qkv_seed = _seed(seed_i)
+            seed_i += 1
+            o_seed = _seed(seed_i)
+            seed_i += 1
+            gu_seed = _seed(seed_i)
+            seed_i += 1
+            down_seed = _seed(seed_i)
+            seed_i += 1
+            layers.append(_DrafterLayer(spec, qkv_seed, o_seed, gu_seed, down_seed))
+        self.layers = nn.ModuleList(layers)
+
+        self.norm_weight = nn.Parameter(torch.ones(spec.hidden, dtype=torch.float32))
+        self.shortlist_head = make_wht_int4_qat_linear(spec.hidden, spec.shortlist_size, sign_seed=_seed(seed_i))
+
+        half = spec.head_dim // 2
+        inv_freq = (spec.rope_theta ** (-2.0 * np.arange(half, dtype=np.float32) / float(spec.head_dim))).astype(
+            np.float32
+        )
+        self.register_buffer("inv_freq", torch.from_numpy(inv_freq))
+
+    def _named_q4_modules(self) -> list[tuple[str, Any]]:
+        out: list[tuple[str, Any]] = [("fc.weight", self.fc)]
+        for l_idx, layer in enumerate(self.layers):
+            p = f"layers.{l_idx}."
+            out.extend(
+                [
+                    (p + "self_attn.q_proj.weight", layer.q_proj),
+                    (p + "self_attn.k_proj.weight", layer.k_proj),
+                    (p + "self_attn.v_proj.weight", layer.v_proj),
+                    (p + "self_attn.o_proj.weight", layer.o_proj),
+                    (p + "mlp.gate_proj.weight", layer.gate_proj),
+                    (p + "mlp.up_proj.weight", layer.up_proj),
+                    (p + "mlp.down_proj.weight", layer.down_proj),
+                ]
+            )
+        out.append(("shortlist_head.weight", self.shortlist_head))
+        return out
+
+    @torch.no_grad()
+    def init_qat_scales(self) -> None:
+        """Initialize LSQ scale parameters to `max(|fwht128(w * signs) / 128|) / 7` before enabling QAT."""
+        for _, mod in self._named_q4_modules():
+            w_rot = mod._fwht128_torch(mod.weight.float() * mod.signs) / 128.0
+            s = w_rot.reshape(w_rot.shape[0], -1, 128).abs().amax(dim=-1, keepdim=True) / 7.0
+            mod.scale.copy_(s.clamp(min=1e-4))
+
+    def forward(
+        self,
+        taps_ctx: torch.Tensor | None,
+        x0_block: torch.Tensor,
+        *,
+        qat_enabled: bool = True,
+    ) -> torch.Tensor:
+        """Forward pass: optional context tap ingest `[B, L_ctx, fusion_in]` + block `[B, blk, H]` -> `[B, blk, V_s]`."""
+        past_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
+        L_ctx = 0
+        if taps_ctx is not None and taps_ctx.shape[1] > 0:
+            L_ctx = taps_ctx.shape[1]
+            f_hat = _group_rms_torch(taps_ctx, self.spec.fusion_chunks, self.spec.target_hidden, self.spec.rms_eps)
+            h_ctx = self.fc(f_hat, qat_enabled=qat_enabled)
+            h_ctx = _rmsnorm_torch(h_ctx, self.hidden_norm_weight, self.spec.rms_eps)
+            for layer in self.layers:
+                h_ctx, kv = layer(h_ctx, self.inv_freq, 0, past_kv=None, qat_enabled=qat_enabled)
+                past_kvs.append(kv)
+
+        h = x0_block.to(torch.bfloat16)
+        for idx, layer in enumerate(self.layers):
+            past = past_kvs[idx] if past_kvs else (
+                torch.zeros((h.shape[0], self.spec.kv_heads, 0, self.spec.head_dim), dtype=torch.bfloat16, device=h.device),
+                torch.zeros((h.shape[0], self.spec.kv_heads, 0, self.spec.head_dim), dtype=torch.bfloat16, device=h.device),
+            )
+            h, _ = layer(h, self.inv_freq, L_ctx, past_kv=past, qat_enabled=qat_enabled)
+
+        hn = _rmsnorm_torch(h, self.norm_weight, self.spec.rms_eps)
+        return self.shortlist_head(hn, qat_enabled=qat_enabled).float()
+
+    @torch.no_grad()
+    def export_for_pack(self) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Return `(raw_weights_f32, learned_scales_f32)` compatible with `pack_nax_draft16_bundle`."""
+        raw: dict[str, np.ndarray] = {}
+        scales: dict[str, np.ndarray] = {}
+        for name, mod in self._named_q4_modules():
+            raw[name] = mod.weight.detach().cpu().float().numpy()
+            scales[name] = mod.scale.detach().cpu().float().squeeze(-1).numpy()
+
+        raw["hidden_norm.weight"] = self.hidden_norm_weight.detach().cpu().float().numpy()
+        for l_idx, layer in enumerate(self.layers):
+            p = f"layers.{l_idx}."
+            raw[p + "input_layernorm.weight"] = layer.input_layernorm_weight.detach().cpu().float().numpy()
+            raw[p + "self_attn.q_norm.weight"] = layer.q_norm_weight.detach().cpu().float().numpy()
+            raw[p + "self_attn.k_norm.weight"] = layer.k_norm_weight.detach().cpu().float().numpy()
+            raw[p + "post_attention_layernorm.weight"] = layer.post_attention_layernorm_weight.detach().cpu().float().numpy()
+        raw["norm.weight"] = self.norm_weight.detach().cpu().float().numpy()
+        return raw, scales

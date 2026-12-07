@@ -1718,7 +1718,8 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
 }
 
 void probe_35b_dynamoq(const std::filesystem::path& repo_root, const std::string& model_path,
-                       const std::string& tok_dir, const std::string& draft_path) {
+                       const std::string& tok_dir, const std::string& draft_path,
+                       const std::string& prompt_file, uint32_t prefix_len, bool assert_accept) {
     auto open_cfg = [&](SpecMode sm, const std::string& dp) {
         EngineConfig c;
         c.model_path = model_path;
@@ -1741,8 +1742,21 @@ void probe_35b_dynamoq(const std::filesystem::path& repo_root, const std::string
         return Qwen4Engine::create(cfg, info, out);
     };
 
-    std::vector<int32_t> prompt(40);
-    for (uint32_t i = 0; i < 40u; ++i) prompt[i] = static_cast<int32_t>(100u + (i * 97u) % 5000u);
+    std::vector<int32_t> prompt;
+    if (!prompt_file.empty()) {
+        std::ifstream pf(prompt_file, std::ios::binary | std::ios::ate);
+        CHECK(pf.good());
+        const auto sz = pf.tellg();
+        pf.seekg(0);
+        const size_t n = static_cast<size_t>(sz) / 4u;
+        prompt.resize(n);
+        pf.read(reinterpret_cast<char*>(prompt.data()), std::streamsize(n * 4u));
+        if (prefix_len > 0 && prefix_len < prompt.size()) prompt.resize(prefix_len);
+    } else {
+        prompt.resize(40);
+        for (uint32_t i = 0; i < 40u; ++i) prompt[i] = static_cast<int32_t>(100u + (i * 97u) % 5000u);
+    }
+    CHECK(!prompt.empty());
 
     DebugForwardResult r_off{};
     {
@@ -1769,13 +1783,57 @@ void probe_35b_dynamoq(const std::filesystem::path& repo_root, const std::string
         CHECK(r_nd16.gen_tokens == r_off.gen_tokens);
         const auto pc = eng->debug_p6_counters();
         CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
-        std::printf("[35b-probe] Qwen4-35B DynamoQ + NAX-Draft-16 (branched R<=16): steps=%llu drafted=%llu accepted=%llu parity=%s (%.1f ms)\n",
+        if (assert_accept) CHECK(pc.dflash2_accepted > 0);
+        std::printf("[35b-probe] Qwen4 DynamoQ + NAX-Draft-16 (branched R<=16): steps=%llu drafted=%llu accepted=%llu parity=%s (%.1f ms)\n",
                     (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted,
                     (unsigned long long)pc.dflash2_accepted,
                     (r_nd16.gen_tokens == r_off.gen_tokens ? "0-bit PASS" : "FAIL"), ms);
     }
     ::unsetenv("DYNAMO_P6D_BRANCH_THRESH");
     ::unsetenv("DYNAMO_NO_P6B_SUFFIX");
+}
+
+void dump_greedy_trajectory(const std::filesystem::path& repo_root, const std::string& model_path,
+                            const std::string& tok_dir, const std::string& prompt_file, uint32_t gen_len,
+                            const std::string& traj_out) {
+    EngineConfig c;
+    c.model_path = model_path;
+    c.tokenizer_dir = tok_dir;
+    c.spec.mode = SpecMode::Off;
+    c.max_model_len = 512;
+    c.max_num_seqs = 1;
+    c.prefill_chunk = 64;
+    c.enable_prefix_cache = false;
+    c.wire_weights_on_start = true;
+    if (const char* md = std::getenv("DYNAMO_METALLIB_DIR")) c.metallib_dir = md;
+    else c.metallib_dir = (repo_root / "build" / "metallib").string();
+
+    BundleInfo info;
+    CHECK_OK(peek_bundle_info(c.model_path, &info));
+    std::unique_ptr<Qwen4Engine> eng;
+    CHECK_OK(Qwen4Engine::create(c, info, &eng));
+
+    std::ifstream pf(prompt_file, std::ios::binary | std::ios::ate);
+    CHECK(pf.good());
+    const size_t n = static_cast<size_t>(pf.tellg()) / 4u;
+    pf.seekg(0);
+    std::vector<int32_t> prompt(n);
+    pf.read(reinterpret_cast<char*>(prompt.data()), std::streamsize(n * 4u));
+
+    DebugForwardOptions o;
+    o.greedy_tokens = gen_len;
+    o.spec = false;
+    DebugForwardResult res{};
+    CHECK_OK(eng->debug_forward(prompt, o, &res));
+    CHECK(res.gen_tokens.size() >= gen_len);
+
+    std::vector<int32_t> traj = prompt;
+    traj.insert(traj.end(), res.gen_tokens.begin(), res.gen_tokens.begin() + gen_len);
+    std::ofstream of(traj_out, std::ios::binary | std::ios::trunc);
+    of.write(reinterpret_cast<const char*>(traj.data()), std::streamsize(traj.size() * 4u));
+    CHECK(of.good());
+    std::printf("[dump-greedy] wrote %zu trajectory tokens (%zu prompt + %u generated) to %s\n", traj.size(),
+                prompt.size(), gen_len, traj_out.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1817,12 +1875,22 @@ void bench_nd16_35b(Gpu& g) {
 } // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    std::string probe_model, probe_tok, probe_draft;
+    bool do_bench = false, assert_accept = false;
+    uint32_t prefix_len = 0u, dump_gen = 0u;
+    std::string probe_model, probe_tok, probe_draft, prompt_file, dump_model, dump_tok, dump_pf, dump_out;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench") do_bench = true;
-        else if (a == "--probe-35b" && i + 3 < argc) {
+        else if (a == "--assert-accept") assert_accept = true;
+        else if (a == "--prompt-file" && i + 1 < argc) prompt_file = argv[++i];
+        else if (a == "--prefix-len" && i + 1 < argc) prefix_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--dump-greedy" && i + 5 < argc) {
+            dump_model = argv[++i];
+            dump_tok = argv[++i];
+            dump_pf = argv[++i];
+            dump_gen = static_cast<uint32_t>(std::stoul(argv[++i]));
+            dump_out = argv[++i];
+        } else if (a == "--probe-35b" && i + 3 < argc) {
             probe_model = argv[++i];
             probe_tok = argv[++i];
             probe_draft = argv[++i];
@@ -1830,8 +1898,12 @@ int main(int argc, char** argv) {
     }
 
     const std::filesystem::path repo_root = find_repo_root();
+    if (!dump_model.empty()) {
+        dump_greedy_trajectory(repo_root, dump_model, dump_tok, dump_pf, dump_gen, dump_out);
+        return g_fail == 0 ? 0 : 1;
+    }
     if (!probe_model.empty()) {
-        probe_35b_dynamoq(repo_root, probe_model, probe_tok, probe_draft);
+        probe_35b_dynamoq(repo_root, probe_model, probe_tok, probe_draft, prompt_file, prefix_len, assert_accept);
         std::printf("test_qwen4_nax_draft16 --probe-35b: %d checks, %d failed\n", g_checks, g_fail);
         return g_fail == 0 ? 0 : 1;
     }

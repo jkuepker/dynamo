@@ -59,6 +59,7 @@ def pack_nax_draft16_bundle(
     sign_seed_base: int = 0x5157344E44313600,
     scale_dtype: str = "f16",
     rotate: bool = True,
+    scales_override: Mapping[str, np.ndarray] | None = None,
 ) -> tuple[df.DynamoHeader, dict[str, dict[str, object]]]:
     """Quantize linear layers to WHT-INT4-g128 and write a `.dynamo` v2 NAX-Draft-16 drafter bundle.
 
@@ -90,8 +91,9 @@ def pack_nax_draft16_bundle(
         if w.shape != expected_shape:
             raise ValueError(f"{name}: expected {expected_shape}, got {w.shape}")
         seed = (sign_seed_base + idx_seed * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        s_ov = scales_override.get(name) if scales_override is not None else None
         q_bytes, s_bytes, meta, w_dequant = quantize_wht_int4_g128(
-            w, sign_seed=seed, sign_mode=2, scale_dtype=scale_dtype, rotate=rotate
+            w, sign_seed=seed, sign_mode=2, scale_dtype=scale_dtype, rotate=rotate, scale_override=s_ov
         )
         tensors.append(
             df.TensorInput(

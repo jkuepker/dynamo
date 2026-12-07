@@ -61,6 +61,7 @@ def quantize_wht_int4_g128(
     sign_mode: int = 2,
     scale_dtype: str = "f16",
     rotate: bool = True,
+    scale_override: np.ndarray | None = None,
 ) -> tuple[bytes, bytes, bytes, np.ndarray]:
     """Quantize [N, K] weights to DynamoQ WHT-INT4 (group size 128, LSB-first, `[-8, 7]`).
 
@@ -85,8 +86,16 @@ def quantize_wht_int4_g128(
     w_rot = fwht128_np(w_signed) / 128.0 if rotate else w_signed
     groups = k // 128
     wg = w_rot.reshape(n, groups, 128)
-    maxabs = np.max(np.abs(wg), axis=-1)
-    s_raw = np.maximum(maxabs / 7.0, 1e-8).astype(np.float32)
+    if scale_override is not None:
+        s_ov = np.asarray(scale_override, dtype=np.float32)
+        if s_ov.shape != (n, groups):
+            raise ValueError(f"scale_override shape {s_ov.shape} != expected {(n, groups)}")
+        s_min = 1e-4 if scale_dtype == "f16" else 1e-8
+        s_raw = np.maximum(s_ov, s_min).astype(np.float32)
+    else:
+        maxabs = np.max(np.abs(wg), axis=-1)
+        s_min = 1e-4 if scale_dtype == "f16" else 1e-8
+        s_raw = np.maximum(maxabs / 7.0, s_min).astype(np.float32)
 
     if scale_dtype == "f16":
         s_q = s_raw.astype(np.float16).astype(np.float32)
@@ -129,7 +138,7 @@ class _TorchQatFactory:
                 super().__init__()
                 if k_in % 128 != 0:
                     raise ValueError(f"in_features={k_in} must be divisible by 128")
-                self.weight = nn.Parameter(torch.empty(n_out, k_in, dtype=torch.bfloat16))
+                self.weight = nn.Parameter(torch.empty(n_out, k_in, dtype=torch.float32))
                 nn.init.normal_(self.weight, std=0.02)
                 self.register_buffer("signs", torch.from_numpy(df.splitmix64_signs(seed, k_in).astype(np.float32)))
                 self.scale = nn.Parameter(torch.ones(n_out, k_in // 128, 1, dtype=torch.float32) * 0.01)
@@ -146,13 +155,15 @@ class _TorchQatFactory:
                 return v.reshape(x.shape)
 
             def forward(self, x: Any, *, qat_enabled: bool = True) -> Any:
-                w_f = self.weight.float()
                 if not qat_enabled:
-                    return torch.nn.functional.linear(x.to(torch.bfloat16), w_f.to(torch.bfloat16))
+                    w_bf = self.weight.to(torch.bfloat16)
+                    w_eff = self.weight + (w_bf.float() - self.weight).detach()
+                    return torch.nn.functional.linear(x.to(torch.bfloat16).float(), w_eff).to(torch.bfloat16)
+                w_f = self.weight
                 w_rot = self._fwht128_torch(w_f * self.signs) / 128.0
                 x_rot = self._fwht128_torch(x.to(torch.bfloat16).float() * self.signs).to(torch.bfloat16).float()
                 g = w_rot.reshape(w_rot.shape[0], -1, 128)
-                s_fp16 = self.scale.clamp(min=1e-6).to(torch.float16).float()
+                s_fp16 = self.scale.clamp(min=1e-4).to(torch.float16).float()
                 s_eff = self.scale + (s_fp16 - self.scale).detach()
                 q_real = g / s_eff
                 q_int = torch.clamp(torch.round(q_real), -8.0, 7.0)

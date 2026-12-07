@@ -167,3 +167,164 @@ def test_torch_qat_linear_forward_and_grad() -> None:
         assert y.dtype == torch.bfloat16
         y.float().sum().backward()
         assert mod.weight.grad is not None and mod.scale.grad is not None
+
+
+def test_torch_model_qat_matches_numpy_reference(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
+
+    spec = _tiny_spec()
+    torch.manual_seed(7)
+    model = NaxDraft16TorchModel(spec)
+    model.init_qat_scales()
+
+    rng = np.random.default_rng(13)
+    taps_np = rne_bf16_np(rng.standard_normal((4, spec.fusion_in)).astype(np.float32) * 0.1)
+    x0_np = rne_bf16_np(rng.standard_normal((spec.block_size, spec.hidden)).astype(np.float32) * 0.1)
+
+    with torch.no_grad():
+        logits_torch = (
+            model(
+                torch.from_numpy(taps_np)[None, :, :],
+                torch.from_numpy(x0_np)[None, :, :],
+                qat_enabled=True,
+            )[0]
+            .cpu()
+            .numpy()
+        )
+
+    raw, scales = model.export_for_pack()
+    lut = np.arange(spec.shortlist_size, dtype=np.uint32)
+    _, q_ref = pack_nax_draft16_bundle(tmp_path / "nd16_qat_ref.dynamo", spec, raw, lut, scales_override=scales)
+
+    ref_weights = {**raw, **q_ref}
+    logits_np, _, kv_len = nax_draft16_forward_np(spec, ref_weights, taps_ingest_bf=taps_np, x0_block_bf=x0_np)
+    assert kv_len == 4
+    rel_l2 = float(np.linalg.norm(logits_torch - logits_np) / max(np.linalg.norm(logits_np), 1e-8))
+    assert rel_l2 < 1e-2
+
+
+def test_train_from_taps_overfits_and_packs(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    import json
+    from tools.train.nax_draft16 import pack_bf16_np, train_from_taps
+
+    vocab, hidden, n_tok, top_k = 256, 128, 24, 16
+    rng = np.random.default_rng(21)
+
+    # Minimal `.dynamo` v2 target holding only `embed_tokens.weight`
+    emb = rng.standard_normal((vocab, hidden)).astype(np.float32) * 0.1
+    tgt_path = tmp_path / "target.dynamo"
+    df.write_v2_bundle(
+        tgt_path,
+        [
+            df.TensorInput(
+                name="model.language_model.embed_tokens.weight",
+                dtype=int(df.DTypeId.BF16),
+                quant_kind=int(df.QuantKind.NONE),
+                shape=(vocab, hidden),
+                data=pack_bf16_np(emb),
+            )
+        ],
+        model_family=int(df.ModelFamily.QWEN4),
+        tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+    )
+
+    tap_dir = tmp_path / "taps"
+    tap_dir.mkdir()
+    prompt_ids = np.arange(n_tok, dtype=np.int32)
+    top_ids = np.zeros((n_tok, top_k), dtype=np.int32)
+    top_logits = np.full((n_tok, top_k), -5.0, dtype=np.float32)
+    for t in range(n_tok):
+        tgt = (t * 7 + 5) % vocab
+        top_ids[t, 0] = tgt
+        for j in range(1, top_k):
+            top_ids[t, j] = (tgt + j) % vocab
+        top_logits[t, 0] = 6.0
+
+    fusion_in = 3 * hidden
+    f_t_u16 = np.frombuffer(pack_bf16_np(rng.standard_normal((n_tok, fusion_in)).astype(np.float32) * 0.1), dtype=np.uint16).reshape(n_tok, fusion_in)
+
+    prompt_ids.tofile(tap_dir / "prompt_ids.i32")
+    top_ids.tofile(tap_dir / "top16_ids.i32")
+    top_logits.tofile(tap_dir / "top16_logits.f32")
+    f_t_u16.tofile(tap_dir / "f_t.bf16")
+    manifest = {
+        "format": "nax_draft16_taps_v1",
+        "num_tokens": n_tok,
+        "hidden": hidden,
+        "hc_count": 1,
+        "num_taps": 2,
+        "tap_layers": [0, 1],
+        "pre_mixer": True,
+        "fusion_in": fusion_in,
+        "vocab": vocab,
+        "top_k": top_k,
+        "target_config_sha256": "cd" * 32,
+        "files": {
+            "f_t": "f_t.bf16",
+            "top_ids": "top16_ids.i32",
+            "top_logits": "top16_logits.f32",
+            "prompt_ids": "prompt_ids.i32",
+        },
+    }
+    (tap_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    out_bundle = tmp_path / "trained.dynamo"
+    metrics = train_from_taps(
+        [tap_dir],
+        tgt_path,
+        out_bundle,
+        layers=2,
+        hidden=hidden,
+        heads=1,
+        kv_heads=1,
+        head_dim=128,
+        inter=256,
+        shortlist_size=256,
+        steps=80,
+        batch_size=8,
+        max_ctx=16,
+        lr=4e-3,
+        qat_start_frac=0.65,
+        device="cpu",
+        seed=5,
+    )
+    assert metrics["qat_steps"] > 0
+    assert metrics["final_loss"] < 0.25 * metrics["init_loss"]
+    assert metrics["final_top1"] >= 0.70
+
+    hdr = df.read_bundle_header(out_bundle)
+    assert hdr.format_version == df.FORMAT_VERSION_V2
+    assert (hdr.flags & QW4_FLAG_DRAFTER_BUNDLE) != 0
+    meta = df.read_json_meta(out_bundle)
+    assert meta is not None and meta["drafter"]["target_config_sha256"] == "cd" * 32
+
+
+def test_quantize_wht_int4_tiny_and_zero_scale_safe() -> None:
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for n, k in ((16, 128), (32, 256)):
+            for w in (
+                np.zeros((n, k), dtype=np.float32),
+                np.full((n, k), 1e-9, dtype=np.float32),
+            ):
+                q_b, s_b, _, w_dq = quantize_wht_int4_g128(w, scale_dtype="f16")
+                assert len(q_b) == n * k // 2
+                s_f16 = np.frombuffer(s_b, dtype=np.float16).astype(np.float32)
+                assert np.all(np.isfinite(s_f16)) and np.all(s_f16 >= 1e-4 - 1e-5)
+                assert np.all(np.isfinite(w_dq))
+
+            tiny_ov = np.zeros((n, k // 128), dtype=np.float32)
+            q_b, s_b, _, w_dq = quantize_wht_int4_g128(
+                np.ones((n, k), dtype=np.float32) * 1e-4,
+                scale_dtype="f16",
+                scale_override=tiny_ov,
+            )
+            assert len(q_b) == n * k // 2
+            s_f16 = np.frombuffer(s_b, dtype=np.float16).astype(np.float32)
+            assert np.all(np.isfinite(s_f16)) and np.all(s_f16 >= 1e-4 - 1e-5)
+            assert np.all(np.isfinite(w_dq))
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
