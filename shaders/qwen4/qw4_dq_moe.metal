@@ -485,7 +485,7 @@ QW4_DQ_MOE_KERNELS(i2, 2u)
 // DYNAMO_NO_P6G_MOE_OPT=1). All kernels are IEEE-strict:
 //   * Routed gate_up (gu_nowht_q1 + moe_wht128) is 0-bit identical to qw4_dq_moe_gate_up_*.
 //   * Shared gate+up (qw4_dq_sh_gu_nowht_*) and mixed down_combine (*_sh8) use Q=1 single-chain reduction
-//     (0-bit rows-exact across all R=1..16+; ~1 ULP FP32 reassociation vs split-K dq_linear at 35B dims).
+//     (0-bit rows-exact across all R=1..16+; not bitwise vs split-K dq_linear at 35B dims).
 // ---------------------------------------------------------------------------------------------------------
 
 // Shared paired gate+up row dot + SwiGLU BF16 store (Q = 1, 0 TG mem, 0 barriers).
@@ -600,7 +600,7 @@ QW4_DQ_MOE_GU_P6G(i2, 2u)
 #undef QW4_DQ_MOE_GU_P6G
 
 // Phase G shared-expert fused gate + up + SwiGLU (Q = 1, 0 TG mem, 0 barriers, 0-bit rows-exact R=1..RX;
-// ~1 ULP FP32 reduction-order difference vs split-K dq_linear).
+// not bitwise vs split-K dq_linear).
 // Params: Qw4DqMoeParams (n_experts carries group_size, flags bit0 carries scale_bf16 so ABI stays frozen).
 // Buffers: 0 wg | 1 sg | 2 wu | 3 su | 4 xt (FP32 [R, x_stride]) | 5 h (BF16 [R, Is]) | 6 params.
 #define QW4_DQ_SH_GU_P6G(SUF, BITS)                                                                                 \

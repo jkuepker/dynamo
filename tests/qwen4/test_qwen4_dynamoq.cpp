@@ -2999,9 +2999,10 @@ void test_e2e_p5a(const fs::path& fx) {
 }
 
 // P6g rollback + strict >16-row invariance:
-//   * tiny-dq (D=128, Is=128 -> dq_linear Q=1,S=1): verify 0-bit parity vs DYNAMO_NO_P6G_MOE_OPT=1 AND verify
-//     strict (>16 rows: R=20 vs R=16) prefix invariance under DYNAMO_NO_P6C_DQ_NAX=1 (B1).
-//   * tiny-fp8 under DYNAMO_NO_QW4_NAX=1 (exercises multi-row p6g_2d n>=2 AND decode p6g_gu n=1): 0-bit parity.
+//   * tiny-dq under DYNAMO_NO_M3_NAX_PREFILL=1 (f.nax=false -> !f.nax p6g_sh_gu + p6g_routed_gu on all 16/20 rows):
+//     verify 0-bit parity vs DYNAMO_NO_P6G_MOE_OPT=1 AND verify strict (>16 rows: R=20 vs R=16) prefix invariance.
+//   * tiny-fp8 under DYNAMO_NO_M3_NAX_PREFILL=1 (f.nax=false -> 8-row p6g_2d blocks on prompt16 + p6g_gu on decode):
+//     verify 0-bit parity vs DYNAMO_NO_P6G_MOE_OPT=1.
 void test_e2e_p6g_rollback(const fs::path& fx, bool have_fp8) {
     const auto prompt16 = make_ids(16, 701, 273, {});
     const auto prompt20 = make_ids(20, 701, 273, {});
@@ -3009,40 +3010,56 @@ void test_e2e_p6g_rollback(const fs::path& fx, bool have_fp8) {
     opts.all_logits = true;
     opts.greedy_tokens = 8;
 
-    auto run_pair = [&](const fs::path& bundle, const char* disable_nax_env, const char* tag) {
-        ScopedEnv sn(disable_nax_env, "1");
+    auto run_pair = [&](const fs::path& bundle, bool is_dq, const char* tag) {
+        ScopedEnv sn("DYNAMO_NO_M3_NAX_PREFILL", "1");
         std::unique_ptr<Qwen4Engine> e0, e1;
         CHECK_OK(open_engine(make_cfg(bundle, 64, false), &e0));
         if (!e0) return;
+        e0->debug_reset_m4_counters();
         DebugForwardResult r0, r1;
         CHECK_OK(e0->debug_forward(prompt16, opts, &r0));
+        CHECK(e0->debug_m4_counters().nax_m4_passes == 0);
+        if (is_dq) {
+            const Qwen4Engine::DynamoQFacts df = e0->debug_dynamoq_facts();
+            CHECK(df.moe_nax_calls == 0 && df.moe_strict_calls > 0);
+        }
         {
             ScopedEnv se("DYNAMO_NO_P6G_MOE_OPT", "1");
             CHECK_OK(open_engine(make_cfg(bundle, 64, false), &e1));
             if (!e1) return;
             CHECK(e1->debug_build_fp() == e0->debug_build_fp());
+            e1->debug_reset_m4_counters();
             CHECK_OK(e1->debug_forward(prompt16, opts, &r1));
+            CHECK(e1->debug_m4_counters().nax_m4_passes == 0);
+            if (is_dq) {
+                const Qwen4Engine::DynamoQFacts df = e1->debug_dynamoq_facts();
+                CHECK(df.moe_nax_calls == 0 && df.moe_strict_calls > 0);
+            }
         }
         CHECK(r0.gen_tokens == r1.gen_tokens);
         CHECK(r0.logits.size() == r1.logits.size() && r0.gen_logits.size() == r1.gen_logits.size());
         CHECK(r0.logits == r1.logits && r0.gen_logits == r1.gen_logits);
-        std::printf("[P6g rollback] %-5s (nax off: %s) gen_tokens=%zu/%zu match, 0-bit exact PASS\n",
-                    tag, disable_nax_env, r0.gen_tokens.size(), r1.gen_tokens.size());
+        std::printf("[P6g rollback] %-5s (DYNAMO_NO_M3_NAX_PREFILL=1) gen_tokens=%zu/%zu match, 0-bit exact PASS\n",
+                    tag, r0.gen_tokens.size(), r1.gen_tokens.size());
     };
-    run_pair(fx / "tiny-dq.dynamo", "DYNAMO_NO_P6C_DQ_NAX", "dq");
-    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", "DYNAMO_NO_QW4_NAX", "fp8");
+    run_pair(fx / "tiny-dq.dynamo", true, "dq");
+    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", false, "fp8");
 
     // B1 strict >16-row causal prefix invariance on DynamoQ (R=20 prompt rows 0..15 == R=16 prompt, 0-bit).
     {
-        ScopedEnv sn("DYNAMO_NO_P6C_DQ_NAX", "1");
+        ScopedEnv sn("DYNAMO_NO_M3_NAX_PREFILL", "1");
         std::unique_ptr<Qwen4Engine> e;
         CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
         if (e) {
+            e->debug_reset_m4_counters();
             DebugForwardOptions po;
             po.all_logits = true;
             DebugForwardResult r16, r20;
             CHECK_OK(e->debug_forward(prompt16, po, &r16));
             CHECK_OK(e->debug_forward(prompt20, po, &r20));
+            CHECK(e->debug_m4_counters().nax_m4_passes == 0);
+            const Qwen4Engine::DynamoQFacts df = e->debug_dynamoq_facts();
+            CHECK(df.moe_nax_calls == 0 && df.moe_strict_calls > 0);
             const size_t n16 = r16.logits.size();
             CHECK(n16 > 0 && r20.logits.size() >= n16);
             CHECK(std::memcmp(r16.logits.data(), r20.logits.data(), n16 * sizeof(float)) == 0);

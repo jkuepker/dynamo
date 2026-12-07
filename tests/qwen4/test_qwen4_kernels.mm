@@ -6330,7 +6330,7 @@ void test_p6g_moe_bench() {
                   });
     }
 
-    // R = 2, 3, 4, 8, 16: down_p6g_n2 0-bit parity + 2D (down_p6g_n2 + combine) vs 1D down_combine
+    // R = 2, 4, 8, 16: down_p6g_n2 0-bit parity + 2D (down_p6g_n2 + combine) vs 1D down_combine
     for (uint32_t rows : {2u, 4u, 8u, 16u}) {
         MoeScratch sc = make_moe_scratch(m, rows, k);
         REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().moe_layer(s, moe_args(m, sc, bx.view(), rows, k)); }));
