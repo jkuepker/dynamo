@@ -26,8 +26,137 @@ struct DynFitqMoeNaxParams {
     uint ct;
     uint out_stride;  // combine output row stride
     uint tokens;
+    uint n_experts;
+    uint max_tiles;
+    uint grid_y_gu;
+    uint grid_y_dn;
     uint pad0, pad1, pad2;
 };
+
+// ---------------------------------------------------------------------------------------------------------
+// GPU-driven MoE scan + deterministic bucketing (matches fitq_build_moe_plan 0-bit).
+// ---------------------------------------------------------------------------------------------------------
+// Scan: Grid 1 x 1024.
+kernel void dyn_fitq_moe_prefill_nax_scan(
+    device const int*              ids         [[buffer(0)]],
+    device const DynFitqExpertRef* gu_refs     [[buffer(1)]],
+    device const DynFitqExpertRef* dn_refs     [[buffer(2)]],
+    device uint*                   offsets     [[buffer(3)]],
+    device uint*                   counts      [[buffer(4)]],
+    device uint4*                  tiles_gu    [[buffer(5)]],
+    device uint4*                  tiles_dn    [[buffer(6)]],
+    device uint*                   indirect_gu [[buffer(7)]],
+    device uint*                   indirect_dn [[buffer(8)]],
+    device uint*                   inv         [[buffer(9)]],
+    device uint*                   sorted      [[buffer(10)]],
+    device uint*                   row_expert  [[buffer(11)]],
+    constant DynFitqMoeNaxParams&  p           [[buffer(12)]],
+    uint                           tid         [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[1024];
+    const uint E = min(p.n_experts, 1024u);
+    for (uint e = tid; e < 1024u; e += 1024u) {
+        atomic_store_explicit(&hist[e], 0u, memory_order_relaxed);
+    }
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        inv[a] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        const int e = ids[a];
+        if (e >= 0 && uint(e) < E) {
+            atomic_fetch_add_explicit(&hist[uint(e)], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint off = 0u;
+        for (uint e = 0u; e < E; ++e) {
+            const uint ce = atomic_load_explicit(&hist[e], memory_order_relaxed);
+            offsets[e] = off;
+            counts[e] = ce;
+            off += ce;
+        }
+        offsets[E] = off;
+        for (uint ct = 0u; ct < 8u; ++ct) {
+            uint kgu = 0u;
+            uint kdn = 0u;
+            for (uint e = 0u; e < E; ++e) {
+                const uint ce = counts[e];
+                if (ce == 0u) {
+                    continue;
+                }
+                const uint base = offsets[e];
+                if (gu_refs[e].ct == ct) {
+                    for (uint m0 = 0u; m0 < ce && kgu < p.max_tiles; m0 += 64u) {
+                        tiles_gu[ct * p.max_tiles + kgu++] = uint4(e, base + m0, min(64u, ce - m0), 0u);
+                    }
+                }
+                if (dn_refs[e].ct == ct) {
+                    for (uint m0 = 0u; m0 < ce && kdn < p.max_tiles; m0 += 64u) {
+                        tiles_dn[ct * p.max_tiles + kdn++] = uint4(e, base + m0, min(64u, ce - m0), 0u);
+                    }
+                }
+            }
+            indirect_gu[ct * 3u + 0u] = kgu;
+            indirect_gu[ct * 3u + 1u] = p.grid_y_gu;
+            indirect_gu[ct * 3u + 2u] = 1u;
+            indirect_dn[ct * 3u + 0u] = kdn;
+            indirect_dn[ct * 3u + 1u] = p.grid_y_dn;
+            indirect_dn[ct * 3u + 2u] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    const uint valid = offsets[E];
+    for (uint s = valid + tid; s < p.n_assign; s += 1024u) {
+        sorted[s] = 0u;
+        row_expert[s] = 0u;
+    }
+}
+
+// Bucket: Grid n_experts x 256.
+kernel void dyn_fitq_moe_prefill_nax_bucket(
+    device const int*             ids        [[buffer(0)]],
+    device const uint*            offsets    [[buffer(1)]],
+    device const uint*            counts     [[buffer(2)]],
+    device uint*                  sorted     [[buffer(3)]],
+    device uint*                  row_expert [[buffer(4)]],
+    device uint*                  inv        [[buffer(5)]],
+    constant DynFitqMoeNaxParams& p          [[buffer(6)]],
+    uint                          e          [[threadgroup_position_in_grid]],
+    uint                          tid        [[thread_index_in_threadgroup]],
+    uint                          sg         [[simdgroup_index_in_threadgroup]],
+    uint                          lane       [[thread_index_in_simdgroup]]) {
+    threadgroup uint sg_tot[8];
+    const uint ce = counts[e];
+    if (ce == 0u) {
+        return;
+    }
+    const uint base = offsets[e];
+    uint run = 0u;
+    for (uint a0 = 0u; a0 < p.n_assign && run < ce; a0 += 256u) {
+        const uint a = a0 + tid;
+        const uint m = (a < p.n_assign && ids[a] == int(e)) ? 1u : 0u;
+        const uint ex = simd_prefix_exclusive_sum(m);
+        if (lane == 31u) {
+            sg_tot[sg] = ex + m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint before = 0u;
+        uint total = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            before += (i < sg) ? sg_tot[i] : 0u;
+            total += sg_tot[i];
+        }
+        if (m != 0u) {
+            const uint pos = base + run + before + ex;
+            sorted[pos] = a;
+            row_expert[pos] = e;
+            inv[a] = pos;
+        }
+        run += total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // Gather rows into sorted order. Grid n_assign x 128.
@@ -95,7 +224,8 @@ kernel void dyn_fitq_moe_prefill_nax_rot_down(device const DynFitqExpertRef* ref
 // ---------------------------------------------------------------------------------------------------------
 // Epilogues
 // ---------------------------------------------------------------------------------------------------------
-static inline void dyn_moe_nax_finish(thread float* v, uint16_t i, uint nl, uint ml, device const float* rs,
+template <typename V>
+static inline void dyn_moe_nax_finish(thread V& v, uint16_t i, uint nl, uint ml, device const float* rs,
                                       device const ushort* s_row, uint nrow, float dc, float unit) {
     v[i] = ((v[i] - dc * rs[ml]) * unit) * fitq_f16(s_row[nrow + nl]);
 }
@@ -110,7 +240,7 @@ struct DynMoeNaxGateUpEpi {
     uint                 row0, mrows, n0, I, act, sg, lane;
     float                dc, unit;
 
-    template <typename C> void operator()(thread float* vg, thread float* vu, thread C& ct) {
+    template <typename V, typename C> void operator()(thread V& vg, thread V& vu, thread C& ct) {
         _Pragma("clang loop unroll(full)")
         for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
             if (ct.is_valid_element(i)) {
@@ -158,7 +288,7 @@ struct DynMoeNaxDownEpi {
     uint                 row0, mrows, n0, D, sg, lane;
     float                dc, unit;
 
-    template <typename C> void operator()(thread float* v, thread float*, thread C& ct) {
+    template <typename V, typename C> void operator()(thread V& v, thread V&, thread C& ct) {
         _Pragma("clang loop unroll(full)")
         for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
             if (ct.is_valid_element(i)) {
@@ -265,9 +395,10 @@ static inline void dyn_moe_nax_down_impl(device const DynFitqExpertRef* refs, de
         device ushort* h [[buffer(4)]], constant DynFitqMoeNaxParams& p [[buffer(5)]],                            \
         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                    \
         uint lane [[thread_index_in_simdgroup]]) {                                                                \
-        threadgroup int8_t wt[DYN_NAX_BN * DYN_NAX_BK];                                                            \
-        threadgroup float stage_g[16u * DYN_NAX_BN];                                                               \
-        threadgroup float stage_u[16u * DYN_NAX_BN];                                                               \
+        threadgroup uint tg_raw[4096];                                                                             \
+        threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg_raw);                                    \
+        threadgroup float* stage_g = reinterpret_cast<threadgroup float*>(tg_raw);                                 \
+        threadgroup float* stage_u = stage_g + 16u * DYN_NAX_BN;                                                   \
         dyn_moe_nax_gate_up_impl<CT>(refs, xs, xs_sum, tiles, h, p, tg, sg, lane, wt, stage_g, stage_u);           \
     }                                                                                                              \
     kernel void dyn_fitq_moe_prefill_nax_down_##SUF(                                                              \
@@ -277,8 +408,9 @@ static inline void dyn_moe_nax_down_impl(device const DynFitqExpertRef* refs, de
         device ushort* y [[buffer(6)]], constant DynFitqMoeNaxParams& p [[buffer(7)]],                            \
         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                    \
         uint lane [[thread_index_in_simdgroup]]) {                                                                \
-        threadgroup int8_t wt[DYN_NAX_BN * DYN_NAX_BK];                                                            \
-        threadgroup float stage[16u * DYN_NAX_BN];                                                                 \
+        threadgroup uint tg_raw[4096];                                                                             \
+        threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg_raw);                                    \
+        threadgroup float* stage = reinterpret_cast<threadgroup float*>(tg_raw);                                   \
         dyn_moe_nax_down_impl<CT>(refs, hs, hs_sum, tiles, sorted, w, y, p, tg, sg, lane, wt, stage);              \
     }
 

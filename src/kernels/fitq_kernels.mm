@@ -27,6 +27,15 @@ constexpr std::array<const char*, kFitqKernelCount> kNames = {{
     "dyn_fitq_moe_down_t2", "dyn_fitq_moe_down_t2p5", "dyn_fitq_moe_down_t3", "dyn_fitq_moe_down_t3p5",
     "dyn_fitq_moe_down_t4", "dyn_fitq_moe_down_t5", "dyn_fitq_moe_down_t6", "dyn_fitq_moe_down_plain8",
     "dyn_fitq_moe_combine",
+    "dyn_fitq_moe_decode_plan",
+    "dyn_fitq_moe_gate_up_sk_t2", "dyn_fitq_moe_gate_up_sk_t2p5", "dyn_fitq_moe_gate_up_sk_t3",
+    "dyn_fitq_moe_gate_up_sk_t3p5", "dyn_fitq_moe_gate_up_sk_t4", "dyn_fitq_moe_gate_up_sk_t5",
+    "dyn_fitq_moe_gate_up_sk_t6", "dyn_fitq_moe_gate_up_sk_plain8",
+    "dyn_fitq_moe_gate_up_combine",
+    "dyn_fitq_moe_rot_down",
+    "dyn_fitq_moe_down_prerot_t2", "dyn_fitq_moe_down_prerot_t2p5", "dyn_fitq_moe_down_prerot_t3",
+    "dyn_fitq_moe_down_prerot_t3p5", "dyn_fitq_moe_down_prerot_t4", "dyn_fitq_moe_down_prerot_t5",
+    "dyn_fitq_moe_down_prerot_t6", "dyn_fitq_moe_down_prerot_plain8",
     "dyn_fitq_int8row_gather", "dyn_fitq_int8row_ple_gather",
     "dyn_fitq_rot_in_prefill_b32", "dyn_fitq_rot_in_prefill_b64", "dyn_fitq_rot_in_prefill_b128",
     "dyn_fitq_rot_in_prefill_b256", "dyn_fitq_rot_in_prefill_b2048",
@@ -36,6 +45,7 @@ constexpr std::array<const char*, kFitqKernelCount> kNames = {{
     "dyn_fitq_gemm_nax_plain8_u8direct",
     "dyn_fitq_gemm_nax_a8_t2", "dyn_fitq_gemm_nax_a8_t2p5", "dyn_fitq_gemm_nax_a8_t3", "dyn_fitq_gemm_nax_a8_t3p5",
     "dyn_fitq_gemm_nax_a8_t4", "dyn_fitq_gemm_nax_a8_t5", "dyn_fitq_gemm_nax_a8_t6", "dyn_fitq_gemm_nax_a8_plain8",
+    "dyn_fitq_moe_prefill_nax_scan", "dyn_fitq_moe_prefill_nax_bucket",
     "dyn_fitq_moe_prefill_nax_gather", "dyn_fitq_moe_prefill_nax_rot_down", "dyn_fitq_moe_prefill_nax_combine",
     "dyn_fitq_moe_prefill_nax_gate_up_t2", "dyn_fitq_moe_prefill_nax_gate_up_t2p5",
     "dyn_fitq_moe_prefill_nax_gate_up_t3", "dyn_fitq_moe_prefill_nax_gate_up_t3p5",
@@ -53,7 +63,7 @@ static_assert(kNames[kFitqKernelCount - 1] != nullptr, "kernel name table must c
 
 static_assert(sizeof(FitqRotParams) == 32 && sizeof(FitqGemvParams) == 48 && sizeof(FitqDecodeParams) == 16 &&
                   sizeof(FitqMoeParams) == 32 && sizeof(FitqGatherParams) == 32 && sizeof(FitqNaxParams) == 48 &&
-                  sizeof(FitqMoeNaxParams) == 48 && sizeof(FitqProbeParams) == 16,
+                  sizeof(FitqMoeNaxParams) == 64 && sizeof(FitqProbeParams) == 16,
               "shader parameter PODs must match the Metal structs");
 static_assert(sizeof(FitqMoeTile) == 16, "uint4 tile");
 
@@ -112,6 +122,7 @@ FitqOpts fitq_opts_from_env() noexcept {
     FitqOpts o;
     o.nax = !env_on("DYNAMO_NO_P6B_FITQ_NAX");
     o.u8direct = !env_on("DYNAMO_NO_P6B_FITQ_U8DIRECT");
+    o.opt = !env_on("DYNAMO_NO_P6B_FITQ_OPT");
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
     return o;
 }
@@ -184,8 +195,9 @@ LinearWs carve_linear(const BufferView& ws, uint32_t rows, uint32_t k, uint32_t 
 
 struct MoeWs {
     BufferView x_rot, x_bf16, row_sums, h, y, sorted, row_expert, inv, tiles_gu, tiles_dn, xs, xs_sum, hs, hs_sum;
+    BufferView offsets, counts, tiles_gu_gpu, tiles_dn_gpu, indirect_gu, indirect_dn;
 };
-MoeWs carve_moe(const BufferView& ws, uint32_t T, uint32_t top_k, uint32_t D, uint32_t I) {
+MoeWs carve_moe(const BufferView& ws, uint32_t T, uint32_t top_k, uint32_t D, uint32_t I, uint32_t E = 256) {
     const uint64_t A = uint64_t(T) * top_k;
     MoeWs w;
     uint64_t off = 0;
@@ -208,15 +220,55 @@ MoeWs carve_moe(const BufferView& ws, uint32_t T, uint32_t top_k, uint32_t D, ui
     w.xs_sum = take(A * 4);
     w.hs = take(A * I * 2);
     w.hs_sum = take(A * 4);
+    w.offsets = take(uint64_t(E + 1) * 4);
+    w.counts = take(uint64_t(E) * 4);
+    w.tiles_gu_gpu = take(8u * A * sizeof(FitqMoeTile));
+    w.tiles_dn_gpu = take(8u * A * sizeof(FitqMoeTile));
+    w.indirect_gu = take(8u * 12u);
+    w.indirect_dn = take(8u * 12u);
+    return w;
+}
+
+struct MoeDecodeFastWs {
+    BufferView pairs, groups_gu, groups_dn, indirect_gu, indirect_dn, h_rot, part_gu;
+};
+MoeDecodeFastWs carve_moe_decode_fast(const BufferView& ws, uint32_t max_rows, uint32_t top_k, uint32_t I,
+                                      uint32_t split_k) {
+    const uint64_t P = std::max<uint64_t>(uint64_t(max_rows) * top_k, 1ULL);
+    const uint64_t S = std::max<uint64_t>(split_k, 1ULL);
+    MoeDecodeFastWs w;
+    uint64_t off = 0;
+    auto take = [&](uint64_t bytes) {
+        const BufferView v = ws.slice(off, std::max<uint64_t>(bytes, 16));
+        off += align256(bytes);
+        return v;
+    };
+    w.pairs = take(128u * 4u);
+    w.groups_gu = take(8u * 128u * 16u);
+    w.groups_dn = take(8u * 128u * 16u);
+    w.indirect_gu = take(8u * 12u);
+    w.indirect_dn = take(8u * 12u);
+    w.h_rot = take(P * I * 4u);
+    w.part_gu = take(S * 2u * P * I * 4u);
     return w;
 }
 }  // namespace
 
-uint64_t fitq_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t d_model, uint32_t d_ff) noexcept {
+uint64_t fitq_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t d_model, uint32_t d_ff,
+                                  uint32_t n_experts) noexcept {
     const uint64_t T = tokens, A = uint64_t(tokens) * top_k;
     return align256(T * d_model * 4) + align256(T * d_model * 2) + align256(T * 4) + align256(A * d_ff * 2) +
            align256(A * d_model * 2) + 3 * align256(A * 4) + 2 * align256(A * sizeof(FitqMoeTile)) +
-           align256(A * d_model * 2) + align256(A * 4) + align256(A * d_ff * 2) + align256(A * 4) + 256;
+           align256(A * d_model * 2) + align256(A * 4) + align256(A * d_ff * 2) + align256(A * 4) +
+           align256(uint64_t(n_experts + 1) * 4) + align256(uint64_t(n_experts) * 4) +
+           2 * align256(8u * A * sizeof(FitqMoeTile)) + 2 * align256(8u * 12u) + 256;
+}
+
+uint64_t fitq_moe_decode_ws_bytes(uint32_t max_rows, uint32_t top_k, uint32_t d_ff, uint32_t split_k) noexcept {
+    const uint64_t P = std::max<uint64_t>(uint64_t(max_rows) * top_k, 1ULL);
+    const uint64_t S = std::max<uint64_t>(split_k, 1ULL);
+    return align256(128u * 4u) + 2 * align256(8u * 128u * 16u) + 2 * align256(8u * 12u) +
+           align256(P * d_ff * 4u) + align256(S * 2u * P * d_ff * 4u) + 256u;
 }
 
 void fitq_build_moe_plan(const int32_t* ids, uint32_t tokens, uint32_t top_k, const FitqExpertRef* gu_refs,
@@ -306,6 +358,98 @@ Status FitqKernels::dispatch(MetalCommandStream& s, FitqKernel k, uint32_t gx, u
     }
     if (gx == 0 || gy == 0) return Status::Ok();
     s.dispatch_threadgroups(p, gx, gy, 1, threads, 1, 1, bufs, nbufs, params, param_bytes, 0);
+    return Status::Ok();
+}
+
+Status FitqKernels::moe_decode_fast(MetalCommandStream& s, const FitqMoeDecodeFastArgs& a) {
+    const uint32_t P = a.rows * a.top_k;
+    const uint32_t S = std::max(a.split_k, 1u);
+    if (a.rows == 0 || a.top_k == 0 || P > 128u) {
+        return bad("moe_decode_fast: rows >= 1 and rows*top_k <= 128 required");
+    }
+    if (a.d_ff == 0 || a.d_model == 0 || a.d_ff % 128u || a.d_model % 128u || a.d_ff > 2048u) {
+        return bad("moe_decode_fast: d_ff/d_model multiples of 128 (d_ff <= 2048) required");
+    }
+    if ((S & (S - 1u)) != 0u || S > 8u || (a.d_model / 16u) % S != 0u) {
+        return bad("moe_decode_fast: split_k must be 1|2|4|8 dividing d_model/16");
+    }
+    if (a.workspace.size < fitq_moe_decode_ws_bytes(a.rows, a.top_k, a.d_ff, S)) {
+        return bad("moe_decode_fast: workspace too small");
+    }
+    const MoeDecodeFastWs w = carve_moe_decode_fast(a.workspace, a.rows, a.top_k, a.d_ff, S);
+    auto disp_ind = [&](FitqKernel k, uint64_t ind_addr, uint32_t threads, const BufferView* bufs, uint32_t nbufs,
+                        const void* params, uint32_t param_bytes) -> Status {
+        MetalPipeline p;
+        const Status st = pipeline(k, &p);
+        if (!st.ok()) return st;
+        for (uint32_t i = 0; i < nbufs; ++i) {
+            if (!bufs[i].valid()) return bad(std::string(fitq_kernel_name(k)) + ": buffer " + std::to_string(i) + " invalid");
+        }
+        s.dispatch_threadgroups_indirect(p, ind_addr, threads, 1, 1, bufs, nbufs, params, param_bytes, 0);
+        return Status::Ok();
+    };
+
+    FitqMoeParams plan_p;
+    plan_p.R = a.rows;
+    plan_p.top_k = a.top_k;
+    plan_p.N = a.d_ff;
+    plan_p.K = a.d_model;
+    plan_p.ct = S;
+    {
+        const BufferView b[8] = {a.ids, a.gate_up_refs, a.down_refs, w.pairs, w.groups_gu, w.groups_dn,
+                                 w.indirect_gu, w.indirect_dn};
+        const Status st = dispatch(s, FitqKernel::MoeDecodePlan, 1, 1, 64, b, 8, &plan_p, sizeof plan_p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    FitqMoeParams gu_p;
+    gu_p.R = a.rows;
+    gu_p.top_k = a.top_k;
+    gu_p.N = a.d_ff;
+    gu_p.K = a.d_model;
+    gu_p.x_stride = a.x_stride ? a.x_stride : a.d_model;
+    gu_p.act = static_cast<uint32_t>(a.act);
+    gu_p.ct = S;
+    gu_p.out_stride = P;
+    {
+        const BufferView b[5] = {a.gate_up_refs, a.x_rot, w.pairs, w.groups_gu, w.part_gu};
+        for (uint32_t ct = 0; ct < 8; ++ct) {
+            if (!(a.ct_mask_gu & (1u << ct))) continue;
+            const Status st = disp_ind(static_cast<FitqKernel>(uint32_t(FitqKernel::MoeGateUpSkT2) + ct),
+                                       w.indirect_gu.gpu_addr + uint64_t(ct) * 12u, 256, b, 5, &gu_p, sizeof gu_p);
+            if (!st.ok()) return st;
+        }
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    {
+        const BufferView b[4] = {a.gate_up_refs, a.ids, w.part_gu, a.h};
+        const Status st = dispatch(s, FitqKernel::MoeGateUpCombine, a.d_ff / 128u, P, 256, b, 4, &gu_p, sizeof gu_p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    FitqMoeParams dn_p;
+    dn_p.R = a.rows;
+    dn_p.top_k = a.top_k;
+    dn_p.N = a.d_model;
+    dn_p.K = a.d_ff;
+    dn_p.out_stride = P;
+    {
+        const BufferView b[4] = {a.down_refs, a.h, a.ids, w.h_rot};
+        const Status st = dispatch(s, FitqKernel::MoeRotDown, div_up(P, 8u), 1, 256, b, 4, &dn_p, sizeof dn_p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    {
+        const BufferView b[6] = {a.down_refs, w.h_rot, w.pairs, w.groups_dn, a.weights, a.y};
+        for (uint32_t ct = 0; ct < 8; ++ct) {
+            if (!(a.ct_mask_dn & (1u << ct))) continue;
+            const Status st = disp_ind(static_cast<FitqKernel>(uint32_t(FitqKernel::MoeDownPrerotT2) + ct),
+                                       w.indirect_dn.gpu_addr + uint64_t(ct) * 12u, 256, b, 6, &dn_p, sizeof dn_p);
+            if (!st.ok()) return st;
+        }
+    }
     return Status::Ok();
 }
 
@@ -616,7 +760,7 @@ Status FitqKernels::linear(MetalCommandStream& s, const FitqLinearArgs& a) {
 // ---------------------------------------------------------------- routed MoE
 Status FitqKernels::moe_decode_chunk(MetalCommandStream& s, const FitqMoeRoutedArgs& a, uint32_t t0, uint32_t rows,
                                      uint32_t ct_mask_gu, uint32_t ct_mask_dn) {
-    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff);
+    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts);
     const uint64_t pr0 = uint64_t(t0) * a.top_k;
     const uint64_t P = uint64_t(rows) * a.top_k;
     FitqMoeDecodeArgs d;
@@ -653,7 +797,9 @@ Status FitqKernels::moe_decode_chunk(MetalCommandStream& s, const FitqMoeRoutedA
 
 Status FitqKernels::moe(MetalCommandStream& s, const FitqMoeRoutedArgs& a) {
     if (a.tokens == 0 || a.top_k == 0 || a.n_experts == 0) return bad("moe: geometry");
-    if (a.workspace.size < fitq_moe_workspace_bytes(a.tokens, a.top_k, a.d_model, a.d_ff)) return bad("moe: workspace");
+    if (a.workspace.size < fitq_moe_workspace_bytes(a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts)) {
+        return bad("moe: workspace");
+    }
     const bool have_host = a.host_gate_up != nullptr && a.host_down != nullptr;
     if (a.tokens >= kFitqNaxMinRows && opts_.nax && have_host && a.host_ids != nullptr) return moe_nax(s, a);
     uint32_t mgu = 0xFFu, mdn = 0xFFu;
@@ -664,7 +810,7 @@ Status FitqKernels::moe(MetalCommandStream& s, const FitqMoeRoutedArgs& a) {
             mdn |= 1u << (a.host_down[e].ct & 7u);
         }
     }
-    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff);
+    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts);
     FitqRotInArgs r;
     r.x = a.x;
     r.sign_bits = a.sign_gu;
@@ -685,7 +831,7 @@ Status FitqKernels::moe(MetalCommandStream& s, const FitqMoeRoutedArgs& a) {
 }
 
 Status FitqKernels::moe_nax(MetalCommandStream& s, const FitqMoeRoutedArgs& a) {
-    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff);
+    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts);
     if (w.sorted.host_ptr == nullptr || w.tiles_gu.host_ptr == nullptr) return bad("moe_nax: workspace must be host-visible");
     if (a.d_ff % 256 || a.d_model % 128) return bad("moe_nax: geometry");
     FitqMoePlan plan;
@@ -755,6 +901,115 @@ Status FitqKernels::moe_nax(MetalCommandStream& s, const FitqMoeRoutedArgs& a) {
     s.stage_barrier(StageBarrier::DispatchToDispatch);
     const BufferView b[3] = {w.y, w.inv, a.out};
     return dispatch(s, FitqKernel::MoePrefillCombine, div_up(a.d_model, 256), a.tokens, 256, b, 3, &p, sizeof p);
+}
+
+Status FitqKernels::moe_nax_gpu(MetalCommandStream& s, const FitqMoeNaxGpuArgs& a, BufferView* out_y_sorted,
+                                BufferView* out_inv) {
+    if (a.tokens == 0 || a.top_k == 0 || a.n_experts == 0 || a.n_experts > 1024u) {
+        return bad("moe_nax_gpu: tokens/top_k/n_experts out of range");
+    }
+    if (a.d_ff == 0 || a.d_model == 0 || a.d_ff % 256u || a.d_model % 128u || !rot_block_ok(a.rot_gu) ||
+        a.d_model % a.rot_gu) {
+        return bad("moe_nax_gpu: geometry");
+    }
+    if (a.workspace.size < fitq_moe_workspace_bytes(a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts)) {
+        return bad("moe_nax_gpu: workspace too small");
+    }
+    const MoeWs w = carve_moe(a.workspace, a.tokens, a.top_k, a.d_model, a.d_ff, a.n_experts);
+    const uint32_t A = a.tokens * a.top_k;
+    auto disp_ind = [&](FitqKernel k, uint64_t ind_addr, uint32_t threads, const BufferView* bufs, uint32_t nbufs,
+                        const void* params, uint32_t param_bytes) -> Status {
+        MetalPipeline mp;
+        const Status st = pipeline(k, &mp);
+        if (!st.ok()) return st;
+        for (uint32_t i = 0; i < nbufs; ++i) {
+            if (!bufs[i].valid()) return bad(std::string(fitq_kernel_name(k)) + ": buffer " + std::to_string(i) + " invalid");
+        }
+        s.dispatch_threadgroups_indirect(mp, ind_addr, threads, 1, 1, bufs, nbufs, params, param_bytes, 0);
+        return Status::Ok();
+    };
+
+    FitqMoeNaxParams p;
+    p.n_assign = A;
+    p.top_k = a.top_k;
+    p.N = a.d_ff;
+    p.K = a.d_model;
+    p.x_stride = a.d_model;
+    p.act = static_cast<uint32_t>(a.act);
+    p.tokens = a.tokens;
+    p.out_stride = a.out_stride ? a.out_stride : a.d_model;
+    p.n_experts = a.n_experts;
+    p.max_tiles = A;
+    p.grid_y_gu = a.d_ff / kFitqNaxBN;
+    p.grid_y_dn = a.d_model / kFitqNaxBN;
+
+    FitqRotInArgs r;
+    r.x = a.x;
+    r.sign_bits = a.sign_gu;
+    r.x_bf16 = w.x_bf16;
+    r.row_sums = w.row_sums;
+    r.rows = a.tokens;
+    r.cols = a.d_model;
+    r.rot_in = a.rot_gu;
+    r.x_stride = a.x_stride ? a.x_stride : a.d_model;
+    r.out_stride = a.d_model;
+    Status st = rot_in_prefill(s, r);
+    if (!st.ok()) return st;
+    {
+        const BufferView sb[12] = {a.ids,         a.gate_up_refs, a.down_refs, w.offsets, w.counts, w.tiles_gu_gpu,
+                                   w.tiles_dn_gpu, w.indirect_gu, w.indirect_dn, w.inv,     w.sorted, w.row_expert};
+        st = dispatch(s, FitqKernel::MoePrefillScan, 1, 1, 1024, sb, 12, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    {
+        const BufferView bb[6] = {a.ids, w.offsets, w.counts, w.sorted, w.row_expert, w.inv};
+        st = dispatch(s, FitqKernel::MoePrefillBucket, a.n_experts, 1, 256, bb, 6, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    {
+        const BufferView gb[5] = {w.x_bf16, w.row_sums, w.sorted, w.xs, w.xs_sum};
+        st = dispatch(s, FitqKernel::MoePrefillGather, A, 1, 128, gb, 5, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    for (uint32_t ct = 0; ct < 8; ++ct) {
+        if (!(a.ct_mask_gu & (1u << ct))) continue;
+        p.ct = ct;
+        const BufferView tb[5] = {
+            a.gate_up_refs, w.xs, w.xs_sum,
+            w.tiles_gu_gpu.slice(uint64_t(ct) * A * sizeof(FitqMoeTile), uint64_t(A) * sizeof(FitqMoeTile)), w.h};
+        st = disp_ind(static_cast<FitqKernel>(uint32_t(FitqKernel::MoePrefillGateUpT2) + ct),
+                      w.indirect_gu.gpu_addr + uint64_t(ct) * 12u, 128, tb, 5, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    p.K = a.d_ff;
+    p.N = a.d_model;
+    {
+        const BufferView rb[5] = {a.down_refs, w.h, w.row_expert, w.hs, w.hs_sum};
+        st = dispatch(s, FitqKernel::MoePrefillRotDown, div_up(A, 8), 1, 256, rb, 5, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    for (uint32_t ct = 0; ct < 8; ++ct) {
+        if (!(a.ct_mask_dn & (1u << ct))) continue;
+        p.ct = ct;
+        const BufferView db[7] = {
+            a.down_refs, w.hs, w.hs_sum,
+            w.tiles_dn_gpu.slice(uint64_t(ct) * A * sizeof(FitqMoeTile), uint64_t(A) * sizeof(FitqMoeTile)),
+            w.sorted,    a.weights, w.y};
+        st = disp_ind(static_cast<FitqKernel>(uint32_t(FitqKernel::MoePrefillDownT2) + ct),
+                      w.indirect_dn.gpu_addr + uint64_t(ct) * 12u, 128, db, 7, &p, sizeof p);
+        if (!st.ok()) return st;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    if (out_y_sorted != nullptr) *out_y_sorted = w.y;
+    if (out_inv != nullptr) *out_inv = w.inv;
+    if (a.skip_combine) return Status::Ok();
+    const BufferView cb[3] = {w.y, w.inv, a.out};
+    return dispatch(s, FitqKernel::MoePrefillCombine, div_up(a.d_model, 256), a.tokens, 256, cb, 3, &p, sizeof p);
 }
 
 // ---------------------------------------------------------------- NAX probe

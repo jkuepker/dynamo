@@ -178,6 +178,25 @@ struct DFlash2SelectArgs {
 };
 Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out);
 
+struct DFlash2SelectTop16Args {
+    const float*    cand_vals   = nullptr;  // [k, 16] FP32 descending per row
+    const int32_t*  cand_ids    = nullptr;  // [k, 16] I32 (< 0 => missing)
+    const float*    selproj     = nullptr;  // [k, rank] FP32
+    const uint16_t* pred_cb     = nullptr;  // BF16 [cb_rows, rank]
+    const uint16_t* succ_cb     = nullptr;  // BF16 [cb_rows, rank]
+    uint32_t        cb_rows     = 0;
+    uint32_t        rank        = 0;
+    uint32_t        k           = 0;
+    int32_t         anchor_tok  = 0;
+    uint32_t        anchor_pos  = 0;
+    float           temperature = 0.0f;
+    uint64_t        seed        = 0;
+    float           cum_cut     = 0.0f;
+    uint32_t        min_k       = 1;
+    int32_t         eos_id      = -1;
+};
+Status dflash2_select_top16(const DFlash2SelectTop16Args& a, DFlash2Draft* out);
+
 // ---------------------------------------------------------------------------------------------------------
 // CPU reference state (G0 oracle, small fixtures only)
 // ---------------------------------------------------------------------------------------------------------
@@ -237,6 +256,10 @@ public:
     Status select_rows(const float* target_logits, const float* selproj_rows, uint32_t k, int32_t anchor_tok,
                        uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut, int32_t eos_id,
                        DFlash2Draft* out) const;
+    // Fast selector consuming GPU top-16 candidates [k, 16] (skips full CPU vocab scan).
+    Status select_top16(const float* cand_vals, const int32_t* cand_ids, uint32_t k, int32_t anchor_tok,
+                        uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut, int32_t eos_id,
+                        DFlash2Draft* out) const;
 
     uint32_t kv_len(uint32_t slot) const noexcept;
     uint32_t valid_pos_lo(uint32_t slot) const noexcept;
@@ -286,7 +309,7 @@ private:
     Status load_bf16(MetalDevice& dev, const std::string& file);
     Status load_fitq(MetalDevice& dev, const std::string& file, const DFlash2Options& opts);
     Status encode_linear(MetalCommandStream& s, const Lin& w, const BufferView& x, uint32_t x_stride, uint32_t rows,
-                         const BufferView& y, uint32_t y_stride, bool out_f32);
+                         const BufferView& y, uint32_t y_stride, bool out_f32, bool allow_split_k = true);
     void   encode_rmsnorm(MetalCommandStream& s, const Vec& w, const BufferView& x, uint32_t x_stride,
                           const BufferView& y, uint32_t rows);
     void   encode_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn, const Vec& base,
@@ -304,6 +327,14 @@ private:
     uint64_t            weight_bytes_ = 0;
     uint64_t            scratch_bytes_ = 0;
     uint32_t            residency_shard_ = 0;
+    uint32_t            fitq_kmax_ = 0, fitq_nmax_ = 0;
+    bool                opt_on_ = true;
+    struct FqRot {
+        bool     valid = false;
+        uint64_t x_addr = 0, sign_addr = 0;
+        uint32_t rot_in = 0, k = 0, rows = 0;
+    } fq_rot_;
+    void rot_reset() noexcept { fq_rot_.valid = false; }
 
     // weights
     Lin                fc_, selproj_w_;

@@ -358,49 +358,46 @@ double draw_uniform(uint64_t seed, uint32_t pos) {
     return double((uint64_t(r.v[0] >> 5) << 26) | uint64_t(r.v[1] >> 6)) * 0x1p-53;
 }
 
-}  // namespace
-
-Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out) {
+template <typename FillTop16>
+Status select_from_top16(const float* selproj, const uint16_t* pred_cb, const uint16_t* succ_cb, uint32_t cb_rows,
+                         uint32_t rank, uint32_t k, int32_t anchor_tok, uint32_t anchor_pos, float temperature,
+                         uint64_t seed, float cum_cut, uint32_t min_k, int32_t eos_id, FillTop16&& fill_top16,
+                         DFlash2Draft* out) {
     if (out == nullptr) return bad("select: out == nullptr");
     *out = DFlash2Draft{};
-    if (a.target_logits == nullptr || a.selproj == nullptr || a.pred_cb == nullptr || a.succ_cb == nullptr) {
-        return bad("select: null input");
-    }
-    if (a.k == 0 || a.k > 7) return bad("select: k must be 1..7");
-    if (a.vocab_stride < kDfTopK || a.rank == 0 || a.cb_rows == 0) return bad("select: vocab / rank / cb_rows");
-    if (!(a.temperature >= 0.0f) || !std::isfinite(a.temperature)) return bad("select: temperature");
-    const bool sampled = a.temperature > 0.0f;
+    if (selproj == nullptr || pred_cb == nullptr || succ_cb == nullptr) return bad("select: null input");
+    if (k == 0 || k > 7) return bad("select: k must be 1..7");
+    if (rank == 0 || cb_rows == 0) return bad("select: vocab / rank / cb_rows");
+    if (!(temperature >= 0.0f) || !std::isfinite(temperature)) return bad("select: temperature");
+    if (rank > 1024) return bad("select: rank > 1024");
+    const bool sampled = temperature > 0.0f;
     out->has_cand_probs = sampled;
     float  ph[1024];
-    if (a.rank > 1024) return bad("select: rank > 1024");
-    int32_t prev    = a.anchor_tok;
+    int32_t prev    = anchor_tok;
     double  running = 1.0;
-    for (uint32_t s = 0; s < a.k; ++s) {
+    for (uint32_t s = 0; s < k; ++s) {
         Cand c[kDfTopK];
-        if (top16(a.target_logits + size_t(s) * a.vocab_stride, a.vocab_stride, c) < kDfTopK) {
-            return bad("select: fewer than 16 non-NaN target logits");
-        }
-        const float* hp = a.selproj + size_t(s) * a.rank;
-        const bool   prev_ok = prev >= 0 && uint32_t(prev) < a.cb_rows;
-        for (uint32_t i = 0; i < a.rank; ++i) {
-            ph[i] = prev_ok ? bf(a.pred_cb[size_t(prev) * a.rank + i]) * hp[i] : 0.0f;
+        if (fill_top16(s, c) < kDfTopK) return bad("select: fewer than 16 non-NaN target logits");
+        const float* hp      = selproj + size_t(s) * rank;
+        const bool   prev_ok = prev >= 0 && uint32_t(prev) < cb_rows;
+        for (uint32_t i = 0; i < rank; ++i) {
+            ph[i] = prev_ok ? bf(pred_cb[size_t(prev) * rank + i]) * hp[i] : 0.0f;
         }
         float l[kDfTopK];
         for (uint32_t j = 0; j < kDfTopK; ++j) {
             const int32_t id = c[j].id;
             out->cand_ids[s][j] = id;
-            if (uint32_t(id) >= a.cb_rows || !(c[j].v > -std::numeric_limits<float>::infinity())) {
+            if (uint32_t(id) >= cb_rows || !(c[j].v > -std::numeric_limits<float>::infinity())) {
                 l[j] = -std::numeric_limits<float>::infinity();
                 continue;
             }
-            const uint16_t* sc = a.succ_cb + size_t(id) * a.rank;
+            const uint16_t* sc = succ_cb + size_t(id) * rank;
             double dot = 0.0;
-            for (uint32_t i = 0; i < a.rank; ++i) dot += double(bf(sc[i])) * double(ph[i]);
+            for (uint32_t i = 0; i < rank; ++i) dot += double(bf(sc[i])) * double(ph[i]);
             const float v = c[j].v + static_cast<float>(dot);
             l[j] = (v == v) ? v : -std::numeric_limits<float>::infinity();
         }
-        // Softmax pieces (double) over the scaled logits.
-        const float inv_t = sampled ? 1.0f / a.temperature : 1.0f;
+        const float inv_t = sampled ? 1.0f / temperature : 1.0f;
         float z[kDfTopK];
         float zmax = -std::numeric_limits<float>::infinity();
         for (uint32_t j = 0; j < kDfTopK; ++j) {
@@ -425,7 +422,7 @@ Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out) {
                 qmax = std::max(qmax, double(q[j]));
                 out->cand_probs[s][j] = q[j];
             }
-            const double target = draw_uniform(a.seed, a.anchor_pos + 1u + s) * qsum;
+            const double target = draw_uniform(seed, anchor_pos + 1u + s) * qsum;
             double acc = 0.0;
             int32_t pick = -1;
             for (uint32_t j = 0; j < kDfTopK; ++j) {
@@ -436,7 +433,7 @@ Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out) {
             }
             if (pick < 0) return bad("select: empty draft distribution");
             best = uint32_t(pick);
-            stop_conf = static_cast<float>(qmax);  // F_{s-1}-measurable (independent of this draw)
+            stop_conf = static_cast<float>(qmax);
             out->draw_probs[s] = q[best];
         } else {
             for (uint32_t j = 1; j < kDfTopK; ++j) {
@@ -447,14 +444,44 @@ Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out) {
             out->draw_probs[s] = stop_conf;
         }
         const double next = running * double(stop_conf);
-        if (s >= a.min_k && a.cum_cut > 0.0f && next < double(a.cum_cut)) break;
+        if (s >= min_k && cum_cut > 0.0f && next < double(cum_cut)) break;
         running = next;
         out->ids[s] = c[best].id;
         out->k      = s + 1;
         prev        = c[best].id;
-        if (a.eos_id >= 0 && c[best].id == a.eos_id) break;
+        if (eos_id >= 0 && c[best].id == eos_id) break;
     }
     return Status::Ok();
+}
+
+}  // namespace
+
+Status dflash2_select(const DFlash2SelectArgs& a, DFlash2Draft* out) {
+    if (a.target_logits == nullptr) return bad("select: null input");
+    if (a.vocab_stride < kDfTopK) return bad("select: vocab / rank / cb_rows");
+    return select_from_top16(
+        a.selproj, a.pred_cb, a.succ_cb, a.cb_rows, a.rank, a.k, a.anchor_tok, a.anchor_pos, a.temperature, a.seed,
+        a.cum_cut, a.min_k, a.eos_id,
+        [&](uint32_t s, Cand* c) { return top16(a.target_logits + size_t(s) * a.vocab_stride, a.vocab_stride, c); },
+        out);
+}
+
+Status dflash2_select_top16(const DFlash2SelectTop16Args& a, DFlash2Draft* out) {
+    if (a.cand_vals == nullptr || a.cand_ids == nullptr) return bad("select: null input");
+    return select_from_top16(
+        a.selproj, a.pred_cb, a.succ_cb, a.cb_rows, a.rank, a.k, a.anchor_tok, a.anchor_pos, a.temperature, a.seed,
+        a.cum_cut, a.min_k, a.eos_id,
+        [&](uint32_t s, Cand* c) {
+            uint32_t n = 0;
+            for (uint32_t j = 0; j < kDfTopK; ++j) {
+                const int32_t id = a.cand_ids[size_t(s) * kDfTopK + j];
+                const float   v  = a.cand_vals[size_t(s) * kDfTopK + j];
+                if (id < 0 || v != v) break;
+                c[n++] = Cand{v, id};
+            }
+            return n;
+        },
+        out);
 }
 
 // =========================================================================================================
@@ -843,9 +870,11 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
     DF_TRY(alloc(uint64_t(c.layers) * R * c.kv_dim() * 2, &ik_));
     DF_TRY(alloc(uint64_t(c.layers) * R * c.kv_dim() * 2, &iv_));
     if (fmt_ == DFlash2WeightFormat::Fitq) {
-        const uint32_t kmax = std::max({c.fc_in(), c.inter, c.hidden, c.q_dim()});
-        const uint32_t nmax = std::max({c.hidden, c.inter, c.kp_dim(), c.sel_rank, c.q_dim()});
-        DF_TRY(alloc(fitq_linear_workspace_bytes(kDfMaxIngestRows, kmax, nmax, 1), &fitq_ws_));
+        const char* no_opt = std::getenv("DYNAMO_NO_P6B_DF_OPT");
+        opt_on_ = !(no_opt != nullptr && no_opt[0] != '\0' && std::string_view(no_opt) != "0");
+        fitq_kmax_ = std::max({c.fc_in(), c.inter, c.hidden, c.q_dim()});
+        fitq_nmax_ = std::max({c.hidden, c.inter, c.kp_dim(), c.sel_rank, c.q_dim()});
+        DF_TRY(alloc(fitq_linear_workspace_bytes(kDfMaxIngestRows, fitq_kmax_, fitq_nmax_, 8u), &fitq_ws_));
     }
     slots_.assign(opts.slots, Slot{});
     for (Slot& s : slots_) {
@@ -866,7 +895,8 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
 // Encoders
 // =========================================================================================================
 Status Qwen4DFlash2::encode_linear(MetalCommandStream& s, const Lin& w, const BufferView& x, uint32_t x_stride,
-                                   uint32_t rows, const BufferView& y, uint32_t y_stride, bool out_f32) {
+                                   uint32_t rows, const BufferView& y, uint32_t y_stride, bool out_f32,
+                                   bool allow_split_k) {
     if (fmt_ == DFlash2WeightFormat::Bf16) {
         if (x_stride % 4 != 0 || w.k % 4 != 0) return bad("linear: k / x_stride must be multiples of 4");
         LinParams p{rows, w.n, w.k, x_stride, y_stride, out_f32 ? 1u : 0u, 0u, 0u};
@@ -874,6 +904,57 @@ Status Qwen4DFlash2::encode_linear(MetalCommandStream& s, const Lin& w, const Bu
         s.dispatch_threadgroups(pipes_.linear, div_up(w.n, 8), div_up(rows, 8), 1, 256, 1, 1, b, 3, &p, sizeof p);
         return Status::Ok();
     }
+    if (opt_on_ && rows <= kMaxTokensPerStep) {
+        auto align256 = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
+        const uint64_t xr_bytes = std::max<uint64_t>(uint64_t(rows) * w.k * 4u, 16u);
+        const uint64_t xr_cap = align256(uint64_t(kMaxTokensPerStep) * fitq_kmax_ * 4u);
+        const BufferView x_rot = fitq_ws_.view(0, xr_bytes);
+        const BufferView part = fitq_ws_.view(xr_cap, fitq_ws_.size - xr_cap);
+        const uint64_t saddr = w.sign_in.valid() ? w.sign_in.gpu_addr : 0ull;
+        const bool hit = fq_rot_.valid && fq_rot_.x_addr == x.gpu_addr && fq_rot_.sign_addr == saddr &&
+                         fq_rot_.rot_in == w.rot_in && fq_rot_.k == w.k && fq_rot_.rows == rows;
+        if (!hit) {
+            if (fq_rot_.valid) s.stage_barrier(StageBarrier::DispatchToDispatch);
+            FitqRotInArgs r;
+            r.x = x;
+            r.sign_bits = w.sign_in;
+            r.x_rot = x_rot;
+            r.rows = rows;
+            r.cols = w.k;
+            r.rot_in = w.rot_in;
+            r.x_stride = x_stride;
+            r.out_stride = w.k;
+            DF_TRY(fitq_k_->rot_in(s, r));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            fq_rot_ = FqRot{true, x.gpu_addr, saddr, w.rot_in, w.k, rows};
+        }
+        uint32_t sk = 1u;
+        if (allow_split_k && (w.k % 16u) == 0u) {
+            const uint32_t kt = w.k / 16u;
+            if (w.n <= 512u && (kt % 8u) == 0u) sk = 8u;
+            else if (w.n <= 2048u && (kt % 4u) == 0u) sk = 4u;
+            if (uint64_t(sk) * kMaxTokensPerStep * w.n * 4u > part.size) sk = 1u;
+        }
+        FitqGemvArgs g;
+        g.code = w.fq.code;
+        g.streams = w.fq.streams;
+        g.s_row = w.fq.s_row;
+        g.out_signs = w.fq.out_signs;
+        g.x_rot = x_rot;
+        g.y = y;
+        g.part = part;
+        g.rows = rows;
+        g.n = w.n;
+        g.k = w.k;
+        g.rot_out = w.fq.rot_out;
+        g.split_k = sk;
+        g.x_stride = w.k;
+        g.y_stride = y_stride;
+        g.unit = w.fq.unit;
+        g.out_f32 = out_f32;
+        return fitq_k_->gemv(s, g);
+    }
+    rot_reset();
     FitqLinearArgs a;
     a.w         = w.fq;
     a.x         = x;
@@ -935,18 +1016,21 @@ Status Qwen4DFlash2::encode_ingest(MetalCommandStream& s, uint32_t slot, const B
     const uint32_t keep_lo = (end > c.sliding_window - 1) ? std::max(pos0, end - (c.sliding_window - 1)) : pos0;
 
     s.stage_barrier(StageBarrier::DispatchToDispatch);
+    rot_reset();
     const uint32_t kvd = c.kv_dim();
     for (uint32_t r0 = keep_lo; r0 < end; r0 += kDfMaxIngestRows) {
         const uint32_t n = std::min(kDfMaxIngestRows, end - r0);
         const BufferView x = taps.slice(uint64_t(r0 - pos0) * stride * 2, uint64_t(n - 1) * stride * 2 + c.fc_in() * 2);
-        DF_TRY(encode_linear(s, fc_, x, stride, n, ih_.view(), c.hidden, false));
+        rot_reset();
+        DF_TRY(encode_linear(s, fc_, x, stride, n, ih_.view(), c.hidden, false, true));
         s.stage_barrier(StageBarrier::DispatchToDispatch);
         encode_rmsnorm(s, hidden_norm_, ih_.view(), c.hidden, ihn_.view(), n);
         s.stage_barrier(StageBarrier::DispatchToDispatch);
+        rot_reset();
         const uint64_t lstride = uint64_t(kDfMaxIngestRows) * kvd * 2;
         for (uint32_t l = 0; l < c.layers; ++l) {
-            DF_TRY(encode_linear(s, layers_[l].k, ihn_.view(), c.hidden, n, ik_.view(l * lstride, lstride), kvd, false));
-            DF_TRY(encode_linear(s, layers_[l].v, ihn_.view(), c.hidden, n, iv_.view(l * lstride, lstride), kvd, false));
+            DF_TRY(encode_linear(s, layers_[l].k, ihn_.view(), c.hidden, n, ik_.view(l * lstride, lstride), kvd, false, false));
+            DF_TRY(encode_linear(s, layers_[l].v, ihn_.view(), c.hidden, n, iv_.view(l * lstride, lstride), kvd, false, false));
         }
         s.stage_barrier(StageBarrier::DispatchToDispatch);
         for (uint32_t l = 0; l < c.layers; ++l) {
@@ -986,6 +1070,7 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
     const auto barrier = [&s]() { s.stage_barrier(StageBarrier::DispatchToDispatch); };
 
     barrier();
+    rot_reset();
     for (uint32_t l = 0; l < c.layers; ++l) {
         const Layer& L = layers_[l];
         const BufferView res = (l == 0) ? x0_.view() : x_.view();
@@ -994,13 +1079,15 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
         // ---- attention half ----
         encode_rmsnorm(s, L.ln1, res, H, n_.view(), T);
         barrier();
-        DF_TRY(encode_linear(s, L.a_kp, n_.view(), H, T, dyn_.view(), c.kp_dim(), false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.a_kp, n_.view(), H, T, dyn_.view(), c.kp_dim(), false, true));
         barrier();
         encode_conv(s, n_.view(), dyn_.view(), L.a_base, 0, BufferView{}, c_.view(), T);
         barrier();
-        DF_TRY(encode_linear(s, L.q, c_.view(), H, T, q_.view(), qd, false));
-        DF_TRY(encode_linear(s, L.k, c_.view(), H, T, kb_.view(), kvd, false));
-        DF_TRY(encode_linear(s, L.v, c_.view(), H, T, vb_.view(), kvd, false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.q, c_.view(), H, T, q_.view(), qd, false, false));
+        DF_TRY(encode_linear(s, L.k, c_.view(), H, T, kb_.view(), kvd, false, false));
+        DF_TRY(encode_linear(s, L.v, c_.view(), H, T, vb_.view(), kvd, false, false));
         barrier();
         {
             RopeParams p{T, c.heads, c.kv_heads, c.head_dim, anchor_pos, kDfKvRingCap, 0u, 0u, c.rms_eps, 0u, 0u, 0u};
@@ -1016,19 +1103,22 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
             s.dispatch_threadgroups(pipes_.attn, c.heads, T, 1, 128, 1, 1, b, 4, &p, sizeof p);
         }
         barrier();
-        DF_TRY(encode_linear(s, L.o, att_.view(), qd, T, o_.view(), H, false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.o, att_.view(), qd, T, o_.view(), H, false, true));
         barrier();
         encode_conv(s, o_.view(), dyn_.view(), L.a_base, 1, res, x_.view(), T);
         barrier();
         // ---- MLP half ----
         encode_rmsnorm(s, L.ln2, x_.view(), H, n_.view(), T);
         barrier();
-        DF_TRY(encode_linear(s, L.m_kp, n_.view(), H, T, dyn_.view(), c.kp_dim(), false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.m_kp, n_.view(), H, T, dyn_.view(), c.kp_dim(), false, true));
         barrier();
         encode_conv(s, n_.view(), dyn_.view(), L.m_base, 0, BufferView{}, c_.view(), T);
         barrier();
-        DF_TRY(encode_linear(s, L.gate, c_.view(), H, T, g_.view(), c.inter, false));
-        DF_TRY(encode_linear(s, L.up, c_.view(), H, T, u_.view(), c.inter, false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.gate, c_.view(), H, T, g_.view(), c.inter, false, false));
+        DF_TRY(encode_linear(s, L.up, c_.view(), H, T, u_.view(), c.inter, false, false));
         barrier();
         {
             SwigluParams p{T, c.inter, 0u, 0u};
@@ -1036,14 +1126,16 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
             s.dispatch_threadgroups(pipes_.swiglu, div_up(c.inter, 256), T, 1, 256, 1, 1, b, 3, &p, sizeof p);
         }
         barrier();
-        DF_TRY(encode_linear(s, L.down, m_.view(), c.inter, T, o_.view(), H, false));
+        rot_reset();
+        DF_TRY(encode_linear(s, L.down, m_.view(), c.inter, T, o_.view(), H, false, true));
         barrier();
         encode_conv(s, o_.view(), dyn_.view(), L.m_base, 1, x_.view(), x_.view(), T);
         barrier();
     }
     encode_rmsnorm(s, final_norm_, x_.view(), H, hfinal_.view(), T);
     barrier();
-    DF_TRY(encode_linear(s, selproj_w_, hfinal_.view(), H, T, selproj_.view(), c.sel_rank, true));
+    rot_reset();
+    DF_TRY(encode_linear(s, selproj_w_, hfinal_.view(), H, T, selproj_.view(), c.sel_rank, true, true));
     barrier();
     return Status::Ok();
 }
@@ -1078,6 +1170,28 @@ Status Qwen4DFlash2::select(const float* target_logits, uint32_t k, int32_t anch
     if (selproj_.host_ptr == nullptr) return err(ErrorCode::Unsupported, "select: selproj has no host view");
     const float* rows = static_cast<const float*>(selproj_.host_ptr) + cfg_.sel_rank;  // hfinal row 1
     return select_rows(target_logits, rows, k, anchor_tok, anchor_pos, temperature, seed, cum_cut, eos_id, out);
+}
+
+Status Qwen4DFlash2::select_top16(const float* cand_vals, const int32_t* cand_ids, uint32_t k, int32_t anchor_tok,
+                                  uint32_t anchor_pos, float temperature, uint64_t seed, float cum_cut,
+                                  int32_t eos_id, DFlash2Draft* out) const {
+    if (selproj_.host_ptr == nullptr) return err(ErrorCode::Unsupported, "select: selproj has no host view");
+    DFlash2SelectTop16Args a;
+    a.cand_vals   = cand_vals;
+    a.cand_ids    = cand_ids;
+    a.selproj     = static_cast<const float*>(selproj_.host_ptr) + cfg_.sel_rank;
+    a.pred_cb     = pred_cb_;
+    a.succ_cb     = succ_cb_;
+    a.cb_rows     = cfg_.vocab;
+    a.rank        = cfg_.sel_rank;
+    a.k           = k;
+    a.anchor_tok  = anchor_tok;
+    a.anchor_pos  = anchor_pos;
+    a.temperature = temperature;
+    a.seed        = seed;
+    a.cum_cut     = cum_cut;
+    a.eos_id      = eos_id;
+    return dflash2_select_top16(a, out);
 }
 
 uint32_t Qwen4DFlash2::kv_len(uint32_t slot) const noexcept {

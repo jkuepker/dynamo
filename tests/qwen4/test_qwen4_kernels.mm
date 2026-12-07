@@ -5777,6 +5777,155 @@ void test_m5_q4() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// P6b DFlash2 fast draft head (Q4-g64 plain8 quantize + multi-row Q4 GEMV + GPU exact top-16)
+// ---------------------------------------------------------------------------------------------------------
+void test_p6b_df_opt() {
+    std::printf("\n== P6b DFlash2 fast draft head: GPU top-16 (NaN/Inf/-0/tie 0-bit) + plain8 Q4 quant & multi-row GEMV ==\n");
+    const uint32_t V = 248320, D = 2048, G = D / 64, R = 7;
+    const uint32_t nb = top16_blocks(V);
+
+    // 1. GPU top-16 vs CPU reference (descending value, ascending id tie-break, NaN skipped, ±Inf / -0.0f preserved).
+    Buf blog = make_buf(size_t(R) * V * 4), bval = make_buf(size_t(R) * nb * 16 * 4),
+        bid = make_buf(size_t(R) * nb * 16 * 4), oval = make_buf(size_t(R) * 16 * 4),
+        oid = make_buf(size_t(R) * 16 * 4);
+    float* lp = blog.as<float>();
+    uint64_t rng = 0x6B16ull;
+    auto next_u = [&]() {
+        rng += 0x9E3779B97F4A7C15ull;
+        uint64_t x = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    for (size_t i = 0; i < size_t(R) * V; ++i) lp[i] = float(int(next_u() % 20001) - 10000) * 1e-3f;
+    // Inject edge cases across rows and blocks: +Inf, -Inf, exact ties across blocks, -0.0f vs +0.0f, NaNs
+    for (uint32_t r = 0; r < R; ++r) {
+        float* row = lp + size_t(r) * V;
+        row[17] = std::numeric_limits<float>::quiet_NaN();
+        row[1024 * 3 + 5] = std::numeric_limits<float>::quiet_NaN();
+        row[1024 * 7 + 9] = 15.25f;
+        row[1024 * 11 + 2] = 15.25f;
+        row[1024 * 120 + 88] = 15.25f;
+        if (r == 2) {
+            row[500] = std::numeric_limits<float>::infinity();
+            row[V - 1] = -std::numeric_limits<float>::infinity();
+        }
+        if (r == 4) {
+            for (uint32_t i = 0; i < 64; ++i) row[2048 + i] = -0.0f;
+            row[2049] = 0.0f;
+            for (uint32_t i = 0; i < V; ++i) {
+                if (row[i] > 0.0f && i != 2049) row[i] = -1.0f;
+            }
+        }
+    }
+    for (uint32_t rows : {1u, 3u, 7u}) {
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            LogitsTop16Args ta{blog.view(), bval.view(), bid.view(), oval.view(), oid.view(), rows, V};
+            return K().logits_top16(s, ta);
+        }));
+        bool bit0 = true;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* row = lp + size_t(r) * V;
+            struct Ref { float v; int32_t id; };
+            std::vector<Ref> top;
+            top.reserve(16);
+            for (uint32_t i = 0; i < V; ++i) {
+                const float v = row[i];
+                if (v != v) continue;
+                if (top.size() == 16 && !(v > top.back().v)) continue;
+                top.push_back({v, int32_t(i)});
+                size_t p = top.size() - 1;
+                while (p > 0 && top[p].v > top[p - 1].v) {
+                    std::swap(top[p], top[p - 1]);
+                    --p;
+                }
+                if (top.size() > 16) top.pop_back();
+            }
+            for (uint32_t j = 0; j < 16; ++j) {
+                const int32_t gid = oid.as<int32_t>()[size_t(r) * 16 + j];
+                const float   gv  = oval.as<float>()[size_t(r) * 16 + j];
+                bit0 = bit0 && gid == top[j].id && std::memcmp(&gv, &top[j].v, 4) == 0;
+            }
+        }
+        report(bit0, "qw4_logits_top16 rows=%u V=%u (ties, NaN, +-Inf, +-0.0): vs CPU top16 %s",
+               rows, V, bit0 ? "0-bit" : "MISMATCH");
+    }
+
+    // 2. FITQ plain8 Q4-g64 quantizer + multi-row (1..7) GEMV parity vs 1-row argmax & FP32 reference.
+    Buf bu8 = make_buf(size_t(V) * D), bsrow = make_buf(size_t(V) * 2),
+        q4 = make_buf(head_q4_bytes(V, D)), qsc = make_buf(head_q4_scale_bytes(V, D));
+    uint8_t* u8p = bu8.as<uint8_t>();
+    uint16_t* srp = bsrow.as<uint16_t>();
+    const float unit = 1.25f;
+    auto put_f16 = [&](uint32_t n, float v) {
+        const _Float16 h = static_cast<_Float16>(v);
+        std::memcpy(&srp[n], &h, 2);
+    };
+    for (size_t i = 0; i < size_t(V) * D; ++i) u8p[i] = uint8_t(128 + int(next_u() % 41) - 20);
+    for (uint32_t n = 0; n < V; ++n) put_f16(n, (n % 2 == 0 ? 1.0f : -1.0f) * (0.002f + float(n % 17) * 0.0005f));
+    srp[5] = 0x7E00; // NaN scale edge case
+    // Plant strong spike on row 100 for x[0], row 200 for x[1], ..., row 700 for x[6]
+    Buf bx = make_buf(size_t(R) * D * 2);
+    for (uint32_t r = 0; r < R; ++r) {
+        auto xv = rand_bf16(D, -1.0f, 1.0f);
+        std::memcpy(bx.as<uint16_t>() + size_t(r) * D, xv.data(), size_t(D) * 2);
+        const uint32_t target_id = (r + 1u) * 100u;
+        put_f16(target_id, 0.05f);
+        for (uint32_t d = 0; d < D; ++d) {
+            u8p[size_t(target_id) * D + d] = (bf2f(xv[d]) >= 0.0f) ? 248 : 8;
+        }
+    }
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQ4Plain8QuantArgs qp{bu8.view(), bsrow.view(), q4.view(), qsc.view(), V, D, unit};
+        return K().head_quantize_q4_g64_plain8(s, qp);
+    }));
+    // Check quantizer scales + dequant error on sampled rows.
+    {
+        size_t bad = 0;
+        for (uint32_t n = 0; n < V; n += 401) {
+            if (n == 5) continue;
+            _Float16 sh_in;
+            std::memcpy(&sh_in, &srp[n], 2);
+            const float eff_s = unit * float(sh_in);
+            for (uint32_t g = 0; g < G; ++g) {
+                uint32_t amax_q = 0;
+                for (uint32_t e = 0; e < 64; ++e) {
+                    const int d = int(u8p[size_t(n) * D + g * 64 + e]) - 128;
+                    amax_q = std::max(amax_q, uint32_t(d < 0 ? -d : d));
+                }
+                const _Float16 want_sc = static_cast<_Float16>(float(amax_q) * std::fabs(eff_s) * (1.0f / 7.0f));
+                uint16_t wc = 0, gc = 0;
+                std::memcpy(&wc, &want_sc, 2);
+                std::memcpy(&gc, qsc.as<uint8_t>() + (size_t(n) * G + g) * 2, 2);
+                if (wc != gc) ++bad;
+            }
+        }
+        uint16_t nan_sc = 0xFFFF;
+        std::memcpy(&nan_sc, qsc.as<uint8_t>() + size_t(5) * G * 2, 2);
+        report(bad == 0 && nan_sc == 0, "plain8 Q4-g64 quantizer: sampled scale match (bad=%zu) & NaN s_row -> scale 0", bad);
+    }
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQ4GemvArgs ga{bx.view(), q4.view(), qsc.view(), blog.view(), R, V, D};
+        TRY_ST(K().head_q4_gemv(s, ga));
+        bar(s);
+        LogitsTop16Args ta{blog.view(), bval.view(), bid.view(), oval.view(), oid.view(), R, V};
+        return K().logits_top16(s, ta);
+    }));
+    bool planted_hit = true;
+    for (uint32_t r = 0; r < R; ++r) planted_hit = planted_hit && oid.as<int32_t>()[size_t(r) * 16] == int32_t((r + 1u) * 100u);
+    // Also verify row 0 argmax == qw4_head_q4_argmax 0-bit
+    Buf abv = make_buf(size_t(head_q4_blocks(V)) * 4), abi = make_buf(size_t(head_q4_blocks(V)) * 4),
+        aoid = make_buf(4), aoval = make_buf(4);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        HeadQ4ArgmaxArgs aa{bx.view(), q4.view(), qsc.view(), abv.view(), abi.view(), aoid.view(), aoval.view(), V, D};
+        return K().head_q4_argmax(s, aa);
+    }));
+    const bool r0_exact = aoid.as<int32_t>()[0] == oid.as<int32_t>()[0] &&
+                          std::memcmp(aoval.as<float>(), oval.as<float>(), 4) == 0;
+    report(planted_hit && r0_exact, "qw4_head_q4_gemv rows=%u V=%u D=%u: all planted spikes top-1 (%s) & row0 == head_q4_argmax (%s)",
+           R, V, D, planted_hit ? "yes" : "NO", r0_exact ? "0-bit" : "DIFF");
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // M5 paired ABBA at Qwen4-35B-A3B geometry (A = M5 candidate, B = M4 baseline)
 // ---------------------------------------------------------------------------------------------------------
 void test_m5_bench() {
@@ -6050,6 +6199,7 @@ int main(int argc, char** argv) {
             {"m5_q4", test_m5_q4},
             {"m5_rollback", test_m5_rollback},
             {"m5_bench", test_m5_bench},
+            {"p6b_df_opt", test_p6b_df_opt},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

@@ -157,6 +157,29 @@ struct NaxMoeArgs {
     NaxMoePath       force_path    = NaxMoePath::Auto;
 };
 
+struct NaxMoeCombineInvArgs {
+    BufferView y_sorted;     // BF16 [>= max_sorted, d_model]
+    BufferView inv;          // U32  [tokens * top_k]
+    BufferView ids;          // I32  [tokens, top_k]
+    BufferView shared;       // BF16 [tokens, shared_stride] (has_shared)
+    BufferView shared_gate;  // BF16 [tokens, gate_stride]   (has_shared)
+    BufferView out;          // BF16 [tokens, out_stride]
+    BufferView hc_x;         // BF16 [tokens, hc_row_stride] (hc_fuse)
+    BufferView hc_inj;       // BF16 [tokens, inj_stride]    (hc_fuse)
+    uint32_t   tokens        = 0;
+    uint32_t   top_k         = 8;
+    uint32_t   d_model       = 0;
+    uint32_t   out_stride    = 0;
+    uint32_t   shared_stride = 0;
+    uint32_t   gate_stride   = 1;
+    bool       has_shared    = false;
+    bool       hf_bitwise    = false;
+    bool       hc_fuse       = false;
+    uint32_t   hc_count      = 4;
+    uint32_t   hc_row_stride = 0;
+    uint32_t   inj_stride    = 0;
+};
+
 // ---------------------------------------------------------------------------------------------------------
 // Chunked (C = 64) Gated DeltaNet prefill with split-precision NAX products (contract §4.5).
 // Same inputs/outputs as Qwen4Kernels::gdn_chunk (post-conv qkv, F32 beta/g, F32 state [Hv, 128, 128]).
@@ -220,6 +243,9 @@ public:
 
     // FP8_Block128 routed-expert MoE prefill: bucketing + grouped gate/up/SwiGLU + down + combine.
     Status moe(MetalCommandStream& s, const NaxMoeArgs& a) const;
+
+    // Combine sorted expert outputs (via inv map) with optional shared expert + HcWrite epilogue.
+    Status moe_combine_inv(MetalCommandStream& s, const NaxMoeCombineInvArgs& a) const;
 
     // GatedDeltaNet chunked prefill (absolute 64-grid; cold == resumed bitwise at every multiple of 64).
     Status gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) const;

@@ -36,7 +36,7 @@ struct DynFitqNaxEpi {
     float                 dc, unit;
     bool                  use_rs, out_f32;
 
-    template <typename C> void operator()(thread float* v, thread float*, thread C& ct) {
+    template <typename V, typename C> void operator()(thread V& v, thread V&, thread C& ct) {
         _Pragma("clang loop unroll(full)")
         for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
             if (ct.is_valid_element(i)) {
@@ -152,8 +152,9 @@ static inline void dyn_fitq_gemm_nax_impl(device const uint* streams, device con
                                         uint2 tg [[threadgroup_position_in_grid]],                               \
                                         uint sg [[simdgroup_index_in_threadgroup]],                              \
                                         uint lane [[thread_index_in_simdgroup]]) {                               \
-        threadgroup int8_t wt[DYN_NAX_BN * DYN_NAX_BK];                                                           \
-        threadgroup float stage[16u * DYN_NAX_BN];                                                                \
+        threadgroup uint tg_raw[4096];                                                                            \
+        threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg_raw);                                   \
+        threadgroup float* stage = reinterpret_cast<threadgroup float*>(tg_raw);                                  \
         dyn_fitq_gemm_nax_impl<CT>(streams, s_row, out_signs, xb, rs, y, p, tg, sg, lane, wt, stage);             \
     }
 
@@ -218,8 +219,9 @@ static inline void dyn_fitq_gemm_nax_a8_impl(device const uint* streams, device 
                                            uint2 tg [[threadgroup_position_in_grid]],                             \
                                            uint sg [[simdgroup_index_in_threadgroup]],                            \
                                            uint lane [[thread_index_in_simdgroup]]) {                             \
-        threadgroup int8_t wt[DYN_NAX_BN * DYN_NAX_BK];                                                            \
-        threadgroup float stage[16u * DYN_NAX_BN];                                                                 \
+        threadgroup uint tg_raw[4096];                                                                             \
+        threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg_raw);                                    \
+        threadgroup float* stage = reinterpret_cast<threadgroup float*>(tg_raw);                                   \
         dyn_fitq_gemm_nax_a8_impl<CT>(streams, s_row, out_signs, q, s_x, qsum, y, p, tg, sg, lane, wt, stage);     \
     }
 

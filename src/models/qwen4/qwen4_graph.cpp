@@ -432,7 +432,9 @@ struct Qwen4Engine::Impl {
         MetalBuffer rt_dump;            // lazily allocated: [L, R, top_k] I32 routed expert ids (collect)
         MetalBuffer ple_dump;           // lazily allocated: [R, W] BF16 stream after the PLE block (collect)
         MetalBuffer fq_ws;              // P6 FITQ linear workspace (rotated activations + split-K partials)
+        MetalBuffer fq_moe_dec_ws;      // P6b fast MoE decode workspace (plan + h_rot + split-K part_gu)
         MetalBuffer taps, df_ids;       // P6 DFlash2: AttnNext taps [RX, taps * D] + block ids [8] (drafter only)
+        MetalBuffer df_t16_bval, df_t16_bid, df_t16_val, df_t16_id; // P6b DFlash2 GPU top-16 scratch + outputs
     } sc;
     // P6 FITQ rotation cache: the rotated activation currently held in sc.fq_ws (one rotation per distinct
     // (input, shared sign record, rot_in, K, rows, kernel tier) inside a projection group; reset per group).
@@ -550,6 +552,8 @@ struct Qwen4Engine::Impl {
     bool     p6_dflash2_on = false;  // --draft-model given && !DYNAMO_NO_P6B_DFLASH2
     bool     p6_df_warm    = true;   // !DYNAMO_NO_P6B_DF_WARM: drafter ingests taps after EVERY verify
     bool     p6_tap_fuse   = true;   // !DYNAMO_NO_P6B_TAP_FUSE: AttnNext tap store fused into hc_read
+    bool     no_p6b_df_opt = false;  // DYNAMO_NO_P6B_DF_OPT: legacy DFlash2 full lm_head + CPU top-16 + cum_cut 0
+    float    p6_df_cum_cut = 0.20f;  // DYNAMO_P6_DF_CUM_CUT: draft cumulative confidence cutoff (0 = off)
     SpecMode p6_mode       = SpecMode::Off; // effective spec mode (resolve_spec_mode)
     Qwen4Engine::P6Counters p6c{};          // state_mu
     bool p6_has_dflash2() const noexcept {
@@ -679,7 +683,7 @@ struct Qwen4Engine::Impl {
 
     // M5 predicates (one definition each: the descriptor writer and the encoder must agree).
     bool batch_qsa() const noexcept { return !no_m4_batch_conv && !no_m5_replay_all && mc.num_full() > 0; }
-    bool use_q4() const noexcept { return q4_draft_ok && !no_m5_mtp_q4_head && k.opts().m5_q4_draft; }
+    bool use_q4() const noexcept { return q4_draft_ok && !w->fitq && !no_m5_mtp_q4_head && k.opts().m5_q4_draft; }
 
     // =========================================================================================================
     // M5 PLE gather: precomputed BF16 LUT, persistent worker pool, overlapped next-chunk prefetch
@@ -946,6 +950,7 @@ struct Qwen4Engine::Impl {
         rope_inv_freq_fp32(mc.rope_theta, static_cast<float*>(sc.inv_freq.host_ptr));
         if (nax_ready && !no_nax) {
             uint64_t ws = nax_moe_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter);
+            if (fitq) ws = std::max(ws, fitq_moe_workspace_bytes(RX, mc.top_k, D, mc.moe_inter, mc.num_experts));
             if (mc.num_gdn() > 0) ws = std::max(ws, nax_gdn_workspace_bytes(RX, mc.lin_v_heads, mc.lin_k_heads));
             Q4_TRY(alloc_rt(ws, &sc.nax_ws));
         }
@@ -955,11 +960,20 @@ struct Qwen4Engine::Impl {
             fq_nmax = static_cast<uint32_t>(std::max<uint64_t>({V, C, Hv * 128, 2 * Hq * hd, Hk * hd, qk_w, E, D, Is,
                                                                2 * Iff, W}));
             Q4_TRY(alloc_rt(fq_ws_bytes(), &sc.fq_ws));
+            Q4_TRY(alloc_rt(fitq_moe_decode_ws_bytes(std::max<uint32_t>(kMaxTokensPerStep, kMaxDecodeBatch),
+                                                     mc.top_k, mc.moe_inter, 4),
+                            &sc.fq_moe_dec_ws));
         }
         if (df != nullptr) {
             // P6 AttnNext taps [RX, num_taps * D] BF16 (tap-major within a row) + the drafter block ids.
             Q4_TRY(alloc_rt(uint64_t(RX) * df_ntaps * D * 2u, &sc.taps));
             Q4_TRY(alloc_rt(uint64_t(kDfMaxBlock) * 4u, &sc.df_ids));
+            const uint64_t t16_r = kDfMaxBlock - 1u;
+            const uint64_t t16_b = top16_blocks(V);
+            Q4_TRY(alloc_rt(t16_r * t16_b * 16u * 4u, &sc.df_t16_bval));
+            Q4_TRY(alloc_rt(t16_r * t16_b * 16u * 4u, &sc.df_t16_bid));
+            Q4_TRY(alloc_rt(t16_r * 16u * 4u, &sc.df_t16_val));
+            Q4_TRY(alloc_rt(t16_r * 16u * 4u, &sc.df_t16_id));
         }
         if (mtp_active) {
             Q4_TRY(alloc_rt(r * D * 2, &sc.me));
@@ -991,41 +1005,58 @@ struct Qwen4Engine::Impl {
     Status init_head_screen() {
         screen_ok = false;
         q4_draft_ok = false;
-        // P6: FITQ bundles have no BF16 lm_head operand to quantise -> full (rows-exact) FITQ head only.
-        if (no_screen || w->fitq || !w->lm_head.valid() || !(D == 512u || D == 1024u || D == 2048u) ||
-            (D % 16u) != 0 || !a16(w->lm_head)) {
-            return Status::Ok();
+        const bool dim_ok = (D == 512u || D == 1024u || D == 2048u);
+        const bool can_screen = !no_screen && !w->fitq && w->lm_head.valid() && dim_ok && (D % 16u) == 0 &&
+                                a16(w->lm_head);
+        const bool fitq_q4_head = w->fitq && w->fq_lm_head.valid() && w->fq_lm_head.w.code == FitqCode::Plain8 &&
+                                  w->fq_lm_head.w.rot_out == 1u && a16(w->fq_lm_head.w.streams);
+        const bool bf16_q4_head = !w->fitq && w->lm_head.valid() && a16(w->lm_head);
+        const bool want_q4 = ((mtp_active && !w->fitq && !no_m5_mtp_q4_head) || (df != nullptr && !no_p6b_df_opt)) &&
+                             k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 && (fitq_q4_head || bf16_q4_head);
+        if (!can_screen && !want_q4) return Status::Ok();
+        if (can_screen) {
+            const uint64_t hr = no_m5_batch_screen ? 1u : kMaxDecodeBatch;
+            Q4_TRY(alloc_rt(uint64_t(V) * D, &sc.head_q));
+            Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_scale));
+            Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_err));
+            Q4_TRY(alloc_rt(hr * V * 4, &sc.hs_hi));
+            Q4_TRY(alloc_rt(hr * head_screen_blocks(V) * 4, &sc.hs_blk));
+            Q4_TRY(alloc_rt(hr * kHeadScreenChunks * kHeadScreenCap * 4, &sc.hs_cand));
+            Q4_TRY(alloc_rt(hr * kHeadScreenChunks * 4, &sc.hs_ccnt));
+            Q4_TRY(alloc_rt(hr * kHeadScreenCap * 4, &sc.hs_list));
+            Q4_TRY(alloc_rt(hr * 16, &sc.hs_hdr));
+            Q4_TRY(alloc_rt(16, &sc.hs_ind));
+            Q4_TRY(alloc_rt(hr * 8, &sc.hs_info));
         }
-        const uint64_t hr = no_m5_batch_screen ? 1u : kMaxDecodeBatch;
-        Q4_TRY(alloc_rt(uint64_t(V) * D, &sc.head_q));
-        Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_scale));
-        Q4_TRY(alloc_rt(uint64_t(V) * 4, &sc.head_err));
-        Q4_TRY(alloc_rt(hr * V * 4, &sc.hs_hi));
-        Q4_TRY(alloc_rt(hr * head_screen_blocks(V) * 4, &sc.hs_blk));
-        Q4_TRY(alloc_rt(hr * kHeadScreenChunks * kHeadScreenCap * 4, &sc.hs_cand));
-        Q4_TRY(alloc_rt(hr * kHeadScreenChunks * 4, &sc.hs_ccnt));
-        Q4_TRY(alloc_rt(hr * kHeadScreenCap * 4, &sc.hs_list));
-        Q4_TRY(alloc_rt(hr * 16, &sc.hs_hdr));
-        Q4_TRY(alloc_rt(16, &sc.hs_ind));
-        Q4_TRY(alloc_rt(hr * 8, &sc.hs_info));
-        const bool q4 = mtp_active && !no_m5_mtp_q4_head && k.opts().m5_q4_draft && (D % 64u) == 0;
-        if (q4) {
+        if (want_q4) {
             Q4_TRY(alloc_rt(head_q4_bytes(V, D), &sc.head_q4));
             Q4_TRY(alloc_rt(head_q4_scale_bytes(V, D), &sc.head_q4_scale));
-            Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_val));
-            Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_id));
+            if (mtp_active) {
+                Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_val));
+                Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_id));
+            }
         }
         Q4_TRY(stream->begin_frame());
-        HeadQuantArgs hq{w->lm_head, sc.head_q.view(), sc.head_scale.view(), sc.head_err.view(), V, D};
-        Q4_TRY(k.head_quantize_fp8(*stream, hq));
-        if (q4) {
-            HeadQ4QuantArgs qa{};
-            qa.w = w->lm_head; qa.q4 = sc.head_q4.view(); qa.scales = sc.head_q4_scale.view(); qa.vocab = V; qa.d = D;
-            Q4_TRY(k.head_quantize_q4_g64(*stream, qa));
+        if (can_screen) {
+            HeadQuantArgs hq{w->lm_head, sc.head_q.view(), sc.head_scale.view(), sc.head_err.view(), V, D};
+            Q4_TRY(k.head_quantize_fp8(*stream, hq));
+        }
+        if (want_q4) {
+            if (fitq_q4_head) {
+                HeadQ4Plain8QuantArgs qp{};
+                qp.w_u8 = w->fq_lm_head.w.streams; qp.s_row = w->fq_lm_head.w.s_row;
+                qp.q4 = sc.head_q4.view(); qp.scales = sc.head_q4_scale.view();
+                qp.vocab = V; qp.d = D; qp.unit = w->fq_lm_head.w.unit;
+                Q4_TRY(k.head_quantize_q4_g64_plain8(*stream, qp));
+            } else {
+                HeadQ4QuantArgs qa{};
+                qa.w = w->lm_head; qa.q4 = sc.head_q4.view(); qa.scales = sc.head_q4_scale.view(); qa.vocab = V; qa.d = D;
+                Q4_TRY(k.head_quantize_q4_g64(*stream, qa));
+            }
         }
         Q4_TRY(commit_wait());
-        screen_ok = true;
-        q4_draft_ok = q4;
+        screen_ok = can_screen;
+        q4_draft_ok = want_q4;
         return Status::Ok();
     }
 
@@ -1176,14 +1207,18 @@ struct Qwen4Engine::Impl {
         o.q        = take(M * K, MX * KX);
         o.s_x      = take(M * (K / 256 + 1) * 4, MX * (KX / 256 + 1) * 4);
         o.qsum     = take(M * (K / 256 + 1) * 4, MX * (KX / 256 + 1) * 4);
-        o.part     = take(uint64_t(8) * fq_nmax * 4, uint64_t(8) * fq_nmax * 4);
+        const uint64_t part_cap = std::max<uint64_t>(uint64_t(8) * fq_nmax * 4,
+                                                     uint64_t(8) * kMaxTokensPerStep * 8192u * 4);
+        o.part     = take(part_cap, part_cap);
         return o;
     }
     uint64_t fq_ws_bytes() const {
         auto a256 = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
         const uint64_t MX = RX, KX = fq_kmax;
+        const uint64_t part_cap = std::max<uint64_t>(uint64_t(8) * fq_nmax * 4,
+                                                     uint64_t(8) * kMaxTokensPerStep * 8192u * 4);
         return a256(MX * KX * 4) + a256(MX * KX * 2) + a256(MX * 4) + a256(MX * KX) +
-               2u * a256(MX * (KX / 256 + 1) * 4) + a256(uint64_t(8) * fq_nmax * 4) + 256u;
+               2u * a256(MX * (KX / 256 + 1) * 4) + a256(part_cap) + 256u;
     }
     void fq_reset() noexcept { fq_rot.valid = false; }
 
@@ -1224,15 +1259,26 @@ struct Qwen4Engine::Impl {
         const uint32_t ys = y_stride ? y_stride : N;
         const uint32_t esz = out_f32 ? 4u : 2u;
         if (tier == 0) {
+            // Fixed per-(N, K) split-K (never depends on Rr) to saturate 40 GPU cores on R=1..8 decode without
+            // breaking rows-exact parity.
+            uint32_t sk = 1u;
+            if (o.opt && (K % 16u) == 0u) {
+                const uint32_t kt = K / 16u;
+                if (N <= 1024u && (kt % 8u) == 0u) sk = 8u;
+                else if (N <= 2048u && (kt % 4u) == 0u) sk = 4u;
+                else if (N <= 4096u && (kt % 2u) == 0u) sk = 2u;
+                if (uint64_t(sk) * kMaxTokensPerStep * N * 4ULL > ws.part.size) sk = 1u;
+            }
             for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
                 const uint32_t Rr = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
                 FitqGemvArgs g{};
                 g.code = q.w.code; g.streams = q.w.streams; g.s_row = q.w.s_row; g.out_signs = q.w.out_signs;
                 g.x_rot = ws.x_rot.slice(uint64_t(t0) * K * 4, uint64_t(Rr) * K * 4);
                 g.y = y.slice(uint64_t(t0) * ys * esz, uint64_t(Rr) * ys * esz);
-                g.part = ws.part; g.rows = Rr; g.n = N; g.k = K; g.rot_out = q.w.rot_out; g.split_k = 1;
+                g.part = ws.part; g.rows = Rr; g.n = N; g.k = K; g.rot_out = q.w.rot_out; g.split_k = sk;
                 g.x_stride = K; g.y_stride = ys; g.unit = q.w.unit; g.out_f32 = out_f32;
                 Q4_TRY(fq.gemv(*stream, g));
+                if (sk > 1u) barrier();
             }
         } else if (tier == 2) {
             FitqGemmNaxA8Args g{};
@@ -1316,7 +1362,37 @@ struct Qwen4Engine::Impl {
         fq_reset();
         Q4_TRY(lin(f, sc.m_shh.view(), Mw.fq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
         barrier();
-        // Routed experts: σ_gu rotation of x (STRICT FP32), reused from the cache when it is still resident.
+        // Shared/routed experts: GPU-driven NAX prefill on >= 16-row passes when opt is active,
+        // else rows-exact <= 8-row decode (fast indirect/split-K/prerot or legacy P6b loop under NO_P6B_FITQ_OPT).
+        if (f.nax && fq.opts().nax && fq.opts().opt && E <= 1024u && (Iff % 256u) == 0u && (D % 128u) == 0u &&
+            sc.nax_ws.valid()) {
+            fq_reset();
+            FitqMoeNaxGpuArgs ga{};
+            ga.x = sc.x_in.view(); ga.sign_gu = X.sign_gu; ga.ids = sc.m_ids.view(); ga.weights = sc.m_w.view();
+            ga.gate_up_refs = X.gate_up_refs; ga.down_refs = X.down_refs; ga.out = sc.y.view();
+            ga.workspace = sc.nax_ws.view(); ga.tokens = rows; ga.top_k = K; ga.n_experts = E;
+            ga.d_model = D; ga.d_ff = Iff; ga.x_stride = D; ga.out_stride = D; ga.rot_gu = X.rot_gu;
+            ga.ct_mask_gu = X.ct_mask_gu; ga.ct_mask_dn = X.ct_mask_dn; ga.act = FitqMoeActivation::SiluSwiglu;
+            ga.skip_combine = true;
+            BufferView y_sorted, inv;
+            Q4_TRY(fq.moe_nax_gpu(*stream, ga, &y_sorted, &inv));
+            barrier();
+            NaxMoeCombineInvArgs ca{};
+            ca.y_sorted = y_sorted; ca.inv = inv; ca.ids = sc.m_ids.view();
+            ca.shared = sc.m_sho.view(); ca.shared_gate = sc.m_shgate.view(); ca.out = sc.y.view();
+            ca.hc_x = sc.X.view(); ca.hc_inj = sc.inj.view();
+            ca.tokens = rows; ca.top_k = K; ca.d_model = D; ca.has_shared = true; ca.hc_fuse = true; ca.hc_count = HC;
+            Q4_TRY(nax.moe_combine_inv(*stream, ca));
+            if (f.collect) {
+                barrier(StageBarrier::DispatchToBlit);
+                stream->copy_buffer(sc.m_ids.view(), sc.rt_dump.view(uint64_t(l) * R * K * 4u),
+                                    uint64_t(rows) * K * 4u);
+                barrier(StageBarrier::BlitToDispatch);
+            }
+            barrier();
+            return Status::Ok();
+        }
+        // Routed experts decode / verify: σ_gu rotation of x (STRICT FP32).
         fq_reset();
         const FqWs ws = fq_carve(rows, D);
         {
@@ -1326,8 +1402,13 @@ struct Qwen4Engine::Impl {
             Q4_TRY(fq.rot_in(*stream, r));
             barrier();
         }
-        for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
-            const uint32_t n = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
+        const bool fast_dec = fq.opts().opt && (Iff % 128u) == 0u && (D % 128u) == 0u && Iff <= 2048u &&
+                              sc.fq_moe_dec_ws.valid();
+        const uint32_t dec_sk = (D >= 1024u && ((D / 16u) % 4u) == 0u) ? 4u : 1u;
+        const uint32_t blk = fast_dec ? std::min<uint32_t>(kMaxDecodeBatch, std::max<uint32_t>(1u, 128u / K))
+                                      : kMaxTokensPerStep;
+        for (uint32_t t0 = 0; t0 < rows; t0 += blk) {
+            const uint32_t n = std::min<uint32_t>(blk, rows - t0);
             FitqMoeDecodeArgs d{};
             d.x_rot = ws.x_rot.slice(uint64_t(t0) * D * 4, uint64_t(n) * D * 4);
             d.h = sc.m_h.view(0, uint64_t(n) * K * Iff * 2);
@@ -1337,16 +1418,28 @@ struct Qwen4Engine::Impl {
             d.out = sc.y.view(uint64_t(t0) * D * 2, uint64_t(n) * D * 2);
             d.rows = n; d.top_k = K; d.d_model = D; d.d_ff = Iff; d.x_stride = D; d.out_stride = D;
             d.act = FitqMoeActivation::SiluSwiglu;
-            d.refs = X.gate_up_refs;
-            for (uint32_t ct = 0; ct < 8; ++ct) {
-                if (X.ct_mask_gu & (1u << ct)) Q4_TRY(fq.moe_gate_up(*stream, d, static_cast<FitqCode>(ct + 1u)));
+            if (fast_dec && n * K <= 128u) {
+                FitqMoeDecodeFastArgs fa{};
+                fa.x_rot = d.x_rot; fa.ids = d.ids; fa.weights = d.weights;
+                fa.gate_up_refs = X.gate_up_refs; fa.down_refs = X.down_refs;
+                fa.h = d.h; fa.y = d.y; fa.workspace = sc.fq_moe_dec_ws.view();
+                fa.rows = n; fa.top_k = K; fa.d_model = D; fa.d_ff = Iff; fa.x_stride = D;
+                fa.split_k = dec_sk; fa.ct_mask_gu = X.ct_mask_gu; fa.ct_mask_dn = X.ct_mask_dn;
+                fa.act = FitqMoeActivation::SiluSwiglu;
+                Q4_TRY(fq.moe_decode_fast(*stream, fa));
+                barrier();
+            } else {
+                d.refs = X.gate_up_refs;
+                for (uint32_t ct = 0; ct < 8; ++ct) {
+                    if (X.ct_mask_gu & (1u << ct)) Q4_TRY(fq.moe_gate_up(*stream, d, static_cast<FitqCode>(ct + 1u)));
+                }
+                barrier();
+                d.refs = X.down_refs;
+                for (uint32_t ct = 0; ct < 8; ++ct) {
+                    if (X.ct_mask_dn & (1u << ct)) Q4_TRY(fq.moe_down(*stream, d, static_cast<FitqCode>(ct + 1u)));
+                }
+                barrier();
             }
-            barrier();
-            d.refs = X.down_refs;
-            for (uint32_t ct = 0; ct < 8; ++ct) {
-                if (X.ct_mask_dn & (1u << ct)) Q4_TRY(fq.moe_down(*stream, d, static_cast<FitqCode>(ct + 1u)));
-            }
-            barrier();
             MoeCombineArgs c{};
             c.y_experts = d.y; c.ids = d.ids; c.shared = sc.m_sho.view(uint64_t(t0) * D * 2);
             c.shared_gate = sc.m_shgate.view(uint64_t(t0) * 2); c.out = d.out;
@@ -2765,13 +2858,47 @@ struct Qwen4Engine::Impl {
         Q4_TRY(embed_rows(sc.df_ids.view(), df->x0_scratch(), kk + 1u, 1));
         barrier();
         Q4_TRY(df->encode_block(*stream, slot, S, kk));
-        Q4_TRY(head_logits(df->hfinal().slice(uint64_t(D) * 2u, uint64_t(kk) * D * 2u), sc.logits.view(), kk));
+        const BufferView h_draft = df->hfinal().slice(uint64_t(D) * 2u, uint64_t(kk) * D * 2u);
+        const bool df_q4 = !no_p6b_df_opt && q4_draft_ok && k.opts().m5_q4_draft && kk <= 7u;
+        const bool df_t16 = !no_p6b_df_opt && sc.df_t16_val.valid();
+        if (df_q4) {
+            BufferView hx = h_draft;
+            if (w->fitq) {
+                const FqWs ws = fq_carve(kk, D);
+                FitqRotInArgs r{};
+                r.x = h_draft; r.sign_bits = w->fq_lm_head.sign_in; r.x_bf16 = ws.x_bf16; r.row_sums = ws.row_sums;
+                r.rows = kk; r.cols = D; r.rot_in = w->fq_lm_head.rot_in; r.x_stride = D; r.out_stride = D;
+                Q4_TRY(fq.rot_in_prefill(*stream, r));
+                barrier();
+                hx = ws.x_bf16.slice(0, uint64_t(kk) * D * 2u);
+            }
+            HeadQ4GemvArgs ga{};
+            ga.x = hx; ga.q4 = sc.head_q4.view(); ga.scales = sc.head_q4_scale.view(); ga.logits = sc.logits.view();
+            ga.rows = kk; ga.vocab = V; ga.d = D;
+            Q4_TRY(k.head_q4_gemv(*stream, ga));
+        } else {
+            Q4_TRY(head_logits(h_draft, sc.logits.view(), kk));
+        }
+        if (df_t16) {
+            barrier();
+            LogitsTop16Args ta{};
+            ta.logits = sc.logits.view(); ta.blk_val = sc.df_t16_bval.view(); ta.blk_id = sc.df_t16_bid.view();
+            ta.out_val = sc.df_t16_val.view(); ta.out_id = sc.df_t16_id.view(); ta.rows = kk; ta.vocab = V;
+            Q4_TRY(k.logits_top16(*stream, ta));
+        }
         auto tg = Clock::now();
         Q4_TRY(commit_wait());
         record_gpu_time(tg);
         DFlash2Draft dr{};
-        Q4_TRY(df->select(static_cast<const float*>(sc.logits.host_ptr), kk, t0, S, greedy ? 0.0f : sp->temperature,
-                          seed ^ kDraftSeedSalt, 0.0f, mc.eos_id, &dr));
+        if (df_t16) {
+            Q4_TRY(df->select_top16(static_cast<const float*>(sc.df_t16_val.host_ptr),
+                                    static_cast<const int32_t*>(sc.df_t16_id.host_ptr), kk, t0, S,
+                                    greedy ? 0.0f : sp->temperature, seed ^ kDraftSeedSalt, p6_df_cum_cut,
+                                    mc.eos_id, &dr));
+        } else {
+            Q4_TRY(df->select(static_cast<const float*>(sc.logits.host_ptr), kk, t0, S,
+                              greedy ? 0.0f : sp->temperature, seed ^ kDraftSeedSalt, 0.0f, mc.eos_id, &dr));
+        }
         if (dr.k == 0) return Status::Err(ErrorCode::InvalidArgument, "qwen4: DFlash2 selector drafted nothing");
         DraftQ q[kMaxSpecK];
         for (uint32_t j = 0; j < dr.k; ++j) {
@@ -3814,6 +3941,13 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.p6_dflash2_on = !env_flag(kEnvNoDFlash2) && !I.cfg.draft_model_path.empty();
     I.p6_df_warm    = !env_flag(kEnvNoDfWarm);
     I.p6_tap_fuse   = !env_flag(kEnvNoTapFuse);
+    I.no_p6b_df_opt = env_flag("DYNAMO_NO_P6B_DF_OPT");
+    I.p6_df_cum_cut = I.no_p6b_df_opt ? 0.0f : 0.20f;
+    if (const char* ev = std::getenv("DYNAMO_P6_DF_CUM_CUT"); ev != nullptr && ev[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(ev, &end);
+        if (end != ev && std::isfinite(v) && v >= 0.0f) I.p6_df_cum_cut = v;
+    }
     const bool mtp_possible = !I.no_mtp && (is_fitq ? !I.cfg.mtp_sidecar_path.empty()
                                                     : (mc.mtp_included && mc.mtp_layers == 1));
     {

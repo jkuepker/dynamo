@@ -1232,8 +1232,43 @@ void section_df2_select() {
     CHECK(e.k == 1 && e.ids[0] == g.ids[0]);
     a.k = 8;
     CHECK(dflash2_select(a, &e).code == ErrorCode::InvalidArgument);
+
+    // dflash2_select_top16 == dflash2_select 0-bit across T=0 / T>0 / cum_cut / eos_id.
+    {
+        std::vector<float> cv(size_t(K) * kDfTopK);
+        std::vector<int32_t> ci(size_t(K) * kDfTopK);
+        for (uint32_t s = 0; s < K; ++s) {
+            std::vector<int32_t> order(V);
+            std::iota(order.begin(), order.end(), 0);
+            const float* row = logits.data() + size_t(s) * V;
+            std::stable_sort(order.begin(), order.end(), [&](int32_t x, int32_t y) { return row[x] > row[y]; });
+            for (uint32_t j = 0; j < kDfTopK; ++j) {
+                ci[size_t(s) * kDfTopK + j] = order[j];
+                cv[size_t(s) * kDfTopK + j] = row[order[j]];
+            }
+        }
+        for (float temp : {0.0f, 0.8f}) {
+            for (float cut : {0.0f, 0.20f, 0.99f}) {
+                DFlash2SelectArgs af = a;
+                af.k = K; af.temperature = temp; af.seed = 4242; af.cum_cut = cut; af.eos_id = -1;
+                DFlash2SelectTop16Args at{};
+                at.cand_vals = cv.data(); at.cand_ids = ci.data(); at.selproj = sel.data();
+                at.pred_cb = pred.data(); at.succ_cb = succ.data(); at.cb_rows = V; at.rank = RANK;
+                at.k = K; at.anchor_tok = 7; at.anchor_pos = 100; at.temperature = temp; at.seed = 4242;
+                at.cum_cut = cut; at.eos_id = -1;
+                DFlash2Draft df_full, df_t16;
+                CHECK_OK(dflash2_select(af, &df_full));
+                CHECK_OK(dflash2_select_top16(at, &df_t16));
+                CHECK(df_full.k == df_t16.k && df_full.has_cand_probs == df_t16.has_cand_probs &&
+                      std::memcmp(df_full.ids, df_t16.ids, sizeof df_full.ids) == 0 &&
+                      std::memcmp(df_full.cand_ids, df_t16.cand_ids, sizeof df_full.cand_ids) == 0 &&
+                      std::memcmp(df_full.cand_probs, df_t16.cand_probs, sizeof df_full.cand_probs) == 0 &&
+                      std::memcmp(df_full.draw_probs, df_t16.draw_probs, sizeof df_full.draw_probs) == 0);
+            }
+        }
+    }
     std::printf("[i] df2_select: top-16 candidates, T=0 argmax, T>0 16 retained (id, q) pairs -> sparse Mode B, "
-                "missing probs -> Unsupported, EOS stop\n");
+                "missing probs -> Unsupported, EOS stop, select_top16 == select 0-bit\n");
 }
 
 // ---- j. GPU: tiny BF16 drafter vs the CPU reference, rows-exact ingest, rollback, tap store ------------------

@@ -334,7 +334,7 @@ struct DynFitqExpertRef {
 
 #define DYN_NAX_BM 64u
 #define DYN_NAX_BN 128u
-#define DYN_NAX_BK 64u
+#define DYN_NAX_BK 128u
 #define DYN_NAX_CAP 64u  // cooperative-tensor capacity per thread (64 x 128 / 128 threads)
 
 // Cooperative decode of the [ncols x kc] B chunk (matrix rows nrow0.., k0..) into threadgroup int8 `q - z_ct`
@@ -355,48 +355,62 @@ static inline void dyn_fitq_nax_stage_b(threadgroup int8_t* wt, device const uin
 }
 
 // bfloat A [mrows, K] (device, row stride xs) x NMAT staged int8 B matrices (rows nrow0_i .. + ncols) -> FP32.
-// Calls epi(v0, v1, coop) with v_i[c] the accumulated FP32 value of cooperative element c.
+// Accumulates directly in cooperative tensor register(s) via multiply_accumulate, eliminating scalar spill arrays.
 template <int CT, uint NMAT, typename EPI>
 static inline void dyn_fitq_nax_gemm_bf_i8(device bfloat* A, uint xs, uint mrows, uint K, device const uint* w0,
                                            uint nrow0, device const uint* w1, uint nrow1, uint ncols,
                                            threadgroup int8_t* wt, uint sg, uint lane, thread EPI& epi) {
     using namespace mpp::tensor_ops;
     constexpr auto desc = matmul2d_descriptor(int(DYN_NAX_BM), int(DYN_NAX_BN), static_cast<int>(dynamic_extent),
-                                              false, true, false, matmul2d_descriptor::mode::multiply);
+                                              false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     using TA = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
     using TB = tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>;
-    auto part = op.template get_destination_cooperative_tensor<TA, TB, float>();
-    float v0[DYN_NAX_CAP];
-    float v1[DYN_NAX_CAP];
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0u; i < DYN_NAX_CAP; ++i) {
-        v0[i] = 0.0f;
-        v1[i] = 0.0f;
-    }
-    for (uint k0 = 0u; k0 < K; k0 += DYN_NAX_BK) {
-        const uint kc = min(DYN_NAX_BK, K - k0);
-        TA tA(A + k0, dextents<int, 2>(int(kc), int(mrows)), array<int, 2>{1, int(xs)});
-        TB tB(wt, dextents<int, 2>(int(kc), int(ncols)), array<int, 2>{1, int(DYN_NAX_BK)});
+    if constexpr (NMAT == 1u) {
+        auto acc0 = op.template get_destination_cooperative_tensor<TA, TB, float>();
         _Pragma("clang loop unroll(full)")
-        for (uint mi = 0u; mi < NMAT; ++mi) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            dyn_fitq_nax_stage_b<CT>(wt, mi == 0u ? w0 : w1, K, mi == 0u ? nrow0 : nrow1, ncols, k0, kc, sg, lane);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            op.run(tA, tB, part);
-            _Pragma("clang loop unroll(full)")
-            for (uint16_t i = 0; i < part.get_capacity(); ++i) {
-                if (part.is_valid_element(i)) {
-                    if (mi == 0u) {
-                        v0[i] += part[i];
-                    } else {
-                        v1[i] += part[i];
-                    }
-                }
+        for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+            if (acc0.is_valid_element(i)) {
+                acc0[i] = 0.0f;
             }
         }
+        for (uint k0 = 0u; k0 < K; k0 += DYN_NAX_BK) {
+            const uint kc = min(DYN_NAX_BK, K - k0);
+            TA tA(A + k0, dextents<int, 2>(int(kc), int(mrows)), array<int, 2>{1, int(xs)});
+            TB tB(wt, dextents<int, 2>(int(kc), int(ncols)), array<int, 2>{1, int(DYN_NAX_BK)});
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dyn_fitq_nax_stage_b<CT>(wt, w0, K, nrow0, ncols, k0, kc, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, acc0);
+        }
+        epi(acc0, acc0, acc0);
+    } else {
+        auto acc0 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+        auto acc1 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+            if (acc0.is_valid_element(i)) {
+                acc0[i] = 0.0f;
+            }
+            if (acc1.is_valid_element(i)) {
+                acc1[i] = 0.0f;
+            }
+        }
+        for (uint k0 = 0u; k0 < K; k0 += DYN_NAX_BK) {
+            const uint kc = min(DYN_NAX_BK, K - k0);
+            TA tA(A + k0, dextents<int, 2>(int(kc), int(mrows)), array<int, 2>{1, int(xs)});
+            TB tB(wt, dextents<int, 2>(int(kc), int(ncols)), array<int, 2>{1, int(DYN_NAX_BK)});
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dyn_fitq_nax_stage_b<CT>(wt, w0, K, nrow0, ncols, k0, kc, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, acc0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dyn_fitq_nax_stage_b<CT>(wt, w1, K, nrow1, ncols, k0, kc, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(tA, tB, acc1);
+        }
+        epi(acc0, acc1, acc0);
     }
-    epi(v0, v1, part);
 }
 
 // bfloat A x device uint8 B (plain8 `_u8direct`, N-OP-3): zero staging, one NAX op over the full K.
@@ -413,12 +427,7 @@ static inline void dyn_fitq_nax_gemm_bf_u8(device bfloat* A, uint xs, uint mrows
     TA tA(A, dextents<int, 2>(int(K), int(mrows)), array<int, 2>{1, int(xs)});
     TB tB(W, dextents<int, 2>(int(K), int(ncols)), array<int, 2>{1, int(K)});
     op.run(tA, tB, part);
-    float v0[DYN_NAX_CAP];
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t i = 0; i < part.get_capacity(); ++i) {
-        v0[i] = part.is_valid_element(i) ? part[i] : 0.0f;
-    }
-    epi(v0, v0, part);
+    epi(part, part, part);
 }
 
 // A8 (spec §1.6): int8 A [mrows, K] x staged int8 B -> exact int32 per 256-block, FP32 epilogue per block:
@@ -477,8 +486,8 @@ static inline void dyn_fitq_nax_gemm_i8_i8(device int8_t* Aq, uint xs, uint mrow
 }
 
 // Scatter the FP32 values of rows [16*pass, 16*pass + 16) of the M tile into stage[16][128].
-template <typename C>
-static inline void dyn_nax_stage_rows(threadgroup float* stage, thread const float* v, thread C& ct, uint mrows,
+template <typename V, typename C>
+static inline void dyn_nax_stage_rows(threadgroup float* stage, thread V& v, thread C& ct, uint mrows,
                                       uint pass) {
     _Pragma("clang loop unroll(full)")
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) {

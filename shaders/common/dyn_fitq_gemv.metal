@@ -168,6 +168,78 @@ static inline void dyn_fitq_gemv_impl(device const uint* streams, device const u
     dyn_fitq_gemv_store(buf, out_signs, y, p, tg.x, sg, lane);
 }
 
+// Coalesced row-major plain8 GEMV: all 32 lanes read consecutive 8-byte chunks along K (256-B cacheline bursts)
+// for each row n = nt*16 + nr. Deterministic per-row FMA + simd_sum order preserves R = 1..8 rows-exactness.
+static inline void dyn_fitq_gemv_plain8_impl(device const uchar* u8, device const ushort* s_row,
+                                             device const uint* out_signs, device const float* xr, device void* y,
+                                             device float* part, constant DynFitqGemvParams& p, uint2 tg, uint sg,
+                                             uint lane, threadgroup float* buf) {
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint R = min(p.R, 8u);
+    const uint KT = K / 16u;
+    const uint S = max(p.split_k, 1u);
+    const uint k0 = (tg.y * (KT / S)) * 16u;
+    const uint k1 = k0 + (KT / S) * 16u;
+    const uint nt = tg.x * 8u + sg;
+    for (uint nr = 0u; nr < 16u; ++nr) {
+        const uint n = nt * 16u + nr;
+        if (n >= N) {
+            break;
+        }
+        float acc[8];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 8u; ++r) {
+            acc[r] = 0.0f;
+        }
+        device const uchar* wrow = u8 + ulong(n) * ulong(K);
+        for (uint k = k0 + lane * 8u; k < k1; k += 256u) {
+            const uint2 v = *reinterpret_cast<device const uint2*>(wrow + k);
+            float w[8];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 8u; ++j) {
+                w[j] = float(fitq_byte(v, j)) - 128.0f;
+            }
+            for (uint r = 0u; r < R; ++r) {
+                device const float4* xp =
+                    reinterpret_cast<device const float4*>(xr + ulong(r) * ulong(p.x_stride) + k);
+                const float4 a = xp[0];
+                const float4 b = xp[1];
+                float s = acc[r];
+                s = fma(w[0], a.x, s);
+                s = fma(w[1], a.y, s);
+                s = fma(w[2], a.z, s);
+                s = fma(w[3], a.w, s);
+                s = fma(w[4], b.x, s);
+                s = fma(w[5], b.y, s);
+                s = fma(w[6], b.z, s);
+                s = fma(w[7], b.w, s);
+                acc[r] = s;
+            }
+        }
+        for (uint r = 0u; r < R; ++r) {
+            acc[r] = simd_sum(acc[r]);
+        }
+        if (lane == 0u) {
+            if (S > 1u) {
+                for (uint r = 0u; r < R; ++r) {
+                    part[(ulong(tg.y) * ulong(R) + ulong(r)) * ulong(N) + ulong(n)] = acc[r];
+                }
+            } else {
+                const float sr = fitq_f16(s_row[n]);
+                for (uint r = 0u; r < R; ++r) {
+                    buf[r * 128u + sg * 16u + nr] = (acc[r] * p.unit) * sr;
+                }
+            }
+        }
+    }
+    if (S > 1u) {
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dyn_fitq_gemv_store(buf, out_signs, y, p, tg.x, sg, lane);
+}
+
 #define DYN_FITQ_GEMV_KERNEL(SUF, CT)                                                                            \
     kernel void dyn_fitq_gemv_##SUF(device const uint* streams [[buffer(0)]],                                   \
                                     device const ushort* s_row [[buffer(1)]],                                   \
@@ -189,7 +261,20 @@ DYN_FITQ_GEMV_KERNEL(t3p5, DYN_FITQ_CT_T3P5)
 DYN_FITQ_GEMV_KERNEL(t4, DYN_FITQ_CT_T4)
 DYN_FITQ_GEMV_KERNEL(t5, DYN_FITQ_CT_T5)
 DYN_FITQ_GEMV_KERNEL(t6, DYN_FITQ_CT_T6)
-DYN_FITQ_GEMV_KERNEL(plain8, DYN_FITQ_CT_PLAIN8)
+
+kernel void dyn_fitq_gemv_plain8(device const uint* streams [[buffer(0)]],
+                                 device const ushort* s_row [[buffer(1)]],
+                                 device const uint* out_signs [[buffer(2)]],
+                                 device const float* xr [[buffer(3)]], device void* y [[buffer(4)]],
+                                 device float* part [[buffer(5)]],
+                                 constant DynFitqGemvParams& p [[buffer(6)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float buf[8u * 128u];
+    dyn_fitq_gemv_plain8_impl(reinterpret_cast<device const uchar*>(streams), s_row, out_signs, xr, y, part, p, tg, sg,
+                              lane, buf);
+}
 
 // Split-K combine: acc = Σ_{s ascending} part[s, r, n]; then the identical epilogue. Grid ceil(N/128) x 256.
 kernel void dyn_fitq_gemv_combine(device const float* part [[buffer(0)]], device const ushort* s_row [[buffer(1)]],

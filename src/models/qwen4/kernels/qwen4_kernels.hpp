@@ -181,6 +181,12 @@ enum class Kernel : uint32_t {
     HcUpMixR8Tap,
     HcUpMixR16Tap,
     HcUpMixUaTap,
+    HeadQuantizeQ4G64Plain8,
+    HeadQ4GemvC1,
+    HeadQ4GemvC2,
+    HeadQ4GemvC4,
+    LogitsTop16Stage1,
+    LogitsTop16Stage2,
     Count
 };
 
@@ -234,6 +240,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_hc_mix_tap",
     "qw4_hc_up_mix_r1_tap",       "qw4_hc_up_mix_r4_tap",       "qw4_hc_up_mix_r8_tap",
     "qw4_hc_up_mix_r16_tap",      "qw4_hc_up_mix_ua_tap",
+    "qw4_head_quantize_q4_g64_plain8",
+    "qw4_head_q4_gemv_c1",        "qw4_head_q4_gemv_c2",        "qw4_head_q4_gemv_c4",
+    "qw4_logits_top16_stage1",    "qw4_logits_top16_stage2",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -253,7 +262,8 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::QsaTailCommitAll, "qw4_qsa_tail_commit_all") &&
                   kernel_name_is(Kernel::RingCommitAll, "qw4_ring_commit_all") &&
                   kernel_name_is(Kernel::HcMixTap, "qw4_hc_mix_tap") &&
-                  kernel_name_is(Kernel::HcUpMixUaTap, "qw4_hc_up_mix_ua_tap"),
+                  kernel_name_is(Kernel::HcUpMixUaTap, "qw4_hc_up_mix_ua_tap") &&
+                  kernel_name_is(Kernel::LogitsTop16Stage2, "qw4_logits_top16_stage2"),
               "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
@@ -1129,6 +1139,42 @@ struct HeadQ4ArgmaxArgs {
     uint32_t   d     = 0;      // 512 / 1024 / 2048
 };
 
+// Approximate Q4-g64 draft head from FITQ plain8 (u8 - 128) * unit * f16(s_row[n]).
+struct HeadQ4Plain8QuantArgs {
+    BufferView w_u8;     // U8 [vocab, d]
+    BufferView s_row;    // F16 [vocab]
+    BufferView q4;       // U8 [vocab, d / 2]
+    BufferView scales;   // F16 [vocab, d / 64]
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;
+    float      unit  = 1.0f;
+};
+
+// Multi-row (1..7) Q4-g64 GEMV outputting F32 logits [rows, vocab] in one pass.
+struct HeadQ4GemvArgs {
+    BufferView x;        // BF16 [rows, d]
+    BufferView q4, scales;
+    BufferView logits;   // F32 [rows, vocab]
+    uint32_t   rows  = 1; // 1..7
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0; // 512 / 1024 / 2048
+};
+
+inline constexpr uint32_t top16_blocks(uint32_t vocab) {
+    return vocab <= 262144u ? (vocab == 0u ? 1u : std::min<uint32_t>(256u, (vocab + 1023u) / 1024u)) : 256u;
+}
+
+// Exact GPU top-16 extraction on F32 logits [rows, vocab] (NaN skipped, ties -> lowest id).
+struct LogitsTop16Args {
+    BufferView logits;   // F32 [rows, vocab]
+    BufferView blk_val;  // F32 [rows * top16_blocks(vocab) * 16]
+    BufferView blk_id;   // U32 [rows * top16_blocks(vocab) * 16]
+    BufferView out_val;  // F32 [rows, 16]
+    BufferView out_id;   // I32 [rows, 16]
+    uint32_t   rows  = 1;
+    uint32_t   vocab = 0;
+};
+
 // Fused rmsnorm + rope64 (0-bit == rmsnorm(x -> y) | barrier | rope64(y -> y in place)). y may alias x exactly.
 struct RmsNormRopeArgs {
     BufferView x, w, y;        // BF16
@@ -1307,6 +1353,10 @@ public:
     // Approximate Q4-g64 MTP draft head (engine gate: opts().m5_q4_draft).
     Status head_quantize_q4_g64(MetalCommandStream& s, const HeadQ4QuantArgs& a) const;
     Status head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArgs& a) const;
+    // P6b DFlash2 fast draft head + GPU top-16.
+    Status head_quantize_q4_g64_plain8(MetalCommandStream& s, const HeadQ4Plain8QuantArgs& a) const;
+    Status head_q4_gemv(MetalCommandStream& s, const HeadQ4GemvArgs& a) const;
+    Status logits_top16(MetalCommandStream& s, const LogitsTop16Args& a) const;
     // 0-bit fusions / batched descriptors.
     Status rmsnorm_rope64(MetalCommandStream& s, const RmsNormRopeArgs& a) const;
     Status qsa_compress_batch(MetalCommandStream& s, const QsaCompressBatchArgs& a) const;

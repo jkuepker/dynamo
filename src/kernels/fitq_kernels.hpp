@@ -21,6 +21,8 @@
 //                                   R <= 8 row chunks (rows-exact) instead of the FAST NAX prefill GEMMs.
 //   DYNAMO_NO_P6B_FITQ_U8DIRECT=1 : plain8 NAX uses XOR-0x80 staged int8 (`bfloat x int8`) instead of
 //                                   `plain8_u8direct` (`bfloat x uint8` + `-128 * row_sum` epilogue).
+//   DYNAMO_NO_P6B_FITQ_OPT=1      : disables Phase B opt pack (GPU NAX MoE prefill, coalesced plain8 GEMV split-K,
+//                                   and indirect/split-K/prerot fast MoE decode).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): `int8 x int8 -> int32` for M >= 64 rows.
 
 #include "dynamo/format.hpp"
@@ -86,6 +88,7 @@ uint64_t fitq_weight_bytes(FitqCode code, uint32_t n, uint32_t k) noexcept;
 struct FitqOpts {
     bool nax        = true;   // !DYNAMO_NO_P6B_FITQ_NAX
     bool u8direct   = true;   // !DYNAMO_NO_P6B_FITQ_U8DIRECT
+    bool opt        = true;   // !DYNAMO_NO_P6B_FITQ_OPT
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
 };
 
@@ -110,6 +113,13 @@ enum class FitqKernel : uint32_t {
     MoeGateUpT2, MoeGateUpT2p5, MoeGateUpT3, MoeGateUpT3p5, MoeGateUpT4, MoeGateUpT5, MoeGateUpT6, MoeGateUpPlain8,
     MoeDownT2, MoeDownT2p5, MoeDownT3, MoeDownT3p5, MoeDownT4, MoeDownT5, MoeDownT6, MoeDownPlain8,
     MoeCombine,
+    MoeDecodePlan,
+    MoeGateUpSkT2, MoeGateUpSkT2p5, MoeGateUpSkT3, MoeGateUpSkT3p5, MoeGateUpSkT4, MoeGateUpSkT5, MoeGateUpSkT6,
+    MoeGateUpSkPlain8,
+    MoeGateUpCombine,
+    MoeRotDown,
+    MoeDownPrerotT2, MoeDownPrerotT2p5, MoeDownPrerotT3, MoeDownPrerotT3p5, MoeDownPrerotT4, MoeDownPrerotT5,
+    MoeDownPrerotT6, MoeDownPrerotPlain8,
     // dyn_fitq_gather.metal (STRICT)
     Int8RowGather, Int8RowPleGather,
     // dyn_fitq_rot_prefill.metal (FAST)
@@ -120,7 +130,7 @@ enum class FitqKernel : uint32_t {
     GemmNaxPlain8U8Direct,
     GemmNaxA8T2, GemmNaxA8T2p5, GemmNaxA8T3, GemmNaxA8T3p5, GemmNaxA8T4, GemmNaxA8T5, GemmNaxA8T6, GemmNaxA8Plain8,
     // dyn_fitq_moe_prefill_nax.metal (FAST)
-    MoePrefillGather, MoePrefillRotDown, MoePrefillCombine,
+    MoePrefillScan, MoePrefillBucket, MoePrefillGather, MoePrefillRotDown, MoePrefillCombine,
     MoePrefillGateUpT2, MoePrefillGateUpT2p5, MoePrefillGateUpT3, MoePrefillGateUpT3p5, MoePrefillGateUpT4,
     MoePrefillGateUpT5, MoePrefillGateUpT6, MoePrefillGateUpPlain8,
     MoePrefillDownT2, MoePrefillDownT2p5, MoePrefillDownT3, MoePrefillDownT3p5, MoePrefillDownT4,
@@ -175,7 +185,8 @@ struct FitqNaxParams {  // DynFitqNaxParams
 
 struct FitqMoeNaxParams {  // DynFitqMoeNaxParams
     uint32_t n_assign = 0, top_k = 0, N = 0, K = 0, x_stride = 0, act = 1, ct = 0, out_stride = 0;
-    uint32_t tokens = 0, pad0 = 0, pad1 = 0, pad2 = 0;
+    uint32_t tokens = 0, n_experts = 0, max_tiles = 0, grid_y_gu = 0;
+    uint32_t grid_y_dn = 0, pad0 = 0, pad1 = 0, pad2 = 0;
 };
 
 struct FitqProbeParams {  // DynNaxProbeParams
@@ -277,7 +288,47 @@ struct FitqMoeRoutedArgs {
     FitqMoeActivation act = FitqMoeActivation::SiluSwiglu;
 };
 
-uint64_t fitq_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t d_model, uint32_t d_ff) noexcept;
+uint64_t fitq_moe_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t d_model, uint32_t d_ff,
+                                  uint32_t n_experts = 256) noexcept;
+
+// GPU-driven NAX MoE prefill (zero host sync / CPU tile planning). If `skip_combine`, caller consumes
+// `out_y_sorted` + `out_inv` via a model-specific combiner (e.g., adding shared expert + HcWrite).
+struct FitqMoeNaxGpuArgs {
+    BufferView        x;             // BF16 [tokens, x_stride]
+    BufferView        sign_gu;       // u32 sign bits
+    BufferView        ids;           // I32 [tokens, top_k]
+    BufferView        weights;       // BF16 [tokens, top_k]
+    BufferView        gate_up_refs;  // FitqExpertRef [n_experts]
+    BufferView        down_refs;     // FitqExpertRef [n_experts]
+    BufferView        out;           // BF16 [tokens, out_stride] (unused if skip_combine)
+    BufferView        workspace;     // >= fitq_moe_workspace_bytes(tokens, top_k, d_model, d_ff, n_experts)
+    uint32_t          tokens = 0, top_k = 8, n_experts = 256;
+    uint32_t          d_model = 0, d_ff = 0;
+    uint32_t          x_stride = 0, out_stride = 0;
+    uint32_t          rot_gu = 2048;
+    uint32_t          ct_mask_gu = 0xFFu, ct_mask_dn = 0xFFu;
+    FitqMoeActivation act = FitqMoeActivation::SiluSwiglu;
+    bool              skip_combine = false;
+};
+
+uint64_t fitq_moe_decode_ws_bytes(uint32_t max_rows, uint32_t top_k, uint32_t d_ff, uint32_t split_k) noexcept;
+
+// Fast STRICT rows-exact MoE decode (P = rows * top_k <= 128, P6b optimization):
+// Expert-grouped GPU plan + indirect CT dispatches + gate_up split-K + single rot_down + low-TG-mem down_prerot.
+struct FitqMoeDecodeFastArgs {
+    BufferView        x_rot;         // FP32 [rows, x_stride]
+    BufferView        ids;           // I32 [rows, top_k]
+    BufferView        weights;       // BF16 [rows, top_k]
+    BufferView        gate_up_refs;  // FitqExpertRef [n_experts]
+    BufferView        down_refs;     // FitqExpertRef [n_experts]
+    BufferView        h;             // BF16 [rows * top_k, d_ff]
+    BufferView        y;             // BF16 [rows * top_k, d_model]
+    BufferView        workspace;     // >= fitq_moe_decode_ws_bytes(rows, top_k, d_ff, split_k)
+    uint32_t          rows = 0, top_k = 8, d_model = 0, d_ff = 0, x_stride = 0;
+    uint32_t          split_k = 1;
+    uint32_t          ct_mask_gu = 0xFFu, ct_mask_dn = 0xFFu;
+    FitqMoeActivation act = FitqMoeActivation::SiluSwiglu;
+};
 
 // Decode-path routed MoE pieces (R <= 8 rows, x' already rotated FP32).
 struct FitqMoeDecodeArgs {
@@ -336,6 +387,7 @@ public:
     Status moe_gate_up(MetalCommandStream& s, const FitqMoeDecodeArgs& a, FitqCode code);
     Status moe_down(MetalCommandStream& s, const FitqMoeDecodeArgs& a, FitqCode code);
     Status moe_combine(MetalCommandStream& s, const FitqMoeDecodeArgs& a);
+    Status moe_decode_fast(MetalCommandStream& s, const FitqMoeDecodeFastArgs& a);
     Status gather(MetalCommandStream& s, const FitqGatherArgs& a);  // ids I32 [rows]; hc_streams copies
     Status ple_gather(MetalCommandStream& s, const FitqGatherArgs& a, uint32_t heads);  // ids I32 [rows, heads]
 
@@ -345,6 +397,8 @@ public:
     Status gemm_nax(MetalCommandStream& s, const FitqGemmNaxArgs& a, bool out_f32 = false, uint32_t x_stride = 0,
                     uint32_t y_stride = 0);
     Status gemm_nax_a8(MetalCommandStream& s, const FitqGemmNaxA8Args& a);
+    Status moe_nax_gpu(MetalCommandStream& s, const FitqMoeNaxGpuArgs& a, BufferView* out_y_sorted = nullptr,
+                       BufferView* out_inv = nullptr);
 
     // ---------------- Routed composites (honor FitqOpts) ----------------
     Status linear(MetalCommandStream& s, const FitqLinearArgs& a);

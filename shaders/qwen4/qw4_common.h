@@ -649,12 +649,28 @@ struct Qw4HeadScreenBatchParams {
     qw4_u32 x_stride;       // elements between x rows (% 8 == 0)
 };
 
-// qw4_head_quantize_q4_g64 / qw4_head_q4_argmax_stage1 / _stage2 (approximate MTP draft head).
+// qw4_head_quantize_q4_g64 / qw4_head_q4_argmax_stage1 / _stage2 / qw4_head_q4_gemv (approximate draft head).
 struct Qw4HeadQ4Params {
     qw4_u32 vocab;
-    qw4_u32 d;              // % 64 == 0 (quantize), 512 / 1024 / 2048 (argmax)
+    qw4_u32 d;              // % 64 == 0 (quantize), 512 / 1024 / 2048 (argmax / gemv)
     qw4_u32 groups;         // d / 64 scales per row
-    qw4_u32 n_blocks;       // stage-1 threadgroups (stage 2 input count)
+    qw4_u32 n_blocks;       // stage-1 threadgroups (stage 2 input count) | rows for gemv
+};
+
+// qw4_head_quantize_q4_g64_plain8: FITQ plain8 u8 [V, D] + F16 s_row [V] + unit -> Q4-g64.
+struct Qw4HeadQ4Plain8Params {
+    qw4_u32 vocab;
+    qw4_u32 d;
+    qw4_u32 groups;
+    qw4_f32 unit;
+};
+
+// qw4_logits_top16_stage1 / _stage2: exact per-row top-16 extraction on [rows, vocab] FP32 logits.
+struct Qw4Top16Params {
+    qw4_u32 vocab;
+    qw4_u32 rows;
+    qw4_u32 n_blocks;
+    qw4_u32 _pad0;
 };
 
 // qw4_rmsnorm_rope64: qw4_rmsnorm (Qw4RmsNormParams fields) followed by qw4_rope64 on the BF16 norm output.

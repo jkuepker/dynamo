@@ -1929,6 +1929,62 @@ Status Qwen4Kernels::head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArg
     return Status::Ok();
 }
 
+Status Qwen4Kernels::head_quantize_q4_g64_plain8(MetalCommandStream& s, const HeadQ4Plain8QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "head_quantize_q4_g64_plain8: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 64u) == 0,
+                "head_quantize_q4_g64_plain8: d must be a multiple of 64");
+    QW4_REQUIRE(a16(a.w_u8) && a16(a.q4) && (a.s_row.gpu_addr & 1u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "head_quantize_q4_g64_plain8: misaligned views");
+    QW4_REQUIRE(has(a.w_u8, uint64_t(a.vocab) * a.d) && has(a.s_row, uint64_t(a.vocab) * 2u) &&
+                    has(a.q4, head_q4_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "head_quantize_q4_g64_plain8: view too small");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "head_quantize_q4_g64_plain8: too many groups for a 1D grid");
+    Qw4HeadQ4Plain8Params p{a.vocab, a.d, a.d / 64u, a.unit};
+    const std::array<BufferView, 4> bufs = {a.w_u8, a.s_row, a.q4, a.scales};
+    encode(s, pipeline(Kernel::HeadQuantizeQ4G64Plain8), static_cast<uint32_t>((groups + 255u) / 256u), 1, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q4_gemv(MetalCommandStream& s, const HeadQ4GemvArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q4_gemv: kernels not initialised");
+    Kernel kg = Kernel::Count;
+    if (a.d == 512u) kg = Kernel::HeadQ4GemvC1;
+    else if (a.d == 1024u) kg = Kernel::HeadQ4GemvC2;
+    else if (a.d == 2048u) kg = Kernel::HeadQ4GemvC4;
+    QW4_REQUIRE(a.vocab > 0 && a.rows >= 1u && a.rows <= 7u && kg != Kernel::Count,
+                "head_q4_gemv: rows must be 1..7 and d in {512, 1024, 2048}");
+    QW4_REQUIRE(a16(a.x) && a16(a.q4) && (a.scales.gpu_addr & 1u) == 0 && (a.logits.gpu_addr & 3u) == 0,
+                "head_q4_gemv: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.rows) * a.d * 2u) && has(a.q4, head_q4_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)) &&
+                    has(a.logits, uint64_t(a.rows) * a.vocab * 4u),
+                "head_q4_gemv: view too small");
+    Qw4HeadQ4Params p{a.vocab, a.d, a.d / 64u, a.rows};
+    const std::array<BufferView, 4> bufs = {a.x, a.q4, a.scales, a.logits};
+    encode(s, pipeline(kg), head_q4_blocks(a.vocab), 1, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::logits_top16(MetalCommandStream& s, const LogitsTop16Args& a) const {
+    QW4_REQUIRE(ready_, "logits_top16: kernels not initialised");
+    QW4_REQUIRE(a.rows >= 1u && a.vocab > 0, "logits_top16: bad rows / vocab");
+    const uint32_t nb = top16_blocks(a.vocab);
+    QW4_REQUIRE(has(a.logits, uint64_t(a.rows) * a.vocab * 4u) &&
+                    has(a.blk_val, uint64_t(a.rows) * nb * 16u * 4u) &&
+                    has(a.blk_id, uint64_t(a.rows) * nb * 16u * 4u) &&
+                    has(a.out_val, uint64_t(a.rows) * 16u * 4u) &&
+                    has(a.out_id, uint64_t(a.rows) * 16u * 4u),
+                "logits_top16: view too small");
+    Qw4Top16Params p{a.vocab, a.rows, nb, 0u};
+    const std::array<BufferView, 3> b1 = {a.logits, a.blk_val, a.blk_id};
+    encode(s, pipeline(Kernel::LogitsTop16Stage1), nb, a.rows, 1, 256, b1, p);
+    barrier(s);
+    const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_val, a.out_id};
+    encode(s, pipeline(Kernel::LogitsTop16Stage2), 1, a.rows, 1, 256, b2, p);
+    return Status::Ok();
+}
+
 Status Qwen4Kernels::rmsnorm_rope64(MetalCommandStream& s, const RmsNormRopeArgs& a) const {
     QW4_REQUIRE(ready_, "rmsnorm_rope64: kernels not initialised");
     QW4_REQUIRE(a.rows > 0 && a.heads > 0 && a.head_dim >= QW4_ROT_DIM && a.head_dim <= QW4_ATTN_MAX_HEAD_DIM,

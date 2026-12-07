@@ -338,6 +338,51 @@ Status Qwen4NaxKernels::moe(MetalCommandStream& s, const NaxMoeArgs& a) const {
     return Status::Ok();
 }
 
+Status Qwen4NaxKernels::moe_combine_inv(MetalCommandStream& s, const NaxMoeCombineInvArgs& a) const {
+    QW4N_REQUIRE(ready_, "nax moe_combine_inv: kernels not initialised");
+    const uint32_t D = a.d_model;
+    QW4N_REQUIRE(a.tokens > 0 && a.top_k > 0 && a.top_k <= 16, "nax moe_combine_inv: tokens > 0, top_k in 1..16");
+    QW4N_REQUIRE(D > 0 && (D % 4u) == 0 && aligned16(a.y_sorted), "nax moe_combine_inv: d_model / alignment");
+    const uint32_t os = or_default(a.out_stride, D);
+    const uint32_t ss = or_default(a.shared_stride, D);
+    const uint32_t gs = or_default(a.gate_stride, 1);
+    const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * D);
+    const uint32_t is = or_default(a.inj_stride, a.hc_count);
+    const uint64_t n_assign = uint64_t(a.tokens) * a.top_k;
+    QW4N_REQUIRE(has(a.inv, n_assign * 4u) && has(a.ids, n_assign * 4u) && has(a.out, span(a.tokens, os, D, 2)),
+                 "nax moe_combine_inv: routing/out views too small");
+    if (a.has_shared) {
+        QW4N_REQUIRE(has(a.shared, span(a.tokens, ss, D, 2)) && has(a.shared_gate, span(a.tokens, gs, 1, 2)),
+                     "nax moe_combine_inv: shared views too small");
+    }
+    if (a.hc_fuse) {
+        QW4N_REQUIRE(a.hc_count > 0 && a.hc_count <= 8, "nax moe_combine_inv: hc_count out of range");
+        QW4N_REQUIRE(has(a.hc_x, span(a.tokens, hs, a.hc_count * D, 2)) && has(a.hc_inj, span(a.tokens, is, a.hc_count, 2)),
+                     "nax moe_combine_inv: hc views too small");
+    }
+    Qw4NaxMoeParams p{};
+    p.tokens = a.tokens;
+    p.top_k = a.top_k;
+    p.d_model = D;
+    p.out_stride = os;
+    p.has_shared = a.has_shared ? 1u : 0u;
+    p.shared_stride = ss;
+    p.gate_stride = gs;
+    p.hc_fuse = a.hc_fuse ? 1u : 0u;
+    p.hc_count = a.hc_count;
+    p.hc_row_stride = hs;
+    p.inj_stride = is;
+    p.hf_bitwise = a.hf_bitwise ? 1u : 0u;
+    const std::array<BufferView, 8> b = {a.y_sorted, a.inv, a.ids,
+                                         a.has_shared ? a.shared : BufferView{},
+                                         a.has_shared ? a.shared_gate : BufferView{},
+                                         a.out,
+                                         a.hc_fuse ? a.hc_x : BufferView{},
+                                         a.hc_fuse ? a.hc_inj : BufferView{}};
+    encode(s, pipeline(NaxKernel::MoeCombine), ceil_div(D, 1024u), a.tokens, 1, 256, b, p);
+    return Status::Ok();
+}
+
 // =========================================================================================================
 // QSA indexer scoring (prefill)
 // =========================================================================================================

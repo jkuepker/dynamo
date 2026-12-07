@@ -1469,6 +1469,213 @@ void test_gather() {
     report(nc > 0, "int8row negative control (two's complement instead of u8 - 128) detected: %zu / %u differ", nc, DIM);
 }
 
+// =====================================================================================================================
+// P6b FITQ optimization property tests: coalesced plain8 GEMV, GPU NAX MoE scan/bucket, and fast MoE decode
+// =====================================================================================================================
+void test_p6b_opt() {
+    std::printf("\n-- P6b FITQ opt: coalesced plain8 split-K, GPU moe_nax_gpu vs CPU moe_nax, fast MoE decode (0-bit)\n");
+    Fixture& f = fx();
+    // 1. Coalesced plain8 GEMV across K in {64, 128, 256, 2048}, split_k in {1, 2, 4, 8}, rot_out in {1, 128}.
+    {
+        struct P8Case { uint32_t k, n, rot_out, split; };
+        const P8Case cases[] = {
+            {64, 128, 128, 1},  {64, 128, 128, 2},   {64, 128, 1, 4},
+            {128, 256, 128, 1}, {128, 256, 128, 8},  {256, 512, 128, 4},
+            {2048, 512, 128, 4},{2048, 512, 128, 8}, {2048, 256, 1, 8},
+        };
+        constexpr uint32_t R = 8;
+        Buf x = make_buf(R * 2048 * 4), y8 = make_buf(R * 512 * 4), y1 = make_buf(R * 512 * 4),
+            part = make_buf(uint64_t(8) * R * 512 * 4);
+        for (uint32_t i = 0; i < R * 2048; ++i) {
+            x.as<float>()[i] = float(int(splitmix(0x9810ull + i) % 4097) - 2048) / 2048.0f;
+        }
+        const SpecCode& sc = kSpec[7];  // plain8
+        const uint16_t* s16 = f.s_row.as<uint16_t>();
+        const uint32_t* os = f.out_signs.as<uint32_t>();
+        for (const P8Case& cs : cases) {
+            const bool f32 = cs.rot_out == 1;
+            const uint32_t esz = f32 ? 4 : 2;
+            const FitqWeight w = weight_view(sc, 4096 * 7ULL, cs.n, cs.k, cs.rot_out);
+            auto mk = [&](uint32_t rows, uint32_t r0, const Buf& y) {
+                FitqGemvArgs a;
+                a.code = sc.code; a.streams = w.streams; a.s_row = w.s_row; a.out_signs = w.out_signs;
+                a.x_rot = x.from(uint64_t(r0) * cs.k * 4); a.y = y.from(uint64_t(r0) * cs.n * esz);
+                a.part = part.view(); a.rows = rows; a.n = cs.n; a.k = cs.k; a.rot_out = cs.rot_out;
+                a.split_k = cs.split; a.x_stride = cs.k; a.y_stride = cs.n; a.unit = w.unit; a.out_f32 = f32;
+                return a;
+            };
+            RUN_OK("p8 R=1", {
+                Status st = Status::Ok();
+                for (uint32_t t = 0; st.ok() && t < R; ++t) {
+                    if (t > 0) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    st = FK().gemv(s, mk(1, t, y1));
+                }
+                return st;
+            });
+            bool exact = true;
+            for (uint32_t rr = 2; rr <= R; ++rr) {
+                RUN_OK("p8 R", { return FK().gemv(s, mk(rr, 0, y8)); });
+                exact = exact && std::memcmp(y8.as<uint8_t>(), y1.as<uint8_t>(), size_t(rr) * cs.n * esz) == 0;
+            }
+            const std::vector<uint8_t> q = oracle_rows(sc, f.w.as<uint8_t>() + 4096 * 7ULL, cs.k, 0, cs.n);
+            Cmp cmp;
+            for (uint32_t r : {0u, 7u}) {
+                std::vector<double> xd(x.as<float>() + size_t(r) * cs.k, x.as<float>() + size_t(r + 1) * cs.k);
+                std::vector<double> yr, mag;
+                oracle_dot(sc, q, cs.k, cs.n, xd.data(), s16, 0, 1.0, &yr, &mag);
+                if (cs.rot_out == 128) oracle_rot_out(&yr, &mag, os, 0);
+                for (uint32_t n = 0; n < cs.n; ++n) {
+                    const double g = f32 ? y8.as<float>()[size_t(r) * cs.n + n] : bf2f(y8.as<uint16_t>()[size_t(r) * cs.n + n]);
+                    const double tol = f32 ? (1e-4 * std::fabs(yr[n]) + 5e-5 * mag[n]) : (0.0039 * std::fabs(yr[n]) + 1e-3 * mag[n]);
+                    cmp.add(g, yr[n], tol);
+                }
+            }
+            report(exact && cmp.gate(), "plain8 coalesced [K=%4u N=%3u rot=%3u sk=%u]: R=2..8==R=1 %s; vs FP64 rel_l2 %.2e",
+                   cs.k, cs.n, cs.rot_out, cs.split, exact ? "0-bit" : "MISMATCH", cmp.rel());
+        }
+    }
+
+    // 2. GPU-driven moe_nax_gpu vs CPU-planned moe_nax (0-bit identical) & 3. moe_decode_fast vs oracle / 0-bit R=1..8
+    {
+        constexpr uint32_t E = 6, D = 2048, I = 512, TOPK = 4, TMAX = 128;
+        const int gu_code[E] = {6, 5, 4, 3, 2, 7};
+        const int dn_code[E] = {5, 6, 0, 4, 1, 2};
+        Buf ws = make_buf(fitq_moe_workspace_bytes(TMAX, TOPK, D, I, E)),
+            dec_ws = make_buf(fitq_moe_decode_ws_bytes(16, TOPK, I, 4)),
+            refs_gu = make_buf(E * sizeof(FitqExpertRef)), refs_dn = make_buf(E * sizeof(FitqExpertRef)),
+            sgu = make_buf(D / 8), sdn = make_buf(E * I / 8),
+            x = make_buf(TMAX * D * 2), xrot = make_buf(16 * D * 4),
+            ids = make_buf(TMAX * TOPK * 4), wts = make_buf(TMAX * TOPK * 2),
+            hbuf = make_buf(16 * TOPK * I * 2), ybuf = make_buf(16 * TOPK * D * 2),
+            out_cpu = make_buf(TMAX * D * 2), out_gpu = make_buf(TMAX * D * 2),
+            out_df = make_buf(16 * D * 2), out_df1 = make_buf(D * 2), out_dfs = make_buf(16 * D * 2);
+        fill_random(sgu.as<uint8_t>(), D / 8, 0x71ull);
+        fill_random(sdn.as<uint8_t>(), E * I / 8, 0xD2ull);
+        FitqExpertRef hg[E], hd[E];
+        const uint64_t base = 16ull << 20;
+        uint32_t mask_gu = 0, mask_dn = 0;
+        for (uint32_t e = 0; e < E; ++e) {
+            const SpecCode& g = kSpec[gu_code[e]];
+            const SpecCode& d = kSpec[dn_code[e]];
+            hg[e].streams = f.w.from(base + uint64_t(e) * (4u << 20)).gpu_addr;
+            hg[e].s_row = f.s_row.from(uint64_t(e) * 2048).gpu_addr;
+            hg[e].out_signs = f.out_signs.from(uint64_t(e) * 256).gpu_addr;
+            hg[e].unit = float(g.plain ? 1.0 / 4096.0 : double(float(g.unit)) / 128.0);
+            hg[e].ct = fitq_code_info(g.code)->ct;
+            mask_gu |= 1u << hg[e].ct;
+            hd[e].streams = f.w.from(base + uint64_t(e) * (4u << 20) + (2u << 20)).gpu_addr;
+            hd[e].s_row = f.s_row.from(uint64_t(e + E) * 4096).gpu_addr;
+            hd[e].out_signs = f.out_signs.from(uint64_t(e + E) * 256).gpu_addr;
+            hd[e].sign_in = sdn.from(uint64_t(e) * I / 8).gpu_addr;
+            hd[e].unit = float(d.unit);
+            hd[e].ct = fitq_code_info(d.code)->ct;
+            mask_dn |= 1u << hd[e].ct;
+        }
+        std::memcpy(refs_gu.as<uint8_t>(), hg, sizeof hg);
+        std::memcpy(refs_dn.as<uint8_t>(), hd, sizeof hd);
+        for (uint32_t i = 0; i < TMAX * D; ++i) x.as<uint16_t>()[i] = f2bf(float(int(splitmix(0x410ull + i) % 2001) - 1000) / 300.0f);
+        for (uint32_t t = 0; t < TMAX; ++t) {
+            uint32_t perm[E] = {0, 1, 2, 3, 4, 5};
+            for (uint32_t i = E - 1; i > 0; --i) std::swap(perm[i], perm[splitmix(0x2D5ull + t * 31 + i) % (i + 1)]);
+            for (uint32_t j = 0; j < TOPK; ++j) {
+                ids.as<int32_t>()[t * TOPK + j] = int32_t(perm[j]);
+                wts.as<uint16_t>()[t * TOPK + j] = f2bf(0.1f + float(splitmix(0x4417ull + t * 8 + j) % 800) / 1000.0f);
+            }
+        }
+        ids.as<int32_t>()[5 * TOPK + 3] = -1;
+        ids.as<int32_t>()[67 * TOPK + 1] = -1;
+
+        const FitqOpts saved = FK().opts();
+        FK().set_opts(FitqOpts{});
+        for (uint32_t T : {16u, 64u, 128u}) {
+            RUN_OK("moe cpu nax", {
+                FitqMoeRoutedArgs a;
+                a.x = x.view(); a.sign_gu = sgu.view(); a.ids = ids.view(); a.weights = wts.view();
+                a.gate_up_refs = refs_gu.view(); a.down_refs = refs_dn.view(); a.out = out_cpu.view();
+                a.workspace = ws.view(); a.host_gate_up = hg; a.host_down = hd; a.host_ids = ids.as<int32_t>();
+                a.tokens = T; a.top_k = TOPK; a.n_experts = E; a.d_model = D; a.d_ff = I; a.rot_gu = 2048;
+                a.act = FitqMoeActivation::SiluSwiglu;
+                return FK().moe(s, a);
+            });
+            RUN_OK("moe gpu nax", {
+                FitqMoeNaxGpuArgs ga;
+                ga.x = x.view(); ga.sign_gu = sgu.view(); ga.ids = ids.view(); ga.weights = wts.view();
+                ga.gate_up_refs = refs_gu.view(); ga.down_refs = refs_dn.view(); ga.out = out_gpu.view();
+                ga.workspace = ws.view(); ga.tokens = T; ga.top_k = TOPK; ga.n_experts = E;
+                ga.d_model = D; ga.d_ff = I; ga.rot_gu = 2048;
+                ga.ct_mask_gu = mask_gu; ga.ct_mask_dn = mask_dn;
+                ga.act = FitqMoeActivation::SiluSwiglu; ga.skip_combine = false;
+                return FK().moe_nax_gpu(s, ga);
+            });
+            const bool bit0 = std::memcmp(out_cpu.as<uint8_t>(), out_gpu.as<uint8_t>(), size_t(T) * D * 2) == 0;
+            report(bit0, "MoE prefill GPU scan+bucket T=%3u (mixed codes, -1 slot): vs CPU-planned moe_nax %s",
+                   T, bit0 ? "0-bit" : "MISMATCH");
+        }
+
+        // Fast STRICT decode: split_k=1 must be 0-bit identical to legacy moe(), and split_k=4 must be 0-bit R=2..8 == R=1 + accurate vs split_k=1
+        FitqOpts nonax;
+        nonax.nax = false;
+        FK().set_opts(nonax);
+        RUN_OK("moe legacy R=8", {
+            FitqMoeRoutedArgs a;
+            a.x = x.view(); a.sign_gu = sgu.view(); a.ids = ids.view(); a.weights = wts.view();
+            a.gate_up_refs = refs_gu.view(); a.down_refs = refs_dn.view(); a.out = out_cpu.view();
+            a.workspace = ws.view(); a.host_gate_up = hg; a.host_down = hd; a.host_ids = ids.as<int32_t>();
+            a.tokens = 8; a.top_k = TOPK; a.n_experts = E; a.d_model = D; a.d_ff = I; a.rot_gu = 2048;
+            a.act = FitqMoeActivation::SiluSwiglu;
+            return FK().moe(s, a);
+        });
+        auto run_fast = [&](MetalCommandStream& s, uint32_t rows, uint32_t t0, const Buf& o, uint32_t sk) {
+            FitqRotInArgs ri;
+            ri.x = x.from(uint64_t(t0) * D * 2); ri.sign_bits = sgu.view(); ri.x_rot = xrot.view();
+            ri.rows = rows; ri.cols = D; ri.rot_in = 2048; ri.x_stride = D; ri.out_stride = D;
+            Status st = FK().rot_in(s, ri);
+            if (!st.ok()) return st;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            FitqMoeDecodeFastArgs fa;
+            fa.x_rot = xrot.view(); fa.ids = ids.from(uint64_t(t0) * TOPK * 4);
+            fa.weights = wts.from(uint64_t(t0) * TOPK * 2);
+            fa.gate_up_refs = refs_gu.view(); fa.down_refs = refs_dn.view();
+            fa.h = hbuf.view(); fa.y = ybuf.view(); fa.workspace = dec_ws.view();
+            fa.rows = rows; fa.top_k = TOPK; fa.d_model = D; fa.d_ff = I; fa.x_stride = D;
+            fa.split_k = sk; fa.ct_mask_gu = mask_gu; fa.ct_mask_dn = mask_dn;
+            fa.act = FitqMoeActivation::SiluSwiglu;
+            st = FK().moe_decode_fast(s, fa);
+            if (!st.ok()) return st;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            FitqMoeDecodeArgs ca;
+            ca.y = ybuf.view(); ca.ids = ids.from(uint64_t(t0) * TOPK * 4); ca.out = o.view();
+            ca.rows = rows; ca.top_k = TOPK; ca.d_model = D; ca.d_ff = I; ca.out_stride = D;
+            return FK().moe_combine(s, ca);
+        };
+        RUN_OK("moe fast sk=1", { return run_fast(s, 8, 0, out_df, 1); });
+        const bool sk1_exact = std::memcmp(out_cpu.as<uint8_t>(), out_df.as<uint8_t>(), 8 * D * 2) == 0;
+        report(sk1_exact, "MoE fast decode sk=1 vs legacy STRICT moe() (rot_down + down_prerot + gate_up_sk): %s",
+               sk1_exact ? "0-bit" : "MISMATCH");
+
+        for (uint32_t t = 0; t < 16; ++t) {
+            RUN_OK("moe fast sk=4 R=1", { return run_fast(s, 1, t, out_df1, 4); });
+            std::memcpy(out_dfs.as<uint16_t>() + size_t(t) * D, out_df1.as<uint16_t>(), D * 2);
+        }
+        bool sk4_exact = true;
+        for (uint32_t rr : {2u, 3u, 4u, 8u, 16u}) {
+            RUN_OK("moe fast sk=4 R", { return run_fast(s, rr, 0, out_df, 4); });
+            sk4_exact = sk4_exact && std::memcmp(out_df.as<uint8_t>(), out_dfs.as<uint8_t>(), size_t(rr) * D * 2) == 0;
+        }
+        Cmp fc;
+        double mx = 0.0;
+        for (uint32_t i = 0; i < 8 * D; ++i) mx = std::max(mx, double(std::fabs(bf2f(out_cpu.as<uint16_t>()[i]))));
+        for (uint32_t i = 0; i < 8 * D; ++i) {
+            const double a = bf2f(out_df.as<uint16_t>()[i]);
+            const double b = bf2f(out_cpu.as<uint16_t>()[i]);
+            fc.add(a, b, 0.015 * std::max(1.0, mx) + 0.008 * std::fabs(b));
+        }
+        report(sk4_exact && fc.ok(1e-3), "MoE fast decode grouped sk=4 R in {1..4,8,16} (>8 pairs/expert): rows==1-row %s; vs sk=1 rel_l2 %.2e (%zu bad)",
+               sk4_exact ? "0-bit" : "MISMATCH", fc.rel(), fc.bad);
+        FK().set_opts(saved);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1516,7 +1723,8 @@ int main(int argc, char** argv) {
         };
         const T tests[] = {{"wht", test_wht},       {"unpack", test_unpack}, {"gemv", test_gemv}, {"nax", test_nax},
                            {"nax_shapes", test_nax_shapes},
-                           {"linear", test_linear}, {"moe", test_moe},       {"gather", test_gather}};
+                           {"linear", test_linear}, {"moe", test_moe},       {"gather", test_gather},
+                           {"p6b_opt", test_p6b_opt}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
