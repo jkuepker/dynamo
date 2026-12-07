@@ -605,9 +605,13 @@ class HessianCapture:
         if self.pool_expert_hessian:
             if not self.quantize_inline:
                 return out
+            from concurrent.futures import ThreadPoolExecutor
+
             fac_in = gq.prepare_hessian(Hin_pool, backend=self.backend or gq.default_backend(), device=self.device)
             fac_dn = gq.prepare_hessian(Hdn_pool, backend=self.backend or gq.default_backend(), device=self.device)
-            for e in range(E):
+
+            def _quant_expert(e: int) -> list["pd.DqTensor"]:
+                loc: list["pd.DqTensor"] = []
                 for proj in ("gate", "up", "down"):
                     n_ = f"{prefix}{e}.{proj}_proj.weight"
                     role = al.classify(n_)
@@ -619,13 +623,18 @@ class HessianCapture:
                     ql = pd.quantize_linear(pd.source_rows_fn(self.reader, n_), tuple(self.weights.t[n_].shape), fmt,
                                             seed=pd.seed_for(role, self.base_seed), H=H, factor=fac,
                                             backend=self.backend, device=self.device)
-                    out.append(pd.dq_tensor_for(n_, ql, role, base_seed=self.base_seed,
+                    loc.append(pd.dq_tensor_for(n_, ql, role, base_seed=self.base_seed,
                                                 num_layers=self.cfg.num_layers))
-                if (e & 15) == 15:
-                    self.guard.check(f"L{layer} pool experts ..{e}")
+                return loc
+
+            workers = min(8, os.cpu_count() or 4)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for loc in pool.map(_quant_expert, range(E)):
+                    out.extend(loc)
+            self.guard.check(f"L{layer} pool experts done")
             del fac_in, fac_dn, Hin_pool, Hdn_pool
             gc.collect()
-            self.guard.check(f"L{layer} pool experts done")
+            self.guard.check(f"L{layer} pool experts free")
             return out
         for g0 in range(0, E, self.expert_group):
             g1 = min(E, g0 + self.expert_group)
