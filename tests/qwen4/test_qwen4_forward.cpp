@@ -4247,6 +4247,54 @@ void test_p6_spec_parity(const fs::path& fx) {
             const Status st = open_any_engine(c, &e);
             CHECK(!st.ok() && st.code == ErrorCode::InvalidArgument && !e);
         }
+        // Standalone bundle pairing fallback & precedence:
+        // - Bundle without sibling config.json fails IoError unless tokenizer_dir provides config.json.
+        // - tokenizer_dir fallback enforces strict sha256 pairing (rejects wrong config.json).
+        // - Co-located model_dir/config.json takes precedence over tokenizer_dir/config.json.
+        if (!is_fitq) {
+            const fs::path standalone_dir = F.dir / "standalone_pair";
+            const fs::path wrong_dir = F.dir / "wrong_pair";
+            std::error_code ec;
+            fs::create_directories(standalone_dir, ec);
+            fs::create_directories(wrong_dir, ec);
+            const fs::path standalone_dynamo = standalone_dir / "tiny.dynamo";
+            fs::copy_file(F.dynamo, standalone_dynamo, fs::copy_options::overwrite_existing, ec);
+            CHECK(!ec);
+            std::ofstream(wrong_dir / "config.json", std::ios::binary) << "{\"other_model\": true}\n";
+
+            EngineConfig missing_cfg = cfg_for(SpecMode::DFlash2, true);
+            missing_cfg.model_path = standalone_dynamo.string();
+            missing_cfg.tokenizer_dir.clear();
+            {
+                std::unique_ptr<Qwen4Engine> e;
+                const Status st = open_any_engine(missing_cfg, &e);
+                CHECK(!st.ok() && st.code == ErrorCode::IoError && !e);
+            }
+
+            EngineConfig wrong_tok_cfg = missing_cfg;
+            wrong_tok_cfg.tokenizer_dir = wrong_dir.string();
+            {
+                std::unique_ptr<Qwen4Engine> e;
+                const Status st = open_any_engine(wrong_tok_cfg, &e);
+                CHECK(!st.ok() && st.code == ErrorCode::InvalidArgument && !e);
+            }
+
+            EngineConfig fallback_cfg = missing_cfg;
+            fallback_cfg.tokenizer_dir = F.dir.string();
+            {
+                std::unique_ptr<Qwen4Engine> e;
+                CHECK_OK(open_any_engine(fallback_cfg, &e));
+                CHECK(e != nullptr);
+            }
+
+            EngineConfig precedence_cfg = cfg_for(SpecMode::DFlash2, true);
+            precedence_cfg.tokenizer_dir = wrong_dir.string();
+            {
+                std::unique_ptr<Qwen4Engine> e;
+                CHECK_OK(open_any_engine(precedence_cfg, &e));
+                CHECK(e != nullptr);
+            }
+        }
         // FITQ + --spec mtp (no sidecar) with a drafter configured -> suffix+dflash2.
         if (is_fitq) {
             std::unique_ptr<Qwen4Engine> e;

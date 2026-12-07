@@ -574,19 +574,29 @@ struct Qwen4Engine::Impl {
     }
 
     // Pairing key: SHA-256 of the target's config.json bytes (spec §2.4.2), next to the bundle / container (or
-    // inside it when model_path is a directory).
+    // inside it when model_path is a directory). Falls back to tokenizer_dir/config.json when a standalone
+    // `.dynamo`/`.fitq` file sits outside the HF checkpoint directory.
     Status target_config_sha256(std::string* out) const {
-        std::string p = cfg.model_path;
+        std::string primary = cfg.model_path;
         struct stat sb {};
-        if (::stat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            p += "/config.json";
+        if (::stat(primary.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            primary += "/config.json";
         } else {
-            const size_t sl = p.find_last_of('/');
-            p = (sl == std::string::npos ? std::string(".") : p.substr(0, sl)) + "/config.json";
+            const size_t sl = primary.find_last_of('/');
+            primary = (sl == std::string::npos ? std::string(".") : primary.substr(0, sl)) + "/config.json";
         }
-        std::FILE* fp = std::fopen(p.c_str(), "rb");
+        std::FILE* fp = std::fopen(primary.c_str(), "rb");
+        std::string fallback;
+        if (fp == nullptr && !cfg.tokenizer_dir.empty()) {
+            fallback = cfg.tokenizer_dir;
+            if (fallback.back() != '/') fallback.push_back('/');
+            fallback += "config.json";
+            fp = std::fopen(fallback.c_str(), "rb");
+        }
         if (fp == nullptr) {
-            return Status::Err(ErrorCode::IoError, "qwen4: DFlash2 pairing needs the target config.json: " + p);
+            return Status::Err(ErrorCode::IoError,
+                               "qwen4: DFlash2 pairing needs the target config.json: " + primary +
+                                   (fallback.empty() ? std::string() : (" (also checked " + fallback + ")")));
         }
         std::string bytes;
         char buf[65536];
