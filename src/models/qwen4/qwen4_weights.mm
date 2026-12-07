@@ -5,9 +5,11 @@
 
 #include "qwen4_constants.hpp"
 #include "qwen4_tensor_names.hpp"
+#include "qwen4_weights_impl.hpp"
 
 #include "format/bundle_mmap.hpp"
 
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -24,76 +26,39 @@
 
 namespace dynamo::qwen4 {
 
+using wdetail::align_down;
+using wdetail::align_up;
+using wdetail::is_expert_tensor;
+using wdetail::kIslandMergeGap;
+using wdetail::kPage;
+using wdetail::werr;
+
 namespace {
 
-Status werr(const std::string& msg) { return Status::Err(ErrorCode::FormatError, "qwen4 weights: " + msg); }
-
-#define QW4W_TRY(expr)                    \
-    do {                                  \
-        Status _st = (expr);              \
-        if (!_st.ok()) return _st;        \
-    } while (0)
-
-constexpr uint64_t kPage = kDynamoPageAlign;
-constexpr uint64_t kIslandMergeGap = 1ULL << 20; // merge dense ranges closer than 1 MiB
-
-uint64_t align_down(uint64_t v, uint64_t a) { return v - (v % a); }
-uint64_t align_up(uint64_t v, uint64_t a) { return ((v + a - 1u) / a) * a; }
-
-bool is_expert_tensor(const std::string& name) { return name.find(".mlp.experts.") != std::string::npos; }
+// Container sniff (load time): "FITQ" magic => FITQ v1.0 container, anything else => `.dynamo` path.
+bool path_is_fitq(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char magic[4] = {};
+    const ssize_t n = ::pread(fd, magic, sizeof(magic), 0);
+    ::close(fd);
+    return n == 4 && std::memcmp(magic, "FITQ", 4) == 0;
+}
 
 } // namespace
-
-struct Qwen4Weights::Impl {
-    std::unique_ptr<BundleMmap> bundle;
-    std::vector<MetalBuffer>    spans;        // wrapped wired dense spans
-    std::vector<uint64_t>       span_start;   // relative to the wired slab
-    std::vector<MetalBuffer>    experts;      // restacked per-layer expert buffers
-    std::unordered_map<std::string, BufferView> views;
-    std::vector<std::pair<uintptr_t, uint64_t>> tracked; // host ranges of every engine-created Metal buffer
-    uint64_t wired_bytes = 0;
-    Hash256  model_fp{};
-
-    void track(const MetalBuffer& b) {
-        if (b.host_ptr != nullptr && b.size > 0) tracked.emplace_back(reinterpret_cast<uintptr_t>(b.host_ptr), b.size);
-    }
-
-    Status view(const std::string& name, uint64_t expect_bytes, DType dtype, BufferView* out) const {
-        auto it = views.find(name);
-        if (it == views.end()) return werr("missing tensor " + name);
-        const TensorEntry* e = bundle->find_tensor(name);
-        if (e == nullptr) return werr("missing tensor " + name);
-        if (e->desc.dtype != static_cast<uint16_t>(dtype)) return werr(name + ": unexpected dtype");
-        if (expect_bytes != 0 && e->desc.byte_length != expect_bytes) {
-            return werr(name + ": byte length " + std::to_string(e->desc.byte_length) + " != expected " +
-                        std::to_string(expect_bytes));
-        }
-        *out = it->second;
-        return Status::Ok();
-    }
-
-    Status bf16(const std::string& name, uint64_t elems, BufferView* out) const {
-        return view(name, elems * 2u, DType::BF16, out);
-    }
-
-    Status hc(const std::string& prefix, const Qwen4Config& c, bool inject, HcWeights* out) const {
-        const uint64_t W = c.hc_width();
-        QW4W_TRY(bf16(prefix + names::kHcNorm, W, &out->norm));
-        QW4W_TRY(bf16(prefix + names::kHcDown, uint64_t(c.hc_lowrank) * W, &out->down));
-        QW4W_TRY(bf16(prefix + names::kHcUp, W * c.hc_lowrank, &out->up));
-        if (inject) QW4W_TRY(bf16(prefix + names::kHcInject, uint64_t(c.hc_count) * W, &out->inject));
-        return Status::Ok();
-    }
-};
 
 Qwen4Weights::Qwen4Weights() : impl_(std::make_unique<Impl>()) {}
 Qwen4Weights::~Qwen4Weights() = default;
 
 const void* Qwen4Weights::unwired_base() const noexcept {
-    return impl_->bundle ? impl_->bundle->unwired_data_ptr() : nullptr;
+    if (impl_->bundle) return impl_->bundle->unwired_data_ptr();
+    return impl_->unwired.empty() ? nullptr : reinterpret_cast<const void*>(impl_->unwired.front().first);
 }
 uint64_t Qwen4Weights::unwired_bytes() const noexcept {
-    return impl_->bundle ? impl_->bundle->unwired_mapped_bytes() : 0;
+    if (impl_->bundle) return impl_->bundle->unwired_mapped_bytes();
+    uint64_t n = 0;
+    for (const auto& r : impl_->unwired) n += r.second;
+    return n;
 }
 const Hash256& Qwen4Weights::model_fp() const noexcept { return impl_->model_fp; }
 
@@ -103,18 +68,41 @@ uint64_t Qwen4Weights::unwired_ple_bytes_in_residency_sets() const noexcept { re
 
 ResidencyAudit Qwen4Weights::audit() const noexcept {
     ResidencyAudit a{};
-    const uintptr_t ub = reinterpret_cast<uintptr_t>(unwired_base());
-    const uint64_t  ul = unwired_bytes();
+    std::vector<std::pair<uintptr_t, uint64_t>> ranges = impl_->unwired;
+    if (impl_->bundle && impl_->bundle->unwired_data_ptr() != nullptr && impl_->bundle->unwired_mapped_bytes() > 0) {
+        ranges.emplace_back(reinterpret_cast<uintptr_t>(impl_->bundle->unwired_data_ptr()),
+                            impl_->bundle->unwired_mapped_bytes());
+    }
+    uint64_t ul = 0;
+    for (const auto& r : ranges) ul += r.second;
     a.unwired_slab_bytes = ul;
     a.wired_weight_bytes = impl_->wired_bytes;
     a.weight_spans       = static_cast<uint32_t>(impl_->spans.size());
-    a.bundle_unwired_buffers = impl_->bundle ? impl_->bundle->unwired_buffer_count() : 0;
+    a.bundle_unwired_buffers = impl_->bundle ? impl_->bundle->unwired_buffer_count()
+                             : impl_->fitq   ? impl_->fitq->unwired_buffer_count()
+                                             : 0;
+    auto overlap = [&](uintptr_t p, uint64_t n) {
+        for (const auto& [ub, len] : ranges) {
+            const uintptr_t lo = std::max(p, ub);
+            const uintptr_t hi = std::min(p + n, ub + len);
+            if (hi > lo) a.unwired_bytes_in_residency_sets += hi - lo;
+        }
+    };
     for (const auto& [p, n] : impl_->tracked) {
         ++a.audited_buffers;
-        if (ub == 0 || ul == 0) continue;
-        const uintptr_t lo = std::max(p, ub);
-        const uintptr_t hi = std::min(p + n, ub + ul);
-        if (hi > lo) a.unwired_bytes_in_residency_sets += hi - lo;
+        overlap(p, n);
+    }
+    if (impl_->sidecar) {
+        // The MTP sidecar's own wrapped spans (FP8 `.dynamo`) are audited against THIS bundle's unwired ranges too.
+        for (const auto& [p, n] : impl_->sidecar->impl_->tracked) {
+            ++a.audited_buffers;
+            overlap(p, n);
+        }
+        const ResidencyAudit s = impl_->sidecar->audit();
+        a.unwired_bytes_in_residency_sets += s.unwired_bytes_in_residency_sets;
+        a.bundle_unwired_buffers += s.bundle_unwired_buffers;
+        a.wired_weight_bytes += s.wired_weight_bytes;
+        a.weight_spans += s.weight_spans;
     }
     // Any BundleMmap unwired wrapper would sit in the device's residency bookkeeping: count it as fully exposed.
     if (a.bundle_unwired_buffers != 0) a.unwired_bytes_in_residency_sets += ul;
@@ -124,6 +112,7 @@ ResidencyAudit Qwen4Weights::audit() const noexcept {
 Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, const Qwen4Config& c,
                           const WeightLoadOptions& opts, std::unique_ptr<Qwen4Weights>* out) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "Qwen4Weights::load: null out");
+    if (!opts.mtp_only && path_is_fitq(bundle_path)) return load_fitq(device, bundle_path, c, opts, out);
     std::unique_ptr<Qwen4Weights> w(new Qwen4Weights());
     Impl& I = *w->impl_;
 
@@ -146,9 +135,12 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
 
     // ---- 1. dense wired byte ranges -> islands -> wrapped spans ------------------------------------------------
     struct Range { uint64_t lo, hi; };
-    const bool want_mtp = opts.load_mtp && c.mtp_included && c.mtp_layers == 1;
+    const bool want_mtp = (opts.load_mtp || opts.mtp_only) && c.mtp_included && c.mtp_layers == 1;
+    if (opts.mtp_only && !want_mtp) return werr("MTP sidecar carries no 1-layer MTP module");
     auto skip_dense = [&](const TensorEntry& e, const std::string& name) {
-        return e.unwired || is_expert_tensor(name) || (!want_mtp && (e.desc.tensor_flags & kTensorMtpModule) != 0);
+        const bool is_mtp = (e.desc.tensor_flags & kTensorMtpModule) != 0;
+        if (opts.mtp_only && !is_mtp) return true;   // sidecar: the trunk is never wrapped
+        return e.unwired || is_expert_tensor(name) || (!want_mtp && is_mtp);
     };
     std::vector<Range> ranges;
     for (const TensorEntry& e : I.bundle->tensors()) {
@@ -204,9 +196,11 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
 
     // ---- 2. trunk tensors ---------------------------------------------------------------------------------------
     const uint64_t D = c.hidden, V = c.vocab, W = c.hc_width();
-    QW4W_TRY(I.bf16(names::kEmbed, V * D, &w->embed));
-    QW4W_TRY(I.bf16(names::kLmHead, V * D, &w->lm_head));
-    QW4W_TRY(I.hc(names::kMixer, c, /*inject=*/false, &w->mixer));
+    if (!opts.mtp_only) {
+        QW4W_TRY(I.bf16(names::kEmbed, V * D, &w->embed));
+        QW4W_TRY(I.bf16(names::kLmHead, V * D, &w->lm_head));
+        QW4W_TRY(I.hc(names::kMixer, c, /*inject=*/false, &w->mixer));
+    }
 
     const uint64_t E = c.num_experts, Iff = c.moe_inter, Is = c.shared_inter;
     const uint64_t eg = Iff * D;                                    // bytes of one expert gate/up/down (E4M3)
@@ -274,8 +268,8 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
         Status             st = Status::Ok();
     };
     std::vector<RestackJob> jobs;
-    w->layers.resize(c.num_layers);
-    for (uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!opts.mtp_only) w->layers.resize(c.num_layers);
+    for (uint32_t l = 0; l < (opts.mtp_only ? 0u : c.num_layers); ++l) {
         QW4W_TRY(load_layer(names::layer(l), c.is_full[l] != 0, c.sub_index[l], &w->layers[l]));
         jobs.push_back(RestackJob{names::mlp(l), &w->layers[l].moe.experts, {}, {}, Status::Ok()});
     }
@@ -383,7 +377,7 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
     }
 
     // ---- 3. PLE ---------------------------------------------------------------------------------------------------
-    if (c.ple.present) {
+    if (c.ple.present && !opts.mtp_only) {
         PleWeights& P = w->ple;
         const std::string pp = names::ple(c.ple.layer);
         P.present = true;

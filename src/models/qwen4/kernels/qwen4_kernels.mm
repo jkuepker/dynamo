@@ -883,10 +883,11 @@ Status Qwen4Kernels::hc_read(MetalCommandStream& s, const HcReadArgs& a) const {
     QW4_TRY(bf16_gemv(s, gu));
     barrier(s);
 
-    Qw4HcMixParams mp{a.rows, a.d_model, a.hc_count, W, W, a.d_model, 0, 0};
-    const std::array<BufferView, 3> mb = {a.normed, a.u, a.x_in};
-    encode(s, pipeline(Kernel::HcMix), ceil_div(a.d_model, 256u), a.rows, 1, 256, mb, mp);
-    return Status::Ok();
+    HcMixArgs mx{};
+    mx.normed = a.normed; mx.u = a.u; mx.x_in = a.x_in; mx.rows = a.rows; mx.d_model = a.d_model;
+    mx.hc_count = a.hc_count; mx.n_row_stride = W; mx.u_row_stride = W; mx.out_stride = a.d_model;
+    mx.tap = a.tap; mx.tap_stride = a.tap_stride;
+    return hc_mix(s, mx);
 }
 
 // M4 fused HcRead (contract §3.2, bit-identical to the 5-dispatch M3 sequence above):
@@ -918,7 +919,7 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
 
     HcUpMixArgs m{};
     m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = a.rows; m.d_model = a.d_model;
-    m.hc_count = a.hc_count; m.rank = a.rank;
+    m.hc_count = a.hc_count; m.rank = a.rank; m.tap = a.tap; m.tap_stride = a.tap_stride;
     return hc_up_mix(s, m);
 }
 
@@ -935,22 +936,36 @@ Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) cons
     QW4_REQUIRE(has(a.w_up, uint64_t(W) * a.rank * 2u), "hc_up_mix: w_up view too small");
     QW4_REQUIRE(has(a.normed, span(a.rows, ns, W, 2)), "hc_up_mix: normed view too small");
     QW4_REQUIRE(has(a.x_in, span(a.rows, os, a.d_model, 2)), "hc_up_mix: x_in view too small");
+    const bool tap = a.tap.valid();
+    if (tap) {
+        QW4_REQUIRE(a.tap_stride >= a.d_model && has(a.tap, span(a.rows, a.tap_stride, a.d_model, 2)),
+                    "hc_up_mix: tap view too small");
+    }
     const bool aligned = (as % 8u) == 0 && a16(a.a) && a16(a.w_up);
     for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
         const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
-        Kernel kk = Kernel::HcUpMixUa;
+        Kernel kk = tap ? Kernel::HcUpMixUaTap : Kernel::HcUpMixUa;
         if (aligned) {
-            kk = rr == 1 ? Kernel::HcUpMixR1 : rr <= 4 ? Kernel::HcUpMixR4 : rr <= 8 ? Kernel::HcUpMixR8
-                                                                                 : Kernel::HcUpMixR16;
+            if (tap) {
+                kk = rr == 1 ? Kernel::HcUpMixR1Tap : rr <= 4 ? Kernel::HcUpMixR4Tap
+                                                    : rr <= 8 ? Kernel::HcUpMixR8Tap : Kernel::HcUpMixR16Tap;
+            } else {
+                kk = rr == 1 ? Kernel::HcUpMixR1 : rr <= 4 ? Kernel::HcUpMixR4 : rr <= 8 ? Kernel::HcUpMixR8
+                                                                                     : Kernel::HcUpMixR16;
+            }
         }
-        Qw4HcUpMixParams p{rr, a.d_model, a.hc_count, a.rank, as, ns, os, 0};
-        const std::array<BufferView, 4> bufs = {
-            a.a.slice(uint64_t(r0) * as * 2u, span(rr, as, a.rank, 2)),
-            a.w_up,
-            a.normed.slice(uint64_t(r0) * ns * 2u, span(rr, ns, W, 2)),
-            a.x_in.slice(uint64_t(r0) * os * 2u, span(rr, os, a.d_model, 2)),
-        };
-        encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+        Qw4HcUpMixParams p{rr, a.d_model, a.hc_count, a.rank, as, ns, os, tap ? a.tap_stride : 0u};
+        const BufferView av = a.a.slice(uint64_t(r0) * as * 2u, span(rr, as, a.rank, 2));
+        const BufferView nv = a.normed.slice(uint64_t(r0) * ns * 2u, span(rr, ns, W, 2));
+        const BufferView xv = a.x_in.slice(uint64_t(r0) * os * 2u, span(rr, os, a.d_model, 2));
+        if (tap) {
+            const std::array<BufferView, 5> bufs = {
+                av, a.w_up, nv, xv, a.tap.slice(uint64_t(r0) * a.tap_stride * 2u, span(rr, a.tap_stride, a.d_model, 2))};
+            encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+        } else {
+            const std::array<BufferView, 4> bufs = {av, a.w_up, nv, xv};
+            encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+        }
     }
     return Status::Ok();
 }
@@ -982,6 +997,14 @@ Status Qwen4Kernels::hc_mix(MetalCommandStream& s, const HcMixArgs& a) const {
     QW4_REQUIRE(has(a.normed, span(a.rows, ns, W, 2)) && has(a.u, span(a.rows, us, W, 2)) &&
                     has(a.x_in, span(a.rows, os, a.d_model, 2)),
                 "hc_mix: view too small");
+    if (a.tap.valid()) {
+        QW4_REQUIRE(a.tap_stride >= a.d_model && has(a.tap, span(a.rows, a.tap_stride, a.d_model, 2)),
+                    "hc_mix: tap view too small");
+        Qw4HcMixParams p{a.rows, a.d_model, a.hc_count, ns, us, os, a.tap_stride, 0};
+        const std::array<BufferView, 4> bufs = {a.normed, a.u, a.x_in, a.tap};
+        encode(s, pipeline(Kernel::HcMixTap), ceil_div(a.d_model, 256u), a.rows, 1, 256, bufs, p);
+        return Status::Ok();
+    }
     Qw4HcMixParams p{a.rows, a.d_model, a.hc_count, ns, us, os, 0, 0};
     const std::array<BufferView, 3> bufs = {a.normed, a.u, a.x_in};
     encode(s, pipeline(Kernel::HcMix), ceil_div(a.d_model, 256u), a.rows, 1, 256, bufs, p);

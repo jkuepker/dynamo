@@ -9,6 +9,7 @@
 #include "format/json_meta.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 namespace dynamo::qwen4 {
@@ -58,6 +59,58 @@ bool is_prime(uint64_t v) noexcept {
         if ((v % d) == 0) return false;
     }
     return true;
+}
+
+// FITQ v1.0 container (P6 spec §2.2.2): the HF model config lives in the header at `meta.model.config`
+// (`text_config` for the multimodal checkpoint), else in `config.json` next to the container. It is re-expressed
+// as the `.dynamo` v2 "dims" block so ONE validator covers both containers.
+Status fitq_synthetic_meta(const BundleInfo& info, std::string* out) {
+    format::JsonMeta hdr;
+    QW4C_TRY(format::JsonMeta::parse(info.json_meta, &hdr));
+    std::string text;
+    if (hdr.is_object("/meta/model/config/text_config")) {
+        QW4C_TRY(hdr.get_object_json("/meta/model/config/text_config", &text));
+    } else if (hdr.is_object("/meta/model/config")) {
+        QW4C_TRY(hdr.get_object_json("/meta/model/config", &text));
+    } else {
+        // config.json next to the container (staged-asset layout).
+        const size_t cut = info.path.find_last_of('/');
+        const std::string dir = cut == std::string::npos ? std::string(".") : info.path.substr(0, cut);
+        std::string cfg_json;
+        if (FILE* f = std::fopen((dir + "/config.json").c_str(), "rb")) {
+            char buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) cfg_json.append(buf, n);
+            std::fclose(f);
+        }
+        if (cfg_json.empty()) return fmt_err("FITQ container has no meta.model.config and no config.json next to it");
+        format::JsonMeta cj;
+        QW4C_TRY(format::JsonMeta::parse(cfg_json, &cj));
+        if (cj.is_object("/text_config")) {
+            QW4C_TRY(cj.get_object_json("/text_config", &text));
+        } else {
+            QW4C_TRY(cj.get_object_json("", &text));
+        }
+    }
+    format::JsonMeta tc;
+    QW4C_TRY(format::JsonMeta::parse(text, &tc));
+    uint64_t V = 0;
+    QW4C_TRY(tc.get_u64("/vocab_size", &V));
+    int64_t eos = -1, im_end = -1, bos = -1;
+    try_i64(tc, "/eos_token_id", &eos);
+    try_i64(tc, "/bos_token_id", &bos);
+    if (!try_i64(tc, "/im_end_token_id", &im_end) && V == k35bVocab) im_end = k35bImEndId;
+    // MTP is included only when the container actually carries the module (the staged asset: recipe.mtp = "omit").
+    const bool mtp = hdr.has("/tensors/mtp.fc_hidden.weight");
+    std::string s = R"({"schema":"dynamo.bundle/v2","family":"qwen4","family_config_version":)" +
+                    std::to_string(kFamilyConfigVersion) + R"(,"tokenizer":{"kind":"qwen4_tiktoken","vocab_size":)" +
+                    std::to_string(V);
+    if (bos >= 0) s += ",\"bos_id\":" + std::to_string(bos);
+    if (eos >= 0) s += ",\"eos_id\":" + std::to_string(eos);
+    if (im_end >= 0) s += ",\"im_end_id\":" + std::to_string(im_end);
+    s += "},\"dims\":" + text + ",\"mtp\":{\"included\":" + (mtp ? "true" : "false") + "}}";
+    *out = std::move(s);
+    return Status::Ok();
 }
 
 } // namespace
@@ -112,6 +165,15 @@ Status parse_qwen4_config(const BundleInfo& info, Qwen4Config* out) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "parse_qwen4_config: null out");
     if (info.family != ModelFamily::Qwen4) return fmt_err("bundle family is not qwen4");
     if (info.json_meta.empty()) return fmt_err("bundle has no JSON metadata");
+    if (info.container == BundleContainer::Fitq) {
+        BundleInfo synth = info;
+        synth.container = BundleContainer::Dynamo;
+        QW4C_TRY(fitq_synthetic_meta(info, &synth.json_meta));
+        QW4C_TRY(parse_qwen4_config(synth, out));
+        // Identity = the full FITQ header (signature + weights_sha256 + every record), not the synthetic block.
+        out->json_sha = format::hex_encode(format::blake3_hash(info.json_meta.data(), info.json_meta.size()));
+        return Status::Ok();
+    }
 
     format::JsonMeta m;
     QW4C_TRY(format::JsonMeta::parse(info.json_meta, &m));

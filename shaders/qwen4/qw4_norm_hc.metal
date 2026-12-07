@@ -124,13 +124,18 @@ kernel void qw4_hc_lowrank_act(
 // ---------------------------------------------------------------------------------------------------------
 // qw4_hc_mix. Buffers: 0 N BF16 [R, hc*D] | 1 u BF16 [R, hc*D] | 2 x_in BF16 [R, D] | 3 params.
 // Grid (ceil(D / 256), rows) x 256.
+// P6 AttnNext tap epilogue (qw4_hc_mix_tap; DFlash2 targets only): the same x_in bits are also stored to
+// tap[r * p._pad0 (= tap_stride) + c]. Buffers: 0 N | 1 u | 2 x_in | 3 tap | 4 params. qw4_hc_mix (TAP = false)
+// keeps the M3/M4 bindings and code.
 // ---------------------------------------------------------------------------------------------------------
-kernel void qw4_hc_mix(
-    device const ushort*     nrm [[buffer(0)]],
-    device const ushort*     u   [[buffer(1)]],
-    device ushort*           out [[buffer(2)]],
-    constant Qw4HcMixParams& p   [[buffer(3)]],
-    uint2                    gid [[thread_position_in_grid]])
+template <bool TAP>
+inline void qw4_hc_mix_body(
+    device const ushort*     nrm,
+    device const ushort*     u,
+    device ushort*           out,
+    constant Qw4HcMixParams& p,
+    device ushort*           tap,
+    uint2                    gid)
 {
     const uint c = gid.x;
     const uint r = gid.y;
@@ -144,7 +149,32 @@ kernel void qw4_hc_mix(
         const float pv = qw4_rA(m * qw4_bf2f(nrm[ulong(r) * p.n_row_stride + o]));
         acc += pv;
     }
-    out[ulong(r) * p.out_stride + c] = qw4_f2bf(precise::divide(acc, float(p.hc_count)));
+    const ushort v = qw4_f2bf(precise::divide(acc, float(p.hc_count)));
+    out[ulong(r) * p.out_stride + c] = v;
+    if (TAP) {
+        tap[ulong(r) * p._pad0 + c] = v;
+    }
+}
+
+kernel void qw4_hc_mix(
+    device const ushort*     nrm [[buffer(0)]],
+    device const ushort*     u   [[buffer(1)]],
+    device ushort*           out [[buffer(2)]],
+    constant Qw4HcMixParams& p   [[buffer(3)]],
+    uint2                    gid [[thread_position_in_grid]])
+{
+    qw4_hc_mix_body<false>(nrm, u, out, p, out, gid);
+}
+
+kernel void qw4_hc_mix_tap(
+    device const ushort*     nrm [[buffer(0)]],
+    device const ushort*     u   [[buffer(1)]],
+    device ushort*           out [[buffer(2)]],
+    device ushort*           tap [[buffer(3)]],
+    constant Qw4HcMixParams& p   [[buffer(4)]],
+    uint2                    gid [[thread_position_in_grid]])
+{
+    qw4_hc_mix_body<true>(nrm, u, out, p, tap, gid);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -159,16 +189,20 @@ kernel void qw4_hc_mix(
 //          3 x_in BF16 [R, out_stride] | 4 params.  rank % 8 == 0 (AL: a / W_up 16-byte aligned).
 // Grid: ceil(D / 8) threadgroups x 256 threads (8 simdgroups = 8 columns).
 // ---------------------------------------------------------------------------------------------------------
-template <uint RMAX, bool AL>
-kernel void qw4_hc_up_mix(
-    device const ushort*       a    [[buffer(0)]],
-    device const ushort*       w    [[buffer(1)]],
-    device const ushort*       nrm  [[buffer(2)]],
-    device ushort*             out  [[buffer(3)]],
-    constant Qw4HcUpMixParams& p    [[buffer(4)]],
-    uint                       tg   [[threadgroup_position_in_grid]],
-    uint                       sg   [[simdgroup_index_in_threadgroup]],
-    uint                       lane [[thread_index_in_simdgroup]])
+// P6 AttnNext tap epilogue (qw4_hc_up_mix_*_tap): x_in is also stored to tap[r * p._pad0 (= tap_stride) + d]
+// (identical bits). Tap buffers: 0 a | 1 W_up | 2 N | 3 x_in | 4 tap | 5 params. The plain qw4_hc_up_mix_* entry
+// points (TAP = false) keep the M4 bindings and code.
+template <uint RMAX, bool AL, bool TAP>
+inline void qw4_hc_up_mix_body(
+    device const ushort*       a,
+    device const ushort*       w,
+    device const ushort*       nrm,
+    device ushort*             out,
+    constant Qw4HcUpMixParams& p,
+    device ushort*             tap,
+    uint                       tg,
+    uint                       sg,
+    uint                       lane)
 {
     const uint d = tg * 8u + sg;
     if (d >= p.d_model) {
@@ -230,18 +264,60 @@ kernel void qw4_hc_up_mix(
         }
     }
     if (lane < R) {
-        out[ulong(lane) * p.out_stride + d] = qw4_f2bf(precise::divide(xacc, float(p.hc_count)));
+        const ushort v = qw4_f2bf(precise::divide(xacc, float(p.hc_count)));
+        out[ulong(lane) * p.out_stride + d] = v;
+        if (TAP) {
+            tap[ulong(lane) * p._pad0 + d] = v;
+        }
     }
+}
+
+template <uint RMAX, bool AL>
+kernel void qw4_hc_up_mix(
+    device const ushort*       a    [[buffer(0)]],
+    device const ushort*       w    [[buffer(1)]],
+    device const ushort*       nrm  [[buffer(2)]],
+    device ushort*             out  [[buffer(3)]],
+    constant Qw4HcUpMixParams& p    [[buffer(4)]],
+    uint                       tg   [[threadgroup_position_in_grid]],
+    uint                       sg   [[simdgroup_index_in_threadgroup]],
+    uint                       lane [[thread_index_in_simdgroup]])
+{
+    qw4_hc_up_mix_body<RMAX, AL, false>(a, w, nrm, out, p, out, tg, sg, lane);
+}
+
+template <uint RMAX, bool AL>
+kernel void qw4_hc_up_mix_tap(
+    device const ushort*       a    [[buffer(0)]],
+    device const ushort*       w    [[buffer(1)]],
+    device const ushort*       nrm  [[buffer(2)]],
+    device ushort*             out  [[buffer(3)]],
+    device ushort*             tap  [[buffer(4)]],
+    constant Qw4HcUpMixParams& p    [[buffer(5)]],
+    uint                       tg   [[threadgroup_position_in_grid]],
+    uint                       sg   [[simdgroup_index_in_threadgroup]],
+    uint                       lane [[thread_index_in_simdgroup]])
+{
+    qw4_hc_up_mix_body<RMAX, AL, true>(a, w, nrm, out, p, tap, tg, sg, lane);
 }
 
 #define QW4_HC_UP_MIX_SIG                                                                                   \
     device const ushort*, device const ushort*, device const ushort*, device ushort*,                      \
+    constant Qw4HcUpMixParams&, uint, uint, uint
+#define QW4_HC_UP_MIX_TAP_SIG                                                                               \
+    device const ushort*, device const ushort*, device const ushort*, device ushort*, device ushort*,      \
     constant Qw4HcUpMixParams&, uint, uint, uint
 template [[host_name("qw4_hc_up_mix_r1")]]  kernel void qw4_hc_up_mix<1u, true>(QW4_HC_UP_MIX_SIG);
 template [[host_name("qw4_hc_up_mix_r4")]]  kernel void qw4_hc_up_mix<4u, true>(QW4_HC_UP_MIX_SIG);
 template [[host_name("qw4_hc_up_mix_r8")]]  kernel void qw4_hc_up_mix<8u, true>(QW4_HC_UP_MIX_SIG);
 template [[host_name("qw4_hc_up_mix_r16")]] kernel void qw4_hc_up_mix<16u, true>(QW4_HC_UP_MIX_SIG);
 template [[host_name("qw4_hc_up_mix_ua")]]  kernel void qw4_hc_up_mix<16u, false>(QW4_HC_UP_MIX_SIG);
+template [[host_name("qw4_hc_up_mix_r1_tap")]]  kernel void qw4_hc_up_mix_tap<1u, true>(QW4_HC_UP_MIX_TAP_SIG);
+template [[host_name("qw4_hc_up_mix_r4_tap")]]  kernel void qw4_hc_up_mix_tap<4u, true>(QW4_HC_UP_MIX_TAP_SIG);
+template [[host_name("qw4_hc_up_mix_r8_tap")]]  kernel void qw4_hc_up_mix_tap<8u, true>(QW4_HC_UP_MIX_TAP_SIG);
+template [[host_name("qw4_hc_up_mix_r16_tap")]] kernel void qw4_hc_up_mix_tap<16u, true>(QW4_HC_UP_MIX_TAP_SIG);
+template [[host_name("qw4_hc_up_mix_ua_tap")]]  kernel void qw4_hc_up_mix_tap<16u, false>(QW4_HC_UP_MIX_TAP_SIG);
+#undef QW4_HC_UP_MIX_TAP_SIG
 #undef QW4_HC_UP_MIX_SIG
 
 // ---------------------------------------------------------------------------------------------------------

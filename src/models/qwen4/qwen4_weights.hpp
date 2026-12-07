@@ -17,6 +17,7 @@
 
 #include "qwen4_config.hpp"
 #include "kernels/qwen4_kernels.hpp"
+#include "kernels/fitq_kernels.hpp"
 
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
@@ -32,6 +33,38 @@ class BundleMmap;
 
 namespace dynamo::qwen4 {
 
+// ---- P6 FITQ views (spec §2.2-§2.3). A projection is FITQ when `rot_in != 0`, else its BF16 view is used. -------
+// Resolved once at load; the forward picks the path per projection (monomorphic per bundle, no string lookups).
+struct FitqLin {
+    FitqWeight w;                      // code, streams, s_row, out_signs, n, k, rot_out, unit (src/kernels/fitq_kernels.hpp)
+    BufferView sign_in;                // u32 sign bits [ceil(k / 32)] (rot_in > 1)
+    uint32_t   rot_in  = 0;            // 0 => not a FITQ projection
+    uint32_t   sign_id = 0xFFFFFFFFu;  // index of the shared `sign_in` record: equal (sign_id, rot_in, k) => one rotation
+    bool valid() const noexcept { return rot_in != 0; }
+};
+
+// Routed experts (fused gate_up [2I, D] + down [D, I] per expert), FitqExpertRef tables uploaded to a wired buffer.
+struct FitqMoeWeights {
+    bool       present = false;
+    BufferView gate_up_refs, down_refs;            // FitqExpertRef [E] (GPU)
+    std::vector<FitqExpertRef> host_gate_up, host_down;
+    BufferView sign_gu;                            // shared σ_gu bits of the gate_up input rotation
+    uint32_t   rot_gu = 0;
+    uint32_t   sign_id_gu = 0xFFFFFFFFu;           // dedup id of σ_gu (== the shared-expert input sign when shared)
+    uint32_t   ct_mask_gu = 0, ct_mask_dn = 0;     // code-type buckets present among the layer's experts
+};
+
+// One int8row PLE shard (host-only, NEVER a MetalBuffer): E[r, c] = rA((u8[r, c] - 128) * f16(scale[r])).
+struct FitqPleShard {
+    const uint8_t*  u8    = nullptr;   // [rows, head_dim]
+    const uint16_t* scale = nullptr;   // fp16 bits [rows]
+    uint64_t        rows  = 0;
+};
+
+// CPU PLE gather of one FITQ int8row value (spec §2.3.4): exact FP32 product (8 x 11 significant bits), one RNE.
+uint16_t fitq_int8row_to_bf16(uint8_t u8, uint16_t scale_f16) noexcept;
+float    fitq_f16_to_f32(uint16_t h) noexcept;
+
 struct HcWeights {
     BufferView norm;   // BF16 [hc * D] raw w (1 + w applied in-kernel)
     BufferView down;   // BF16 [rank, hc * D]
@@ -45,6 +78,7 @@ struct GdnWeights {
     BufferView a_log, dt_bias;     // BF16 [Hv]
     BufferView norm;               // BF16 [128] (plain w, gated)
     BufferView out;                // BF16 [D, Hv * 128]
+    FitqLin    fq_qkv, fq_z, fq_b, fq_a, fq_out;   // FITQ bundles (BF16 views above stay invalid)
 };
 
 struct AttnWeights {
@@ -52,12 +86,15 @@ struct AttnWeights {
     BufferView q_norm, k_norm;     // BF16 [head_dim]
     BufferView idx_qk;             // BF16 [(ih + 1) * 128, D]
     BufferView idx_q_norm, idx_k_norm; // BF16 [128]
+    FitqLin    fq_q, fq_k, fq_v, fq_o, fq_idx_qk;
 };
 
 struct MoeWeights {
     BufferView       router;       // BF16 [E, D]
     MoeExpertWeights experts;      // stacked (restacked at load)
     BufferView       sh_gate, sh_up, sh_down, sh_gate_scalar;
+    FitqLin          fq_router, fq_sh_gate, fq_sh_up, fq_sh_down, fq_sh_gate_scalar;
+    FitqMoeWeights   fq_experts;
 };
 
 struct LayerWeights {
@@ -106,7 +143,15 @@ struct WeightLoadOptions {
     bool verify_checksums      = false;
     bool load_mtp              = false;   // resolve + wire the MTP module (needs mtp_included && mtp_layers == 1)
     uint32_t restack_jobs      = 0;       // expert restack threads (0 => hardware concurrency); capped at 8
+    // ---- P6 ----
+    bool        verify_fitq_payload = false; // FITQ: full payload verification (tensor_sha256, zero gaps, ...)
+    std::string mtp_sidecar_path;            // FITQ: load ONLY the kTensorMtpModule tensors of this FP8 `.dynamo`
+    bool        mtp_only            = false; // `.dynamo`: resolve + wire only the MTP module (sidecar loading)
 };
+
+// Identity of the MTP sidecar check (FITQ target vs FP8 `.dynamo` sidecar): every geometry / token field of the
+// text config must match (`why` names the first differing field).
+bool qwen4_config_identity_matches(const Qwen4Config& a, const Qwen4Config& b, std::string* why);
 
 class Qwen4Weights final {
 public:
@@ -126,6 +171,21 @@ public:
     PleWeights                ple;
     MtpWeights                mtp;
 
+    // ---- P6 FITQ (container == Fitq). Projections carry `fq_*` views; BF16 views of quantized tensors stay invalid.
+    bool                      fitq = false;
+    FitqLin                   fq_lm_head;                     // plain8 [V, D] rot 2048 / 1
+    BufferView                fq_embed_u8, fq_embed_scale;    // int8row embed_tokens [V, D] u8 + fp16 scale [V]
+    std::vector<FitqPleShard> fq_ple_shards;                  // host-only int8row PLE shards (<= 128)
+    uint64_t                  fq_ple_rows_per_shard = 0;
+    uint32_t                  fq_sign_records       = 0;      // distinct shared sign_in records referenced
+    uint32_t                  fq_skipped_records    = 0;      // Skip-classified records (vision, unreferenced)
+    uint32_t                  fq_unwired_spans      = 0;
+    uint32_t                  fitq_unwired_buffer_count() const noexcept;   // FitqMmap::unwired_buffer_count() (MUST be 0)
+    bool                      mtp_from_sidecar = false;
+    Hash256                   sidecar_fp{};
+    // FITQ PLE row (host-only) -> BF16 [head_dim]: shard = r / rows_per_shard; exact per-element int8row decode.
+    void fitq_ple_row_bf16(uint64_t row, uint16_t* out) const noexcept;
+
     // Register an engine-created Metal buffer for the residency audit (host-address overlap check).
     void track_buffer(const MetalBuffer& buf);
     // Bytes of the unwired PLE slab reachable from any engine Metal buffer / residency set (MUST be 0).
@@ -137,6 +197,8 @@ public:
     const Hash256& model_fp() const noexcept;
 
 private:
+    static Status load_fitq(MetalDevice& device, const std::string& path, const Qwen4Config& cfg,
+                            const WeightLoadOptions& opts, std::unique_ptr<Qwen4Weights>* out);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

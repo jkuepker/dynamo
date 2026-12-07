@@ -80,4 +80,53 @@ inline constexpr uint32_t kRuntimeShardCount    = 4;
 inline constexpr uint32_t kPleStagingBuffers    = 2;    // double-buffered wired PLE staging ring
 inline constexpr uint32_t kGdnTapeRows          = 7;    // replay tape rows (R <= 8 verify: rows - 1 tape rows)
 
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase B (spec docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md §2.2-§2.6)
+// ---------------------------------------------------------------------------------------------------------
+// Family-scoped weight tier (BundleInfo::weight_tier). FP8 `.dynamo` v2 bundles keep 0; FITQ containers are 1.
+enum class WeightTier : uint8_t {
+    Fp8Block128 = 0,
+    Fitq        = 1,
+    DynamoQ     = 2,
+};
+
+// build_fp salts (§2.6, §3.5). Each is hashed ONLY when its feature is active, so the M5 FP8 fingerprint is unchanged.
+inline constexpr uint32_t kSaltP6FitqContainer = 0x50364643u; // "P6FC": BundleContainer::Fitq
+inline constexpr uint32_t kSaltP6FitqNax       = 0x5036464Eu; // "P6FN": FITQ NAX prefill (absent: DYNAMO_NO_P6B_FITQ_NAX)
+inline constexpr uint32_t kSaltP6FitqU8Direct  = 0x50364655u; // "P6FU": plain8 u8-direct NAX variant
+inline constexpr uint32_t kSaltP6A8            = 0x50364138u; // "P6A8": DYNAMO_P6_A8_PREFILL opt-in
+inline constexpr uint32_t kSaltP6Spec          = 0x50365350u; // "P6SP": a P6 spec mode (DFlash2 / cascade) is active
+inline constexpr uint32_t kSaltP6DfNoWarm      = 0x5036444Eu; // "P6DN": DYNAMO_NO_P6B_DF_WARM (drafter rings cold)
+inline constexpr uint32_t kSaltP6TapUnfused    = 0x50365455u; // "P6TU": DYNAMO_NO_P6B_TAP_FUSE (unfused tap copy)
+inline constexpr uint32_t kSaltP6DrafterId     = 0x5036444Bu; // "P6DK": drafter identity (model_fp + taps + mode)
+inline constexpr uint32_t kSaltP6MtpSidecar    = 0x5036534Du; // "P6SM": MTP module loaded from an FP8 sidecar
+
+// Rollback / opt-in flags owned by this lane (AGENTS.md §7). Stage-1 FITQ flags are parsed by FitqKernels.
+inline constexpr const char* kEnvNoSuffix   = "DYNAMO_NO_P6B_SUFFIX";
+inline constexpr const char* kEnvNoDFlash2  = "DYNAMO_NO_P6B_DFLASH2";
+inline constexpr const char* kEnvNoDfWarm   = "DYNAMO_NO_P6B_DF_WARM";
+inline constexpr const char* kEnvNoTapFuse  = "DYNAMO_NO_P6B_TAP_FUSE";
+
+// Tier-0 SuffixAutomaton cascade defaults (§2.5).
+inline constexpr uint32_t kSuffixMinNgram       = 6;
+inline constexpr uint32_t kSuffixConfidentMatch = 24;
+inline constexpr uint32_t kSuffixMaxCopyK       = 7;    // min(16, kMaxTokensPerStep - 1)
+inline constexpr uint32_t kSuffixCooldownSteps  = 16;
+inline constexpr uint32_t kSuffixTakeMin        = 2;    // n_s >= 2 (or last_match_len >= 24) => suffix tier
+
+// Standalone Qwen4 DFlash2 drafter (§2.4).
+inline constexpr uint32_t kDfMaxTaps       = 8;
+inline constexpr uint32_t kDfNumTaps       = 5;      // target_layer_ids = {19, 23, 27, 31, 35}
+inline constexpr uint32_t kDfSlidingWindow = 2048;
+inline constexpr uint32_t kDfKvRingCap     = 2112;   // 2048 + 64 rows per (slot, layer, K|V)
+inline constexpr uint32_t kDfMaxBlock      = 8;      // block_size (1 anchor + 7 masks)
+inline constexpr uint32_t kDfTopK          = 16;     // candidate_selector top_k (K_sel)
+inline constexpr uint32_t kDfHeadDim       = 128;
+inline constexpr uint32_t kDfConvGroup     = 16;
+inline constexpr uint32_t kDfMaxIngestRows = 64;     // drafter ingest chunk rows (taps captured per pass)
+inline constexpr uint32_t k35bTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
+
+// FITQ PLE int8row table (§2.2.3 item 4): 128 shards of 1,250,028 rows each on the 35B asset.
+inline constexpr uint32_t kFitqPleMaxShards = 128;
+
 } // namespace dynamo::qwen4
