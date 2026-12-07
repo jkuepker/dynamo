@@ -1,0 +1,922 @@
+"""Property + integration tests for the DynamoQ (Phase C) offline toolchain `tools/packers/qwen4/dynamoq/`.
+
+torch / scipy are optional: tests that need them `importorskip`.  Everything else is NumPy-only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tools.common import dtypes as dt
+from tools.common import dynamo_format as df
+from tools.packers.qwen4 import pack_qwen4 as pq
+from tools.packers.qwen4 import ple_pack
+from tools.packers.qwen4.dynamoq import allocate as al
+from tools.packers.qwen4.dynamoq import calib_corpus as cc
+from tools.packers.qwen4.dynamoq import capture_hessians as ch
+from tools.packers.qwen4.dynamoq import gptq_ldlq as gq
+from tools.packers.qwen4.dynamoq import pack_dynamoq as pd
+from tools.packers.qwen4.dynamoq import wht
+
+MASK64 = (1 << 64) - 1
+
+
+# ---------------------------------------------------------------------------
+# splitmix64 / signs
+# ---------------------------------------------------------------------------
+def test_splitmix64_matches_ple_pack_and_contract_multipliers():
+    for v in (0, 1, 5, 1234, MASK64, 0x9E3779B97F4A7C15, 1 << 63):
+        assert wht.splitmix64(v) == ple_pack.splitmix64(v)
+    vmax = ((1 << 63) - 1) // 248320
+    half = vmax // 2
+    mult = [2 * (wht.splitmix64((1234 + wht.GAMMA * (i + 1)) & MASK64) % half) + 1 for i in range(3)]
+    assert mult == [23703573157769, 20109073645365, 8052911324071]  # contract §5.1 / checkpoint buffers
+
+
+def test_splitmix64_vectorised_equals_scalar_without_overflow_warnings():
+    vals = [0, 1, 2, 12345, MASK64, MASK64 - 1, 1 << 63, 0xDEADBEEFCAFEBABE]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = wht.splitmix64_np(np.array(vals, dtype=np.uint64))
+        sb = wht.sign_bits(MASK64 - 3, 16)  # seed + i wraps mod 2**64
+    assert [int(x) for x in out] == [wht.splitmix64(v) for v in vals]
+    exp = [(wht.splitmix64((MASK64 - 3 + i) & MASK64) >> 63) == 1 for i in range(16)]
+    assert sb.tolist() == exp
+
+
+def test_sign_vector_deterministic_balanced_and_seed_sensitive():
+    s = wht.sign_vector(42, 1 << 14)
+    assert np.array_equal(s, wht.sign_vector(42, 1 << 14))
+    assert set(np.unique(s)) == {-1.0, 1.0}
+    assert abs(float(s.mean())) < 0.05                      # ~50 / 50
+    assert 0.4 < float(np.mean(s[1:] != s[:-1])) < 0.6       # no trivial run structure
+    assert np.mean(s == wht.sign_vector(43, 1 << 14)) < 0.55  # wrong seed decorrelates
+    assert np.array_equal(wht.sign_vector(7, 256), wht.sign_vector(7, 1024)[:256])  # prefix property: sigma_i = f(seed + i)
+    assert wht.derive_seed(1, 2, 3) == wht.derive_seed(1, 2, 3) != wht.derive_seed(1, 2, 4)
+
+
+# ---------------------------------------------------------------------------
+# WHT
+# ---------------------------------------------------------------------------
+def _hadamard(n: int) -> np.ndarray:
+    H = np.array([[1.0]])
+    while H.shape[0] < n:
+        H = np.block([[H, H], [H, -H]])
+    return H
+
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_wht_invertible_and_matches_sylvester(block):
+    rng = np.random.default_rng(block)
+    x = rng.standard_normal((5, 3 * block))
+    y = wht.fwht_1d(x, block)
+    assert np.abs(wht.ifwht_1d(y, block) - x).max() <= 1e-12
+    Hb = _hadamard(block)
+    assert np.allclose(Hb @ Hb, block * np.eye(block))
+    ref = np.concatenate([x[:, i * block:(i + 1) * block] @ Hb for i in range(3)], axis=1)
+    assert np.abs(y - ref).max() <= 1e-10 * np.abs(ref).max()
+    with pytest.raises(ValueError):
+        wht.fwht_1d(x[:, :-1], block)
+
+
+@pytest.mark.parametrize("block", [128, 256])
+def test_rotation_invariance_W_dot_x(block):
+    """`W'' x~ == W x` with `W'' = W D H / b`, `x~ = H D x` (unnormalised)."""
+    rng = np.random.default_rng(1)
+    K = 2 * block
+    W, x = rng.standard_normal((24, K)), rng.standard_normal((7, K))
+    Wr, xt = wht.rotate_weights_wht(W, block, seed=99), wht.rotate_acts_wht(x, block, seed=99)
+    ref = x @ W.T
+    assert np.abs(xt @ Wr.T - ref).max() <= 1e-12 * np.abs(ref).max() * K
+    assert np.abs(wht.unrotate_weights_wht(Wr, block, 99) - W).max() <= 1e-12
+    wrong = wht.rotate_acts_wht(x, block, seed=100)  # wrong sign seed is detected
+    assert np.abs(wrong @ Wr.T - ref).max() > 1e-3
+
+
+def test_fwht_torch_matches_numpy():
+    torch = pytest.importorskip("torch")
+    x = np.random.default_rng(0).standard_normal((3, 256))
+    assert np.abs(wht.fwht_1d(torch.from_numpy(x), 128).numpy() - wht.fwht_1d(x, 128)).max() <= 1e-12
+
+
+# ---------------------------------------------------------------------------
+# LSB-first two's-complement packing
+# ---------------------------------------------------------------------------
+def test_pack_i4_lsb_boundaries_and_spec_examples():
+    q = np.array([[-8, 7, -1, 0, 3, -3, 7, -8]], dtype=np.int8)
+    p = wht.pack_i4_lsb(q)
+    assert p.dtype == np.uint8 and p.shape == (1, 4)
+    assert np.array_equal(wht.unpack_i4_lsb(p), q)
+    assert p[0, 0] == ((7 << 4) | 0x8) and p[0, 3] == ((8 << 4) | 0x7)    # (-8, 7) -> 0x78 ; (7, -8) -> 0x87
+    assert wht.unpack_i4_lsb(np.array([[0x0D]], np.uint8)).tolist() == [[-3, 0]]  # spec §1.2 verified examples
+    assert wht.unpack_i4_lsb(np.array([[0x70]], np.uint8)).tolist() == [[0, 7]]
+    full = np.arange(-8, 8, dtype=np.int8).reshape(1, 16)
+    assert np.array_equal(wht.unpack_i4_lsb(wht.pack_i4_lsb(full)), full)
+    for bad in (np.array([[8, 0]]), np.array([[-9, 0]])):
+        with pytest.raises(ValueError):
+            wht.pack_i4_lsb(bad)
+    with pytest.raises(ValueError):
+        wht.pack_i4_lsb(np.zeros((1, 3), np.int8))
+
+
+def test_pack_i2_lsb_boundaries_and_spec_examples():
+    q = np.array([[-2, 1, -1, 0, 1, 1, -2, -2]], dtype=np.int8)
+    p = wht.pack_i2_lsb(q)
+    assert p.shape == (1, 2) and np.array_equal(wht.unpack_i2_lsb(p), q)
+    assert wht.unpack_i2_lsb(np.array([[0xDF]], np.uint8)).tolist() == [[-1, -1, 1, -1]]
+    assert wht.unpack_i2_lsb(np.array([[0x80]], np.uint8)).tolist() == [[0, 0, 0, -2]]
+    full = np.array([[-2, -1, 0, 1] * 3], dtype=np.int8)
+    assert np.array_equal(wht.unpack_i2_lsb(wht.pack_i2_lsb(full)), full)
+    for bad in (np.array([[2, 0, 0, 0]]), np.array([[-3, 0, 0, 0]])):
+        with pytest.raises(ValueError):
+            wht.pack_i2_lsb(bad)
+
+
+def test_pack_exhaustive_byte_roundtrip():
+    b = np.arange(256, dtype=np.uint8).reshape(1, 256)
+    assert np.array_equal(wht.pack_i4_lsb(wht.unpack_i4_lsb(b)), b)
+    assert np.array_equal(wht.pack_i2_lsb(wht.unpack_i2_lsb(b)), b)
+
+
+# ---------------------------------------------------------------------------
+# LDLQ / GPTQ
+# ---------------------------------------------------------------------------
+def _aniso_problem(R=48, K=256, rank=8, seed=0):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((4096, rank)) @ rng.standard_normal((rank, K)) + 0.05 * rng.standard_normal((4096, K))
+    return rng.standard_normal((R, K)), X.T @ X / X.shape[0]
+
+
+@pytest.mark.parametrize("bits", [8, 4, 2])
+@pytest.mark.parametrize("G", [128, 64])
+def test_ldlq_beats_rtn_by_20_percent(bits, G):
+    W, H = _aniso_problem()
+    r = gq.quantize_weight(W, H, bits=bits, group_size=G, backend="numpy")
+    rtn = gq.quantize_rtn(W, bits=bits, group_size=G)
+    e_rtn = gq.h_error(W, rtn.dequant(), H)
+    assert r.h_error == pytest.approx(gq.h_error(W, r.dequant(), H))
+    assert r.h_error <= 0.8 * e_rtn, (bits, G, r.h_error, e_rtn)
+    assert r.q.min() >= gq.QLO[bits] and r.q.max() <= gq.QHI[bits]
+    assert r.scales.shape == (W.shape[0], W.shape[1] // G) and r.scale_dtype in ("f16", "bf16")
+    assert np.all(r.scales > 0) and np.all(np.isfinite(r.scales))
+    assert set(np.unique(r.alpha)) <= set(np.float32(a) for a in gq.ALPHAS)
+
+
+def test_rtn_fallback_when_hessian_is_none():
+    W, _ = _aniso_problem()
+    r = gq.quantize_weight(W, None, bits=4, group_size=128)
+    assert r.backend == "rtn" and r.h_error is None and r.damp == 0.0
+    # clip search never loses to alpha = 1 plain RTN in the (unweighted) group error
+    plain = gq.quantize_weight(W, None, bits=4, group_size=128, alphas=(1.0,))
+    assert np.sum((W - r.dequant()) ** 2) <= np.sum((W - plain.dequant()) ** 2) + 1e-12
+    assert gq.ALPHAS[0] == 1.0 and gq.ALPHAS[-1] == 0.8 and len(gq.ALPHAS) == 11
+
+
+def test_ldlq_boundary_codes_reached_and_scales_exact():
+    rng = np.random.default_rng(3)
+    W = rng.standard_normal((8, 128)) * 0.01
+    W[:, 0] = -0.5   # per-group outlier at the negative extreme
+    r2 = gq.quantize_rtn(W, bits=2, group_size=128, alphas=(1.0,))
+    r4 = gq.quantize_rtn(W, bits=4, group_size=128, alphas=(1.0,))
+    assert r2.q.min() == -2 and r2.q.max() <= 1          # -amax/(amax/1.5) = -1.5 -> rne -> -2
+    assert r4.q.min() == -7 and r4.q.max() <= 7
+    for r in (r2, r4):  # scales are exactly representable in their storage dtype
+        raw = gq.scales_to_bytes(r.scales, r.scale_dtype)
+        back = np.frombuffer(raw, "<f2").astype(np.float64) if r.scale_dtype == "f16" else \
+            dt.bf16_u16_to_f32(np.frombuffer(raw, "<u2")).astype(np.float64)
+        assert np.array_equal(back.reshape(r.scales.shape), r.scales)
+
+
+def test_hessian_damping_bump_and_dead_columns():
+    rng = np.random.default_rng(5)
+    K = 128
+    A = rng.standard_normal((K, 4))
+    H = A @ A.T                       # rank 4 -> singular; damping must make it factorable
+    H[10, :] = 0
+    H[:, 10] = 0                      # dead column
+    fac = gq.prepare_hessian(H, backend="numpy")
+    assert fac.dead[10] and fac.damp > 0 and np.all(np.isfinite(fac.U))
+    W = rng.standard_normal((4, K))
+    r = gq.quantize_weight(W, H, bits=4, group_size=128, backend="numpy")
+    assert np.all(r.q[:, 10] == 0)
+    bad = -np.eye(K)                  # not PSD: every diagonal <= 0 -> all dead, still returns a finite factor
+    assert np.all(np.isfinite(gq.prepare_hessian(bad, backend="numpy").U))
+
+
+def test_ldlq_torch_backend_matches_numpy():
+    torch = pytest.importorskip("torch")  # noqa: F841
+    W, H = _aniso_problem(R=16)
+    a = gq.quantize_weight(W, H, bits=4, group_size=128, backend="numpy")
+    b = gq.quantize_weight(W, H, bits=4, group_size=128, backend="torch")
+    assert abs(a.h_error - b.h_error) <= 0.02 * a.h_error
+    assert np.mean(a.q == b.q) > 0.98
+
+
+def test_row_batching_is_invariant():
+    W, H = _aniso_problem(R=40)
+    a = gq.quantize_weight(W, H, bits=4, group_size=128, backend="numpy", row_batch=40)
+    b = gq.quantize_weight(W, H, bits=4, group_size=128, backend="numpy", row_batch=7)
+    assert np.array_equal(a.q, b.q) and np.array_equal(a.scales, b.scales)
+
+
+# ---------------------------------------------------------------------------
+# DynamoQ_Row_Int4
+# ---------------------------------------------------------------------------
+def test_quantize_row_int4_shape_dtype_accuracy():
+    rng = np.random.default_rng(0)
+    w = (rng.standard_normal((300, 128)) * 0.3).astype(np.float32)
+    w[7] = 0.0
+    packed, s = wht.quantize_row_int4(w)
+    assert packed.shape == (300, 64) and packed.dtype == np.uint8 and s.shape == (300,) and s.dtype == np.float16
+    deq = wht.dequantize_row_int4(packed, s)
+    s32 = s.astype(np.float32)
+    assert np.all(np.abs(deq - w) <= 0.5 * s32[:, None] * (1 + 1e-5) + 1e-9)
+    assert s[7] == 1.0 and np.all(deq[7] == 0)                      # all-zero row
+    q = wht.unpack_i4_lsb(packed)
+    assert q.min() >= -8 and q.max() <= 7 and np.all(np.abs(q).max(axis=1)[np.arange(300) != 7] == 7)  # amax -> +-7
+    exp = np.maximum(np.abs(w).max(1) / 7.0, 0)[np.arange(300) != 7].astype(np.float16)
+    assert np.array_equal(s[np.arange(300) != 7], exp)
+    # raw BF16 bit patterns are accepted and equal to the float32 path
+    u16 = dt.f32_to_bf16_u16(w)
+    p2, s2 = wht.quantize_row_int4(u16)
+    p3, s3 = wht.quantize_row_int4(dt.bf16_u16_to_f32(u16))
+    assert np.array_equal(p2, p3) and np.array_equal(s2, s3)
+    with pytest.raises(ValueError):
+        wht.quantize_row_int4(np.full((1, 4), np.nan, np.float32))
+
+
+def test_row_int4_chunks_equal_one_shot():
+    w = np.random.default_rng(1).standard_normal((101, 16)).astype(np.float32)
+    p, s = wht.quantize_row_int4(w)
+    parts = list(wht.iter_row_int4_chunks(w, chunk_rows=32))
+    assert len(parts) == 4
+    assert np.array_equal(np.concatenate([a for a, _ in parts]), p) and np.array_equal(np.concatenate([b for _, b in parts]), s)
+
+
+# ---------------------------------------------------------------------------
+# allocate.py: hard precision floor, reference allocation, Pareto / ILP
+# ---------------------------------------------------------------------------
+LM = "model.language_model."
+
+
+@pytest.mark.parametrize("name,role,fmt", [
+    (LM + "layers.5.mlp.experts.17.gate_proj.weight", "routed_gate", al.FMT_INT4),
+    (LM + "layers.5.mlp.experts.17.up_proj.weight", "routed_up", al.FMT_INT4),
+    (LM + "layers.5.mlp.experts.17.down_proj.weight", "routed_down", al.FMT_INT4),
+    (LM + "layers.5.mlp.shared_expert.gate_proj.weight", "shared_gate", al.FMT_INT8),
+    (LM + "layers.5.mlp.shared_expert.down_proj.weight", "shared_down", al.FMT_INT8),
+    (LM + "layers.0.linear_attn.in_proj_qkv.weight", "gdn_qkv", al.FMT_INT8),
+    (LM + "layers.0.linear_attn.in_proj_z.weight", "gdn_z", al.FMT_INT8),
+    (LM + "layers.0.linear_attn.out_proj.weight", "gdn_out", al.FMT_INT8),
+    (LM + "layers.3.self_attn.q_proj.weight", "attn_q", al.FMT_INT8),
+    (LM + "layers.3.self_attn.o_proj.weight", "attn_o", al.FMT_INT8),
+    ("lm_head.weight", "lm_head", al.FMT_INT8),
+    (LM + "layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight", "ple_table", al.FMT_ROW_INT4),
+])
+def test_quantized_roles(name, role, fmt):
+    r = al.classify(name)
+    assert r.role == role and r.quantizable == (role != "ple_table") and not r.floor
+    assert al.default_format(r) == fmt
+
+
+@pytest.mark.parametrize("name", [
+    LM + "embed_tokens.weight",
+    LM + "layers.3.self_attn.k_proj.weight", LM + "layers.3.self_attn.v_proj.weight",
+    LM + "layers.3.self_attn.q_norm.weight", LM + "layers.3.self_attn.indexer.index_qk_proj.weight",
+    LM + "layers.3.self_attn.indexer.q_layernorm.weight",
+    LM + "layers.0.linear_attn.in_proj_a.weight", LM + "layers.0.linear_attn.in_proj_b.weight",
+    LM + "layers.0.linear_attn.conv1d.weight", LM + "layers.0.linear_attn.A_log", LM + "layers.0.linear_attn.dt_bias",
+    LM + "layers.0.linear_attn.norm.weight",
+    LM + "layers.5.mlp.gate.weight", LM + "layers.5.mlp.shared_expert_gate.weight",
+    LM + "layers.5.attn_hyper_connection.hc_norm.weight", LM + "layers.5.mlp_hyper_connection.block_inject_weight.weight",
+    LM + "layers.5.attn_hyper_connection.input_mix_weight_down.weight",
+    LM + "hyper_connection_mixer.input_mix_weight_up.weight",
+    LM + "layers.1.ple.key_proj.weight", LM + "layers.1.ple.value_proj.weight", LM + "layers.1.ple.norm_key.weight",
+    LM + "layers.1.ple.conv1d.weight", LM + "layers.1.ple.ple_embedding.layer_multipliers",
+    "mtp.fc_embedding.weight", "mtp.layers.0.self_attn.k_proj.weight",
+])
+def test_hard_precision_floor_stays_bf16(name):
+    r = al.classify(name)
+    assert r.floor and not r.quantizable
+    assert al.default_format(r) == al.FMT_BF16
+    assert al.plan_formats({name: (256, 2048)})[name] == al.FMT_BF16
+
+
+def test_mtp_experts_and_unaligned_k_fall_back():
+    assert al.classify("mtp.layers.0.mlp.experts.3.down_proj.weight").is_mtp
+    assert al.plan_formats({LM + "layers.0.linear_attn.in_proj_z.weight": (64, 100)})[
+        LM + "layers.0.linear_attn.in_proj_z.weight"] == al.FMT_BF16     # K % 128 != 0 cannot carry WHT-128
+
+
+def test_tensor_bytes_formulas():
+    assert al.tensor_bytes(al.FMT_INT4, (512, 2048)) == 512 * 2048 // 2 + 2 * 512 * 16
+    assert al.tensor_bytes(al.FMT_INT8, (512, 2048)) == 512 * 2048 + 2 * 512 * 16
+    assert al.tensor_bytes(al.FMT_INT2, (512, 2048)) == 512 * 2048 // 4 + 2 * 512 * 16
+    assert al.tensor_bytes(al.FMT_INT2_G64, (512, 2048)) == 512 * 2048 // 4 + 2 * 512 * 32
+    assert al.tensor_bytes(al.FMT_ROW_INT4, (1000, 128)) == 1000 * 66
+    assert al.tensor_bytes(al.FMT_BF16, (4, 8)) == 64
+
+
+def test_reference_allocation_matches_spec_3_3():
+    t = al.reference_allocation()
+    assert t["routed_experts"] == 16_609_443_840
+    assert t["gdn_qkv_z_out"] == 1_022_361_600
+    assert t["attn_q_o"] == 255_590_400
+    assert t["shared_experts"] == 127_795_200
+    assert t["lm_head"] == 516_505_600
+    assert t["wired_trunk"] == 20_397_042_202            # 18.996 GiB
+    assert t["ple_unwired_row_int4"] == 10_560_236_544   # 9.835 GiB
+    assert abs(t["wired_trunk"] / 2 ** 30 - 18.996) < 1e-3
+
+
+def _toy_shapes(layers=3, experts=6):
+    s = {}
+    for li in range(layers):
+        for e in range(experts):
+            for p, shp in (("gate_proj", (512, 2048)), ("up_proj", (512, 2048)), ("down_proj", (2048, 512))):
+                s[f"{LM}layers.{li}.mlp.experts.{e}.{p}.weight"] = shp
+        s[f"{LM}layers.{li}.linear_attn.in_proj_qkv.weight"] = (1024, 2048)
+        s[f"{LM}layers.{li}.mlp.gate.weight"] = (experts, 2048)
+    return s
+
+
+def test_greedy_allocator_budget_and_monotonicity():
+    shapes = _toy_shapes()
+    groups = al.build_groups(shapes, allow_int2=True)
+    assert all(g.members for g in groups)
+    assert not any(classify_floor for classify_floor in (al.classify(m).floor for g in groups for m in g.members))
+    cheapest = sum(min(c.nbytes for c in g.candidates) for g in groups)
+    richest = sum(max(c.nbytes for c in g.candidates) for g in groups)
+    prev_dkl = None
+    for frac in (0.0, 0.25, 0.5, 1.0):
+        budget = int(cheapest + frac * (richest - cheapest))
+        fm, st = al.solve_allocation(groups, budget, method="greedy")
+        assert st["bytes"] <= budget and st["method"] == "greedy"
+        assert prev_dkl is None or st["dkl"] <= prev_dkl + 1e-18
+        prev_dkl = st["dkl"]
+    with pytest.raises(ValueError):
+        al.solve_allocation(groups, cheapest - 1, method="greedy")
+    # hot experts are never given fewer bits than cold ones under the same budget
+    hot = {(0, 0): 1.0}
+    g2 = al.build_groups(shapes, allow_int2=True, hot_experts=hot)
+    fm2, _ = al.solve_allocation(g2, int(cheapest + 0.3 * (richest - cheapest)), method="greedy")
+    bits = {k: f.bits for k, f in fm2.items()}
+    assert bits["L0.expert0"] >= bits["L0.expert1"]
+    pin = al.build_groups(shapes, pin={f"{LM}layers.0.linear_attn.in_proj_qkv.weight": al.FMT_INT8})
+    q = [g for g in pin if g.members[0].endswith("in_proj_qkv.weight") and ".layers.0." in g.members[0]][0]
+    assert q.fixed and len(q.candidates) == 1
+
+
+def test_ilp_matches_or_beats_greedy():
+    pytest.importorskip("scipy")
+    shapes = _toy_shapes()
+    groups = al.build_groups(shapes, allow_int2=True)
+    cheapest = sum(min(c.nbytes for c in g.candidates) for g in groups)
+    richest = sum(max(c.nbytes for c in g.candidates) for g in groups)
+    budget = int(cheapest + 0.4 * (richest - cheapest))
+    _, g_stat = al.solve_allocation(groups, budget, method="greedy")
+    f_ilp, i_stat = al.solve_allocation(groups, budget, method="ilp")
+    assert i_stat["method"] == "ilp" and i_stat["bytes"] <= budget and i_stat["dkl"] <= g_stat["dkl"] * (1 + 1e-6)
+    assert al.expand_group_formats(groups, f_ilp)
+
+
+def test_pareto_hull_prefers_convex_choices():
+    c = [al.Candidate(al.FMT_BF16, 100, 0.0), al.Candidate(al.FMT_INT8, 50, 1.0), al.Candidate(al.FMT_INT4, 25, 8.0),
+         al.Candidate(al.FMT_INT2, 30, 9.0)]  # INT2 dominated by INT4
+    h = al._pareto(c)
+    assert [c[i].fmt for i in h] == [al.FMT_INT4, al.FMT_INT8, al.FMT_BF16]
+
+
+# ---------------------------------------------------------------------------
+# calib_corpus.py
+# ---------------------------------------------------------------------------
+def test_calib_corpus_deterministic_multidomain_manifest(tmp_path):
+    kw = dict(seq_len=64, max_tokens=64 * 40, seed=11)
+    a = cc.build_corpus(**kw)
+    b = cc.build_corpus(**kw)
+    assert np.array_equal(a.tokens, b.tokens) and a.sha256() == b.sha256()
+    assert a.tokens.dtype == np.int32 and a.tokens.shape == (a.n_seq, 64) and a.n_seq >= 8
+    c = cc.build_corpus(**{**kw, "seed": 12})
+    assert not np.array_equal(a.tokens, c.tokens) and a.sha256() != c.sha256()
+    man = a.manifest
+    doms = set(man["domains"])
+    assert {"code", "math", "reasoning", "multilingual", "chat_tools", "long_context", "general"} <= doms
+    assert any(s["kind"] == "golden" for s in man["sources"]) and any(s["kind"] == "builtin" for s in man["sources"])
+    assert all(len(s["sha256"]) == 64 for s in man["sources"])
+    assert len(set(a.seq_domain)) >= 3 and a.tokens.min() >= 0 and a.tokens.max() < 257
+    a.save(tmp_path / "c")
+    back = cc.CalibCorpus.load(tmp_path / "c")
+    assert np.array_equal(back.tokens, a.tokens) and back.sha256() == a.sha256()
+    t = np.load(tmp_path / "c" / "tokens.npy")
+    t[0, 0] ^= 1
+    np.save(tmp_path / "c" / "tokens.npy", t)
+    with pytest.raises(ValueError):
+        cc.CalibCorpus.load(tmp_path / "c")
+
+
+def test_calib_corpus_local_files_and_no_network(tmp_path, monkeypatch):
+    import socket
+
+    def boom(*a, **k):
+        raise AssertionError("calibration must not touch the network")
+
+    monkeypatch.setattr(socket, "socket", boom)
+    root = tmp_path / "corp"
+    (root / "code").mkdir(parents=True)
+    (root / "code" / "a.txt").write_text("print('hello world')\n" * 40)
+    (root / "legal.jsonl").write_text("\n".join(json.dumps({"text": f"clause {i} " * 20, "domain": "legal"}) for i in range(5)))
+    c = cc.build_corpus(corpus_dir=root, include_builtin=False, include_golden=False, seq_len=32, max_tokens=32 * 200)
+    assert set(c.manifest["domains"]) == {"code", "legal"}
+    assert {s["path"] for s in c.manifest["sources"]} == {"code/a.txt", "legal.jsonl"}
+    assert c.sha256() == cc.build_corpus(corpus_dir=root, include_builtin=False, include_golden=False, seq_len=32,
+                                         max_tokens=32 * 200).sha256()
+    rep = cc.build_corpus(corpus_dir=root, include_builtin=False, include_golden=False, seq_len=32, max_tokens=32 * 400,
+                          repeat=True)
+    assert rep.n_seq > c.n_seq
+    with pytest.raises(ValueError):
+        cc.build_corpus(include_builtin=False, include_golden=False)
+
+
+# ---------------------------------------------------------------------------
+# Tiny qwen4 fixture: shared across the capture / pack tests
+# ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def tiny_dir(tmp_path_factory) -> Path:
+    from tools.eval import qwen4_tiny
+
+    d = tmp_path_factory.mktemp("tiny")
+    qwen4_tiny.write_tiny_fixture(d, seed=0, golden=False)
+    return d
+
+
+def test_pack_meta_matches_c_layout_and_repo_helpers():
+    m = pd.pack_meta(bits=4, scale_dtype=2, rot_in_log2=7, sign_mode=2, flags=3, sign_seed=0x0123456789ABCDEF,
+                     act_group_id=77, calib_dkl=0.125)
+    assert len(m) == 40 and m[:4] == b"DQM1"
+    u = pd.unpack_meta(m)
+    assert (u["meta_version"], u["bits"], u["scale_dtype"], u["rot_in_log2"], u["rot_out_log2"], u["sign_mode"],
+            u["pack_order"], u["flags"], u["sign_seed"], u["sign_tensor_index"], u["act_group_id"]) == \
+        (1, 4, 2, 7, 0, 2, 0, 3, 0x0123456789ABCDEF, 0xFFFFFFFF, 77)
+    assert m[12:20] == struct.pack("<Q", 0x0123456789ABCDEF) and m[32:] == b"\x00" * 8   # offsets 12 / 32
+    from tools.common import fitq_format as ff
+
+    assert m == ff.pack_dynamoq_meta(4, 2, 7, 0, 2, 0, 3, 0x0123456789ABCDEF, 0xFFFFFFFF, 77, 0.125)
+    local = struct.pack(pd._META_FMT, 0x314D5144, 1, 4, 2, 7, 0, 2, 0, 3, 0x0123456789ABCDEF, 0xFFFFFFFF, 77, 0.125, b"\x00" * 8)
+    assert m == local
+    if hasattr(df, "pack_dynamoq_meta"):  # after p6c-format lands: the dynamo_format helper must agree
+        assert m == df.pack_dynamoq_meta(bits=4, scale_dtype=2, rot_in_log2=7, sign_mode=2, flags=3,
+                                         sign_seed=0x0123456789ABCDEF, act_group_id=77, calib_dkl=0.125)
+
+
+def test_enum_values_match_the_spec():
+    assert (pd.QK_INT8, pd.QK_INT4, pd.QK_INT2, pd.QK_ROW_INT4) == (13, 14, 15, 16)
+    assert (pd.DT_I4_PACKED, pd.DT_I2_PACKED, pd.DT_F16, pd.DT_BF16, pd.DT_I8) == (14, 15, 2, 1, 4)
+    assert pd.LAYOUT_NAX_NATIVE_PACKED == 1 << 4 and pd.WEIGHT_TIER_DYNAMOQ == 2 and pd.FLAG_DYNAMOQ == 1 << 4
+
+
+def _tiny_pack(tiny_dir: Path, tmp_path: Path, name="tiny.dynamo", **kw):
+    out = tmp_path / name
+    header, rep = pd.pack_tiny_dynamoq_bundle(tiny_dir, out, **kw)
+    return out, header, rep
+
+
+@pytest.fixture(scope="module")
+def tiny_bundle(tiny_dir, tmp_path_factory):
+    d = tmp_path_factory.mktemp("bundle")
+    return _tiny_pack(tiny_dir, d)
+
+
+def test_tiny_bundle_header_and_descriptors(tiny_dir, tiny_bundle):
+    out, header, rep = tiny_bundle
+    h = df.read_bundle_header(out)
+    assert h.format_version == 2 and h.family == df.ModelFamily.QWEN4
+    assert h.weight_tier == 2 and h.flags == 1 << 4 and h.unwired_data_bytes > 0
+    assert h.data_offset % 16384 == 0 and h.unwired_data_offset % 16384 == 0
+    meta = df.read_json_meta(out, h)
+    assert meta["quant"]["scheme"] == "dynamoq-wht128-v1" and meta["quant"]["weight_has_1_over_b"] is True
+    table = pd.read_dynamoq_table(out)
+    assert [d.name for d, _ in table] == [d.name for d in df.read_tensor_table(out, h)]  # generic reader still works
+    with open(out, "rb") as f:
+        raw = f.read(h.table_offset + h.table_bytes)
+    seen_kinds = set()
+    for i, (d, m) in enumerate(table):
+        rec = raw[h.table_offset + i * 256: h.table_offset + (i + 1) * 256]
+        res = rec[216:256]
+        role = al.classify(d.name)
+        if 13 <= d.quant_kind <= 15:
+            seen_kinds.add(d.quant_kind)
+            assert m["magic"] == 0x314D5144 and m["meta_version"] == 1 and m["pack_order"] == 0 and m["rot_out_log2"] == 0
+            assert m["bits"] == {13: 8, 14: 4, 15: 2}[d.quant_kind] and m["rot_in_log2"] == 7 and m["sign_mode"] == 2
+            assert m["flags"] & 1 and m["flags"] & 2 and m["scale_dtype"] in (1, 2) and m["sign_tensor_index"] == 0xFFFFFFFF
+            assert m["reserved"] == b"\x00" * 8 and m["act_group_id"] == role.act_group_id(4)
+            N, K = d.shape
+            assert d.layout_flags & (1 << 4) and d.group_size in (64, 128) and K % d.group_size == 0
+            assert d.aux_bytes == N * (K // d.group_size) * 2
+            assert d.byte_length == N * K * m["bits"] // 8
+            assert d.dtype == {8: 4, 4: 14, 2: 15}[m["bits"]] and not d.tensor_flags & df.TensorFlags.UNWIRED
+            assert m["sign_seed"] == pd.seed_for(role, pd.DEFAULT_BASE_SEED)
+        elif d.quant_kind == 16:
+            seen_kinds.add(16)
+            N, K = d.shape
+            assert d.tensor_flags & df.TensorFlags.UNWIRED and d.dtype == 14 and d.byte_length == N * K // 2
+            assert d.aux_bytes == 2 * N and m["rot_in_log2"] == 0 and m["sign_mode"] == 0 and m["bits"] == 4
+        else:
+            assert res == b"\x00" * 40, d.name     # floor / passthrough descriptors keep zeroed reserved bytes
+    assert seen_kinds == {13, 14, 16}
+    names = {d.name for d, _ in table}
+    for fl in ("self_attn.k_proj", "linear_attn.in_proj_a", "mlp.gate.weight"):
+        hits = [d for d, _ in table if fl in d.name]
+        assert hits and all(d.quant_kind == 0 and d.dtype == 1 for d in hits), fl     # hard floor: BF16 verbatim
+    assert not any(n.startswith("model.visual.") for n in names)
+    emb = [d for d, _ in table if d.name == LM + "embed_tokens.weight"][0]
+    assert emb.quant_kind == 0 and emb.dtype == 1
+
+
+def test_tiny_bundle_dequantization_accuracy_and_hard_floor_bytes(tiny_dir, tiny_bundle):
+    out, _, _ = tiny_bundle
+    ck = pq.scan_checkpoint(tiny_dir)
+    reader = pd.SourceReader(ck, allow_fp8_source=True)
+    h = df.read_bundle_header(out)
+    errs = {8: [], 4: []}
+    for d, m in pd.read_dynamoq_table(out):
+        if m is None or d.quant_kind == 16:
+            continue
+        W = reader.linear_f32(d.name).astype(np.float64)
+        Wq = pd.dequantize_bundle_tensor(out, d.name)
+        errs.setdefault(m["bits"], []).append(np.linalg.norm(Wq - W) / np.linalg.norm(W))
+    assert errs[8] and errs[4] and max(errs[8]) < 0.02 and max(errs[4]) < 0.2 and np.mean(errs[4]) > np.mean(errs[8])
+    # floor tensors are bit-identical copies of the source bytes
+    for d, m in pd.read_dynamoq_table(out):
+        if d.quant_kind == 0 and d.name in ck.tensors and ck.tensors[d.name].dtype in ("BF16", "F32"):
+            assert df.read_tensor_payload(out, h, d) == pd.SourceReader(ck).raw(d.name), d.name
+
+
+def test_tiny_bundle_mtp_alignment_and_ple_table(tiny_dir, tiny_bundle):
+    out, _, rep = tiny_bundle
+    h = df.read_bundle_header(out)
+    mtp = [d for d, _ in pd.read_dynamoq_table(out) if d.name.startswith("mtp.")]
+    assert mtp and all(d.tensor_flags & df.TensorFlags.MTP_MODULE for d in mtp)
+    first = min(d.data_offset for d in mtp)
+    assert first % 16384 == 0                                    # 16 KiB break before the first MTP tensor
+    assert any(d.quant_kind == 14 for d in mtp)                  # MTP experts are WHT-INT4 when the source is BF16-class
+    ple = [d for d, _ in pd.read_dynamoq_table(out) if d.quant_kind == 16]
+    assert len(ple) == 1 and ple[0].name.endswith("ple.ple_embedding.ngram_embedding.weight")
+    geom = ple_pack.PleGeometry.from_text_config(pq.scan_checkpoint(tiny_dir).text_config)
+    assert tuple(ple[0].shape) == (geom.padded_rows, geom.head_dim)
+    meta = df.read_json_meta(out, h)
+    assert meta["ple"]["format"] == "dynamoq_row_int4" and meta["ple"]["unwired"] is True
+    assert meta["mtp"]["included"] is True
+    # int64 PLE buffers still ship (as U64) so the loader can assert them
+    names = {d.name for d, _ in pd.read_dynamoq_table(out)}
+    assert any(n.endswith("ple_embedding.layer_multipliers") for n in names)
+
+
+def test_tiny_bundle_ple_row_int4_chunking_is_exact(tiny_dir, tiny_bundle, tmp_path):
+    out, _, _ = tiny_bundle
+    out2 = tmp_path / "chunk3.dynamo"
+    pd.pack_dynamoq(tiny_dir, out2, allow_fp8_source=True, ple_chunk_rows=3, checksums=False, fingerprint=False,
+                    solver={"method": "tiny-reference"}, source_name="qwen4_tiny")
+    name = [d.name for d, _ in pd.read_dynamoq_table(out) if d.quant_kind == 16][0]
+    a, b = pd.dequantize_bundle_tensor(out, name), pd.dequantize_bundle_tensor(out2, name)
+    assert np.array_equal(a, b)
+    # equals a direct quantisation of the dequantised FP8 table
+    ck = pq.scan_checkpoint(tiny_dir)
+    r = pd.SourceReader(ck, allow_fp8_source=True)
+    g = ple_pack.PleGeometry.from_text_config(ck.text_config)
+    sh = ple_pack.collect_ple_shards(list(ck.tensors))
+    (prefix, ss), = sh.items()
+    scale = ple_pack.decode_weight_scale(r.raw(g.layer_prefix() + ple_pack.PLE_SCALE_SUFFIX), expect_bits=None)
+    rows = pd.ShardedRows(r, ss.names, scale)
+    full = rows[0:rows.shape[0]]
+    p, s = wht.quantize_row_int4(full)
+    assert np.array_equal(wht.dequantize_row_int4(p, s).astype(np.float64), a)
+    # arbitrary slices crossing shard boundaries agree with the full view
+    n0 = rows.rows[0]
+    assert np.array_equal(rows[n0 - 2:n0 + 3], full[n0 - 2:n0 + 3])
+
+
+def test_fp8_source_is_refused_without_the_flag(tiny_dir, tmp_path):
+    with pytest.raises(pd.SourceFormatError, match="FP8"):
+        pd.pack_dynamoq(tiny_dir, tmp_path / "x.dynamo", checksums=False, fingerprint=False)
+
+
+def test_fp8_mtp_sidecar_copied_after_16k_align(tiny_dir, tmp_path):
+    out = tmp_path / "side.dynamo"
+    hdr, rep = pd.pack_dynamoq(tiny_dir, out, allow_fp8_source=True, include_mtp=False, mtp_sidecar_dir=tiny_dir,
+                               checksums=False, fingerprint=False, source_name="qwen4_tiny")
+    tab = pd.read_dynamoq_table(out)
+    mtp = [d for d, _ in tab if d.name.startswith("mtp.")]
+    assert mtp and all(d.tensor_flags & df.TensorFlags.MTP_MODULE for d in mtp)
+    assert all(d.quant_kind in (0, int(df.QuantKind.FP8_BLOCK128)) for d in mtp)      # verbatim FP8 sidecar
+    assert any(d.quant_kind == int(df.QuantKind.FP8_BLOCK128) for d in mtp)
+    assert min(d.data_offset for d in mtp) % 16384 == 0
+    meta = df.read_json_meta(out)
+    assert meta["mtp"]["source"] == "fp8" and meta["mtp"]["mtp_source"] == "fp8"
+    assert rep.bytes["mtp_fp8_sidecar"] > 0
+    assert h_ok(out)
+
+
+def h_ok(out) -> bool:
+    h = df.read_bundle_header(out)
+    return h.weight_tier == 2 and h.flags == 16
+
+
+def test_tiny_bundle_with_hessian_provider_is_deterministic(tiny_dir, tmp_path):
+    class P:  # synthetic anisotropic Hessian for every group (shape-matched lazily)
+        def get(self, role):
+            return None
+
+    a, _, _ = _tiny_pack(tiny_dir, tmp_path, "a.dynamo", hessians=P())
+    b, _, _ = _tiny_pack(tiny_dir, tmp_path, "b.dynamo", hessians=None)
+    assert Path(a).read_bytes() == Path(b).read_bytes()                 # fully deterministic bytes
+    c, _, _ = _tiny_pack(tiny_dir, tmp_path, "c.dynamo", base_seed=5)
+    assert Path(a).read_bytes() != Path(c).read_bytes()                 # sign seed is part of the bundle
+
+
+def test_int2_and_group64_tensors_in_a_bundle(tiny_dir, tmp_path):
+    a = LM + "layers.0.mlp.experts.1.gate_proj.weight"
+    b = LM + "layers.0.mlp.experts.2.up_proj.weight"
+    out = tmp_path / "i2.dynamo"
+    pd.pack_dynamoq(tiny_dir, out, allow_fp8_source=True, formats={a: al.FMT_INT2_G64, b: al.FMT_INT2},
+                    checksums=False, fingerprint=False, source_name="qwen4_tiny")
+    tab = {d.name: (d, m) for d, m in pd.read_dynamoq_table(out)}
+    da, ma = tab[a]
+    db, mb = tab[b]
+    assert (da.quant_kind, da.dtype, da.group_size, ma["bits"]) == (15, 15, 64, 2)
+    assert (db.quant_kind, db.group_size, mb["bits"]) == (15, 128, 2)
+    N, K = da.shape
+    assert da.byte_length == N * K // 4 and da.aux_bytes == N * (K // 64) * 2 and da.layout_flags & (1 << 4)
+    Wq = pd.dequantize_bundle_tensor(out, a)
+    W = pd.SourceReader(pq.scan_checkpoint(tiny_dir), allow_fp8_source=True).linear_f32(a).astype(np.float64)
+    rel = np.linalg.norm(Wq - W) / np.linalg.norm(W)
+    assert 0.1 < rel < 0.8                                    # 2-bit: coarse but correlated
+    assert np.sum(Wq * W) / (np.linalg.norm(Wq) * np.linalg.norm(W)) > 0.8
+
+
+def test_scale_underflow_is_floored_not_replaced_by_one():
+    W = np.zeros((2, 128))
+    W[0, 0] = 1e-9                                    # non-zero group whose fp16 scale underflows if forced to f16
+    r = gq.quantize_rtn(W, bits=4, group_size=128, scale_dtype="f16")
+    assert r.scales[0, 0] == pytest.approx(2.0 ** -24) and r.scales[1, 0] == 1.0     # zero group -> 1.0
+    assert gq.choose_scale_dtype(W + 1e-9, 4, 128) == "bf16" and gq.choose_scale_dtype(np.ones((2, 128)), 4, 128) == "f16"
+
+
+def _anisotropic_hessian_dir(root: Path, tiny_dir: Path) -> Path:
+    """Write rotated Hessians under exactly the names `capture_hessians` emits (`L{l}.{group}.npy`, `lm_head.npy`)."""
+    rng = np.random.default_rng(0)
+    cfg = pq.scan_checkpoint(tiny_dir).text_config
+    D, I = cfg["hidden_size"], cfg["moe_intermediate_size"]
+    root.mkdir(parents=True, exist_ok=True)
+    for layer in range(cfg["num_hidden_layers"]):
+        for group, K in (("gdn_in", D), ("gdn_out", D), ("attn_in", D), ("attn_out", D), ("moe_in", D),
+                         ("expert_down", I), ("shared_down", cfg["shared_expert_intermediate_size"])):
+            acc = ch.HessianAccumulator(K, wht.derive_seed(pd.DEFAULT_BASE_SEED, layer, al.ACT_GROUP_CODE[group]))
+            acc.add(rng.standard_normal((512, 4)) @ rng.standard_normal((4, K)) + 0.02 * rng.standard_normal((512, K)))
+            np.save(root / f"L{layer}.{group}.npy", acc.mean())
+    acc = ch.HessianAccumulator(D, wht.derive_seed(pd.DEFAULT_BASE_SEED, 40, al.ACT_GROUP_CODE["lm_head"]))
+    acc.add(rng.standard_normal((512, 4)) @ rng.standard_normal((4, D)) + 0.02 * rng.standard_normal((512, D)))
+    np.save(root / "lm_head.npy", acc.mean())
+    return root
+
+
+def test_npy_hessians_drive_ldlq_in_the_packer_and_cold_experts_use_the_pool(tiny_dir, tmp_path):
+    hd = _anisotropic_hessian_dir(tmp_path / "H", tiny_dir)
+    prov = pd.NpyHessianDir(hd)
+    qkv = LM + "layers.0.linear_attn.in_proj_qkv.weight"
+    gate = LM + "layers.0.mlp.experts.3.gate_proj.weight"            # no per-expert file -> L0.moe_in pool
+    down = LM + "layers.0.mlp.experts.3.down_proj.weight"            # -> L0.expert_down pool
+    assert pd.NpyHessianDir.key(al.classify(qkv)) == "L0.gdn_in" and pd.NpyHessianDir.key(al.classify("lm_head.weight")) == "lm_head"
+    assert pd.NpyHessianDir.key(al.classify(gate.replace("experts.3", "experts.3"))) == "L0.e3.moe_in"
+    assert np.array_equal(prov.get(al.classify(gate)), np.load(hd / "L0.moe_in.npy"))
+    assert np.array_equal(prov.get(al.classify(down)), np.load(hd / "L0.expert_down.npy"))
+    np.save(hd / "L0.e3.moe_in.npy", 2 * np.load(hd / "L0.moe_in.npy"))        # a hot expert owns its file
+    assert np.array_equal(prov.get(al.classify(gate)), 2 * np.load(hd / "L0.moe_in.npy"))
+    (hd / "L0.e3.moe_in.npy").unlink()
+
+    ldlq, rtn = tmp_path / "ldlq.dynamo", tmp_path / "rtn.dynamo"
+    kw = dict(allow_fp8_source=True, checksums=False, fingerprint=False, source_name="qwen4_tiny")
+    pd.pack_dynamoq(tiny_dir, ldlq, hessians=prov, **kw)
+    pd.pack_dynamoq(tiny_dir, rtn, **kw)
+    ck = pq.scan_checkpoint(tiny_dir)
+    reader = pd.SourceReader(ck, allow_fp8_source=True)
+    tabs = {name: {d.name: (d, m) for d, m in pd.read_dynamoq_table(out)} for name, out in (("ldlq", ldlq), ("rtn", rtn))}
+    for name, group in ((qkv, "gdn_in"), (gate, "moe_in"), (down, "expert_down"), ("lm_head.weight", "lm_head")):
+        role = al.classify(name)
+        H = np.load(hd / (f"L0.{group}.npy" if name != "lm_head.weight" else "lm_head.npy"))
+        seed = pd.seed_for(role, pd.DEFAULT_BASE_SEED)
+        W = reader.linear_f32(name).astype(np.float64)
+        errs = {}
+        for tag, out in (("ldlq", ldlq), ("rtn", rtn)):
+            D = wht.rotate_weights_wht(pd.dequantize_bundle_tensor(out, name) - W, 128, seed)
+            errs[tag] = float(np.einsum("rk,kl,rl->", D, H, D))
+        assert errs["ldlq"] <= 0.9 * errs["rtn"], (name, errs)
+        assert tabs["ldlq"][name][1]["calib_dkl"] > 0 and tabs["rtn"][name][1]["calib_dkl"] == 0   # real H reached the solver
+
+
+def test_validator_rules_of_p6c_format_hold_for_every_emitted_descriptor(tiny_dir, tiny_bundle):
+    """Mirror of `src/format/dynamoq_meta.cpp::validate_dynamoq_meta` (quant kinds 13..16)."""
+    out, _, _ = tiny_bundle
+    n_checked = 0
+    for d, m in pd.read_dynamoq_table(out):
+        if m is None:
+            continue
+        n_checked += 1
+        assert m["magic"] == 0x314D5144 and m["meta_version"] == 1 and m["pack_order"] == 0 and m["rot_out_log2"] == 0
+        assert m["flags"] & 1 and m["reserved"] == b"\x00" * 8 and m["sign_mode"] in (0, 1, 2)
+        assert m["scale_dtype"] in (1, 2) and len(d.shape) == 2 and min(d.shape) > 0
+        if m["sign_mode"] != 1:
+            assert m["sign_tensor_index"] == 0xFFFFFFFF
+        N, K = d.shape
+        if d.quant_kind == 16:
+            assert m["bits"] == 4 and d.dtype == 14 and m["rot_in_log2"] == 0 and m["scale_dtype"] == 2 and K % 2 == 0
+            assert d.byte_length == N * (K // 2) and d.aux_bytes == N * 2
+        else:
+            bits = {13: 8, 14: 4, 15: 2}[d.quant_kind]
+            assert m["bits"] == bits and d.dtype == {8: 4, 4: 14, 2: 15}[bits] and m["rot_in_log2"] in (7, 8)
+            assert d.group_size in (64, 128) and K % d.group_size == 0 and K % (8 // bits if bits < 8 else 1) == 0
+            assert d.byte_length == N * K * bits // 8 and d.aux_bytes == N * (K // d.group_size) * 2
+    assert n_checked > 20
+
+
+def test_shard_roundtrip_and_prepared_tensors_are_used(tiny_dir, tmp_path):
+    rng = np.random.default_rng(0)
+    name = LM + "layers.0.linear_attn.in_proj_z.weight"
+    ck = pq.scan_checkpoint(tiny_dir)
+    shp = tuple(ck.tensors[name].shape)
+    role = al.classify(name)
+    W = rng.standard_normal(shp).astype(np.float32)
+    ql = pd.quantize_linear(W, shp, al.FMT_INT8, seed=pd.seed_for(role, 1), H=None)
+    t = pd.dq_tensor_for(name, ql, role, base_seed=1, num_layers=4)
+    pd.write_shard(tmp_path / "sh", "L00", [t])
+    back = pd.load_shard(tmp_path / "sh", "L00")[0]
+    assert back.meta == t.meta and back.quant_kind == 13 and back.shape == shp
+    assert back.data.read() == t.data.tobytes() and back.aux.read() == t.aux
+    out = tmp_path / "from_shards.dynamo"
+    pd.pack_dynamoq(tiny_dir, out, allow_fp8_source=True, shards_dir=tmp_path / "sh", checksums=False, fingerprint=False,
+                    source_name="qwen4_tiny")
+    Wq = pd.dequantize_bundle_tensor(out, name)
+    assert np.linalg.norm(Wq - W) / np.linalg.norm(W) < 0.02
+    assert [m for d, m in pd.read_dynamoq_table(out) if d.name == name][0]["sign_seed"] == pd.unpack_meta(t.meta)["sign_seed"]
+
+
+def test_quantize_linear_row_batched_equals_whole_and_bf16_scale_fallback():
+    rng = np.random.default_rng(2)
+    W = rng.standard_normal((20, 256)).astype(np.float32)
+    a = pd.quantize_linear(W, W.shape, al.FMT_INT4, seed=3, row_batch=20)
+    b = pd.quantize_linear(lambda x, y: W[x:y], W.shape, al.FMT_INT4, seed=3, row_batch=6)
+    assert np.array_equal(a.data, b.data) and np.array_equal(a.scales, b.scales)
+    tiny_w = (W * 1e-9).astype(np.float32)          # scales < 2^-14: fp16 would lose them -> BF16 storage
+    c = pd.quantize_linear(tiny_w, tiny_w.shape, al.FMT_INT4, seed=3)
+    assert c.scale_dtype == "bf16" and np.all(c.scales > 0)
+    tw = pd.dq_tensor_for("model.language_model.layers.0.linear_attn.in_proj_z.weight", c,
+                          al.classify("model.language_model.layers.0.linear_attn.in_proj_z.weight"), base_seed=0)
+    assert pd.unpack_meta(tw.meta)["scale_dtype"] == 1
+
+
+# ---------------------------------------------------------------------------
+# capture_hessians.py (torch-free helpers)
+# ---------------------------------------------------------------------------
+def test_hessian_accumulator_equals_rotated_xtx():
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((300, 256))
+    acc = ch.HessianAccumulator(256, seed=5)
+    acc.add(x[:100])
+    acc.add(x[100:])
+    xt = wht.rotate_acts_wht(x, 128, 5)
+    assert acc.n == 300 and np.abs(acc.H - xt.T @ xt).max() <= 1e-9 * np.abs(xt.T @ xt).max()
+    # H~ == H_b D H D H_b computed from the unrotated Hessian
+    sig = wht.sign_vector(5, 256)
+    Hb = np.kron(np.eye(2), _hadamard(128))
+    H0 = x.T @ x
+    assert np.abs(Hb @ (sig[:, None] * H0 * sig[None, :]) @ Hb - acc.H).max() <= 1e-8 * np.abs(acc.H).max()
+    assert np.allclose(acc.mean(), acc.H / 300)
+    with pytest.raises(ValueError):
+        acc.add(np.zeros((3, 128)))
+
+
+def test_expert_blending_rule():
+    rng = np.random.default_rng(1)
+    pool = (lambda A: A @ A.T / 8)(rng.standard_normal((8, 8)))
+    He = (lambda A: A @ A.T)(rng.standard_normal((8, 5)))
+    ne, tau = 5, 4096.0
+    b = ch.blend_hessian(He, ne, pool, tau)
+    assert np.allclose(b, (ne * (He / ne) + tau * pool) / (ne + tau))
+    assert np.allclose(ch.blend_hessian(np.zeros((8, 8)), 0, pool, tau), pool)              # cold expert -> pool
+    hot_n = 10 ** 8   # hot expert: n_e >> tau -> its own (normalised) Hessian dominates the pool
+    hot = ch.blend_hessian(1e6 * He, hot_n, pool, tau)
+    own = 1e6 * He / hot_n
+    assert np.abs(hot - own).max() <= 1e-3 * np.abs(own).max() + tau / hot_n * np.abs(pool).max() * 2
+
+
+def test_ram_guard_scratch_and_planner(tmp_path):
+    g = ch.RamGuard(budget_gib=1e-6)
+    with pytest.raises(MemoryError):
+        g.check("tiny budget")
+    assert ch.RamGuard(1e6).check("ok") > 0 and ch.peak_rss_bytes() > 0
+    s = ch.Scratch(tmp_path / "s.bin", 5, (3, 4), np.uint16)
+    a = np.arange(12, dtype=np.uint16).reshape(3, 4)
+    s.write(3, a)
+    assert np.array_equal(s.read(3), a) and np.all(s.read(0) == 0)
+    with pytest.raises(ValueError):
+        s.write(0, np.zeros((2, 4), np.uint16))
+    s.close(unlink=True)
+    assert not (tmp_path / "s.bin").exists()
+    tc35 = {"hidden_size": 2048, "num_experts": 256, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+            "vocab_size": 248320, "hc_count": 4, "hc_lowrank": 256, "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128, "num_attention_heads": 16, "head_dim": 256, "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128}
+    for grp in (256, 64, 8):
+        p = ch.plan_ram(tc35, seq_len=2048, expert_group=grp)
+        assert p["total"] == sum(v for k, v in p.items() if k != "total")
+    g8 = ch.choose_expert_group(tc35, seq_len=2048, budget_gib=8.0)
+    assert 1 <= g8 <= 256 and ch.plan_ram(tc35, seq_len=2048, expert_group=g8)["total"] < 8 * (1 << 30)
+    assert ch.plan_ram(tc35, seq_len=2048, expert_group=g8)["expert_weights_bf16"] == 2 * 256 * 3 * 512 * 2048
+    with pytest.raises(MemoryError):
+        ch.choose_expert_group(tc35, seq_len=2048, budget_gib=1.0)
+
+
+def test_streaming_weights_gathers_only_active_ple_rows(tiny_dir, monkeypatch):
+    w = ch.StreamingWeights(tiny_dir, allow_fp8_source=True)
+    cfg = w.ck.text_config
+    g = ple_pack.PleGeometry.from_text_config(cfg)
+    ids = [3, 17, 17, 99, 4, 250, 500, 12]
+    rows = ple_pack.ple_row_ids(ids, g)
+    full = np.concatenate([dt.fp8_e4m3_to_f32(np.frombuffer(w.reader.raw(n), np.uint8)).reshape(-1, g.head_dim)
+                           for n in sorted(ple_pack.collect_ple_shards(list(w.t)).values().__iter__().__next__().names,
+                                           key=pq.natural_key)])
+    total_read = []
+    real = os.pread
+    monkeypatch.setattr(os, "pread", lambda fd, n, off: (total_read.append(n), real(fd, n, off))[1])
+    got = w.ple_rows(g.layer_prefix(), rows)
+    assert got.shape == rows.shape + (g.head_dim,)
+    assert np.array_equal(got, full[rows])
+    assert sum(total_read) == len(np.unique(rows)) * g.head_dim            # one 1-byte-per-element read per unique row
+    assert sum(total_read) < g.padded_rows * g.head_dim // 4              # never the table
+    assert w.ple_scale(g.layer_prefix()) == pytest.approx(ple_pack.PLE_WEIGHT_SCALE_F32)
+    e = w.expert(LM + "layers.0.mlp.experts.0.gate_proj.weight")          # FP8 tiny expert dequantised once, cached
+    assert e.dtype == np.float32 and e.shape == (256, 128)
+    w.begin_layer()
+    assert not w._f32 and not w._u16
+    emb = w.rows(LM + "embed_tokens.weight", np.array([5, 5, 9]))
+    assert emb.shape == (3, 128) and np.array_equal(emb[0], emb[1])
+    assert np.array_equal(emb, w.get(LM + "embed_tokens.weight")[[5, 5, 9]])
+
+
+def test_streaming_weights_refuses_fp8_without_flag(tiny_dir):
+    w = ch.StreamingWeights(tiny_dir)
+    with pytest.raises(pd.SourceFormatError):
+        w.expert(LM + "layers.0.mlp.experts.0.gate_proj.weight")
+
+
+# ---------------------------------------------------------------------------
+# capture_hessians.py end-to-end on the tiny fixture (needs torch for the HF-eager reference math)
+# ---------------------------------------------------------------------------
+def test_capture_quantize_inline_on_tiny_fixture(tiny_dir, tmp_path):
+    pytest.importorskip("torch")
+    corpus = cc.build_corpus(tokenizer=cc.ByteTokenizer(eos_id=500), seq_len=32, max_tokens=32 * 6, seed=1)
+    toks = corpus.tokens.astype(np.int32)      # bytes < 256 and eos 500 are all inside the tiny vocab (512)
+    cap = ch.HessianCapture(tiny_dir, toks, tmp_path / "scratch", tmp_path / "out", quantize_inline=True,
+                            shards_dir=tmp_path / "shards", expert_group=3, ram_gib=8.0, allow_fp8_source=True,
+                            tau=16.0, corpus_sha256=corpus.sha256())
+    try:
+        stats = cap.run()
+    finally:
+        cap.close(remove_scratch=True)
+    assert stats["peak_rss_gib"] < 8.0 and stats["expert_group"] == 3
+    tags = pd.list_shards(tmp_path / "shards")
+    assert tags == ["L00", "L01", "L02", "L03", "lm_head"]
+    ts = {t.name: t for tag in tags for t in pd.load_shard(tmp_path / "shards", tag)}
+    assert LM + "layers.1.mlp.experts.7.down_proj.weight" in ts and "lm_head.weight" in ts
+    assert ts[LM + "layers.0.linear_attn.in_proj_qkv.weight"].stats["h_error"] > 0       # LDLQ used a real Hessian
+    assert (tmp_path / "out" / "hessians" / "L0.gdn_in.npy").exists() and (tmp_path / "out" / "capture_stats.json").exists()
+    # the shards plug into the packer and yield a loadable bundle
+    out = tmp_path / "cap.dynamo"
+    pd.pack_dynamoq(tiny_dir, out, allow_fp8_source=True, shards_dir=tmp_path / "shards", checksums=False,
+                    fingerprint=False, source_name="qwen4_tiny")
+    h = df.read_bundle_header(out)
+    assert h.weight_tier == 2 and h.flags == 16
+    # calibrated LDLQ must not be worse than RTN on the calibration distribution for the captured Hessian
+    H = np.load(tmp_path / "out" / "hessians" / "L0.gdn_in.npy")
+    name = LM + "layers.0.linear_attn.in_proj_qkv.weight"
+    ck = pq.scan_checkpoint(tiny_dir)
+    W = pd.SourceReader(ck).f32(name).astype(np.float64)
+    seed = pd.seed_for(al.classify(name), pd.DEFAULT_BASE_SEED)
+    Wr = wht.rotate_weights_wht(W, 128, seed)
+    rtn = gq.quantize_rtn(Wr, bits=8, group_size=128)
+    ldlq = gq.quantize_weight(Wr, H, bits=8, group_size=128)
+    assert gq.h_error(Wr, ldlq.dequant(), H) <= gq.h_error(Wr, rtn.dequant(), H) * 1.05
+
+
+def test_capture_refuses_when_planner_exceeds_budget(tiny_dir, tmp_path):
+    pytest.importorskip("torch")
+    toks = np.zeros((2, 16), np.int32)
+    with pytest.raises(MemoryError):
+        ch.HessianCapture(tiny_dir, toks, tmp_path / "s", tmp_path / "o", ram_gib=0.05, expert_group=2,
+                          allow_fp8_source=True)

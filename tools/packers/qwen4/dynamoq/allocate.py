@@ -1,0 +1,418 @@
+"""DynamoQ tensor roles, §3.3 *Hard Precision Floor*, reference allocation and the Pareto / ILP allocator.
+
+Single source of truth (imported by `capture_hessians.py` and `pack_dynamoq.py`) for:
+
+  * `classify(name)`            tensor name -> `TensorRole` (role, layer, expert, activation-rotation group)
+  * `default_format(role)`      the spec §3.3 reference allocation + hard precision floor
+  * `reference_allocation(tc)`  the §3.3 byte table (sums to 20,397,042,202 B for the 35B text trunk)
+  * `solve_allocation(...)`     multiple-choice knapsack over {BF16, WHT-INT8, WHT-INT4, WHT-INT2}:
+                                exact ILP via `scipy.optimize.milp` (<= 10^4 groups) else convex-hull greedy by
+                                `dKL / dbyte`; hard-floor groups are single-candidate (never relaxed)
+
+Only NumPy is a hard dependency; SciPy is imported lazily by the ILP path.
+"""
+
+from __future__ import annotations
+
+import heapq
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping, Sequence
+
+LM = "model.language_model."
+MTP = "mtp."
+WHT_BLOCK = 128
+
+# ---------------------------------------------------------------------------
+# Formats
+# ---------------------------------------------------------------------------
+KIND_BF16, KIND_INT8, KIND_INT4, KIND_INT2, KIND_ROW_INT4 = "bf16", "wht_int8", "wht_int4", "wht_int2", "row_int4"
+
+
+@dataclass(frozen=True)
+class Fmt:
+    kind: str
+    bits: int = 16
+    group_size: int = 0
+
+    @property
+    def name(self) -> str:
+        if self.kind == KIND_BF16:
+            return "BF16"
+        if self.kind == KIND_ROW_INT4:
+            return "DynamoQ_Row_Int4"
+        return f"WHT-INT{self.bits}-g{self.group_size}"
+
+    @property
+    def quantized(self) -> bool:
+        return self.kind != KIND_BF16
+
+    @property
+    def rotated(self) -> bool:
+        return self.kind in (KIND_INT8, KIND_INT4, KIND_INT2)
+
+
+FMT_BF16 = Fmt(KIND_BF16, 16, 0)
+FMT_INT8 = Fmt(KIND_INT8, 8, 128)
+FMT_INT4 = Fmt(KIND_INT4, 4, 128)
+FMT_INT2 = Fmt(KIND_INT2, 2, 128)
+FMT_INT2_G64 = Fmt(KIND_INT2, 2, 64)
+FMT_ROW_INT4 = Fmt(KIND_ROW_INT4, 4, 0)
+FORMATS = {f.name: f for f in (FMT_BF16, FMT_INT8, FMT_INT4, FMT_INT2, FMT_INT2_G64, FMT_ROW_INT4)}
+
+
+def tensor_bytes(fmt: Fmt, shape: Sequence[int]) -> int:
+    """Payload + aux bytes of one tensor of logical `shape` in `fmt` (excludes 128 B / 16 KiB alignment)."""
+    n = 1
+    for d in shape:
+        n *= int(d)
+    if fmt.kind == KIND_BF16:
+        return 2 * n
+    N, K = int(shape[0]), int(shape[-1])
+    if fmt.kind == KIND_ROW_INT4:
+        return N * (K // 2) + 2 * N
+    if K % fmt.group_size:
+        raise ValueError(f"K={K} not a multiple of group {fmt.group_size}")
+    return n * fmt.bits // 8 + 2 * N * (K // fmt.group_size)
+
+
+# ---------------------------------------------------------------------------
+# Roles
+# ---------------------------------------------------------------------------
+# Activation-rotation groups: consumers with the same (layer, group) share one rotated activation + sign vector.
+ACT_GROUP_CODE = {"gdn_in": 0, "gdn_out": 1, "attn_in": 2, "attn_out": 3, "moe_in": 4, "expert_down": 5,
+                  "shared_down": 6, "lm_head": 7}
+
+_LAYER = re.compile(r"^(?P<root>model\.language_model\.|mtp\.)layers\.(?P<l>\d+)\.(?P<rest>.+)$")
+_EXPERT = re.compile(r"^mlp\.experts\.(?P<e>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)\.weight$")
+_PLE_SHARD = re.compile(r"ple\.ple_embedding\.ngram_embedding\.shard_\d+\.weight$")
+
+# role -> (activation group, default format).  Anything not listed is on the hard precision floor (BF16).
+_ROLE_TABLE: dict[str, tuple[str | None, Fmt]] = {
+    "routed_gate": ("moe_in", FMT_INT4),
+    "routed_up": ("moe_in", FMT_INT4),
+    "routed_down": ("expert_down", FMT_INT4),
+    "shared_gate": ("moe_in", FMT_INT8),
+    "shared_up": ("moe_in", FMT_INT8),
+    "shared_down": ("shared_down", FMT_INT8),
+    "gdn_qkv": ("gdn_in", FMT_INT8),
+    "gdn_z": ("gdn_in", FMT_INT8),
+    "gdn_out": ("gdn_out", FMT_INT8),
+    "attn_q": ("attn_in", FMT_INT8),
+    "attn_o": ("attn_out", FMT_INT8),
+    "lm_head": ("lm_head", FMT_INT8),
+}
+
+
+@dataclass(frozen=True)
+class TensorRole:
+    name: str
+    role: str                     # key of _ROLE_TABLE, "ple_table", or "floor"
+    layer: int | None = None      # trunk layer index; MTP layer index if `is_mtp`; 40-style index for lm_head = None
+    is_mtp: bool = False
+    expert: int | None = None
+    act_group: str | None = None
+
+    @property
+    def quantizable(self) -> bool:
+        return self.role in _ROLE_TABLE
+
+    @property
+    def floor(self) -> bool:
+        """Hard precision floor: never quantized with a WHT code (BF16 / FP32 as in [MC §1.2])."""
+        return self.role == "floor"
+
+    def act_group_id(self, num_layers: int = 40) -> int:
+        """`DynamoQMeta.act_group_id`: `(layer slot) * 16 + group code` (trunk 0.., lm_head slot = num_layers, MTP +64)."""
+        if self.act_group is None:
+            return 0
+        slot = num_layers if self.layer is None else (64 + self.layer if self.is_mtp else self.layer)
+        return slot * 16 + ACT_GROUP_CODE[self.act_group]
+
+    @property
+    def layer_slot(self) -> int:
+        return 40 if self.layer is None and not self.is_mtp else ((64 if self.is_mtp else 0) + int(self.layer or 0))
+
+
+def classify(name: str) -> TensorRole:
+    """Map an HF tensor name to its DynamoQ role (spec §3.3)."""
+    if name == "lm_head.weight":
+        return TensorRole(name, "lm_head", None, False, None, "lm_head")
+    if name == LM + "embed_tokens.weight":
+        return TensorRole(name, "floor")  # BF16 row gather
+    m = _LAYER.match(name)
+    if not m:
+        return TensorRole(name, "ple_table" if _PLE_SHARD.search(name) else "floor")
+    mtp, li, rest = m.group("root") == MTP, int(m.group("l")), m.group("rest")
+    em = _EXPERT.match(rest)
+    if em:
+        proj = em.group("proj")
+        role = {"gate_proj": "routed_gate", "up_proj": "routed_up", "down_proj": "routed_down"}[proj]
+        return TensorRole(name, role, li, mtp, int(em.group("e")), _ROLE_TABLE[role][0])
+    simple = {
+        "mlp.shared_expert.gate_proj.weight": "shared_gate",
+        "mlp.shared_expert.up_proj.weight": "shared_up",
+        "mlp.shared_expert.down_proj.weight": "shared_down",
+        "linear_attn.in_proj_qkv.weight": "gdn_qkv",
+        "linear_attn.in_proj_z.weight": "gdn_z",
+        "linear_attn.out_proj.weight": "gdn_out",
+        "self_attn.q_proj.weight": "attn_q",
+        "self_attn.o_proj.weight": "attn_o",
+    }
+    if rest in simple:
+        role = simple[rest]
+        return TensorRole(name, role, li, mtp, None, _ROLE_TABLE[role][0])
+    if _PLE_SHARD.search(name):
+        return TensorRole(name, "ple_table", li, mtp)
+    # norms, router, shared_expert_gate, HC weights, GDN a/b/conv/A_log/dt_bias/norm, attn k/v + q/k norms,
+    # QSA indexer, PLE key/value/norms/conv, embeddings, MTP fusion: hard precision floor
+    return TensorRole(name, "floor", li, mtp)
+
+
+def default_format(role: TensorRole, *, routed_bits: int = 4) -> Fmt:
+    """Reference allocation for one tensor (spec §3.3).  `ple_table` -> `DynamoQ_Row_Int4`, floor -> BF16."""
+    if role.role == "ple_table":
+        return FMT_ROW_INT4
+    if role.role in ("routed_gate", "routed_up", "routed_down"):
+        return {8: FMT_INT8, 4: FMT_INT4, 2: FMT_INT2}[routed_bits]
+    ent = _ROLE_TABLE.get(role.role)
+    return ent[1] if ent else FMT_BF16
+
+
+def plan_formats(shapes: Mapping[str, Sequence[int]], *, routed_bits: int = 4,
+                 overrides: Mapping[str, Fmt] | None = None) -> dict[str, Fmt]:
+    """Default per-tensor formats.  A tensor whose `K % 128 != 0` (cannot carry a WHT-128) falls back to BF16."""
+    out: dict[str, Fmt] = {}
+    for name, shp in shapes.items():
+        r = classify(name)
+        f = (overrides or {}).get(name) or default_format(r, routed_bits=routed_bits)
+        if f.rotated and (len(shp) != 2 or int(shp[-1]) % WHT_BLOCK):
+            f = FMT_BF16
+        out[name] = f
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Reference allocation table (§3.3), parameterised on the checkpoint config
+# ---------------------------------------------------------------------------
+def _int_bytes(params: int, bits: int, group: int = 128) -> int:
+    return params * bits // 8 + (params // group) * 2
+
+
+def reference_allocation(tc: Mapping[str, Any] | None = None) -> dict[str, int]:
+    """Per-group byte table for the *35B* geometry (or any `tc`); the `wired_trunk` row is the §3.3 sum."""
+    if tc is None:
+        tc = {"hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "moe_intermediate_size": 512,
+              "shared_expert_intermediate_size": 512, "vocab_size": 248320, "hc_count": 4}
+    D, L, E = int(tc["hidden_size"]), int(tc["num_hidden_layers"]), int(tc["num_experts"])
+    I, Is, V = int(tc["moe_intermediate_size"]), int(tc["shared_expert_intermediate_size"]), int(tc["vocab_size"])
+    routed = L * E * 3 * I * D
+    shared = L * 3 * Is * D
+    rows = {
+        "routed_experts": _int_bytes(routed, 4),
+        "gdn_qkv_z_out": _int_bytes(1_006_632_960, 8) if D == 2048 and L == 40 else 0,
+        "attn_q_o": _int_bytes(251_658_240, 8) if D == 2048 and L == 40 else 0,
+        "shared_experts": _int_bytes(shared, 8),
+        "lm_head": _int_bytes(V * D, 8),
+    }
+    if D == 2048 and L == 40 and V == 248320:  # BF16 floor rows of §3.3 (35B)
+        rows.update({"gdn_small": 9_841_920, "attn_kv_indexer_norms": 68_172_800, "router_shared_gate": 42_106_880,
+                     "hyper_connections": 686_047_232, "embed_tokens": 1_017_118_720, "ple_dense": 42_058_010})
+    rows["wired_trunk"] = sum(rows.values())
+    rows["ple_unwired_row_int4"] = 160_003_584 * (128 // 2 + 2) if D == 2048 else 0
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Pareto / ILP allocator
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Candidate:
+    fmt: Fmt
+    nbytes: int
+    dkl: float                # estimated delta-KL21 of choosing `fmt` for the group (BF16 = 0)
+
+
+@dataclass
+class Group:
+    key: str
+    members: list[str]
+    candidates: list[Candidate]
+    fixed: bool = False       # hard-floor / pinned group: exactly one candidate
+
+
+def prior_dkl(params: int, bits: int, weight: float = 1.0) -> float:
+    """Sensitivity prior used when no probe data exists: noise power `~ 4^-bits`, linear in parameter count."""
+    return 0.0 if bits >= 16 else weight * params * (4.0 ** -bits) * 1e-12
+
+
+def build_groups(
+    shapes: Mapping[str, Sequence[int]],
+    *,
+    sensitivity: Mapping[tuple[str, str], float] | None = None,
+    hot_experts: Mapping[tuple[int, int], float] | None = None,
+    allow_int2: bool = False,
+    pin: Mapping[str, Fmt] | None = None,
+) -> list[Group]:
+    """Group tensors into allocation units (one expert = gate/up/down; every other quantizable tensor alone).
+
+    `sensitivity[(group_key, fmt.name)]` is the measured per-tensor-group ΔKL21 (probe runs); missing entries use
+    the `4^-bits` prior, scaled by `1 + 3 * hotness` for experts when `hot_experts[(layer, expert)] in [0, 1]`.
+    Hard-floor tensors are not returned (they are fixed BF16 and accounted separately by `floor_bytes`).
+    """
+    groups: dict[str, Group] = {}
+    for name, shp in shapes.items():
+        r = classify(name)
+        if not r.quantizable or len(shp) != 2 or int(shp[-1]) % WHT_BLOCK:
+            continue
+        if r.expert is not None:
+            key = f"{'mtp' if r.is_mtp else 'L'}{r.layer}.expert{r.expert}"
+        else:
+            key = name
+        groups.setdefault(key, Group(key, [], [])).members.append(name)
+    out: list[Group] = []
+    for key, g in groups.items():
+        r0 = classify(g.members[0])
+        hot = (hot_experts or {}).get((r0.layer, r0.expert), 0.0) if r0.expert is not None else 0.0
+        cands = [Candidate(FMT_BF16, sum(tensor_bytes(FMT_BF16, shapes[m]) for m in g.members), 0.0)]
+        fmts = [FMT_INT8, FMT_INT4] + ([FMT_INT2] if allow_int2 and r0.expert is not None else [])
+        for f in fmts:
+            params = sum(int(shapes[m][0]) * int(shapes[m][1]) for m in g.members)
+            d = (sensitivity or {}).get((key, f.name))
+            if d is None:
+                d = prior_dkl(params, f.bits, 1.0 + 3.0 * hot)
+            cands.append(Candidate(f, sum(tensor_bytes(f, shapes[m]) for m in g.members), float(d)))
+        if pin and g.members[0] in pin:
+            cands = [c for c in cands if c.fmt == pin[g.members[0]]] or cands
+            g.fixed = len(cands) == 1
+        g.candidates = cands
+        out.append(g)
+    return out
+
+
+def floor_bytes(shapes: Mapping[str, Sequence[int]]) -> int:
+    """BF16/raw bytes of every tensor that is not an allocation group member (hard floor + non-WHT-able)."""
+    grouped = {m for g in build_groups(shapes) for m in g.members}
+    return sum(2 * _prod(shp) for n, shp in shapes.items() if n not in grouped and classify(n).role != "ple_table")
+
+
+def _prod(shp: Iterable[int]) -> int:
+    n = 1
+    for d in shp:
+        n *= int(d)
+    return n
+
+
+def _pareto(cands: Sequence[Candidate]) -> list[int]:
+    """Indices of candidates on the lower convex hull of (bytes, dkl) (strictly decreasing dkl with growing bytes)."""
+    order = sorted(range(len(cands)), key=lambda i: (cands[i].nbytes, cands[i].dkl))
+    nd: list[int] = []
+    for i in order:  # non-dominated: more bytes must buy a strictly lower dkl
+        if not nd or cands[i].dkl < cands[nd[-1]].dkl:
+            nd.append(i)
+    hull: list[int] = []
+    for i in nd:
+        while len(hull) >= 2:
+            a, b = cands[hull[-2]], cands[hull[-1]]
+            c = cands[i]
+            # drop b if it lies above the segment a->c
+            if (b.dkl - a.dkl) * (c.nbytes - a.nbytes) >= (c.dkl - a.dkl) * (b.nbytes - a.nbytes):
+                hull.pop()
+            else:
+                break
+        hull.append(i)
+    return hull
+
+
+def solve_greedy(groups: Sequence[Group], budget_bytes: int) -> dict[str, int]:
+    """Convex-hull incremental greedy (`dKL reduction / extra byte`).  Returns `{group.key: candidate index}`."""
+    pick: dict[str, int] = {}
+    hulls: dict[str, list[int]] = {}
+    used = 0
+    for g in groups:
+        h = _pareto(g.candidates)
+        hulls[g.key] = h
+        pick[g.key] = h[0]
+        used += g.candidates[h[0]].nbytes
+    if used > budget_bytes:
+        raise ValueError(f"budget {budget_bytes} B below the cheapest allocation {used} B")
+    heap: list[tuple[float, str, int]] = []
+    pos = {g.key: 0 for g in groups}
+    by_key = {g.key: g for g in groups}
+
+    def push(key: str) -> None:
+        h, p = hulls[key], pos[key]
+        if p + 1 < len(h):
+            a, b = by_key[key].candidates[h[p]], by_key[key].candidates[h[p + 1]]
+            heapq.heappush(heap, (-(a.dkl - b.dkl) / max(1, b.nbytes - a.nbytes), key, p))
+
+    for g in groups:
+        push(g.key)
+    while heap:
+        _, key, p = heapq.heappop(heap)
+        if pos[key] != p:
+            continue
+        h = hulls[key]
+        a, b = by_key[key].candidates[h[p]], by_key[key].candidates[h[p + 1]]
+        extra = b.nbytes - a.nbytes
+        if used + extra > budget_bytes:
+            continue  # this upgrade no longer fits; cheaper ones elsewhere still may
+        used += extra
+        pos[key] = p + 1
+        pick[key] = h[p + 1]
+        push(key)
+    return pick
+
+
+def solve_ilp(groups: Sequence[Group], budget_bytes: int) -> dict[str, int]:
+    """Exact multiple-choice knapsack with `scipy.optimize.milp` (binary `x[g, c]`)."""
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import coo_matrix
+
+    cols: list[tuple[int, int]] = [(gi, ci) for gi, g in enumerate(groups) for ci in range(len(g.candidates))]
+    n = len(cols)
+    c = np.array([groups[gi].candidates[ci].dkl for gi, ci in cols])
+    c = c / (float(np.abs(c).max()) or 1.0)                      # O(1) objective: HiGHS tolerances are absolute
+    w = np.array([groups[gi].candidates[ci].nbytes for gi, ci in cols], dtype=np.float64) / max(1.0, float(budget_bytes))
+    rows_i = np.array([gi for gi, _ in cols])
+    A_eq = coo_matrix((np.ones(n), (rows_i, np.arange(n))), shape=(len(groups), n))
+    res = milp(c, integrality=np.ones(n), bounds=Bounds(0, 1),
+               constraints=[LinearConstraint(A_eq, 1, 1), LinearConstraint(w[None, :], -np.inf, 1.0)],
+               options={"mip_rel_gap": 0.0})
+    if not res.success or res.x is None:
+        raise ValueError(f"ILP infeasible/failed: {res.message}")
+    pick: dict[str, int] = {}
+    for (gi, ci), x in zip(cols, res.x):
+        if x > 0.5:
+            pick[groups[gi].key] = ci
+    used = sum(g.candidates[pick[g.key]].nbytes for g in groups)
+    if used > budget_bytes:  # HiGHS feasibility tolerance is relative: never return an over-budget plan
+        return solve_greedy(groups, budget_bytes)
+    return pick
+
+
+def solve_allocation(groups: Sequence[Group], budget_bytes: int, method: str = "auto",
+                     ilp_max_groups: int = 10_000) -> tuple[dict[str, Fmt], dict[str, Any]]:
+    """`method`: `auto` (ILP when SciPy is present and `len(groups) <= 1e4`, else greedy), `ilp`, `greedy`."""
+    groups = list(groups)
+    used_method = method
+    if method in ("auto", "ilp") and len(groups) <= ilp_max_groups:
+        try:
+            pick = solve_ilp(groups, budget_bytes)
+            used_method = "ilp"
+        except ImportError:
+            if method == "ilp":
+                raise
+            pick, used_method = solve_greedy(groups, budget_bytes), "greedy"
+    else:
+        pick, used_method = solve_greedy(groups, budget_bytes), "greedy"
+    fmts = {g.key: g.candidates[pick[g.key]].fmt for g in groups}
+    total = sum(g.candidates[pick[g.key]].nbytes for g in groups)
+    dkl = sum(g.candidates[pick[g.key]].dkl for g in groups)
+    return fmts, {"method": used_method, "bytes": total, "dkl": dkl, "budget": budget_bytes, "groups": len(groups)}
+
+
+def expand_group_formats(groups: Sequence[Group], fmts: Mapping[str, Fmt]) -> dict[str, Fmt]:
+    """`{group key: Fmt}` -> `{tensor name: Fmt}`."""
+    return {m: fmts[g.key] for g in groups for m in g.members}
