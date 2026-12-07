@@ -89,13 +89,15 @@ struct DqMoeWeights {
     bool                     uniform_group128 = false;  // every expert gate/up/down has G == 128 (NAX prefill tilek)
 };
 
-// DynamoQ_Row_Int4 PLE table (host-only, UNWIRED, NEVER a MetalBuffer): E[r, c] = rA(float(q[r, c]) * f16(s[r])).
+// DynamoQ PLE table (host-only, UNWIRED, NEVER a MetalBuffer): E[r, c] = rA(q[r, c] * f16|bf16(s[r])).
+// Supports DynamoQ_Row_Int4 (int8_row == false) and Fitq_Int8Row fallback (int8_row == true, spec §3.1.4).
 struct DqPleTable {
-    const uint8_t*  i4_data    = nullptr;  // [rows, head_dim / 2] LSB-first two's complement
+    const uint8_t*  i4_data    = nullptr;  // [rows, head_dim / 2] (int4) or [rows, head_dim] (u8 - 128)
     const uint16_t* scales_f16 = nullptr;  // [rows] (fp16; bf16 when scale_bf16)
     uint64_t        rows       = 0;
     uint32_t        head_dim   = 0;
     bool            scale_bf16 = false;
+    bool            int8_row   = false;
     bool valid() const noexcept { return i4_data != nullptr && scales_f16 != nullptr && rows != 0; }
 };
 

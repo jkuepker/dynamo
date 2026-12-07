@@ -232,3 +232,24 @@ def iter_row_int4_chunks(rows: Any, chunk_rows: int = 65536) -> Iterator[tuple[n
     R = rows.shape[0]
     for a in range(0, R, chunk_rows):
         yield quantize_row_int4(rows[a:a + chunk_rows])
+
+
+def quantize_row_int8(W_bf16: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Per-row symmetric INT8 (`Fitq_Int8Row`): `s_r = f16(amax_r / 127)`, `u8 = clamp(rne(e / s_r), -128, 127) + 128`."""
+    w = _bf16_like_to_f32(W_bf16)
+    if w.ndim != 2:
+        raise ValueError("quantize_row_int8 expects [R, d]")
+    if not np.all(np.isfinite(w)):
+        raise ValueError("quantize_row_int8: non-finite input")
+    amax = np.abs(w).max(axis=1)
+    s16 = np.where(amax > 0, amax / np.float32(127.0), np.float32(1.0)).astype(np.float16)
+    if not np.all(np.isfinite(s16)) or np.any(s16 == 0):
+        raise ValueError("quantize_row_int8: row scale not representable in fp16")
+    s32 = s16.astype(np.float32)
+    q = np.clip(np.rint(w / s32[:, None]), -128, 127).astype(np.int16)
+    return (q + 128).astype(np.uint8), s16
+
+
+def dequantize_row_int8(u8: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """`float32 [R, d]` = `(u8 - 128) * f16(s_r)`."""
+    return (np.asarray(u8, dtype=np.int16) - 128).astype(np.float32) * np.asarray(scales, dtype=np.float16).astype(np.float32)[:, None]

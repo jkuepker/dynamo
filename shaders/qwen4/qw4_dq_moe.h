@@ -19,7 +19,7 @@ QW4_NS_BEGIN
 #define QW4_DQ_MOE_GU_MIN_THREADS 256u  // gate_up fallback floor (>= 8 simdgroups finish the <= 8 pairs' WHT)
 #define QW4_DQ_MOE_DN_THREADS  1024u // down threadgroup (32 simdgroups): 1 row per LG-lane slot, 128 rows / TG at LG 8
 #define QW4_DQ_MOE_DN_MIN_THREADS 256u  // down fallback floor (host picks 1024 -> 512 -> 256 by pipeline limit)
-#define QW4_DQ_MOE_DIRECT_MAX_PAIRS 64u  // dq_moe default: one threadgroup per pair for P <= 64, qw4_dq_moe_plan above
+#define QW4_DQ_MOE_DIRECT_MAX_PAIRS 128u  // dq_moe default: one threadgroup per pair up to P <= 128 (rollback: DYNAMO_NO_P6C_DQ_MOE_DIRECT128=1 -> 64)
 #define QW4_DQ_MOE_LG_MAX      8u    // lanes per weight row: 8 x 16 B = one 128-B line per row per step
 #define QW4_DQ_MOE_BLOCK       128u  // gate_up output block == WHT-128 block of the down input
 
@@ -78,8 +78,10 @@ struct Qw4DqMoeParams {
 // ---------------------------------------------------------------------------------------------------------
 // FAST NAX grouped prefill (qw4_dq_moe_prefill_nax.metal)
 // ---------------------------------------------------------------------------------------------------------
-#define QW4_DQ_NAX_BM 64u    // assignment rows per tile (one expert per tile)
-#define QW4_DQ_NAX_BN 128u   // output columns per tile (gate_up: one WHT-128 block of h)
+#define QW4_DQ_NAX_BM    32u   // assignment rows per tile (one expert per tile)
+#define QW4_DQ_NAX_GU_BN 128u  // gate_up output columns per tile (one WHT-128 block of h)
+#define QW4_DQ_NAX_DN_BN 64u   // down output columns per tile
+#define QW4_DQ_NAX_BN    QW4_DQ_NAX_GU_BN
 
 struct Qw4DqMoeNaxParams {
     qw4_u32 n_assign;    // tokens * top_k

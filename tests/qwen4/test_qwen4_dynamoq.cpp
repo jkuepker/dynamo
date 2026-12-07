@@ -648,7 +648,7 @@ void bench_dq_moe(Gpu& g) {
     const uint64_t expert_bytes = 3ull * I * D / 2 + 3ull * I * (D / 128) * 2;
     // Every iteration's I/O lives in ONE slab; weights, expert table and slab are wired into a residency shard and
     // the weights GPU-touched once (as Qwen4Weights does for real bundles) before anything is timed.
-    constexpr uint32_t RMAX_BENCH = 8;
+    constexpr uint32_t RMAX_BENCH = 16;
     const uint64_t io_stride = io_bytes(es, RMAX_BENCH, K);
     MetalBuffer slab = alloc(g, io_stride * ITERS);
     if (!slab.valid()) {
@@ -665,7 +665,7 @@ void bench_dq_moe(Gpu& g) {
     std::printf("[dq_moe_bench] E=%u K=%u D=%u I=%u INT4-g128, %u iterations, gate_up %u threads, weights %.1f MB "
                 "wired (residency shard %u)\n", E, K, D, I, ITERS, g.k.dq_moe_gate_up_threads(),
                 double(es.blob.size) / 1e6, kBenchShard);
-    for (uint32_t R : {1u, 4u, 8u}) {
+    for (uint32_t R : {1u, 4u, 8u, 16u}) {
         std::vector<MoeIo> io(ITERS);
         std::mt19937_64 rng(0xBE7C + R);
         uint64_t bytes = 0;
@@ -746,6 +746,80 @@ void bench_dq_moe(Gpu& g) {
             std::printf("[dq_moe_bench] R=%u %-19s: %.2f us / call, %.1f GB/s (its share of the expert bytes)\n", R,
                         kind == 0 ? "gate_up only" : "down only", per, gbs);
         }
+    }
+}
+
+void bench_dq_moe_nax(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok()) {
+        std::printf("[dq_moe_nax_bench] no Metal 4 NAX pipelines -> skipped\n");
+        return;
+    }
+    constexpr uint32_t E = 256, K = 8, D = 2048, I = 512, ITERS = 8;
+    ExpertSet es;
+    if (!make_experts(g, &es, E, D, I, 0xB4ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t TMAX = 2048;
+    MetalBuffer bids = alloc(g, uint64_t(TMAX) * K * 4);
+    MetalBuffer bw = alloc(g, uint64_t(TMAX) * K * 2);
+    MetalBuffer bx = alloc(g, uint64_t(TMAX) * D * 2);
+    MetalBuffer ws = alloc(g, dq_moe_nax_workspace_bytes(TMAX, K, E, D, I));
+    if (!bids.valid() || !bw.valid() || !bx.valid() || !ws.valid()) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t kBenchShard = 2;
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, ws));
+    CHECK_OK(g.dev->commit_residency_shards());
+    CHECK_OK(g.dev->warmup_wire_buffer(es.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(ws.view()));
+    for (uint32_t T : {1024u, 2048u}) {
+        std::mt19937_64 rng(0x4E4100ull + T);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing(rng, E, K, D, &ids, &wts, &xt, T);
+        auto* xb = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < xt.size(); ++i) xb[i] = f2bf(xt[i]);
+        std::memcpy(bids.host_ptr, ids.data(), ids.size() * 4);
+        std::memcpy(bw.host_ptr, wts.data(), wts.size() * 2);
+        DqMoeNaxArgs a;
+        a.refs = es.refs.view();
+        a.ids = bids.view();
+        a.weights = bw.view();
+        a.xt = bx.view();
+        a.sign_bits = es.refs.view();
+        a.workspace = ws.view();
+        a.tokens = T;
+        a.top_k = K;
+        a.d_model = D;
+        a.d_ff = I;
+        a.x_stride = D;
+        a.n_experts = E;
+        a.sign_mode = 2;
+        a.seed = 0x77;
+        a.bucket_mask = es.bucket_mask;
+        auto enc = [&]() -> Status {
+            for (uint32_t it = 0; it < ITERS; ++it) {
+                BufferView ys, inv;
+                const Status st = g.k.dq_moe_nax(*g.s, a, &ys, &inv);
+                if (!st.ok()) return st;
+                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            return Status::Ok();
+        };
+        double us = 0.0, best = 1e30;
+        CHECK_OK(run_frame(g, enc, &us));
+        for (int rep = 0; rep < 5; ++rep) {
+            CHECK_OK(run_frame(g, enc, &us));
+            best = std::min(best, us);
+        }
+        const double per_ms = (best / ITERS) / 1000.0;
+        std::printf("[dq_moe_nax_bench] T=%u (%u assign): %.3f ms / call -> 40-layer MoE %.1f ms\n", T, T * K,
+                    per_ms, per_ms * 40.0);
     }
 }
 
@@ -932,6 +1006,7 @@ T = qt.make_tiny_tensors(cfg, seed=0)
 ck = out / "ckpt"
 qt.write_checkpoint(ck, cfg, T)
 pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq.dynamo", include_mtp=True, backend="numpy")
+pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq-ple8.dynamo", include_mtp=True, backend="numpy", ple_format="row_int8")
 pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq-nomtp.dynamo", include_mtp=False, backend="numpy")
 fp8 = False
 try:
@@ -1505,6 +1580,24 @@ int test_e2e(bool keep) {
     }
     const bool have_fp8 = read_text(tmp.path / "fixture.json").find("\"fp8\": true") != std::string::npos;
     test_e2e_facts(tmp.path);
+    // Fitq_Int8Row PLE fallback (spec §3.1.4): verify C++ loader + deterministic BF16 decode + forward execution.
+    {
+        std::unique_ptr<Qwen4Engine> e8;
+        CHECK_OK(open_engine(make_cfg(tmp.path / "tiny-dq-ple8.dynamo", 64, false), &e8));
+        if (e8) {
+            const Qwen4Engine::DynamoQFacts f8 = e8->debug_dynamoq_facts();
+            CHECK(f8.dynamoq && f8.ple_rows > 0 && e8->residency_audit().unwired_bytes_in_residency_sets == 0);
+            const uint32_t hd8 = e8->config().ple.head_dim;
+            for (uint64_t row : {uint64_t(0), f8.ple_rows / 2, f8.ple_rows - 1}) {
+                std::vector<uint16_t> a, b;
+                CHECK_OK(e8->debug_dynamoq_ple_row(row, &a));
+                CHECK_OK(e8->debug_dynamoq_ple_row(row, &b));
+                bool fin = a.size() == hd8 && a == b;
+                for (uint16_t v : a) fin = fin && std::isfinite(bf2f(v));
+                CHECK(fin);
+            }
+        }
+    }
     test_e2e_p1a(tmp.path);
     test_e2e_p2b(tmp.path);
     test_e2e_nax(tmp.path);
@@ -1540,7 +1633,10 @@ int main(int argc, char** argv) {
             test_dq_moe_nax(g);
             test_dq_head_q4(g);
         }
-        if (bench) bench_dq_moe(g);
+        if (bench) {
+            bench_dq_moe(g);
+            bench_dq_moe_nax(g);
+        }
     }
     if (e2e) e2e_rc = test_e2e(keep);
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

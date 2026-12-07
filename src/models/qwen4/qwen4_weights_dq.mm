@@ -42,9 +42,10 @@ using wdetail::werr;
 
 namespace {
 
-constexpr uint16_t kQkInt8 = static_cast<uint16_t>(QuantKind::DynamoQ_WHT_Int8);
-constexpr uint16_t kQkInt2 = static_cast<uint16_t>(QuantKind::DynamoQ_WHT_Int2);
-constexpr uint16_t kQkRow4 = static_cast<uint16_t>(QuantKind::DynamoQ_Row_Int4);
+constexpr uint16_t kQkInt8        = static_cast<uint16_t>(QuantKind::DynamoQ_WHT_Int8);
+constexpr uint16_t kQkInt2        = static_cast<uint16_t>(QuantKind::DynamoQ_WHT_Int2);
+constexpr uint16_t kQkRow4        = static_cast<uint16_t>(QuantKind::DynamoQ_Row_Int4);
+constexpr uint16_t kQkFitqInt8Row = static_cast<uint16_t>(QuantKind::Fitq_Int8Row);
 
 bool is_dq_wht(uint16_t qk) { return qk >= kQkInt8 && qk <= kQkInt2; }
 
@@ -76,9 +77,17 @@ void Qwen4Weights::dq_ple_row_bf16(uint64_t row, uint16_t* out) const noexcept {
         std::memset(out, 0, size_t(T.head_dim) * 2u);
         return;
     }
-    const uint8_t* src = T.i4_data + row * (T.head_dim / 2u);
     const uint16_t sraw = T.scales_f16[row];
     const float s = T.scale_bf16 ? bf16_bits_to_f32(sraw) : fitq_f16_to_f32(sraw);
+    if (T.int8_row) {
+        const uint8_t* src = T.i4_data + row * T.head_dim;
+        for (uint32_t d = 0; d < T.head_dim; ++d) {
+            const int q = int(src[d]) - 128;
+            out[d] = f32_to_bf16_bits(float(q) * s);  // exact product (8 x 11 significant bits), one RNE
+        }
+        return;
+    }
+    const uint8_t* src = T.i4_data + row * (T.head_dim / 2u);
     for (uint32_t d = 0; d < T.head_dim; ++d) {
         const int q = int(((uint32_t(src[d >> 1]) >> (4u * (d & 1u))) & 0xFu) ^ 0x8u) - 8;
         out[d] = f32_to_bf16_bits(float(q) * s);  // exact product (4 x 11 significant bits), one RNE
@@ -439,15 +448,25 @@ Status Qwen4Weights::load_dynamoq(MetalDevice& device, const Qwen4Config& c, con
         if (t == nullptr) return werr("missing PLE table " + pp + names::kPleTable);
         if (!t->unwired || (t->desc.tensor_flags & kTensorUnwired) == 0) return werr("PLE table must live in the unwired slab");
         const uint64_t rows = c.ple.padded_rows, hd = c.ple.head_dim;
-        if (t->desc.quant_kind != kQkRow4 || t->desc.dtype != static_cast<uint16_t>(DType::I4_PACKED) ||
-            t->desc.shape[0] != rows || t->desc.shape[1] != hd || (hd % 2u) != 0 ||
-            t->desc.byte_length != rows * (hd / 2u) || t->desc.aux_bytes != rows * 2u) {
-            return werr("PLE table must be DynamoQ_Row_Int4 I4_PACKED [padded_rows, head_dim] + 2-byte scales [rows]");
-        }
-        const DynamoQMeta m = dynamoq_meta(t->desc);
-        if (m.bits != 4 || m.rot_in_log2 != 0 || m.sign_mode != 0 ||
-            (m.scale_dtype != static_cast<uint8_t>(DType::F16) && m.scale_dtype != static_cast<uint8_t>(DType::BF16))) {
-            return werr("PLE Row_Int4 meta must be 4-bit, unrotated, F16|BF16 scales");
+        const bool is_int8 = t->desc.quant_kind == kQkFitqInt8Row;
+        bool scale_bf16 = false;
+        if (is_int8) {
+            if (t->desc.dtype != static_cast<uint16_t>(DType::U8) || t->desc.shape[0] != rows ||
+                t->desc.shape[1] != hd || t->desc.byte_length != rows * hd || t->desc.aux_bytes != rows * 2u) {
+                return werr("PLE table (Fitq_Int8Row) must be U8 [padded_rows, head_dim] + F16 scales [rows]");
+            }
+        } else {
+            if (t->desc.quant_kind != kQkRow4 || t->desc.dtype != static_cast<uint16_t>(DType::I4_PACKED) ||
+                t->desc.shape[0] != rows || t->desc.shape[1] != hd || (hd % 2u) != 0 ||
+                t->desc.byte_length != rows * (hd / 2u) || t->desc.aux_bytes != rows * 2u) {
+                return werr("PLE table must be DynamoQ_Row_Int4 or Fitq_Int8Row [padded_rows, head_dim]");
+            }
+            const DynamoQMeta m = dynamoq_meta(t->desc);
+            if (m.bits != 4 || m.rot_in_log2 != 0 || m.sign_mode != 0 ||
+                (m.scale_dtype != static_cast<uint8_t>(DType::F16) && m.scale_dtype != static_cast<uint8_t>(DType::BF16))) {
+                return werr("PLE Row_Int4 meta must be 4-bit, unrotated, F16|BF16 scales");
+            }
+            scale_bf16 = m.scale_dtype == static_cast<uint8_t>(DType::BF16);
         }
         const auto* ub = static_cast<const uint8_t*>(I.bundle->unwired_data_ptr());
         const uint64_t ul = I.bundle->unwired_mapped_bytes();
@@ -455,14 +474,15 @@ Status Qwen4Weights::load_dynamoq(MetalDevice& device, const Qwen4Config& c, con
         const auto* sp = static_cast<const uint8_t*>(t->aux.host_ptr);
         auto inside = [&](const uint8_t* p, uint64_t n) { return ub != nullptr && p != nullptr && p >= ub && p + n <= ub + ul; };
         if (!inside(dp, t->desc.byte_length) || !inside(sp, t->desc.aux_bytes)) {
-            return werr("PLE Row_Int4 data / scales outside the unwired mapping");
+            return werr("PLE table data / scales outside the unwired mapping");
         }
-        if ((reinterpret_cast<uintptr_t>(sp) & 1u) != 0) return werr("PLE Row_Int4 scales misaligned");
+        if ((reinterpret_cast<uintptr_t>(sp) & 1u) != 0) return werr("PLE table scales misaligned");
         w->dq_ple.i4_data = dp;
         w->dq_ple.scales_f16 = reinterpret_cast<const uint16_t*>(sp);
         w->dq_ple.rows = rows;
         w->dq_ple.head_dim = static_cast<uint32_t>(hd);
-        w->dq_ple.scale_bf16 = m.scale_dtype == static_cast<uint8_t>(DType::BF16);
+        w->dq_ple.scale_bf16 = scale_bf16;
+        w->dq_ple.int8_row = is_int8;
         P.present = true;
         P.table = nullptr;  // no FP8 table: the gather decodes Row_Int4 through dq_ple_row_bf16
         P.table_rows = rows;

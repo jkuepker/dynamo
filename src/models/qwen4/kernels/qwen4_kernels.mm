@@ -248,6 +248,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.m5_q4_draft       = !env_flag("DYNAMO_NO_QW4_M5_Q4_DRAFT");
     opts_.m5_fuse_norm_rope = !env_flag("DYNAMO_NO_QW4_M5_FUSE_NORM_ROPE");
     opts_.m5_replay_all     = !env_flag("DYNAMO_NO_QW4_M5_REPLAY_ALL");
+    opts_.p6c_dq_moe_direct128 = !env_flag("DYNAMO_NO_P6C_DQ_MOE_DIRECT128");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -2163,7 +2164,7 @@ Status Qwen4Kernels::qsa_tail_commit_all(MetalCommandStream& s, const QsaTailCom
 // ---------------------------------------------------------------------------------------------------------
 namespace {
 
-Qw4DqMoeParams dq_moe_params(const DqMoeArgs& a) {
+Qw4DqMoeParams dq_moe_params(const DqMoeArgs& a, bool direct128 = true) {
     Qw4DqMoeParams p{};
     p.rows = a.rows;
     p.top_k = a.top_k;
@@ -2175,12 +2176,13 @@ Qw4DqMoeParams dq_moe_params(const DqMoeArgs& a) {
     p.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
     p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
     p.n_experts = a.n_experts;
-    // Work assignment (results identical either way): one threadgroup per pair for decode / verify (P <= 64: no
-    // plan dispatch, no plan barrier), qw4_dq_moe_plan expert groups for batched decode.
+    // Work assignment (results identical either way): one threadgroup per pair (P <= 128 when direct128, else 64),
+    // qw4_dq_moe_plan expert groups above.
     const uint32_t P = a.rows * a.top_k;
+    const uint32_t max_direct = direct128 ? QW4_DQ_MOE_DIRECT_MAX_PAIRS : 64u;
     const bool force_direct = (a.flags & QW4_DQ_MOE_FLAG_FORCE_DIRECT) != 0u;
     const bool use_plan = !force_direct && ((a.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u ||
-                                            (P > QW4_DQ_MOE_DIRECT_MAX_PAIRS && a.plan.valid()));
+                                            (P > max_direct && a.plan.valid()));
     p.flags = (a.flags & QW4_DQ_MOE_FLAG_NO_WHT) | (use_plan ? QW4_DQ_MOE_FLAG_USE_PLAN : 0u);
     return p;
 }
@@ -2220,7 +2222,7 @@ Status Qwen4Kernels::dq_moe_check(const DqMoeArgs& a) const {
                 "dq_moe: refs view too small / misaligned");
     QW4_REQUIRE(has(a.ids, uint64_t(P) * 4u) && has(a.weights, uint64_t(P) * 2u), "dq_moe: ids / weights view too small");
     QW4_REQUIRE(has(a.xt, span(a.rows, xs, a.d_model, 4)) && a16(a.xt), "dq_moe: x~ view too small / misaligned");
-    const bool use_plan = (dq_moe_params(a).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
+    const bool use_plan = (dq_moe_params(a, opts_.p6c_dq_moe_direct128).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
     QW4_REQUIRE(!use_plan || (has(a.plan, QW4_DQ_PLAN_BYTES) && a16(a.plan)), "dq_moe: plan view too small / misaligned");
     QW4_REQUIRE(has(a.ht, uint64_t(P) * a.d_ff * 4u) && a16(a.ht), "dq_moe: h~ view too small / misaligned");
     QW4_REQUIRE(has(a.ye, uint64_t(P) * a.d_model * 2u), "dq_moe: y_e view too small");
@@ -2234,7 +2236,7 @@ Status Qwen4Kernels::dq_moe_plan(MetalCommandStream& s, const DqMoeArgs& a) cons
     QW4_TRY(dq_moe_check(a));
     QW4_REQUIRE(has(a.plan, QW4_DQ_PLAN_BYTES) && a16(a.plan) && !overlaps(a.plan, a.ht),
                 "dq_moe_plan: plan view too small / misaligned / overlaps h~");
-    const Qw4DqMoeParams p = dq_moe_params(a);
+    const Qw4DqMoeParams p = dq_moe_params(a, opts_.p6c_dq_moe_direct128);
     const std::array<BufferView, 3> bufs = {a.ids, a.refs, a.plan};
     encode(s, pipeline(Kernel::DqMoePlan), 1, 1, 1, 32, bufs, p);
     return Status::Ok();
@@ -2243,7 +2245,7 @@ Status Qwen4Kernels::dq_moe_plan(MetalCommandStream& s, const DqMoeArgs& a) cons
 // Direct dispatches: grid.y = P (P pairs, or at most P plan groups); threadgroups without work exit on entry.
 Status Qwen4Kernels::dq_moe_gate_up(MetalCommandStream& s, const DqMoeArgs& a) const {
     QW4_TRY(dq_moe_check(a));
-    const Qw4DqMoeParams p = dq_moe_params(a);
+    const Qw4DqMoeParams p = dq_moe_params(a, opts_.p6c_dq_moe_direct128);
     const bool use_plan = (p.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
     const Kernel ks[QW4_DQ_MOE_BUCKETS] = {Kernel::DqMoeGateUpI8, Kernel::DqMoeGateUpI4, Kernel::DqMoeGateUpI2};
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
@@ -2266,7 +2268,7 @@ uint32_t Qwen4Kernels::dq_moe_gate_up_threads() const noexcept {
 
 Status Qwen4Kernels::dq_moe_down(MetalCommandStream& s, const DqMoeArgs& a) const {
     QW4_TRY(dq_moe_check(a));
-    const Qw4DqMoeParams p = dq_moe_params(a);
+    const Qw4DqMoeParams p = dq_moe_params(a, opts_.p6c_dq_moe_direct128);
     const bool use_plan = (p.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
     const Kernel ks[QW4_DQ_MOE_BUCKETS] = {Kernel::DqMoeDownI8, Kernel::DqMoeDownI4, Kernel::DqMoeDownI2};
     const uint32_t bits_of[QW4_DQ_MOE_BUCKETS] = {8u, 4u, 2u};
@@ -2287,7 +2289,7 @@ Status Qwen4Kernels::dq_moe_down(MetalCommandStream& s, const DqMoeArgs& a) cons
 // Batched decode (P > 64, plan view given): plan | barrier | gate_up | barrier | down.
 Status Qwen4Kernels::dq_moe(MetalCommandStream& s, const DqMoeArgs& a) const {
     QW4_TRY(dq_moe_check(a));
-    if ((dq_moe_params(a).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u) {
+    if ((dq_moe_params(a, opts_.p6c_dq_moe_direct128).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u) {
         QW4_TRY(dq_moe_plan(s, a));
         barrier(s);
     }

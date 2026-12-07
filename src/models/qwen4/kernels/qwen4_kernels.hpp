@@ -331,6 +331,7 @@ struct Qwen4KernelOpts {
     bool m5_q4_draft       = true;
     bool m5_fuse_norm_rope = true;
     bool m5_replay_all     = true;
+    bool p6c_dq_moe_direct128 = true;  // !DYNAMO_NO_P6C_DQ_MOE_DIRECT128
     // head_screen_argmax_batch routing (every route is 0-bit identical; see the M5 table in qwen4_kernels.mm):
     // R < lo -> 1-row head_screen_argmax, lo <= R <= hi -> batched screen, R > hi -> full BF16 lm_head + argmax.
     // The batched screen is ALU-bound beyond R = 3 (loses to BF16 at R >= 4 even with every row screened), and any

@@ -1,12 +1,12 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
-**Last Updated:** 2026-12-06
-**Branch:** `main` (Phase B COMPLETE & tagged `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
+**Last Updated:** 2026-12-07
+**Branch:** `main` (Phase C COMPLETE & tagged `qwen4-v0.6.0`; Phase B `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Phase B (`qwen4-v0.5.0`, FITQ v1.0 + Standalone Qwen4 `DFlash2` + Tier-0 `SuffixAutomaton` Cascade): COMPLETE & VERIFIED; starting Phase C (`DynamoQ` custom NAX `WHT-128` LDLQ/GPTQ `INT4/INT8`).**
-`Qwen4-35B-A3B-FITQ-5.00bpw` (`21.350 GiB` wired trunk, `21.775 GiB` with `0.424 GiB` `DFlash2-FITQ-6.00bpw`, `-39.7%` wired RAM vs `36.119 GiB` FP8) achieves **`96%` `GSM8K-25` at `86.7 tok/s`** (`TTFT = 0.48 s`, `34.9 s` wall, `1616 MHz` med / `1617 MHz` p90, **+9.5%** over M5 FP8 MTP `79.2 tok/s`), up to `126.5 tok/s` (`FITQ+DF2`) / `131.0 tok/s` (`FP8+DF2`) peak decode, `2,310 tok/s` `4K` prefill (`3,010 tok/s` marg at `1K`), `113.3 tok/s` `c=16` (`--spec off`), `0`-bit `T=0` `10/10` parity across all 3 target/drafter combos, `KL21` PASS (`0.111762` short / `0.029105` long), and Inkling `0`-bit M1 parity intact.
+**Phase C (`qwen4-v0.6.0`, `DynamoQ` custom NAX `WHT-128` LDLQ/GPTQ `INT4/INT8` + `Fitq_Int8Row` PLE): COMPLETE & VERIFIED; starting Phase D (`NAX-Draft-16` custom `BM=16` hardware-aligned drafter).**
+`qwen4-35b-a3b-dynamoq.dynamo` (`24.456 GiB` wired = 40L `gate/up` LDLQ `WHT-INT4-g128` + 40L `down_proj` & non-routed `WHT-INT8-g128` + BF16 MTP + `19.372 GiB` unwired `Fitq_Int8Row` PLE, `-32.3%` wired RAM vs `36.119 GiB` FP8) achieves **`96.0%` `GSM8K-25` (`bare 0.880`) at `109.4 tok/s`** (`suffix+dflash2`, `25.0 s wall`) and **`92.9 tok/s`** (`mtp`, `28.0 s wall`), up to **`96.9` (`1K` df2) / `90.0 tok/s` (`16K` mtp)** sustained decode (`152.8–244.9` peak), **`2,904.2 tok/s`** `4K` prefill on `dynamo-bench --prefault-unwired` (`1.042×` FP8 on same host), `19/19 ctest`, `210` pytest, `3/3` G1 determinism, `0`-bit `10/10` 5-mode G3 `T=0` parity, and `short KL21 = 0.108683` PASS.
 
 ## Completed & Key Decisions
 
@@ -104,15 +104,29 @@
     - `FITQ-5.00bpw --spec off` (`2026-12-06T21:40`, `/opt/code/deepeval/results/20261206-214042-adhoc-dynamo-v2-p6b-qwen4-fitq5-off-speed/result.json`, `unanimis` `41f0c0f6-a8eb-444a-8fbb-a6b5432c9f14`, `macmon`: `1615.0 MHz` med / `1617` p90, `86.9 °C` med / `97.9 °C` max): `126t` `pf=396 dec=54.4 (peak 55.6)`, `1002t` `pf=1645 (marg 3010) dec=54.7 (peak 55.3)`, `4098t` `pf=2310 (marg 2658) dec=53.2 (peak 54.3)`, `c=4 agg=93.3`, `c=16 agg=113.3 tok/s`.
     - `FP8 + DFlash2-6.00bpw` (`suffix+dflash2`) speed (`2026-12-06T21:43`, `/opt/code/deepeval/results/20261206-214336-adhoc-dynamo-v2-p6b-qwen4-fp8-dflash2-speed/result.json`, `unanimis` `574e6fb4-ca3f-4534-8bbd-f8ce800564ae`, `macmon`: `1542.5 MHz` med / `1611` p90, `82.6 °C` med / `86.3 °C` max): `pf=734 / 2563 (marg 3902) / 2607 (marg 2621)`, `dec=66.1 (peak 113.3, max 131.0) / 63.6 (peak 108.3) / 63.8 (peak 92.4)`, `c=4 agg=95.9`, `c=16 agg=121.7 tok/s`.
 
+- **Phase C (`qwen4-v0.6.0`, `DynamoQ` Custom NAX `WHT-128` LDLQ/GPTQ `INT4/INT8` + `Fitq_Int8Row` PLE):**
+  - **C-1 / C-2 (`e8d7d6b`, `ef50d12`):** `WHT-128` LDLQ/GPTQ offline suite (`tools/packers/qwen4/dynamoq/`), `dyn_dq*` NAX (`30.8 TFLOPS` @ `2048->8192`, double-buffered TG scales + L2 tile swizzle) + STRICT GEMV + fused WHT kernels (`test_kernels_dq`), and `Qwen4Engine` DynamoQ loader/wiring (`test_qwen4_dynamoq` `633/633`).
+  - **C-3 Optimization, Root-Cause Ablations & Packer Fix:**
+    - Optimized `qw4_dq_moe_prefill_nax` (`BM=32, GU_BN=128`, 1 `st_h4` buffer = `9 KiB` TG, `2.224 ms` / call at `T=1024`, `3.712 ms` at `T=2048`) and raised direct MoE decode threshold to `P <= 128` (`DYNAMO_NO_P6C_DQ_MOE_DIRECT128=1`, `1.88×` faster at `R=16`: `555.55 us` vs `1,042.98 us`).
+    - Added `Fitq_Int8Row` unwired PLE support (`bool int8_row` in `DqPleTable`, `cos=0.999980` vs `0.993176` Int4 PLE) and fixed `gate_proj`/`up_proj` `scale_dtype` disagreement bug in `pack_dynamoq.py::build_dynamoq_tensors` + `test_routed_gate_up_scale_dtype_harmonized` property test.
+    - Promoted `dq-dn8` configuration (40L `down_proj` `WHT-INT8-g128` + 40L `gate/up` cached LDLQ `INT4` + `Fitq_Int8Row` PLE; ablations proved non-routed `WHT-INT8-g128` adds `~0.000` KL21 vs BF16 while `down_proj` dominated routed Hessian error across all 40 layers).
+  - **Full Verification Gates (`fleetq #16658`, `#16696`, `#16698`, `#16700`, `#16701`):**
+    - Build & Unit/Pytest (`#16658`, `#16698`): Release `-DDYNAMO_WERROR=ON` `0` warnings, `check_kernel_prefixes.sh` OK (`201` decls), `ctest` **19/19 PASS** (`204.32 s`), `pytest tools/tests/` **`210 passed, 3 skipped`** (`13.98 s`).
+    - G1/G2/G3 (`#16698`, `#16700`): `3×` G1 determinism **bit-identical** (`short` & `long`); G2 `short KL21` = **`0.108683`** (`top1=87.62%`, `conf_miss=2/312`, `0` nonfinite, PASS `<= 0.122996`), `long KL21` = `0.058882` (`top1=87.22%`, `0` nonfinite; 40L INT4 `gate/up` floor); G3 live `T=0` **`10/10` 0-bit parity** across `off == suffix == mtp == dflash2 == suffix+dflash2` + `/metrics` & `/server_info` (`quant="dynamoq"`) PASS.
+    - Official `localeval` + `macmon` (`#16701`, shared host `endor` `~64 GB` load):
+      - `--spec off` (`20261207-040306`, `unanimis ec9cc9f9-be8a-4f7c-8172-f7ab155f41a1`, `macmon 1204.5 med / 1457.0 p90 MHz`, `70.2 °C`): `123t` `694 / 68.3`, `979t` `2,006 (marg 2,735) / 65.1`, `4097t` `1,795 (marg 1,741) / 67.4`, `c=4 111.4`, `c=16 143.0 tok/s`.
+      - `--spec mtp` (`20261207-040530`, `unanimis f1d7dc77-d55a-40dc-a0b0-d282c3ef1b86`, `macmon 1151.0 med / 1294.0 p90 MHz`, `72.0 °C`): `123t` `646 / 88.8`, `997t` `1,852 (marg 2,504) / 85.4`, `4100t` `1,999 (marg 2,052) / 88.7`, `16665t` `1,938 / 90.0 (peak 126.1)`, `33914t` `1,963 / 84.3`, `c=4 109.4`, `c=16 142.5 tok/s`; `GSM8K-25` (`20261207-041125`, `unanimis 0a508165-8036-43ac-9339-77742a0700b2`): **`96.0%`** (`bare 0.880`), `92.9 tok/s`, `28.0 s`.
+      - `--spec suffix+dflash2` (`20261207-040924`, `unanimis d79b9e13-4e58-468c-97d2-bdc6093cc431`, `macmon 1421.0 med / 1612.0 p90 MHz`, `75.1 °C`): `123t` `769 / 74.5 (peak 131.5)`, `1002t` `2,290 (marg 3,173) / 96.9 (peak 152.8, max 244.9)`, `4099t` `2,409 (marg 2,452) / 79.0 (peak 131.7)`, `c=4 119.4`, `c=16 134.6 tok/s`; `GSM8K-25` (`20261207-041042`, `unanimis cdb0744f-f110-4906-9c45-157f340f53b5`): **`96.0%`** (`bare 0.880`), **`109.4 tok/s`**, `25.0 s`.
+
 ## Open Questions / Remaining Items
 
 1. Archival of `/opt/code/inkling-2-mini-dynamo` (remains untouched read-only until explicit user sign-off).
 2. Resolve G3 (SGLang `Qwen4-35B-A3B-FP8` golden fixture if/when an SGLang image supporting Qwen4 is brought up).
-3. **Phase C (`DynamoQ`) & Phase D (`NAX-Draft-16`):** Replace FITQ's trellis-unpack `c=1` overhead with native Metal 4 NAX `bfloat × int4b` (`WHT-128` LDLQ/GPTQ `INT4/INT8`) + train `NAX-Draft-16` per `docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md`.
+3. Optional future quality polish for `DynamoQ`: higher-coverage 32K-token Hessian capture or top-N `gate/up` INT8 promotion if tightening `long KL21` (`0.058882 -> <= 0.025`).
 
 ## Next Steps
 
-1. Execute **Phase C (`DynamoQ` custom NAX `WHT-128` LDLQ/GPTQ `INT4/INT8` + `DynamoQ_Row_Int4` PLE)** per `docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md` §3, followed by **Phase D (`NAX-Draft-16`)** (§4).
+1. Execute **Phase D (`NAX-Draft-16`, dense 4-layer `BM=16` hardware-aligned speculative drafter)** per `docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md` §4 (`>= 1.10× suffix+dflash2` decode at 1K/4K/32K with 0-bit `T=0` parity).
 
 ## Reverted Losers (Do Not Retry)
 
@@ -120,3 +134,4 @@
 - M4 Stage 4A kernel microbenchmarks (measured, kept on M3 paths): `R=1` `NR=2` GEMV on `[4096->2048]` (`0.947x`), `[2048->2048]` (`1.02–1.05x`), `[2048->8192]` (`1.001x`), `lm_head` (`1.007x`); `t4`/2D MoE at `R <= 4` (`0.79x–0.92x` vs M3 `RMAX=4`).
 - M5 Stage 5A kernel microbenchmarks (measured, kept on baseline/bounded paths): `O(n_assign)` chunked-histogram MoE bucketing (`0.998x`/`1.010x` end-to-end); tiny-N `r16_s1` (`0.98x–1.03x`); `r16_tgx` at `B=8` (`0.75x–0.81x`); multi-chunk QSA `nch>1` top-k at `R=32/64` (`0.72x`/`0.45x`); batched FP8 `HeadScreen` at `R>=4` (`0.41x–0.99x`, BF16 `R>=4` retained).
 - Phase B FITQ A8 prefill (`DYNAMO_P6_A8_PREFILL=1`, `fleetq #16556`): slower than BF16 FITQ NAX (`1024 = 1,332.5` vs `1,460.0 tok/s`, `4096 = 1,475.1` vs `1,693.5 tok/s`); kept opt-in only.
+- Phase C Stage C-3c `BM=64, GU_BN=32` `qw4_dq_moe_prefill_nax` + separate `dyn_dq_wht128_rows` dispatch (`fleetq #16656`): regressed vs `BM=32, GU_BN=128` fused WHT (`1K: 2,107.5 vs 3,508.6 tok/s`, `4K: 1,939.9 vs 2,543–2,992 tok/s`, `c=16 1K: 79.8 vs 94.0 tok/s`).

@@ -116,7 +116,7 @@ inline constexpr uint32_t kDqGemvLanesMax    = 8;    // DQ_GEMV_LG_MAX: 8 x 16 B
 inline constexpr uint32_t kDqGemvSgSplitShift = 8;   // DQ_GEMV_SG_SPLIT_SHIFT (DqGemvParams.mode bits [9:8])
 inline constexpr uint32_t kDqGemvThreads     = 32 * kDqGemvSimdgroups;
 inline constexpr uint32_t kDqNaxBM           = 64;   // DQ_NAX_BM
-inline constexpr uint32_t kDqNaxBN           = 128;  // DQ_NAX_BN
+inline constexpr uint32_t kDqNaxBN           = 64;   // DQ_NAX_BN
 inline constexpr uint32_t kDqNaxThreads      = 128;  // 4 simdgroups
 inline constexpr uint32_t kDqNaxStageBytes   = kDqNaxBM * 128 * 2;  // 64 x 128 bfloat A staging tile
 

@@ -260,6 +260,26 @@ def test_row_int4_chunks_equal_one_shot():
     assert np.array_equal(np.concatenate([a for a, _ in parts]), p) and np.array_equal(np.concatenate([b for _, b in parts]), s)
 
 
+def test_quantize_row_int8_roundtrip_and_tiny_bundle(tiny_dir, tmp_path):
+    rng = np.random.default_rng(42)
+    w = (rng.standard_normal((200, 128)) * 0.25).astype(np.float32)
+    w[11] = 0.0
+    u8, s = wht.quantize_row_int8(w)
+    assert u8.shape == (200, 128) and u8.dtype == np.uint8 and s.shape == (200,) and s.dtype == np.float16
+    deq = wht.dequantize_row_int8(u8, s)
+    s32 = s.astype(np.float32)
+    assert np.all(np.abs(deq - w) <= 0.5 * s32[:, None] * (1 + 1e-5) + 1e-9)
+    assert s[11] == 1.0 and np.all(deq[11] == 0)
+    out = tmp_path / "tiny-ple8.dynamo"
+    h, rep = pd.pack_dynamoq(tiny_dir, out, allow_fp8_source=True, ple_format="row_int8", checksums=False, fingerprint=False)
+    assert rep.counts.get("Fitq_Int8Row") == 1
+    ple = [(d, m) for d, m in pd.read_dynamoq_table(out) if d.quant_kind == pd.QK_FITQ_INT8ROW]
+    assert len(ple) == 1 and ple[0][1] is None
+    d_ple = ple[0][0]
+    assert d_ple.dtype == pd.DT_U8 and d_ple.tensor_flags & df.TensorFlags.UNWIRED
+    assert d_ple.byte_length == d_ple.shape[0] * d_ple.shape[1] and d_ple.aux_bytes == 2 * d_ple.shape[0]
+
+
 # ---------------------------------------------------------------------------
 # allocate.py: hard precision floor, reference allocation, Pareto / ILP
 # ---------------------------------------------------------------------------
@@ -1012,3 +1032,35 @@ def test_h_error_blas_matches_einsum_and_pool_expert_hessian(tiny_dir, tmp_path)
         cap.close(remove_scratch=True)
     assert stats["peak_rss_gib"] < 2.0
     assert pd.list_shards(tmp_path / "sh_pool") == ["L00", "L01", "L02", "L03", "lm_head"]
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_routed_gate_up_scale_dtype_harmonized(tmp_path, seed):
+    """Property test: when gate_proj picks F16 scales and up_proj picks BF16 (or vice versa), both harmonize to BF16."""
+    from tools.eval import qwen4_tiny as qt
+
+    cfg = qt.make_tiny_config(vocab_size=640, eos_token_id=273, qsa_budget=8, qsa_ratio=4, mtp=False)
+    T = qt.make_tiny_tensors(cfg, seed=seed)
+    lm = pq.LM + "layers.0.mlp.experts."
+    # Force expert 0 gate=F16 / up=BF16 and expert 1 gate=BF16 / up=F16 via block scales.
+    T[f"{lm}0.gate_proj.weight_scale_inv"].data.fill(10.0)
+    T[f"{lm}0.up_proj.weight_scale_inv"].data.fill(1e-4)
+    T[f"{lm}1.gate_proj.weight_scale_inv"].data.fill(1e-4)
+    T[f"{lm}1.up_proj.weight_scale_inv"].data.fill(10.0)
+    ck_dir = tmp_path / f"ck_{seed}"
+    qt.write_checkpoint(ck_dir, cfg, T)
+
+    out_bundle = tmp_path / f"harmonized_{seed}.dynamo"
+    pd.pack_dynamoq(ck_dir, out_bundle, routed_bits=8, allow_fp8_source=True, include_mtp=False,
+                    backend="numpy", checksums=False, fingerprint=False)
+    by_name = {d.name: (d, m) for d, m in pd.read_dynamoq_table(out_bundle)}
+    for exp_idx in (0, 1):
+        g_desc, g_meta = by_name[f"{lm}{exp_idx}.gate_proj.weight"]
+        u_desc, u_meta = by_name[f"{lm}{exp_idx}.up_proj.weight"]
+        assert g_meta is not None and u_meta is not None
+        assert g_meta["bits"] == u_meta["bits"] == 8
+        assert g_desc.group_size == u_desc.group_size == 128
+        assert g_meta["scale_dtype"] == u_meta["scale_dtype"] == int(df.DTypeId.BF16)
+        wg = pd.dequantize_bundle_tensor(out_bundle, g_desc.name)
+        wu = pd.dequantize_bundle_tensor(out_bundle, u_desc.name)
+        assert np.all(np.isfinite(wg)) and np.all(np.isfinite(wu))

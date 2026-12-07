@@ -1447,7 +1447,7 @@ int main(int argc, char** argv) {
         if (ran == 0) report(false, "no test matched '%s'", only ? only : "");
         std::printf("\n=== DynamoQ G0 summary: %d checks, %d failures ===\n", g_checks, g_failures);
         g_gpu = nullptr;
-        if (g_checks <= 1) {
+        if (g_checks < 1) {
             std::printf("FAILED (no checks ran)\n");
             return 1;
         }

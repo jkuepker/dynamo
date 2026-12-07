@@ -20,7 +20,9 @@ kernel void dyn_dq_gemm_nax_i2(device const uchar* w [[buffer(0)]], device const
                                uint2 tg [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-    dq_nax_gemm_bf_dispatch<int2b_format>(w, s, x, sign_bits, y, p, tg, sg, lane, stage);
+    threadgroup float tg_s0[DQ_NAX_BN];
+    threadgroup float tg_s1[DQ_NAX_BN];
+    dq_nax_gemm_bf_dispatch<int2b_format>(w, s, x, sign_bits, y, p, tg, sg, lane, stage, tg_s0, tg_s1);
 }
 
 kernel void dyn_dq_gemm_nax_a8_i2(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],

@@ -48,7 +48,9 @@ QK_INT8 = _enum(df.QuantKind, "DynamoQ_WHT_Int8", 13)
 QK_INT4 = _enum(df.QuantKind, "DynamoQ_WHT_Int4", 14)
 QK_INT2 = _enum(df.QuantKind, "DynamoQ_WHT_Int2", 15)
 QK_ROW_INT4 = _enum(df.QuantKind, "DynamoQ_Row_Int4", 16)
+QK_FITQ_INT8ROW = _enum(df.QuantKind, "Fitq_Int8Row", 19)
 DT_I8 = _enum(df.DTypeId, "I8", 4)
+DT_U8 = _enum(df.DTypeId, "U8", 5)
 DT_I4_PACKED = _enum(df.DTypeId, "I4_PACKED", 14)
 DT_I2_PACKED = _enum(df.DTypeId, "I2_PACKED", 15)
 DT_F16 = _enum(df.DTypeId, "F16", 2)
@@ -280,6 +282,22 @@ class ChunkedRowInt4:
             yield np.ascontiguousarray(packed).tobytes(), np.ascontiguousarray(s16.astype("<f2")).tobytes()
 
 
+class ChunkedRowInt8:
+    """`Fitq_Int8Row` of a row source, produced `chunk_rows` at a time (U8 data [R, d] + F16 aux [R])."""
+
+    def __init__(self, rows: Any, chunk_rows: int = PLE_CHUNK_ROWS):
+        self.rows, self.chunk_rows = rows, int(chunk_rows)
+        R, d = rows.shape
+        self.R, self.d = int(R), int(d)
+        self.data = ChunkedRowInt4._Len(self.R * self.d)
+        self.aux = ChunkedRowInt4._Len(self.R * 2)
+
+    def iter_pairs(self) -> Iterator[tuple[bytes, bytes]]:
+        for a in range(0, self.R, self.chunk_rows):
+            u8, s16 = wht.quantize_row_int8(self.rows[a:a + self.chunk_rows])
+            yield np.ascontiguousarray(u8).tobytes(), np.ascontiguousarray(s16.astype("<f2")).tobytes()
+
+
 # ---------------------------------------------------------------------------
 # Tensors to emit
 # ---------------------------------------------------------------------------
@@ -296,7 +314,7 @@ class DqTensor:
     scalar_scale: float = 1.0
     tensor_flags: int = 0
     meta: bytes | None = None       # 40 B DynamoQMeta overlay for quant_kind in [13, 16]
-    pair: ChunkedRowInt4 | None = None
+    pair: ChunkedRowInt4 | ChunkedRowInt8 | None = None
     stats: dict[str, Any] = field(default_factory=dict)
 
     def as_input(self) -> df.TensorInput:
@@ -604,6 +622,9 @@ def dequantize_bundle_tensor(path: str | os.PathLike[str], name: str) -> np.ndar
         if d.quant_kind == QK_ROW_INT4:
             aux = np.frombuffer(df.read_tensor_payload(path, h, d, aux=True), "<f2")
             return wht.dequantize_row_int4(data.reshape(N, K // 2), aux).astype(np.float64)
+        if d.quant_kind == QK_FITQ_INT8ROW:
+            aux = np.frombuffer(df.read_tensor_payload(path, h, d, aux=True), "<f2")
+            return wht.dequantize_row_int8(data.reshape(N, K), aux).astype(np.float64)
         assert m is not None
         bits = m["bits"]
         q = (data.view(np.int8).reshape(N, K) if bits == 8 else
@@ -692,6 +713,7 @@ def build_dynamoq_tensors(
     device: str = "cpu",
     row_batch: int = 8192,
     ple_chunk_rows: int = PLE_CHUNK_ROWS,
+    ple_format: str = "row_int4",
     progress: bool = False,
 ) -> tuple[list[DqTensor], pq.Checkpoint, PackReport, dict[str, Any]]:
     ck = pq.scan_checkpoint(source_dir)
@@ -750,7 +772,42 @@ def build_dynamoq_tensors(
         out.append(_passthrough(reader, n, tensor_flags=tflags))
         rep.add("passthrough", len(out[-1].data))
 
-    # --- PLE table (unwired Row_Int4, chunked) --------------------------------------------------------------------
+    # C++ requires gate_proj and up_proj of each routed expert to share bits, group size and scale dtype.
+    fmt_by_shape = {
+        (8, 128): al.FMT_INT8,
+        (4, 128): al.FMT_INT4,
+        (2, 128): al.FMT_INT2,
+        (2, 64): al.FMT_INT2_G64,
+    }
+    gu_pairs: dict[tuple[bool, int | None, int], dict[str, int]] = {}
+    for idx, dt_item in enumerate(out):
+        r = al.classify(dt_item.name)
+        if r.role in ("routed_gate", "routed_up") and r.expert is not None:
+            if dt_item.quant_kind in (QK_INT8, QK_INT4, QK_INT2) and dt_item.meta and len(dt_item.meta) == 40:
+                gu_pairs.setdefault((r.is_mtp, r.layer, r.expert), {})[r.role] = idx
+    num_layers = int(tc["num_hidden_layers"])
+    for pair in gu_pairs.values():
+        gi, ui = pair.get("routed_gate"), pair.get("routed_up")
+        if gi is None or ui is None:
+            continue
+        mg, mu = unpack_meta(out[gi].meta), unpack_meta(out[ui].meta)  # type: ignore[arg-type]
+        if (mg["bits"] == mu["bits"] and out[gi].group_size == out[ui].group_size
+                and mg["scale_dtype"] != mu["scale_dtype"]):
+            for ti, m in ((gi, mg), (ui, mu)):
+                if m["scale_dtype"] == int(df.DTypeId.BF16):
+                    continue
+                cur = out[ti]
+                r = al.classify(cur.name)
+                fmt = (al.FORMATS[cur.stats["fmt"]] if cur.stats.get("fmt") in al.FORMATS
+                       else fmt_by_shape[(m["bits"], cur.group_size)])
+                H = hessians.get(r) if hessians is not None else None
+                ql = quantize_linear(source_rows_fn(reader, cur.name), cur.shape, fmt,
+                                     seed=seed_for(r, base_seed), H=H, backend=backend,
+                                     device=device, row_batch=row_batch, scale_dtype=gq.SCALE_BF16)
+                out[ti] = dq_tensor_for(cur.name, ql, r, base_seed=base_seed,
+                                        tensor_flags=cur.tensor_flags, num_layers=num_layers)
+
+    # --- PLE table (unwired DynamoQ_Row_Int4 or Fitq_Int8Row, chunked) -------------------------------------------
     ple_meta: dict[str, Any] | None = None
     if shard_sets:
         if geom is None:
@@ -763,14 +820,26 @@ def build_dynamoq_tensors(
         src_rows = ShardedRows(reader, ss.names, scale)
         if src_rows.shape != (geom.padded_rows, geom.head_dim):
             raise SourceFormatError(f"PLE rows {src_rows.shape} != geometry {(geom.padded_rows, geom.head_dim)}")
-        pair = ChunkedRowInt4(src_rows, ple_chunk_rows)
-        meta = pack_meta(bits=4, scale_dtype=DT_F16, rot_in_log2=0, sign_mode=0, flags=META_FLAG_SYMMETRIC)
-        out.append(DqTensor(name=ss.table_name, dtype=DT_I4_PACKED, quant_kind=QK_ROW_INT4, shape=src_rows.shape,
-                            data=pair.data, aux=pair.aux, tensor_flags=int(df.TensorFlags.UNWIRED), meta=meta, pair=pair))
-        rep.add(al.FMT_ROW_INT4.name, len(pair.data) + len(pair.aux))
-        ple_meta = {**geom.as_json(), "table_tensor": ss.table_name, "format": "dynamoq_row_int4", "unwired": True,
-                    "chunk_rows": ple_chunk_rows, "source_dtype": "F8_E4M3*weight_scale" if src_rows.fp8 else "BF16",
-                    "source_weight_scale": scale}
+        if ple_format == "row_int8":
+            pair_i8 = ChunkedRowInt8(src_rows, ple_chunk_rows)
+            out.append(DqTensor(name=ss.table_name, dtype=DT_U8, quant_kind=QK_FITQ_INT8ROW, shape=src_rows.shape,
+                                data=pair_i8.data, aux=pair_i8.aux, tensor_flags=int(df.TensorFlags.UNWIRED),
+                                meta=None, pair=pair_i8))
+            rep.add("Fitq_Int8Row", len(pair_i8.data) + len(pair_i8.aux))
+            ple_meta = {**geom.as_json(), "table_tensor": ss.table_name, "format": "fitq_int8row", "unwired": True,
+                        "chunk_rows": ple_chunk_rows, "source_dtype": "F8_E4M3*weight_scale" if src_rows.fp8 else "BF16",
+                        "source_weight_scale": scale}
+        elif ple_format == "row_int4":
+            pair = ChunkedRowInt4(src_rows, ple_chunk_rows)
+            meta = pack_meta(bits=4, scale_dtype=DT_F16, rot_in_log2=0, sign_mode=0, flags=META_FLAG_SYMMETRIC)
+            out.append(DqTensor(name=ss.table_name, dtype=DT_I4_PACKED, quant_kind=QK_ROW_INT4, shape=src_rows.shape,
+                                data=pair.data, aux=pair.aux, tensor_flags=int(df.TensorFlags.UNWIRED), meta=meta, pair=pair))
+            rep.add(al.FMT_ROW_INT4.name, len(pair.data) + len(pair.aux))
+            ple_meta = {**geom.as_json(), "table_tensor": ss.table_name, "format": "dynamoq_row_int4", "unwired": True,
+                        "chunk_rows": ple_chunk_rows, "source_dtype": "F8_E4M3*weight_scale" if src_rows.fp8 else "BF16",
+                        "source_weight_scale": scale}
+        else:
+            raise ValueError(f"unsupported ple_format {ple_format!r}")
 
     # --- optional FP8 MTP sidecar (copied verbatim; MTP_MODULE => 16 KiB aligned) -----------------------------------
     if mtp_sidecar_dir is not None and not mtp_meta["included"]:
@@ -856,6 +925,7 @@ def pack_tiny_dynamoq_bundle(
     include_mtp: bool = True,
     backend: str | None = None,
     formats: Mapping[str, al.Fmt] | None = None,
+    ple_format: str = "row_int4",
     checksums: bool | None = False,
     fingerprint: bool | None = False,
 ) -> tuple[df.DynamoHeader, PackReport]:
@@ -866,8 +936,8 @@ def pack_tiny_dynamoq_bundle(
     """
     return pack_dynamoq(
         tiny_dir, output_path, allow_fp8_source=True, hessians=hessians, base_seed=base_seed, routed_bits=routed_bits,
-        include_mtp=include_mtp, backend=backend, formats=formats, solver={"method": "tiny-reference"},
-        source_name="qwen4_tiny", checksums=checksums, fingerprint=fingerprint)
+        include_mtp=include_mtp, backend=backend, formats=formats, ple_format=ple_format,
+        solver={"method": "tiny-reference"}, source_name="qwen4_tiny", checksums=checksums, fingerprint=fingerprint)
 
 
 # ---------------------------------------------------------------------------
@@ -883,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-fp8-source", action="store_true", help="tests only: dequantise an FP8 source")
     ap.add_argument("--no-mtp", action="store_true")
     ap.add_argument("--routed-bits", type=int, default=4, choices=(2, 4, 8))
+    ap.add_argument("--ple-format", default="row_int4", choices=("row_int4", "row_int8"))
     ap.add_argument("--base-seed", type=lambda s: int(s, 0), default=DEFAULT_BASE_SEED)
     ap.add_argument("--backend", choices=("torch", "numpy"))
     ap.add_argument("--device", default="cpu")
@@ -897,7 +968,8 @@ def main(argv: list[str] | None = None) -> int:
         args.source, args.output, calib_sha256=args.calib_sha256, revision=args.revision, formats=formats,
         shards_dir=args.shards, hessians=NpyHessianDir(args.hessians) if args.hessians else None,
         allow_fp8_source=args.allow_fp8_source, include_mtp=not args.no_mtp, mtp_sidecar_dir=args.mtp_sidecar,
-        routed_bits=args.routed_bits, base_seed=args.base_seed, backend=args.backend, device=args.device, progress=True)
+        routed_bits=args.routed_bits, ple_format=args.ple_format, base_seed=args.base_seed, backend=args.backend,
+        device=args.device, progress=True)
     print(f"wrote {args.output}: {header.total_file_bytes:,} B  wired {header.data_bytes:,}  "
           f"unwired {header.unwired_data_bytes:,}  tensors {header.num_tensors}")
     for k in sorted(rep.counts):

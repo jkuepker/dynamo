@@ -67,10 +67,20 @@ constexpr uint32_t kFlagHasHeadScreen   = 1u << 2;
 constexpr uint32_t kFlagHasDSpark       = 1u << 3;
 constexpr uint32_t kFlagHasFoldedMarkov = 1u << 4;
 constexpr uint32_t kFlagLagMajorSConv   = 1u << 11;
+constexpr uint32_t kFlagQw4DynamoQ      = 1u << 4;
 constexpr uint32_t kMaxDraftK           = dynamo::kMaxTokensPerStep - 1u; // == Inkling2 kDsparkMaxDraft (7)
 } // namespace bench_wire
 
-const char* weight_tier_name(uint8_t t) {
+const char* weight_tier_name(dynamo::ModelFamily f, uint8_t t) {
+    if (f == dynamo::ModelFamily::Qwen4) {
+        switch (t) {
+            case 0: return "fp8";
+            case 1: return "fitq";
+            case 2: return "dynamoq";
+            default: break;
+        }
+        return "unknown";
+    }
     switch (t) {
         case 0: return "native";
         case 1: return "p12";
@@ -416,15 +426,19 @@ int run_info_mode(const std::string& model_path) {
     const uint32_t h_v = hdr.dims.vocab_size_real;
     std::cout << "DYNAMO INFO PASS\n"
               << "  file:         " << model_path << " (" << (static_cast<double>(fsize) / 1e9) << " GB)\n"
-              << "  weight_tier:  " << weight_tier_name(hdr.weight_tier) << "\n"
+              << "  weight_tier:  " << weight_tier_name(binfo.family, hdr.weight_tier) << "\n"
               << "  draft_tier:   " << draft_tier_name(hdr.draft_tier) << "\n"
               << "  tensors:      " << aligned_ok << " / " << hdr.num_tensors << " aligned\n"
-              << "  flags:        0x" << std::hex << hdr.flags << std::dec
-              << " [head_screen=" << ((hdr.flags & bench_wire::kFlagHasHeadScreen) ? 1 : 0)
-              << " dspark=" << ((hdr.flags & bench_wire::kFlagHasDSpark) ? 1 : 0)
-              << " folded_markov=" << ((hdr.flags & bench_wire::kFlagHasFoldedMarkov) ? 1 : 0)
-              << " lag_major_sconv=" << ((hdr.flags & bench_wire::kFlagLagMajorSConv) ? 1 : 0) << "]\n"
-              << "  dims:         D=" << h_d << " L=" << h_l
+              << "  flags:        0x" << std::hex << hdr.flags << std::dec;
+    if (binfo.family == dynamo::ModelFamily::Qwen4) {
+        std::cout << " [dynamoq=" << ((hdr.flags & bench_wire::kFlagQw4DynamoQ) ? 1 : 0) << "]\n";
+    } else {
+        std::cout << " [head_screen=" << ((hdr.flags & bench_wire::kFlagHasHeadScreen) ? 1 : 0)
+                  << " dspark=" << ((hdr.flags & bench_wire::kFlagHasDSpark) ? 1 : 0)
+                  << " folded_markov=" << ((hdr.flags & bench_wire::kFlagHasFoldedMarkov) ? 1 : 0)
+                  << " lag_major_sconv=" << ((hdr.flags & bench_wire::kFlagLagMajorSConv) ? 1 : 0) << "]\n";
+    }
+    std::cout << "  dims:         D=" << h_d << " L=" << h_l
               << " passes=" << h_p << " experts=" << h_e
               << " topk=" << h_k << " vocab=" << h_v << "\n"
               << "  family:       " << family_name(binfo.family) << "\n"
