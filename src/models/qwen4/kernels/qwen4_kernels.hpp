@@ -24,6 +24,7 @@
 #include "dynamo/types.hpp"
 
 #include "../../../../shaders/qwen4/qw4_common.h"
+#include "../../../../shaders/qwen4/qw4_dq_moe.h"
 
 #include <array>
 #include <cstdint>
@@ -187,6 +188,15 @@ enum class Kernel : uint32_t {
     HeadQ4GemvC4,
     LogitsTop16Stage1,
     LogitsTop16Stage2,
+    // ---- P6 Phase C: DynamoQ rows-exact routed MoE (qw4_dq_moe.metal, STRICT) ----
+    DqMoePlan,
+    DqMoeGateUpI8,
+    DqMoeGateUpI4,
+    DqMoeGateUpI2,
+    DqMoeDownI8,
+    DqMoeDownI4,
+    DqMoeDownI2,
+    DqHeadQuantizeQ4G64I8,
     Count
 };
 
@@ -243,6 +253,11 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_head_quantize_q4_g64_plain8",
     "qw4_head_q4_gemv_c1",        "qw4_head_q4_gemv_c2",        "qw4_head_q4_gemv_c4",
     "qw4_logits_top16_stage1",    "qw4_logits_top16_stage2",
+    // P6 Phase C (same order as the enumerators)
+    "qw4_dq_moe_plan",
+    "qw4_dq_moe_gate_up_i8",      "qw4_dq_moe_gate_up_i4",      "qw4_dq_moe_gate_up_i2",
+    "qw4_dq_moe_down_i8",         "qw4_dq_moe_down_i4",         "qw4_dq_moe_down_i2",
+    "qw4_dq_head_quantize_q4_g64_i8",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -263,7 +278,11 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::RingCommitAll, "qw4_ring_commit_all") &&
                   kernel_name_is(Kernel::HcMixTap, "qw4_hc_mix_tap") &&
                   kernel_name_is(Kernel::HcUpMixUaTap, "qw4_hc_up_mix_ua_tap") &&
-                  kernel_name_is(Kernel::LogitsTop16Stage2, "qw4_logits_top16_stage2"),
+                  kernel_name_is(Kernel::LogitsTop16Stage2, "qw4_logits_top16_stage2") &&
+                  kernel_name_is(Kernel::DqMoePlan, "qw4_dq_moe_plan") &&
+                  kernel_name_is(Kernel::DqMoeGateUpI2, "qw4_dq_moe_gate_up_i2") &&
+                  kernel_name_is(Kernel::DqMoeDownI2, "qw4_dq_moe_down_i2") &&
+                  kernel_name_is(Kernel::DqHeadQuantizeQ4G64I8, "qw4_dq_head_quantize_q4_g64_i8"),
               "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
@@ -1255,6 +1274,86 @@ struct QsaTailCommitAllArgs {
 };
 
 // ---------------------------------------------------------------------------------------------------------
+// P6 Phase C: DynamoQ rows-exact routed MoE (qw4_dq_moe.metal). Every buffer referenced by `refs` (expert weights
+// + scales) must be resident (weight residency shards / ephemeral shared allocations).
+// ---------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kDqBucketMaskI8 = 1u;
+inline constexpr uint32_t kDqBucketMaskI4 = 2u;
+inline constexpr uint32_t kDqBucketMaskI2 = 4u;
+
+struct DqMoeArgs {
+    BufferView refs;           // Qw4DqExpertRef [n_experts]
+    BufferView ids;            // I32 [rows * top_k] routed expert ids (-1 / out of range = skipped pair)
+    BufferView weights;        // BF16 [rows * top_k] routing weights
+    BufferView xt;             // F32 [rows, x_stride] pre-rotated x~ = H_128(σ_gu ⊙ x) (act group "moe_in")
+    BufferView plan;           // U8 [QW4_DQ_PLAN_BYTES] (caller-owned; used when P > 64 or flags & USE_PLAN)
+                               // all views must be resident (weight residency shards / wired arena / ephemeral)
+    BufferView ht;             // F32 [rows * top_k, d_ff] h~ workspace
+    BufferView ye;             // BF16 [rows * top_k, d_model] y_e = rA(rA(W''_d h~) * w) (pair-major; -> moe_combine)
+    BufferView sign_bits;      // σ_dn SIGN_BITS (sign_mode 1 only)
+    uint32_t   rows      = 1;  // 1..16 with rows * top_k <= 128
+    uint32_t   top_k     = 8;
+    uint32_t   d_model   = 0;
+    uint32_t   d_ff      = 0;
+    uint32_t   x_stride  = 0;  // 0 => d_model
+    uint32_t   n_experts = 0;
+    uint32_t   sign_mode = 2;  // σ_dn
+    uint64_t   seed      = 0;  // σ_dn sign seed (expert_down act group)
+    uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4 | kDqBucketMaskI2; // bit-width buckets present
+    uint32_t   flags     = 0;  // QW4_DQ_MOE_FLAG_* (tests only)
+};
+
+// DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal, metal4.0). INT8 / INT4 experts only (G = 128);
+// a layer with any INT2 expert must take the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32
+// [n_assign] (views into `workspace`) for Qwen4NaxKernels::moe_combine_inv.
+inline constexpr uint32_t kDqMoeNaxKernelCount = 7;
+inline constexpr std::array<const char*, kDqMoeNaxKernelCount> kDqMoeNaxKernelNames = {
+    "qw4_dq_moe_nax_scan",      "qw4_dq_moe_nax_bucket",  "qw4_dq_moe_nax_gather", "qw4_dq_moe_nax_gate_up_i8",
+    "qw4_dq_moe_nax_gate_up_i4", "qw4_dq_moe_nax_down_i8", "qw4_dq_moe_nax_down_i4",
+};
+
+struct DqMoeNaxArgs {
+    BufferView refs;           // Qw4DqExpertRef [n_experts]
+    BufferView ids;            // I32 [tokens * top_k]
+    BufferView weights;        // BF16 [tokens * top_k]
+    BufferView xt;             // BF16 [tokens, x_stride] pre-rotated x~ = H_128(σ_gu ⊙ x)
+    BufferView sign_bits;      // σ_dn SIGN_BITS (sign_mode 1 only)
+    BufferView workspace;      // >= dq_moe_nax_workspace_bytes(...)
+    uint32_t   tokens      = 0;
+    uint32_t   top_k       = 8;
+    uint32_t   d_model     = 0;
+    uint32_t   d_ff        = 0;
+    uint32_t   x_stride    = 0;  // 0 => d_model
+    uint32_t   n_experts   = 0;
+    uint32_t   sign_mode   = 2;
+    uint64_t   seed        = 0;
+    uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4;  // must not contain kDqBucketMaskI2
+};
+
+struct DqMoeNaxLayout {
+    uint64_t offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, inv, sorted, xs, hs, ys, total;
+    uint32_t max_tiles;
+};
+DqMoeNaxLayout dq_moe_nax_layout(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model,
+                                 uint32_t d_ff) noexcept;
+inline uint64_t dq_moe_nax_workspace_bytes(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model,
+                                           uint32_t d_ff) noexcept {
+    return dq_moe_nax_layout(tokens, top_k, n_experts, d_model, d_ff).total;
+}
+
+// DynamoQ WHT-INT8 lm_head -> Q4-g64 draft head (rotated basis).
+struct DqHeadQ4QuantArgs {
+    BufferView q;              // INT8 [vocab, d]
+    BufferView s;              // F16 | BF16 [vocab, d / group_size]
+    BufferView q4;             // U8 [vocab, d / 2]
+    BufferView scales;         // F16 [vocab, d / 64]
+    uint32_t   vocab      = 0;
+    uint32_t   d          = 0;
+    uint32_t   group_size = 128;
+    bool       scale_bf16 = false;
+};
+
+// ---------------------------------------------------------------------------------------------------------
 // Pipeline cache + dispatchers
 // ---------------------------------------------------------------------------------------------------------
 class Qwen4Kernels final {
@@ -1365,7 +1464,26 @@ public:
     Status ring_commit_all(MetalCommandStream& s, const RingCommitAllArgs& a) const;
     Status qsa_tail_commit_all(MetalCommandStream& s, const QsaTailCommitAllArgs& a) const;
 
+    // ---- P6 Phase C: DynamoQ ----
+    // dq_moe = gate_up (per present bucket, direct grid.y = P, one pair per threadgroup) | barrier | down (direct);
+    // P > 64 with a plan view (or flags & USE_PLAN): plan | barrier | gate_up | barrier | down. Identical results.
+    // Writes y_e [P, D] only; the caller runs moe_combine (+ shared expert + HcWrite) after a barrier.
+    Status dq_moe_plan(MetalCommandStream& s, const DqMoeArgs& a) const;
+    Status dq_moe_gate_up(MetalCommandStream& s, const DqMoeArgs& a) const;
+    Status dq_moe_down(MetalCommandStream& s, const DqMoeArgs& a) const;
+    Status dq_moe(MetalCommandStream& s, const DqMoeArgs& a) const;
+    uint32_t dq_moe_gate_up_threads() const noexcept;  // resolved gate_up width (1024 expected; tests / bench report)
+    Status dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHeadQ4QuantArgs& a) const;
+    // FAST NAX MoE prefill pipelines resolve lazily and OUTSIDE the all-or-nothing Kernel table (a miss only
+    // disables this path; the FP8 / FITQ engines never call it).
+    Status init_dq_nax(MetalDevice& dev);
+    bool   dq_nax_ready() const noexcept { return dq_nax_ready_; }
+    // scan | barrier | bucket | barrier | gather | barrier | gate_up (per bucket, indirect) | barrier | down.
+    // The caller barriers, then runs Qwen4NaxKernels::moe_combine_inv(y_sorted, inv, ...).
+    Status dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted, BufferView* inv) const;
+
 private:
+    Status dq_moe_check(const DqMoeArgs& a) const;
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
     Status gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const;
     Status gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr, Kernel kk) const;
@@ -1379,6 +1497,8 @@ private:
 
     std::array<MetalPipeline, static_cast<size_t>(Kernel::Count)> pipes_{};
     bool ready_ = false;
+    std::array<MetalPipeline, kDqMoeNaxKernelCount> dq_nax_pipes_{};
+    bool dq_nax_ready_ = false;
     Qwen4KernelOpts opts_{};
     // Internal 2-slot scratch rings (adjacent un-barriered calls never share a slot).
     MetalBuffer attn_part_[2];      // split-KV partials: o F32 [16, 16, 64, 256] + (m, l) F32 [16, 16, 64, 2]

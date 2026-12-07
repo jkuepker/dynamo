@@ -78,6 +78,7 @@ ResidencyAudit Qwen4Weights::audit() const noexcept {
     a.unwired_slab_bytes = ul;
     a.wired_weight_bytes = impl_->wired_bytes;
     a.weight_spans       = static_cast<uint32_t>(impl_->spans.size());
+    a.weight_shards      = impl_->weight_shards_used;
     a.bundle_unwired_buffers = impl_->bundle ? impl_->bundle->unwired_buffer_count()
                              : impl_->fitq   ? impl_->fitq->unwired_buffer_count()
                                              : 0;
@@ -128,6 +129,14 @@ Status Qwen4Weights::load(MetalDevice& device, const std::string& bundle_path, c
     }
     I.model_fp = info.model_fp;
     if (I.bundle->unwired_buffer_count() != 0) return werr("unwired slab unexpectedly wrapped");
+    // P6 Phase C: DynamoQ bundles (weight_tier 2 + bundle flag 1 << 4) resolve through qwen4_weights_dq.mm.
+    const bool dq_tier = info.weight_tier == static_cast<uint8_t>(WeightTier::DynamoQ);
+    const bool dq_flag = (info.flags & kQw4FlagDynamoQ) != 0u;
+    if (dq_tier != dq_flag) return werr("DynamoQ weight_tier / bundle flag (1 << 4) mismatch");
+    if (dq_tier) {
+        if (opts.mtp_only) return werr("a DynamoQ bundle cannot serve as an FP8 MTP sidecar");
+        return load_dynamoq(device, c, opts, std::move(w), out);
+    }
 
     const auto* wbase = static_cast<const uint8_t*>(I.bundle->wired_data_ptr());
     const uint64_t wlen = I.bundle->wired_mapped_bytes();

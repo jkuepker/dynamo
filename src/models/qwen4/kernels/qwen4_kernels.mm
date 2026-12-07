@@ -2158,4 +2158,303 @@ Status Qwen4Kernels::qsa_tail_commit_all(MetalCommandStream& s, const QsaTailCom
     return Status::Ok();
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase C: DynamoQ rows-exact routed MoE
+// ---------------------------------------------------------------------------------------------------------
+namespace {
+
+Qw4DqMoeParams dq_moe_params(const DqMoeArgs& a) {
+    Qw4DqMoeParams p{};
+    p.rows = a.rows;
+    p.top_k = a.top_k;
+    p.d_model = a.d_model;
+    p.d_ff = a.d_ff;
+    p.x_stride = or_default(a.x_stride, a.d_model);
+    p.n_pairs = a.rows * a.top_k;
+    p.sign_mode = a.sign_mode;
+    p.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
+    p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
+    p.n_experts = a.n_experts;
+    // Work assignment (results identical either way): one threadgroup per pair for decode / verify (P <= 64: no
+    // plan dispatch, no plan barrier), qw4_dq_moe_plan expert groups for batched decode.
+    const uint32_t P = a.rows * a.top_k;
+    const bool force_direct = (a.flags & QW4_DQ_MOE_FLAG_FORCE_DIRECT) != 0u;
+    const bool use_plan = !force_direct && ((a.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u ||
+                                            (P > QW4_DQ_MOE_DIRECT_MAX_PAIRS && a.plan.valid()));
+    p.flags = (a.flags & QW4_DQ_MOE_FLAG_NO_WHT) | (use_plan ? QW4_DQ_MOE_FLAG_USE_PLAN : 0u);
+    return p;
+}
+
+// Mirrors qw4_dq_lg / qw4_dq_dn_rows_per_tg (qw4_dq_moe.metal): (threads / 32) x (32 / LG) rows, one per slot.
+uint32_t dq_dn_rows_per_tg(uint32_t bits, uint32_t k, uint32_t threads) {
+    const uint32_t cpr = k * bits / 8u / 16u;
+    uint32_t lg = QW4_DQ_MOE_LG_MAX;
+    while (lg > cpr && lg > 1u) lg >>= 1;
+    return (threads / 32u) * (32u / lg);
+}
+
+// Threadgroup width: `want` (1024: one row per slot, one pass) unless the pipeline cannot run it -> 512 -> 256 -> 0.
+uint32_t dq_pick_threads(const MetalPipeline& pso, uint32_t want) {
+    const uint32_t mt = pso.max_threads_per_threadgroup;
+    return mt >= want ? want : (mt >= 512u ? 512u : (mt >= 256u ? 256u : 0u));
+}
+uint32_t dq_gu_threads(const MetalPipeline& pso) { return dq_pick_threads(pso, QW4_DQ_MOE_GU_THREADS); }
+uint32_t dq_dn_threads(const MetalPipeline& pso) { return dq_pick_threads(pso, QW4_DQ_MOE_DN_THREADS); }
+
+} // namespace
+
+Status Qwen4Kernels::dq_moe_check(const DqMoeArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_moe: kernels not initialised");
+    const uint32_t P = a.rows * a.top_k;
+    QW4_REQUIRE(a.rows >= 1u && a.top_k >= 1u && P <= QW4_DQ_MOE_MAX_PAIRS, "dq_moe: rows * top_k must be 1..128");
+    QW4_REQUIRE(a.d_model > 0 && a.d_ff > 0 && (a.d_model % 128u) == 0 && (a.d_ff % 128u) == 0,
+                "dq_moe: d_model and d_ff must be multiples of 128");
+    const uint32_t xs = or_default(a.x_stride, a.d_model);
+    QW4_REQUIRE(xs >= a.d_model && (xs % 4u) == 0, "dq_moe: x_stride must be >= d_model and a multiple of 4");
+    QW4_REQUIRE(a.n_experts > 0 && a.n_experts <= (1u << 20) && a.sign_mode <= 2u, "dq_moe: bad n_experts / sign_mode");
+    QW4_REQUIRE((a.flags & ~(QW4_DQ_MOE_FLAG_NO_WHT | QW4_DQ_MOE_FLAG_USE_PLAN | QW4_DQ_MOE_FLAG_FORCE_DIRECT)) == 0u &&
+                    !((a.flags & QW4_DQ_MOE_FLAG_USE_PLAN) && (a.flags & QW4_DQ_MOE_FLAG_FORCE_DIRECT)),
+                "dq_moe: bad flags");
+    QW4_REQUIRE((a.bucket_mask & ~7u) == 0 && a.bucket_mask != 0u, "dq_moe: bad bucket mask");
+    QW4_REQUIRE(has(a.refs, uint64_t(a.n_experts) * sizeof(Qw4DqExpertRef)) && (a.refs.gpu_addr & 7u) == 0,
+                "dq_moe: refs view too small / misaligned");
+    QW4_REQUIRE(has(a.ids, uint64_t(P) * 4u) && has(a.weights, uint64_t(P) * 2u), "dq_moe: ids / weights view too small");
+    QW4_REQUIRE(has(a.xt, span(a.rows, xs, a.d_model, 4)) && a16(a.xt), "dq_moe: x~ view too small / misaligned");
+    const bool use_plan = (dq_moe_params(a).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
+    QW4_REQUIRE(!use_plan || (has(a.plan, QW4_DQ_PLAN_BYTES) && a16(a.plan)), "dq_moe: plan view too small / misaligned");
+    QW4_REQUIRE(has(a.ht, uint64_t(P) * a.d_ff * 4u) && a16(a.ht), "dq_moe: h~ view too small / misaligned");
+    QW4_REQUIRE(has(a.ye, uint64_t(P) * a.d_model * 2u), "dq_moe: y_e view too small");
+    QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, a.d_ff / 8u), "dq_moe: sign_mode 1 needs sign_bits");
+    QW4_REQUIRE(!overlaps(a.ht, a.xt) && !overlaps(a.ye, a.ht) && (!use_plan || !overlaps(a.plan, a.ht)),
+                "dq_moe: workspaces must not overlap");
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_moe_plan(MetalCommandStream& s, const DqMoeArgs& a) const {
+    QW4_TRY(dq_moe_check(a));
+    QW4_REQUIRE(has(a.plan, QW4_DQ_PLAN_BYTES) && a16(a.plan) && !overlaps(a.plan, a.ht),
+                "dq_moe_plan: plan view too small / misaligned / overlaps h~");
+    const Qw4DqMoeParams p = dq_moe_params(a);
+    const std::array<BufferView, 3> bufs = {a.ids, a.refs, a.plan};
+    encode(s, pipeline(Kernel::DqMoePlan), 1, 1, 1, 32, bufs, p);
+    return Status::Ok();
+}
+
+// Direct dispatches: grid.y = P (P pairs, or at most P plan groups); threadgroups without work exit on entry.
+Status Qwen4Kernels::dq_moe_gate_up(MetalCommandStream& s, const DqMoeArgs& a) const {
+    QW4_TRY(dq_moe_check(a));
+    const Qw4DqMoeParams p = dq_moe_params(a);
+    const bool use_plan = (p.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
+    const Kernel ks[QW4_DQ_MOE_BUCKETS] = {Kernel::DqMoeGateUpI8, Kernel::DqMoeGateUpI4, Kernel::DqMoeGateUpI2};
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
+    const std::array<BufferView, 6> bufs = {a.refs, a.xt, use_plan ? a.plan : a.refs, a.ht, sb, a.ids};
+    const uint32_t P = a.rows * a.top_k;
+    const uint32_t gx = a.d_ff / QW4_DQ_MOE_BLOCK;
+    for (uint32_t b = 0; b < QW4_DQ_MOE_BUCKETS; ++b) {
+        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        const MetalPipeline& pso = pipeline(ks[b]);
+        const uint32_t threads = dq_gu_threads(pso);
+        QW4_REQUIRE(threads >= QW4_DQ_MOE_GU_MIN_THREADS, "dq_moe_gate_up: pipeline < 256 threads");
+        encode(s, pso, gx, P, 1, threads, bufs, p);
+    }
+    return Status::Ok();
+}
+
+uint32_t Qwen4Kernels::dq_moe_gate_up_threads() const noexcept {
+    return ready_ ? dq_gu_threads(pipeline(Kernel::DqMoeGateUpI4)) : 0u;
+}
+
+Status Qwen4Kernels::dq_moe_down(MetalCommandStream& s, const DqMoeArgs& a) const {
+    QW4_TRY(dq_moe_check(a));
+    const Qw4DqMoeParams p = dq_moe_params(a);
+    const bool use_plan = (p.flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u;
+    const Kernel ks[QW4_DQ_MOE_BUCKETS] = {Kernel::DqMoeDownI8, Kernel::DqMoeDownI4, Kernel::DqMoeDownI2};
+    const uint32_t bits_of[QW4_DQ_MOE_BUCKETS] = {8u, 4u, 2u};
+    const std::array<BufferView, 6> bufs = {a.refs, a.ht, use_plan ? a.plan : a.refs, a.weights, a.ye, a.ids};
+    const uint32_t P = a.rows * a.top_k;
+    for (uint32_t b = 0; b < QW4_DQ_MOE_BUCKETS; ++b) {
+        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        const MetalPipeline& pso = pipeline(ks[b]);
+        const uint32_t threads = dq_dn_threads(pso);
+        QW4_REQUIRE(threads >= QW4_DQ_MOE_DN_MIN_THREADS, "dq_moe_down: pipeline < 256 threads");
+        const uint32_t rpt = dq_dn_rows_per_tg(bits_of[b], a.d_ff, threads);
+        encode(s, pso, ceil_div(a.d_model, rpt), P, 1, threads, bufs, p);
+    }
+    return Status::Ok();
+}
+
+// Decode / verify (P <= 64): gate_up | barrier | down — two direct dispatches, one barrier.
+// Batched decode (P > 64, plan view given): plan | barrier | gate_up | barrier | down.
+Status Qwen4Kernels::dq_moe(MetalCommandStream& s, const DqMoeArgs& a) const {
+    QW4_TRY(dq_moe_check(a));
+    if ((dq_moe_params(a).flags & QW4_DQ_MOE_FLAG_USE_PLAN) != 0u) {
+        QW4_TRY(dq_moe_plan(s, a));
+        barrier(s);
+    }
+    QW4_TRY(dq_moe_gate_up(s, a));
+    barrier(s);
+    return dq_moe_down(s, a);
+}
+
+Status Qwen4Kernels::dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHeadQ4QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_head_quantize_q4_g64: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 128u) == 0 && (a.group_size == 64u || a.group_size == 128u),
+                "dq_head_quantize_q4_g64: d % 128 == 0 and group_size in {64, 128} required");
+    QW4_REQUIRE(a16(a.q) && a16(a.q4) && (a.s.gpu_addr & 1u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "dq_head_quantize_q4_g64: misaligned views");
+    QW4_REQUIRE(has(a.q, uint64_t(a.vocab) * a.d) && has(a.s, uint64_t(a.vocab) * (a.d / a.group_size) * 2u) &&
+                    has(a.q4, head_q4_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "dq_head_quantize_q4_g64: view too small");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "dq_head_quantize_q4_g64: too many groups for a 1D grid");
+    Qw4DqHeadQ4Params p{a.vocab, a.d, a.d / 64u, a.group_size, a.scale_bf16 ? 1u : 0u, 0u, 0u, 0u};
+    const std::array<BufferView, 4> bufs = {a.q, a.s, a.q4, a.scales};
+    encode(s, pipeline(Kernel::DqHeadQuantizeQ4G64I8), static_cast<uint32_t>((groups + 255u) / 256u), 1, 1, 256, bufs,
+           p);
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase C: DynamoQ FAST grouped NAX MoE prefill
+// ---------------------------------------------------------------------------------------------------------
+DqMoeNaxLayout dq_moe_nax_layout(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model,
+                                 uint32_t d_ff) noexcept {
+    DqMoeNaxLayout L{};
+    const uint64_t n = uint64_t(tokens) * top_k;
+    const uint64_t E = n_experts;
+    L.max_tiles = static_cast<uint32_t>((n + QW4_DQ_NAX_BM - 1u) / QW4_DQ_NAX_BM + std::min<uint64_t>(E, n));
+    uint64_t off = 0;
+    auto take = [&](uint64_t bytes) {
+        const uint64_t o = off;
+        off = (off + bytes + 255u) & ~uint64_t(255u);
+        return o;
+    };
+    L.offsets  = take((E + 1u) * 4u);
+    L.counts   = take(E * 4u);
+    L.tiles_gu = take(2u * uint64_t(L.max_tiles) * 16u);
+    L.tiles_dn = take(2u * uint64_t(L.max_tiles) * 16u);
+    L.ind_gu   = take(2u * 12u);
+    L.ind_dn   = take(2u * 12u);
+    L.inv      = take(n * 4u);
+    L.sorted   = take(n * 4u);
+    L.xs       = take(n * d_model * 2u);
+    L.hs       = take(n * d_ff * 2u);
+    L.ys       = take(n * d_model * 2u);
+    L.total    = off;
+    return L;
+}
+
+Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
+    dq_nax_ready_ = false;
+    for (size_t i = 0; i < kDqMoeNaxKernelNames.size(); ++i) {
+        Status st = dev.get_pipeline(kDqMoeNaxKernelNames[i], &dq_nax_pipes_[i]);
+        if (!st.ok()) {
+            return Status::Err(st.code, std::string("Qwen4Kernels::init_dq_nax: ") + st.message);
+        }
+        if (!dq_nax_pipes_[i].valid()) {
+            return Status::Err(ErrorCode::MetalError,
+                               std::string("Qwen4Kernels::init_dq_nax: invalid pipeline ") + kDqMoeNaxKernelNames[i]);
+        }
+    }
+    QW4_REQUIRE(dq_nax_pipes_[0].max_threads_per_threadgroup >= 1024u &&
+                    dq_nax_pipes_[1].max_threads_per_threadgroup >= 256u &&
+                    dq_nax_pipes_[2].max_threads_per_threadgroup >= 128u,
+                "init_dq_nax: scan / bucket / gather pipelines below their threadgroup sizes");
+    for (size_t i = 3; i < kDqMoeNaxKernelCount; ++i) {
+        QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: GEMM pipeline < 128 threads");
+    }
+    dq_nax_ready_ = true;
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted,
+                                BufferView* inv) const {
+    QW4_REQUIRE(ready_ && dq_nax_ready_, "dq_moe_nax: kernels not initialised");
+    QW4_REQUIRE(y_sorted != nullptr && inv != nullptr, "dq_moe_nax: null outputs");
+    QW4_REQUIRE(a.tokens >= 1u && a.top_k >= 1u && a.top_k <= 16u, "dq_moe_nax: tokens >= 1, top_k in 1..16");
+    QW4_REQUIRE(a.d_model > 0 && a.d_ff > 0 && (a.d_model % 128u) == 0 && (a.d_ff % 128u) == 0,
+                "dq_moe_nax: d_model and d_ff must be multiples of 128");
+    QW4_REQUIRE(a.n_experts > 0 && a.n_experts <= 1024u && a.sign_mode <= 2u, "dq_moe_nax: bad n_experts / sign_mode");
+    QW4_REQUIRE((a.bucket_mask & kDqBucketMaskI2) == 0u && (a.bucket_mask & ~3u) == 0u && a.bucket_mask != 0u,
+                "dq_moe_nax: INT2 experts must take the STRICT path");
+    const uint32_t xs = or_default(a.x_stride, a.d_model);
+    QW4_REQUIRE(xs >= a.d_model && (xs % 8u) == 0, "dq_moe_nax: x_stride must be >= d_model and a multiple of 8");
+    const uint64_t n = uint64_t(a.tokens) * a.top_k;
+    QW4_REQUIRE(n <= 0xFFFFFF00ull, "dq_moe_nax: too many assignments");
+    const DqMoeNaxLayout L = dq_moe_nax_layout(a.tokens, a.top_k, a.n_experts, a.d_model, a.d_ff);
+    QW4_REQUIRE(has(a.refs, uint64_t(a.n_experts) * sizeof(Qw4DqExpertRef)) && (a.refs.gpu_addr & 7u) == 0,
+                "dq_moe_nax: refs view too small / misaligned");
+    QW4_REQUIRE(has(a.ids, n * 4u) && has(a.weights, n * 2u), "dq_moe_nax: ids / weights view too small");
+    QW4_REQUIRE(has(a.xt, span(a.tokens, xs, a.d_model, 2)) && a16(a.xt), "dq_moe_nax: x~ view too small / misaligned");
+    QW4_REQUIRE(has(a.workspace, L.total) && a16(a.workspace), "dq_moe_nax: workspace too small / misaligned");
+    QW4_REQUIRE(!overlaps(a.workspace, a.xt) && !overlaps(a.workspace, a.ids) && !overlaps(a.workspace, a.weights),
+                "dq_moe_nax: workspace overlaps inputs");
+    QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, a.d_ff / 8u), "dq_moe_nax: sign_mode 1 needs sign_bits");
+
+    const BufferView& W = a.workspace;
+    auto v = [&](uint64_t off, uint64_t bytes) { return W.slice(off, bytes); };
+    const BufferView offsets = v(L.offsets, (uint64_t(a.n_experts) + 1u) * 4u);
+    const BufferView counts = v(L.counts, uint64_t(a.n_experts) * 4u);
+    const BufferView tiles_gu = v(L.tiles_gu, 2u * uint64_t(L.max_tiles) * 16u);
+    const BufferView tiles_dn = v(L.tiles_dn, 2u * uint64_t(L.max_tiles) * 16u);
+    const BufferView ind_gu = v(L.ind_gu, 24u);
+    const BufferView ind_dn = v(L.ind_dn, 24u);
+    const BufferView invv = v(L.inv, n * 4u);
+    const BufferView sorted = v(L.sorted, n * 4u);
+    const BufferView xsv = v(L.xs, n * a.d_model * 2u);
+    const BufferView hs = v(L.hs, n * a.d_ff * 2u);
+    const BufferView ys = v(L.ys, n * a.d_model * 2u);
+
+    Qw4DqMoeNaxParams p{};
+    p.n_assign = static_cast<uint32_t>(n);
+    p.top_k = a.top_k;
+    p.d_model = a.d_model;
+    p.d_ff = a.d_ff;
+    p.tokens = a.tokens;
+    p.n_experts = a.n_experts;
+    p.max_tiles = L.max_tiles;
+    p.x_stride = xs;
+    p.sign_mode = a.sign_mode;
+    p.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
+    p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
+    p.bucket = 0;
+
+    {
+        const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
+        encode(s, dq_nax_pipes_[0], 1, 1, 1, 1024, bufs, p);
+    }
+    barrier(s);
+    {
+        const std::array<BufferView, 5> bufs = {a.ids, offsets, counts, sorted, invv};
+        encode(s, dq_nax_pipes_[1], a.n_experts, 1, 1, 256, bufs, p);
+    }
+    barrier(s);
+    {
+        const std::array<BufferView, 4> bufs = {a.xt, sorted, offsets, xsv};
+        encode(s, dq_nax_pipes_[2], p.n_assign, 1, 1, 128, bufs, p);
+    }
+    barrier(s);
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
+    for (uint32_t b = 0; b < 2u; ++b) {
+        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        p.bucket = b;
+        const std::array<BufferView, 5> bufs = {a.refs, xsv, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u), hs, sb};
+        s.dispatch_threadgroups_indirect(dq_nax_pipes_[3u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+                                         bufs.data(), 5u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+    }
+    barrier(s);
+    for (uint32_t b = 0; b < 2u; ++b) {
+        if ((a.bucket_mask & (1u << b)) == 0u) continue;
+        p.bucket = b;
+        const std::array<BufferView, 6> bufs = {
+            a.refs, hs, tiles_dn.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
+            sorted, a.weights, ys};
+        s.dispatch_threadgroups_indirect(dq_nax_pipes_[5u + b], ind_dn.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+                                         bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+    }
+    *y_sorted = ys;
+    *inv = invv;
+    return Status::Ok();
+}
+
 } // namespace dynamo::qwen4

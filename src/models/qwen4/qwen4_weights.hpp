@@ -18,6 +18,7 @@
 #include "qwen4_config.hpp"
 #include "kernels/qwen4_kernels.hpp"
 #include "kernels/fitq_kernels.hpp"
+#include "kernels/dq_kernels.hpp"
 
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
@@ -54,6 +55,50 @@ struct FitqMoeWeights {
     uint32_t   ct_mask_gu = 0, ct_mask_dn = 0;     // code-type buckets present among the layer's experts
 };
 
+// ---- P6 Phase C DynamoQ views (spec §3.1-§3.5). A projection is DynamoQ when `valid()`, else its BF16 view is used
+// (the packer keeps any K % 128 != 0 tensor and the §3.3 hard floor in BF16). Resolved once at load.
+struct DqLin {
+    DqWeight w;                          // q, scales, n, k, bits, group_size, scale_bf16 (src/kernels/dq_kernels.hpp)
+    uint32_t sign_mode    = 0;           // DynamoQMeta::sign_mode (0 none | 2 seeded; SIGN_BITS tensors unsupported)
+    uint64_t sign_seed    = 0;           // DynamoQMeta::sign_seed
+    uint32_t rot          = 128;         // input rotation block (DynamoQMeta::rot_in_log2: 7 -> 128 | 8 -> 256)
+    uint32_t act_group_id = 0xFFFFFFFFu; // activation rotation dedup key ((slot, group) of allocate.py)
+    bool valid() const noexcept { return w.bits != 0 && w.q.valid(); }
+    DqSigns signs() const noexcept {
+        DqSigns s;
+        s.mode = sign_mode;
+        s.seed = sign_seed;
+        return s;
+    }
+};
+
+// Host twin of the GPU expert table entry (shaders/qwen4/qw4_dq_moe.h).
+using DqExpertRef = Qw4DqExpertRef;
+
+// Routed DynamoQ experts of one layer: separate gate / up [I, D] + down [D, I] tensors per expert, read in place from
+// the wired mmap spans (no restack). All routed + shared gate/up share σ_gu (act group "moe_in"), all downs σ_dn.
+struct DqMoeWeights {
+    bool                     present = false;
+    BufferView               refs;                // DqExpertRef [E] (wired)
+    std::vector<DqExpertRef> host_refs;
+    std::vector<DqLin>       gate, up, down;      // per expert (NAX prefill + tests)
+    uint32_t                 bits_mask = 0;       // kDqBucketMask* of every gate/up/down bit width present
+    uint32_t                 sign_mode_gu = 2, sign_mode_dn = 2;
+    uint64_t                 sign_seed_gu = 0, sign_seed_dn = 0;
+    uint32_t                 act_group_id_gu = 0xFFFFFFFFu, act_group_id_dn = 0xFFFFFFFFu;
+    bool                     uniform_group128 = false;  // every expert gate/up/down has G == 128 (NAX prefill tilek)
+};
+
+// DynamoQ_Row_Int4 PLE table (host-only, UNWIRED, NEVER a MetalBuffer): E[r, c] = rA(float(q[r, c]) * f16(s[r])).
+struct DqPleTable {
+    const uint8_t*  i4_data    = nullptr;  // [rows, head_dim / 2] LSB-first two's complement
+    const uint16_t* scales_f16 = nullptr;  // [rows] (fp16; bf16 when scale_bf16)
+    uint64_t        rows       = 0;
+    uint32_t        head_dim   = 0;
+    bool            scale_bf16 = false;
+    bool valid() const noexcept { return i4_data != nullptr && scales_f16 != nullptr && rows != 0; }
+};
+
 // One int8row PLE shard (host-only, NEVER a MetalBuffer): E[r, c] = rA((u8[r, c] - 128) * f16(scale[r])).
 struct FitqPleShard {
     const uint8_t*  u8    = nullptr;   // [rows, head_dim]
@@ -79,6 +124,7 @@ struct GdnWeights {
     BufferView norm;               // BF16 [128] (plain w, gated)
     BufferView out;                // BF16 [D, Hv * 128]
     FitqLin    fq_qkv, fq_z, fq_b, fq_a, fq_out;   // FITQ bundles (BF16 views above stay invalid)
+    DqLin      dq_qkv, dq_z, dq_out;               // DynamoQ bundles (act groups gdn_in, gdn_in, gdn_out)
 };
 
 struct AttnWeights {
@@ -87,6 +133,7 @@ struct AttnWeights {
     BufferView idx_qk;             // BF16 [(ih + 1) * 128, D]
     BufferView idx_q_norm, idx_k_norm; // BF16 [128]
     FitqLin    fq_q, fq_k, fq_v, fq_o, fq_idx_qk;
+    DqLin      dq_q, dq_o;                         // DynamoQ (attn_in, attn_out); k / v / indexer stay BF16
 };
 
 struct MoeWeights {
@@ -95,6 +142,8 @@ struct MoeWeights {
     BufferView       sh_gate, sh_up, sh_down, sh_gate_scalar;
     FitqLin          fq_router, fq_sh_gate, fq_sh_up, fq_sh_down, fq_sh_gate_scalar;
     FitqMoeWeights   fq_experts;
+    DqLin            dq_sh_gate, dq_sh_up, dq_sh_down; // DynamoQ shared expert (moe_in, moe_in, shared_down)
+    DqMoeWeights     dq_experts;                       // DynamoQ routed experts (else `experts` = FP8 restack)
 };
 
 struct LayerWeights {
@@ -135,6 +184,7 @@ struct ResidencyAudit {
     uint64_t unwired_slab_bytes              = 0;
     uint64_t wired_weight_bytes              = 0; // bytes added to weight residency shards
     uint32_t weight_spans                    = 0;
+    uint32_t weight_shards                   = 0; // DynamoQ: residency shards holding weights (<= 20)
 };
 
 struct WeightLoadOptions {
@@ -186,6 +236,34 @@ public:
     // FITQ PLE row (host-only) -> BF16 [head_dim]: shard = r / rows_per_shard; exact per-element int8row decode.
     void fitq_ple_row_bf16(uint64_t row, uint16_t* out) const noexcept;
 
+    // ---- P6 Phase C DynamoQ (weight_tier == WeightTier::DynamoQ, bundle flag kQw4FlagDynamoQ). Projections carry
+    // `dq_*` views; BF16 views of quantized tensors stay invalid. Embeddings stay BF16 (`embed`).
+    bool       dynamoq = false;
+    DqLin      dq_lm_head;                  // WHT-INT8 [V, D] (lm_head act group); else `lm_head` BF16
+    DqPleTable dq_ple;                      // unwired Row_Int4 PLE table (host-only)
+    uint32_t   dq_tensors     = 0;          // DynamoQ tensors validated (validate_dynamoq_meta)
+    uint32_t   dq_moe_layers  = 0;          // layers (+ MTP) whose routed experts are DynamoQ
+    bool       mtp_fp8_experts = false;     // MTP module routed experts are FP8_Block128 (verbatim FP8 sidecar)
+    // Exact CPU decode of one DynamoQ PLE row -> BF16 [head_dim]: rA(float(q) * f16(s_r)) per element.
+    void dq_ple_row_bf16(uint64_t row, uint16_t* out) const noexcept;
+    // Every DynamoQ projection of the bundle (trunk + MTP + lm_head + routed experts), for workspace sizing.
+    template <typename F> void for_each_dq_lin(F&& fn) const {
+        auto layer = [&](const LayerWeights& L) {
+            for (const DqLin* q : {&L.gdn.dq_qkv, &L.gdn.dq_z, &L.gdn.dq_out, &L.attn.dq_q, &L.attn.dq_o,
+                                   &L.moe.dq_sh_gate, &L.moe.dq_sh_up, &L.moe.dq_sh_down}) {
+                if (q->valid()) fn(*q);
+            }
+            for (const auto* v : {&L.moe.dq_experts.gate, &L.moe.dq_experts.up, &L.moe.dq_experts.down}) {
+                for (const DqLin& q : *v) {
+                    if (q.valid()) fn(q);
+                }
+            }
+        };
+        for (const LayerWeights& L : layers) layer(L);
+        if (mtp.present) layer(mtp.layer);
+        if (dq_lm_head.valid()) fn(dq_lm_head);
+    }
+
     // Register an engine-created Metal buffer for the residency audit (host-address overlap check).
     void track_buffer(const MetalBuffer& buf);
     // Bytes of the unwired PLE slab reachable from any engine Metal buffer / residency set (MUST be 0).
@@ -199,6 +277,9 @@ public:
 private:
     static Status load_fitq(MetalDevice& device, const std::string& path, const Qwen4Config& cfg,
                             const WeightLoadOptions& opts, std::unique_ptr<Qwen4Weights>* out);
+    // DynamoQ `.dynamo` v2 (qwen4_weights_dq.mm): `w` already holds the opened BundleMmap.
+    static Status load_dynamoq(MetalDevice& device, const Qwen4Config& cfg, const WeightLoadOptions& opts,
+                               std::unique_ptr<Qwen4Weights> w, std::unique_ptr<Qwen4Weights>* out);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

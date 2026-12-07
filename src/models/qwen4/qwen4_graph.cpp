@@ -253,6 +253,17 @@ Hash256 compute_build_fp(const BuildFpInputs& in) {
         if (in.fitq_u8direct) salt(kSaltP6FitqU8Direct);
         if (in.a8_prefill) salt(kSaltP6A8);
     }
+    if (in.dynamoq) {
+        salt(kSaltP6DynamoQ);
+        if (in.dq_no_nax) salt(kSaltP6DqNoNax);
+        if (in.dq_no_i2_nax) {
+            salt(kSaltP6DqNoNax);
+            salt(2u);
+        }
+        if (in.dq_no_fused_wht) salt(kSaltP6DqNoFusedWht);
+        if (in.dq_no_shared_rot) salt(kSaltP6DqNoSharedRot);
+        if (in.dq_a8_prefill) salt(kSaltP6A8);
+    }
     if (in.mtp_sidecar) {
         salt(kSaltP6MtpSidecar);
         h.update(in.sidecar_fp.data(), in.sidecar_fp.size());
@@ -363,6 +374,13 @@ struct Qwen4Engine::Impl {
     Qwen4NaxKernels                     nax;     // declared after dev => destroyed before the MetalDevice
     FitqKernels                         fq;      // P6 FITQ kernels (initialised for FITQ bundles only)
     bool                                fitq = false;
+    DqKernels                           dq;      // P6 Phase C DynamoQ kernels (initialised for DynamoQ bundles only)
+    bool                                dynamoq = false;
+    bool                                no_dq_shared_rot = false;  // DYNAMO_NO_P6C_DQ_SHARED_ROT=1
+    bool                                q4_rotated = false;        // Q4 draft head quantised from the rotated INT8 head
+    bool                                dq_moe_nax_ready = false;  // qw4_dq_moe_prefill_nax pipelines resolved
+    bool                                dq_has_i2_nax = false;     // dyn_dq_gemm_nax_i2 present (metal4.1 build)
+    std::atomic<uint64_t>               c_dq_moe_nax{0}, c_dq_moe_strict{0};
     std::unique_ptr<Qwen4Weights>       w;
     std::unique_ptr<Qwen4StateCodec>    codec;   // must outlive mgr (declared first => destroyed last)
     std::unique_ptr<KVCacheManager>     mgr;
@@ -435,7 +453,18 @@ struct Qwen4Engine::Impl {
         MetalBuffer fq_moe_dec_ws;      // P6b fast MoE decode workspace (plan + h_rot + split-K part_gu)
         MetalBuffer taps, df_ids;       // P6 DFlash2: AttnNext taps [RX, taps * D] + block ids [8] (drafter only)
         MetalBuffer df_t16_bval, df_t16_bid, df_t16_val, df_t16_id; // P6b DFlash2 GPU top-16 scratch + outputs
+        // P6 Phase C DynamoQ: x~ rotation cache slots (FP32 / BF16 [RX, Kmax]), split-K partial ring, DqKernels::linear
+        // workspace (no-shared-rot / A8 routes), routed-MoE plan + h~ [128, I], rotated Q4-head rows [16, D] BF16.
+        MetalBuffer dq_xf[2], dq_xb[2], dq_part[2], dq_lin_ws, dq_moe_plan, dq_moe_ht, dq_head_x;
     } sc;
+    struct DqRot {
+        bool     valid = false;
+        uint64_t x_addr = 0;
+        uint32_t group = 0, mode = 0;
+        uint64_t seed = 0;
+        uint32_t rot = 0, k = 0, rows = 0, tier = 0;  // tier: 0 FP32 (STRICT), 1 BF16 (NAX)
+    } dq_rot[2];
+    uint32_t dq_rot_next = 0;
     // P6 FITQ rotation cache: the rotated activation currently held in sc.fq_ws (one rotation per distinct
     // (input, shared sign record, rot_in, K, rows, kernel tier) inside a projection group; reset per group).
     struct FqRot {
@@ -672,6 +701,15 @@ struct Qwen4Engine::Impl {
             b->fitq_u8direct = o.u8direct;
             b->a8_prefill = o.a8_prefill;
         }
+        b->dynamoq = dynamoq;
+        if (dynamoq) {
+            const DqOpts& o = dq.opts();
+            b->dq_no_nax = !(o.nax && nax_ready && !no_nax && dq_moe_nax_ready);
+            b->dq_no_i2_nax = !o.i2_nax || !dq_has_i2_nax;
+            b->dq_no_fused_wht = !o.fused_wht;
+            b->dq_no_shared_rot = no_dq_shared_rot;
+            b->dq_a8_prefill = o.a8_prefill;
+        }
         b->mtp_sidecar = w->mtp_from_sidecar && mtp_active;
         b->sidecar_fp = w->sidecar_fp;
         b->p6_spec = p6_has_dflash2();
@@ -720,6 +758,17 @@ struct Qwen4Engine::Impl {
     bool ple_dequant_rows(const uint32_t* row_ids, uint32_t r0, uint32_t r1, uint16_t* out) const noexcept {
         const PleWeights& P = w->ple;
         const uint32_t hd = P.head_dim, nh = mc.ple.num_heads, Pd = mc.ple.embed_dim;
+        if (w->dynamoq) {
+            // P6 Phase C Row_Int4: unwired host-pointer table, bf16(rA(float(q) * f16(s[row]))) per element.
+            for (uint32_t r = r0; r < r1; ++r) {
+                for (uint32_t h = 0; h < nh; ++h) {
+                    const uint32_t row = row_ids[size_t(r) * QW4_PLE_HEADS + h];
+                    if (row >= P.table_rows) return false;
+                    w->dq_ple_row_bf16(row, out + size_t(r) * Pd + size_t(h) * hd);
+                }
+            }
+            return true;
+        }
         if (w->fitq) {
             // P6 FITQ int8row: 128-shard host-pointer table, bf16(rA((u8 - 128) * f16(scale[row]))) per element.
             for (uint32_t r = r0; r < r1; ++r) {
@@ -951,6 +1000,9 @@ struct Qwen4Engine::Impl {
         if (nax_ready && !no_nax) {
             uint64_t ws = nax_moe_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter);
             if (fitq) ws = std::max(ws, fitq_moe_workspace_bytes(RX, mc.top_k, D, mc.moe_inter, mc.num_experts));
+            if (dynamoq && dq_moe_nax_ready) {
+                ws = std::max(ws, dq_moe_nax_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter));
+            }
             if (mc.num_gdn() > 0) ws = std::max(ws, nax_gdn_workspace_bytes(RX, mc.lin_v_heads, mc.lin_k_heads));
             Q4_TRY(alloc_rt(ws, &sc.nax_ws));
         }
@@ -963,6 +1015,34 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_rt(fitq_moe_decode_ws_bytes(std::max<uint32_t>(kMaxTokensPerStep, kMaxDecodeBatch),
                                                      mc.top_k, mc.moe_inter, 4),
                             &sc.fq_moe_dec_ws));
+        }
+        if (dynamoq) {
+            // Rotation slots sized for the widest DynamoQ K; split-K partial slots for the widest fixed split (the
+            // split never depends on the row count, so 8 rows bound every chunk).
+            dq_kmax = 0;
+            dq_nmax = 0;
+            dq_part_bytes = 256;
+            dq_lin_ws_bytes = 0;
+            const bool lin_ws = nax_ready && !no_nax && dq.opts().nax && (no_dq_shared_rot || dq.opts().a8_prefill);
+            w->for_each_dq_lin([&](const DqLin& q) {
+                dq_kmax = std::max(dq_kmax, q.w.k);
+                dq_nmax = std::max(dq_nmax, q.w.n);
+                const uint64_t sk = dq_gemv_split_k(q.w.n, q.w.k, q.w.bits);
+                if (sk > 1u) dq_part_bytes = std::max<uint64_t>(dq_part_bytes, sk * kMaxTokensPerStep * q.w.n * 4u);
+                if (lin_ws) {
+                    dq_lin_ws_bytes = std::max(dq_lin_ws_bytes, DqKernels::workspace_bytes(RX, q.w.k, q.w.n, q.w.bits));
+                }
+            });
+            dq_kmax = std::max<uint32_t>(dq_kmax, D);
+            for (uint32_t i = 0; i < 2; ++i) {
+                Q4_TRY(alloc_rt(r * dq_kmax * 4u, &sc.dq_xf[i]));
+                Q4_TRY(alloc_rt(r * dq_kmax * 2u, &sc.dq_xb[i]));
+                Q4_TRY(alloc_rt(dq_part_bytes, &sc.dq_part[i]));
+            }
+            if (dq_lin_ws_bytes != 0) Q4_TRY(alloc_rt(dq_lin_ws_bytes, &sc.dq_lin_ws));
+            Q4_TRY(alloc_rt(QW4_DQ_PLAN_BYTES, &sc.dq_moe_plan));
+            Q4_TRY(alloc_rt(uint64_t(QW4_DQ_MOE_MAX_PAIRS) * Iff * 4u, &sc.dq_moe_ht));
+            Q4_TRY(alloc_rt(uint64_t(kMaxDecodeBatch) * D * 2u, &sc.dq_head_x));
         }
         if (df != nullptr) {
             // P6 AttnNext taps [RX, num_taps * D] BF16 (tap-major within a row) + the drafter block ids.
@@ -1011,8 +1091,15 @@ struct Qwen4Engine::Impl {
         const bool fitq_q4_head = w->fitq && w->fq_lm_head.valid() && w->fq_lm_head.w.code == FitqCode::Plain8 &&
                                   w->fq_lm_head.w.rot_out == 1u && a16(w->fq_lm_head.w.streams);
         const bool bf16_q4_head = !w->fitq && w->lm_head.valid() && a16(w->lm_head);
+        // P6 Phase C: the WHT-INT8 lm_head is re-quantised to Q4-g64 (~270 MB on the 35B) IN ITS ROTATED BASIS; every
+        // Q4 consumer (MTP picks, DFlash2 block logits) rotates its input with σ_lm first. Target logits stay exact.
+        const bool dq_q4_head = w->dynamoq && w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u &&
+                                w->dq_lm_head.rot == 128u && (D % 128u) == 0 && a16(w->dq_lm_head.w.q) &&
+                                sc.dq_head_x.valid();
         const bool want_q4 = ((mtp_active && !w->fitq && !no_m5_mtp_q4_head) || (df != nullptr && !no_p6b_df_opt)) &&
-                             k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 && (fitq_q4_head || bf16_q4_head);
+                             k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 &&
+                             (fitq_q4_head || bf16_q4_head || dq_q4_head);
+        q4_rotated = false;
         if (!can_screen && !want_q4) return Status::Ok();
         if (can_screen) {
             const uint64_t hr = no_m5_batch_screen ? 1u : kMaxDecodeBatch;
@@ -1048,6 +1135,12 @@ struct Qwen4Engine::Impl {
                 qp.q4 = sc.head_q4.view(); qp.scales = sc.head_q4_scale.view();
                 qp.vocab = V; qp.d = D; qp.unit = w->fq_lm_head.w.unit;
                 Q4_TRY(k.head_quantize_q4_g64_plain8(*stream, qp));
+            } else if (dq_q4_head) {
+                const DqLin& h = w->dq_lm_head;
+                DqHeadQ4QuantArgs qd{};
+                qd.q = h.w.q; qd.s = h.w.scales; qd.q4 = sc.head_q4.view(); qd.scales = sc.head_q4_scale.view();
+                qd.vocab = V; qd.d = D; qd.group_size = h.w.group_size; qd.scale_bf16 = h.w.scale_bf16;
+                Q4_TRY(k.dq_head_quantize_q4_g64(*stream, qd));
             } else {
                 HeadQ4QuantArgs qa{};
                 qa.w = w->lm_head; qa.q4 = sc.head_q4.view(); qa.scales = sc.head_q4_scale.view(); qa.vocab = V; qa.d = D;
@@ -1057,6 +1150,7 @@ struct Qwen4Engine::Impl {
         Q4_TRY(commit_wait());
         screen_ok = can_screen;
         q4_draft_ok = want_q4;
+        q4_rotated = want_q4 && dq_q4_head;
         return Status::Ok();
     }
 
@@ -1220,7 +1314,12 @@ struct Qwen4Engine::Impl {
         return a256(MX * KX * 4) + a256(MX * KX * 2) + a256(MX * 4) + a256(MX * KX) +
                2u * a256(MX * (KX / 256 + 1) * 4) + a256(part_cap) + 256u;
     }
-    void fq_reset() noexcept { fq_rot.valid = false; }
+    // Ends a projection group: the FITQ and DynamoQ rotation caches are invalidated together (every caller that
+    // rewrites an activation buffer in place resets before the next group reads it).
+    void fq_reset() noexcept {
+        fq_rot.valid = false;
+        for (DqRot& r : dq_rot) r.valid = false;
+    }
 
     // y[rows, n] = W x for a FITQ projection. `strict` forces the STRICT rows-exact GEMV (<= 8-row chunks; bitwise
     // equal to 1-row decode); otherwise the FAST NAX tier (A8 under DYNAMO_P6_A8_PREFILL for >= 64 rows).
@@ -1316,6 +1415,114 @@ struct Qwen4Engine::Impl {
         if (q.valid()) return fq_linear(true, x, q, y, rows, hc_fuse, out_f32);
         return gemv(x, wt, y, rows, n, kk, hc_fuse, out_f32);
     }
+    // Projection dispatch with a DynamoQ view: DynamoQ when the bundle quantised this projection, else FITQ / BF16.
+    Status lin(const Fwd& f, const BufferView& x, const FitqLin& q, const DqLin& d, const BufferView& wt,
+               const BufferView& y, uint32_t rows, uint32_t n, uint32_t kk, bool hc_fuse = false) {
+        if (d.valid()) return dq_linear(!f.nax, x, d, y, rows, hc_fuse);
+        return lin(f, x, q, wt, y, rows, n, kk, hc_fuse);
+    }
+
+    // ---- P6 Phase C DynamoQ projections (spec §3.4-§3.5) -----------------------------------------------------
+    // Rotation cache: two slots of x~ = H_rot(σ ⊙ x) (tier 0: FP32 for the STRICT GEMV / routed MoE, tier 1: BF16
+    // for the NAX GEMM), keyed on (input address, act group, σ, rot, K, rows, tier). One rotation feeds every
+    // projection of an act group (GDN qkv + z, shared + routed gate/up); fq_reset() ends a group.
+    uint32_t dq_kmax = 0, dq_nmax = 0;
+    uint64_t dq_part_bytes = 0, dq_lin_ws_bytes = 0;
+    uint32_t dq_part_next = 0;
+    BufferView dq_xt_view(uint32_t slot, uint32_t tier, uint32_t rows, uint32_t kk) const {
+        return tier == 0 ? sc.dq_xf[slot].view(0, uint64_t(rows) * kk * 4u) : sc.dq_xb[slot].view(0, uint64_t(rows) * kk * 2u);
+    }
+    Status dq_rotate(const BufferView& x, const DqLin& d, uint32_t rows, uint32_t tier, BufferView* xt) {
+        const uint32_t K = d.w.k;
+        if (K > dq_kmax || rows > RX) return Status::Err(ErrorCode::InvalidArgument, "qwen4 dynamoq: rotation workspace");
+        for (uint32_t i = 0; i < 2; ++i) {
+            const DqRot& r = dq_rot[i];
+            if (r.valid && r.x_addr == x.gpu_addr && r.group == d.act_group_id && r.mode == d.sign_mode &&
+                r.seed == d.sign_seed && r.rot == d.rot && r.k == K && r.rows == rows && r.tier == tier) {
+                *xt = dq_xt_view(i, tier, rows, K);
+                return Status::Ok();
+            }
+        }
+        uint32_t i = !dq_rot[0].valid ? 0u : (!dq_rot[1].valid ? 1u : dq_rot_next);
+        if (dq_rot[i].valid) barrier();  // a projection of the evicted group may still read this slot
+        DqWhtArgs a{};
+        a.x = x; a.xt = dq_xt_view(i, tier, rows, K); a.signs = d.signs(); a.rows = rows; a.cols = K; a.block = d.rot;
+        a.x_stride = K; a.out_stride = K; a.x_f32 = false; a.out_bf16 = tier == 1;
+        Q4_TRY(dq.wht_rows(*stream, a));
+        barrier();
+        dq_rot[i] = DqRot{true, x.gpu_addr, d.act_group_id, d.sign_mode, d.sign_seed, d.rot, K, rows, tier};
+        dq_rot_next = i ^ 1u;
+        *xt = a.xt;
+        return Status::Ok();
+    }
+    // NAX GEMM available for this weight (INT2 needs the metal4.1 kernel and DYNAMO_NO_P6C_DQ_I2_NAX unset).
+    bool dq_nax_ok(const DqLin& d) {
+        if (!nax_ready || no_nax || !dq.opts().nax || !dq.has_kernel(dq_nax_kernel(d.w.bits))) return false;
+        return d.w.bits != 2u || dq.opts().i2_nax;
+    }
+    // y[rows, n] = W'' H_rot(σ ⊙ x). `strict`: STRICT rotate (FP32) + rows-exact GEMV in <= 8-row chunks (bitwise
+    // equal to 1-row decode at any row count); else (prompt passes >= kDqNaxMinRows) the FAST NAX GEMM on the shared
+    // BF16 x~ (Stage C-1 shared_rot) or, with DYNAMO_NO_P6C_DQ_SHARED_ROT / DYNAMO_P6_A8_PREFILL, DqKernels::linear's
+    // own per-call route (fused WHT / prerot / A8). hc_fuse: HcWrite of y into sc.X afterwards.
+    Status dq_linear(bool strict, const BufferView& x, const DqLin& d, const BufferView& y, uint32_t rows,
+                     bool hc_fuse = false, bool out_f32 = false) {
+        const uint32_t K = d.w.k, N = d.w.n;
+        const uint32_t esz = out_f32 ? 4u : 2u;
+        const bool nax = !strict && rows >= kDqNaxMinRows && dq_nax_ok(d);
+        if (nax && (no_dq_shared_rot || dq.opts().a8_prefill) && sc.dq_lin_ws.valid()) {
+            DqLinearArgs a{};
+            a.w = d.w; a.x = x; a.signs = d.signs(); a.rot = d.rot; a.y = y; a.workspace = sc.dq_lin_ws.view();
+            a.rows = rows; a.x_stride = K; a.y_stride = N; a.out_f32 = out_f32;
+            Q4_TRY(dq.linear(*stream, a));
+        } else if (nax) {
+            BufferView xt;
+            Q4_TRY(dq_rotate(x, d, rows, 1, &xt));
+            DqGemmNaxArgs g{};
+            g.w = d.w; g.x = xt; g.y = y; g.rows = rows; g.x_stride = K; g.y_stride = N; g.amode = DqAMode::Bf16;
+            g.out_f32 = out_f32;
+            Q4_TRY(dq.gemm_nax(*stream, g));
+        } else {
+            BufferView xt;
+            Q4_TRY(dq_rotate(x, d, rows, 0, &xt));
+            for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
+                const uint32_t Rr = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
+                DqGemvArgs g{};
+                g.w = d.w;
+                g.xt = xt.slice(uint64_t(t0) * K * 4u, uint64_t(Rr) * K * 4u);
+                g.y = y.slice(uint64_t(t0) * N * esz, uint64_t(Rr) * N * esz);
+                // Two-slot split-K partial ring (advanced only by split gemvs, the ones with an internal barrier): a
+                // split gemv's reduce may overlap the NEXT split gemv's partials, never the one after (that one
+                // follows the next split gemv's own barrier).
+                g.part = sc.dq_part[dq_part_next].view();
+                if (dq_gemv_split_k(N, K, d.w.bits) > 1u) dq_part_next ^= 1u;
+                g.rows = Rr; g.x_stride = K; g.y_stride = N; g.split_k = 0; g.out_f32 = out_f32;
+                Q4_TRY(dq.gemv(*stream, g));
+            }
+        }
+        if (hc_fuse) {
+            barrier();
+            HcWriteArgs hw{};
+            hw.x = sc.X.view(); hw.y = y; hw.inj = sc.inj.view(); hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
+            hw.y_stride = N;
+            Q4_TRY(k.hc_write(*stream, hw));
+        }
+        return Status::Ok();
+    }
+    // BF16 x~ = H_128(σ_lm ⊙ x) of `rows` rows for the rotated Q4-g64 draft head (DynamoQ INT8 lm_head basis).
+    Status dq_head_rotate(const BufferView& x, uint32_t rows, BufferView* out) {
+        if (rows > kMaxDecodeBatch || !sc.dq_head_x.valid()) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 dynamoq: Q4 head rotation rows");
+        }
+        const DqLin& h = w->dq_lm_head;
+        DqWhtArgs a{};
+        a.x = x; a.xt = sc.dq_head_x.view(0, uint64_t(rows) * D * 2u); a.signs = h.signs(); a.rows = rows; a.cols = D;
+        a.block = h.rot; a.x_stride = D; a.out_stride = D; a.x_f32 = false; a.out_bf16 = true;
+        Q4_TRY(dq.wht_rows(*stream, a));
+        barrier();
+        *out = a.xt;
+        return Status::Ok();
+    }
+    bool dq_q4_draft() const noexcept { return dynamoq && q4_rotated && use_q4() && rt_screen.load(std::memory_order_relaxed); }
 
     // Token embedding into `hc` copies per row (FP8: BF16 table; FITQ: int8row gather, exact (u8 - 128) * scale).
     Status embed_rows(const BufferView& ids, const BufferView& x, uint32_t rows, uint32_t hc) {
@@ -1332,6 +1539,13 @@ struct Qwen4Engine::Impl {
 
     // F32 lm_head logits of `rows` rows of x (BF16 [rows, D]) -> out [rows, V] (rows-exact on both tiers).
     Status head_logits(const BufferView& x, const BufferView& out, uint32_t rows) {
+        if (w->dq_lm_head.valid()) {
+            // Exact WHT-INT8 head: STRICT rotate + rows-exact GEMV (any row count, both tiers).
+            fq_reset();
+            const Status s = dq_linear(true, x, w->dq_lm_head, out, rows, false, /*out_f32=*/true);
+            fq_reset();
+            return s;
+        }
         if (w->fq_lm_head.valid()) {
             fq_reset();
             const Status s = fq_linear(true, x, w->fq_lm_head, out, rows, false, /*out_f32=*/true);
@@ -1457,6 +1671,104 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // DynamoQ routed MoE (spec §3.2, §3.4): router / shared gate scalar on the IEEE BF16 GEMV (hard floor) -> route
+    // -> shared expert (DynamoQ, its gate/up sharing the routed σ_gu rotation of x) -> routed experts:
+    //   * rows-exact qw4_dq_moe (plan | gate_up + SwiGLU + fused WHT-128 | down) in blocks of <= 128 / top_k rows
+    //     (decode R <= 8, verify, batched decode B <= 16, and any prompt pass the NAX path does not take);
+    //   * prompt passes >= kNaxMinRows with every expert INT8/INT4 (G = 128): the FAST grouped NAX prefill
+    //     (qw4_dq_moe_prefill_nax; any INT2 expert routes the layer through the STRICT path);
+    // then Qwen4 moe_combine (ascending expert id + shared + HcWrite) — identical combine semantics to FP8 / FITQ.
+    bool dq_moe_nax_ok(const DqMoeWeights& X, uint32_t rows) const noexcept {
+        if (!dq_moe_nax_ready || !nax_ready || no_nax || !dq.opts().nax || !sc.nax_ws.valid()) return false;
+        if (rows < kDqNaxMinRows || rows > RX || mc.num_experts > 1024u || mc.top_k > 16u) return false;
+        if ((X.bits_mask & kDqBucketMaskI2) != 0u || !X.uniform_group128) return false;  // INT2 => STRICT
+        if ((D % 128u) != 0u || (mc.moe_inter % 128u) != 0u || X.gate.empty()) return false;
+        return sc.nax_ws.size >= dq_moe_nax_workspace_bytes(rows, mc.top_k, mc.num_experts, D, mc.moe_inter);
+    }
+    // FAST grouped NAX prefill: σ_gu BF16 x~ (tier 1, shared with the shared expert's NAX gate/up under shared_rot)
+    // -> qw4_dq_moe_prefill_nax -> moe_combine_inv (shared expert + HcWrite).
+    Status encode_moe_dq_nax(const Fwd& f, const LayerWeights& L) {
+        (void)f;
+        const DqMoeWeights& X = L.moe.dq_experts;
+        const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Iff = mc.moe_inter;
+        BufferView xt;
+        Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 1, &xt));
+        DqMoeNaxArgs a{};
+        a.refs = X.refs; a.ids = sc.m_ids.view(); a.weights = sc.m_w.view(); a.xt = xt;
+        a.sign_bits = X.refs; a.workspace = sc.nax_ws.view();
+        a.tokens = rows; a.top_k = K; a.d_model = D; a.d_ff = Iff; a.x_stride = D; a.n_experts = E;
+        a.sign_mode = X.sign_mode_dn; a.seed = X.sign_seed_dn; a.bucket_mask = X.bits_mask & 3u;
+        BufferView y_sorted, inv;
+        Q4_TRY(k.dq_moe_nax(*stream, a, &y_sorted, &inv));
+        c_dq_moe_nax.fetch_add(1, std::memory_order_relaxed);
+        barrier();
+        NaxMoeCombineInvArgs ca{};
+        ca.y_sorted = y_sorted; ca.inv = inv; ca.ids = sc.m_ids.view();
+        ca.shared = sc.m_sho.view(); ca.shared_gate = sc.m_shgate.view(); ca.out = sc.y.view();
+        ca.hc_x = sc.X.view(); ca.hc_inj = sc.inj.view();
+        ca.tokens = rows; ca.top_k = K; ca.d_model = D; ca.has_shared = true; ca.hc_fuse = true; ca.hc_count = HC;
+        Q4_TRY(nax.moe_combine_inv(*stream, ca));
+        barrier();
+        return Status::Ok();
+    }
+
+    Status encode_moe_dq(const Fwd& f, const LayerWeights& L, uint32_t l) {
+        const MoeWeights& Mw = L.moe;
+        const DqMoeWeights& X = Mw.dq_experts;
+        const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Is = mc.shared_inter, Iff = mc.moe_inter;
+        fq_reset();
+        Q4_TRY(gemv(sc.x_in.view(), Mw.router, sc.m_logits.view(), rows, E, D));
+        Q4_TRY(gemv(sc.x_in.view(), Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
+        Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
+        Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
+        barrier();
+        MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
+        Q4_TRY(k.moe_route(*stream, ra));
+        SwigluArgs sw{sc.m_shg.view(), sc.m_shu.view(), sc.m_shh.view(), rows, Is, 0, 0, 0};
+        Q4_TRY(k.swiglu(*stream, sw));
+        barrier();
+        Q4_TRY(lin(f, sc.m_shh.view(), Mw.fq_sh_down, Mw.dq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
+        barrier();
+        if (f.nax && dq_moe_nax_ok(X, rows)) {
+            Q4_TRY(encode_moe_dq_nax(f, L));
+        } else {
+            BufferView xt;
+            Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 0, &xt));  // σ_gu (act group moe_in), FP32
+            const uint32_t blk = std::max<uint32_t>(1u, std::min<uint32_t>(kMaxDecodeBatch, kDqMoeMaxPairs / K));
+            for (uint32_t t0 = 0; t0 < rows; t0 += blk) {
+                const uint32_t n = std::min<uint32_t>(blk, rows - t0);
+                DqMoeArgs a{};
+                a.refs = X.refs;
+                a.ids = sc.m_ids.view(uint64_t(t0) * K * 4u, uint64_t(n) * K * 4u);
+                a.weights = sc.m_w.view(uint64_t(t0) * K * 2u, uint64_t(n) * K * 2u);
+                a.xt = xt.slice(uint64_t(t0) * D * 4u, uint64_t(n) * D * 4u);
+                a.plan = sc.dq_moe_plan.view();
+                a.ht = sc.dq_moe_ht.view();
+                a.ye = sc.m_ye.view(0, uint64_t(n) * K * D * 2u);
+                a.sign_bits = sc.dq_moe_plan.view();  // unused (sign_mode 0 | 2)
+                a.rows = n; a.top_k = K; a.d_model = D; a.d_ff = Iff; a.x_stride = D; a.n_experts = E;
+                a.sign_mode = X.sign_mode_dn; a.seed = X.sign_seed_dn; a.bucket_mask = X.bits_mask;
+                Q4_TRY(k.dq_moe(*stream, a));
+                c_dq_moe_strict.fetch_add(1, std::memory_order_relaxed);
+                barrier();
+                MoeCombineArgs c{};
+                c.y_experts = a.ye; c.ids = a.ids; c.shared = sc.m_sho.view(uint64_t(t0) * D * 2u);
+                c.shared_gate = sc.m_shgate.view(uint64_t(t0) * 2u); c.out = sc.y.view(uint64_t(t0) * D * 2u, uint64_t(n) * D * 2u);
+                c.hc_x = sc.X.view(uint64_t(t0) * W * 2u); c.hc_inj = sc.inj.view(uint64_t(t0) * HC * 2u);
+                c.rows = n; c.top_k = K; c.d_model = D; c.has_shared = true; c.hc_fuse = true; c.hc_count = HC;
+                Q4_TRY(k.moe_combine(*stream, c));
+                barrier();
+            }
+        }
+        if (f.collect) {
+            barrier(StageBarrier::DispatchToBlit);
+            stream->copy_buffer(sc.m_ids.view(), sc.rt_dump.view(uint64_t(l) * R * K * 4u), uint64_t(rows) * K * 4u);
+            barrier(StageBarrier::BlitToDispatch);
+        }
+        fq_reset();
+        return Status::Ok();
+    }
+
     BufferView tape_view(const Qwen4SlotState& st, uint32_t sub) const {
         const uint64_t trb = gdn_tape_row_bytes(mc.lin_k_heads, mc.lin_v_heads);
         return st.gdn_tape.view(uint64_t(sub) * kGdnTapeRows * trb, uint64_t(kGdnTapeRows) * trb);
@@ -1525,8 +1837,8 @@ struct Qwen4Engine::Impl {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = f.rows;
         const GdnWeights& G = L.gdn;
         fq_reset();
-        Q4_TRY(lin(f, sc.x_in.view(), G.fq_qkv, G.qkv, sc.mixed.view(), rows, C, D));
-        Q4_TRY(lin(f, sc.x_in.view(), G.fq_z, G.z, sc.z.view(), rows, Hv * 128u, D));
+        Q4_TRY(lin(f, sc.x_in.view(), G.fq_qkv, G.dq_qkv, G.qkv, sc.mixed.view(), rows, C, D));
+        Q4_TRY(lin(f, sc.x_in.view(), G.fq_z, G.dq_z, G.z, sc.z.view(), rows, Hv * 128u, D));
         Q4_TRY(lin(f, sc.x_in.view(), G.fq_b, G.b, sc.gb.view(), rows, Hv, D));
         Q4_TRY(lin(f, sc.x_in.view(), G.fq_a, G.a, sc.ga.view(), rows, Hv, D));
         barrier();
@@ -1609,7 +1921,7 @@ struct Qwen4Engine::Impl {
         gn.heads = Hv; gn.dim = 128;
         Q4_TRY(k.rmsnorm_gated(*stream, gn));
         barrier();
-        return lin(f, sc.gnorm.view(), G.fq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true);
+        return lin(f, sc.gnorm.view(), G.fq_out, G.dq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true);
     }
 
     Status encode_attn(const Fwd& f, const LayerWeights& L) {
@@ -1618,7 +1930,7 @@ struct Qwen4Engine::Impl {
         const AttnWeights& A = L.attn;
         const uint32_t qk_w = (ih + 1u) * 128u;
         fq_reset();
-        Q4_TRY(lin(f, sc.x_in.view(), A.fq_q, A.q, sc.qg.view(), rows, 2u * Hq * hd, D));
+        Q4_TRY(lin(f, sc.x_in.view(), A.fq_q, A.dq_q, A.q, sc.qg.view(), rows, 2u * Hq * hd, D));
         Q4_TRY(lin(f, sc.x_in.view(), A.fq_k, A.k, sc.k.view(), rows, Hk * hd, D));
         Q4_TRY(lin(f, sc.x_in.view(), A.fq_v, A.v, sc.v.view(), rows, Hk * hd, D));
         Q4_TRY(lin(f, sc.x_in.view(), A.fq_idx_qk, A.idx_qk, sc.qk.view(), rows, qk_w, D));
@@ -1849,12 +2161,13 @@ struct Qwen4Engine::Impl {
             }
         }
         fq_reset();
-        return lin(f, sc.attn_out.view(), A.fq_o, A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true);
+        return lin(f, sc.attn_out.view(), A.fq_o, A.dq_o, A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true);
     }
 
     Status encode_moe(const Fwd& f, const LayerWeights& L, uint32_t l) {
         const MoeWeights& Mw = L.moe;
         if (Mw.fq_experts.present) return encode_moe_fitq(f, L, l);
+        if (Mw.dq_experts.present) return encode_moe_dq(f, L, l);
         if (f.nax) {
             // NAX grouped-expert MoE over the whole pass. Router logits stay on the IEEE GEMV (routing parity with
             // the rows-exact path); shared expert projections use the NAX GEMM.
@@ -2053,8 +2366,8 @@ struct Qwen4Engine::Impl {
         const PleWeights& P = w->ple;
         ple_ngram_row_ids_cpu(ids, rows, ctx, mc.eos_id, P.consts, row_ids);
         bool ok = true;
-        if (no_m5_ple_opt && w->fitq) {
-            ok = ple_dequant_rows(row_ids, 0, rows, out);  // FITQ int8row: one exact decode path (no FP8 LUT)
+        if (no_m5_ple_opt && (w->fitq || w->dynamoq)) {
+            ok = ple_dequant_rows(row_ids, 0, rows, out);  // FITQ int8row / DynamoQ Row_Int4: one exact decode path
         } else if (no_m5_ple_opt) {
             const uint32_t hd = P.head_dim, nh = mc.ple.num_heads, Pd = mc.ple.embed_dim;
             for (uint32_t r = 0; r < rows && ok; ++r) {
@@ -2871,6 +3184,8 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(fq.rot_in_prefill(*stream, r));
                 barrier();
                 hx = ws.x_bf16.slice(0, uint64_t(kk) * D * 2u);
+            } else if (q4_rotated) {
+                Q4_TRY(dq_head_rotate(h_draft, kk, &hx));  // DynamoQ: rotated Q4 head (σ_lm, WHT-128)
             }
             HeadQ4GemvArgs ga{};
             ga.x = hx; ga.q4 = sc.head_q4.view(); ga.scales = sc.head_q4_scale.view(); ga.logits = sc.logits.view();
@@ -2978,7 +3293,9 @@ struct Qwen4Engine::Impl {
     Status mtp_pick(uint32_t j, bool screen, const BufferView& logits) {
         if (screen && use_q4()) {
             HeadQ4ArgmaxArgs qa{};
-            qa.x = sc.mh.view(0, uint64_t(D) * 2u); qa.q4 = sc.head_q4.view(); qa.scales = sc.head_q4_scale.view();
+            qa.x = sc.mh.view(0, uint64_t(D) * 2u);
+            if (q4_rotated) Q4_TRY(dq_head_rotate(qa.x, 1, &qa.x));  // DynamoQ: Q4 head lives in the σ_lm basis
+            qa.q4 = sc.head_q4.view(); qa.scales = sc.head_q4_scale.view();
             qa.blk_val = sc.hq4_blk_val.view(); qa.blk_id = sc.hq4_blk_id.view();
             qa.out_id = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u); qa.out_val = sc.am_vals.view(uint64_t(j) * 4u, 4u);
             qa.vocab = V; qa.d = D;
@@ -3022,7 +3339,8 @@ struct Qwen4Engine::Impl {
         if (st->cached_mtp_valid && !use_cached) c_cache_miss.fetch_add(1, std::memory_order_relaxed);
         st->cached_mtp_valid = false; // consumed (or stale) either way
         // HeadScreen draft picks: greedy, screen kernels available, and no full draft logits requested.
-        const bool screen = greedy && !no_m4_fast_mtp && screen_allowed();
+        // DynamoQ (no FP8 HeadScreen operand): greedy picks run the rotated Q4-g64 draft head instead.
+        const bool screen = greedy && !no_m4_fast_mtp && (screen_allowed() || dq_q4_draft());
         Q4_TRY(ensure_cap(*kv, S + Rv, S - 1u));
         refresh_kv_views(*kv);
 
@@ -3966,6 +4284,17 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(I.k.init(*I.dev));
     I.nax_ready = !I.no_nax && I.nax.init(*I.dev).ok();
     if (is_fitq) Q4_TRY(I.fq.init(*I.dev));  // parses DYNAMO_NO_P6B_FITQ_NAX / _U8DIRECT / DYNAMO_P6_A8_PREFILL
+    // P6 Phase C: DynamoQ bundles (weight_tier 2). DqKernels::init parses DYNAMO_NO_P6C_DQ_{NAX,FUSED_WHT,I2_NAX} /
+    // DYNAMO_P6_A8_PREFILL; this lane owns DYNAMO_NO_P6C_DQ_SHARED_ROT. Initialised BEFORE the weights load.
+    I.dynamoq = !is_fitq && info.weight_tier == static_cast<uint8_t>(WeightTier::DynamoQ);
+    if (I.dynamoq) {
+        Q4_TRY(I.dq.init(*I.dev));
+        I.no_dq_shared_rot = env_flag(kEnvNoDqSharedRot);
+        I.dq_has_i2_nax = I.dq.has_kernel(DqKernel::NaxI2);
+        // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
+        // into build_fp via dq_no_nax).
+        I.dq_moe_nax_ready = I.nax_ready && I.dq.opts().nax && I.k.init_dq_nax(*I.dev).ok();
+    }
 
     WeightLoadOptions wo{};
     wo.wire_weights_on_start = I.cfg.wire_weights_on_start;
@@ -3974,6 +4303,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     wo.verify_fitq_payload = I.cfg.verify_fitq_payload;
     if (is_fitq && I.mtp_active) wo.mtp_sidecar_path = I.cfg.mtp_sidecar_path;
     Q4_TRY(Qwen4Weights::load(*I.dev, I.cfg.model_path, mc, wo, &I.w));
+    if (I.w->dynamoq != I.dynamoq) {
+        return Status::Err(ErrorCode::FormatError, "qwen4: DynamoQ weight tier disagrees with the loaded weights");
+    }
     if (I.mtp_active && !I.w->mtp.present) {
         I.mtp_active = false;
         I.p6_mode = I.p6_mode == SpecMode::SuffixMtp && I.p6_suffix_on ? SpecMode::SuffixOnly : SpecMode::Off;
@@ -3981,7 +4313,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // P6 DFlash2 drafter (standalone; paired with this target's config.json).
     Q4_TRY(I.p6_load_drafter());
     I.cfg.spec.mode = I.p6_mode;
-    if (mc.ple.present && !is_fitq) {
+    if (mc.ple.present && !is_fitq && !I.dynamoq) {
         // M5 PLE LUT: bf16(e4m3(b) * scale), bit-identical to the per-element FP32 multiply + RNE it replaces.
         for (uint32_t b = 0; b < 256; ++b) I.ple_bf16_lut[b] = f32_to_bf16_rne(I.e4m3_lut[b] * I.w->ple.scale);
     }
@@ -4173,7 +4505,7 @@ ServerInfo Qwen4Engine::server_info() const {
                                                  : I.cfg.served_model_name;
     s.model_root = I.cfg.model_path;
     s.system_fingerprint = "fp_" + format::hex_encode(I.build_fp.data(), 6);
-    s.weight_tier = I.fitq ? "fitq" : "bf16+fp8_block128";
+    s.weight_tier = I.fitq ? "fitq" : (I.dynamoq ? "dynamoq" : "bf16+fp8_block128");
     // Resolved (configured) speculative mode, like Inkling's server_info; the runtime A/B flag is reported through
     // metrics (spec_enabled). draft_tier names the model drafter of that mode (suffix drafts need no weights).
     const SpecMode m = I.p6_mode;
@@ -4484,6 +4816,33 @@ Status Qwen4Engine::debug_fitq_ple_row(uint64_t row, std::vector<uint16_t>* out)
     }
     out->assign(w.ple.head_dim, 0);
     w.fitq_ple_row_bf16(row, out->data());
+    return Status::Ok();
+}
+
+Qwen4Engine::DynamoQFacts Qwen4Engine::debug_dynamoq_facts() const noexcept {
+    const Impl& I = *impl_;
+    const Qwen4Weights& w = *I.w;
+    DynamoQFacts f;
+    f.dynamoq = w.dynamoq;
+    f.dq_tensors = w.dq_tensors;
+    f.dq_moe_layers = w.dq_moe_layers;
+    f.lm_head_bits = w.dq_lm_head.valid() ? w.dq_lm_head.w.bits : 0u;
+    f.q4_rotated_head = I.q4_rotated && I.q4_draft_ok;
+    f.ple_rows = w.dq_ple.rows;
+    f.mtp_present = w.mtp.present;
+    f.mtp_fp8_experts = w.mtp_fp8_experts;
+    f.moe_nax_calls = I.c_dq_moe_nax.load();
+    f.moe_strict_calls = I.c_dq_moe_strict.load();
+    return f;
+}
+
+Status Qwen4Engine::debug_dynamoq_ple_row(uint64_t row, std::vector<uint16_t>* out) const {
+    const Qwen4Weights& w = *impl_->w;
+    if (out == nullptr || !w.dynamoq || !w.dq_ple.valid() || row >= w.dq_ple.rows) {
+        return Status::Err(ErrorCode::InvalidArgument, "debug_dynamoq_ple_row: no DynamoQ PLE row");
+    }
+    out->assign(w.dq_ple.head_dim, 0);
+    w.dq_ple_row_bf16(row, out->data());
     return Status::Ok();
 }
 
