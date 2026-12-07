@@ -1146,17 +1146,18 @@ struct Qwen4Engine::Impl {
         }
         if (dynamoq) {
             // Rotation slots sized for the widest DynamoQ K; split-K partial slots for the widest fixed split (the
-            // split never depends on the row count, so 8 rows bound every chunk).
+            // split never depends on the row count, so max_gemv_rows() bounds every chunk: 16, or 8 when rolled back).
             dq_kmax = 0;
             dq_nmax = 0;
             dq_part_bytes = 256;
             dq_lin_ws_bytes = 0;
             const bool lin_ws = nax_ready && !no_nax && dq.opts().nax && (no_dq_shared_rot || dq.opts().a8_prefill);
+            const uint64_t gemv_rows_cap = dq.max_gemv_rows();
             w->for_each_dq_lin([&](const DqLin& q) {
                 dq_kmax = std::max(dq_kmax, q.w.k);
                 dq_nmax = std::max(dq_nmax, q.w.n);
                 const uint64_t sk = dq_gemv_split_k(q.w.n, q.w.k, q.w.bits);
-                if (sk > 1u) dq_part_bytes = std::max<uint64_t>(dq_part_bytes, sk * kMaxTokensPerStep * q.w.n * 4u);
+                if (sk > 1u) dq_part_bytes = std::max<uint64_t>(dq_part_bytes, sk * gemv_rows_cap * q.w.n * 4u);
                 if (lin_ws) {
                     dq_lin_ws_bytes = std::max(dq_lin_ws_bytes, DqKernels::workspace_bytes(RX, q.w.k, q.w.n, q.w.bits));
                 }
@@ -1676,8 +1677,9 @@ struct Qwen4Engine::Impl {
         } else {
             BufferView xt;
             Q4_TRY(dq_rotate(x, d, rows, 0, &xt));
-            for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
-                const uint32_t Rr = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
+            const uint32_t step = dq.max_gemv_rows();
+            for (uint32_t t0 = 0; t0 < rows; t0 += step) {
+                const uint32_t Rr = std::min<uint32_t>(step, rows - t0);
                 DqGemvArgs g{};
                 g.w = d.w;
                 g.xt = xt.slice(uint64_t(t0) * K * 4u, uint64_t(Rr) * K * 4u);
@@ -4810,6 +4812,7 @@ struct Qwen4Engine::Impl {
         j.mtp_logged = j.start > 0 ? j.start - 1u : 0u;
         // P6: the drafter ring is not part of the prefix snapshot -> a resumed prompt starts with a hole below start.
         if (df != nullptr) df->reset_slot(state_index(j.st), j.start);
+        if (nd16 != nullptr) nd16->reset_slot(state_index(j.st), j.start);
     }
 
     Status ensure_dumps() {
