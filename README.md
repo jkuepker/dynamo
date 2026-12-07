@@ -5,7 +5,7 @@
 Zero Python, zero MLX, and zero garbage collection in the serving hot path — compiled directly against Metal 4.0 (`MTL4CommandQueue`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `mpp::tensor_ops` NAX), unified memory bandwidth, and `F_NOCACHE` NVMe SSD I/O on **Apple M5 Max (18-Core CPU / 40-Core GPU NAX / 128 GB Unified Memory)**.
 
 <p align="center">
-  <img src="docs/assets/benchmarks.svg" alt="dynamo Benchmarks — Qwen4-35B-A3B-FP8 and Inkling-2-Mini on Apple M5 Max" width="100%" />
+  <img src="docs/assets/benchmarks.png" alt="dynamo Benchmarks — Qwen4-35B-A3B and Inkling-2-Mini on Apple M5 Max" width="100%" />
 </p>
 
 ---

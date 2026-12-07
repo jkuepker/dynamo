@@ -182,5 +182,5 @@ Golden fixtures live in `tools/eval/golden/inkling2/` and `tools/eval/golden/qwe
 - Record measured losers under "Reverted Losers (Do Not Retry)" in `STATE.md` with their numbers.
 - Keep `STATE.md` concise and current (focus, completed, verification, next steps); keep this file
   `< 24 KB`. Never commit model weights, `.metallib`/`.air`, logs, or secrets.
-- **Post-phase README benchmarks:** After every completed phase or milestone, update `docs/assets/benchmarks.svg` and the speed tables in `README.md` with the latest verified prefill and decode stats (clean modern dark slate theme, no external engine comparisons).
+- **Post-phase README benchmarks:** After every completed phase or milestone, update `docs/assets/benchmarks.png` (2x Retina PNG, not SVG, so it can be posted directly to X) and the speed tables in `README.md` with the latest verified prefill and decode stats (clean modern dark slate theme, no external engine comparisons).
 - `/opt/code/inkling-2-mini-dynamo` is **read-only reference** until M1 archival; never modify it.
