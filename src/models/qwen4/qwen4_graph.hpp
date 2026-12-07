@@ -103,6 +103,60 @@ inline bool logit_ranks_before(const float* l, int32_t a, int32_t b) noexcept {
 // -inf in place; returns the number kept (>= 1; if every logit is NaN, only id 0 is kept, at logit 0).
 uint32_t filter_sampling_logits(float* logits, uint32_t V, const SamplingParams& sp, SamplingFilterScratch* scratch);
 
+// Build fingerprint (roadmap §6.6, P6 spec §2.6 / §5.3 P4b): BLAKE3 over model identity + every knob that changes
+// resumed numerics. The M5 field block is hashed exactly as M5 did; every P6 salt is appended ONLY when its feature
+// is active, so an FP8 bundle with default flags and a non-DFlash2 spec mode keeps the M5 fingerprint byte-for-byte.
+struct BuildFpInputs {
+    // ---- M5 block (unchanged order) ----
+    uint32_t    format_version = 0;
+    uint32_t    weight_tier    = 0;
+    uint32_t    pass_rows      = 0;       // I.R
+    uint32_t    page_tokens    = 0;
+    uint32_t    bundle_flags   = 0;
+    uint32_t    layout         = 0;       // codec layout version
+    SpecMode    m5_mode        = SpecMode::Off; // M5 semantics: Mtp when MTP is active, else Off
+    bool        nax_ready      = false;
+    bool        m4_nax         = false;   // nax_ready && !DYNAMO_NO_M4_NAX_ALL
+    bool        m5_nax_qsa     = false;
+    Hash256     model_fp{};
+    std::string json_sha;
+    // ---- P6 (each salted only when active) ----
+    bool        fitq_container = false;   // "P6FC"
+    bool        fitq_nax       = false;   // "P6FN" (FITQ only; off under DYNAMO_NO_P6B_FITQ_NAX)
+    bool        fitq_u8direct  = false;   // "P6FU" (FITQ only; off under DYNAMO_NO_P6B_FITQ_U8DIRECT)
+    bool        a8_prefill     = false;   // "P6A8" (FITQ only; DYNAMO_P6_A8_PREFILL)
+    bool        mtp_sidecar    = false;   // "P6SM" + sidecar model_fp
+    Hash256     sidecar_fp{};
+    bool        p6_spec        = false;   // "P6SP" + effective P6 SpecMode (DFlash2-containing modes only)
+    SpecMode    p6_mode        = SpecMode::Off;
+    bool        df_warm        = true;    // "P6DN" when false (DYNAMO_NO_P6B_DF_WARM)
+    bool        tap_fuse       = true;    // "P6TU" when false (DYNAMO_NO_P6B_TAP_FUSE)
+    bool        drafter_id     = false;   // "P6DK" + drafter model_fp + tap layers + tap mode
+    Hash256     drafter_fp{};
+    uint32_t    tap_layers[8] = {};
+    uint32_t    num_taps       = 0;
+    uint32_t    tap_mode       = 0;       // 0 = AttnNext
+};
+Hash256 compute_build_fp(const BuildFpInputs& in);
+
+// P6 spec-mode resolution (§2.4.6 / §2.5): what a requested SpecMode becomes for a given bundle + drafter setup.
+struct SpecResolveInputs {
+    SpecMode requested         = SpecMode::Off;
+    bool     fitq_container    = false;
+    bool     mtp_available     = false;   // bundle (or a matching sidecar) carries a usable 1-layer MTP module
+    bool     drafter_available = false;   // a paired DFlash2 drafter is configured and not rolled back
+    bool     suffix_enabled    = true;    // !DYNAMO_NO_P6B_SUFFIX
+};
+struct SpecResolution {
+    SpecMode    effective = SpecMode::Off;
+    bool        warn      = false;        // one startup warning (e.g. --spec mtp on a FITQ bundle without sidecar)
+    std::string message;
+};
+SpecResolution resolve_spec_mode(const SpecResolveInputs& in);
+
+// CLI / server_info name of a speculative mode ("off", "suffix", "mtp", "dflash2", "suffix+dflash2", "suffix+mtp", ...).
+const char* qwen4_spec_mode_name(SpecMode m) noexcept;
+
 struct EngineMemoryReport {
     uint64_t slot_wired_bytes    = 0; // one Qwen4SlotState (wired part)
     uint64_t scratch_bytes       = 0;
@@ -186,6 +240,37 @@ public:
     void               debug_reset_m5_counters() noexcept;
     bool               q4_draft_available() const noexcept;
     void               debug_set_batch_screen_range(uint32_t lo, uint32_t hi);
+    // P6: build fingerprint, effective spec mode (after resolve_spec_mode + availability), FITQ container, the
+    // weight loader's FITQ facts (shared sign records, skipped records, unwired spans, FitqMmap unwired wrappers)
+    // and the P6 spec counters (suffix / DFlash2 proposals + acceptances, drafter tap ingests).
+    const Hash256&     debug_build_fp() const noexcept;
+    SpecMode           effective_spec_mode() const noexcept;
+    bool               fitq_container() const noexcept;
+    struct FitqFacts {
+        uint32_t sign_records = 0, skipped_records = 0, unwired_spans = 0, fitq_unwired_buffers = 0;
+        uint32_t ple_shards = 0;
+        uint64_t ple_rows_per_shard = 0;
+        bool     mtp_from_sidecar = false;
+    };
+    FitqFacts          debug_fitq_facts() const noexcept;
+    // Exact FITQ PLE row (host gather) for spot checks: BF16 [head_dim].
+    Status             debug_fitq_ple_row(uint64_t row, std::vector<uint16_t>* out) const;
+    struct P6Counters {
+        uint64_t suffix_steps = 0, suffix_drafted = 0, suffix_accepted = 0;
+        uint64_t dflash2_steps = 0, dflash2_drafted = 0, dflash2_accepted = 0;
+        uint64_t df_ingests = 0, df_ingest_rows = 0, plain_steps = 0;
+    };
+    P6Counters         debug_p6_counters() const noexcept;
+    // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
+    struct DrafterFacts {
+        bool        loaded = false;
+        bool        fitq_format = false;
+        std::string paired_target_config_sha256;
+        Hash256     model_fp{};
+        uint32_t    num_taps = 0, kv_len = 0, valid_pos_lo = 0;
+        Hash256     ring_hash{};
+    };
+    DrafterFacts       debug_drafter_facts(uint32_t slot) const;
 
     struct Impl;
 

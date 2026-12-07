@@ -63,7 +63,13 @@
 #include "models/qwen4/qwen4_state_codec.hpp"
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
 
+#include "models/qwen4/qwen4_weights.hpp"
+
 #include "format/bundle_mmap.hpp"
+#include "format/fitq_container.hpp"
+#include "format/hash.hpp"
+
+#include "qwen4_df_fixture.hpp"
 
 #include "dynamo/engine.hpp"
 #include "dynamo/kv_cache.hpp"
@@ -3405,6 +3411,901 @@ void test_m5_prefill(const fs::path& fx) {
                 loops_ok);
 }
 
+// =========================================================================================================
+// P6 Phase B (spec docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md §5.3): FITQ target forward,
+//   P2b batch_invariance_p6, P4a resume_grid_bitwise_p6, P4b build_fp_matrix, P5a residency_p6, MTP sidecar.
+// The tiny FITQ target is generated from the SAME seeded tiny checkpoint as tiny.dynamo: every linear plain8 with a
+// real rotation (rot_in 128 with shared per-activation sign records; experts gate_up rot_out 128 + down rot_in 256),
+// int8row embed + 4 PLE shards (UnwiredHostOnly), exact BF16 norms / HC / router, the dummy vision tower (Skip),
+// no MTP (recipe "omit", like the staged 35B asset). FITQ-vs-FITQ checks are bitwise; FITQ-vs-golden is a sanity
+// tolerance (8-bit weights).
+// =========================================================================================================
+const char* kFitqPy = R"PY(
+import json, sys
+from pathlib import Path
+import numpy as np
+from tools.eval import qwen4_tiny as qt
+from tools.common import fitq_format as ff
+
+out = Path(sys.argv[1])
+EOS, IM_END, V = 273, 275, 640
+cfg = qt.make_tiny_config(vocab_size=V, eos_token_id=EOS, qsa_budget=8, qsa_ratio=4, mtp=True)
+tc = cfg["text_config"]
+tc.update({"head_dim": 256, "indexer_head_dim": 128, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+           "partial_rotary_factor": 0.25})
+tc["rope_parameters"].update({"mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25})
+T = qt.make_tiny_tensors(cfg, seed=0)
+tc2 = dict(tc, im_end_token_id=IM_END, mtp_num_hidden_layers=0)
+rng = np.random.default_rng(77)
+
+def bf2f(u): return (np.asarray(u, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+def e4m3(b):
+    b = np.asarray(b, dtype=np.uint8).astype(np.int32)
+    s, e, m = (b >> 7) & 1, (b >> 3) & 15, b & 7
+    v = np.where(e == 0, (m / 8.0) * 2.0 ** -6, (1.0 + m / 8.0) * np.power(2.0, e - 7))
+    return np.where(s == 1, -v, v).astype(np.float32)
+def f32(name):
+    t = T[name]
+    if t.dtype == "BF16": return bf2f(t.data).reshape(t.shape)
+    raise ValueError(name)
+def had(n):
+    H = np.array([[1.0]])
+    while H.shape[0] < n: H = np.block([[H, H], [H, -H]])
+    return H / np.sqrt(n)
+def right_rot(W, b):  # W @ blockdiag(H_b)
+    N, K = W.shape
+    return (W.reshape(N, K // b, b) @ had(b)).reshape(N, K)
+def left_rot(W, b):   # blockdiag(H_b) @ W
+    return right_rot(W.T.copy(), b).T.copy()
+def sign_bits(n):
+    s = rng.integers(0, 2, size=n).astype(np.uint8)
+    by = np.packbits(s, bitorder="little")
+    by = np.concatenate([by, np.zeros((-len(by)) % 4, np.uint8)])
+    return (1.0 - 2.0 * s).astype(np.float64), by.tobytes()
+def q_rows(Wt):  # per-row symmetric 8-bit around 128, fp16 scale
+    amax = np.abs(Wt).max(axis=1)
+    s16 = np.maximum(amax / 127.0, 1e-8).astype(np.float16)
+    s16[s16 == 0] = np.float16(1e-7)
+    sf = s16.astype(np.float64)
+    q = np.clip(np.rint(Wt / sf[:, None]), -127, 127).astype(np.int32) + 128
+    return q.astype(np.uint8), s16
+
+R = {}
+def exact(name, layer=-1):
+    t = T[name]
+    R[name] = ({"dtype": t.dtype, "kind": "exact", "layer": layer, "role": "norms", "shape": list(t.shape)},
+               {"data": t.tobytes()})
+SIG = {}
+def signs(name, n, block, layer):
+    if name not in SIG:
+        sg, by = sign_bits(n)
+        SIG[name] = sg
+        R[name] = ({"block": block, "kind": "signs", "layer": layer, "n": n, "role": "signs", "shape": [n]}, {"bits": by})
+    return SIG[name]
+def plain8(name, W, layer, sname, rot_in, rot_out=1):
+    N, K = W.shape
+    sin = signs(sname, K, rot_in, layer)
+    Wt = right_rot(W.astype(np.float64) * sin[None, :], rot_in)
+    parts = {}
+    if rot_out > 1:
+        so, by = sign_bits(N)
+        Wt = left_rot(so[:, None] * Wt, rot_out)
+        parts["out_signs"] = by
+    q, s16 = q_rows(Wt)
+    parts.update({"u8": q.tobytes(), "s_row": s16.tobytes()})
+    R[name] = ({"kind": "plain8", "layer": layer, "role": "attn", "rot_in": rot_in, "rot_out": rot_out,
+                "shape": [N, K], "sign_in": sname}, parts)
+def int8row(name, E, layer=-1, role="embedding"):
+    q, s16 = q_rows(E.astype(np.float64))
+    R[name] = ({"kind": "int8row", "layer": layer, "role": role, "shape": list(E.shape)},
+               {"u8": q.tobytes(), "scale": s16.tobytes()})
+    return q, s16
+
+LM = "model.language_model."
+used = set()
+int8row(LM + "embed_tokens.weight", f32(LM + "embed_tokens.weight")); used.add(LM + "embed_tokens.weight")
+plain8("lm_head", f32("lm_head.weight"), -1, "lm_head.sign_in", 128); used.add("lm_head.weight")
+for l, lt in enumerate(tc["layer_types"]):
+    p = f"{LM}layers.{l}."
+    if lt == "full_attention":
+        a = p + "self_attn."
+        for nm in ("q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"):
+            plain8(a + nm, f32(a + nm + ".weight"), l, a + "sign_x", 128); used.add(a + nm + ".weight")
+        plain8(a + "o_proj", f32(a + "o_proj.weight"), l, a + "sign_o", 128); used.add(a + "o_proj.weight")
+    else:
+        g = p + "linear_attn."
+        for nm in ("in_proj_qkv", "in_proj_z"):  # b / a ([Hv, D], N % 16 != 0) stay exact BF16
+            plain8(g + nm, f32(g + nm + ".weight"), l, g + "sign_x", 128); used.add(g + nm + ".weight")
+        plain8(g + "out_proj", f32(g + "out_proj.weight"), l, g + "sign_o", 128); used.add(g + "out_proj.weight")
+    m = p + "mlp."
+    for nm in ("gate_proj", "up_proj"):
+        plain8(m + "shared_expert." + nm, f32(m + "shared_expert." + nm + ".weight"), l, m + "sign_gu", 128)
+        used.add(m + "shared_expert." + nm + ".weight")
+    plain8(m + "shared_expert.down_proj", f32(m + "shared_expert.down_proj.weight"), l, m + "sign_sd", 128)
+    used.add(m + "shared_expert.down_proj.weight")
+    E, I = tc["num_experts"], tc["moe_intermediate_size"]
+    for e in range(E):
+        ws = {}
+        for nm in ("gate_proj", "up_proj", "down_proj"):
+            key = f"{m}experts.{e}.{nm}.weight"
+            t, s = T[key], T[key.replace(".weight", ".weight_scale_inv")]
+            n, k = t.shape
+            sc = np.repeat(np.repeat(s.data.reshape(s.shape), 128, 0), 128, 1)[:n, :k]
+            ws[nm] = e4m3(t.data).reshape(n, k) * sc
+            used.add(key); used.add(key.replace(".weight", ".weight_scale_inv"))
+        plain8(f"{m}experts.{e}.gate_up", np.concatenate([ws["gate_proj"], ws["up_proj"]], 0), l, m + "sign_gu", 128, 128)
+        plain8(f"{m}experts.{e}.down", ws["down_proj"], l, f"{m}experts.{e}.sign_down", 256, 128)
+pp = None
+for name in T:
+    if ".ple.ple_embedding.ngram_embedding.shard_" in name:
+        pp = name.split("ple_embedding.ngram_embedding.shard_")[0]
+scale = float(bf2f(T[pp + "ple_embedding.ngram_embedding.weight_scale"].data)[0])
+checks = []
+for name in sorted(T):
+    if name.startswith(pp + "ple_embedding.ngram_embedding.shard_"):
+        vals = e4m3(T[name].data).reshape(T[name].shape).astype(np.float32) * np.float32(scale)
+        q, s16 = int8row(name, vals, 1, "table")
+        used.add(name)
+        idx = int(name.rsplit("shard_", 1)[1].split(".")[0])
+        for r in (0, q.shape[0] - 1):
+            checks.append((idx * q.shape[0] + r, q[r], s16[r]))
+used.add(pp + "ple_embedding.ngram_embedding.weight_scale")
+for name, t in T.items():
+    if name in used or name.startswith("mtp."):
+        continue
+    exact(name)
+blob = ff.build_fitq_bytes(R, {"model": {"model_type": "qwen4_moe", "config": {"model_type": "qwen4_moe",
+                                                                               "text_config": tc2}}})
+(out / "tiny.fitq").write_bytes(blob)
+# Expected exact PLE rows: bf16(RNE(f32(u8 - 128) * f32(f16 scale))).
+with open(out / "fitq_ple_check.bin", "wb") as f:
+    for row, q, s16 in checks:
+        prod = (q.astype(np.float32) - np.float32(128)) * np.float32(s16)
+        u = prod.astype(np.float32).view(np.uint32).astype(np.uint64)
+        bf = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+        f.write(np.array([row], dtype=np.uint64).tobytes()); f.write(bf.tobytes())
+(out / "fitq_fixture.json").write_text(json.dumps({"records": len(R), "ple_checks": len(checks),
+                                                   "head_dim": int(checks[0][1].shape[0])}))
+)PY";
+
+bool generate_fitq_fixture(const fs::path& repo, const fs::path& out) {
+    const std::string stamp = std::to_string(fnv1a(kFitqPy));
+    if (fs::exists(out / "FITQ_DONE") && read_text(out / "FITQ_DONE") == stamp && fs::exists(out / "tiny.fitq")) {
+        return true;
+    }
+    {
+        std::ofstream py(out / "gen_fitq_fixture.py");
+        py << kFitqPy;
+    }
+    const std::string cmd =
+        "cd '" + out.string() + "' && UV=\"$(command -v uv || echo \"$HOME/.local/bin/uv\")\" && "
+        "PYTHONPATH='" + repo.string() + "' PYTHONDONTWRITEBYTECODE=1 \"$UV\" run --no-project --python 3.12 "
+        "--with numpy python gen_fitq_fixture.py '" + out.string() + "' > gen_fitq_fixture.log 2>&1";
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+        std::fprintf(stderr, "FAIL: FITQ fixture generation exited %d; log:\n%s\n", rc,
+                     read_text(out / "gen_fitq_fixture.log").c_str());
+        return false;
+    }
+    std::ofstream(out / "FITQ_DONE") << stamp;
+    return true;
+}
+
+// FITQ containers are not family-sniffed by the (read-only) registry in this lane: peek + family = Qwen4.
+Status open_any_engine(const EngineConfig& cfg, std::unique_ptr<Qwen4Engine>* out) {
+    BundleInfo info;
+    Status st = peek_any_bundle_info(cfg.model_path, &info);
+    if (!st.ok()) return st;
+    info.family = ModelFamily::Qwen4;
+    return Qwen4Engine::create(cfg, info, out);
+}
+
+std::string hex32(const Hash256& h) {
+    static const char* d = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : h) {
+        s += d[b >> 4];
+        s += d[b & 15];
+    }
+    return s;
+}
+
+// Frozen copy of the M5 (qwen4-v0.4.0) build fingerprint, recomputed from public facts only.
+Hash256 m5_build_fp_oracle(const Qwen4Engine& e, const BundleInfo& info, bool mtp, bool nax, bool no_m4_nax_all,
+                           bool m5_qsa) {
+    const EngineMemoryReport mr = e.memory_report();
+    const Qwen4Config& mc = e.config();
+    format::Blake3Hasher h;
+    const char tag[] = "dynamo.qwen4.build_fp";
+    h.update(tag, sizeof(tag));
+    const uint32_t layout = mtp ? kCodecLayoutVersionMtp : kCodecLayoutVersion;
+    const uint32_t fields[] = {kBuildFingerprintVersion, static_cast<uint32_t>(ModelFamily::Qwen4),
+                               info.format_version, info.weight_tier, static_cast<uint32_t>(KVDtype::BF16),
+                               mr.pass_rows, mr.page_tokens, info.flags, layout, kResumeGranularity,
+                               static_cast<uint32_t>(mtp ? SpecMode::Mtp : SpecMode::Off), nax ? 1u : 0u};
+    h.update(fields, sizeof(fields));
+    if (nax && !no_m4_nax_all) {
+        const uint32_t s = 0x4D344E41u;
+        h.update(&s, 4);
+    }
+    if (nax && mc.head_dim == 256u && (mr.page_tokens % 32u) == 0 && m5_qsa) {
+        const uint32_t s = 0x4D354E41u;
+        h.update(&s, 4);
+    }
+    if (mr.pass_rows > kMaxPassRowsM4) {
+        const uint32_t s = 0x4D355032u;
+        h.update(&s, 4);
+    }
+    h.update(info.model_fp.data(), info.model_fp.size());
+    h.update(mc.json_sha.data(), mc.json_sha.size());
+    return h.finalize();
+}
+
+void test_p6_fitq_forward(const fs::path& fx) {
+    const fs::path fq = fx / "tiny.fitq";
+    EngineConfig c = make_cfg(fq, 64, false);
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_any_engine(c, &e));
+    if (!e) return;
+    CHECK(e->fitq_container());
+    const Qwen4Config& mc = e->config();
+    const auto ids = read_bin<int32_t>(fx / "golden" / "main_ids.i32");
+    const auto gold = read_bin<float>(fx / "golden" / "main_logits.f32");
+    DebugForwardOptions o;
+    o.all_logits = true;
+    DebugForwardResult r;
+    CHECK_OK(e->debug_forward(ids, o, &r));
+    const uint32_t V = mc.vocab, P = static_cast<uint32_t>(ids.size());
+    uint32_t agree = 0;
+    double max_abs = 0.0;
+    if (r.logits.size() == size_t(P) * V && gold.size() == size_t(P) * V) {
+        for (uint32_t t = 0; t < P; ++t) {
+            agree += argmax_row(&r.logits[size_t(t) * V], V) == argmax_row(&gold[size_t(t) * V], V) ? 1u : 0u;
+            for (uint32_t v = 0; v < V; ++v) {
+                max_abs = std::max(max_abs, double(std::fabs(r.logits[size_t(t) * V + v] - gold[size_t(t) * V + v])));
+            }
+        }
+    }
+    // 8-bit rotated weights vs the BF16 golden: the forward must track the reference closely.
+    CHECK(agree * 10u >= P * 8u);
+    std::printf("  [p6 fitq forward] top-1 agreement %u/%u vs BF16 golden, max|dlogit| %.4f\n", agree, P, max_abs);
+    // Chunked (64-row) prefill == single pass (rows-exact STRICT tier below 16 rows, NAX >= 16).
+    EngineConfig c1 = make_cfg(fq, 1024, false);
+    std::unique_ptr<Qwen4Engine> e1;
+    CHECK_OK(open_any_engine(c1, &e1));
+    if (e1) {
+        const auto lids = read_bin<int32_t>(fx / "golden" / "long_ids.i32");
+        DebugForwardResult a, b;
+        CHECK_OK(e->debug_forward(lids, o, &a));
+        CHECK_OK(e1->debug_forward(lids, o, &b));
+        uint32_t ag = 0;
+        const uint32_t L = static_cast<uint32_t>(lids.size());
+        if (a.logits.size() == b.logits.size() && a.logits.size() == size_t(L) * V) {
+            for (uint32_t t = 0; t < L; ++t) {
+                ag += argmax_row(&a.logits[size_t(t) * V], V) == argmax_row(&b.logits[size_t(t) * V], V) ? 1u : 0u;
+            }
+        }
+        CHECK(ag * 10u >= L * 9u);
+        std::printf("  [p6 fitq forward] 64-row vs 1024-row passes: top-1 agreement %u/%u (NAX tier may differ in ULPs)\n",
+                    ag, L);
+    }
+}
+
+// P2b: rows-exact FITQ decode — B = 1..8 lockstep slots == B = 1 (logits 0-bit), and STRICT-tier prefill rows
+// (passes < 16 rows) == the same rows decoded one by one.
+void test_p6_batch_invariance(const fs::path& fx) {
+    EngineConfig c = make_cfg(fx / "tiny.fitq", 64, false);
+    c.max_num_seqs = 8;
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_any_engine(c, &e));
+    if (!e) return;
+    std::vector<std::vector<int32_t>> prompts;
+    std::mt19937 rng(606);
+    for (uint32_t b = 0; b < 8; ++b) {
+        std::vector<int32_t> p(20 + 7 * b);
+        for (auto& t : p) t = static_cast<int32_t>(rng() % 270u);
+        prompts.push_back(std::move(p));
+    }
+    std::vector<DebugForwardResult> solo(8);
+    for (uint32_t b = 0; b < 8; ++b) {
+        std::vector<DebugForwardResult> one;
+        CHECK_OK(e->debug_decode_batch({prompts[b]}, 6, &one));
+        if (one.size() == 1) solo[b] = one[0];
+    }
+    uint32_t ok_b = 0;
+    for (uint32_t B = 2; B <= 8; ++B) {
+        std::vector<std::vector<int32_t>> ps(prompts.begin(), prompts.begin() + B);
+        std::vector<DebugForwardResult> out;
+        CHECK_OK(e->debug_decode_batch(ps, 6, &out));
+        bool same = out.size() == B;
+        for (uint32_t b = 0; same && b < B; ++b) {
+            same = out[b].gen_tokens == solo[b].gen_tokens && !out[b].gen_logits.empty() &&
+                   bit_diff(out[b].gen_logits, solo[b].gen_logits) == 0;
+        }
+        CHECK(same);
+        ok_b += same ? 1u : 0u;
+    }
+    // R = 1..8 STRICT rows: a k-row prompt pass (< 16 rows) == the per-row logits of the same prompt grown 1 by 1.
+    uint32_t ok_r = 0;
+    DebugForwardOptions o;
+    o.all_logits = true;
+    for (uint32_t Rr = 1; Rr <= 8; ++Rr) {
+        std::vector<int32_t> p(prompts[0].begin(), prompts[0].begin() + Rr);
+        DebugForwardResult whole, last;
+        CHECK_OK(e->debug_forward(p, o, &whole));
+        DebugForwardOptions ol;
+        ol.all_logits = false;
+        CHECK_OK(e->debug_forward(p, ol, &last));
+        const uint32_t V = e->config().vocab;
+        const bool same = whole.logits.size() == size_t(Rr) * V && last.logits.size() >= V &&
+                          std::memcmp(&whole.logits[size_t(Rr - 1) * V], &last.logits[last.logits.size() - V],
+                                      size_t(V) * 4) == 0;
+        CHECK(same);
+        ok_r += same ? 1u : 0u;
+    }
+    std::printf("  [P2b batch_invariance_p6] FITQ lockstep B=2..8 == B=1: %u/7; R=1..8 STRICT rows: %u/8\n", ok_b, ok_r);
+}
+
+// P4a: FITQ resumed prompt (snapshot on the 64 grid) == cold, 0-bit (logits of the resumed rows + greedy decode).
+void test_p6_resume_grid(const fs::path& fx) {
+    uint32_t ok = 0, total = 0;
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_any_engine(make_cfg(fx / "tiny.fitq", 64, true), &e));
+    if (!e) return;
+    const Qwen4Config& c = e->config();
+    struct Case { uint32_t p1, suffix, seed; std::vector<uint32_t> eos; };
+    const Case cases[] = {{320, 70, 21, {100, 200}}, {192, 41, 22, {50}}, {256, 9, 23, {}}};
+    for (const Case& cs : cases) {
+        const auto p1 = make_ids(cs.p1, cs.seed, c.eos_id, cs.eos);
+        auto p2 = p1;
+        const auto sfx = make_ids(cs.suffix, cs.seed + 100, c.eos_id, {});
+        p2.insert(p2.end(), sfx.begin(), sfx.end());
+        DebugForwardOptions cap;
+        cap.use_prefix_cache = true;
+        DebugForwardResult r0, rc, rw;
+        CHECK_OK(e->debug_forward(p1, cap, &r0));
+        DebugForwardOptions cold;
+        cold.all_logits = true;
+        cold.greedy_tokens = 6;
+        CHECK_OK(e->debug_forward(p2, cold, &rc));
+        DebugForwardOptions warm = cold;
+        warm.use_prefix_cache = true;
+        CHECK_OK(e->debug_forward(p2, warm, &rw));
+        const ResumeOutcome o = compare_runs(rc, rw, c.vocab, cs.p1);
+        const bool same = o.cached == cs.p1 && o.prompt_bits == 0 && o.gen_bits == 0 && o.token_mismatch == 0 &&
+                          !rw.logits.empty();
+        CHECK(same);
+        ok += same ? 1u : 0u;
+        ++total;
+    }
+    std::printf("  [P4a resume_grid_bitwise_p6] FITQ resume at P1 = 320 / 192 / 256: %u/%u 0-bit\n", ok, total);
+}
+
+// P4b: FP8 default build_fp == the frozen M5 oracle; FP8 / FITQ, spec modes and every P6 flag give distinct digests.
+void test_p6_build_fp_matrix(const fs::path& fx) {
+    std::vector<std::pair<std::string, Hash256>> fps;
+    {
+        BundleInfo info;
+        CHECK_OK(peek_bundle_info((fx / "tiny.dynamo").string(), &info));
+        for (bool mtp : {false, true}) {
+            EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+            c.spec.mode = mtp ? SpecMode::Mtp : SpecMode::Off;
+            std::unique_ptr<Qwen4Engine> e;
+            CHECK_OK(open_engine(c, &e));
+            if (!e) return;
+            const bool no_m4 = env_on("DYNAMO_NO_M4_NAX_ALL");
+            const bool m5q = !env_on("DYNAMO_NO_M5_NAX_QSA") && !env_on("DYNAMO_NO_QW4_M5_NAX_OPT");
+            const Hash256 oracle = m5_build_fp_oracle(*e, info, mtp, e->nax_available(), no_m4, m5q);
+            CHECK(oracle == e->debug_build_fp());
+            fps.emplace_back(mtp ? "fp8/mtp" : "fp8/off", e->debug_build_fp());
+        }
+        // Default Cascade request without a drafter == Off (M5 semantics kept bit-for-bit).
+        EngineConfig cc = make_cfg(fx / "tiny.dynamo", 64, false);
+        cc.spec.mode = SpecMode::Cascade;
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(cc, &e));
+        if (e) {
+            CHECK(e->effective_spec_mode() == SpecMode::Off);
+            CHECK(e->debug_build_fp() == fps[0].second);
+        }
+    }
+    auto fitq_fp = [&](const char* label, const char* env, const char* val, SpecMode mode) {
+        std::unique_ptr<ScopedEnv> se;
+        if (env != nullptr) se = std::make_unique<ScopedEnv>(env, val);
+        EngineConfig c = make_cfg(fx / "tiny.fitq", 64, false);
+        c.spec.mode = mode;
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_any_engine(c, &e));
+        if (e) fps.emplace_back(label, e->debug_build_fp());
+    };
+    fitq_fp("fitq/off", nullptr, nullptr, SpecMode::Off);
+    fitq_fp("fitq/no_nax", "DYNAMO_NO_P6B_FITQ_NAX", "1", SpecMode::Off);
+    fitq_fp("fitq/no_u8direct", "DYNAMO_NO_P6B_FITQ_U8DIRECT", "1", SpecMode::Off);
+    fitq_fp("fitq/a8", "DYNAMO_P6_A8_PREFILL", "1", SpecMode::Off);
+    // FITQ + --spec mtp without a sidecar / drafter => Off: same digest as fitq/off.
+    {
+        EngineConfig c = make_cfg(fx / "tiny.fitq", 64, false);
+        c.spec.mode = SpecMode::Mtp;
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_any_engine(c, &e));
+        if (e) {
+            CHECK(e->effective_spec_mode() == SpecMode::Off);
+            CHECK(e->debug_build_fp() == fps[2].second);
+        }
+    }
+    // DFlash2-tier salts (drafter identity, DF_WARM, TAP_FUSE, mode) through the pure fingerprint function.
+    {
+        BuildFpInputs b{};
+        b.format_version = 1; b.weight_tier = 1; b.pass_rows = 64; b.page_tokens = 64; b.layout = 1;
+        b.fitq_container = true; b.fitq_nax = true; b.fitq_u8direct = true;
+        fps.emplace_back("pure/fitq", compute_build_fp(b));
+        BuildFpInputs d = b;
+        d.p6_spec = true; d.p6_mode = SpecMode::DFlash2;
+        fps.emplace_back("pure/dflash2", compute_build_fp(d));
+        d.p6_mode = SpecMode::SuffixDFlash2;
+        fps.emplace_back("pure/suffix+dflash2", compute_build_fp(d));
+        BuildFpInputs x = d;
+        x.df_warm = false;
+        fps.emplace_back("pure/no_df_warm", compute_build_fp(x));
+        x = d;
+        x.tap_fuse = false;
+        fps.emplace_back("pure/no_tap_fuse", compute_build_fp(x));
+        x = d;
+        x.drafter_id = true; x.num_taps = 5;
+        const uint32_t taps[5] = {19, 23, 27, 31, 35};
+        std::memcpy(x.tap_layers, taps, sizeof(taps));
+        fps.emplace_back("pure/drafter_a", compute_build_fp(x));
+        x.drafter_fp[0] = 1;
+        fps.emplace_back("pure/drafter_b", compute_build_fp(x));
+        x = b;
+        x.a8_prefill = true;
+        fps.emplace_back("pure/a8", compute_build_fp(x));
+        x = b;
+        x.mtp_sidecar = true;
+        fps.emplace_back("pure/sidecar", compute_build_fp(x));
+        // P6 fields inert on FP8 defaults: no salt when every P6 feature is off.
+        BuildFpInputs f8{};
+        f8.format_version = 2; f8.pass_rows = 64; f8.page_tokens = 64; f8.layout = 1;
+        BuildFpInputs f8b = f8;
+        f8b.df_warm = true; f8b.tap_fuse = true; f8b.p6_mode = SpecMode::DFlash2;  // p6_spec false => ignored
+        CHECK(compute_build_fp(f8) == compute_build_fp(f8b));
+    }
+    uint32_t distinct = 0;
+    for (size_t i = 0; i < fps.size(); ++i) {
+        bool uniq = true;
+        for (size_t j = 0; j < fps.size(); ++j) uniq = uniq && (i == j || fps[i].second != fps[j].second);
+        CHECK(uniq);
+        if (!uniq) std::fprintf(stderr, "  build_fp collision: %s (%s)\n", fps[i].first.c_str(), hex32(fps[i].second).c_str());
+        distinct += uniq ? 1u : 0u;
+    }
+    std::printf("  [P4b build_fp_matrix] FP8 == frozen M5 oracle; %u/%zu configurations distinct\n", distinct, fps.size());
+}
+
+FitqResidency test_qwen4_classify(const FitqTensorInfo&, std::string_view name, void*) {
+    if (name.find("ngram_embedding.shard_") != std::string_view::npos) return FitqResidency::UnwiredHostOnly;
+    if (name.substr(0, 13) == "model.visual.") return FitqResidency::Skip;
+    if (name.substr(0, 4) == "mtp.") return FitqResidency::Skip;
+    return FitqResidency::Wired;
+}
+
+// P5a: FITQ residency — PLE shards host-only (never a MetalBuffer, never in a residency set), vision skipped, exact
+// int8row PLE gather; the real staged 35B `.fitq` (when present) mapped header-only + spans (no payload reads).
+void test_p6_residency(const fs::path& fx) {
+    EngineConfig c = make_cfg(fx / "tiny.fitq", 64, false);
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_any_engine(c, &e));
+    if (!e) return;
+    const ResidencyAudit a = e->residency_audit();
+    const Qwen4Engine::FitqFacts f = e->debug_fitq_facts();
+    CHECK(a.unwired_bytes_in_residency_sets == 0);
+    CHECK(a.bundle_unwired_buffers == 0);
+    CHECK(f.fitq_unwired_buffers == 0);
+    CHECK(a.unwired_slab_bytes > 0 && a.audited_buffers > 0);
+    CHECK(a.weight_spans >= 1);
+    CHECK(f.unwired_spans >= 1);
+    CHECK(f.skipped_records >= 3);           // dummy vision tower
+    CHECK(f.ple_shards == 4);
+    CHECK(f.sign_records > 0);
+    CHECK(e->unwired_ple_bytes_in_residency_sets() == 0);
+    // Exact PLE rows vs the Python bf16(RNE((u8 - 128) * f16(scale))) oracle.
+    const auto chk = read_bin<uint8_t>(fx / "fitq_ple_check.bin");
+    const uint32_t hd = e->config().ple.head_dim;
+    const size_t rec = 8 + size_t(hd) * 2;
+    uint32_t rows_ok = 0, rows = 0;
+    for (size_t off = 0; hd > 0 && off + rec <= chk.size(); off += rec) {
+        uint64_t row = 0;
+        std::memcpy(&row, chk.data() + off, 8);
+        std::vector<uint16_t> got;
+        CHECK_OK(e->debug_fitq_ple_row(row, &got));
+        const bool same = got.size() == hd && std::memcmp(got.data(), chk.data() + off + 8, size_t(hd) * 2) == 0;
+        CHECK(same);
+        rows_ok += same ? 1u : 0u;
+        ++rows;
+    }
+    CHECK(rows > 0);
+    // Exhaustive int8row decode identity: every (u8, scale) pair class against an FP64 reference.
+    uint32_t bad = 0;
+    for (uint32_t u = 0; u < 256; ++u) {
+        for (uint16_t s : {uint16_t(0x3C00), uint16_t(0x2E66), uint16_t(0x0001), uint16_t(0x7BFF), uint16_t(0x1234)}) {
+            const double ref = (double(u) - 128.0) * double(fitq_f16_to_f32(s));
+            const float rf = static_cast<float>(ref);  // exact: <= 19 significant bits
+            uint32_t b;
+            std::memcpy(&b, &rf, 4);
+            b += 0x7FFFu + ((b >> 16) & 1u);
+            bad += (fitq_int8row_to_bf16(static_cast<uint8_t>(u), s) != static_cast<uint16_t>(b >> 16)) ? 1u : 0u;
+        }
+    }
+    CHECK(bad == 0);
+    std::printf("  [P5a residency_p6] tiny FITQ: unwired-in-sets 0, wrappers 0, %u shards, %u skipped, %u/%u PLE rows exact\n",
+                f.ple_shards, f.skipped_records, rows_ok, rows);
+
+    // Real staged asset (header + mmap only; no payload pages touched, no Metal wrapping).
+    const char* env = std::getenv("DYNAMO_QWEN4_FITQ");
+    const fs::path real = env != nullptr ? fs::path(env)
+                                         : fs::path("/opt/code/dynamo/.worktrees/weights/Qwen4-35B-A3B-FITQ-5.00bpw/"
+                                                    "Qwen4-35B-A3B-FITQ-5.00bpw-Morrowmake.fitq");
+    std::error_code ec;
+    if (!fs::exists(real, ec)) {
+        std::printf("  [P5a residency_p6] staged 35B .fitq not present: real-asset check skipped\n");
+        return;
+    }
+    FitqLoadOptions lo{};
+    lo.classify = &test_qwen4_classify;
+    lo.wire_weights_on_start = false;
+    std::unique_ptr<FitqMmap> m;
+    CHECK_OK(FitqMmap::load(real.string(), nullptr, lo, &m));
+    if (!m) return;
+    uint32_t shards = 0;
+    for (uint32_t s = 0; s < kFitqPleMaxShards; ++s) {
+        const std::string nm = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" +
+                               std::to_string(s) + ".weight";
+        FitqResidency r{};
+        if (m->residency_of(nm, &r) && r == FitqResidency::UnwiredHostOnly) ++shards;
+    }
+    CHECK(m->unwired_buffer_count() == 0);
+    CHECK(m->residency_shard_count() == 0);
+    CHECK(shards == kFitqPleMaxShards);
+    CHECK(m->skipped_record_count() >= 333);
+    CHECK(m->unwired_span_count() >= 1 && m->wired_span_count() <= kMaxWeightResidencyShards);
+    std::printf("  [P5a residency_p6] staged 35B .fitq: %u PLE shards host-only, %u skipped, %u wired / %u unwired "
+                "spans, boundary pinned %llu B, unwired wrappers %u\n",
+                shards, m->skipped_record_count(), m->wired_span_count(), m->unwired_span_count(),
+                static_cast<unsigned long long>(m->boundary_pinned_bytes()), m->unwired_buffer_count());
+}
+
+// --mtp-sidecar: FITQ target + FP8 `.dynamo` MTP module (config identity match), mismatched sidecar rejected.
+void test_p6_mtp_sidecar(const fs::path& fx) {
+    EngineConfig c = make_cfg(fx / "tiny.fitq", 64, false);
+    c.spec.mode = SpecMode::Mtp;
+    c.mtp_sidecar_path = (fx / "tiny.dynamo").string();
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_any_engine(c, &e));
+    if (e) {
+        CHECK(e->mtp_active());
+        CHECK(e->effective_spec_mode() == SpecMode::Mtp);
+        CHECK(e->debug_fitq_facts().mtp_from_sidecar);
+        CHECK(e->residency_audit().unwired_bytes_in_residency_sets == 0);
+        // T = 0: MTP spec on the FITQ target == Off on the FITQ target.
+        EngineConfig co = make_cfg(fx / "tiny.fitq", 64, false);
+        std::unique_ptr<Qwen4Engine> off;
+        CHECK_OK(open_any_engine(co, &off));
+        const auto ids = read_bin<int32_t>(fx / "golden" / "main_ids.i32");
+        DebugForwardOptions a;
+        a.greedy_tokens = 12;
+        DebugForwardOptions b = a;
+        b.spec = true;
+        DebugForwardResult ra, rb;
+        if (off) CHECK_OK(off->debug_forward(ids, a, &ra));
+        CHECK_OK(e->debug_forward(ids, b, &rb));
+        CHECK(!ra.gen_tokens.empty() && ra.gen_tokens == rb.gen_tokens);
+    }
+    EngineConfig bad = c;
+    bad.mtp_sidecar_path = (fx / "tiny-d512.dynamo").string();
+    std::unique_ptr<Qwen4Engine> eb;
+    const Status st = open_any_engine(bad, &eb);
+    CHECK(!st.ok() && st.code == ErrorCode::InvalidArgument && !eb);
+    std::printf("  [p6 mtp sidecar] FITQ + FP8 sidecar MTP T=0 == off; mismatched sidecar rejected: %s\n",
+                st.message.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P1a (engine): T = 0 0-bit parity off == suffix == dflash2 == suffix+dflash2 on both target formats, tap-fuse
+// on == off (identical drafter ring bits), DF_WARM on == off, strict pairing, serving path + T > 0 sparse Mode B.
+// Targets are copied next to a synthetic config.json (the pairing key); the tiny BF16 drafter (plain-w norm,
+// grouped conv k = 2 / g = 16, selector top-16) is paired with that config's SHA-256.
+// ---------------------------------------------------------------------------------------------------------
+struct P6DfFixture {
+    fs::path    dir, dynamo, fitq, drafter, drafter_bad;
+    std::string sha;
+};
+
+bool make_p6_df_fixture(const fs::path& fx, P6DfFixture* o) {
+    std::error_code ec;
+    o->dir = fx / "p6_df";
+    fs::create_directories(o->dir, ec);
+    o->dynamo = o->dir / "tiny.dynamo";
+    o->fitq = o->dir / "tiny.fitq";
+    fs::copy_file(fx / "tiny.dynamo", o->dynamo, fs::copy_options::overwrite_existing, ec);
+    if (ec) return false;
+    fs::copy_file(fx / "tiny.fitq", o->fitq, fs::copy_options::overwrite_existing, ec);
+    if (ec) return false;
+    const std::string tcfg = "{\"architectures\": [\"Qwen4TinyForCausalLM\"], \"p6_tiny_target\": true}\n";
+    std::ofstream(o->dir / "config.json", std::ios::binary) << tcfg;
+    o->sha = format::sha256_hex(tcfg.data(), tcfg.size());
+    std::unique_ptr<Qwen4Engine> e;
+    if (!open_engine(make_cfg(o->dynamo, 64, false), &e).ok() || !e) return false;
+    const Qwen4Config& mc = e->config();
+    qwen4_df_fixture::TinyDrafterSpec s;
+    s.hidden = mc.hidden;
+    s.target_hidden = mc.hidden;
+    s.vocab = mc.vocab;
+    s.inter = 2u * mc.hidden;
+    s.rank = 16;
+    s.mask_id = static_cast<int32_t>(mc.vocab) - 1;
+    s.taps.clear();
+    for (uint32_t t : {0u, 1u, mc.num_layers - 2u}) {
+        if (t + 2u <= mc.num_layers && std::find(s.taps.begin(), s.taps.end(), t) == s.taps.end()) s.taps.push_back(t);
+    }
+    s.target_sha = o->sha;
+    s.seed = 2026;
+    o->drafter = o->dir / "drafter";
+    o->drafter_bad = o->dir / "drafter_bad";
+    fs::create_directories(o->drafter, ec);
+    fs::create_directories(o->drafter_bad, ec);
+    if (!qwen4_df_fixture::write_tiny_drafter(o->drafter.string(), s)) return false;
+    s.target_sha = format::sha256_hex("another target", 14);
+    return qwen4_df_fixture::write_tiny_drafter(o->drafter_bad.string(), s);
+}
+
+// A prompt whose greedy first token z re-creates an earlier n-gram: Q = [P[-6..], z, P[0..10]] + P, iterated
+// until the off engine's first token after Q is the z already planted (fixed point). The Tier-0 automaton then
+// matches (P[-6..], z) and proposes the planted continuation, so the suffix verify path runs on a random model.
+std::vector<int32_t> suffix_friendly_prompt(Qwen4Engine& off, const std::vector<int32_t>& P, bool* fixed) {
+    *fixed = false;
+    DebugForwardOptions o0;
+    DebugForwardResult r;
+    if (!off.debug_forward(P, o0, &r).ok() || r.gen_tokens.empty()) return P;
+    int32_t z = r.gen_tokens[0];
+    std::vector<int32_t> q;
+    for (int it = 0; it < 12; ++it) {
+        q.assign(P.end() - 6, P.end());
+        q.push_back(z);
+        q.insert(q.end(), P.begin(), P.begin() + 11);
+        q.insert(q.end(), P.begin(), P.end());
+        if (!off.debug_forward(q, o0, &r).ok() || r.gen_tokens.empty()) return q;
+        if (r.gen_tokens[0] == z) {
+            *fixed = true;
+            return q;
+        }
+        z = r.gen_tokens[0];
+    }
+    return q;
+}
+
+// Deeper fixed point: plant the model's own 8-token greedy continuation C after (P[-6..]) early in the prompt, so
+// the suffix tier proposes C[1..7] right after C[0] is emitted -> full accept + bonus (no replay) when converged.
+std::vector<int32_t> suffix_accept_prompt(Qwen4Engine& off, const std::vector<int32_t>& P, bool* fixed) {
+    *fixed = false;
+    DebugForwardOptions o;
+    o.greedy_tokens = 7;
+    DebugForwardResult r;
+    if (!off.debug_forward(P, o, &r).ok() || r.gen_tokens.size() < 8) return P;
+    std::vector<int32_t> c(r.gen_tokens.begin(), r.gen_tokens.begin() + 8), q;
+    for (int it = 0; it < 16; ++it) {
+        q.assign(P.end() - 6, P.end());
+        q.insert(q.end(), c.begin(), c.end());
+        q.insert(q.end(), P.begin(), P.begin() + 5);
+        q.insert(q.end(), P.begin(), P.end());
+        if (!off.debug_forward(q, o, &r).ok() || r.gen_tokens.size() < 8) return q;
+        const std::vector<int32_t> g(r.gen_tokens.begin(), r.gen_tokens.begin() + 8);
+        if (g == c) {
+            *fixed = true;
+            return q;
+        }
+        c = g;
+    }
+    return q;
+}
+
+// server_info() reports the RESOLVED P6 mode / tiers and set_runtime_ab_flags() gates the spec metrics of every
+// P6 tier (not only MTP). Expected strings are literals (not qwen4_spec_mode_name) so the mapping itself is checked.
+void check_server_info_p6(Qwen4Engine& e, SpecMode m, bool fitq, bool drafter, const char* label) {
+    const ServerInfo si = e.server_info();
+    const char* want_mode = m == SpecMode::Off ? "off" : m == SpecMode::SuffixOnly ? "suffix"
+                          : m == SpecMode::DFlash2 ? "dflash2" : m == SpecMode::SuffixDFlash2 ? "suffix+dflash2" : "?";
+    const char* want_tier = m == SpecMode::Off ? "none" : m == SpecMode::SuffixOnly ? "suffix" : "dflash2";
+    const bool on = m != SpecMode::Off;
+    const bool ok_static = si.weight_tier == (fitq ? "fitq" : "bf16+fp8_block128") && si.spec_mode == want_mode &&
+                           si.draft_tier == want_tier && si.dflash_prec == (drafter ? "bf16" : "") &&
+                           si.spec_max_k == (on ? 7u : 0u) && si.model_family == "qwen4";
+    CHECK(ok_static);
+    CHECK(e.metrics_snapshot().spec_enabled == on);
+    CHECK_OK(e.set_runtime_ab_flags(false, true, -1.0f));
+    const bool off_ok = !e.metrics_snapshot().spec_enabled;
+    CHECK(off_ok);
+    CHECK_OK(e.set_runtime_ab_flags(true, true, -1.0f));
+    const bool back_ok = e.metrics_snapshot().spec_enabled == on;
+    CHECK(back_ok);
+    std::printf("  [server_info %s] quant=%s spec_mode=%s draft_tier=%s dflash_prec=%s spec_max_k=%u; runtime A/B "
+                "spec off/on -> spec_enabled %s/%s\n", label, si.weight_tier.c_str(), si.spec_mode.c_str(),
+                si.draft_tier.c_str(), si.dflash_prec.empty() ? "-" : si.dflash_prec.c_str(), si.spec_max_k,
+                off_ok ? "false" : "TRUE(BUG)", back_ok ? (on ? "true" : "false") : "WRONG");
+}
+
+void test_p6_spec_parity(const fs::path& fx) {
+    std::printf("[TEST] P1a spec parity p6: off == suffix == dflash2 == suffix+dflash2 (T = 0, 0-bit), tap-fuse, "
+                "DF_WARM, pairing, serving\n");
+    P6DfFixture F;
+    CHECK(make_p6_df_fixture(fx, &F));
+    if (F.sha.empty()) return;
+    for (const fs::path& target : {F.dynamo, F.fitq}) {
+        const bool is_fitq = target == F.fitq;
+        const char* tn = is_fitq ? "fitq" : "fp8";
+        auto cfg_for = [&](SpecMode m, bool drafter) {
+            EngineConfig c = make_cfg(target, 64, false);
+            c.spec.mode = m;
+            c.spec.sampled_spec = true;
+            if (drafter) c.draft_model_path = F.drafter.string();
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> off;
+        CHECK_OK(open_any_engine(cfg_for(SpecMode::Off, false), &off));
+        if (!off) return;
+        check_server_info_p6(*off, SpecMode::Off, is_fitq, false, (std::string(tn) + "/off").c_str());
+        const int32_t eos = off->config().eos_id;
+        bool fixed = false;
+        const std::vector<int32_t> ids = suffix_friendly_prompt(*off, make_ids(96, 91, eos, {}), &fixed);
+        std::printf("  [P1a %s] suffix-friendly prompt: %zu tokens, fixed point %s\n", tn, ids.size(), fixed ? "yes" : "NO");
+        CHECK(fixed);
+        DebugForwardOptions o;
+        o.greedy_tokens = 40;
+        o.spec = true;
+        DebugForwardResult ref;
+        CHECK_OK(off->debug_forward(ids, o, &ref));
+        struct Run {
+            const char* name;
+            SpecMode    mode;
+            bool        drafter;
+            const char* env;
+        };
+        const Run runs[] = {{"suffix", SpecMode::SuffixOnly, false, nullptr},
+                            {"dflash2", SpecMode::DFlash2, true, nullptr},
+                            {"suffix+dflash2", SpecMode::SuffixDFlash2, true, nullptr},
+                            {"dflash2/no_tap_fuse", SpecMode::DFlash2, true, "DYNAMO_NO_P6B_TAP_FUSE"},
+                            {"dflash2/no_df_warm", SpecMode::SuffixDFlash2, true, "DYNAMO_NO_P6B_DF_WARM"}};
+        Qwen4Engine::DrafterFacts fused{};
+        Qwen4Engine::P6Counters fused_c{};
+        Hash256 fp_fused{}, fp_warm{};
+        for (const Run& r : runs) {
+            std::unique_ptr<ScopedEnv> se;
+            if (r.env != nullptr) se = std::make_unique<ScopedEnv>(r.env, "1");
+            std::unique_ptr<Qwen4Engine> e;
+            CHECK_OK(open_any_engine(cfg_for(r.mode, r.drafter), &e));
+            if (!e) continue;
+            CHECK(e->effective_spec_mode() == r.mode);
+            if (r.env == nullptr) check_server_info_p6(*e, r.mode, is_fitq, r.drafter, (std::string(tn) + "/" + r.name).c_str());
+            DebugForwardResult got;
+            CHECK_OK(e->debug_forward(ids, o, &got));
+            const Qwen4Engine::P6Counters pc = e->debug_p6_counters();
+            const size_t bd = bit_diff(got.gen_logits, ref.gen_logits);
+            std::printf("  [P1a %s/%s] tokens %s, logits %zu-bit diff; suffix %llu/%llu acc, dflash2 %llu/%llu acc, "
+                        "%llu plain, %llu ingests\n", tn, r.name, got.gen_tokens == ref.gen_tokens ? "==" : "!=", bd,
+                        (unsigned long long)pc.suffix_accepted, (unsigned long long)pc.suffix_drafted,
+                        (unsigned long long)pc.dflash2_accepted, (unsigned long long)pc.dflash2_drafted,
+                        (unsigned long long)pc.plain_steps, (unsigned long long)pc.df_ingests);
+            CHECK(got.gen_tokens == ref.gen_tokens && bd == 0 && got.gen_tokens.size() == 41u);
+            CHECK(pc.suffix_accepted <= pc.suffix_drafted && pc.dflash2_accepted <= pc.dflash2_drafted);
+            if (r.mode == SpecMode::SuffixOnly) CHECK(pc.suffix_steps > 0 && pc.dflash2_steps == 0 && pc.df_ingests == 0);
+            if (r.mode == SpecMode::DFlash2) CHECK(pc.dflash2_steps > 0 && pc.suffix_steps == 0 && pc.df_ingests > 0);
+            if (r.mode == SpecMode::SuffixDFlash2) CHECK(pc.suffix_steps > 0 && pc.dflash2_steps > 0);
+            const Qwen4Engine::DrafterFacts df = e->debug_drafter_facts(0);
+            if (r.drafter) {
+                CHECK(df.loaded && !df.fitq_format && df.paired_target_config_sha256 == F.sha && df.kv_len > 0);
+                CHECK(e->debug_build_fp() != off->debug_build_fp());
+            }
+            if (std::strcmp(r.name, "dflash2") == 0) {
+                fused = df;
+                fused_c = pc;
+                fp_fused = e->debug_build_fp();
+            }
+            if (std::strcmp(r.name, "suffix+dflash2") == 0) fp_warm = e->debug_build_fp();
+            if (std::strcmp(r.name, "dflash2/no_tap_fuse") == 0) {
+                // Unfused tap copy == fused epilogue: same drafter ring bits, same drafts, distinct build_fp.
+                CHECK(df.ring_hash == fused.ring_hash && df.kv_len == fused.kv_len);
+                CHECK(pc.dflash2_drafted == fused_c.dflash2_drafted && pc.dflash2_accepted == fused_c.dflash2_accepted);
+                CHECK(e->debug_build_fp() != fp_fused);
+            }
+            if (std::strcmp(r.name, "dflash2/no_df_warm") == 0) CHECK(e->debug_build_fp() != fp_warm);
+        }
+        // Suffix full accept + bonus (verify without replay) on a converged planted continuation, still 0-bit.
+        {
+            bool deep = false;
+            const std::vector<int32_t> qa = suffix_accept_prompt(*off, make_ids(96, 17, eos, {}), &deep);
+            DebugForwardResult ra, rs;
+            CHECK_OK(off->debug_forward(qa, o, &ra));
+            std::unique_ptr<Qwen4Engine> e;
+            CHECK_OK(open_any_engine(cfg_for(SpecMode::SuffixOnly, false), &e));
+            if (e) {
+                CHECK_OK(e->debug_forward(qa, o, &rs));
+                const Qwen4Engine::P6Counters pc = e->debug_p6_counters();
+                bool full = false;
+                for (uint32_t mm : rs.spec_m) full = full || mm == 8u;
+                std::printf("  [P1a %s/suffix accept] planted fixed point %s; suffix %llu/%llu acc, full accept + bonus "
+                            "step %s; tokens %s, logits %zu-bit diff\n", tn, deep ? "yes" : "no",
+                            (unsigned long long)pc.suffix_accepted, (unsigned long long)pc.suffix_drafted,
+                            full ? "yes" : "no", rs.gen_tokens == ra.gen_tokens ? "==" : "!=",
+                            bit_diff(rs.gen_logits, ra.gen_logits));
+                CHECK(rs.gen_tokens == ra.gen_tokens && bit_diff(rs.gen_logits, ra.gen_logits) == 0);
+                if (deep) CHECK(full && pc.suffix_accepted >= 7);
+            }
+        }
+        // Strict pairing: a drafter paired with another target's config.json is refused at create.
+        {
+            EngineConfig c = cfg_for(SpecMode::DFlash2, true);
+            c.draft_model_path = F.drafter_bad.string();
+            std::unique_ptr<Qwen4Engine> e;
+            const Status st = open_any_engine(c, &e);
+            CHECK(!st.ok() && st.code == ErrorCode::InvalidArgument && !e);
+        }
+        // FITQ + --spec mtp (no sidecar) with a drafter configured -> suffix+dflash2.
+        if (is_fitq) {
+            std::unique_ptr<Qwen4Engine> e;
+            CHECK_OK(open_any_engine(cfg_for(SpecMode::Mtp, true), &e));
+            if (e) CHECK(e->effective_spec_mode() == SpecMode::SuffixDFlash2);
+        }
+        // Serving path: greedy == off, metrics; T > 0 sparse Mode B (seeded, deterministic).
+        {
+            std::unique_ptr<Qwen4Engine> e;
+            CHECK_OK(open_any_engine(cfg_for(SpecMode::SuffixDFlash2, true), &e));
+            if (!e) continue;
+            CHECK_OK(off->start());
+            CHECK_OK(e->start());
+            SamplingParams greedy;
+            greedy.temperature = 0.0f;
+            greedy.max_tokens = 32;
+            greedy.ignore_eos = true;
+            RequestMetrics mg;
+            const auto t_off = run_submit(*off, ids, greedy, 1);
+            const auto t_cas = run_submit(*e, ids, greedy, 2, &mg);
+            CHECK(t_off.size() == 32 && t_off == t_cas && mg.spec_steps > 0);
+            SamplingParams t1 = greedy;
+            t1.temperature = 0.9f;
+            t1.seed = 5;
+            t1.has_seed = true;
+            RequestMetrics mb;
+            const auto s1 = run_submit(*e, ids, t1, 3, &mb);
+            const auto s2 = run_submit(*e, ids, t1, 4);
+            bool range_ok = s1.size() == 32;
+            for (int32_t t : s1) range_ok = range_ok && t >= 0 && t < int32_t(off->config().vocab);
+            CHECK(range_ok && s1 == s2 && mb.spec_steps > 0);
+            const PrometheusSnapshot m = e->metrics_snapshot();
+            std::printf("  [P1a %s/serving] greedy == off: %s (spec steps %u, %u/%u acc); T=0.9 repeat identical: %s "
+                        "(spec steps %u); suffix %llu/%llu, dflash2 %llu/%llu\n", tn, t_off == t_cas ? "yes" : "NO",
+                        mg.spec_steps, mg.spec_accepted, mg.spec_proposed, s1 == s2 ? "yes" : "NO", mb.spec_steps,
+                        (unsigned long long)m.suffix_accepted_tot, (unsigned long long)m.suffix_draft_tokens_tot,
+                        (unsigned long long)m.dflash2_accepted_tot, (unsigned long long)m.dflash2_draft_tokens_tot);
+            CHECK(m.spec_enabled && m.suffix_accepted_tot <= m.suffix_draft_tokens_tot &&
+                  m.dflash2_accepted_tot <= m.dflash2_draft_tokens_tot && m.dflash2_draft_tokens_tot > 0);
+            off->stop();
+            e->stop();
+        }
+    }
+}
+
+void test_p6(const fs::path& repo, const fs::path& fx) {
+    if (!generate_fitq_fixture(repo, fx)) {
+        CHECK(false);
+        return;
+    }
+    test_p6_fitq_forward(fx);
+    test_p6_batch_invariance(fx);
+    test_p6_resume_grid(fx);
+    test_p6_build_fp_matrix(fx);
+    test_p6_residency(fx);
+    test_p6_mtp_sidecar(fx);
+    test_p6_spec_parity(fx);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3451,6 +4352,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6"); only != nullptr && only[0] == '1') {
+        test_p6(repo, scratch);  // fast iteration on the P6 sections (all sections still run by default)
+        std::printf("%s: qwen4_forward(P6 only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_config(*dev, scratch / "tiny.dynamo");
     test_parity(scratch);
     test_resume(scratch);
@@ -3479,6 +4385,7 @@ int main(int argc, char** argv) {
     test_m5_batch_screen(scratch);
     test_m5_mtp_full(scratch);
     test_m5_prefill(scratch);
+    test_p6(repo, scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
     return g_fail ? 1 : 0;

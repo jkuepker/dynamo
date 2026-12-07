@@ -173,6 +173,14 @@ enum class Kernel : uint32_t {
     QsaTailCommitAll,
     GdnReplayAll,
     RingCommitAll,
+    // ---- P6 Phase B: AttnNext tap-store epilogue variants (DFlash2 targets only; DYNAMO_NO_P6B_TAP_FUSE=1 ->
+    // the plain kernels above + qw4_df_tap_store) ----
+    HcMixTap,
+    HcUpMixR1Tap,
+    HcUpMixR4Tap,
+    HcUpMixR8Tap,
+    HcUpMixR16Tap,
+    HcUpMixUaTap,
     Count
 };
 
@@ -222,6 +230,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_rmsnorm_rope64",
     "qw4_qsa_compress_batch",     "qw4_qsa_tail_commit_batch",  "qw4_qsa_tail_commit_all",
     "qw4_gdn_replay_all",         "qw4_ring_commit_all",
+    // P6 Phase B (same order as the enumerators)
+    "qw4_hc_mix_tap",
+    "qw4_hc_up_mix_r1_tap",       "qw4_hc_up_mix_r4_tap",       "qw4_hc_up_mix_r8_tap",
+    "qw4_hc_up_mix_r16_tap",      "qw4_hc_up_mix_ua_tap",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -239,8 +251,10 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::HeadQ4ArgmaxStage2, "qw4_head_q4_argmax_stage2") &&
                   kernel_name_is(Kernel::RmsNormRope64, "qw4_rmsnorm_rope64") &&
                   kernel_name_is(Kernel::QsaTailCommitAll, "qw4_qsa_tail_commit_all") &&
-                  kernel_name_is(Kernel::RingCommitAll, "qw4_ring_commit_all"),
-              "M5 kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::RingCommitAll, "qw4_ring_commit_all") &&
+                  kernel_name_is(Kernel::HcMixTap, "qw4_hc_mix_tap") &&
+                  kernel_name_is(Kernel::HcUpMixUaTap, "qw4_hc_up_mix_ua_tap"),
+              "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -520,6 +534,10 @@ struct HcReadArgs {
     uint32_t   rank     = 256;
     float      eps      = kRmsEps;
     bool       has_inj  = true;
+    // P6 AttnNext tap epilogue: when valid, x_in rows are also stored to tap [rows, tap_stride] (BF16, same bits)
+    // by the *_tap variant of the final HcRead stage.
+    BufferView tap;
+    uint32_t   tap_stride = 0;
 };
 
 // M4 fused HcRead tail (qw4_hc_up_mix): x_in = hc_mix(N, rA(W_up . a)) without the u round trip.
@@ -536,6 +554,8 @@ struct HcUpMixArgs {
     uint32_t   a_stride     = 0;    // 0 => rank
     uint32_t   n_row_stride = 0;    // 0 => hc * D
     uint32_t   out_stride   = 0;    // 0 => D
+    BufferView tap;                 // P6: optional tap copy of x_in [rows, tap_stride]
+    uint32_t   tap_stride   = 0;
 };
 
 // qw4_hc_lowrank_act standalone (M3 hc_read stage 3): a = rA(silu(rA(d / hc))), inj = 2 rA(sigmoid(rA(raw / hc))).
@@ -565,6 +585,8 @@ struct HcMixArgs {
     uint32_t   n_row_stride = 0;    // 0 => hc * D
     uint32_t   u_row_stride = 0;    // 0 => hc * D
     uint32_t   out_stride   = 0;    // 0 => D
+    BufferView tap;                 // P6: optional tap copy of x_in [rows, tap_stride]
+    uint32_t   tap_stride   = 0;
 };
 
 struct HcWriteArgs {

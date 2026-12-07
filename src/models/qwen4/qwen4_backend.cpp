@@ -52,9 +52,14 @@ public:
         // MTP speculative decoding by default (the engine downgrades to Off when the bundle has no MTP module or
         // DYNAMO_NO_M3_MTP is set); `--spec off` disables it.
         d.default_spec             = SpecMode::Mtp;
+        // P6 Phase B: standalone DFlash2 (--draft-model) and the Tier-0 suffix cascade on top of either target format.
         d.supported_spec_mask      = (1u << static_cast<uint32_t>(SpecMode::Off)) |
                                      (1u << static_cast<uint32_t>(SpecMode::SuffixOnly)) |
-                                     (1u << static_cast<uint32_t>(SpecMode::Mtp));
+                                     (1u << static_cast<uint32_t>(SpecMode::Cascade)) |
+                                     (1u << static_cast<uint32_t>(SpecMode::Mtp)) |
+                                     (1u << static_cast<uint32_t>(SpecMode::DFlash2)) |
+                                     (1u << static_cast<uint32_t>(SpecMode::SuffixDFlash2)) |
+                                     (1u << static_cast<uint32_t>(SpecMode::SuffixMtp));
         d.default_kv_dtype         = KVDtype::BF16;
         // WHT dtypes require head_dim == 128 (Qwen4 head_dim is 256).
         d.supported_kv_mask        = (1u << static_cast<uint32_t>(KVDtype::BF16)) |
@@ -80,7 +85,11 @@ public:
         // metadata: assume the canonical bundle, which carries the MTP module). Mirrors Qwen4Engine::create.
         const char* no_mtp_env = std::getenv("DYNAMO_NO_M3_MTP");
         const bool  no_mtp = no_mtp_env != nullptr && no_mtp_env[0] != '\0' && std::string_view(no_mtp_env) != "0";
-        uint32_t mtp = (cfg.spec.mode == SpecMode::Mtp && !no_mtp) ? 1u : 0u;
+        const bool want_mtp = cfg.spec.mode == SpecMode::Mtp || cfg.spec.mode == SpecMode::SuffixMtp;
+        uint32_t mtp = (want_mtp && !no_mtp) ? 1u : 0u;
+        // FITQ containers ship no MTP module: the plane exists only with a --mtp-sidecar (validated at load).
+        const bool fitq = info.container == BundleContainer::Fitq;
+        if (fitq && cfg.mtp_sidecar_path.empty()) mtp = 0;
         KVGeometrySpec s{};
         s.num_full_layers      = 10u + mtp; // 35B: 10 full-attn layers (+1 MTP)
         s.num_kv_heads         = 2;
@@ -92,7 +101,7 @@ public:
         // Config-driven geometry when the bundle carries v2 JSON metadata (e.g. tiny fixtures).
         Qwen4Config c;
         if (!info.json_meta.empty() && parse_qwen4_config(info, &c).ok()) {
-            if (!(c.mtp_included && c.mtp_layers == 1)) mtp = 0;
+            if (!fitq && !(c.mtp_included && c.mtp_layers == 1)) mtp = 0;
             s.num_full_layers = c.num_full() + mtp;
             s.num_kv_heads    = c.num_kv_heads;
             s.head_dim        = c.head_dim;
@@ -106,8 +115,10 @@ public:
             return Status::Err(ErrorCode::InvalidArgument, "qwen4::create_engine: null out pointer");
         }
         out->reset();
-        if (info.family != ModelFamily::Qwen4 || info.format_version != kDynamoFormatVersionV2) {
-            return Status::Err(ErrorCode::Unsupported, "qwen4: engine requires a Qwen4 .dynamo v2 bundle");
+        const bool fitq = info.container == BundleContainer::Fitq;
+        if (info.family != ModelFamily::Qwen4 ||
+            (fitq ? info.format_version != 1u : info.format_version != kDynamoFormatVersionV2)) {
+            return Status::Err(ErrorCode::Unsupported, "qwen4: engine requires a Qwen4 .dynamo v2 bundle or FITQ v1 container");
         }
         std::unique_ptr<Qwen4Engine> e;
         Status st = Qwen4Engine::create(cfg, info, &e);
