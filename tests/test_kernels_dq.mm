@@ -1,0 +1,1457 @@
+// tests/test_kernels_dq.mm — G0 property tests + microbenchmarks for the shared DynamoQ kernels (lane p6c-kernels).
+//
+// Spec docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md §3.6 G0 and §5.3:
+//   splitmix   : CPU splitmix64 known-answer vectors (Python packer twin) + seed -> SIGN_BITS expansion.
+//   pack_probe : P3b — exact INT64-style CPU decode of LSB-first two's-complement int8/int4/int2 (spec §1.2 byte
+//                examples, all 256 byte patterns) vs GPU readback through BOTH the STRICT GEMV (one-hot x~) and the
+//                NAX GEMM (identity A, tilek = G K-offset slicing of the sub-byte device tensor, ragged N); injected
+//                bugs (swapped nibble/crumb order, offset-binary, sign-magnitude) are DETECTED.
+//   wht        : P3d — dyn_dq_wht{128,256}_rows 0 ULP vs the CPU unnormalized butterfly for sign_mode 0/1/2, BF16 and
+//                FP32 inputs, BF16 output; sign bits at word boundaries (i = 31, 32, 63); seeded == expanded bits;
+//                wrong seed detected; FP64 Sylvester oracle; H·H = b·I; R = 1..8 rows-exact.
+//   gemv       : G0 + P2a + P3c — dyn_dq_gemv_{i8,i4,i2} x G {64,128} x K {128..10240} x N {16..248320} vs an FP64
+//                oracle on the dequantized weights; row t of R = 1..8 == the 1-row dispatch (0-bit) for the auto and
+//                every forced split_k; bf16 scales; FP32 / Residual epilogues.
+//   nax        : G0 FAST — dyn_dq_gemm_nax_{i8,i4,i2} x G x A modes (BF16 x~ device-direct, FP32 x~ staged, fused
+//                WHT-128 with sign_mode 0/1/2) x ragged M / N vs FP64 oracle; output bounds respected.
+//   a8         : dyn_dq_wht128_i8s_prefill vs CPU (q within 1, s_x rel 1e-6) + dyn_dq_gemm_nax_a8_{i8,i4,i2} vs an
+//                FP64 oracle on the GPU's own int8 activations (exact int32 chunks) and vs the unquantized oracle.
+//   linear     : routed DqKernels::linear under default / DYNAMO_NO_P6C_DQ_NAX / _FUSED_WHT / _I2_NAX / A8 opt-in;
+//                route selection; rows <= 8 chunk parity with 1-row decode (0-bit) under every flag.
+//   gather     : dyn_dq_row_i4_gather exact rA(q * f16(s)) (+ bf16 scales, invalid ids -> 0, copies).
+//   bench      : µs + effective GB/s for dyn_dq_gemv_i4 [2048->8192], [2048->2048] at R = 1, 4, 8 (hot / cold
+//                weights, serial / pipelined) and dyn_dq_gemm_nax_i4 at M = 2048 (device-A vs fused WHT vs pre-pass:
+//                the spec §1.3.3 <= 15% fused-overhead gate) + the A8 route. Informational (never fails on speed).
+//
+// Usage: test_kernels_dq [path/x.metallib] [test-name]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX device.
+
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+
+#include "kernels/dq_kernels.hpp"
+
+#include "dynamo/kernels.hpp"
+#include "dynamo/metal_ctx.hpp"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace dynamo;
+
+namespace {
+
+// =====================================================================================================================
+// Reporting / harness
+// =====================================================================================================================
+int g_checks = 0, g_failures = 0;
+
+bool report(bool ok, const char* fmt, ...) {
+    ++g_checks;
+    if (!ok) ++g_failures;
+    std::printf("  [%s] ", ok ? "PASS" : "FAIL");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vprintf(fmt, ap);
+    va_end(ap);
+    std::printf("\n");
+    return ok;
+}
+
+void note(const char* fmt, ...) {
+    std::printf("  [INFO] ");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vprintf(fmt, ap);
+    va_end(ap);
+    std::printf("\n");
+}
+
+struct Gpu {
+    std::unique_ptr<MetalDevice>        dev;
+    std::unique_ptr<MetalCommandStream> stream;
+    DqKernels                           dk;
+};
+Gpu* g_gpu = nullptr;
+
+DqKernels& DK() { return g_gpu->dk; }
+
+struct Buf {
+    MetalBuffer mb;
+    template <typename T> T* as() const { return static_cast<T*>(mb.host_ptr); }
+    BufferView view() const { return mb.view(); }
+    BufferView at(uint64_t off, uint64_t len) const { return mb.view(off, len); }
+};
+
+Buf make_buf(uint64_t bytes) {
+    Buf b;
+    const Status st = g_gpu->dev->alloc_shared(std::max<uint64_t>(bytes, 16), 256, &b.mb);
+    if (!st.ok() || b.mb.host_ptr == nullptr) {
+        std::fprintf(stderr, "alloc_shared(%" PRIu64 ") failed: %s\n", bytes, st.message.c_str());
+        std::exit(1);
+    }
+    std::memset(b.mb.host_ptr, 0, size_t(b.mb.size));
+    return b;
+}
+
+template <typename F> Status run_frame(F&& enc) {
+    MetalCommandStream& s = *g_gpu->stream;
+    Status st = s.begin_frame();
+    if (!st.ok()) return st;
+    const Status est = enc(s);
+    uint64_t v = 0;
+    st = s.commit(&v);
+    if (!st.ok()) return st;
+    st = s.wait_event(v);
+    if (!st.ok()) return st;
+    return est;
+}
+
+#define RUN_OK(what, ...)                                                                    \
+    do {                                                                                     \
+        const Status _st = run_frame([&](MetalCommandStream& s) -> Status { __VA_ARGS__ }); \
+        if (!_st.ok()) {                                                                     \
+            report(false, "%s: %s", what, _st.message.c_str());                              \
+            return;                                                                          \
+        }                                                                                    \
+    } while (0)
+
+// =====================================================================================================================
+// Numeric helpers
+// =====================================================================================================================
+uint64_t mix64(uint64_t x) {  // independent splitmix64 (test-local RNG + cross-check of dq_splitmix64)
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed) {}
+    uint64_t next() { return mix64(s++ * 0xD6E8FEB86659FD93ull); }
+    double   uni() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }  // [0, 1)
+    double   sym() { return 2.0 * uni() - 1.0; }                                    // [-1, 1)
+    int      irange(int lo, int hi) { return lo + int(next() % uint64_t(hi - lo + 1)); }
+};
+
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+float rA(float f) { return bf2f(f2bf(f)); }
+uint32_t fbits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+uint16_t f2h(float f) {
+    const _Float16 h = static_cast<_Float16>(f);
+    uint16_t b;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+float h2f(uint16_t b) {
+    _Float16 h;
+    std::memcpy(&h, &b, 2);
+    return static_cast<float>(h);
+}
+float scale_f(uint16_t raw, bool bf) { return bf ? bf2f(raw) : h2f(raw); }
+
+// Exact sign flip.
+float sign_apply(float v, bool neg) {
+    uint32_t u = fbits(v) ^ (neg ? 0x80000000u : 0u);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// CPU unnormalized Sylvester butterfly, ascending strides, (lo + hi, lo - hi) — the STRICT GPU sum tree.
+void cpu_wht(float* v, uint32_t b) {
+    for (uint32_t h = 1; h < b; h <<= 1) {
+        for (uint32_t i = 0; i < b; ++i) {
+            if ((i & h) == 0) {
+                const float a = v[i];
+                const float c = v[i | h];
+                v[i] = a + c;
+                v[i | h] = a - c;
+            }
+        }
+    }
+}
+
+// σ_i (true <=> -1) for a sign record.
+struct HostSigns {
+    uint32_t              mode = 0;
+    uint64_t              seed = 0;
+    std::vector<uint32_t> bits;  // mode 1
+    bool neg(uint32_t i) const {
+        if (mode == 1) return ((bits[i >> 5] >> (i & 31)) & 1u) != 0;
+        if (mode == 2) return dq_seed_sign(seed, i);
+        return false;
+    }
+};
+
+// x~ = H_b(σ ⊙ x) for one row (FP32, STRICT order).
+void cpu_rotate_row(const float* x, float* out, uint32_t K, uint32_t b, const HostSigns& sg) {
+    for (uint32_t k = 0; k < K; ++k) out[k] = sign_apply(x[k], sg.neg(k));
+    for (uint32_t k0 = 0; k0 < K; k0 += b) cpu_wht(out + k0, b);
+}
+
+struct Err {
+    double rel_l2 = 0, max_abs = 0, worst_ratio = 0;  // worst |d| / (tol * max(1, |ref|))
+};
+Err compare(const std::vector<double>& ref, const std::vector<float>& got, double abs_tol_factor = 1.5e-2) {
+    double num = 0, den = 0;
+    Err e;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = double(got[i]) - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+        e.max_abs = std::max(e.max_abs, std::fabs(d));
+        e.worst_ratio = std::max(e.worst_ratio, std::fabs(d) / (abs_tol_factor * std::max(1.0, std::fabs(ref[i]))));
+        if (!std::isfinite(got[i])) e.worst_ratio = 1e30;
+    }
+    e.rel_l2 = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    return e;
+}
+
+// =====================================================================================================================
+// Synthetic DynamoQ weights (LSB-first two's complement, row-major [n, k])
+// =====================================================================================================================
+struct HostW {
+    uint32_t              n = 0, k = 0, bits = 4, G = 128;
+    bool                  bf = false;
+    std::vector<int8_t>   q;       // [n, k] decoded values
+    std::vector<uint8_t>  packed;  // [n, k*bits/8]
+    std::vector<uint16_t> s;       // [n, k/G]
+    float                 scale(uint32_t row, uint32_t g) const { return scale_f(s[size_t(row) * (k / G) + g], bf); }
+};
+
+void pack_w(HostW& w) {
+    const uint32_t per = 8 / w.bits;
+    const uint32_t mask = (1u << w.bits) - 1u;
+    w.packed.assign(size_t(w.n) * w.k * w.bits / 8, 0);
+    for (size_t i = 0; i < size_t(w.n) * w.k; ++i) {
+        const uint32_t raw = uint32_t(int32_t(w.q[i])) & mask;
+        w.packed[i / per] = uint8_t(w.packed[i / per] | (raw << ((i % per) * w.bits)));
+    }
+}
+
+// Independent INT64 decode oracle of the spec §1.2 formula.
+int64_t ref_decode(const uint8_t* bytes, size_t idx, uint32_t bits) {
+    const uint32_t per = 8 / bits;
+    const int64_t raw = (bytes[idx * bits / 8] >> ((idx % per) * bits)) & ((1 << bits) - 1);
+    return raw >= (int64_t(1) << (bits - 1)) ? raw - (int64_t(1) << bits) : raw;
+}
+// Injected bugs (P3b negative controls).
+int64_t bug_swapped(const uint8_t* bytes, size_t idx, uint32_t bits) {  // MSB-first within the byte
+    const uint32_t per = 8 / bits;
+    const int64_t raw = (bytes[idx * bits / 8] >> ((per - 1 - idx % per) * bits)) & ((1 << bits) - 1);
+    return raw >= (int64_t(1) << (bits - 1)) ? raw - (int64_t(1) << bits) : raw;
+}
+int64_t bug_offset(const uint8_t* bytes, size_t idx, uint32_t bits) {  // offset-binary
+    const uint32_t per = 8 / bits;
+    const int64_t raw = (bytes[idx * bits / 8] >> ((idx % per) * bits)) & ((1 << bits) - 1);
+    return raw - (int64_t(1) << (bits - 1));
+}
+int64_t bug_signmag(const uint8_t* bytes, size_t idx, uint32_t bits) {  // sign-magnitude
+    const uint32_t per = 8 / bits;
+    const int64_t raw = (bytes[idx * bits / 8] >> ((idx % per) * bits)) & ((1 << bits) - 1);
+    const int64_t mag = raw & ((int64_t(1) << (bits - 1)) - 1);
+    return (raw >> (bits - 1)) ? -mag : mag;
+}
+
+HostW make_w(uint32_t n, uint32_t k, uint32_t bits, uint32_t G, uint64_t seed, bool bf = false) {
+    HostW w;
+    w.n = n;
+    w.k = k;
+    w.bits = bits;
+    w.G = G;
+    w.bf = bf;
+    Rng r(seed);
+    const int lo = -(1 << (bits - 1)), hi = (1 << (bits - 1)) - 1;
+    w.q.resize(size_t(n) * k);
+    for (auto& v : w.q) v = int8_t(r.irange(lo, hi));
+    w.s.resize(size_t(n) * (k / G));
+    const float mag = bits == 8 ? 1.0f / 8192.0f : bits == 4 ? 1.0f / 1024.0f : 1.0f / 256.0f;
+    for (auto& v : w.s) {
+        const float f = float((0.5 + r.uni()) * mag);
+        v = bf ? f2bf(f) : f2h(f);
+    }
+    pack_w(w);
+    return w;
+}
+
+struct DevW {
+    Buf      q, s;
+    DqWeight w;
+};
+DevW upload(const HostW& h) {
+    DevW d;
+    d.q = make_buf(h.packed.size());
+    std::memcpy(d.q.as<void>(), h.packed.data(), h.packed.size());
+    d.s = make_buf(h.s.size() * 2);
+    std::memcpy(d.s.as<void>(), h.s.data(), h.s.size() * 2);
+    d.w.q = d.q.view();
+    d.w.scales = d.s.view();
+    d.w.n = h.n;
+    d.w.k = h.k;
+    d.w.bits = h.bits;
+    d.w.group_size = h.G;
+    d.w.scale_bf16 = h.bf;
+    return d;
+}
+
+// FP64 oracle on the dequantized weights: y[r, n] = Σ_g s[n,g] Σ_{k∈g} q[n,k] a[r,k] for selected rows n.
+std::vector<double> oracle(const HostW& w, const std::vector<float>& a, uint32_t rows, uint32_t a_stride,
+                           const std::vector<uint32_t>& ns) {
+    std::vector<double> y(size_t(rows) * ns.size());
+    // Blocks capture C++ objects by const copy: pass raw pointers only (no copies of the weight vectors).
+    const HostW* wp = &w;
+    const float* ap = a.data();
+    const uint32_t* nsp = ns.data();
+    const size_t nn = ns.size();
+    double* yp = y.data();
+    dispatch_apply(nn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
+        const uint32_t KG = wp->k / wp->G;
+        const uint32_t n = nsp[j];
+        const int8_t* qr = wp->q.data() + size_t(n) * wp->k;
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* ar = ap + size_t(r) * a_stride;
+            double acc = 0;
+            for (uint32_t g = 0; g < KG; ++g) {
+                double pg = 0;
+                for (uint32_t k = g * wp->G; k < (g + 1) * wp->G; ++k) pg += double(qr[k]) * double(ar[k]);
+                acc += pg * double(wp->scale(n, g));
+            }
+            yp[size_t(r) * nn + j] = acc;
+        }
+    });
+    return y;
+}
+
+std::vector<uint32_t> all_rows(uint32_t n) {
+    std::vector<uint32_t> v(n);
+    for (uint32_t i = 0; i < n; ++i) v[i] = i;
+    return v;
+}
+// Row subset for huge N: head, tail, and a strided middle.
+std::vector<uint32_t> sample_rows(uint32_t n) {
+    if (n <= 4096) return all_rows(n);
+    std::vector<uint32_t> v;
+    for (uint32_t i = 0; i < 512; ++i) v.push_back(i);
+    for (uint32_t i = 512; i < n - 512; i += 997) v.push_back(i);
+    for (uint32_t i = n - 512; i < n; ++i) v.push_back(i);
+    return v;
+}
+
+std::vector<float> gather_rows(const float* y, uint32_t rows, uint32_t y_stride, const std::vector<uint32_t>& ns) {
+    std::vector<float> o(size_t(rows) * ns.size());
+    for (uint32_t r = 0; r < rows; ++r)
+        for (size_t j = 0; j < ns.size(); ++j) o[size_t(r) * ns.size() + j] = y[size_t(r) * y_stride + ns[j]];
+    return o;
+}
+std::vector<float> gather_rows_bf(const uint16_t* y, uint32_t rows, uint32_t y_stride, const std::vector<uint32_t>& ns) {
+    std::vector<float> o(size_t(rows) * ns.size());
+    for (uint32_t r = 0; r < rows; ++r)
+        for (size_t j = 0; j < ns.size(); ++j) o[size_t(r) * ns.size() + j] = bf2f(y[size_t(r) * y_stride + ns[j]]);
+    return o;
+}
+
+std::vector<float> rand_vec(size_t n, uint64_t seed, double scale) {
+    Rng r(seed);
+    std::vector<float> v(n);
+    for (auto& x : v) x = float(r.sym() * scale);
+    return v;
+}
+std::vector<uint16_t> to_bf(const std::vector<float>& v) {
+    std::vector<uint16_t> o(v.size());
+    for (size_t i = 0; i < v.size(); ++i) o[i] = f2bf(v[i]);
+    return o;
+}
+std::vector<float> from_bf(const std::vector<uint16_t>& v) {
+    std::vector<float> o(v.size());
+    for (size_t i = 0; i < v.size(); ++i) o[i] = bf2f(v[i]);
+    return o;
+}
+
+template <typename T> Buf upload_vec(const std::vector<T>& v) {
+    Buf b = make_buf(v.size() * sizeof(T));
+    std::memcpy(b.as<void>(), v.data(), v.size() * sizeof(T));
+    return b;
+}
+
+HostSigns make_signs(uint32_t mode, uint32_t K, uint64_t seed) {
+    HostSigns s;
+    s.mode = mode;
+    s.seed = seed;
+    if (mode == 1) {
+        s.bits.resize((K + 31) / 32);
+        dq_expand_sign_seed(seed, K, s.bits.data());
+    }
+    return s;
+}
+
+DqSigns dev_signs(const HostSigns& h, const Buf* bits) {
+    DqSigns d;
+    d.mode = h.mode;
+    d.seed = h.seed;
+    if (h.mode == 1 && bits != nullptr) d.bits = bits->view();
+    return d;
+}
+
+const char* bits_name(uint32_t b) { return b == 8 ? "i8" : b == 4 ? "i4" : "i2"; }
+
+// =====================================================================================================================
+// splitmix
+// =====================================================================================================================
+void test_splitmix() {
+    std::printf("\n-- splitmix64 (sign_mode 2 generator) --\n");
+    // Reference SplitMix64 stream from state 0 (out_i = mix(gamma * (i + 1))): our f(x) = mix(x + gamma) => f(gamma*i).
+    const uint64_t kat[4] = {0xE220A8397B1DCDAFull, 0x6E789E6AA1B965F4ull, 0x06C45D188009454Full, 0xF88BB8A8724C81ECull};
+    bool ok = true;
+    for (uint64_t i = 0; i < 4; ++i) ok &= dq_splitmix64(0x9E3779B97F4A7C15ull * i) == kat[i];
+    report(ok, "dq_splitmix64 known-answer vectors (state 0, 4 outputs)");
+    bool same = true;
+    for (uint64_t x = 0; x < 100000; ++x) {
+        const uint64_t v = x * 0x1234567ull ^ (x << 40);
+        same &= dq_splitmix64(v) == mix64(v);
+    }
+    report(same, "dq_splitmix64 == independent twin on 1e5 inputs");
+    std::vector<uint32_t> bits((300 + 31) / 32, 0xFFFFFFFFu);
+    dq_expand_sign_seed(0xABCDEF0123456789ull, 300, bits.data());
+    bool exp_ok = (bits.back() >> (300 & 31)) == 0;
+    uint32_t negs = 0;
+    for (uint32_t i = 0; i < 300; ++i) {
+        const bool b = ((bits[i >> 5] >> (i & 31)) & 1u) != 0;
+        exp_ok &= b == ((dq_splitmix64(0xABCDEF0123456789ull + i) >> 63) != 0);
+        negs += b ? 1 : 0;
+    }
+    report(exp_ok && negs > 100 && negs < 200, "dq_expand_sign_seed: bit i == splitmix64(seed + i) >> 63, unused bits 0 (%u/300 negative)",
+           negs);
+}
+
+// =====================================================================================================================
+// pack_probe (P3b)
+// =====================================================================================================================
+void test_pack_probe() {
+    std::printf("\n-- pack_probe: LSB-first two's complement int8/int4/int2 (P3b) --\n");
+    {
+        // Spec §1.2 silicon-verified examples.
+        const uint8_t b4[2] = {0x0D, 0x70};
+        const uint8_t b2[2] = {0xDF, 0x80};
+        const bool ok4 = ref_decode(b4, 0, 4) == -3 && ref_decode(b4, 1, 4) == 0 && ref_decode(b4, 2, 4) == 0 &&
+                         ref_decode(b4, 3, 4) == 7;
+        const bool ok2 = ref_decode(b2, 0, 2) == -1 && ref_decode(b2, 1, 2) == -1 && ref_decode(b2, 2, 2) == 1 &&
+                         ref_decode(b2, 3, 2) == -1 && ref_decode(b2, 4, 2) == 0 && ref_decode(b2, 7, 2) == -2;
+        report(ok4 && ok2, "CPU oracle reproduces spec §1.2 examples (0x0D,0x70 -> -3,0,0,7; 0xDF,0x80 -> -1,-1,1,-1,..,-2)");
+    }
+    const uint32_t N = 200, K = 384;  // ragged N (1.56 NAX tiles), K = 3 x 128 = 6 x 64 chunks
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        for (uint32_t G : {64u, 128u}) {
+            // All 256 byte patterns cycled through the matrix + random rows.
+            HostW w;
+            w.n = N;
+            w.k = K;
+            w.bits = bits;
+            w.G = G;
+            w.packed.resize(size_t(N) * K * bits / 8);
+            Rng r(0x51 + bits * 7 + G);
+            for (size_t i = 0; i < w.packed.size(); ++i) w.packed[i] = i < 4096 ? uint8_t(i * 37u + (i >> 8)) : uint8_t(r.next());
+            w.q.resize(size_t(N) * K);
+            for (size_t i = 0; i < w.q.size(); ++i) w.q[i] = int8_t(ref_decode(w.packed.data(), i, bits));
+            w.s.assign(size_t(N) * (K / G), f2h(1.0f));
+            DevW d = upload(w);
+
+            // (a) STRICT GEMV readback: x~ = identity rows, 8 one-hot rows per dispatch, out FP32.
+            Buf xt = make_buf(uint64_t(K) * K * 4);
+            for (uint32_t i = 0; i < K; ++i) xt.as<float>()[size_t(i) * K + i] = 1.0f;
+            Buf yg = make_buf(uint64_t(K) * N * 4);
+            RUN_OK("pack_probe gemv", {
+                for (uint32_t k0 = 0; k0 < K; k0 += 8) {
+                    DqGemvArgs g;
+                    g.w = d.w;
+                    g.xt = xt.at(uint64_t(k0) * K * 4, uint64_t(8) * K * 4);
+                    g.y = yg.at(uint64_t(k0) * N * 4, uint64_t(8) * N * 4);
+                    g.rows = 8;
+                    g.split_k = 1;
+                    g.out_f32 = true;
+                    const Status st = DK().gemv(s, g);
+                    if (!st.ok()) return st;
+                }
+                return Status::Ok();
+            });
+            size_t bad_g = 0, sw = 0, ob = 0, sm = 0, tot = 0;
+            for (uint32_t k = 0; k < K; ++k) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    const float v = yg.as<float>()[size_t(k) * N + n];
+                    const size_t idx = size_t(n) * K + k;
+                    bad_g += v != float(ref_decode(w.packed.data(), idx, bits)) ? 1 : 0;
+                    sw += v != float(bug_swapped(w.packed.data(), idx, bits)) ? 1 : 0;
+                    ob += v != float(bug_offset(w.packed.data(), idx, bits)) ? 1 : 0;
+                    sm += v != float(bug_signmag(w.packed.data(), idx, bits)) ? 1 : 0;
+                    ++tot;
+                }
+            }
+            report(bad_g == 0, "%s G=%u STRICT gemv one-hot readback == INT64 oracle (%zu / %zu mismatches)", bits_name(bits),
+                   G, bad_g, tot);
+            const bool det = (bits == 8 || sw > tot / 4) && ob > tot / 4 && sm > tot / 8;
+            report(det, "%s G=%u injected bugs detected: swapped %zu, offset-binary %zu, sign-magnitude %zu of %zu",
+                   bits_name(bits), G, sw, ob, sm, tot);
+
+            // (b) NAX readback: A = identity (BF16, device-direct), y[m, n] = q[n, m] — exercises the K-offset slicing
+            // (tilek = G) of the sub-byte device tensor and the ragged N tile.
+            if (!DK().has_kernel(dq_nax_kernel(bits))) {
+                note("%s NAX kernel unavailable in this metallib (metal4.1 TU not built) — NAX readback skipped",
+                     bits_name(bits));
+                continue;
+            }
+            Buf a = make_buf(uint64_t(K) * K * 2);
+            for (uint32_t i = 0; i < K; ++i) a.as<uint16_t>()[size_t(i) * K + i] = 0x3F80;  // 1.0
+            Buf yn = make_buf(uint64_t(K) * N * 4);
+            RUN_OK("pack_probe nax", {
+                DqGemmNaxArgs g;
+                g.w = d.w;
+                g.x = a.view();
+                g.y = yn.view();
+                g.rows = K;
+                g.amode = DqAMode::Bf16;
+                g.out_f32 = true;
+                return DK().gemm_nax(s, g);
+            });
+            size_t bad_n = 0;
+            for (uint32_t m = 0; m < K; ++m)
+                for (uint32_t n = 0; n < N; ++n)
+                    bad_n += yn.as<float>()[size_t(m) * N + n] != float(w.q[size_t(n) * K + m]) ? 1 : 0;
+            report(bad_n == 0, "%s G=%u NAX identity readback (tilek=G K-slices, ragged N=%u) exact (%zu mismatches)",
+                   bits_name(bits), G, N, bad_n);
+        }
+    }
+}
+
+// =====================================================================================================================
+// wht (P3d)
+// =====================================================================================================================
+void test_wht() {
+    std::printf("\n-- wht: dyn_dq_wht{128,256}_rows 0-ULP vs CPU butterfly (P3d) --\n");
+    for (uint32_t b : {128u, 256u}) {
+        for (uint32_t K : {128u, 256u, 2048u, 10240u}) {
+            if (K % b) continue;
+            const uint32_t R = 13;
+            const std::vector<float> xf = rand_vec(size_t(R) * K, 0x77 + K + b, 3.0);
+            const std::vector<uint16_t> xb = to_bf(xf);
+            const std::vector<float> xr = from_bf(xb);
+            Buf dxb = upload_vec(xb);
+            Buf dxf = upload_vec(xf);
+            for (uint32_t mode : {0u, 1u, 2u}) {
+                HostSigns hs = make_signs(mode, K, 0x1234567890ABCDEFull + K);
+                if (mode == 1) {  // force the word-boundary positions
+                    hs.bits[0] |= 1u << 31;
+                    if (K > 63) {
+                        hs.bits[1] |= 1u;
+                        hs.bits[1] |= 1u << 31;
+                    }
+                }
+                Buf dbits = mode == 1 ? upload_vec(hs.bits) : make_buf(16);
+                Buf yt = make_buf(uint64_t(R) * K * 4);
+                Buf yt_f = make_buf(uint64_t(R) * K * 4);
+                Buf yb = make_buf(uint64_t(R) * K * 2);
+                RUN_OK("wht", {
+                    DqWhtArgs a;
+                    a.signs = dev_signs(hs, &dbits);
+                    a.rows = R;
+                    a.cols = K;
+                    a.block = b;
+                    a.x = dxb.view();
+                    a.xt = yt.view();
+                    Status st = DK().wht_rows(s, a);
+                    if (!st.ok()) return st;
+                    a.out_bf16 = true;
+                    a.xt = yb.view();
+                    st = DK().wht_rows(s, a);
+                    if (!st.ok()) return st;
+                    a.out_bf16 = false;
+                    a.x_f32 = true;
+                    a.x = dxf.view();
+                    a.xt = yt_f.view();
+                    return DK().wht_rows(s, a);
+                });
+                std::vector<float> ref(size_t(R) * K), ref_f(size_t(R) * K);
+                for (uint32_t r = 0; r < R; ++r) {
+                    cpu_rotate_row(xr.data() + size_t(r) * K, ref.data() + size_t(r) * K, K, b, hs);
+                    cpu_rotate_row(xf.data() + size_t(r) * K, ref_f.data() + size_t(r) * K, K, b, hs);
+                }
+                size_t ulp = 0, ulp_bf = 0, ulp_f = 0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    ulp += fbits(yt.as<float>()[i]) != fbits(ref[i]) ? 1 : 0;
+                    ulp_bf += yb.as<uint16_t>()[i] != f2bf(ref[i]) ? 1 : 0;
+                    ulp_f += fbits(yt_f.as<float>()[i]) != fbits(ref_f[i]) ? 1 : 0;
+                }
+                report(ulp == 0 && ulp_bf == 0 && ulp_f == 0,
+                       "b=%u K=%u sign_mode=%u: FP32 out %zu, BF16 out %zu, FP32 in %zu non-bitwise (of %zu)", b, K, mode,
+                       ulp, ulp_bf, ulp_f, ref.size());
+                if (mode == 2 && K == 2048) {
+                    // seeded (mode 2) == expanded SIGN_BITS (mode 1), and a wrong seed is detected.
+                    HostSigns h1 = make_signs(1, K, hs.seed);
+                    HostSigns hw = make_signs(2, K, hs.seed + 1);
+                    Buf b1 = upload_vec(h1.bits);
+                    Buf y1 = make_buf(uint64_t(R) * K * 4), yw = make_buf(uint64_t(R) * K * 4);
+                    RUN_OK("wht seeds", {
+                        DqWhtArgs a;
+                        a.rows = R;
+                        a.cols = K;
+                        a.block = b;
+                        a.x = dxb.view();
+                        a.signs = dev_signs(h1, &b1);
+                        a.xt = y1.view();
+                        Status st = DK().wht_rows(s, a);
+                        if (!st.ok()) return st;
+                        a.signs = dev_signs(hw, nullptr);
+                        a.xt = yw.view();
+                        return DK().wht_rows(s, a);
+                    });
+                    const bool same = std::memcmp(y1.as<void>(), yt.as<void>(), size_t(R) * K * 4) == 0;
+                    size_t diff = 0;
+                    for (size_t i = 0; i < ref.size(); ++i) diff += fbits(yw.as<float>()[i]) != fbits(ref[i]) ? 1 : 0;
+                    report(same, "b=%u: seeded sign_mode 2 == dq_expand_sign_seed SIGN_BITS sign_mode 1 (bitwise)", b);
+                    report(diff > ref.size() / 2, "b=%u: wrong seed (seed + 1) detected (%zu / %zu differ)", b, diff,
+                           ref.size());
+                }
+                if (mode == 1 && K == 2048) {
+                    // Rows-exact: each row of the 13-row pass == a 1-row pass of that row.
+                    Buf y1 = make_buf(uint64_t(K) * 4);
+                    bool rows_ok = true;
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        RUN_OK("wht rows", {
+                            DqWhtArgs a;
+                            a.rows = 1;
+                            a.cols = K;
+                            a.block = b;
+                            a.x = dxb.at(uint64_t(t) * K * 2, uint64_t(K) * 2);
+                            a.signs = dev_signs(hs, &dbits);
+                            a.xt = y1.view();
+                            return DK().wht_rows(s, a);
+                        });
+                        rows_ok &= std::memcmp(y1.as<void>(), yt.as<float>() + size_t(t) * K, size_t(K) * 4) == 0;
+                    }
+                    report(rows_ok, "b=%u: R-row pass row t == 1-row pass (t = 0..7), 0-bit", b);
+                    // FP64 Sylvester-matrix oracle (H[i][j] = (-1)^popcount(i & j)).
+                    double worst = 0;
+                    for (uint32_t r = 0; r < 2; ++r) {
+                        for (uint32_t blk = 0; blk < 2; ++blk) {
+                            for (uint32_t i = 0; i < b; ++i) {
+                                double acc = 0, mag = 0;
+                                for (uint32_t j = 0; j < b; ++j) {
+                                    const uint32_t kk = blk * b + j;
+                                    const double v = double(xr[size_t(r) * K + kk]) * (hs.neg(kk) ? -1.0 : 1.0);
+                                    acc += (__builtin_popcount(i & j) & 1) ? -v : v;
+                                    mag += std::fabs(v);
+                                }
+                                const double g = yt.as<float>()[size_t(r) * K + blk * b + i];
+                                worst = std::max(worst, std::fabs(g - acc) / std::max(mag, 1e-30));
+                            }
+                        }
+                    }
+                    report(worst < 1e-6, "b=%u: GPU == FP64 Sylvester H_b(σ⊙x) (max |err| / Σ|x| = %.2e)", b, worst);
+                }
+            }
+        }
+        // Involution: H(H x) = b x (unnormalized) on the GPU (FP32 in -> FP32 out twice).
+        {
+            const uint32_t K = 2048, R = 4;
+            const std::vector<float> xf = rand_vec(size_t(R) * K, 0x99 + b, 2.0);
+            Buf dx = upload_vec(xf);
+            Buf t1 = make_buf(uint64_t(R) * K * 4), t2 = make_buf(uint64_t(R) * K * 4);
+            RUN_OK("wht involution", {
+                DqWhtArgs a;
+                a.rows = R;
+                a.cols = K;
+                a.block = b;
+                a.x_f32 = true;
+                a.x = dx.view();
+                a.xt = t1.view();
+                Status st = DK().wht_rows(s, a);
+                if (!st.ok()) return st;
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                a.x = t1.view();
+                a.xt = t2.view();
+                return DK().wht_rows(s, a);
+            });
+            double worst = 0;
+            for (size_t i = 0; i < xf.size(); ++i)
+                worst = std::max(worst, std::fabs(double(t2.as<float>()[i]) / double(b) - double(xf[i])));
+            report(worst < 1e-5, "b=%u: H(H x) / b == x (max abs err %.2e)", b, worst);
+        }
+    }
+    // FP64 CPU property: unrotate ∘ rotate == id (normalized, FP64) <= 1e-12.
+    {
+        const uint32_t b = 128;
+        std::vector<double> x(b), y(b);
+        Rng r(5);
+        for (auto& v : x) v = r.sym();
+        y = x;
+        for (int pass = 0; pass < 2; ++pass)
+            for (uint32_t h = 1; h < b; h <<= 1)
+                for (uint32_t i = 0; i < b; ++i)
+                    if ((i & h) == 0) {
+                        const double a = y[i], c = y[i | h];
+                        y[i] = a + c;
+                        y[i | h] = a - c;
+                    }
+        double worst = 0;
+        for (uint32_t i = 0; i < b; ++i) worst = std::max(worst, std::fabs(y[i] / b - x[i]));
+        report(worst <= 1e-12, "FP64: (H/sqrt(b))^2 == I (max err %.2e)", worst);
+    }
+}
+
+// =====================================================================================================================
+// gemv (G0 + P2a + P3c)
+// =====================================================================================================================
+void test_gemv() {
+    std::printf("\n-- gemv: dyn_dq_gemv_{i8,i4,i2} rows-exact R=1..8 + FP64 oracle (P2a, P3c) --\n");
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {2048, 8192}, {2048, 512}, {512, 2048}, {128, 16},
+                            {256, 32},    {10240, 128}, {2048, 1000}, {512, 1024}};
+    uint64_t seed = 1000;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        for (uint32_t G : {64u, 128u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n;
+                ++seed;
+                HostW w = make_w(N, K, bits, G, seed, /*bf=*/(seed % 5) == 0);
+                DevW d = upload(w);
+                const std::vector<float> xt = rand_vec(size_t(8) * K, ++seed, 8.0);
+                Buf dxt = upload_vec(xt);
+                const uint32_t auto_s = dq_gemv_split_k(N, K, bits);
+                const uint32_t cpr = dq_gemv_chunks_per_row(K, bits);
+                std::vector<uint32_t> splits = {0};
+                for (uint32_t sk : {1u, 2u, 4u, 8u})
+                    if (sk != auto_s && cpr % sk == 0 && (G == 128 || sk <= 2)) splits.push_back(sk);
+                bool rows_ok = true;
+                std::string bad_at;
+                Buf part = make_buf(uint64_t(8) * 8 * N * 4);
+                Buf y1 = make_buf(uint64_t(8) * N * 2);
+                Buf yR = make_buf(uint64_t(8) * N * 2);
+                Buf yf = make_buf(uint64_t(8) * N * 4);
+                for (uint32_t sk : splits) {
+                    // 1-row reference for each t.
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        RUN_OK("gemv R=1", {
+                            DqGemvArgs g;
+                            g.w = d.w;
+                            g.xt = dxt.at(uint64_t(t) * K * 4, uint64_t(K) * 4);
+                            g.y = y1.at(uint64_t(t) * N * 2, uint64_t(N) * 2);
+                            g.part = part.view();
+                            g.rows = 1;
+                            g.split_k = sk;
+                            return DK().gemv(s, g);
+                        });
+                    }
+                    for (uint32_t R = 2; R <= 8; ++R) {
+                        std::memset(yR.as<void>(), 0xA5, size_t(8) * N * 2);
+                        RUN_OK("gemv R", {
+                            DqGemvArgs g;
+                            g.w = d.w;
+                            g.xt = dxt.view();
+                            g.y = yR.view();
+                            g.part = part.view();
+                            g.rows = R;
+                            g.split_k = sk;
+                            return DK().gemv(s, g);
+                        });
+                        if (std::memcmp(yR.as<void>(), y1.as<void>(), size_t(R) * N * 2) != 0) {
+                            rows_ok = false;
+                            bad_at = "split_k=" + std::to_string(sk) + " R=" + std::to_string(R);
+                        }
+                    }
+                }
+                // FP64 oracle (R = 8, FP32 out + BF16 out).
+                RUN_OK("gemv f32", {
+                    DqGemvArgs g;
+                    g.w = d.w;
+                    g.xt = dxt.view();
+                    g.y = yf.view();
+                    g.part = part.view();
+                    g.rows = 8;
+                    g.out_f32 = true;
+                    return DK().gemv(s, g);
+                });
+                const std::vector<uint32_t> ns = sample_rows(N);
+                const std::vector<double> ref = oracle(w, xt, 8, K, ns);
+                const Err ef = compare(ref, gather_rows(yf.as<float>(), 8, N, ns));
+                const Err eb = compare(ref, gather_rows_bf(y1.as<uint16_t>(), 8, N, ns));
+                report(rows_ok && ef.rel_l2 <= 1e-5 && eb.rel_l2 <= 2e-3 && eb.worst_ratio <= 1.0,
+                       "%s G=%-3u [%5u->%6u] split auto=%u sg=%u (+%zu forced): rows-exact %s | FP32 rel_l2 %.1e | "
+                       "BF16 rel_l2 %.1e max_abs %.1e%s",
+                       bits_name(bits), G, K, N, auto_s, dq_gemv_sg_split(N, K, bits, auto_s), splits.size() - 1,
+                       rows_ok ? "0-bit" : bad_at.c_str(), ef.rel_l2, eb.rel_l2, eb.max_abs,
+                       w.bf ? " (bf16 scales)" : "");
+                // Residual epilogue on one shape per (bits, G): y = rA(y0 + rA(v)), v from the FP32 run.
+                if (K == 2048 && N == 2048) {
+                    Buf yr = make_buf(uint64_t(8) * N * 2);
+                    Rng rr(seed);
+                    for (size_t i = 0; i < size_t(8) * N; ++i) yr.as<uint16_t>()[i] = f2bf(float(rr.sym()));
+                    std::vector<uint16_t> y0(yr.as<uint16_t>(), yr.as<uint16_t>() + size_t(8) * N);
+                    RUN_OK("gemv residual", {
+                        DqGemvArgs g;
+                        g.w = d.w;
+                        g.xt = dxt.view();
+                        g.y = yr.view();
+                        g.part = part.view();
+                        g.rows = 8;
+                        g.residual = true;
+                        return DK().gemv(s, g);
+                    });
+                    size_t bad = 0;
+                    for (size_t i = 0; i < size_t(8) * N; ++i)
+                        bad += yr.as<uint16_t>()[i] != f2bf(bf2f(y0[i]) + rA(yf.as<float>()[i])) ? 1 : 0;
+                    report(bad == 0, "%s G=%u residual epilogue y = rA(y + rA(v)) exact (%zu mismatches)", bits_name(bits), G,
+                           bad);
+                }
+            }
+        }
+    }
+    // [2048 -> 248320] (lm_head scale, full GPU dispatch; oracle on head/tail/strided rows), i8 + i4 + i2 (G = 64).
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        const uint32_t K = 2048, N = 248320;
+        HostW w = make_w(N, K, bits, bits == 2 ? 64 : 128, 0xBEEF + bits);
+        DevW d = upload(w);
+        const std::vector<float> xt = rand_vec(size_t(8) * K, 0xCAFE, 8.0);
+        Buf dxt = upload_vec(xt);
+        Buf y1 = make_buf(uint64_t(8) * N * 2), yR = make_buf(uint64_t(8) * N * 2), yf = make_buf(uint64_t(8) * N * 4);
+        Buf part = make_buf(uint64_t(8) * 8 * N * 4);
+        for (uint32_t t = 0; t < 8; ++t) {
+            RUN_OK("gemv lm R=1", {
+                DqGemvArgs g;
+                g.w = d.w;
+                g.xt = dxt.at(uint64_t(t) * K * 4, uint64_t(K) * 4);
+                g.y = y1.at(uint64_t(t) * N * 2, uint64_t(N) * 2);
+                g.part = part.view();
+                g.rows = 1;
+                return DK().gemv(s, g);
+            });
+        }
+        RUN_OK("gemv lm R=8", {
+            DqGemvArgs g;
+            g.w = d.w;
+            g.xt = dxt.view();
+            g.y = yR.view();
+            g.part = part.view();
+            g.rows = 8;
+            Status st = DK().gemv(s, g);
+            if (!st.ok()) return st;
+            g.y = yf.view();
+            g.out_f32 = true;
+            return DK().gemv(s, g);
+        });
+        const bool rows_ok = std::memcmp(y1.as<void>(), yR.as<void>(), size_t(8) * N * 2) == 0;
+        const std::vector<uint32_t> ns = sample_rows(N);
+        const Err ef = compare(oracle(w, xt, 8, K, ns), gather_rows(yf.as<float>(), 8, N, ns));
+        report(rows_ok && ef.rel_l2 <= 1e-5, "%s [2048->248320] split=%u: R=8 == 8x R=1 %s, FP32 rel_l2 %.1e (%zu rows)",
+               bits_name(bits), dq_gemv_split_k(N, K, bits), rows_ok ? "0-bit" : "MISMATCH", ef.rel_l2, ns.size());
+    }
+}
+
+// =====================================================================================================================
+// nax (G0 FAST)
+// =====================================================================================================================
+void test_nax() {
+    std::printf("\n-- nax: dyn_dq_gemm_nax_{i8,i4,i2} (bfloat x int{8,4b,2b} -> float) vs FP64 oracle --\n");
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {512, 2048}, {384, 200}, {2048, 520}};
+    const uint32_t Ms[] = {9, 17, 64, 65, 130};
+    uint64_t seed = 5000;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        if (!DK().has_kernel(dq_nax_kernel(bits))) {
+            note("dyn_dq_gemm_nax_%s unavailable (metal4.1 TU absent) — skipped", bits_name(bits));
+            continue;
+        }
+        for (uint32_t G : {64u, 128u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n, Mmax = 130;
+                ++seed;
+                HostW w = make_w(N, K, bits, G, seed, (seed % 3) == 0);
+                DevW d = upload(w);
+                const std::vector<float> xf = rand_vec(size_t(Mmax) * K, ++seed, 2.0);
+                const std::vector<uint16_t> xb = to_bf(xf);
+                const std::vector<float> xr = from_bf(xb);
+                Buf dx = upload_vec(xb);
+                const uint32_t sign_modes[] = {1u, 2u, 0u};
+                for (uint32_t smode : sign_modes) {
+                    if (smode == 0 && K == 2048 && N == 2048) continue;
+                    const HostSigns hs = make_signs(smode, K, 0x5EED0000ull + seed);
+                    Buf dbits = smode == 1 ? upload_vec(hs.bits) : make_buf(16);
+                    std::vector<float> xt(size_t(Mmax) * K), xa(size_t(Mmax) * K);
+                    for (uint32_t m = 0; m < Mmax; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+                    for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+                    const std::vector<uint32_t> ns = all_rows(N);
+                    const std::vector<double> ref = oracle(w, xa, Mmax, K, ns);
+                    Buf dxt = upload_vec(xt);
+                    Buf dxa = upload_vec(to_bf(xt));
+                    const DqAMode modes[] = {DqAMode::Fused, DqAMode::Bf16, DqAMode::F32};
+                    for (DqAMode am : modes) {
+                        if (smode != 1 && am != DqAMode::Fused) continue;  // device-A modes are sign-independent
+                        double worst_rel = 0, worst_ratio = 0;
+                        bool bounds_ok = true;
+                        for (uint32_t M : Ms) {
+                            Buf yf = make_buf(uint64_t(Mmax) * N * 4);
+                            Buf yb = make_buf(uint64_t(Mmax) * N * 2);
+                            std::memset(yb.as<void>(), 0x7B, size_t(Mmax) * N * 2);
+                            RUN_OK("nax", {
+                                DqGemmNaxArgs g;
+                                g.w = d.w;
+                                g.rows = M;
+                                g.amode = am;
+                                g.signs = dev_signs(hs, &dbits);
+                                g.x = am == DqAMode::Fused ? dx.view() : am == DqAMode::Bf16 ? dxa.view() : dxt.view();
+                                g.y = yf.view();
+                                g.out_f32 = true;
+                                Status st = DK().gemm_nax(s, g);
+                                if (!st.ok()) return st;
+                                g.y = yb.view();
+                                g.out_f32 = false;
+                                return DK().gemm_nax(s, g);
+                            });
+                            const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
+                            const Err ef = compare(refM, gather_rows(yf.as<float>(), M, N, ns));
+                            const Err eb = compare(refM, gather_rows_bf(yb.as<uint16_t>(), M, N, ns));
+                            worst_rel = std::max({worst_rel, ef.rel_l2 * 20.0, eb.rel_l2});
+                            worst_ratio = std::max(worst_ratio, eb.worst_ratio);
+                            for (size_t i = size_t(M) * N; i < size_t(Mmax) * N; ++i) bounds_ok &= yb.as<uint16_t>()[i] == 0x7B7B;
+                        }
+                        const char* an = am == DqAMode::Fused ? "fused" : am == DqAMode::Bf16 ? "bf16x~" : "f32x~";
+                        report(worst_rel <= 2e-3 && worst_ratio <= 1.0 && bounds_ok,
+                               "%s G=%-3u [%4u->%4u] A=%-6s σ=%u M={9..130}: rel_l2 %.1e (FP32 x20 / BF16), max ratio %.2f, "
+                               "bounds %s%s",
+                               bits_name(bits), G, K, N, an, smode, worst_rel, worst_ratio, bounds_ok ? "ok" : "VIOLATED",
+                               w.bf ? " (bf16 scales)" : "");
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
+// a8 (opt-in A8 prefill)
+// =====================================================================================================================
+void test_a8() {
+    std::printf("\n-- a8: dyn_dq_wht128_i8s_prefill + dyn_dq_gemm_nax_a8_{i8,i4,i2} --\n");
+    const uint32_t K = 2048, M = 130;
+    const std::vector<float> xf = rand_vec(size_t(M) * K, 0xA8, 2.0);
+    const std::vector<uint16_t> xb = to_bf(xf);
+    const std::vector<float> xr = from_bf(xb);
+    const HostSigns hs = make_signs(2, K, 0xA8A8A8A8ull);
+    Buf dx = upload_vec(xb);
+    Buf q = make_buf(uint64_t(M) * K), sx = make_buf(uint64_t(M) * (K / 128) * 4);
+    RUN_OK("i8s prefill", {
+        DqI8sArgs a;
+        a.x = dx.view();
+        a.signs = dev_signs(hs, nullptr);
+        a.act.q = q.view();
+        a.act.s_x = sx.view();
+        a.rows = M;
+        a.cols = K;
+        return DK().wht_i8s_prefill(s, a);
+    });
+    std::vector<float> xt(size_t(M) * K);
+    for (uint32_t m = 0; m < M; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+    double s_err = 0;
+    int q_diff = 0;
+    size_t q_ne = 0;
+    bool no_m128 = true;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t b = 0; b < K / 128; ++b) {
+            float amax = 0;
+            for (uint32_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xt[size_t(m) * K + b * 128 + i]));
+            const float sref = amax / 127.0f;
+            const float sg = sx.as<float>()[size_t(m) * (K / 128) + b];
+            s_err = std::max(s_err, std::fabs(double(sg) - sref) / std::max(double(sref), 1e-30));
+            for (uint32_t i = 0; i < 128; ++i) {
+                const size_t idx = size_t(m) * K + b * 128 + i;
+                const int qr = sref > 0 ? int(std::clamp(std::nearbyint(xt[idx] / sref), -127.0f, 127.0f)) : 0;
+                const int qg = int(reinterpret_cast<const int8_t*>(q.as<void>())[idx]);
+                q_diff = std::max(q_diff, std::abs(qg - qr));
+                q_ne += qg != qr ? 1 : 0;
+                no_m128 &= qg != -128;
+            }
+        }
+    }
+    report(s_err <= 1e-6 && q_diff <= 1 && no_m128,
+           "wht128_i8s_prefill: s_x rel err %.1e, max |q - q_ref| = %d (%zu tie flips), -128 never produced", s_err, q_diff,
+           q_ne);
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        if (!DK().has_kernel(dq_nax_a8_kernel(bits))) {
+            note("dyn_dq_gemm_nax_a8_%s unavailable (metal4.1 TU absent) — skipped", bits_name(bits));
+            continue;
+        }
+        for (uint32_t G : {64u, 128u}) {
+            for (uint32_t N : {2048u, 200u}) {
+                HostW w = make_w(N, K, bits, G, 0xA80 + bits * 3 + G + N);
+                DevW d = upload(w);
+                Buf yf = make_buf(uint64_t(M) * N * 4);
+                RUN_OK("a8 gemm", {
+                    DqGemmNaxA8Args g;
+                    g.w = d.w;
+                    g.act.q = q.view();
+                    g.act.s_x = sx.view();
+                    g.y = yf.view();
+                    g.rows = M;
+                    g.out_f32 = true;
+                    return DK().gemm_nax_a8(s, g);
+                });
+                // Oracle on the GPU's own quantized activations: a[m,k] = q * s_x (exact chunk sums).
+                std::vector<double> ref(size_t(M) * N);
+                const int8_t* qp = reinterpret_cast<const int8_t*>(q.as<void>());
+                const float* sxp = sx.as<float>();
+                const HostW* wp = &w;
+                double* rp = ref.data();
+                const uint32_t KG = K / G;
+                dispatch_apply(N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+                    for (uint32_t m = 0; m < M; ++m) {
+                        double acc = 0;
+                        for (uint32_t g = 0; g < KG; ++g) {
+                            int64_t c = 0;
+                            for (uint32_t k = g * G; k < (g + 1) * G; ++k)
+                                c += int64_t(wp->q[n * K + k]) * int64_t(qp[size_t(m) * K + k]);
+                            acc += double(sxp[size_t(m) * (K / 128) + (g * G) / 128]) *
+                                   double(wp->scale(uint32_t(n), g)) * double(c);
+                        }
+                        rp[size_t(m) * N + n] = acc;
+                    }
+                });
+                const Err e = compare(ref, std::vector<float>(yf.as<float>(), yf.as<float>() + size_t(M) * N));
+                // Against the unquantized (BF16-activation) oracle: lossy, loose sanity bound.
+                std::vector<float> xa(xt.size());
+                for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+                const Err el = compare(oracle(w, xa, M, K, all_rows(N)),
+                                       std::vector<float>(yf.as<float>(), yf.as<float>() + size_t(M) * N));
+                report(e.rel_l2 <= 1e-5 && el.rel_l2 <= 3e-2,
+                       "a8_%s G=%-3u N=%4u M=%u: vs own-q oracle rel_l2 %.1e | vs BF16-activation oracle %.1e (lossy)",
+                       bits_name(bits), G, N, M, e.rel_l2, el.rel_l2);
+            }
+        }
+    }
+}
+
+// =====================================================================================================================
+// linear (routes + rollback flags)
+// =====================================================================================================================
+void test_linear() {
+    std::printf("\n-- linear: routed composite under default / rollback / opt-in flags --\n");
+    const DqOpts saved = DK().opts();
+    struct Flag {
+        const char* name;
+        DqOpts      o;
+    };
+    DqOpts def;
+    DqOpts no_nax;
+    no_nax.nax = false;
+    DqOpts no_fused;
+    no_fused.fused_wht = false;
+    DqOpts no_i2;
+    no_i2.i2_nax = false;
+    DqOpts a8;
+    a8.a8_prefill = true;
+    const Flag flags[] = {{"default", def},
+                          {"NO_P6C_DQ_NAX", no_nax},
+                          {"NO_P6C_DQ_FUSED_WHT", no_fused},
+                          {"NO_P6C_DQ_I2_NAX", no_i2},
+                          {"P6_A8_PREFILL", a8}};
+    const uint32_t K = 2048, N = 1024;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        for (uint32_t rot : {128u, 256u}) {
+            HostW w = make_w(N, K, bits, bits == 2 ? 64 : 128, 0x11E + bits + rot);
+            DevW d = upload(w);
+            const uint32_t Mmax = 72;
+            const std::vector<float> xf = rand_vec(size_t(Mmax) * K, 0x22E + bits + rot, 2.0);
+            const std::vector<uint16_t> xb = to_bf(xf);
+            const std::vector<float> xr = from_bf(xb);
+            const HostSigns hs = make_signs(1, K, 0x3E3E + bits);
+            Buf dbits = upload_vec(hs.bits);
+            Buf dx = upload_vec(xb);
+            std::vector<float> xt(size_t(Mmax) * K), xa(xt.size());
+            for (uint32_t m = 0; m < Mmax; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, rot, hs);
+            for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+            const std::vector<double> ref_t = oracle(w, xt, Mmax, K, all_rows(N));
+            const std::vector<double> ref_a = oracle(w, xa, Mmax, K, all_rows(N));
+            Buf ws = make_buf(DqKernels::workspace_bytes(Mmax, K, N, bits));
+            // 1-row decode references (STRICT): row t alone.
+            std::vector<std::vector<uint16_t>> dec(13);
+            for (const Flag& f : flags) {
+                DK().set_opts(f.o);
+                for (uint32_t M : {1u, 5u, 8u, 13u, 64u, 72u}) {
+                    const DqRoute r = DK().route(M, bits, rot);
+                    Buf y = make_buf(uint64_t(Mmax) * N * 2);
+                    RUN_OK("linear", {
+                        DqLinearArgs a;
+                        a.w = d.w;
+                        a.x = dx.view();
+                        a.signs = dev_signs(hs, &dbits);
+                        a.rot = rot;
+                        a.y = y.view();
+                        a.workspace = ws.view();
+                        a.rows = M;
+                        return DK().linear(s, a);
+                    });
+                    const bool strict = r == DqRoute::StrictGemv;
+                    const std::vector<double>& ref = strict ? ref_t : ref_a;
+                    const Err e = compare(std::vector<double>(ref.begin(), ref.begin() + size_t(M) * N),
+                                          gather_rows_bf(y.as<uint16_t>(), M, N, all_rows(N)));
+                    const bool a8 = r == DqRoute::NaxA8;
+                    const double tol = a8 ? 3e-2 : 2e-3;
+                    // Lossy A8 (int8 activations, per-128-block amax/127): the error of each output is a sum of K
+                    // quantization residuals weighted by w, i.e. it scales with the OUTPUT RMS, not with max(1, |ref|)
+                    // per element. Elementwise A8 bound: max_abs <= 5 x (rel_l2 ceiling) x rms(ref) = 0.15 rms(ref)
+                    // (a ~5-sigma tail of the allowed rel_l2; observed ~4.5 x 6.9e-3 ~ 0.03 rms on i8).
+                    double ref_ss = 0;
+                    for (size_t i = 0; i < size_t(M) * N; ++i) ref_ss += ref[i] * ref[i];
+                    const double ref_rms = std::sqrt(ref_ss / double(size_t(M) * N));
+                    const double a8_abs = 5.0 * tol * ref_rms;
+                    const bool elem_ok = a8 ? e.max_abs <= a8_abs : e.worst_ratio <= 1.0;
+                    bool parity = true;
+                    if (strict) {
+                        // Rows-exact chunking: every row == the 1-row decode of that row (computed once, default flags).
+                        for (uint32_t t = 0; t < std::min(M, 13u); ++t) {
+                            if (dec[t].empty()) {
+                                Buf y1 = make_buf(uint64_t(N) * 2);
+                                Buf ws1 = make_buf(DqKernels::workspace_bytes(1, K, N, bits));
+                                RUN_OK("linear 1-row", {
+                                    DqLinearArgs a;
+                                    a.w = d.w;
+                                    a.x = dx.at(uint64_t(t) * K * 2, uint64_t(K) * 2);
+                                    a.signs = dev_signs(hs, &dbits);
+                                    a.rot = rot;
+                                    a.y = y1.view();
+                                    a.workspace = ws1.view();
+                                    a.rows = 1;
+                                    return DK().linear(s, a);
+                                });
+                                dec[t].assign(y1.as<uint16_t>(), y1.as<uint16_t>() + N);
+                            }
+                            parity &= std::memcmp(dec[t].data(), y.as<uint16_t>() + size_t(t) * N, size_t(N) * 2) == 0;
+                        }
+                    }
+                    const bool route_ok =
+                        (M <= 8 || !f.o.nax || (bits == 2 && !f.o.i2_nax)) ? strict
+                        : (f.o.a8_prefill && M >= 64 && rot == 128 && DK().has_kernel(dq_nax_a8_kernel(bits)))
+                            ? r == DqRoute::NaxA8
+                            : true;
+                    report(e.rel_l2 <= tol && elem_ok && parity && route_ok,
+                           "%s rot=%u %-20s M=%2u route=%-11s rel_l2 %.1e max_abs %.2e worst_ratio %.2f%s%.2e%s",
+                           bits_name(bits), rot, f.name, M, dq_route_name(r), e.rel_l2, e.max_abs, e.worst_ratio,
+                           a8 ? " | A8 bound 0.15 rms(ref) = " : " | rms(ref) ", a8 ? a8_abs : ref_rms,
+                           strict ? (parity ? " | rows == 1-row decode (0-bit)" : " | ROW PARITY FAIL") : "");
+                }
+            }
+            DK().set_opts(saved);
+        }
+    }
+}
+
+// =====================================================================================================================
+// gather
+// =====================================================================================================================
+void test_gather() {
+    std::printf("\n-- gather: dyn_dq_row_i4_gather rA(q * f16(s_r)) --\n");
+    const uint32_t rows = 1000, dim = 128, T = 9, heads = 3;
+    for (bool bf : {false, true}) {
+        HostW w = make_w(rows, dim, 4, 128, 0x6A + (bf ? 1 : 0), bf);
+        std::vector<uint16_t> sr(rows);
+        Rng r(0x6B);
+        for (auto& v : sr) v = bf ? f2bf(float(r.uni() * 4.0 + 1e-3)) : f2h(float(r.uni() * 4.0 + 1e-3));
+        // Edge scales: fp16 subnormal 2^-24 (exact via the integer decoder) / smallest normal bf16 2^-126 (products
+        // stay normal FP32, so no denormal-flush ambiguity).
+        sr[3] = bf ? uint16_t(0x0080) : uint16_t(0x0001);
+        std::vector<int32_t> ids(size_t(T) * heads);
+        for (auto& v : ids) v = int32_t(r.next() % rows);
+        ids[0] = 3;
+        ids[1] = -1;
+        ids[2] = int32_t(rows);  // invalid -> zeros
+        ids[5] = int32_t(rows - 1);
+        Buf dt = upload_vec(w.packed), ds = upload_vec(sr), di = upload_vec(ids);
+        const uint32_t copies = 2, ostride = copies * heads * dim;
+        Buf out = make_buf(uint64_t(T) * ostride * 2);
+        RUN_OK("gather", {
+            DqRowGatherArgs a;
+            a.table = dt.view();
+            a.scales = ds.view();
+            a.ids = di.view();
+            a.out = out.view();
+            a.tokens = T;
+            a.dim = dim;
+            a.table_rows = rows;
+            a.heads = heads;
+            a.copies = copies;
+            a.scale_bf16 = bf;
+            return DK().row_i4_gather(s, a);
+        });
+        size_t bad = 0;
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t c = 0; c < copies; ++c)
+                for (uint32_t h = 0; h < heads; ++h) {
+                    const int32_t id = ids[size_t(t) * heads + h];
+                    const bool valid = id >= 0 && uint32_t(id) < rows;
+                    for (uint32_t k = 0; k < dim; ++k) {
+                        const uint16_t want =
+                            valid ? f2bf(float(w.q[size_t(id) * dim + k]) * scale_f(sr[size_t(id)], bf)) : uint16_t(0);
+                        bad += out.as<uint16_t>()[size_t(t) * ostride + c * heads * dim + h * dim + k] != want ? 1 : 0;
+                    }
+                }
+        report(bad == 0, "row_i4_gather (%s scales, %u heads, %u copies, invalid ids -> 0): %zu mismatches",
+               bf ? "bf16" : "fp16", heads, copies, bad);
+    }
+}
+
+// =====================================================================================================================
+// bench (informational)
+// =====================================================================================================================
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+template <typename F> double time_frame(F&& enc, uint32_t iters, bool* ok) {
+    const Status st = run_frame(enc);
+    if (!st.ok()) {
+        report(false, "bench: %s", st.message.c_str());
+        *ok = false;
+        return 0;
+    }
+    return g_gpu->stream->last_gpu_duration_us() / double(iters);
+}
+
+void test_bench() {
+    std::printf("\n-- bench: dyn_dq_gemv_i4 / dyn_dq_gemm_nax_i4 (informational; log macmon alongside, AGENTS.md §6) --\n");
+    bool ok = true;
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 8192}, {2048, 2048}};
+    for (const Shape& sh : shapes) {
+        const uint32_t K = sh.k, N = sh.n, bits = 4, G = 128;
+        const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+        const uint64_t per = align_up(wb, 16384) + align_up(sb, 16384);
+        const uint32_t copies = uint32_t(std::max<uint64_t>(1, (768ull << 20) / per));  // > SLC => DRAM-bound
+        Buf big = make_buf(per * copies);
+        std::memset(big.as<void>(), 0x5A, size_t(per * copies));
+        for (uint32_t c = 0; c < copies; ++c) {
+            uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * per + align_up(wb, 16384));
+            for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;  // fp16 0.0625
+        }
+        auto weight = [&](uint32_t c) {
+            DqWeight w;
+            w.q = big.at(c * per, wb);
+            w.scales = big.at(c * per + align_up(wb, 16384), sb);
+            w.n = N;
+            w.k = K;
+            w.bits = bits;
+            w.group_size = G;
+            return w;
+        };
+        Buf xt = upload_vec(rand_vec(size_t(8) * K, 1, 4.0));
+        Buf y = make_buf(uint64_t(8) * N * 2);
+        Buf part = make_buf(uint64_t(8) * 8 * N * 4);
+        const uint32_t S = dq_gemv_split_k(N, K, bits);
+        for (uint32_t R : {1u, 4u, 8u}) {
+            double us[4] = {0, 0, 0, 0};  // hot serial, hot pipelined, cold serial, cold pipelined
+            for (int v = 0; v < 4; ++v) {
+                const bool cold = v >= 2, serial = (v % 2) == 0;
+                const uint32_t iters = cold ? std::min<uint32_t>(copies, 200) : 200;
+                auto enc = [&](MetalCommandStream& s) -> Status {
+                    for (uint32_t i = 0; i < iters; ++i) {
+                        DqGemvArgs g;
+                        g.w = weight(cold ? i % copies : 0);
+                        g.xt = xt.view();
+                        g.y = y.view();
+                        g.part = part.view();
+                        g.rows = R;
+                        const Status st = DK().gemv(s, g);
+                        if (!st.ok()) return st;
+                        if (serial || S > 1) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                    return Status::Ok();
+                };
+                time_frame(enc, iters, &ok);  // warm-up
+                us[v] = time_frame(enc, iters, &ok);
+            }
+            const double bytes = double(wb + sb);
+            std::printf("  [BENCH] dyn_dq_gemv_i4 [%u->%u] R=%u split=%u sg=%u: hot %.2f us (%.0f GB/s) | hot-pipelined "
+                        "%.2f us (%.0f GB/s) | cold %.2f us (%.0f GB/s) | cold-pipelined %.2f us (%.0f GB/s)\n",
+                        K, N, R, S, dq_gemv_sg_split(N, K, bits, S), us[0], bytes / us[0] / 1e3, us[1],
+                        bytes / us[1] / 1e3, us[2], bytes / us[2] / 1e3, us[3], bytes / us[3] / 1e3);
+        }
+    }
+    // NAX prefill M = 2048: device-A GEMM only vs fused WHT-128 vs standalone pre-pass (+ A8 route).
+    for (const Shape& sh : shapes) {
+        const uint32_t K = sh.k, N = sh.n, M = 2048;
+        HostW hw = make_w(N, K, 4, 128, 77);
+        DevW d = upload(hw);
+        Buf x = upload_vec(to_bf(rand_vec(size_t(M) * K, 2, 2.0)));
+        Buf xtb = make_buf(uint64_t(M) * K * 2);
+        Buf y = make_buf(uint64_t(M) * N * 2);
+        Buf q = make_buf(uint64_t(M) * K), sx = make_buf(uint64_t(M) * (K / 128) * 4);
+        HostSigns hs = make_signs(1, K, 9);
+        Buf dbits = upload_vec(hs.bits);
+        const uint32_t iters = 20;
+        auto gemm = [&](MetalCommandStream& s, DqAMode am) {
+            DqGemmNaxArgs g;
+            g.w = d.w;
+            g.rows = M;
+            g.amode = am;
+            g.x = am == DqAMode::Fused ? x.view() : xtb.view();
+            g.signs = dev_signs(hs, &dbits);
+            g.y = y.view();
+            return DK().gemm_nax(s, g);
+        };
+        auto rot = [&](MetalCommandStream& s) {
+            DqWhtArgs a;
+            a.x = x.view();
+            a.xt = xtb.view();
+            a.rows = M;
+            a.cols = K;
+            a.signs = dev_signs(hs, &dbits);
+            a.out_bf16 = true;
+            return DK().wht_rows(s, a);
+        };
+        auto loop = [&](int variant) {
+            return [&, variant](MetalCommandStream& s) -> Status {
+                for (uint32_t i = 0; i < iters; ++i) {
+                    Status st;
+                    if (variant == 0) {
+                        st = gemm(s, DqAMode::Bf16);
+                    } else if (variant == 1) {
+                        st = gemm(s, DqAMode::Fused);
+                    } else if (variant == 2) {
+                        st = rot(s);
+                        if (st.ok()) {
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            st = gemm(s, DqAMode::Bf16);
+                        }
+                    } else if (variant == 3) {
+                        st = rot(s);
+                    } else {
+                        DqI8sArgs ia;
+                        ia.x = x.view();
+                        ia.signs = dev_signs(hs, &dbits);
+                        ia.act.q = q.view();
+                        ia.act.s_x = sx.view();
+                        ia.rows = M;
+                        ia.cols = K;
+                        st = DK().wht_i8s_prefill(s, ia);
+                        if (st.ok()) {
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            DqGemmNaxA8Args g;
+                            g.w = d.w;
+                            g.act = ia.act;
+                            g.y = y.view();
+                            g.rows = M;
+                            st = DK().gemm_nax_a8(s, g);
+                        }
+                    }
+                    if (!st.ok()) return st;
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+        };
+        double us[5];
+        for (int v = 0; v < 5; ++v) {
+            time_frame(loop(v), iters, &ok);
+            us[v] = time_frame(loop(v), iters, &ok);
+        }
+        const double flop = 2.0 * M * N * K;
+        std::printf("  [BENCH] dyn_dq_gemm_nax_i4 [%u->%u] M=%u: GEMM(bf16 x~ device-A) %.1f us (%.1f TFLOPS) | fused WHT "
+                    "%.1f us (+%.1f%%) | pre-pass rot %.1f + GEMM = %.1f us (+%.1f%%) | A8 (i8s + a8_i4) %.1f us (%.2fx)\n",
+                    K, N, M, us[0], flop / us[0] / 1e6, us[1], 100.0 * (us[1] / us[0] - 1.0), us[3], us[2],
+                    100.0 * (us[2] / us[0] - 1.0), us[4], us[2] / us[4]);
+        std::printf("  [BENCH]   spec §1.3.3 gate: fused overhead must be <= 15%% and not worse than the pre-pass "
+                    "(fused %.1f%% vs pre-pass %.1f%%) => %s\n",
+                    100.0 * (us[1] / us[0] - 1.0), 100.0 * (us[2] / us[0] - 1.0),
+                    (us[1] <= 1.15 * us[0] && us[1] <= us[2]) ? "fused OK" : "fused LOSES (consider default pre-pass)");
+    }
+    report(ok, "bench dispatches completed (timings are informational)");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        std::printf("=== dynamo DynamoQ kernel G0 suite (tests/test_kernels_dq) ===\n");
+        Gpu gpu;
+        g_gpu = &gpu;
+        Status st = MetalDevice::create(&gpu.dev);
+        if (!st.ok()) {
+            std::printf("SKIP: no Metal 4 device (%s)\n", st.message.c_str());
+            return 77;
+        }
+        if (!gpu.dev->caps().supports_nax) {
+            std::printf("SKIP: device %s has no NAX (Apple M5+ required)\n", gpu.dev->caps().name.c_str());
+            return 77;
+        }
+        EngineConfig cfg{};
+        const char* only = nullptr;
+        for (int i = 1; i < argc; ++i) {
+            const size_t n = std::strlen(argv[i]);
+            if (n > 9 && std::strcmp(argv[i] + n - 9, ".metallib") == 0) {
+                cfg.metallib_path = argv[i];
+            } else {
+                only = argv[i];
+            }
+        }
+        std::string path;
+        st = resolve_metallib_path(cfg, "qwen4.metallib", &path);
+        if (st.ok()) st = gpu.dev->load_metallib(path);
+        if (st.ok()) st = MetalCommandStream::create(*gpu.dev, kMaxArgTableSlots, &gpu.stream);
+        if (st.ok()) st = gpu.dk.init(*gpu.dev);
+        if (!st.ok()) {
+            std::fprintf(stderr, "FAIL: setup: %s\n", st.message.c_str());
+            return 1;
+        }
+        const DqOpts o = gpu.dk.opts();
+        std::printf("Device: %s | metallib: %s | opts: nax=%d fused_wht=%d i2_nax=%d a8=%d (env) | i2 NAX kernels: %s\n",
+                    gpu.dev->caps().name.c_str(), path.c_str(), int(o.nax), int(o.fused_wht), int(o.i2_nax),
+                    int(o.a8_prefill), gpu.dk.has_kernel(DqKernel::NaxI2) ? "present (metal4.1)" : "absent");
+        struct T {
+            const char* name;
+            void (*fn)();
+        };
+        const T tests[] = {{"splitmix", test_splitmix}, {"pack_probe", test_pack_probe}, {"wht", test_wht},
+                           {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
+                           {"linear", test_linear},     {"gather", test_gather},         {"bench", test_bench}};
+        int ran = 0;
+        for (const T& t : tests) {
+            if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
+            t.fn();
+            ++ran;
+        }
+        if (ran == 0) report(false, "no test matched '%s'", only ? only : "");
+        std::printf("\n=== DynamoQ G0 summary: %d checks, %d failures ===\n", g_checks, g_failures);
+        g_gpu = nullptr;
+        if (g_checks <= 1) {
+            std::printf("FAILED (no checks ran)\n");
+            return 1;
+        }
+        std::printf("%s\n", g_failures == 0 ? "ALL PASS" : "FAILED");
+        return g_failures == 0 ? 0 : 1;
+    }
+}
