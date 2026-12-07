@@ -1388,6 +1388,239 @@ void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Phase G lane 3: slot reuse / rollback alignment (DYNAMO_NO_P6G_ND16_ALIGN) and torch -> pack -> C++ parity
+// ---------------------------------------------------------------------------------------------------------
+Status nd16_run_ingest(Gpu& g, Qwen4NaxDraft16& nd, uint32_t slot, const MetalBuffer& taps, uint32_t fin,
+                       uint32_t rows, uint32_t pos0) {
+    Status st = g.s->begin_frame();
+    if (!st.ok()) return st;
+    st = nd.encode_ingest(*g.s, slot, taps.view(), fin, rows, pos0);
+    if (!st.ok()) return st;
+    uint64_t ev = 0;
+    st = g.s->commit(&ev);
+    if (!st.ok()) return st;
+    return g.s->wait_event(ev);
+}
+
+Status nd16_run_block(Gpu& g, Qwen4NaxDraft16& nd, uint32_t slot, uint32_t pos0, std::vector<float>* logits) {
+    Status st = g.s->begin_frame();
+    if (!st.ok()) return st;
+    st = nd.encode_block(*g.s, slot, nd.x0_scratch(), pos0, nd.config().block_size);
+    if (!st.ok()) return st;
+    uint64_t ev = 0;
+    st = g.s->commit(&ev);
+    if (!st.ok()) return st;
+    st = g.s->wait_event(ev);
+    if (!st.ok()) return st;
+    const size_t n = size_t(nd.config().block_size) * nd.config().shortlist_size;
+    logits->assign(nd.logits_host(), nd.logits_host() + n);
+    return Status::Ok();
+}
+
+void test_nd16_slot_reuse_and_rollback(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    const std::string bundle_path = (work_dir / "slot_nd16.dynamo").string();
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    constexpr uint32_t fin = 4u * H;
+    const std::string sha = "14f1a743b1ba0000111122223333444455556666777788889999aaaabbbbcccc";
+    write_synthetic_tiny_nd16_bundle(bundle_path, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha);
+
+    auto load = [&](std::unique_ptr<Qwen4NaxDraft16>* out) {
+        NaxDraft16Options o;
+        o.path = bundle_path;
+        o.slots = 2u;
+        o.expected_target_config_sha256 = sha;
+        CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o, out));
+    };
+
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> dist(0.0f, 0.2f);
+    auto mk_taps = [&](uint32_t rows, MetalBuffer* b) {
+        CHECK_OK(g.dev->alloc_shared(uint64_t(rows) * fin * 2u, 128, b));
+        for (uint32_t i = 0; i < rows * fin; ++i) static_cast<uint16_t*>(b->host_ptr)[i] = f32_to_bf16_u16(dist(rng));
+    };
+    MetalBuffer tapsA, tapsB, tapsC;
+    mk_taps(4u, &tapsA);
+    mk_taps(8u, &tapsB);
+    mk_taps(4u, &tapsC);
+
+    std::unique_ptr<Qwen4NaxDraft16> nd;
+    load(&nd);
+    if (!nd) return;
+    for (uint32_t i = 0; i < 16u * H; ++i) static_cast<uint16_t*>(nd->x0_scratch().host_ptr)[i] = f32_to_bf16_u16(dist(rng));
+
+    std::vector<float> l0, l1;
+    // Request A on slot 0 jumps ahead (prefix-cache style resume at 128).
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, tapsA, fin, 4u, 128u));
+    CHECK(nd->slot_valid_pos_lo(0) == 128u && nd->slot_kv_len(0) == 132u);
+
+    // Request B starts cold at pos0 = 0 on the same slot: must reset valid_pos_lo and match a fresh slot bit-for-bit.
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, tapsB, fin, 8u, 0u));
+    CHECK(nd->slot_valid_pos_lo(0) == 0u && nd->slot_kv_len(0) == 8u);
+    CHECK_OK(nd16_run_block(g, *nd, 0, 8u, &l0));
+    CHECK_OK(nd16_run_ingest(g, *nd, 1, tapsB, fin, 8u, 0u));
+    CHECK_OK(nd16_run_block(g, *nd, 1, 8u, &l1));
+    CHECK(l0.size() == l1.size() && std::memcmp(l0.data(), l1.data(), l0.size() * sizeof(float)) == 0);
+
+    // Request C resumes at pos0 = 4 on slot 0 whose ring still holds B's K/V at 0..3 (kv_len == 8 != 4).
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, tapsC, fin, 4u, 4u));
+    CHECK(nd->slot_valid_pos_lo(0) == 4u);
+    CHECK_OK(nd16_run_block(g, *nd, 0, 8u, &l0));
+    nd->reset_slot(1, 4u);
+    CHECK_OK(nd16_run_ingest(g, *nd, 1, tapsC, fin, 4u, 4u));
+    CHECK(nd->slot_valid_pos_lo(1) == 4u);
+    CHECK_OK(nd16_run_block(g, *nd, 1, 8u, &l1));
+    CHECK(std::memcmp(l0.data(), l1.data(), l0.size() * sizeof(float)) == 0);
+
+    // Normal sequential ingest (pos0 == kv_len) never touches valid_pos_lo.
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, tapsA, fin, 4u, 8u));
+    CHECK(nd->slot_valid_pos_lo(0) == 4u && nd->slot_kv_len(0) == 12u);
+
+    // Legacy rule (flag read at construction): a cold restart does NOT clear a stale valid_pos_lo.
+    ::setenv("DYNAMO_NO_P6G_ND16_ALIGN", "1", 1);
+    std::unique_ptr<Qwen4NaxDraft16> legacy;
+    load(&legacy);
+    ::unsetenv("DYNAMO_NO_P6G_ND16_ALIGN");
+    if (legacy) {
+        CHECK_OK(nd16_run_ingest(g, *legacy, 0, tapsA, fin, 4u, 128u));
+        CHECK_OK(nd16_run_ingest(g, *legacy, 0, tapsB, fin, 8u, 0u));
+        CHECK(legacy->slot_valid_pos_lo(0) == 128u);
+    }
+    std::printf("[e2e] nd16 slot reuse / rollback alignment PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+// torch NaxDraft16TorchModel (unpadded and left-padded batch) -> pack_nax_draft16_bundle -> C++ Qwen4NaxDraft16.
+void test_torch_to_cpp_nd16_parity(Gpu& g, const std::filesystem::path& repo_root,
+                                   const std::filesystem::path& work_dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+    std::filesystem::create_directories(work_dir);
+
+    std::string py;
+    for (const char* cand : {"/opt/code/kev-serve/.venv/bin/python", "python3"}) {
+        const std::string probe = std::string("'") + cand + "' -c 'import torch, numpy' >/dev/null 2>&1";
+        if (std::system(probe.c_str()) == 0) {
+            py = cand;
+            break;
+        }
+    }
+    if (py.empty()) {
+        std::printf("[skip] torch->C++ nd16 parity: no python with torch\n");
+        return;
+    }
+    const std::string script = (work_dir / "mk_parity.py").string();
+    {
+        std::ofstream f(script);
+        f << "import sys\nimport numpy as np\nimport torch\n"
+          << "sys.path.insert(0, '" << repo_root.string() << "')\n"
+          << "from pathlib import Path\n"
+          << "from tools.train.nax_draft16 import NaxDraft16Spec, nax_draft16_forward_np, pack_nax_draft16_bundle, rne_bf16_np, pack_bf16_np\n"
+          << "from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel\n"
+          << "out = Path('" << work_dir.string() << "')\n"
+          << "spec = NaxDraft16Spec(layers=2, hidden=128, heads=2, kv_heads=1, head_dim=128, inter=256, block_size=16,\n"
+          << "    shortlist_size=256, sliding_window=512, tap_layers=(19, 23), pre_mixer=True, pre_mixer_streams=2,\n"
+          << "    target_hidden=128, target_config_sha256='ab' * 32)\n"
+          << "torch.manual_seed(5)\nmodel = NaxDraft16TorchModel(spec)\n"
+          << "with torch.no_grad():\n"
+          << "    for p in model.parameters():\n        p.add_(0.05 * torch.randn_like(p) * (p.abs().mean() + 1e-3))\n"
+          << "model.init_qat_scales()\n"
+          << "rng = np.random.default_rng(21)\n"
+          << "L = 75\n"
+          << "taps = rne_bf16_np(rng.standard_normal((L, spec.fusion_in)).astype(np.float32) * 0.3)\n"
+          << "x0 = rne_bf16_np(rng.standard_normal((16, 128)).astype(np.float32) * 0.3)\n"
+          << "with torch.no_grad():\n"
+          << "    ref = model(torch.from_numpy(taps)[None], torch.from_numpy(x0)[None], qat_enabled=True)[0]\n"
+          << "    # left-padded batch: sample 0 has 96 real rows, sample 1 is the 75-row sample with 21 garbage pad rows\n"
+          << "    pad = 21\n"
+          << "    tb = np.zeros((2, 96, spec.fusion_in), dtype=np.float32)\n"
+          << "    tb[0] = rne_bf16_np(rng.standard_normal((96, spec.fusion_in)).astype(np.float32) * 0.3)\n"
+          << "    tb[1, :pad] = rng.standard_normal((pad, spec.fusion_in)).astype(np.float32) * 2.0\n"
+          << "    tb[1, pad:] = taps\n"
+          << "    valid = torch.ones(2, 96, dtype=torch.bool); valid[1, :pad] = False\n"
+          << "    xb = torch.from_numpy(x0)[None].repeat(2, 1, 1)\n"
+          << "    got = model(torch.from_numpy(tb), xb, ctx_valid=valid, ctx_pos0=torch.tensor([0, -pad]),\n"
+          << "                block_pos0=torch.tensor([96, L]), qat_enabled=True)\n"
+          << "    assert float((got[1] - ref).norm() / ref.norm()) <= 1e-3, 'padded batch != unpadded'\n"
+          << "raw, scales = model.export_for_pack()\n"
+          << "lut = np.arange(spec.shortlist_size, dtype=np.uint32)\n"
+          << "_, q_ref = pack_nax_draft16_bundle(out / 'torch_parity.dynamo', spec, raw, lut, scales_override=scales)\n"
+          << "np_logits, _, _ = nax_draft16_forward_np(spec, {**raw, **q_ref}, taps_ingest_bf=taps, x0_block_bf=x0)\n"
+          << "r = float(np.linalg.norm(ref.numpy() - np_logits) / np.linalg.norm(np_logits))\n"
+          << "assert r < 1e-2, f'torch vs numpy rel_l2 {r}'\n"
+          << "np.ascontiguousarray(np.frombuffer(pack_bf16_np(taps), dtype=np.uint16)).tofile(out / 'taps.bf16')\n"
+          << "np.ascontiguousarray(np.frombuffer(pack_bf16_np(x0), dtype=np.uint16)).tofile(out / 'x0.bf16')\n"
+          << "ref.numpy().astype(np.float32).tofile(out / 'torch_logits.f32')\n"
+          << "lut.tofile(out / 'lut.u32')\n";
+    }
+    const std::string log = (work_dir / "mk_parity.log").string();
+    const int rc = std::system(("'" + py + "' '" + script + "' > '" + log + "' 2>&1").c_str());
+    CHECK(rc == 0);
+    if (rc != 0) {
+        std::ifstream lf(log);
+        std::string txt((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        std::fprintf(stderr, "mk_parity failed (%d):\n%s\n", rc, txt.c_str());
+        return;
+    }
+
+    constexpr uint32_t L = 75, H = 128, Vs = 256, fin = 4u * H;
+    auto slurp = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    const auto taps_raw = slurp(work_dir / "taps.bf16");
+    const auto x0_raw = slurp(work_dir / "x0.bf16");
+    const auto ref_raw = slurp(work_dir / "torch_logits.f32");
+    CHECK(taps_raw.size() == size_t(L) * fin * 2u && x0_raw.size() == size_t(16u) * H * 2u &&
+          ref_raw.size() == size_t(16u) * Vs * 4u);
+    if (g_fail != 0 && (taps_raw.size() != size_t(L) * fin * 2u || ref_raw.size() != size_t(16u) * Vs * 4u)) return;
+
+    NaxDraft16Options o;
+    o.path = (work_dir / "torch_parity.dynamo").string();
+    o.expected_target_config_sha256 = "abababababababababababababababababababababababababababababababab";
+    std::unique_ptr<Qwen4NaxDraft16> nd;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o, &nd));
+    if (!nd) return;
+
+    MetalBuffer t0, t1;
+    CHECK_OK(g.dev->alloc_shared(64u * fin * 2u, 128, &t0));
+    CHECK_OK(g.dev->alloc_shared(11u * fin * 2u, 128, &t1));
+    std::memcpy(t0.host_ptr, taps_raw.data(), size_t(64u) * fin * 2u);
+    std::memcpy(t1.host_ptr, taps_raw.data() + size_t(64u) * fin * 2u, size_t(11u) * fin * 2u);
+    std::memcpy(nd->x0_scratch().host_ptr, x0_raw.data(), x0_raw.size());
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, t0, fin, 64u, 0u));
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, t1, fin, 11u, 64u));
+    std::vector<float> got;
+    CHECK_OK(nd16_run_block(g, *nd, 0, L, &got));
+
+    const float* ref = reinterpret_cast<const float*>(ref_raw.data());
+    double num = 0.0, den = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    uint32_t agree = 0;
+    for (uint32_t r = 0; r < 16u; ++r) {
+        uint32_t ag = 0, rg = 0;
+        for (uint32_t c = 0; c < Vs; ++c) {
+            const double a = got[size_t(r) * Vs + c], b = ref[size_t(r) * Vs + c];
+            num += (a - b) * (a - b);
+            den += b * b;
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+            if (a > got[size_t(r) * Vs + ag]) ag = c;
+            if (b > ref[size_t(r) * Vs + rg]) rg = c;
+        }
+        agree += (ag == rg) ? 1u : 0u;
+    }
+    const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+    const double cosv = dot / std::max(std::sqrt(na * nb), 1e-30);
+    std::printf("[parity] torch->C++ nd16: rel_l2=%.4g cos=%.6f top1_agree=%u/16\n", rel_l2, cosv, agree);
+    CHECK(rel_l2 < 1.5e-2);
+    CHECK(cosv > 0.9995);
+    CHECK(agree >= 15u);
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Stage D-2 E2E: full Qwen4Engine SpecMode::NaxDraft16 (R<=16 & DYNAMO_NO_P6D_TREE16=1) 0-bit parity + dump_taps
 // ---------------------------------------------------------------------------------------------------------
 std::filesystem::path find_repo_root() {
@@ -1921,6 +2154,8 @@ int main(int argc, char** argv) {
     test_tree16_attn_qsa_gpu_parity(g);
 
     test_nd16_tiny_bundle_e2e(g, repo_root / ".worktrees" / "nd16_test");
+    test_nd16_slot_reuse_and_rollback(g, repo_root / ".worktrees" / "nd16_slot_test");
+    test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 
     if (do_bench) {

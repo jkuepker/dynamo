@@ -545,6 +545,199 @@ def test_train_batch_shards_validation_checkpoint_and_pack_from_ckpt(tmp_path: P
     assert m2["qat_steps"] == 2
 
 
+# ---------------------------------------------------------------- Phase G lane 3: train-vs-engine alignment
+def _tiny_torch_model(seed: int = 7):
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
+
+    spec = _tiny_spec()
+    torch.manual_seed(seed)
+    model = NaxDraft16TorchModel(spec)
+    model.init_qat_scales()
+    return spec, model
+
+
+def _rand_taps(spec: NaxDraft16Spec, n: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    return rne_bf16_np(rng.standard_normal((n, spec.fusion_in)).astype(np.float32) * 0.1)
+
+
+@pytest.mark.parametrize("qat", [False, True])
+@pytest.mark.parametrize("l_real", [5, 19])
+def test_left_pad_mask_invariance_and_finite_grads(qat: bool, l_real: int) -> None:
+    torch = pytest.importorskip("torch")
+    spec, model = _tiny_torch_model()
+    L_pad = 32
+    taps = _rand_taps(spec, l_real, 1)
+    x0 = torch.from_numpy(_rand_taps(spec, spec.block_size, 2)[:, : spec.hidden].copy())[None]
+    with torch.no_grad():
+        ref = model(torch.from_numpy(taps)[None], x0, ctx_pos0=0, block_pos0=l_real, qat_enabled=qat)
+        for fill in ("zeros", "garbage"):
+            pad = L_pad - l_real
+            padded = np.zeros((1, L_pad, spec.fusion_in), dtype=np.float32)
+            if fill == "garbage":
+                padded[:, :pad] = np.random.default_rng(9).standard_normal((1, pad, spec.fusion_in)) * 3.0
+            padded[0, pad:] = taps
+            valid = torch.zeros(1, L_pad, dtype=torch.bool)
+            valid[0, pad:] = True
+            got = model(
+                torch.from_numpy(padded), x0, ctx_valid=valid, ctx_pos0=-pad, block_pos0=l_real, qat_enabled=qat
+            )
+            assert float((got - ref).abs().max()) <= 1e-5
+
+    # Gradients are finite with heavy padding and with zero valid rows at all.
+    for n_valid in (3, 0):
+        model.zero_grad()
+        padded = torch.zeros(1, L_pad, spec.fusion_in)
+        valid = torch.zeros(1, L_pad, dtype=torch.bool)
+        valid[0, L_pad - n_valid :] = True
+        out = model(padded, x0, ctx_valid=valid, ctx_pos0=-(L_pad - n_valid), block_pos0=n_valid, qat_enabled=qat)
+        out.square().mean().backward()
+        for p in model.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+
+
+def test_absolute_position_alignment_mixed_batch(tmp_path: Path) -> None:
+    """Short (s_pos=7) + long (s_pos=45, max_ctx=32 -> lo=13) anchors batched == each run alone at true positions."""
+    torch = pytest.importorskip("torch")
+    spec, model = _tiny_torch_model(11)
+    full = _rand_taps(spec, 64, 3)
+    x0 = torch.from_numpy(_rand_taps(spec, 2 * spec.block_size, 4)[:, : spec.hidden].copy()).reshape(
+        2, spec.block_size, spec.hidden
+    )
+    max_ctx = 32
+    picks = [7, 45]
+    ctx_len = min(max_ctx, max(picks))
+    taps_b = np.zeros((2, ctx_len, spec.fusion_in), dtype=np.float32)
+    valid = torch.zeros(2, ctx_len, dtype=torch.bool)
+    pos0s, solo = [], []
+    for bi, s in enumerate(picks):
+        lo = max(0, s - ctx_len)
+        pad = ctx_len - (s - lo)
+        taps_b[bi, pad:] = full[lo:s]
+        valid[bi, pad:] = True
+        pos0s.append(lo - pad)
+        solo.append((lo, s))
+    assert solo == [(0, 7), (13, 45)]
+    with torch.no_grad():
+        for qat in (False, True):
+            got = model(
+                torch.from_numpy(taps_b), x0, ctx_valid=valid, ctx_pos0=torch.tensor(pos0s),
+                block_pos0=torch.tensor(picks), qat_enabled=qat,
+            )
+            for bi, (lo, s) in enumerate(solo):
+                one = model(
+                    torch.from_numpy(full[lo:s])[None], x0[bi : bi + 1], ctx_pos0=lo, block_pos0=s, qat_enabled=qat
+                )
+                assert float((got[bi : bi + 1] - one).abs().max()) <= 1e-5
+
+    # lo=0 anchor also agrees with the numpy reference (ingest at true positions 0..s-1, block at s).
+    raw, scales = model.export_for_pack()
+    _, q_ref = pack_nax_draft16_bundle(
+        tmp_path / "m.dynamo", spec, raw, np.arange(spec.shortlist_size, dtype=np.uint32), scales_override=scales
+    )
+    ref, _, _ = nax_draft16_forward_np(spec, {**raw, **q_ref}, taps_ingest_bf=full[:7], x0_block_bf=x0[0].numpy())
+    with torch.no_grad():
+        t = model(torch.from_numpy(full[:7])[None], x0[:1], qat_enabled=True)[0].numpy()
+    assert float(np.linalg.norm(t - ref) / np.linalg.norm(ref)) < 1e-2
+
+
+def test_resume_restores_lut_and_best_score(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16 import pack_bf16_np, train_from_taps
+
+    vocab, hidden = 256, 128
+    emb = np.random.default_rng(4).standard_normal((vocab, hidden)).astype(np.float32) * 0.1
+    tgt = tmp_path / "target.dynamo"
+    df.write_v2_bundle(
+        tgt,
+        [
+            df.TensorInput(
+                name="model.language_model.embed_tokens.weight",
+                dtype=int(df.DTypeId.BF16),
+                quant_kind=int(df.QuantKind.NONE),
+                shape=(vocab, hidden),
+                data=pack_bf16_np(emb),
+            )
+        ],
+        model_family=int(df.ModelFamily.QWEN4),
+        tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+    )
+    root = tmp_path / "taps"
+    for i in range(3):
+        _write_tap_shard(root / f"shard_{i:04d}", vocab=vocab, hidden=hidden, n_tok=24, top_k=16, seed=30 + i)
+    ckpt_dir = tmp_path / "ckpt"
+    kw = dict(layers=2, hidden=hidden, heads=1, kv_heads=1, head_dim=128, inter=256, shortlist_size=256,
+              batch_size=4, max_ctx=16, lr=2e-3, qat_start_frac=0.5, device="cpu", seed=3, val_frac=0.2,
+              eval_every=4, save_every=4)
+    train_from_taps([root], tgt, tmp_path / "a.dynamo", steps=12, ckpt_dir=ckpt_dir, **kw)
+    last = torch.load(str(ckpt_dir / "ckpt_last.pt"), map_location="cpu", weights_only=True)
+    assert "best_score" in last and np.isfinite(last["best_score"])
+    perm_lut = last["shortlist_lut"].flip(0).clone()
+
+    def _rewrite(name: str, best: float) -> None:
+        ck = torch.load(str(ckpt_dir / name), map_location="cpu", weights_only=True)
+        ck["best_score"] = best
+        ck["shortlist_lut"] = perm_lut
+        torch.save(ck, ckpt_dir / name)
+
+    # Different shards -> different token frequencies, so a recomputed LUT would differ from the checkpoint's.
+    root2 = tmp_path / "taps2"
+    for i in range(3):
+        _write_tap_shard(root2 / f"shard_{i:04d}", vocab=vocab, hidden=hidden, n_tok=24, top_k=16, seed=90 + i)
+
+    # (1) Unbeatable best: resume keeps ckpt_best.pt untouched and the LUT bit-for-bit.
+    _rewrite("ckpt_last.pt", 1e-9)
+    _rewrite("ckpt_best.pt", 1e-9)
+    best_bytes = (ckpt_dir / "ckpt_best.pt").read_bytes()
+    train_from_taps([root2], tgt, tmp_path / "b.dynamo", steps=14, ckpt_dir=ckpt_dir,
+                    resume=ckpt_dir / "ckpt_last.pt", **kw)
+    assert (ckpt_dir / "ckpt_best.pt").read_bytes() == best_bytes
+    after = torch.load(str(ckpt_dir / "ckpt_last.pt"), map_location="cpu", weights_only=True)
+    assert after["step"] == 14 and torch.equal(after["shortlist_lut"], perm_lut)
+
+    # (2) Terrible stored best: a post-resume eval beats it and rewrites ckpt_best.pt.
+    _rewrite("ckpt_last.pt", 1e9)
+    _rewrite("ckpt_best.pt", 1e9)
+    train_from_taps([root2], tgt, tmp_path / "c.dynamo", steps=16, ckpt_dir=ckpt_dir,
+                    resume=ckpt_dir / "ckpt_last.pt", **kw)
+    best = torch.load(str(ckpt_dir / "ckpt_best.pt"), map_location="cpu", weights_only=True)
+    assert best["step"] == 16 and best["best_score"] < 1e9 and torch.equal(best["shortlist_lut"], perm_lut)
+
+
+def test_gen_corpus_small_scale(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    script = _REPO_ROOT / "tools/train/nax_draft16/gen_corpus.py"
+    outs = []
+    for tag, scale in (("a", 0.05), ("a2", 0.05), ("b", 0.1)):
+        out = tmp_path / f"{tag}.jsonl"
+        subprocess.run([sys.executable, str(script), "--out", str(out), "--scale", str(scale), "--seed", "1"],
+                       check=True, capture_output=True, cwd=_REPO_ROOT)
+        outs.append(out)
+    rows = [json.loads(ln) for ln in outs[0].read_text(encoding="utf-8").splitlines()]
+    assert rows and all("<|im_start|>assistant\n" in r["prompt"] for r in rows)
+    prompts = [r["prompt"] for r in rows]
+    assert len(set(prompts)) == len(prompts)
+    assert "tools/eval" not in "".join(prompts)
+    assert outs[0].read_bytes() == outs[1].read_bytes()  # deterministic
+    assert len(outs[2].read_text(encoding="utf-8").splitlines()) > len(rows)  # --scale scales prompt count
+    assert len({r["kind"] for r in rows}) >= 4
+
+    # Qwen4 thinking-mode distribution: most assistant turns open with a multi-sentence <think> block.
+    import re
+
+    turns = [m for p in prompts for m in re.findall(r"<\|im_start\|>assistant\n(.*?)<\|im_end\|>", p, re.S)]
+    thinking = [t for t in turns if t.startswith("<think>\n") and not t.startswith("<think>\n\n</think>")]
+    assert len(thinking) / len(turns) >= 0.75
+    blocks = [t.split("</think>")[0][len("<think>\n"):] for t in thinking]
+    assert sum(len(b) for b in blocks) / len(blocks) >= 150
+    assert max(len(b) for b in blocks) <= 700
+    assert any("/no_think" in p for p in prompts) or len(prompts) < 20
+
+
 def test_sparse_loss_cuda_matches_cpu() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

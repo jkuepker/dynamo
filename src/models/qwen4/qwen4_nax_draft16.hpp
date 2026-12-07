@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -194,6 +195,11 @@ private:
                              uint32_t rows, bool in_block, const uint32_t* anc_mask, const uint8_t* depths) const;
 
     NaxDraft16Config cfg_;
+    // DYNAMO_NO_P6G_ND16_ALIGN=1 (read at construction): legacy slot-reuse rule (only a forward pos0 jump drops ring K/V).
+    bool             legacy_align_ = [] {
+        const char* e = std::getenv("DYNAMO_NO_P6G_ND16_ALIGN");
+        return e != nullptr && e[0] == '1';
+    }();
     Hash256          model_fp_{};
     std::string      paired_sha_;
 

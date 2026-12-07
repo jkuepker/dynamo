@@ -45,9 +45,11 @@ def _qk_rope_torch(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, _ = q_bf.shape
     half = hd // 2
-    angles = pos.float()[:, None] * inv_freq[None, :]  # [T, half]
-    cs = torch.cos(angles)[None, None, :, :]
-    sn = torch.sin(angles)[None, None, :, :]
+    if pos.dim() == 1:
+        pos = pos[None, :].expand(B, T)
+    angles = pos.float()[:, :, None] * inv_freq[None, None, :]  # [B, T, half]
+    cs = torch.cos(angles)[:, None, :, :]
+    sn = torch.sin(angles)[:, None, :, :]
 
     def _apply(inp: torch.Tensor, n_h: int, w: torch.Tensor) -> torch.Tensor:
         x = inp.reshape(B, T, n_h, hd).permute(0, 2, 1, 3)  # [B, H, T, hd]
@@ -96,11 +98,21 @@ class _DrafterLayer(nn.Module):
         self,
         h: torch.Tensor,
         inv_freq: torch.Tensor,
-        pos_offset: int,
+        pos: torch.Tensor,
         *,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        past_pos: torch.Tensor | None = None,
+        past_valid: torch.Tensor | None = None,
+        self_valid: torch.Tensor | None = None,
         qat_enabled: bool = True,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """`pos` is `[B, T]` (or `[T]`) absolute RoPE positions of the rows of `h`.
+
+        Ingest mode (`past_kv is None`): query at `q` attends valid keys with `q + 1 - W <= k_pos <= q`.
+        Block mode: `past_kv` holds ingested context K/V with `past_pos`/`past_valid`; the sliding window is
+        anchored at the last block row (`pos[:, -1]`), matching `Qwen4NaxDraft16`.
+        `self_valid` `[B, T]` masks padded rows of `h` as keys. Rows with no visible key output 0 (no NaN).
+        """
         B, T, _ = h.shape
         device = h.device
         xn = _rmsnorm_torch(h, self.input_layernorm_weight, self.rms_eps)
@@ -108,7 +120,8 @@ class _DrafterLayer(nn.Module):
         kl = self.k_proj(xn, qat_enabled=qat_enabled)
         vl = self.v_proj(xn, qat_enabled=qat_enabled)
 
-        pos = torch.arange(pos_offset, pos_offset + T, device=device, dtype=torch.long)
+        if pos.dim() == 1:
+            pos = pos[None, :].expand(B, T)
         qr, kr = _qk_rope_torch(
             ql,
             kl,
@@ -123,13 +136,15 @@ class _DrafterLayer(nn.Module):
         )
         v_h = vl.reshape(B, T, self.kv_heads, self.head_dim).permute(0, 2, 1, 3)
 
+        sv = self_valid if self_valid is not None else torch.ones(B, T, dtype=torch.bool, device=device)
         if past_kv is not None and past_kv[0].shape[2] > 0:
             k_all = torch.cat((past_kv[0], kr), dim=2)
             v_all = torch.cat((past_kv[1], v_h), dim=2)
-            ctx_len = past_kv[0].shape[2]
+            k_pos = torch.cat((past_pos, pos), dim=1)
+            k_valid = torch.cat((past_valid, sv), dim=1)
         else:
             k_all, v_all = kr, v_h
-            ctx_len = 0
+            k_pos, k_valid = pos, sv
 
         # Keep KV cache only when running the context ingest phase (matches nax_draft16_forward_np)
         present_kv = (kr, v_h) if past_kv is None else (k_all, v_all)
@@ -144,16 +159,15 @@ class _DrafterLayer(nn.Module):
         scale = 1.0 / math.sqrt(float(self.head_dim))
         scores = torch.matmul(qr.float(), k_exp.float().transpose(-2, -1)) * scale  # [B, H, T, K_tot]
 
-        total_k = k_all.shape[2]
-        q_pos = torch.arange(pos_offset, pos_offset + T, device=device, dtype=torch.long)[:, None]
-        k_pos = torch.arange(0, total_k, device=device, dtype=torch.long)[None, :] + (pos_offset - ctx_len)
-        causal = k_pos <= q_pos
+        q_pos = pos[:, :, None]  # [B, T, 1]
+        allowed = (k_pos[:, None, :] <= q_pos) & k_valid[:, None, :]
         if self.sliding_window > 0:
-            # In block mode match nax_draft16_forward_np (`max_pos = pos0 + T - 1`), in ingest match `pos0 + r`
-            win_ref = (pos_offset + T - 1) if past_kv is not None else q_pos
-            causal = causal & (k_pos >= (win_ref + 1 - self.sliding_window))
-        scores = scores.masked_fill(~causal[None, None, :, :], float("-inf"))
-        w_soft = torch.softmax(scores, dim=-1)
+            # block mode: window anchored at the last block row (nax_draft16_forward_np); ingest: per-row
+            win_ref = pos[:, -1:, None] if past_kv is not None else q_pos
+            allowed = allowed & (k_pos[:, None, :] >= (win_ref + 1 - self.sliding_window))
+        any_key = allowed.any(dim=-1)  # [B, T]
+        scores = scores.masked_fill(~allowed[:, None, :, :], -1.0e30)
+        w_soft = torch.softmax(scores, dim=-1) * any_key[:, None, :, None].to(scores.dtype)
         ao = torch.matmul(w_soft, v_exp.float()).permute(0, 2, 1, 3).reshape(B, T, self.heads * self.head_dim)
         attn_bf = ao.to(torch.bfloat16)
 
@@ -239,27 +253,55 @@ class NaxDraft16TorchModel(nn.Module):
         taps_ctx: torch.Tensor | None,
         x0_block: torch.Tensor,
         *,
+        ctx_valid: torch.Tensor | None = None,
+        ctx_pos0: Any = None,
+        block_pos0: Any = None,
         qat_enabled: bool = True,
     ) -> torch.Tensor:
-        """Forward pass: optional context tap ingest `[B, L_ctx, fusion_in]` + block `[B, blk, H]` -> `[B, blk, V_s]`."""
+        """Context tap ingest `[B, L_ctx, fusion_in]` + block `[B, blk, H]` -> `[B, blk, V_s]`.
+
+        `ctx_valid` `[B, L_ctx]` bool (False = left-pad slot, masked everywhere); `ctx_pos0` (int or `[B]`) is the
+        absolute position of context slot 0 (slot `j` has RoPE position `ctx_pos0 + j`; may be negative for padded
+        slots); `block_pos0` (int or `[B]`) is the absolute position of block row 0 (the anchor).
+        Defaults: unpadded, `ctx_pos0=0`, `block_pos0=L_ctx`.
+        """
+        dev = x0_block.device
+        B = x0_block.shape[0]
+        blk = x0_block.shape[1]
+
+        def _as_b(v: Any, default: int) -> torch.Tensor:
+            t = torch.as_tensor(default if v is None else v, device=dev, dtype=torch.long)
+            return t.expand(B).clone() if t.dim() == 0 else t
+
         past_kvs: list[tuple[torch.Tensor, torch.Tensor]] = []
         L_ctx = 0
+        ctx_pos = ctx_ok = None
         if taps_ctx is not None and taps_ctx.shape[1] > 0:
             L_ctx = taps_ctx.shape[1]
+            ctx_pos = _as_b(ctx_pos0, 0)[:, None] + torch.arange(L_ctx, device=dev, dtype=torch.long)[None, :]
+            ctx_ok = (
+                ctx_valid.to(dev).bool() if ctx_valid is not None else torch.ones(B, L_ctx, dtype=torch.bool, device=dev)
+            )
             f_hat = _group_rms_torch(taps_ctx, self.spec.fusion_chunks, self.spec.target_hidden, self.spec.rms_eps)
             h_ctx = self.fc(f_hat, qat_enabled=qat_enabled)
             h_ctx = _rmsnorm_torch(h_ctx, self.hidden_norm_weight, self.spec.rms_eps)
             for layer in self.layers:
-                h_ctx, kv = layer(h_ctx, self.inv_freq, 0, past_kv=None, qat_enabled=qat_enabled)
+                h_ctx, kv = layer(
+                    h_ctx, self.inv_freq, ctx_pos, past_kv=None, self_valid=ctx_ok, qat_enabled=qat_enabled
+                )
                 past_kvs.append(kv)
 
+        blk_pos = _as_b(block_pos0, L_ctx)[:, None] + torch.arange(blk, device=dev, dtype=torch.long)[None, :]
         h = x0_block.to(torch.bfloat16)
+        z = torch.zeros((B, self.spec.kv_heads, 0, self.spec.head_dim), dtype=torch.bfloat16, device=dev)
         for idx, layer in enumerate(self.layers):
-            past = past_kvs[idx] if past_kvs else (
-                torch.zeros((h.shape[0], self.spec.kv_heads, 0, self.spec.head_dim), dtype=torch.bfloat16, device=h.device),
-                torch.zeros((h.shape[0], self.spec.kv_heads, 0, self.spec.head_dim), dtype=torch.bfloat16, device=h.device),
-            )
-            h, _ = layer(h, self.inv_freq, L_ctx, past_kv=past, qat_enabled=qat_enabled)
+            if past_kvs:
+                past, pp, pv = past_kvs[idx], ctx_pos, ctx_ok
+            else:
+                past = (z, z)
+                pp = torch.zeros(B, 0, dtype=torch.long, device=dev)
+                pv = torch.zeros(B, 0, dtype=torch.bool, device=dev)
+            h, _ = layer(h, self.inv_freq, blk_pos, past_kv=past, past_pos=pp, past_valid=pv, qat_enabled=qat_enabled)
 
         hn = _rmsnorm_torch(h, self.norm_weight, self.spec.rms_eps)
         return self.shortlist_head(hn, qat_enabled=qat_enabled).float()
