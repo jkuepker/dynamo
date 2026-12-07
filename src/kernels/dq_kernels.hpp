@@ -21,10 +21,13 @@
 // has no specialization API, and an unspecialized function constant would fail pipeline creation.
 //
 // Rollback / opt-in flags (AGENTS.md §7; parsed by `dq_opts_from_env()` in `init()`):
-//   DYNAMO_NO_P6C_DQ_NAX=1        : `linear()` with M > 8 rows runs the STRICT rotate + rows-exact GEMV in R <= 8
-//                                   row chunks instead of the FAST NAX GEMM (salt "P6QN").
+//   DYNAMO_NO_P6C_DQ_NAX=1        : `linear()` with M > 8 rows runs the STRICT rotate + rows-exact GEMV in
+//                                   max_gemv_rows() row chunks (16, or 8 under DYNAMO_NO_P6G_GEMV_R16=1) instead of the
+//                                   FAST NAX GEMM (salt "P6QN"). route() itself keeps rows <= 8 on the STRICT GEMV
+//                                   whenever nax is on.
 //   DYNAMO_NO_P6C_DQ_FUSED_WHT=1  : NAX prefill uses the standalone dyn_dq_wht{128,256}_rows pre-pass (BF16 x~) +
 //                                   device-direct A instead of the WHT-128 fused into A-tile staging (salt "P6QW").
+//   DYNAMO_NO_P6G_GEMV_R16=1      : STRICT GEMV capped back to R <= 8 (linear()'s strict loop chunks by 8).
 //   DYNAMO_NO_P6C_DQ_I2_NAX=1     : INT2 prefill routes through the STRICT GEMV path (toolchains without metal4.1;
 //                                   also automatic when dyn_dq_gemm_nax_i2 is absent from the metallib) ("P6QN").
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): WHT-128 -> int8 + s_x, `int8 x int{8,4,2} ->
@@ -49,14 +52,17 @@ struct DqOpts {
     bool i2_nax     = true;   // !DYNAMO_NO_P6C_DQ_I2_NAX
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
     bool p6f_dq_nax_bm16 = true;   // !DYNAMO_NO_P6F_DQ_NAX_BM16: BM=16 NAX tile for M <= 16 (else the 64 x 64 tile)
-    // true (default): route() keeps rows <= 8 on the rows-exact STRICT GEMV (G0: bitwise R-row == 1-row decode). A
+    // true (default): route() keeps rows <= 8 (kMaxTokensPerStep) on the rows-exact STRICT GEMV (G0: bitwise R-row ==
+    // 1-row decode); rows 9..16 reach it only via linear()'s strict path (nax off / i2 fallback) or direct gemv(). A
     // caller that does not need the exactness contract (e.g. T > 0 batched decode) clears it to let the BM=16 NAX
     // tile serve rows >= dq_nax_bm16_min_rows(bits, n).
     bool strict_rows_exact = true;
+    bool p6g_gemv_r16 = true;  // !DYNAMO_NO_P6G_GEMV_R16: rows-exact STRICT GEMV up to R = 16 (else 8)
 };
 
 DqOpts dq_opts_from_env() noexcept;
 
+inline constexpr uint32_t kDqGemvMaxRows = 16;                    // dyn_dq_gemv max rows (Phase G; RMAX = 16)
 inline constexpr uint32_t kDqNaxMinRows = kMaxTokensPerStep + 1;  // M > 8 => NAX (unless rolled back)
 inline constexpr uint32_t kDqNaxBm16MaxRows = 16;                 // BM=16 NAX tile serves rows <= 16
 // !strict_rows_exact: first R at which the BM=16 NAX tile beats the <= 8-row GEMV (cold + hot, M5 Max, K = 2048,
@@ -80,12 +86,18 @@ enum class DqKernel : uint32_t {
     Wht128I8sPrefill, NaxA8I8, NaxA8I4,     // dyn_dq_gemm_nax_a8.metal (FAST, metal4.0)
     RowI4Gather,                            // dyn_dq_row_gather.metal (STRICT)
     NaxBm16I8, NaxBm16I4,                   // dyn_dq_gemm_nax.metal: BM=16 x BN=64 small-M tile (FAST)
+    GemvR6I8, GemvR6I4, GemvR6I2,           // dyn_dq_gemv.metal: monomorphic RMAX = 6 (no row ladder)
+    GemvR8I8, GemvR8I4, GemvR8I2,           //                            RMAX = 8
+    GemvR10I8, GemvR10I4, GemvR10I2,        //                            RMAX = 10
+    GemvR12I8, GemvR12I4, GemvR12I2,        //                            RMAX = 12
+    GemvR16I8, GemvR16I4, GemvR16I2,        //                            RMAX = 16
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
 
 const char* dq_kernel_name(DqKernel k) noexcept;
-DqKernel    dq_gemv_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2
+DqKernel    dq_gemv_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2 (R <= 8)
+DqKernel    dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept;  // monomorphic RMAX 6 | 8 | 10 | 12 | 16
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
@@ -101,6 +113,7 @@ inline constexpr uint32_t kDqRotOutBf16 = 2u;  // DQ_ROT_OUT_BF16
 
 struct DqGemvParams {  // DqGemvParams (spec §3.4 + P6E hc_fuse)
     uint32_t N = 0, K = 0, G = 0, R = 0, x_stride = 0, y_stride = 0, split_k = 1, mode = 0;
+    // pad0: 0 | (R_total << 16) | r_off — multi-wave R > 8 plans with split_k > 1 (shared part [S, R_total, N]).
     uint32_t hc_count = 0, hc_row_stride = 0, inj_stride = 0, pad0 = 0;
 };
 
@@ -156,9 +169,48 @@ constexpr uint32_t dq_gemv_rows_per_tg(uint32_t k, uint32_t bits, uint32_t split
     return (kDqGemvSimdgroups / q) * (32 / dq_gemv_lanes_per_row(dq_gemv_chunks_per_row(k, bits) / s / q)) *
            dq_gemv_rows_per_slot(bits);
 }
-// Threadgroup memory of the in-threadgroup K-split combine (Q > 1): Q x rows_per_tg x 8 FP32.
+// Threadgroup memory of the in-threadgroup K-split combine (Q > 1) of the R <= 8 kernels: Q x rows_per_tg x 8 FP32.
 constexpr uint32_t dq_gemv_tg_bytes(uint32_t k, uint32_t bits, uint32_t split_k, uint32_t sg_split) noexcept {
     return sg_split > 1 ? sg_split * dq_gemv_rows_per_tg(k, bits, split_k, sg_split) * 8 * 4 : 16;
+}
+// R = 9..16 kernels share NR / rows_per_tg / grid with the R <= 8 kernel (rows-exact). DqGemvArgs::r16_variant: 1 = single
+// pass with the smallest monomorphic RMAX >= rows; 6 | 8 | 10 | 12 | 16 = single pass with that RMAX forced (rows <= rmax).
+constexpr uint32_t dq_gemv_mono_rmax(uint32_t rows) noexcept {
+    return rows <= 6 ? 6u : rows <= 8 ? 8u : rows <= 10 ? 10u : rows <= 12 ? 12u : 16u;
+}
+// Production plan for rows > 8 (r16_variant == 0), from the paired ABBA results (M5 Max):
+//   rows <= 10  : 1 wave  r10 ({10, rows})
+//   rows 11..12 : 2 waves r6 (6) + r6 (rows - 6)
+//   rows 13..16 : 2 waves r8 (8) + (rows - 8 <= 6 ? r6 : r8) (rows - 8)
+// (bits and n are kept in the signature for future per-shape tuning; the current plan does not depend on them.)
+// DqKernels::gemv() additionally maps an `r8` wave of int4 / int2 with split_k == 1 to the plain dyn_dq_gemv_{i4,i2}
+// kernel (same arithmetic, smaller static VGPR footprint than the dual-FULL_R r8 instantiation).
+struct DqGemvWave {
+    uint32_t rmax = 0, rows = 0;
+};
+struct DqGemvPlan {
+    DqGemvWave wave[2];
+    uint32_t   count = 0;
+};
+constexpr DqGemvPlan dq_gemv_plan([[maybe_unused]] uint32_t bits, uint32_t rows, [[maybe_unused]] uint32_t n) noexcept {
+    DqGemvPlan p;
+    if (rows <= 10) {
+        p.wave[0] = {10u, rows};
+        p.count = 1;
+    } else if (rows <= 12) {
+        p.wave[0] = {6u, 6u};
+        p.wave[1] = {6u, rows - 6u};
+        p.count = 2;
+    } else {
+        p.wave[0] = {8u, 8u};
+        p.wave[1] = {rows - 8u <= 6u ? 6u : 8u, rows - 8u};
+        p.count = 2;
+    }
+    return p;
+}
+// Threadgroup memory of the monomorphic kernels: only the Q > 1 combine (Q x rows_per_tg x rmax FP32).
+constexpr uint32_t dq_gemv_r16_tg_bytes(uint32_t rows_per_tg, uint32_t sg_split, uint32_t rmax) noexcept {
+    return sg_split > 1 ? sg_split * rows_per_tg * rmax * 4 : 16;
 }
 // STRICT GEMV K-splits, fixed per (N, K, bits) — NEVER a function of R (rows-exact contract):
 //   dq_gemv_sg_split(n, k, bits, S): Q in {1, 2, 4} simdgroups of one threadgroup split each row's K slice (combined
@@ -215,7 +267,7 @@ struct DqWhtArgs {
     bool       x_f32 = false, out_bf16 = false;
 };
 
-// STRICT GEMV, rows = 1..8.
+// STRICT GEMV, rows = 1..DqKernels::max_gemv_rows() (16, or 8 under DYNAMO_NO_P6G_GEMV_R16).
 struct DqGemvArgs {
     DqWeight   w;
     BufferView xt;     // FP32 [rows, x_stride] (x_stride % 4 == 0)
@@ -226,6 +278,9 @@ struct DqGemvArgs {
     uint32_t   split_k = 0;  // 0 = dq_gemv_split_k(n, k, bits) (the production value); 1|2|4|8 forced (tests)
     bool       out_f32 = false, residual = false, hc_fuse = false;
     uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
+    // 0 = auto (R <= 8: dyn_dq_gemv_{i8,i4,i2}; R > 8: dq_gemv_plan); 1 | 6 | 8 | 10 | 12 | 16: single pass, see
+    // dq_gemv_mono_rmax (tests / benchmarks; valid for any R <= the kernel's RMAX).
+    uint32_t   r16_variant = 0;
 };
 
 // FAST NAX GEMM (bfloat x int{8,4,2}).
@@ -291,7 +346,7 @@ struct DqRowGatherArgs {
 };
 
 enum class DqRoute : uint32_t {
-    StrictGemv = 0,  // STRICT rotate (FP32) + rows-exact GEMV in <= 8-row chunks
+    StrictGemv = 0,  // STRICT rotate (FP32) + rows-exact GEMV in max_gemv_rows()-row chunks (16; 8 under NO_P6G_GEMV_R16)
     NaxFused   = 1,  // FAST NAX, WHT-128 fused into A staging
     NaxPrerot  = 2,  // FAST standalone rotate (BF16 x~) + device-direct NAX
     NaxA8      = 3,  // FAST opt-in A8: WHT-128 -> int8 + s_x, int8 x int{8,4,2} -> int32
@@ -309,6 +364,8 @@ public:
 
     const DqOpts& opts() const noexcept { return opts_; }
     void          set_opts(const DqOpts& o) noexcept { opts_ = o; }
+    // Max rows per STRICT GEMV dispatch: 16 (p6g_gemv_r16) else kMaxTokensPerStep (8).
+    uint32_t      max_gemv_rows() const noexcept { return opts_.p6g_gemv_r16 ? kDqGemvMaxRows : kMaxTokensPerStep; }
 
     Status pipeline(DqKernel k, MetalPipeline* out);
     bool   has_kernel(DqKernel k);  // false when absent from the loaded metallib (e.g. metal4.1 i2 kernels)

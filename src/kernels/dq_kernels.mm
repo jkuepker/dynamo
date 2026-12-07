@@ -19,6 +19,11 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_wht128_i8s_prefill", "dyn_dq_gemm_nax_a8_i8", "dyn_dq_gemm_nax_a8_i4",
     "dyn_dq_row_i4_gather",
     "dyn_dq_gemm_nax_bm16_i8", "dyn_dq_gemm_nax_bm16_i4",
+    "dyn_dq_gemv_r6_i8", "dyn_dq_gemv_r6_i4", "dyn_dq_gemv_r6_i2",
+    "dyn_dq_gemv_r8_i8", "dyn_dq_gemv_r8_i4", "dyn_dq_gemv_r8_i2",
+    "dyn_dq_gemv_r10_i8", "dyn_dq_gemv_r10_i4", "dyn_dq_gemv_r10_i2",
+    "dyn_dq_gemv_r12_i8", "dyn_dq_gemv_r12_i4", "dyn_dq_gemv_r12_i2",
+    "dyn_dq_gemv_r16_i8", "dyn_dq_gemv_r16_i4", "dyn_dq_gemv_r16_i2",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 
@@ -100,7 +105,7 @@ LinearWs carve_linear(const BufferView& ws, uint32_t rows, uint32_t k, uint32_t 
     };
     w.xt = take(M * K * 4);
     w.xb = take(M * K * 2);
-    w.part = take(uint64_t(std::max(split_k, 1u)) * kMaxTokensPerStep * n * 4);
+    w.part = take(uint64_t(std::max(split_k, 1u)) * std::min<uint64_t>(std::max<uint64_t>(M, 1), kDqGemvMaxRows) * n * 4);
     w.q = take(M * K);
     w.s_x = take(M * (K / kDqA8Block + 1) * 4);
     return w;
@@ -118,6 +123,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.i2_nax = !env_on("DYNAMO_NO_P6C_DQ_I2_NAX");
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
     o.p6f_dq_nax_bm16 = !env_on("DYNAMO_NO_P6F_DQ_NAX_BM16");
+    o.p6g_gemv_r16 = !env_on("DYNAMO_NO_P6G_GEMV_R16");
     return o;
 }
 
@@ -128,6 +134,13 @@ const char* dq_kernel_name(DqKernel k) noexcept {
 
 DqKernel dq_gemv_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::GemvI8 : bits == 4 ? DqKernel::GemvI4 : DqKernel::GemvI2;
+}
+DqKernel dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept {
+    if (rmax <= 6) return bits == 8 ? DqKernel::GemvR6I8 : bits == 4 ? DqKernel::GemvR6I4 : DqKernel::GemvR6I2;
+    if (rmax <= 8) return bits == 8 ? DqKernel::GemvR8I8 : bits == 4 ? DqKernel::GemvR8I4 : DqKernel::GemvR8I2;
+    if (rmax <= 10) return bits == 8 ? DqKernel::GemvR10I8 : bits == 4 ? DqKernel::GemvR10I4 : DqKernel::GemvR10I2;
+    if (rmax <= 12) return bits == 8 ? DqKernel::GemvR12I8 : bits == 4 ? DqKernel::GemvR12I4 : DqKernel::GemvR12I2;
+    return bits == 8 ? DqKernel::GemvR16I8 : bits == 4 ? DqKernel::GemvR16I4 : DqKernel::GemvR16I2;
 }
 DqKernel dq_nax_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::NaxI8 : bits == 4 ? DqKernel::NaxI4 : DqKernel::NaxI2;
@@ -198,7 +211,7 @@ uint64_t DqKernels::workspace_bytes(uint32_t rows, uint32_t k, uint32_t n, uint3
     const uint64_t M = rows, K = k;
     const uint32_t S = std::max(split_k == 0 ? dq_gemv_split_k(n, k, bits) : split_k, 1u);
     auto a = [](uint64_t b) { return align256(std::max<uint64_t>(b, 16)); };
-    return a(M * K * 4) + a(M * K * 2) + a(uint64_t(S) * kMaxTokensPerStep * n * 4) + a(M * K) +
+    return a(M * K * 4) + a(M * K * 2) + a(uint64_t(S) * std::min<uint64_t>(std::max<uint64_t>(M, 1), kDqGemvMaxRows) * n * 4) + a(M * K) +
            a(M * (K / kDqA8Block + 1) * 4);
 }
 
@@ -276,7 +289,9 @@ Status DqKernels::wht_rows(MetalCommandStream& s, const DqWhtArgs& a) {
 Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
     Status st = check_weight(a.w, "gemv");
     if (!st.ok()) return st;
-    if (a.rows < 1 || a.rows > kMaxTokensPerStep) return bad("gemv: rows must be 1..8");
+    if (a.rows < 1 || a.rows > max_gemv_rows()) {
+        return bad("gemv: rows must be 1.." + std::to_string(max_gemv_rows()));
+    }
     const uint32_t cpr = dq_gemv_chunks_per_row(a.w.k, a.w.bits);
     const uint32_t S = a.split_k == 0 ? dq_gemv_split_k(a.w.n, a.w.k, a.w.bits) : a.split_k;
     if ((S & (S - 1)) != 0 || S > 8 || cpr % S != 0) return bad("gemv: split_k must be 1|2|4|8 dividing the 16-B chunks");
@@ -297,12 +312,88 @@ Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
     if (S > 1 && (!a.part.valid() || a.part.size < uint64_t(S) * a.rows * a.w.n * 4)) {
         return bad("gemv: split_k > 1 needs part [split_k, rows, n] FP32");
     }
+    // Buffer extents (strided last row: (rows - 1) strides + the row width). Checked once for the whole dispatch, so every
+    // per-wave slice below stays inside its buffer (no unsigned wrap in `size - offset`).
+    {
+        const uint64_t xrow = uint64_t(p.x_stride) * 4, yesz = a.out_f32 ? 4 : 2, yrow = uint64_t(p.y_stride) * yesz;
+        if (!a.xt.valid() || a.xt.size < uint64_t(a.rows - 1) * xrow + uint64_t(a.w.k) * 4) {
+            return bad("gemv: xt buffer too small");
+        }
+        if (!a.y.valid() || a.y.size < uint64_t(a.rows - 1) * yrow + uint64_t(a.w.n) * yesz) {
+            return bad("gemv: y buffer too small");
+        }
+        if (a.hc_fuse) {
+            if (a.hc_x.size < (uint64_t(a.rows - 1) * p.hc_row_stride + uint64_t(p.hc_count) * a.w.n) * 2) {
+                return bad("gemv: hc_x buffer too small");
+            }
+            if (a.hc_inj.size < (uint64_t(a.rows - 1) * p.inj_stride + p.hc_count) * 2) {
+                return bad("gemv: hc_inj buffer too small");
+            }
+        }
+    }
     const BufferView hc_x = a.hc_fuse ? a.hc_x : a.y;
     const BufferView hc_inj = a.hc_fuse ? a.hc_inj : a.y;
     const BufferView b[7] = {a.w.q, a.w.scales, a.xt, a.y, pick(a.part, a.y), hc_x, hc_inj};
-    st = dispatch(s, dq_gemv_kernel(a.w.bits), div_up(a.w.n, dq_gemv_rows_per_tg(a.w.k, a.w.bits, S, Q)), S,
-                  kDqGemvThreads, b, 7, &p, sizeof p, dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
-    if (!st.ok() || S == 1) return st;
+    // Same NR / rows_per_tg / grid as the R <= 8 kernel for every variant (rows-exact: S, Q, LG never depend on R).
+    const uint32_t rpt = dq_gemv_rows_per_tg(a.w.k, a.w.bits, S, Q);
+    DqGemvPlan plan;
+    bool legacy = false;  // R <= 8: dyn_dq_gemv_{i8,i4,i2}
+    if (a.r16_variant == 0) {
+        if (a.rows <= kMaxTokensPerStep) {
+            legacy = true;
+        } else {
+            plan = dq_gemv_plan(a.w.bits, a.rows, a.w.n);
+        }
+    } else {
+        const uint32_t rmax = a.r16_variant == 1 ? dq_gemv_mono_rmax(a.rows) : a.r16_variant;
+        if ((rmax != 6 && rmax != 8 && rmax != 10 && rmax != 12 && rmax != 16) || a.rows > rmax) {
+            return bad("gemv: bad r16_variant / rows");
+        }
+        plan.wave[0] = {rmax, a.rows};
+        plan.count = 1;
+    }
+    if (legacy) {
+        st = dispatch(s, dq_gemv_kernel(a.w.bits), div_up(a.w.n, rpt), S, kDqGemvThreads, b, 7, &p, sizeof p,
+                      dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
+        if (!st.ok()) return st;
+    } else {
+        // Sequential waves over disjoint row ranges: S == 1 slices x / y / hc_* per wave; S > 1 slices x only and the
+        // waves share `part` via DqGemvParams::pad0 (one barrier + one reduce afterwards). No barrier between waves.
+        const uint64_t xrow = uint64_t(p.x_stride) * 4, yrow = uint64_t(p.y_stride) * (a.out_f32 ? 4 : 2);
+        uint32_t r_off = 0;
+        for (uint32_t wi = 0; wi < plan.count; ++wi) {
+            const DqGemvWave& wv = plan.wave[wi];
+            DqGemvParams pw = p;
+            pw.R = wv.rows;
+            // Offsets are < the buffer size: r_off + wv.rows <= rows and the extents were validated above.
+            BufferView bw[7] = {b[0], b[1], a.xt.slice(uint64_t(r_off) * xrow, a.xt.size - uint64_t(r_off) * xrow),
+                                b[3], b[4], b[5], b[6]};
+            if (S > 1) {
+                if (plan.count > 1) pw.pad0 = (a.rows << 16) | r_off;
+            } else if (r_off != 0) {
+                bw[3] = a.y.slice(uint64_t(r_off) * yrow, a.y.size - uint64_t(r_off) * yrow);
+                bw[5] = bw[3];
+                bw[6] = bw[3];
+                if (a.hc_fuse) {
+                    const uint64_t hx = uint64_t(p.hc_row_stride) * 2 * r_off, hi = uint64_t(p.inj_stride) * 2 * r_off;
+                    bw[5] = a.hc_x.slice(hx, a.hc_x.size - hx);
+                    bw[6] = a.hc_inj.slice(hi, a.hc_inj.size - hi);
+                }
+            }
+            // Auto plan, int4 / int2, S == 1 (pad0 == 0, rows <= 8): the plain R <= 8 kernel computes the identical RMAX = 8
+            // branch without the dual-FULL_R r8 instantiation's larger static VGPR allocation.
+            if (a.r16_variant == 0 && a.w.bits != 8 && S == 1 && wv.rmax == 8) {
+                st = dispatch(s, dq_gemv_kernel(a.w.bits), div_up(a.w.n, rpt), S, kDqGemvThreads, bw, 7, &pw, sizeof pw,
+                              dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
+            } else {
+                st = dispatch(s, dq_gemv_mono_kernel(a.w.bits, wv.rmax), div_up(a.w.n, rpt), S, kDqGemvThreads, bw, 7,
+                              &pw, sizeof pw, dq_gemv_r16_tg_bytes(rpt, Q, wv.rmax));
+            }
+            if (!st.ok()) return st;
+            r_off += wv.rows;
+        }
+    }
+    if (S == 1) return st;
     s.stage_barrier(StageBarrier::DispatchToDispatch);
     const BufferView c[4] = {a.part, a.y, hc_x, hc_inj};
     return dispatch(s, DqKernel::GemvReduce, div_up(a.w.n, 256), a.rows, 256, c, 4, &p, sizeof p);
@@ -457,8 +548,9 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
         st = wht_rows(s, wa);
         if (!st.ok()) return st;
         s.stage_barrier(StageBarrier::DispatchToDispatch);
-        for (uint32_t t0 = 0; t0 < M; t0 += kMaxTokensPerStep) {
-            const uint32_t R = std::min(kMaxTokensPerStep, M - t0);
+        const uint32_t rmax = max_gemv_rows();
+        for (uint32_t t0 = 0; t0 < M; t0 += rmax) {
+            const uint32_t R = std::min(rmax, M - t0);
             DqGemvArgs g;
             g.w = a.w;
             g.xt = ws.xt.slice(uint64_t(t0) * K * 4, uint64_t(R) * K * 4);

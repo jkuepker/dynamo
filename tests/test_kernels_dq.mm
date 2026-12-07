@@ -18,6 +18,10 @@
 //                FP64 oracle on the GPU's own int8 activations (exact int32 chunks) and vs the unquantized oracle.
 //   nax_tiles  : P6F BM=16 small-M tile (dyn_dq_gemm_nax_bm16_{i8,i4}) x G x ragged shapes x A modes x M = 1..17, 63..65
 //                vs the FP64 oracle; p6f_dq_nax_bm16 gating; route() under strict_rows_exact / the G0 waiver.
+//   gemv_r16   : Phase G — R = 1..16 rows-exact (R<=8 / monomorphic r6..r16 kernels / tiered wave plan), FP64 oracle,
+//                FP32 / residual epilogues, [2048->248320] at R = 16.  r16_opts: DYNAMO_NO_P6G_GEMV_R16, max_gemv_rows(),
+//                gemv() row + buffer-extent bounds, linear() strict chunking.  bench_r16: 2x8 vs single pass vs auto plan
+//                + GEMV-2x8 vs GEMV-R16 vs NaxBm16 (ABBA x6).
 //   bench_bm16 : BM=16 vs 64x64 vs <=8-row GEMV at R = 5..16 (hot + cold, within-process ABBA x6, cycle 0 dropped).
 //   linear     : routed DqKernels::linear under default / DYNAMO_NO_P6C_DQ_NAX / _FUSED_WHT / _I2_NAX / A8 opt-in;
 //                route selection; rows <= 8 chunk parity with 1-row decode (0-bit) under every flag.
@@ -1192,7 +1196,7 @@ void test_hc_fuse() {
         HostW w = make_w(N, K, bits, 128, ++seed);
         DevW d = upload(w);
         for (uint32_t sk : {1u, 4u}) {
-            for (uint32_t R : {1u, 3u, 8u}) {
+            for (uint32_t R : {1u, 3u, 8u, 9u, 12u, 15u, 16u}) {
                 const std::vector<float> xt = rand_vec(size_t(R) * K, ++seed, 2.0);
                 std::vector<uint16_t> x0_bf(size_t(R) * HCRS), inj_bf(size_t(R) * HC);
                 Rng rr(++seed);
@@ -1222,8 +1226,32 @@ void test_hc_fuse() {
                 cpu_hc(&x_ref, y_ref.as<uint16_t>(), inj_bf.data(), R);
                 const bool same_y = std::memcmp(y_ref.as<void>(), y_fus.as<void>(), size_t(R) * N * 2) == 0;
                 const bool same_x = std::memcmp(x_ref.data(), hx.as<void>(), size_t(R) * HCRS * 2) == 0;
-                report(same_y && same_x, "%s gemv hc_fuse split=%u R=%u: y==ref %d, X==cpu_hc %d (0-bit)",
-                       bits_name(bits), sk, R, int(same_y), int(same_x));
+                bool rows_x = true;
+                if (R >= 9u) {  // rows-exact: row t of the R-row fused dispatch == the 1-row fused dispatch of row t
+                    for (uint32_t t = 0; t < R; ++t) {
+                        const std::vector<float> xt1(xt.data() + size_t(t) * K, xt.data() + size_t(t + 1) * K);
+                        const std::vector<uint16_t> x1(x0_bf.data() + size_t(t) * HCRS, x0_bf.data() + size_t(t + 1) * HCRS);
+                        const std::vector<uint16_t> inj1(inj_bf.data() + size_t(t) * HC, inj_bf.data() + size_t(t + 1) * HC);
+                        Buf dxt1 = upload_vec(xt1);
+                        Buf hx1 = upload_vec(x1);
+                        Buf hinj1 = upload_vec(inj1);
+                        Buf y1 = make_buf(uint64_t(N) * 2);
+                        Buf part1 = make_buf(uint64_t(sk) * N * 4);
+                        RUN_OK("hc_fuse 1-row gemv", {
+                            DqGemvArgs g;
+                            g.w = d.w; g.xt = dxt1.view(); g.y = y1.view(); g.part = part1.view();
+                            g.hc_x = hx1.view(); g.hc_inj = hinj1.view();
+                            g.rows = 1; g.split_k = sk;
+                            g.hc_fuse = true; g.hc_count = HC; g.hc_row_stride = HCRS; g.inj_stride = HC;
+                            return DK().gemv(s, g);
+                        });
+                        rows_x &= std::memcmp(y1.as<void>(), y_fus.as<uint16_t>() + size_t(t) * N, size_t(N) * 2) == 0;
+                        rows_x &= std::memcmp(hx1.as<void>(), hx.as<uint16_t>() + size_t(t) * HCRS, size_t(HCRS) * 2) == 0;
+                    }
+                }
+                report(same_y && same_x && rows_x, "%s gemv hc_fuse split=%u R=%u: y==ref %d, X==cpu_hc %d (0-bit)%s",
+                       bits_name(bits), sk, R, int(same_y), int(same_x),
+                       R >= 9u ? (rows_x ? " | rows == 1-row fused (0-bit)" : " | ROW PARITY FAIL") : "");
             }
         }
         // NAX GEMM hc_fuse at M = 72 (interior + ragged edge tile).
@@ -1802,6 +1830,610 @@ void test_bench_bm16() {
     report(ok, "bench_bm16 dispatches completed, tile selection as expected (timings are informational)");
 }
 
+// =====================================================================================================================
+// Phase G: STRICT GEMV R = 1..16 (dyn_dq_gemv_{i8,i4,i2} R <= 8 | monomorphic dyn_dq_gemv_r{6,8,10,12,16}_* + the tiered
+// wave plan for R = 9..16)
+// =====================================================================================================================
+#define CHECK_ST(expr, what)                                                \
+    do {                                                                    \
+        const Status _cs = (expr);                                          \
+        if (!_cs.ok()) {                                                    \
+            report(false, "%s: %s", what, _cs.message.c_str());             \
+            return;                                                         \
+        }                                                                   \
+    } while (0)
+
+struct GemvOpt {
+    uint32_t rows = 1, split_k = 0;
+    bool     out_f32 = false, residual = false;
+    uint32_t variant = 0;  // DqGemvArgs::r16_variant: 0 auto plan | 1 smallest-fit single pass | 6|8|10|12|16 forced RMAX
+};
+
+// One frame: gemv of `o.rows` rows from x row `xrow0` into y row `yrow0` (y elements: FP32 if out_f32 else BF16).
+Status gemv_rows(const DevW& d, const Buf& xt, uint32_t xrow0, const Buf& y, uint32_t yrow0, const Buf& part,
+                 const GemvOpt& o) {
+    const uint64_t K = d.w.k, N = d.w.n, esz = o.out_f32 ? 4 : 2;
+    return run_frame([&](MetalCommandStream& s) -> Status {
+        DqGemvArgs g;
+        g.w = d.w;
+        g.xt = xt.at(uint64_t(xrow0) * K * 4, uint64_t(o.rows) * K * 4);
+        g.y = y.at(uint64_t(yrow0) * N * esz, uint64_t(o.rows) * N * esz);
+        g.part = part.view();
+        g.rows = o.rows;
+        g.split_k = o.split_k;
+        g.out_f32 = o.out_f32;
+        g.residual = o.residual;
+        g.r16_variant = o.variant;
+        return DK().gemv(s, g);
+    });
+}
+
+bool tail_untouched(const Buf& y, uint64_t row_bytes, uint32_t rows, uint32_t total_rows, uint8_t fill) {
+    const uint8_t* p = y.as<uint8_t>();
+    for (uint64_t i = uint64_t(rows) * row_bytes; i < uint64_t(total_rows) * row_bytes; ++i) {
+        if (p[i] != fill) return false;
+    }
+    return true;
+}
+
+void test_gemv_r16() {
+    std::printf("\n-- gemv_r16: R = 1..16 rows-exact (R<=8 kernels / monomorphic r6..r16 / tiered wave plan) + FP64 oracle --\n");
+    constexpr uint32_t RM = 16;
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {2048, 8192}, {512, 2048}, {2048, 1000}, {128, 16},
+                            {10240, 128}, {512, 1024},  {384, 200}};  // {384, 200}: CPQ % LG != 0 for i4 / i2
+    uint64_t seed = 21000;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        for (uint32_t G : {64u, 128u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n;
+                ++seed;
+                HostW w = make_w(N, K, bits, G, seed, (seed % 5) == 0);
+                DevW d = upload(w);
+                const std::vector<float> xt = rand_vec(size_t(RM) * K, ++seed, 8.0);
+                Buf dxt = upload_vec(xt);
+                const uint32_t auto_s = dq_gemv_split_k(N, K, bits);
+                const uint32_t cpr = dq_gemv_chunks_per_row(K, bits);
+                std::vector<uint32_t> splits = {0};
+                for (uint32_t sk : {1u, 2u, 4u, 8u})
+                    if (sk != auto_s && cpr % sk == 0 && (G == 128 || sk <= 2)) splits.push_back(sk);
+                Buf part = make_buf(uint64_t(8) * RM * N * 4);
+                Buf y1 = make_buf(uint64_t(RM) * N * 2);
+                Buf yR = make_buf(uint64_t(RM) * N * 2);
+                Buf yU = make_buf(uint64_t(RM) * N * 2);
+                Buf yf = make_buf(uint64_t(RM) * N * 4);
+                bool rows_ok = true, uni_ok = true, tail_ok = true;
+                std::string bad_at;
+                for (uint32_t sk : splits) {
+                    for (uint32_t t = 0; t < RM; ++t) {
+                        GemvOpt o;
+                        o.rows = 1;
+                        o.split_k = sk;
+                        CHECK_ST(gemv_rows(d, dxt, t, y1, t, part, o), "gemv R=1");
+                    }
+                    for (uint32_t R = 2; R <= RM; ++R) {
+                        std::memset(yR.as<void>(), 0xA5, size_t(RM) * N * 2);
+                        GemvOpt o;
+                        o.rows = R;
+                        o.split_k = sk;
+                        CHECK_ST(gemv_rows(d, dxt, 0, yR, 0, part, o), "gemv R");
+                        if (std::memcmp(yR.as<void>(), y1.as<void>(), size_t(R) * N * 2) != 0) {
+                            rows_ok = false;
+                            bad_at = "split_k=" + std::to_string(sk) + " R=" + std::to_string(R);
+                        }
+                        tail_ok &= tail_untouched(yR, uint64_t(N) * 2, R, RM, 0xA5);
+                    }
+                    // Every monomorphic kernel (6 | 8 | 10 | 12 | 16 force that RMAX, R = 1..RMAX) and the smallest-fit
+                    // single pass (1); the default auto path (waves for R > 8) is the R = 2..16 loop above.
+                    for (uint32_t variant : {1u, 6u, 8u, 10u, 12u, 16u}) {
+                        const uint32_t rlim = variant >= 6u ? variant : RM;
+                        for (uint32_t R = 1; R <= rlim; ++R) {
+                            std::memset(yU.as<void>(), 0xA5, size_t(RM) * N * 2);
+                            GemvOpt o;
+                            o.rows = R;
+                            o.split_k = sk;
+                            o.variant = variant;
+                            CHECK_ST(gemv_rows(d, dxt, 0, yU, 0, part, o), "gemv r16 variant");
+                            if (std::memcmp(yU.as<void>(), y1.as<void>(), size_t(R) * N * 2) != 0) {
+                                uni_ok = false;
+                                bad_at = "r16 variant " + std::to_string(variant) + " split_k=" + std::to_string(sk) +
+                                         " R=" + std::to_string(R);
+                            }
+                            tail_ok &= tail_untouched(yU, uint64_t(N) * 2, R, RM, 0xA5);
+                        }
+                    }
+                }
+                {
+                    GemvOpt o;
+                    o.rows = RM;
+                    o.out_f32 = true;
+                    CHECK_ST(gemv_rows(d, dxt, 0, yf, 0, part, o), "gemv f32 R=16");
+                }
+                const std::vector<uint32_t> ns = sample_rows(N);
+                const std::vector<double> ref = oracle(w, xt, RM, K, ns);
+                const Err ef = compare(ref, gather_rows(yf.as<float>(), RM, N, ns));
+                const Err eb = compare(ref, gather_rows_bf(y1.as<uint16_t>(), RM, N, ns));
+                report(rows_ok && uni_ok && tail_ok && ef.rel_l2 <= 1e-5 && eb.rel_l2 <= 2e-3 && eb.worst_ratio <= 1.0,
+                       "%s G=%-3u [%5u->%6u] split auto=%u sg=%u (+%zu forced): R=1..16 rows-exact %s, monomorphic r6..r16 %s, tail %s | "
+                       "FP32 rel_l2 %.1e | BF16 rel_l2 %.1e max_abs %.1e%s",
+                       bits_name(bits), G, K, N, auto_s, dq_gemv_sg_split(N, K, bits, auto_s), splits.size() - 1,
+                       rows_ok ? "0-bit" : bad_at.c_str(), uni_ok ? "0-bit" : bad_at.c_str(), tail_ok ? "ok" : "VIOLATED",
+                       ef.rel_l2, eb.rel_l2, eb.max_abs, w.bf ? " (bf16 scales)" : "");
+                if (K == 2048 && N == 2048) {
+                    // FP32 epilogue rows-exact (R=16 vs 16 x R=1) and the residual epilogue y = rA(y0 + rA(v)).
+                    Buf yf1 = make_buf(uint64_t(RM) * N * 4);
+                    for (uint32_t t = 0; t < RM; ++t) {
+                        GemvOpt o;
+                        o.rows = 1;
+                        o.out_f32 = true;
+                        CHECK_ST(gemv_rows(d, dxt, t, yf1, t, part, o), "gemv f32 R=1");
+                    }
+                    const bool f32_ok = std::memcmp(yf.as<void>(), yf1.as<void>(), size_t(RM) * N * 4) == 0;
+                    Buf yr = make_buf(uint64_t(RM) * N * 2);
+                    Rng rr(seed);
+                    for (size_t i = 0; i < size_t(RM) * N; ++i) yr.as<uint16_t>()[i] = f2bf(float(rr.sym()));
+                    const std::vector<uint16_t> y0(yr.as<uint16_t>(), yr.as<uint16_t>() + size_t(RM) * N);
+                    {
+                        GemvOpt o;
+                        o.rows = RM;
+                        o.residual = true;
+                        CHECK_ST(gemv_rows(d, dxt, 0, yr, 0, part, o), "gemv residual R=16");
+                    }
+                    size_t bad = 0;
+                    for (size_t i = 0; i < size_t(RM) * N; ++i)
+                        bad += yr.as<uint16_t>()[i] != f2bf(bf2f(y0[i]) + rA(yf.as<float>()[i])) ? 1 : 0;
+                    report(f32_ok && bad == 0, "%s G=%u R=16: FP32 out == 16 x R=1 (0-bit) %d, residual epilogue exact (%zu mismatches)",
+                           bits_name(bits), G, int(f32_ok), bad);
+                }
+            }
+        }
+    }
+    // [2048 -> 248320] (lm_head) at R = 16.
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        const uint32_t K = 2048, N = 248320;
+        HostW w = make_w(N, K, bits, bits == 2 ? 64 : 128, 0xBEF0 + bits);
+        DevW d = upload(w);
+        const std::vector<float> xt = rand_vec(size_t(RM) * K, 0xCAF0, 8.0);
+        Buf dxt = upload_vec(xt);
+        Buf y1 = make_buf(uint64_t(RM) * N * 2), yR = make_buf(uint64_t(RM) * N * 2), yU = make_buf(uint64_t(RM) * N * 2);
+        Buf yf = make_buf(uint64_t(RM) * N * 4);
+        const uint32_t S = dq_gemv_split_k(N, K, bits);
+        Buf part = make_buf(uint64_t(std::max(S, 1u)) * RM * N * 4);
+        for (uint32_t t = 0; t < RM; ++t) {
+            GemvOpt o;
+            CHECK_ST(gemv_rows(d, dxt, t, y1, t, part, o), "gemv lm R=1");
+        }
+        {
+            GemvOpt o;
+            o.rows = RM;
+            CHECK_ST(gemv_rows(d, dxt, 0, yR, 0, part, o), "gemv lm R=16");
+            o.variant = 16;
+            CHECK_ST(gemv_rows(d, dxt, 0, yU, 0, part, o), "gemv lm R=16 single-pass r16");
+            o.variant = 0;
+            o.out_f32 = true;
+            CHECK_ST(gemv_rows(d, dxt, 0, yf, 0, part, o), "gemv lm R=16 f32");
+        }
+        const bool rows_ok = std::memcmp(y1.as<void>(), yR.as<void>(), size_t(RM) * N * 2) == 0;
+        const bool uni_ok = std::memcmp(y1.as<void>(), yU.as<void>(), size_t(RM) * N * 2) == 0;
+        const std::vector<uint32_t> ns = sample_rows(N);
+        const Err ef = compare(oracle(w, xt, RM, K, ns), gather_rows(yf.as<float>(), RM, N, ns));
+        report(rows_ok && uni_ok && ef.rel_l2 <= 1e-5, "%s [2048->248320] split=%u: R=16 == 16x R=1 %s, single-pass r16 %s, FP32 rel_l2 %.1e (%zu rows)",
+               bits_name(bits), S, rows_ok ? "0-bit" : "MISMATCH", uni_ok ? "0-bit" : "MISMATCH", ef.rel_l2, ns.size());
+    }
+}
+
+// Rollback flag, max_gemv_rows(), gemv() row bounds, linear() strict-fallback chunking.
+void test_r16_opts() {
+    std::printf("\n-- r16_opts: DYNAMO_NO_P6G_GEMV_R16, max_gemv_rows(), gemv() bounds, linear() strict chunking --\n");
+    const DqOpts saved = DK().opts();
+    {
+        const char* prev = std::getenv("DYNAMO_NO_P6G_GEMV_R16");
+        const std::string prev_s = prev ? prev : "";
+        const bool had = prev != nullptr;
+        setenv("DYNAMO_NO_P6G_GEMV_R16", "1", 1);
+        const bool off1 = !dq_opts_from_env().p6g_gemv_r16;
+        setenv("DYNAMO_NO_P6G_GEMV_R16", "0", 1);
+        const bool on0 = dq_opts_from_env().p6g_gemv_r16;
+        unsetenv("DYNAMO_NO_P6G_GEMV_R16");
+        const bool onu = dq_opts_from_env().p6g_gemv_r16;
+        if (had) setenv("DYNAMO_NO_P6G_GEMV_R16", prev_s.c_str(), 1);
+        report(off1 && on0 && onu, "dq_opts_from_env: DYNAMO_NO_P6G_GEMV_R16=1 -> off %d, =0 -> on %d, unset -> on %d",
+               int(off1), int(on0), int(onu));
+    }
+    DqOpts on = saved, off = saved;
+    on.p6g_gemv_r16 = true;
+    off.p6g_gemv_r16 = false;
+    DK().set_opts(on);
+    const uint32_t mr_on = DK().max_gemv_rows();
+    DK().set_opts(off);
+    const uint32_t mr_off = DK().max_gemv_rows();
+    report(mr_on == 16 && mr_off == kMaxTokensPerStep && mr_off == 8, "max_gemv_rows(): p6g on %u (want 16), off %u (want 8)",
+           mr_on, mr_off);
+
+    // gemv() row bounds.
+    {
+        const uint32_t K = 512, N = 256;
+        HostW w = make_w(N, K, 4, 128, 0x16B0);
+        DevW d = upload(w);
+        Buf dxt = upload_vec(rand_vec(size_t(20) * K, 0x16B1, 2.0));
+        Buf y = make_buf(uint64_t(20) * N * 2), part = make_buf(uint64_t(8) * 20 * N * 4);
+        auto try_rows = [&](bool p6g, uint32_t rows) -> bool {  // true <=> accepted
+            DqOpts o = saved;
+            o.p6g_gemv_r16 = p6g;
+            DK().set_opts(o);
+            Status got = Status::Ok();
+            const Status fst = run_frame([&](MetalCommandStream& s) -> Status {
+                DqGemvArgs g0;  // one valid dispatch so the frame is never empty
+                g0.w = d.w;
+                g0.xt = dxt.at(0, uint64_t(K) * 4);
+                g0.y = y.at(0, uint64_t(N) * 2);
+                g0.part = part.view();
+                g0.rows = 1;
+                const Status st0 = DK().gemv(s, g0);
+                if (!st0.ok()) return st0;
+                DqGemvArgs g;
+                g.w = d.w;
+                g.xt = dxt.view();
+                g.y = y.view();
+                g.part = part.view();
+                g.rows = rows;
+                got = DK().gemv(s, g);
+                return Status::Ok();
+            });
+            if (!fst.ok()) std::printf("  [INFO] try_rows frame error: %s\n", fst.message.c_str());
+            return got.ok();
+        };
+        bool on_ok = true, off_ok = true;
+        for (uint32_t R = 1; R <= 16; ++R) on_ok &= try_rows(true, R);
+        on_ok &= !try_rows(true, 17) && !try_rows(true, 0);
+        for (uint32_t R = 1; R <= 8; ++R) off_ok &= try_rows(false, R);
+        off_ok &= !try_rows(false, 9) && !try_rows(false, 16) && !try_rows(false, 0);
+        DK().set_opts(saved);
+        report(on_ok, "gemv() with p6g_gemv_r16: accepts rows 1..16, rejects 0 and 17");
+        report(off_ok, "gemv() without p6g_gemv_r16: accepts rows 1..8, rejects 0, 9 and 16");
+    }
+
+    // Negative bounds: undersized xt / y at R=12 must be rejected (no unsigned underflow in slice()).
+    {
+        const uint32_t K = 512, N = 256, R = 12;
+        HostW w = make_w(N, K, 4, 128, 0x16B2);
+        DevW d = upload(w);
+        Buf dxt = upload_vec(rand_vec(size_t(R) * K, 0x16B3, 2.0));
+        Buf y = make_buf(uint64_t(R) * N * 2), part = make_buf(uint64_t(8) * R * N * 4);
+        DqOpts o = saved;
+        o.p6g_gemv_r16 = true;
+        DK().set_opts(o);
+        auto try_sizes = [&](uint64_t xt_bytes, uint64_t y_bytes) -> bool {  // true <=> accepted
+            Status got = Status::Ok();
+            const Status fst = run_frame([&](MetalCommandStream& s) -> Status {
+                DqGemvArgs g0;  // valid dispatch so the frame is never empty
+                g0.w = d.w;
+                g0.xt = dxt.at(0, uint64_t(K) * 4);
+                g0.y = y.at(0, uint64_t(N) * 2);
+                g0.part = part.view();
+                g0.rows = 1;
+                const Status st0 = DK().gemv(s, g0);
+                if (!st0.ok()) return st0;
+                DqGemvArgs g;
+                g.w = d.w;
+                g.xt = dxt.at(0, xt_bytes);
+                g.y = y.at(0, y_bytes);
+                g.part = part.view();
+                g.rows = R;
+                got = DK().gemv(s, g);
+                return Status::Ok();
+            });
+            if (!fst.ok()) std::printf("  [INFO] try_sizes frame error: %s\n", fst.message.c_str());
+            return got.ok();
+        };
+        const uint64_t xt_full = uint64_t(R) * K * 4, y_full = uint64_t(R) * N * 2;
+        const bool full_ok = try_sizes(xt_full, y_full);
+        const bool xt_bad = !try_sizes(xt_full - 4, y_full);
+        const bool y_bad = !try_sizes(xt_full, y_full - 2);
+        DK().set_opts(saved);
+        report(full_ok && xt_bad && y_bad, "gemv() R=12 extents: exact accepted %d, undersized xt rejected %d, undersized y rejected %d",
+               int(full_ok), int(xt_bad), int(y_bad));
+    }
+
+    // linear() StrictGemv fallback (nax = false): rows == 1-row decode (0-bit) for M > 8, p6g on (single <=16 pass) / off (2 x <=8).
+    {
+        const uint32_t K = 2048, N = 1024, Mmax = 25;
+        for (uint32_t bits : {8u, 4u, 2u}) {
+            HostW w = make_w(N, K, bits, bits == 2 ? 64 : 128, 0x16C0 + bits);
+            DevW d = upload(w);
+            const std::vector<uint16_t> xb = to_bf(rand_vec(size_t(Mmax) * K, 0x16C1 + bits, 2.0));
+            Buf dx = upload_vec(xb);
+            const HostSigns hs = make_signs(1, K, 0x16C2 + bits);
+            Buf dbits = upload_vec(hs.bits);
+            for (uint32_t sk : {1u, 4u}) {
+                DqOpts o = saved;
+                o.nax = false;
+                o.p6g_gemv_r16 = true;
+                DK().set_opts(o);
+                std::vector<uint16_t> ref(size_t(Mmax) * N);  // 1-row decode of each row
+                for (uint32_t t = 0; t < Mmax; ++t) {
+                    Buf y1 = make_buf(uint64_t(N) * 2);
+                    Buf ws1 = make_buf(DqKernels::workspace_bytes(1, K, N, bits, sk));
+                    const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                        DqLinearArgs a;
+                        a.w = d.w;
+                        a.x = dx.at(uint64_t(t) * K * 2, uint64_t(K) * 2);
+                        a.signs = dev_signs(hs, &dbits);
+                        a.y = y1.view();
+                        a.workspace = ws1.view();
+                        a.rows = 1;
+                        a.split_k = sk;
+                        return DK().linear(s, a);
+                    });
+                    if (!st.ok()) {
+                        report(false, "linear 1-row: %s", st.message.c_str());
+                        DK().set_opts(saved);
+                        return;
+                    }
+                    std::memcpy(ref.data() + size_t(t) * N, y1.as<void>(), size_t(N) * 2);
+                }
+                for (bool p6g : {true, false}) {
+                    o.p6g_gemv_r16 = p6g;
+                    DK().set_opts(o);
+                    bool all_ok = true;
+                    for (uint32_t M : {9u, 12u, 15u, 16u, 25u}) {
+                        Buf y = make_buf(uint64_t(Mmax) * N * 2);
+                        Buf ws = make_buf(DqKernels::workspace_bytes(M, K, N, bits, sk));
+                        const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                            DqLinearArgs a;
+                            a.w = d.w;
+                            a.x = dx.view();
+                            a.signs = dev_signs(hs, &dbits);
+                            a.y = y.view();
+                            a.workspace = ws.view();
+                            a.rows = M;
+                            a.split_k = sk;
+                            return DK().linear(s, a);
+                        });
+                        if (!st.ok()) {
+                            report(false, "linear M=%u: %s", M, st.message.c_str());
+                            DK().set_opts(saved);
+                            return;
+                        }
+                        const bool same = std::memcmp(y.as<void>(), ref.data(), size_t(M) * N * 2) == 0;
+                        all_ok &= same && DK().route(M, bits, 128, N) == DqRoute::StrictGemv;
+                    }
+                    report(all_ok, "%s linear() nax=off split_k=%u p6g_gemv_r16=%d: M={9,12,15,16,25} rows == 1-row decode (0-bit)",
+                           bits_name(bits), sk, int(p6g));
+                }
+                DK().set_opts(saved);
+            }
+        }
+    }
+    DK().set_opts(saved);
+}
+
+// Within-process paired ABBA (6 cycles, cycle 0 dropped): R<=8 with the flag off/on, 2x8 vs single-pass vs tiered auto
+// plan for R = 9..16, then GEMV-2x8 vs GEMV-R16 vs NAX BM=16 over the Qwen4 shape grid. Informational (never fails on speed).
+void test_bench_r16() {
+    std::printf("\n-- bench_r16: R<=8 p6g off/on; R16 single-pass vs tiered auto plan; GEMV-2x8 vs GEMV-R16 vs NaxBm16 (ABBA x6, "
+                "cycle 0 dropped; log macmon alongside) --\n");
+    bool ok = true;
+    const DqOpts saved = DK().opts();
+    DqOpts base = saved;
+    base.p6g_gemv_r16 = true;
+    base.p6f_dq_nax_bm16 = true;
+    DK().set_opts(base);
+
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        const std::vector<DqKernel> ks = {dq_gemv_kernel(bits),          dq_gemv_mono_kernel(bits, 6),
+                                          dq_gemv_mono_kernel(bits, 8),  dq_gemv_mono_kernel(bits, 10),
+                                          dq_gemv_mono_kernel(bits, 12), dq_gemv_mono_kernel(bits, 16)};
+        std::string line;
+        bool resolved = true;
+        for (const DqKernel k : ks) {
+            MetalPipeline p;
+            const bool have = DK().pipeline(k, &p).ok();
+            resolved &= have;
+            line += std::string(" | ") + dq_kernel_name(k) + " " + std::to_string(have ? p.max_threads_per_threadgroup : 0u);
+        }
+        note("%s maxTotalThreadsPerThreadgroup (128 needed; <128 => VGPR spill / occupancy loss)%s", bits_name(bits),
+             line.c_str());
+        ok &= resolved;  // pipelines resolved (the thread counts are informational)
+    }
+
+    const uint64_t ring_bytes = 1024ull << 20;
+    Buf big = make_buf(ring_bytes);
+    std::memset(big.as<void>(), 0x5A, size_t(ring_bytes));
+    const uint32_t kMaxK = 4096, kMaxN = 8192, G = 128;
+    Buf xt = upload_vec(rand_vec(size_t(16) * kMaxK, 1, 4.0));
+    Buf xb = upload_vec(to_bf(rand_vec(size_t(16) * kMaxK, 2, 2.0)));
+    Buf y = make_buf(uint64_t(16) * kMaxN * 4);
+    Buf part = make_buf(uint64_t(8) * 16 * kMaxN * 4);
+
+    struct Ring {
+        uint64_t wb = 0, sb = 0, per = 0;
+        uint32_t copies = 1;
+    };
+    auto make_ring = [&](uint32_t bits, uint32_t K, uint32_t N) {
+        Ring r;
+        r.wb = dq_weight_bytes(N, K, bits);
+        r.sb = dq_scale_bytes(N, K, G);
+        r.per = align_up(r.wb, 16384) + align_up(r.sb, 16384);
+        r.copies = uint32_t(std::max<uint64_t>(1, ring_bytes / r.per));
+        return r;
+    };
+    auto weight = [&](const Ring& r, uint32_t bits, uint32_t K, uint32_t N, uint32_t c) {
+        DqWeight w;
+        w.q = big.at(uint64_t(c) * r.per, r.wb);
+        w.scales = big.at(uint64_t(c) * r.per + align_up(r.wb, 16384), r.sb);
+        w.n = N;
+        w.k = K;
+        w.bits = bits;
+        w.group_size = G;
+        return w;
+    };
+    auto enc_gemv = [&](MetalCommandStream& s, const DqWeight& w, uint32_t R, uint32_t S, bool two_pass,
+                        uint32_t variant) -> Status {
+        const uint32_t chunk = two_pass ? kMaxTokensPerStep : R;
+        for (uint32_t t0 = 0; t0 < R; t0 += chunk) {
+            const uint32_t Rr = std::min(chunk, R - t0);
+            DqGemvArgs g;
+            g.w = w;
+            g.xt = xt.at(uint64_t(t0) * w.k * 4, uint64_t(Rr) * w.k * 4);
+            g.y = y.at(uint64_t(t0) * w.n * 2, uint64_t(Rr) * w.n * 2);
+            g.part = part.view();
+            g.rows = Rr;
+            g.r16_variant = variant;
+            const Status st = DK().gemv(s, g);
+            if (!st.ok()) return st;
+            if (S > 1 && t0 + Rr < R) s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        return Status::Ok();
+    };
+
+    // ---- Part 1: R <= 8 flag off/on; R = 9..16 2x8 vs single pass vs auto plan ----
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape p1_shapes[] = {{2048, 8192}, {2048, 6144}, {2048, 4096}, {2048, 2048}, {4096, 8192}};
+    for (uint32_t bits : {4u, 8u}) {
+        for (const Shape& sh : p1_shapes) {
+            const uint32_t K = sh.k, N = sh.n;
+            const Ring ring = make_ring(bits, K, N);
+            const uint32_t S = dq_gemv_split_k(N, K, bits);
+            for (int cold = 0; cold < 2; ++cold) {
+                const uint32_t iters = cold ? std::min<uint32_t>(ring.copies, 64u) : 64u;
+                // (a) R <= 8: p6g_gemv_r16 off vs on (identical R <= 8 kernels) => ~0% regression expected.
+                for (uint32_t R : {1u, 4u, 8u}) {
+                    auto run = [&](uint32_t v) -> double {
+                        DqOpts o = base;
+                        o.p6g_gemv_r16 = v == 1;
+                        DK().set_opts(o);
+                        auto enc = [&](MetalCommandStream& s) -> Status {
+                            for (uint32_t i = 0; i < iters; ++i) {
+                                const Status st = enc_gemv(s, weight(ring, bits, K, N, cold ? i % ring.copies : 0), R, S,
+                                                           false, 0);
+                                if (!st.ok()) return st;
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            return Status::Ok();
+                        };
+                        return time_frame(enc, iters, &ok);
+                    };
+                    run(0);
+                    run(1);
+                    const AbRes r = abba(2, 6, run);
+                    DK().set_opts(base);
+                    std::printf("  [BENCH] r16 i%u [%u->%u] R=%2u %s: p6g off %.2f us | p6g on %.2f us => on/off %.3fx\n",
+                                bits, K, N, R, cold ? "cold" : "hot ", r.med[0], r.med[1], r.med[1] / r.med[0]);
+                }
+                // (b) R = 9..16: 2x8 vs single pass (smallest monomorphic RMAX) vs the tiered auto plan.
+                for (uint32_t R : {9u, 12u, 16u}) {
+                    // variants: 0 = 2x8 (two separate <= 8-row gemv calls), 1 = single pass (smallest monomorphic RMAX),
+                    // 2 = production auto plan (tiered waves, one shared part / reduce when split_k > 1).
+                    const uint32_t codes[3] = {0u, 1u, 0u};
+                    auto run = [&](uint32_t v) -> double {
+                        auto enc = [&](MetalCommandStream& s) -> Status {
+                            for (uint32_t i = 0; i < iters; ++i) {
+                                const Status st = enc_gemv(s, weight(ring, bits, K, N, cold ? i % ring.copies : 0), R, S,
+                                                           v == 0, codes[v]);
+                                if (!st.ok()) return st;
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            return Status::Ok();
+                        };
+                        return time_frame(enc, iters, &ok);
+                    };
+                    for (uint32_t v = 0; v < 3; ++v) run(v);
+                    const AbRes r = abba(3, 6, run);
+                    std::printf("  [BENCH] r16 i%u [%u->%u] R=%2u %s: 2x8 %.2f us | single-pass r%u %.2f us (%.3fx) | auto "
+                                "plan %.2f us (%.3fx) [speedup vs 2x8]\n",
+                                bits, K, N, R, cold ? "cold" : "hot ", r.med[0], dq_gemv_mono_rmax(R), r.med[1],
+                                r.med[0] / r.med[1], r.med[2], r.med[0] / r.med[2]);
+                }
+            }
+        }
+    }
+
+    // ---- Part 2: GEMV-2x8 vs GEMV-R16 vs NaxBm16 over the Qwen4 shape grid ----
+    struct Row {
+        uint32_t bits, K, N, R;
+        bool     cold;
+        double   us2x8, usR16, usNax, gbs;
+    };
+    std::vector<Row> rows;
+    for (uint32_t bits : {4u, 8u}) {
+        for (uint32_t K : {2048u, 3584u, 4096u}) {
+            for (uint32_t N : {2048u, 4096u, 5120u, 6144u, 8192u}) {
+                const Ring ring = make_ring(bits, K, N);
+                const uint32_t S = dq_gemv_split_k(N, K, bits);
+                for (int cold = 0; cold < 2; ++cold) {
+                    if (!cold && K != 2048) continue;  // hot only on K = 2048 (keeps the sweep short)
+                    const uint32_t iters = cold ? std::min<uint32_t>(ring.copies, 64u) : 64u;
+                    for (uint32_t R : {9u, 12u, 16u}) {
+                        auto run = [&](uint32_t v) -> double {
+                            auto enc = [&](MetalCommandStream& s) -> Status {
+                                for (uint32_t i = 0; i < iters; ++i) {
+                                    const DqWeight w = weight(ring, bits, K, N, cold ? i % ring.copies : 0);
+                                    Status st = Status::Ok();
+                                    if (v < 2) {
+                                        st = enc_gemv(s, w, R, S, v == 0, 0);
+                                    } else {
+                                        DqGemmNaxArgs g;
+                                        g.w = w;
+                                        g.rows = R;
+                                        g.amode = DqAMode::Bf16;
+                                        g.x = xb.view();
+                                        g.y = y.view();
+                                        st = DK().gemm_nax(s, g);
+                                    }
+                                    if (!st.ok()) return st;
+                                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                                }
+                                return Status::Ok();
+                            };
+                            return time_frame(enc, iters, &ok);
+                        };
+                        run(0);
+                        run(1);
+                        run(2);
+                        const AbRes r = abba(3, 6, run);
+                        rows.push_back({bits, K, N, R, cold != 0, r.med[0], r.med[1], r.med[2],
+                                        double(ring.wb + ring.sb) / r.med[1] / 1e3});
+                    }
+                }
+            }
+        }
+    }
+    std::printf("\n  [BENCH] bench_r16 summary (median us per op; GB/s = weight+scale bytes / GEMV-R16 time)\n");
+    std::printf("  [BENCH] %-4s %-11s %-3s %-4s | %9s %9s %9s | %7s | %9s %12s\n", "bits", "K->N", "R", "mode", "2x8 us",
+                "R16 us", "Bm16 us", "GB/s", "R16 vs 2x8", "R16 vs Bm16");
+    for (const Row& r : rows) {
+        char kn[32];
+        std::snprintf(kn, sizeof kn, "%u->%u", r.K, r.N);
+        std::printf("  [BENCH] i%-3u %-11s %-3u %-4s | %9.2f %9.2f %9.2f | %7.0f | %8.2fx %11.2fx\n", r.bits, kn, r.R,
+                    r.cold ? "cold" : "hot", r.us2x8, r.usR16, r.usNax, r.gbs, r.us2x8 / r.usR16, r.usNax / r.usR16);
+    }
+    // Crossover per (bits, mode, R): fraction of shapes where GEMV-R16 beats the BM=16 NAX tile.
+    for (uint32_t bits : {4u, 8u}) {
+        for (int cold = 0; cold < 2; ++cold) {
+            for (uint32_t R : {9u, 12u, 16u}) {
+                uint32_t n = 0, wins = 0, wins2 = 0;
+                for (const Row& r : rows) {
+                    if (r.bits != bits || r.cold != (cold != 0) || r.R != R) continue;
+                    ++n;
+                    wins += r.usR16 < r.usNax ? 1 : 0;
+                    wins2 += r.usR16 < r.us2x8 ? 1 : 0;
+                }
+                if (n > 0) {
+                    std::printf("  [BENCH] i%u %s R=%2u: GEMV-R16 beats NaxBm16 on %u / %u shapes, beats GEMV-2x8 on %u / %u\n",
+                                bits, cold ? "cold" : "hot ", R, wins, n, wins2, n);
+                }
+            }
+        }
+    }
+    DK().set_opts(saved);
+    report(ok, "bench_r16 dispatches completed, all gemv pipelines resolved (timings are informational)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1850,7 +2482,8 @@ int main(int argc, char** argv) {
                            {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
                            {"linear", test_linear},     {"hc_fuse", test_hc_fuse},       {"gather", test_gather},
                            {"nax_tiles", test_nax_tiles}, {"bench", test_bench},
-                           {"bench_bm16", test_bench_bm16}};
+                           {"bench_bm16", test_bench_bm16}, {"gemv_r16", test_gemv_r16},
+                           {"r16_opts", test_r16_opts},     {"bench_r16", test_bench_r16}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

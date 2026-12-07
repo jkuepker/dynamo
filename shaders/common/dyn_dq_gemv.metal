@@ -1,4 +1,4 @@
-// shaders/common/dyn_dq_gemv.metal — STRICT (-fno-fast-math) rows-exact DynamoQ GEMV, R = 1..8 (spec §3.2, §3.4):
+// shaders/common/dyn_dq_gemv.metal — STRICT (-fno-fast-math) rows-exact DynamoQ GEMV, R = 1..16 (spec §3.2, §3.4):
 //
 //   y[r, n] = rA( Σ_chunks fma( Σ_{k∈chunk} q[n,k] · x~[r,k],  s[n, g(chunk)],  · ) )
 //
@@ -8,19 +8,16 @@
 // Bandwidth design (decode is DRAM-bound; target 400-500+ GB/s on M5 Max):
 //   * Weights stream as 16-byte `uint4` chunks (16 int8 | 32 int4 | 64 int2), always inside one group (G >= 64,
 //     chunks G-aligned). LG = min(8, pow2floor(chunks per simdgroup slice)) lanes per output row => 8 x 16 B =
-//     one 128-byte cache line per row per step; a simdgroup holds 32/LG row-slots of DQ_NR(BITS) rows each
-//     (i8: 1, i4: 2, i2: 2 — every x~ float4 load feeds NR rows). No software double-buffering (low VGPRs =>
-//     high simdgroup occupancy hides DRAM latency).
+//     one 128-byte cache line per row per step; a simdgroup holds 32/LG row-slots of NR rows each (every x~ float4 load
+//     feeds NR rows). No software double-buffering (low VGPRs => high simdgroup occupancy hides DRAM latency).
 //   * Each 16-B chunk is unpacked ONCE (outside the row loop) with exact two's-complement char4 byte tricks
 //     (int4: 2 vector shifts per 8 values -> half4 natural order; int8: as_type -> half4; int2: 4 shifts per 16,
 //     kept as char4), then per row:
 //       p4 = Σ fma(float4(q4), x4, p4)   (fixed order),  pr = (p4.x + p4.y) + (p4.z + p4.w),
-//       acc[r] = fma(pr, s[n, g], acc[r])                 (chunks ascending per lane; with LG = 8 a lane's
-//                                                           successive chunks are >= 128 elements apart, i.e. one
-//                                                           scale load + one fma per group per lane)
+//       acc[r] = fma(pr, s[n, g], acc[r])                 (chunks ascending per lane)
 //     then a fixed simd_shuffle_xor tree over the LG lanes (strides 1 .. LG/2 ascending).
-//   * RMAX in {1, 2, 4, 8} is a compile-time row bound (R = 1 has exactly NR accumulators, no row branch). The
-//     per-row operation sequence above never depends on RMAX or R => row r of an R-row dispatch == the 1-row
+//   * RMAX is a compile-time row bound (R = 1 has exactly NR accumulators, no row branch). The per-row operation
+//     sequence above never depends on RMAX, R, NR or the batch tiling => row r of an R-row dispatch == the 1-row
 //     dispatch, 0-bit (P2a).
 //   * K is split (fixed per (N, K, bits) by the host — dq_gemv_sg_split / dq_gemv_split_k, NEVER from R):
 //       sg_split Q in {1, 2, 4}: the 4 simdgroups of a threadgroup split one row set's K range; partials are
@@ -33,8 +30,14 @@
 //
 // Buffers: 0 w (uchar [N, K*bits/8]) | 1 s (ushort [N, K/G]) | 2 x~ (FP32 [R, x_stride], x_stride % 4 == 0)
 //          3 y (BF16 | FP32 [R, y_stride]) | 4 part (FP32 [split_k, R, N]) | 5 DqGemvParams
-//          threadgroup(0): Q x rows_per_tg x 8 FP32 (Q > 1).
+//          threadgroup(0): Q x rows_per_tg x RMAX FP32 (Q > 1).
 // Grid: (ceil(N / rows_per_tg), split_k) x 128 threads; rows_per_tg = (4 / Q) * (32 / LG) * NR.
+//
+// Phase G: R = 1..16. dyn_dq_gemv_{i8,i4,i2} serve R <= 8 (RMAX in {1,2,4,8}, identical to Phase F).
+// R = 9..16: monomorphic kernels dyn_dq_gemv_r{6,8,10,12,16}_* (same NR / rows_per_tg / grid as the R <= 8 kernel).
+// DqKernels::gemv plans R > 8 as one single-pass dispatch (R <= 10) or balanced sequential waves
+// (6 + (R - 6) | 8 + (R - 8); an int4 / int2 R = 8 wave with split_k == 1 runs the plain R <= 8 kernel); with
+// split_k > 1 the waves share one part buffer (DqGemvParams::pad0, see dq_gemv_run) and one reduce.
 
 #include "dyn_dq.h"
 
@@ -157,7 +160,12 @@ static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, device const floa
     }
 }
 
-template <uint BITS, uint RMAX>
+// RMAX is the compile-time row bound. FULL_R (default: RMAX == 1) asserts R == RMAX so every `r < R` predicate folds
+// away (used by the monomorphic R = 6..16 kernels when p.R >= RMAX). MULTI_WAVE: the dispatch is one wave of a multi-wave
+// R > 8 plan; with split_k > 1 DqGemvParams::pad0 = 0 | (R_total << 16) | r_off places this wave's rows in the shared
+// part [S, R_total, N] (xt / y / hc_* are sliced by the host per wave). Per-(row, n) arithmetic is identical for every
+// RMAX / R / FULL_R / MULTI_WAVE, so any row split is 0-bit rows-exact.
+template <uint BITS, uint RMAX, bool FULL_R = (RMAX == 1u), bool MULTI_WAVE = false>
 static inline void dq_gemv_run(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
                                device float* part, device ushort* hc_x, device const ushort* hc_inj,
                                constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
@@ -212,7 +220,7 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
         }
         _Pragma("clang loop unroll(full)")
         for (uint r = 0u; r < RMAX; ++r) {
-            if (RMAX == 1u || r < R) {
+            if (FULL_R || r < R) {
                 device const float4* xp =
                     reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
                 float d[NR];
@@ -230,7 +238,7 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
     for (uint nr = 0u; nr < NR; ++nr) {
         _Pragma("clang loop unroll(full)")
         for (uint r = 0u; r < RMAX; ++r) {
-            if (RMAX == 1u || r < R) {
+            if (FULL_R || r < R) {
                 float v = acc[nr][r];
                 for (uint o = 1u; o < LG; o <<= 1) {
                     v += simd_shuffle_xor(v, ushort(o));
@@ -246,7 +254,7 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
             for (uint nr = 0u; nr < NR; ++nr) {
                 _Pragma("clang loop unroll(full)")
                 for (uint r = 0u; r < RMAX; ++r) {
-                    red[(qi * ROWS_TG + rl0 + nr) * 8u + r] = acc[nr][r];
+                    red[(qi * ROWS_TG + rl0 + nr) * RMAX + r] = acc[nr][r];
                 }
             }
         }
@@ -261,7 +269,7 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
             for (uint r = 0u; r < RMAX; ++r) {
                 float v = acc[nr][r];
                 for (uint qq = 1u; qq < Q; ++qq) {
-                    v += red[(qq * ROWS_TG + rl0 + nr) * 8u + r];
+                    v += red[(qq * ROWS_TG + rl0 + nr) * RMAX + r];
                 }
                 acc[nr][r] = v;
             }
@@ -276,9 +284,13 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
         if (n < N) {
             _Pragma("clang loop unroll(full)")
             for (uint r = 0u; r < RMAX; ++r) {
-                if (RMAX == 1u || r < R) {
+                if (FULL_R || r < R) {
                     if (S == 1u) {
                         dq_gemv_store(y, hc_x, hc_inj, p, r, n, acc[nr][r]);
+                    } else if constexpr (MULTI_WAVE) {
+                        const uint R_total = p.pad0 != 0u ? (p.pad0 >> 16) : R;
+                        const uint r_off = p.pad0 & 0xFFFFu;
+                        part[(ulong(tg.y) * ulong(R_total) + ulong(r_off + r)) * ulong(N) + n] = acc[nr][r];
                     } else {
                         part[(ulong(tg.y) * ulong(R) + r) * ulong(N) + n] = acc[nr][r];
                     }
@@ -288,11 +300,12 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
     }
 }
 
+// R <= 8 (RMAX in {1, 2, 4, 8}; identical instantiation set to the pre-Phase-G kernel => no VGPR change).
 template <uint BITS>
-static inline void dq_gemv_impl(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
-                                device float* part, device ushort* hc_x, device const ushort* hc_inj,
-                                constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
-                                threadgroup float* red) {
+static inline void dq_gemv_impl_r8(device const uchar* w, device const ushort* s, device const float* xt,
+                                   device void* y, device float* part, device ushort* hc_x,
+                                   device const ushort* hc_inj, constant DqGemvParams& p, uint2 tg, uint sg,
+                                   uint lane, threadgroup float* red) {
     const uint R = p.R;
     if (R <= 1u) {
         dq_gemv_run<BITS, 1u>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
@@ -305,7 +318,7 @@ static inline void dq_gemv_impl(device const uchar* w, device const ushort* s, d
     }
 }
 
-#define DQ_GEMV_KERNEL(SUF, BITS)                                                                                    \
+#define DQ_GEMV_KERNEL(SUF, BITS, CALL)                                                                              \
     kernel void dyn_dq_gemv_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],       \
                                   device const float* xt [[buffer(2)]], device void* y [[buffer(3)]],              \
                                   device float* part [[buffer(4)]], device ushort* hc_x [[buffer(5)]],             \
@@ -315,12 +328,62 @@ static inline void dq_gemv_impl(device const uchar* w, device const ushort* s, d
                                   uint2 tg [[threadgroup_position_in_grid]],                                       \
                                   uint sg [[simdgroup_index_in_threadgroup]],                                      \
                                   uint lane [[thread_index_in_simdgroup]]) {                                       \
-        dq_gemv_impl<BITS>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);                                 \
+        CALL(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);                                               \
     }
 
-DQ_GEMV_KERNEL(i8, 8u)
-DQ_GEMV_KERNEL(i4, 4u)
-DQ_GEMV_KERNEL(i2, 2u)
+// Monomorphic single-pass kernels (RMAX fixed per kernel, no row ladder). One uniform branch on p.R >= RMAX selects the
+// FULL_R body in which every row predicate folds away.
+template <uint BITS, uint RMAX>
+static inline void dq_gemv_mono_impl(device const uchar* w, device const ushort* s, device const float* xt,
+                                     device void* y, device float* part, device ushort* hc_x,
+                                     device const ushort* hc_inj, constant DqGemvParams& p, uint2 tg, uint sg,
+                                     uint lane, threadgroup float* red) {
+    if (p.R >= RMAX) {
+        dq_gemv_run<BITS, RMAX, true, true>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
+    } else {
+        dq_gemv_run<BITS, RMAX, false, true>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);
+    }
+}
+
+#define DQ_CALL_R8_8 dq_gemv_impl_r8<8u>
+#define DQ_CALL_R8_4 dq_gemv_impl_r8<4u>
+#define DQ_CALL_R8_2 dq_gemv_impl_r8<2u>
+#define DQ_CALL_M6_I8 dq_gemv_mono_impl<8u, 6u>
+#define DQ_CALL_M6_I4 dq_gemv_mono_impl<4u, 6u>
+#define DQ_CALL_M6_I2 dq_gemv_mono_impl<2u, 6u>
+#define DQ_CALL_M8_I8 dq_gemv_mono_impl<8u, 8u>
+#define DQ_CALL_M8_I4 dq_gemv_mono_impl<4u, 8u>
+#define DQ_CALL_M8_I2 dq_gemv_mono_impl<2u, 8u>
+#define DQ_CALL_M10_I8 dq_gemv_mono_impl<8u, 10u>
+#define DQ_CALL_M10_I4 dq_gemv_mono_impl<4u, 10u>
+#define DQ_CALL_M10_I2 dq_gemv_mono_impl<2u, 10u>
+#define DQ_CALL_M12_I8 dq_gemv_mono_impl<8u, 12u>
+#define DQ_CALL_M12_I4 dq_gemv_mono_impl<4u, 12u>
+#define DQ_CALL_M12_I2 dq_gemv_mono_impl<2u, 12u>
+#define DQ_CALL_M16_I8 dq_gemv_mono_impl<8u, 16u>
+#define DQ_CALL_M16_I4 dq_gemv_mono_impl<4u, 16u>
+#define DQ_CALL_M16_I2 dq_gemv_mono_impl<2u, 16u>
+
+// R = 1..8 (production small-R kernels; Phase-F instantiation set).
+DQ_GEMV_KERNEL(i8, 8u, DQ_CALL_R8_8)
+DQ_GEMV_KERNEL(i4, 4u, DQ_CALL_R8_4)
+DQ_GEMV_KERNEL(i2, 2u, DQ_CALL_R8_2)
+// Monomorphic RMAX = 6 | 8 | 10 | 12 | 16 (single-pass or a wave of DqKernels::gemv's balanced multi-wave plan).
+DQ_GEMV_KERNEL(r6_i8, 8u, DQ_CALL_M6_I8)
+DQ_GEMV_KERNEL(r6_i4, 4u, DQ_CALL_M6_I4)
+DQ_GEMV_KERNEL(r6_i2, 2u, DQ_CALL_M6_I2)
+DQ_GEMV_KERNEL(r8_i8, 8u, DQ_CALL_M8_I8)
+DQ_GEMV_KERNEL(r8_i4, 4u, DQ_CALL_M8_I4)
+DQ_GEMV_KERNEL(r8_i2, 2u, DQ_CALL_M8_I2)
+DQ_GEMV_KERNEL(r10_i8, 8u, DQ_CALL_M10_I8)
+DQ_GEMV_KERNEL(r10_i4, 4u, DQ_CALL_M10_I4)
+DQ_GEMV_KERNEL(r10_i2, 2u, DQ_CALL_M10_I2)
+DQ_GEMV_KERNEL(r12_i8, 8u, DQ_CALL_M12_I8)
+DQ_GEMV_KERNEL(r12_i4, 4u, DQ_CALL_M12_I4)
+DQ_GEMV_KERNEL(r12_i2, 2u, DQ_CALL_M12_I2)
+DQ_GEMV_KERNEL(r16_i8, 8u, DQ_CALL_M16_I8)
+DQ_GEMV_KERNEL(r16_i4, 4u, DQ_CALL_M16_I4)
+DQ_GEMV_KERNEL(r16_i2, 2u, DQ_CALL_M16_I2)
 
 // Split-K combine: v = part[0] + part[1] + ... (s ascending), then the GEMV epilogue.
 // Grid (ceil(N / 256), R) x 256 threads. Buffers: 0 part | 1 y | 2 hc_x | 3 hc_inj | 4 DqGemvParams.
@@ -330,7 +393,7 @@ kernel void dyn_dq_gemv_reduce(device const float* part [[buffer(0)]], device vo
                                uint tid [[thread_index_in_threadgroup]]) {
     const uint n = tg.x * 256u + tid;
     const uint r = tg.y;
-    const uint R = clamp(p.R, 1u, 8u);
+    const uint R = clamp(p.R, 1u, 16u);
     if (n >= p.N || r >= R) {
         return;
     }
