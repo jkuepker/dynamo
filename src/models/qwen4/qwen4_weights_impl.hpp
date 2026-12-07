@@ -51,6 +51,7 @@ struct Qwen4Weights::Impl {
     std::vector<std::pair<uintptr_t, uint64_t>> unwired; // host-only unwired ranges (audit)
     std::unique_ptr<Qwen4Weights> sidecar;    // FITQ + --mtp-sidecar: FP8 bundle holding only the MTP module
     uint64_t wired_bytes = 0;
+    uint32_t weight_shards_used = 0;          // residency shards holding weights (DynamoQ loader; <= 20)
     Hash256  model_fp{};
 
     void track(const MetalBuffer& b) {

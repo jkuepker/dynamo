@@ -136,6 +136,13 @@ struct BuildFpInputs {
     uint32_t    tap_layers[8] = {};
     uint32_t    num_taps       = 0;
     uint32_t    tap_mode       = 0;       // 0 = AttnNext
+    // ---- P6 Phase C DynamoQ (salted ONLY for DynamoQ bundles: FP8 / FITQ fingerprints are unchanged) ----
+    bool        dynamoq          = false; // "P6DQ"
+    bool        dq_no_nax        = false; // "P6QN": STRICT prefill (DYNAMO_NO_P6C_DQ_NAX / no NAX)
+    bool        dq_no_i2_nax     = false; // "P6QN" + 2: INT2 prefill on STRICT (DYNAMO_NO_P6C_DQ_I2_NAX / no metal4.1)
+    bool        dq_no_fused_wht  = false; // "P6QW": DYNAMO_NO_P6C_DQ_FUSED_WHT
+    bool        dq_no_shared_rot = false; // "P6QR": DYNAMO_NO_P6C_DQ_SHARED_ROT
+    bool        dq_a8_prefill    = false; // "P6A8": DYNAMO_P6_A8_PREFILL on a DynamoQ bundle
 };
 Hash256 compute_build_fp(const BuildFpInputs& in);
 
@@ -255,6 +262,21 @@ public:
     FitqFacts          debug_fitq_facts() const noexcept;
     // Exact FITQ PLE row (host gather) for spot checks: BF16 [head_dim].
     Status             debug_fitq_ple_row(uint64_t row, std::vector<uint16_t>* out) const;
+    // P6 Phase C DynamoQ facts (tests): bundle tier, validated DynamoQ tensors, DynamoQ MoE layers, INT8 lm_head,
+    // rotated Q4 draft head, PLE Row_Int4 table rows, MTP expert format.
+    struct DynamoQFacts {
+        bool     dynamoq = false;
+        uint32_t dq_tensors = 0, dq_moe_layers = 0;
+        uint32_t lm_head_bits = 0;          // 0: BF16 lm_head
+        bool     q4_rotated_head = false;
+        uint64_t ple_rows = 0;
+        bool     mtp_present = false, mtp_fp8_experts = false;
+        uint64_t moe_nax_calls = 0;         // grouped NAX MoE prefill calls (qw4_dq_moe_prefill_nax)
+        uint64_t moe_strict_calls = 0;      // rows-exact qw4_dq_moe blocks
+    };
+    DynamoQFacts       debug_dynamoq_facts() const noexcept;
+    // Exact DynamoQ PLE row (host gather): BF16 [head_dim].
+    Status             debug_dynamoq_ple_row(uint64_t row, std::vector<uint16_t>* out) const;
     struct P6Counters {
         uint64_t suffix_steps = 0, suffix_drafted = 0, suffix_accepted = 0;
         uint64_t dflash2_steps = 0, dflash2_drafted = 0, dflash2_accepted = 0;

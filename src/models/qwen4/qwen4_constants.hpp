@@ -129,4 +129,19 @@ inline constexpr uint32_t k35bTapLayers[kDfNumTaps] = {19, 23, 27, 31, 35};
 // FITQ PLE int8row table (§2.2.3 item 4): 128 shards of 1,250,028 rows each on the 35B asset.
 inline constexpr uint32_t kFitqPleMaxShards = 128;
 
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase C: DynamoQ (spec §3.1-§3.5)
+// ---------------------------------------------------------------------------------------------------------
+// Family-scoped bundle flag (DynamoHeader::flags) written by tools/packers/qwen4/dynamoq/pack_dynamoq.py.
+inline constexpr uint32_t kQw4FlagDynamoQ = 1u << 4;
+// build_fp salts (hashed ONLY when the bundle is DynamoQ: FP8 / FITQ fingerprints are byte-identical to before).
+inline constexpr uint32_t kSaltP6DynamoQ      = 0x50364451u; // "P6DQ": weight_tier == DynamoQ
+inline constexpr uint32_t kSaltP6DqNoNax      = 0x5036514Eu; // "P6QN": DYNAMO_NO_P6C_DQ_NAX / _I2_NAX (STRICT prefill)
+inline constexpr uint32_t kSaltP6DqNoFusedWht = 0x50365157u; // "P6QW": DYNAMO_NO_P6C_DQ_FUSED_WHT (prerot A operand)
+inline constexpr uint32_t kSaltP6DqNoSharedRot = 0x50365152u; // "P6QR": DYNAMO_NO_P6C_DQ_SHARED_ROT (per-call routing)
+// Rollback flag owned by this lane (the other DYNAMO_NO_P6C_DQ_* flags are parsed by DqKernels::init).
+inline constexpr const char* kEnvNoDqSharedRot = "DYNAMO_NO_P6C_DQ_SHARED_ROT";
+// DynamoQ routed-MoE decode plan bound: P = R * top_k (row, slot) pairs per qw4_dq_moe call (16 rows x top-8).
+inline constexpr uint32_t kDqMoeMaxPairs = 128;
+
 } // namespace dynamo::qwen4

@@ -1,0 +1,1551 @@
+// tests/qwen4/test_qwen4_dynamoq.cpp — P6 Phase C Qwen4 DynamoQ suite (spec §3.2-§3.6).
+//
+// Kernel sections (GPU):
+//   a. dq_moe_oracle: qw4_dq_moe (plan | gate_up + SwiGLU + fused WHT-128 | down + routing weight) vs an FP64 CPU oracle
+//      on mixed INT8 / INT4 / INT2 experts with G in {64, 128}, D in {128, 256}.
+//   b. dq_moe_g0_wht: fused in-register h~ == (gate_up NO_WHT h) -> dyn_dq_wht128_rows(σ_dn) BITWISE; sign_mode 1
+//      (expanded SIGN_BITS) == sign_mode 2 (seeded) bitwise.
+//   c. dq_moe_rows_exact: R = 1..8 (decode / verify) and B = 1..16 (batched decode) rows == the R = 1 call, 0 bits.
+//   d. dq_head_q4: qw4_dq_head_quantize_q4_g64_i8 vs the CPU recipe (bit-exact Q4 + F16 scales).
+//   e. dq_moe_bench: decode microbenchmark at E = 256, K = 8, D = 2048, I = 512 (INT4-g128) for R = 1, 4, 8 with fresh
+//      routing every iteration (cold experts), printing us / call and effective GB/s (target > 400 GB/s).
+//   f. dq_moe_nax: FAST grouped NAX prefill (qw4_dq_moe_prefill_nax) vs the FP64 oracle and the STRICT kernel; INT2
+//      refused (routed through STRICT by the engine).
+// End-to-end (Qwen4Engine, synthetic qwen4_tiny DynamoQ bundle packed with pack_tiny_dynamoq_bundle into a temp dir
+// removed on exit; interpreter = $DYNAMO_TEST_PYTHON or /opt/code/kev-serve/.venv/bin/python3):
+//   facts / server_info "dynamoq" / PLE Row_Int4 rows; P1a off == suffix == mtp == dflash2 == suffix+dflash2 (T = 0,
+//   0-bit); P2b B = 1..16 == B = 1 and R = 1..8 rows; P4a 64-grid resume (RAM) + SSD `.idt`; P4b build_fp matrix
+//   (salted only for DynamoQ, FP8 unchanged); P5a residency (unwired PLE never wired, <= 20 + <= 4 shards).
+// Flags: --gpu (accepted), --no-bench, --no-e2e, --e2e-only, --keep-fixture. GPU-less hosts exit 77.
+
+#include "models/qwen4/qwen4_config.hpp"
+#include "models/qwen4/qwen4_constants.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
+#include "models/qwen4/qwen4_weights.hpp"
+#include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "qwen4_df_fixture.hpp"
+
+#include "dynamo/engine.hpp"
+#include "dynamo/metal_ctx.hpp"
+#include "dynamo/model_registry.hpp"
+#include "dynamo/types.hpp"
+#include "format/bundle_mmap.hpp"
+#include "format/fitq_container.hpp"
+#include "kernels/dq_kernels.hpp"
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace dynamo;
+using namespace dynamo::qwen4;
+
+namespace {
+
+int g_checks = 0;
+int g_fail = 0;
+
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        ++g_checks;                                                                       \
+        if (!(cond)) {                                                                    \
+            ++g_fail;                                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+        }                                                                                 \
+    } while (0)
+
+#define CHECK_OK(expr)                                                                    \
+    do {                                                                                  \
+        ++g_checks;                                                                       \
+        const Status _s = (expr);                                                         \
+        if (!_s.ok()) {                                                                   \
+            ++g_fail;                                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s -> %s\n", __FILE__, __LINE__, #expr,     \
+                         _s.message.c_str());                                             \
+        }                                                                                 \
+    } while (0)
+
+// ---------------------------------------------------------------------------------------------------------
+// Numeric helpers (bit-exact twins of the shader helpers)
+// ---------------------------------------------------------------------------------------------------------
+uint16_t f2bf(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+float rA(float f) { return bf2f(f2bf(f)); }
+uint16_t f2h(float f) {
+    const _Float16 h = static_cast<_Float16>(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+float h2f(uint16_t u) {
+    _Float16 h;
+    std::memcpy(&h, &u, 2);
+    return static_cast<float>(h);
+}
+
+// Element k of a packed DynamoQ row (LSB-first two's complement).
+int dq_at(const uint8_t* row, uint32_t k, uint32_t bits) {
+    if (bits == 8) return int(static_cast<int8_t>(row[k]));
+    if (bits == 4) return int(((row[k >> 1] >> (4u * (k & 1u))) & 0xFu) ^ 0x8u) - 8;
+    return int(((row[k >> 2] >> (2u * (k & 3u))) & 0x3u) ^ 0x2u) - 2;
+}
+
+// Unnormalized natural-order Walsh-Hadamard on 128-blocks (FP64).
+void wht128_inplace(double* v, uint32_t n) {
+    for (uint32_t b0 = 0; b0 < n; b0 += 128) {
+        for (uint32_t h = 1; h < 128; h <<= 1) {
+            for (uint32_t i = 0; i < 128; i += 2 * h) {
+                for (uint32_t j = i; j < i + h; ++j) {
+                    const double a = v[b0 + j], c = v[b0 + j + h];
+                    v[b0 + j] = a + c;
+                    v[b0 + j + h] = a - c;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// GPU context
+// ---------------------------------------------------------------------------------------------------------
+struct Gpu {
+    std::unique_ptr<MetalDevice>        dev;
+    std::unique_ptr<MetalCommandStream> s;
+    Qwen4Kernels                        k;
+    DqKernels                           dq;
+};
+
+bool gpu_init(Gpu* g) {
+    if (!MetalDevice::create(&g->dev).ok()) return false;
+    EngineConfig ec;
+    if (!load_qwen4_metallib(*g->dev, ec).ok()) return false;
+    if (!MetalCommandStream::create(*g->dev, kMaxArgTableSlots, &g->s).ok()) return false;
+    if (!g->k.init(*g->dev).ok()) return false;
+    return g->dq.init(*g->dev).ok();
+}
+
+MetalBuffer alloc(Gpu& g, uint64_t bytes) {
+    MetalBuffer b;
+    const Status st = g.dev->alloc_shared(std::max<uint64_t>(bytes, 256), 256, &b);
+    if (!st.ok()) std::fprintf(stderr, "alloc_shared(%llu) failed: %s\n", (unsigned long long)bytes, st.message.c_str());
+    else std::memset(b.host_ptr, 0, b.size);
+    return b;
+}
+
+template <typename F>
+Status run_frame(Gpu& g, F&& enc, double* us = nullptr) {
+    Status st = g.s->begin_frame();
+    if (!st.ok()) return st;
+    st = enc();
+    uint64_t v = 0;
+    const Status c = g.s->commit(&v);
+    if (!c.ok()) return c;
+    const Status w = g.s->wait_event(v);
+    if (!w.ok()) return w;
+    if (us != nullptr) *us = g.s->last_gpu_duration_us();
+    return st;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Synthetic DynamoQ routed experts
+// ---------------------------------------------------------------------------------------------------------
+struct ExpertHost {
+    uint32_t bits = 4, g_gu = 128, g_dn = 128;
+    bool     bf_gu = false, bf_dn = false;
+    std::vector<uint8_t>  gq, uq, dq;     // packed rows
+    std::vector<uint16_t> gs, us, ds;     // scales
+};
+
+struct ExpertSet {
+    uint32_t D = 0, I = 0, E = 0;
+    std::vector<ExpertHost> host;
+    MetalBuffer             blob;  // all expert tensors
+    MetalBuffer             refs;  // Qw4DqExpertRef [E]
+    uint32_t                bucket_mask = 0;
+};
+
+float avg_abs_q(uint32_t bits) { return bits == 8 ? 64.0f : (bits == 4 ? 4.0f : 1.0f); }
+
+uint16_t make_scale(std::mt19937_64& rng, float base, bool bf) {
+    std::uniform_real_distribution<float> u(0.5f, 1.5f);
+    const float v = base * u(rng);
+    return bf ? f2bf(v) : f2h(v);
+}
+
+// bits_of(e) / group_of(e) choose the per-expert format. h~ magnitude ~ sqrt(128) * 0.3 drives the down scale.
+template <typename BitsOf, typename GroupOf>
+bool make_experts(Gpu& g, ExpertSet* es, uint32_t E, uint32_t D, uint32_t I, uint64_t seed, BitsOf bits_of,
+                  GroupOf group_of, bool host_copy = true) {
+    es->D = D;
+    es->I = I;
+    es->E = E;
+    es->host.assign(E, {});
+    es->bucket_mask = 0;
+    std::mt19937_64 rng(seed);
+    auto a256 = [](uint64_t x) { return (x + 255u) & ~uint64_t(255); };
+    std::vector<uint64_t> off(E * 6);
+    uint64_t total = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t b = bits_of(e), G = 64;  // scale bytes sized for the smallest group (upper bound)
+        const uint64_t gu_q = uint64_t(I) * D * b / 8, gu_s = uint64_t(I) * (D / G) * 2;
+        const uint64_t dn_q = uint64_t(D) * I * b / 8, dn_s = uint64_t(D) * (I / G) * 2;
+        const uint64_t sz[6] = {gu_q, gu_q, dn_q, gu_s, gu_s, dn_s};
+        for (int t = 0; t < 6; ++t) {
+            off[e * 6 + t] = total;
+            total += a256(sz[t]);
+        }
+    }
+    es->blob = alloc(g, total);
+    es->refs = alloc(g, uint64_t(E) * sizeof(Qw4DqExpertRef));
+    if (!es->blob.valid() || !es->refs.valid()) return false;
+    auto* base = static_cast<uint8_t*>(es->blob.host_ptr);
+    auto* refs = static_cast<Qw4DqExpertRef*>(es->refs.host_ptr);
+    for (uint32_t e = 0; e < E; ++e) {
+        ExpertHost& h = es->host[e];
+        h.bits = bits_of(e);
+        h.g_gu = group_of(e);
+        h.g_dn = group_of(e + 1);  // exercise gu / dn group sizes independently
+        if (I % h.g_dn != 0) h.g_dn = h.g_gu;
+        h.bf_gu = (e % 4) == 1;
+        h.bf_dn = (e % 4) == 2;
+        es->bucket_mask |= h.bits == 8 ? kDqBucketMaskI8 : (h.bits == 4 ? kDqBucketMaskI4 : kDqBucketMaskI2);
+        const uint64_t gu_q = uint64_t(I) * D * h.bits / 8, dn_q = uint64_t(D) * I * h.bits / 8;
+        const uint64_t gu_sn = uint64_t(I) * (D / h.g_gu), dn_sn = uint64_t(D) * (I / h.g_dn);
+        uint8_t* p[3] = {base + off[e * 6 + 0], base + off[e * 6 + 1], base + off[e * 6 + 2]};
+        for (uint64_t i = 0; i < gu_q; ++i) p[0][i] = static_cast<uint8_t>(rng());
+        for (uint64_t i = 0; i < gu_q; ++i) p[1][i] = static_cast<uint8_t>(rng());
+        for (uint64_t i = 0; i < dn_q; ++i) p[2][i] = static_cast<uint8_t>(rng());
+        const float sgu = 1.0f / (std::sqrt(float(D)) * avg_abs_q(h.bits) * 0.6f);
+        const float sdn = 1.0f / (std::sqrt(float(I)) * avg_abs_q(h.bits) * 3.0f);
+        auto* gs = reinterpret_cast<uint16_t*>(base + off[e * 6 + 3]);
+        auto* us = reinterpret_cast<uint16_t*>(base + off[e * 6 + 4]);
+        auto* ds = reinterpret_cast<uint16_t*>(base + off[e * 6 + 5]);
+        for (uint64_t i = 0; i < gu_sn; ++i) gs[i] = make_scale(rng, sgu, h.bf_gu);
+        for (uint64_t i = 0; i < gu_sn; ++i) us[i] = make_scale(rng, sgu, h.bf_gu);
+        for (uint64_t i = 0; i < dn_sn; ++i) ds[i] = make_scale(rng, sdn, h.bf_dn);
+        if (host_copy) {
+            h.gq.assign(p[0], p[0] + gu_q);
+            h.uq.assign(p[1], p[1] + gu_q);
+            h.dq.assign(p[2], p[2] + dn_q);
+            h.gs.assign(gs, gs + gu_sn);
+            h.us.assign(us, us + gu_sn);
+            h.ds.assign(ds, ds + dn_sn);
+        }
+        Qw4DqExpertRef r{};
+        r.gate_q = es->blob.gpu_addr + off[e * 6 + 0];
+        r.up_q = es->blob.gpu_addr + off[e * 6 + 1];
+        r.down_q = es->blob.gpu_addr + off[e * 6 + 2];
+        r.gate_s = es->blob.gpu_addr + off[e * 6 + 3];
+        r.up_s = es->blob.gpu_addr + off[e * 6 + 4];
+        r.down_s = es->blob.gpu_addr + off[e * 6 + 5];
+        r.bits_gu = h.bits;
+        r.bits_dn = h.bits;
+        r.group_gu = h.g_gu;
+        r.group_dn = h.g_dn;
+        r.scale_flags = (h.bf_gu ? QW4_DQ_SCALE_GU_BF16 : 0u) | (h.bf_dn ? QW4_DQ_SCALE_DN_BF16 : 0u);
+        refs[e] = r;
+    }
+    return true;
+}
+
+// FP64 oracle of one (row, expert) pair: h~ [I] and y_e [D] (rA'd at the same points as the kernels).
+void oracle_pair(const ExpertSet& es, uint32_t e, const float* xt, float w, uint64_t seed_dn, std::vector<double>* ht,
+                 std::vector<float>* ye) {
+    const ExpertHost& h = es.host[e];
+    const uint32_t D = es.D, I = es.I;
+    const uint32_t rb_gu = D * h.bits / 8, rb_dn = I * h.bits / 8;
+    auto sc = [](uint16_t v, bool bf) { return double(bf ? bf2f(v) : h2f(v)); };
+    ht->assign(I, 0.0);
+    for (uint32_t n = 0; n < I; ++n) {
+        double gsum = 0.0, usum = 0.0;
+        for (uint32_t k = 0; k < D; ++k) {
+            const uint32_t gi = n * (D / h.g_gu) + k / h.g_gu;
+            gsum += double(dq_at(&h.gq[size_t(n) * rb_gu], k, h.bits)) * sc(h.gs[gi], h.bf_gu) * double(xt[k]);
+            usum += double(dq_at(&h.uq[size_t(n) * rb_gu], k, h.bits)) * sc(h.us[gi], h.bf_gu) * double(xt[k]);
+        }
+        const float gv = rA(float(gsum)), uv = rA(float(usum));
+        const float sl = rA(float(double(gv) / (1.0 + std::exp(-double(gv)))));
+        const float hv = rA(sl * uv);
+        (*ht)[n] = dq_seed_sign(seed_dn, n) ? -double(hv) : double(hv);
+    }
+    wht128_inplace(ht->data(), I);
+    ye->assign(D, 0.0f);
+    for (uint32_t n = 0; n < D; ++n) {
+        double y = 0.0;
+        for (uint32_t k = 0; k < I; ++k) {
+            const uint32_t gi = n * (I / h.g_dn) + k / h.g_dn;
+            y += double(dq_at(&h.dq[size_t(n) * rb_dn], k, h.bits)) * sc(h.ds[gi], h.bf_dn) * (*ht)[k];
+        }
+        (*ye)[n] = rA(rA(float(y)) * w);
+    }
+}
+
+// One call's I/O, carved out of a single buffer (the bench packs every iteration into ONE wired slab).
+struct MoeIo {
+    MetalBuffer slab;  // owner (empty when carved from a caller's slab)
+    BufferView  ids, wts, xt, plan, ht, ye, sb;
+    uint32_t    rows = 0, top_k = 0;
+};
+
+uint64_t io_bytes(const ExpertSet& es, uint32_t max_rows, uint32_t top_k) {
+    const uint64_t P = uint64_t(max_rows) * top_k;
+    auto a256 = [](uint64_t x) { return (x + 255u) & ~uint64_t(255); };
+    return a256(P * 4) + a256(P * 2) + a256(uint64_t(max_rows) * es.D * 4) + a256(QW4_DQ_PLAN_BYTES) +
+           a256(P * es.I * 4) + a256(P * es.D * 2) + a256((es.I / 32 + 1) * 4);
+}
+
+void carve_io(MoeIo* io, const MetalBuffer& slab, uint64_t off, const ExpertSet& es, uint32_t max_rows,
+              uint32_t top_k) {
+    const uint64_t P = uint64_t(max_rows) * top_k;
+    auto a256 = [](uint64_t x) { return (x + 255u) & ~uint64_t(255); };
+    auto take = [&](uint64_t bytes) {
+        const BufferView v = slab.view(off, bytes);
+        off += a256(bytes);
+        return v;
+    };
+    io->top_k = top_k;
+    io->ids = take(P * 4);
+    io->wts = take(P * 2);
+    io->xt = take(uint64_t(max_rows) * es.D * 4);
+    io->plan = take(QW4_DQ_PLAN_BYTES);
+    io->ht = take(P * es.I * 4);
+    io->ye = take(P * es.D * 2);
+    io->sb = take((es.I / 32 + 1) * 4);
+}
+
+bool make_io(Gpu& g, MoeIo* io, const ExpertSet& es, uint32_t max_rows, uint32_t top_k) {
+    io->slab = alloc(g, io_bytes(es, max_rows, top_k));
+    if (!io->slab.valid()) return false;
+    carve_io(io, io->slab, 0, es, max_rows, top_k);
+    return true;
+}
+
+DqMoeArgs moe_args(const ExpertSet& es, const MoeIo& io, uint32_t rows, uint64_t seed, uint32_t flags = 0,
+                   uint32_t sign_mode = 2) {
+    DqMoeArgs a;
+    a.refs = es.refs.view();
+    a.ids = io.ids;
+    a.weights = io.wts;
+    a.xt = io.xt;
+    a.plan = io.plan;
+    a.ht = io.ht;
+    a.ye = io.ye;
+    a.sign_bits = io.sb;
+    a.rows = rows;
+    a.top_k = io.top_k;
+    a.d_model = es.D;
+    a.d_ff = es.I;
+    a.n_experts = es.E;
+    a.sign_mode = sign_mode;
+    a.seed = seed;
+    a.bucket_mask = es.bucket_mask;
+    a.flags = flags;
+    return a;
+}
+
+// Row r: top_k distinct experts, BF16 routing weights; x~ uniform [-1, 1].
+void fill_routing(std::mt19937_64& rng, uint32_t E, uint32_t top_k, uint32_t D, std::vector<int32_t>* ids,
+                  std::vector<uint16_t>* wts, std::vector<float>* xt, uint32_t rows) {
+    ids->resize(size_t(rows) * top_k);
+    wts->resize(size_t(rows) * top_k);
+    xt->resize(size_t(rows) * D);
+    std::uniform_real_distribution<float> ux(-1.0f, 1.0f), uw(0.05f, 0.3f);
+    std::vector<int32_t> perm(E);
+    for (uint32_t r = 0; r < rows; ++r) {
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (uint32_t j = 0; j < top_k; ++j) {
+            (*ids)[r * top_k + j] = perm[j];
+            (*wts)[r * top_k + j] = f2bf(uw(rng));
+        }
+        for (uint32_t k = 0; k < D; ++k) (*xt)[size_t(r) * D + k] = ux(rng);
+    }
+}
+
+void upload(MoeIo& io, const std::vector<int32_t>& ids, const std::vector<uint16_t>& wts, const std::vector<float>& xt,
+            uint32_t row0, uint32_t rows, uint32_t D) {
+    const uint32_t K = io.top_k;
+    std::memcpy(io.ids.host_ptr, ids.data() + size_t(row0) * K, size_t(rows) * K * 4);
+    std::memcpy(io.wts.host_ptr, wts.data() + size_t(row0) * K, size_t(rows) * K * 2);
+    std::memcpy(io.xt.host_ptr, xt.data() + size_t(row0) * D, size_t(rows) * D * 4);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// a + b + c: oracle, G0 WHT, rows-exact
+// ---------------------------------------------------------------------------------------------------------
+void test_dq_moe(Gpu& g, uint32_t D, uint32_t I, uint32_t E) {
+    std::printf("[dq_moe] D=%u I=%u E=%u top_k=8\n", D, I, E);
+    ExpertSet es;
+    const uint32_t bits_tab[3] = {8, 4, 2};
+    if (!make_experts(g, &es, E, D, I, 0x5150D0ull + D,
+                      [&](uint32_t e) { return bits_tab[e % 3]; },
+                      [&](uint32_t e) { return (e / 3) % 2 == 0 ? 128u : 64u; })) {
+        CHECK(false);
+        return;
+    }
+    CHECK(es.bucket_mask == 7u);
+    constexpr uint32_t K = 8, RMAX = 16;
+    MoeIo io;
+    CHECK(make_io(g, &io, es, RMAX, K));
+    std::mt19937_64 rng(0xD0C0FFEEull + D);
+    std::vector<int32_t> ids;
+    std::vector<uint16_t> wts;
+    std::vector<float> xt;
+    fill_routing(rng, E, K, D, &ids, &wts, &xt, RMAX);
+    const uint64_t seed_dn = 0x0123456789ABCDEFull ^ D;
+
+    // (c) R = 1 reference per row.
+    std::vector<std::vector<uint16_t>> single(RMAX);
+    std::vector<std::vector<float>> single_ht(RMAX);
+    for (uint32_t r = 0; r < RMAX; ++r) {
+        upload(io, ids, wts, xt, r, 1, D);
+        std::memset(io.ye.host_ptr, 0xFF, io.ye.size);
+        const DqMoeArgs a = moe_args(es, io, 1, seed_dn);
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, a); }));
+        const auto* ye = static_cast<const uint16_t*>(io.ye.host_ptr);
+        const auto* ht = static_cast<const float*>(io.ht.host_ptr);
+        single[r].assign(ye, ye + size_t(K) * D);
+        single_ht[r].assign(ht, ht + size_t(K) * I);
+    }
+
+    // (a) FP64 oracle on rows 0..3.
+    double max_err = 0.0, max_ref = 0.0, max_ht_err = 0.0, max_ht_ref = 0.0;
+    std::vector<double> ht_ref;
+    std::vector<float> ye_ref;
+    for (uint32_t r = 0; r < 4; ++r) {
+        for (uint32_t j = 0; j < K; ++j) {
+            oracle_pair(es, uint32_t(ids[r * K + j]), &xt[size_t(r) * D], bf2f(wts[r * K + j]), seed_dn, &ht_ref,
+                        &ye_ref);
+            for (uint32_t n = 0; n < D; ++n) {
+                const double gv = bf2f(single[r][size_t(j) * D + n]);
+                max_err = std::max(max_err, std::fabs(gv - double(ye_ref[n])));
+                max_ref = std::max(max_ref, std::fabs(double(ye_ref[n])));
+            }
+            for (uint32_t n = 0; n < I; ++n) {
+                max_ht_err = std::max(max_ht_err, std::fabs(double(single_ht[r][size_t(j) * I + n]) - ht_ref[n]));
+                max_ht_ref = std::max(max_ht_ref, std::fabs(ht_ref[n]));
+            }
+        }
+    }
+    const double rel = max_err / std::max(max_ref, 1e-30), rel_ht = max_ht_err / std::max(max_ht_ref, 1e-30);
+    std::printf("  oracle: max|y_e - ref| / max|ref| = %.3e (max|ref| %.3f), h~ rel %.3e\n", rel, max_ref, rel_ht);
+    CHECK(max_ref > 1e-3);
+    CHECK(rel < 1.0 / 64.0);
+    CHECK(rel_ht < 1.0 / 64.0);
+
+    // (c) rows-exact: R = 1..16 rows == the R = 1 calls (y_e and h~), 0 bits.
+    bool rows_exact = true;
+    for (uint32_t R = 1; R <= RMAX; ++R) {
+        upload(io, ids, wts, xt, 0, R, D);
+        std::memset(io.ye.host_ptr, 0xFF, io.ye.size);
+        const DqMoeArgs a = moe_args(es, io, R, seed_dn);
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, a); }));
+        const auto* ye = static_cast<const uint16_t*>(io.ye.host_ptr);
+        const auto* ht = static_cast<const float*>(io.ht.host_ptr);
+        for (uint32_t r = 0; r < R; ++r) {
+            const bool ok = std::memcmp(ye + size_t(r) * K * D, single[r].data(), size_t(K) * D * 2) == 0 &&
+                            std::memcmp(ht + size_t(r) * K * I, single_ht[r].data(), size_t(K) * I * 4) == 0;
+            if (!ok) {
+                std::fprintf(stderr, "  rows-exact mismatch: R=%u row %u\n", R, r);
+                rows_exact = false;
+            }
+        }
+    }
+    CHECK(rows_exact);
+    std::printf("  rows-exact R=1..8 / B=1..16 == R=1: %s\n", rows_exact ? "0 bits" : "MISMATCH");
+
+    // (c') work assignment: one threadgroup per pair (direct) == qw4_dq_moe_plan expert groups (0 bits, h~ and y_e),
+    // incl. invalid / out-of-range ids (their rows stay untouched in both modes) and > 8 pairs per expert (P = 128
+    // over E = 12 experts).
+    {
+        bool modes_same = true;
+        uint32_t cases = 0;
+        for (uint32_t R : {1u, 3u, 8u, 9u, 16u}) {
+            for (bool holes : {false, true}) {
+                std::vector<int32_t> ids2(ids.begin(), ids.begin() + size_t(R) * K);
+                if (holes) {
+                    ids2[0] = -1;
+                    if (ids2.size() > 5) ids2[5] = static_cast<int32_t>(E + 3);
+                    if (ids2.size() > 17) ids2[17] = -7;
+                }
+                std::vector<int32_t> ids_all(ids);
+                std::copy(ids2.begin(), ids2.end(), ids_all.begin());
+                upload(io, ids_all, wts, xt, 0, R, D);
+                std::vector<uint8_t> out[2];
+                const uint32_t mode_flags[2] = {QW4_DQ_MOE_FLAG_FORCE_DIRECT, QW4_DQ_MOE_FLAG_USE_PLAN};
+                for (int m = 0; m < 2; ++m) {
+                    std::memset(io.ye.host_ptr, 0xFF, io.ye.size);
+                    std::memset(io.ht.host_ptr, 0xFF, io.ht.size);
+                    const DqMoeArgs a = moe_args(es, io, R, seed_dn, mode_flags[m]);
+                    CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, a); }));
+                    const auto* yb = static_cast<const uint8_t*>(io.ye.host_ptr);
+                    const auto* hb = static_cast<const uint8_t*>(io.ht.host_ptr);
+                    out[m].assign(yb, yb + size_t(R) * K * D * 2);
+                    out[m].insert(out[m].end(), hb, hb + size_t(R) * K * I * 4);
+                }
+                modes_same = modes_same && out[0] == out[1];
+                ++cases;
+                if (out[0] != out[1]) std::fprintf(stderr, "  direct != plan: R=%u holes=%d\n", R, int(holes));
+            }
+        }
+        CHECK(modes_same);
+        std::printf("  one-threadgroup-per-pair == qw4_dq_moe_plan groups (%u cases, holes + > 8 pairs / expert): %s; "
+                    "gate_up width %u threads\n", cases, modes_same ? "0 bits" : "MISMATCH", g.k.dq_moe_gate_up_threads());
+        CHECK(g.k.dq_moe_gate_up_threads() >= QW4_DQ_MOE_GU_MIN_THREADS);
+        if (g.k.dq_moe_gate_up_threads() != QW4_DQ_MOE_GU_THREADS) {
+            std::printf("  WARNING: gate_up pipeline limited to %u threads (< 1024): two+ passes per block\n",
+                        g.k.dq_moe_gate_up_threads());
+        }
+    }
+
+    // (b) G0: fused h~ == NO_WHT h -> dyn_dq_wht128_rows, bitwise; sign_mode 1 == sign_mode 2.
+    {
+        const uint32_t R = 8, P = R * K;
+        upload(io, ids, wts, xt, 0, R, D);
+        DqMoeArgs a = moe_args(es, io, R, seed_dn);
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, a); }));
+        std::vector<float> fused(static_cast<const float*>(io.ht.host_ptr),
+                                 static_cast<const float*>(io.ht.host_ptr) + size_t(P) * I);
+        std::vector<uint16_t> ye_fused(static_cast<const uint16_t*>(io.ye.host_ptr),
+                                       static_cast<const uint16_t*>(io.ye.host_ptr) + size_t(P) * D);
+        a.flags = QW4_DQ_MOE_FLAG_NO_WHT;
+        CHECK_OK(run_frame(g, [&] {
+            const Status st = g.k.dq_moe_plan(*g.s, a);
+            if (!st.ok()) return st;
+            g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+            return g.k.dq_moe_gate_up(*g.s, a);
+        }));
+        MetalBuffer rot = alloc(g, uint64_t(P) * I * 4);
+        bool bf_ok = true;
+        const auto* hp = static_cast<const float*>(io.ht.host_ptr);
+        for (uint64_t i = 0; i < uint64_t(P) * I; ++i) bf_ok = bf_ok && rA(hp[i]) == hp[i];
+        CHECK(bf_ok);  // pre-rotation h is BF16-representable (== qw4_swiglu output)
+        DqWhtArgs w;
+        w.x = io.ht;
+        w.xt = rot.view();
+        w.signs.mode = 2;
+        w.signs.seed = seed_dn;
+        w.rows = P;
+        w.cols = I;
+        w.block = 128;
+        w.x_f32 = true;
+        CHECK_OK(run_frame(g, [&] { return g.dq.wht_rows(*g.s, w); }));
+        const bool g0 = std::memcmp(rot.host_ptr, fused.data(), size_t(P) * I * 4) == 0;
+        CHECK(g0);
+        std::printf("  G0 fused WHT-128 == dyn_dq_wht128_rows(NO_WHT h): %s\n", g0 ? "0 bits" : "MISMATCH");
+
+        std::vector<uint32_t> bits((I + 31) / 32, 0u);
+        dq_expand_sign_seed(seed_dn, I, bits.data());
+        std::memcpy(io.sb.host_ptr, bits.data(), bits.size() * 4);
+        DqMoeArgs a1 = moe_args(es, io, R, 0, 0, 1);
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, a1); }));
+        const bool sm = std::memcmp(io.ye.host_ptr, ye_fused.data(), size_t(P) * D * 2) == 0;
+        CHECK(sm);
+        std::printf("  sign_mode 1 (SIGN_BITS) == sign_mode 2 (seeded): %s\n", sm ? "0 bits" : "MISMATCH");
+    }
+
+    // Argument validation.
+    {
+        const DqMoeArgs bad_rows = moe_args(es, io, 17, seed_dn);   // 17 * 8 > 128 pairs
+        CHECK(!g.k.dq_moe_plan(*g.s, bad_rows).ok());
+        DqMoeArgs bad_d = moe_args(es, io, 1, seed_dn);
+        bad_d.d_model = D + 64;                                     // % 128 != 0
+        CHECK(!g.k.dq_moe_gate_up(*g.s, bad_d).ok());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// d. Q4 head from the DynamoQ INT8 head
+// ---------------------------------------------------------------------------------------------------------
+void test_dq_head_q4(Gpu& g) {
+    const uint32_t V = 300, D = 256;
+    for (uint32_t G : {128u, 64u}) {
+        for (bool bf : {false, true}) {
+            std::mt19937_64 rng(0xBEEF + G + (bf ? 1 : 0));
+            MetalBuffer q = alloc(g, uint64_t(V) * D), s = alloc(g, uint64_t(V) * (D / G) * 2);
+            MetalBuffer q4 = alloc(g, uint64_t(V) * D / 2), sc = alloc(g, uint64_t(V) * (D / 64) * 2);
+            auto* qp = static_cast<uint8_t*>(q.host_ptr);
+            auto* sp = static_cast<uint16_t*>(s.host_ptr);
+            for (uint64_t i = 0; i < uint64_t(V) * D; ++i) qp[i] = static_cast<uint8_t>(rng());
+            for (uint32_t i = 0; i < 64; ++i) qp[5 * D + i] = 0;  // an all-zero group
+            for (uint64_t i = 0; i < uint64_t(V) * (D / G); ++i) sp[i] = make_scale(rng, 1e-3f, bf);
+            DqHeadQ4QuantArgs a;
+            a.q = q.view();
+            a.s = s.view();
+            a.q4 = q4.view();
+            a.scales = sc.view();
+            a.vocab = V;
+            a.d = D;
+            a.group_size = G;
+            a.scale_bf16 = bf;
+            CHECK_OK(run_frame(g, [&] { return g.k.dq_head_quantize_q4_g64(*g.s, a); }));
+            bool ok = true;
+            const auto* o4 = static_cast<const uint8_t*>(q4.host_ptr);
+            const auto* os = static_cast<const uint16_t*>(sc.host_ptr);
+            for (uint32_t n = 0; n < V && ok; ++n) {
+                for (uint32_t gi = 0; gi < D / 64; ++gi) {
+                    const uint16_t sraw = sp[n * (D / G) + gi * 64 / G];
+                    const float scale = bf ? bf2f(sraw) : h2f(sraw);
+                    int amax = 0;
+                    for (uint32_t i = 0; i < 64; ++i) amax = std::max(amax, std::abs(int(int8_t(qp[n * D + gi * 64 + i]))));
+                    const float am = float(amax) * std::fabs(scale);
+                    const uint16_t sh = f2h(am * (1.0f / 7.0f));
+                    const float sf = h2f(sh);
+                    const bool good = amax != 0 && std::isfinite(sf) && sf > 0.0f;
+                    const float inv = good ? scale / sf : 0.0f;
+                    if (os[n * (D / 64) + gi] != (good ? sh : 0)) ok = false;
+                    for (uint32_t i = 0; i < 64; ++i) {
+                        const int qv = int(int8_t(qp[n * D + gi * 64 + i]));
+                        const int q4v = good ? int(std::clamp(std::rint(float(qv) * inv), -7.0f, 7.0f)) : 0;
+                        const uint32_t e = n * D + gi * 64 + i;
+                        const int got = int(((o4[e >> 1] >> (4u * (e & 1u))) & 0xFu) ^ 0x8u) - 8;
+                        if (got != q4v) ok = false;
+                    }
+                }
+            }
+            CHECK(ok);
+            std::printf("[dq_head_q4] G=%u %s scales: %s\n", G, bf ? "bf16" : "fp16", ok ? "bit-exact" : "MISMATCH");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// e. decode microbenchmark (E = 256, K = 8, D = 2048, I = 512, INT4-g128)
+// ---------------------------------------------------------------------------------------------------------
+void bench_dq_moe(Gpu& g) {
+    constexpr uint32_t E = 256, K = 8, D = 2048, I = 512, ITERS = 64;
+    ExpertSet es;
+    if (!make_experts(g, &es, E, D, I, 0xB3ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false)) {
+        CHECK(false);
+        return;
+    }
+    const uint64_t expert_bytes = 3ull * I * D / 2 + 3ull * I * (D / 128) * 2;
+    // Every iteration's I/O lives in ONE slab; weights, expert table and slab are wired into a residency shard and
+    // the weights GPU-touched once (as Qwen4Weights does for real bundles) before anything is timed.
+    constexpr uint32_t RMAX_BENCH = 8;
+    const uint64_t io_stride = io_bytes(es, RMAX_BENCH, K);
+    MetalBuffer slab = alloc(g, io_stride * ITERS);
+    if (!slab.valid()) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t kBenchShard = 1;
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, slab));
+    CHECK_OK(g.dev->commit_residency_shards());
+    CHECK_OK(g.dev->warmup_wire_buffer(es.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(slab.view()));
+    std::printf("[dq_moe_bench] E=%u K=%u D=%u I=%u INT4-g128, %u iterations, gate_up %u threads, weights %.1f MB "
+                "wired (residency shard %u)\n", E, K, D, I, ITERS, g.k.dq_moe_gate_up_threads(),
+                double(es.blob.size) / 1e6, kBenchShard);
+    for (uint32_t R : {1u, 4u, 8u}) {
+        std::vector<MoeIo> io(ITERS);
+        std::mt19937_64 rng(0xBE7C + R);
+        uint64_t bytes = 0;
+        for (uint32_t it = 0; it < ITERS; ++it) {
+            carve_io(&io[it], slab, uint64_t(it) * io_stride, es, R, K);
+            std::vector<int32_t> ids;
+            std::vector<uint16_t> wts;
+            std::vector<float> xt;
+            fill_routing(rng, E, K, D, &ids, &wts, &xt, R);
+            upload(io[it], ids, wts, xt, 0, R, D);
+            std::vector<int32_t> u(ids);
+            std::sort(u.begin(), u.end());
+            bytes += uint64_t(std::unique(u.begin(), u.end()) - u.begin()) * expert_bytes;
+        }
+        // Variants: primary = default dq_moe with a barrier after every call (cold); pipelined = no trailing barrier;
+        // plan = qw4_dq_moe_plan expert groups (the B > 8 path) instead of one threadgroup per pair.
+        struct Variant {
+            const char* name;
+            bool        trailing_barrier;
+            uint32_t    flags;
+        };
+        const Variant vars[] = {{"cold", true, 0u},
+                                {"cold-pipelined", false, 0u},
+                                {"cold plan-groups", true, QW4_DQ_MOE_FLAG_USE_PLAN}};
+        for (const Variant& v : vars) {
+            auto enc = [&]() -> Status {
+                for (uint32_t it = 0; it < ITERS; ++it) {
+                    const DqMoeArgs a = moe_args(es, io[it], R, 0x77, v.flags);
+                    const Status st = g.k.dq_moe(*g.s, a);
+                    if (!st.ok()) return st;
+                    if (v.trailing_barrier) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+            double us = 0.0, best = 1e30;
+            CHECK_OK(run_frame(g, enc, &us));  // warm-up
+            for (int rep = 0; rep < 5; ++rep) {
+                CHECK_OK(run_frame(g, enc, &us));
+                best = std::min(best, us);
+            }
+            const double per = best / ITERS;
+            const double gbs = double(bytes) / ITERS / (per * 1e3);
+            const bool primary = &v == &vars[0];
+            std::printf("[dq_moe_bench] R=%u %-19s: %.2f us / MoE call, %.1f GB/s (unique-expert weight bytes, cold "
+                        "routing)%s\n", R, v.name, per, gbs,
+                        !primary ? "" : (gbs >= 400.0 ? "" : (gbs >= 250.0 ? "  [>= 250 gate, < 400 target]"
+                                                                          : "  [BELOW 250 GB/s gate]")));
+        }
+        // Per-kernel split (barrier after every call): gate_up streams 2/3 of the expert bytes, down 1/3. One full
+        // dq_moe first so every h~ workspace is populated for the down-only loop.
+        CHECK_OK(run_frame(g, [&]() -> Status {
+            for (uint32_t it = 0; it < ITERS; ++it) {
+                const Status st = g.k.dq_moe(*g.s, moe_args(es, io[it], R, 0x77));
+                if (!st.ok()) return st;
+                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            return Status::Ok();
+        }));
+        for (int kind = 0; kind < 2; ++kind) {
+            auto enc = [&]() -> Status {
+                for (uint32_t it = 0; it < ITERS; ++it) {
+                    const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                    const Status st = kind == 0 ? g.k.dq_moe_gate_up(*g.s, a) : g.k.dq_moe_down(*g.s, a);
+                    if (!st.ok()) return st;
+                    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+            double us = 0.0, best = 1e30;
+            CHECK_OK(run_frame(g, enc, &us));
+            for (int rep = 0; rep < 5; ++rep) {
+                CHECK_OK(run_frame(g, enc, &us));
+                best = std::min(best, us);
+            }
+            const double per = best / ITERS;
+            const double share = kind == 0 ? 2.0 / 3.0 : 1.0 / 3.0;
+            const double gbs = double(bytes) * share / ITERS / (per * 1e3);
+            std::printf("[dq_moe_bench] R=%u %-19s: %.2f us / call, %.1f GB/s (its share of the expert bytes)\n", R,
+                        kind == 0 ? "gate_up only" : "down only", per, gbs);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// f. FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax) vs the FP64 oracle and the STRICT kernel
+// ---------------------------------------------------------------------------------------------------------
+void test_dq_moe_nax(Gpu& g) {
+    constexpr uint32_t D = 256, I = 256, E = 10, K = 8, T = 100;  // 800 assignments, ~80 per expert (multi-tile)
+    if (!g.dq.has_kernel(DqKernel::NaxI8)) {
+        std::printf("[dq_moe_nax] no Metal 4 NAX pipelines on this device -> section skipped\n");
+        return;
+    }
+    // NAX exists: the grouped MoE pipelines MUST resolve (a silent engine fallback to STRICT would hide this).
+    const Status nst = g.k.init_dq_nax(*g.dev);
+    CHECK_OK(nst);
+    if (!nst.ok()) return;
+    std::printf("[dq_moe_nax] D=%u I=%u E=%u top_k=%u tokens=%u (INT8 / INT4, G = 128)\n", D, I, E, K, T);
+    ExpertSet es;
+    if (!make_experts(g, &es, E, D, I, 0x4E4158ull, [](uint32_t e) { return e % 2 == 0 ? 8u : 4u; },
+                      [](uint32_t) { return 128u; })) {
+        CHECK(false);
+        return;
+    }
+    CHECK(es.bucket_mask == (kDqBucketMaskI8 | kDqBucketMaskI4));
+    std::mt19937_64 rng(0x4E41ull);
+    std::vector<int32_t> ids;
+    std::vector<uint16_t> wts;
+    std::vector<float> xt;
+    fill_routing(rng, E, K, D, &ids, &wts, &xt, T);
+    std::vector<uint16_t> xb(xt.size());
+    for (size_t i = 0; i < xt.size(); ++i) {
+        xb[i] = f2bf(xt[i]);
+        xt[i] = bf2f(xb[i]);  // the NAX path consumes BF16 x~; the oracle sees the same values
+    }
+    const uint64_t seed_dn = 0xA5A5F00DCAFEull;
+    const uint32_t n = T * K;
+    MetalBuffer bids = alloc(g, uint64_t(n) * 4), bw = alloc(g, uint64_t(n) * 2), bx = alloc(g, uint64_t(T) * D * 2);
+    MetalBuffer ws = alloc(g, dq_moe_nax_workspace_bytes(T, K, E, D, I));
+    std::memcpy(bids.host_ptr, ids.data(), size_t(n) * 4);
+    std::memcpy(bw.host_ptr, wts.data(), size_t(n) * 2);
+    std::memcpy(bx.host_ptr, xb.data(), xb.size() * 2);
+    DqMoeNaxArgs a;
+    a.refs = es.refs.view();
+    a.ids = bids.view();
+    a.weights = bw.view();
+    a.xt = bx.view();
+    a.sign_bits = es.refs.view();
+    a.workspace = ws.view();
+    a.tokens = T;
+    a.top_k = K;
+    a.d_model = D;
+    a.d_ff = I;
+    a.n_experts = E;
+    a.sign_mode = 2;
+    a.seed = seed_dn;
+    a.bucket_mask = es.bucket_mask;
+    BufferView ys, inv;
+    CHECK_OK(run_frame(g, [&] { return g.k.dq_moe_nax(*g.s, a, &ys, &inv); }));
+    if (ys.host_ptr == nullptr || inv.host_ptr == nullptr) {
+        CHECK(false);
+        return;
+    }
+    const auto* invp = static_cast<const uint32_t*>(inv.host_ptr);
+    const auto* yp = static_cast<const uint16_t*>(ys.host_ptr);
+    // inv is a permutation of [0, n) ordered by (expert, assignment).
+    std::vector<uint8_t> seen(n, 0);
+    bool perm = true;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (invp[i] >= n || seen[invp[i]]) perm = false;
+        else seen[invp[i]] = 1;
+    }
+    for (uint32_t i = 1; perm && i < n; ++i) {
+        for (uint32_t j = 0; j < i; ++j) {
+            if (ids[j] > ids[i] && invp[j] < invp[i]) perm = false;
+            if (ids[j] == ids[i] && invp[j] > invp[i]) perm = false;
+            if (!perm) break;
+        }
+    }
+    CHECK(perm);
+    // FP64 oracle on every assignment.
+    double max_err = 0.0, max_ref = 0.0;
+    std::vector<double> ht_ref;
+    std::vector<float> ye_ref;
+    for (uint32_t s = 0; perm && s < n; ++s) {
+        const uint32_t t = s / K;
+        oracle_pair(es, uint32_t(ids[s]), &xt[size_t(t) * D], bf2f(wts[s]), seed_dn, &ht_ref, &ye_ref);
+        for (uint32_t c = 0; c < D; ++c) {
+            const double gv = bf2f(yp[size_t(invp[s]) * D + c]);
+            max_err = std::max(max_err, std::fabs(gv - double(ye_ref[c])));
+            max_ref = std::max(max_ref, std::fabs(double(ye_ref[c])));
+        }
+    }
+    const double rel = max_err / std::max(max_ref, 1e-30);
+    std::printf("  NAX vs FP64 oracle: max|y - ref| / max|ref| = %.3e (max|ref| %.3f)\n", rel, max_ref);
+    CHECK(max_ref > 1e-3);
+    CHECK(rel < 1.0 / 32.0);  // FAST tier: h~ rounded to BF16 before the down GEMM
+    // STRICT kernel on the same (BF16-exact) x~: FAST vs STRICT tolerance.
+    MoeIo io;
+    CHECK(make_io(g, &io, es, 16, K));
+    double max_sd = 0.0, max_s = 0.0;
+    for (uint32_t t0 = 0; t0 < T; t0 += 16) {
+        const uint32_t R = std::min<uint32_t>(16, T - t0);
+        upload(io, ids, wts, xt, t0, R, D);
+        const DqMoeArgs sa = moe_args(es, io, R, seed_dn);
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe(*g.s, sa); }));
+        const auto* ye = static_cast<const uint16_t*>(io.ye.host_ptr);
+        for (uint32_t p = 0; perm && p < R * K; ++p) {
+            const uint32_t s = t0 * K + p;
+            for (uint32_t c = 0; c < D; ++c) {
+                const double sv = bf2f(ye[size_t(p) * D + c]);
+                max_sd = std::max(max_sd, std::fabs(sv - double(bf2f(yp[size_t(invp[s]) * D + c]))));
+                max_s = std::max(max_s, std::fabs(sv));
+            }
+        }
+    }
+    const double rel_s = max_sd / std::max(max_s, 1e-30);
+    std::printf("  NAX vs STRICT qw4_dq_moe: max rel %.3e\n", rel_s);
+    CHECK(rel_s < 1.0 / 32.0);
+    // A token's result does not depend on the other tokens of the pass: first 40 tokens alone == same rows (0 bits
+    // expected; reported, the FAST-tier contract only needs the tolerance above).
+    if (perm) {
+        // ys / inv alias the workspace: host copy of the full pass (assignment order) first.
+        std::vector<uint16_t> full(size_t(n) * D);
+        for (uint32_t s = 0; s < n; ++s) std::memcpy(&full[size_t(s) * D], yp + size_t(invp[s]) * D, size_t(D) * 2);
+        DqMoeNaxArgs b = a;
+        b.tokens = 40;
+        BufferView ys2, inv2;
+        CHECK_OK(run_frame(g, [&] { return g.k.dq_moe_nax(*g.s, b, &ys2, &inv2); }));
+        const auto* i2 = static_cast<const uint32_t*>(inv2.host_ptr);
+        const auto* y2 = static_cast<const uint16_t*>(ys2.host_ptr);
+        size_t bits = 0;
+        double md = 0.0;
+        for (uint32_t s = 0; i2 != nullptr && y2 != nullptr && s < 40u * K; ++s) {
+            CHECK(i2[s] < 40u * K);
+            if (i2[s] >= 40u * K) break;
+            for (uint32_t c = 0; c < D; ++c) {
+                const uint16_t u = y2[size_t(i2[s]) * D + c], v = full[size_t(s) * D + c];
+                bits += u != v ? 1u : 0u;
+                md = std::max(md, double(std::fabs(bf2f(u) - bf2f(v))));
+            }
+        }
+        CHECK(md / std::max(max_ref, 1e-30) < 1.0 / 32.0);
+        std::printf("  NAX 40-token sub-pass vs full pass: %zu differing BF16 outputs (max |d| %.3e)\n", bits, md);
+    }
+    // INT2 layers must be refused by the FAST path (the engine routes them through STRICT).
+    {
+        DqMoeNaxArgs bad = a;
+        bad.bucket_mask |= kDqBucketMaskI2;
+        BufferView y3, i3;
+        CHECK(!g.k.dq_moe_nax(*g.s, bad, &y3, &i3).ok());
+        bad = a;
+        bad.d_ff = I + 64;
+        CHECK(!g.k.dq_moe_nax(*g.s, bad, &y3, &i3).ok());
+    }
+}
+
+// =========================================================================================================
+// End-to-end Qwen4Engine on a synthetic qwen4_tiny DynamoQ bundle (P1a, P2b, P4a, P4b, P5a).
+// The bundle is packed by tools/packers/qwen4/dynamoq/pack_dynamoq.py::pack_tiny_dynamoq_bundle into a temporary
+// directory that is removed on exit. A missing interpreter / numpy skips the section (exit 77 when it is the only
+// section requested via --e2e-only).
+// =========================================================================================================
+namespace fs = std::filesystem;
+
+const char* kDqFixturePy = R"PY(
+import json, sys, traceback
+from pathlib import Path
+out = Path(sys.argv[1])
+out.mkdir(parents=True, exist_ok=True)
+try:
+    import numpy as np  # noqa: F401
+    from tools.eval import qwen4_tiny as qt
+    from tools.packers.qwen4.dynamoq import pack_dynamoq as pd
+except Exception:
+    traceback.print_exc()
+    sys.exit(77)
+EOS, V = 273, 640
+cfg = qt.make_tiny_config(vocab_size=V, eos_token_id=EOS, qsa_budget=8, qsa_ratio=4, mtp=True)
+tc = cfg["text_config"]
+tc.update({"head_dim": 256, "indexer_head_dim": 128, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+           "partial_rotary_factor": 0.25})
+tc["rope_parameters"].update({"mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25})
+T = qt.make_tiny_tensors(cfg, seed=0)
+ck = out / "ckpt"
+qt.write_checkpoint(ck, cfg, T)
+pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq.dynamo", include_mtp=True, backend="numpy")
+pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq-nomtp.dynamo", include_mtp=False, backend="numpy")
+fp8 = False
+try:
+    from tools.packers.qwen4 import pack_qwen4 as pk
+    pk.pack(ck, out / "tiny-fp8.dynamo", include_mtp=True, metadata_overrides={"served_model_name": "qwen4-tiny"})
+    fp8 = True
+except Exception:
+    traceback.print_exc()
+(out / "fixture.json").write_text(json.dumps({"fp8": fp8}))
+)PY";
+
+// Removes the fixture directory on scope exit (normal return or early bail-out).
+struct TempDir {
+    fs::path path;
+    ~TempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    }
+};
+
+std::string read_text(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// 0: generated | 77: interpreter / deps missing | 1: packer failure.
+int generate_dq_fixture(const fs::path& repo, const fs::path& out) {
+    const char* env = std::getenv("DYNAMO_TEST_PYTHON");
+    const std::string py = env != nullptr && env[0] != '\0' ? env : "/opt/code/kev-serve/.venv/bin/python3";
+    std::error_code ec;
+    if (!fs::exists(py, ec)) {
+        std::printf("  [dq fixture] interpreter %s not found -> e2e skipped\n", py.c_str());
+        return 77;
+    }
+    fs::create_directories(out, ec);
+    {
+        std::ofstream f(out / "gen_dq_fixture.py");
+        f << kDqFixturePy;
+    }
+    const std::string cmd = "cd '" + out.string() + "' && PYTHONPATH='" + repo.string() +
+                            "' PYTHONDONTWRITEBYTECODE=1 '" + py + "' gen_dq_fixture.py '" + out.string() +
+                            "' > gen_dq_fixture.log 2>&1";
+    const auto t0 = std::chrono::steady_clock::now();
+    const int rc = std::system(cmd.c_str());
+    const int code = WIFEXITED(rc) ? WEXITSTATUS(rc) : 1;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (code == 77) {
+        std::printf("  [dq fixture] python deps missing -> e2e skipped; log:\n%s\n",
+                    read_text(out / "gen_dq_fixture.log").c_str());
+        return 77;
+    }
+    if (code != 0 || !fs::exists(out / "tiny-dq.dynamo", ec)) {
+        std::fprintf(stderr, "FAIL: DynamoQ fixture generation exited %d; log:\n%s\n", code,
+                     read_text(out / "gen_dq_fixture.log").c_str());
+        return 1;
+    }
+    std::printf("  [dq fixture] packed in %.1f s under %s\n", secs, out.string().c_str());
+    return 0;
+}
+
+struct ScopedEnv {
+    std::string name, old;
+    bool had = false;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* o = std::getenv(n)) {
+            had = true;
+            old = o;
+        }
+        ::setenv(n, v, 1);
+    }
+    ~ScopedEnv() {
+        if (had) ::setenv(name.c_str(), old.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+};
+
+size_t bit_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return std::max(a.size(), b.size());
+    size_t d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d += std::memcmp(&a[i], &b[i], 4) != 0 ? 1u : 0u;
+    return d;
+}
+
+std::vector<int32_t> make_ids(uint32_t n, uint32_t seed, int32_t eos, const std::vector<uint32_t>& eos_at) {
+    std::vector<int32_t> v(n);
+    uint64_t x = 0x9E3779B97F4A7C15ULL * (seed + 1u);
+    for (uint32_t i = 0; i < n; ++i) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v[i] = static_cast<int32_t>(x % uint64_t(eos));
+    }
+    for (uint32_t p : eos_at) {
+        if (p < n) v[p] = eos;
+    }
+    return v;
+}
+
+EngineConfig make_cfg(const fs::path& bundle, uint32_t prefill_chunk, bool prefix_cache, const std::string& ssd = {}) {
+    EngineConfig c;
+    c.model_path = bundle.string();
+    c.family = ModelFamily::Qwen4;
+    c.max_model_len = 1024;
+    c.max_num_seqs = 4;
+    c.prefill_chunk = prefill_chunk;
+    c.ram_cache_max_bytes = 256ULL << 20;
+    c.ssd_cache_dir = ssd;
+    c.ssd_cache_max_bytes = 1ULL << 30;
+    c.enable_prefix_cache = prefix_cache;
+    c.enable_ring_snapshots = true;
+    c.spec.mode = SpecMode::Off;
+    return c;
+}
+
+Status open_engine(const EngineConfig& cfg, std::unique_ptr<Qwen4Engine>* out) {
+    BundleInfo info;
+    Status st = peek_bundle_info(cfg.model_path, &info);
+    if (!st.ok()) return st;
+    return Qwen4Engine::create(cfg, info, out);
+}
+
+// Planted fixed point so the suffix tier actually proposes (copied from test_qwen4_forward's P1a harness).
+std::vector<int32_t> suffix_friendly_prompt(Qwen4Engine& off, const std::vector<int32_t>& P, bool* fixed) {
+    *fixed = false;
+    DebugForwardOptions o0;
+    DebugForwardResult r;
+    if (!off.debug_forward(P, o0, &r).ok() || r.gen_tokens.empty()) return P;
+    int32_t z = r.gen_tokens[0];
+    std::vector<int32_t> q;
+    for (int it = 0; it < 12; ++it) {
+        q.assign(P.end() - 6, P.end());
+        q.push_back(z);
+        q.insert(q.end(), P.begin(), P.begin() + 11);
+        q.insert(q.end(), P.begin(), P.end());
+        if (!off.debug_forward(q, o0, &r).ok() || r.gen_tokens.empty()) return q;
+        if (r.gen_tokens[0] == z) {
+            *fixed = true;
+            return q;
+        }
+        z = r.gen_tokens[0];
+    }
+    return q;
+}
+
+// Bundle facts + server_info + PLE Row_Int4 decode.
+void test_e2e_facts(const fs::path& fx) {
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+    if (!e) return;
+    const Qwen4Engine::DynamoQFacts f = e->debug_dynamoq_facts();
+    const ServerInfo si = e->server_info();
+    std::printf("[e2e facts] dynamoq=%d tensors=%u moe_layers=%u lm_head_bits=%u q4_rotated=%d ple_rows=%llu "
+                "weight_tier=%s\n", int(f.dynamoq), f.dq_tensors, f.dq_moe_layers, f.lm_head_bits, int(f.q4_rotated_head),
+                (unsigned long long)f.ple_rows, si.weight_tier.c_str());
+    CHECK(f.dynamoq);
+    CHECK(f.dq_tensors > 0);
+    CHECK(f.dq_moe_layers == e->config().num_layers);
+    CHECK(f.lm_head_bits == 8u);
+    CHECK(si.weight_tier == "dynamoq");
+    CHECK(f.ple_rows > 0);
+    // PLE rows decode deterministically and finitely (exact Row_Int4 dequant: q * s, q in [-8, 7]).
+    const uint32_t hd = e->config().ple.head_dim;
+    uint32_t ok = 0;
+    for (uint64_t row : {uint64_t(0), f.ple_rows / 2, f.ple_rows - 1}) {
+        std::vector<uint16_t> a, b;
+        CHECK_OK(e->debug_dynamoq_ple_row(row, &a));
+        CHECK_OK(e->debug_dynamoq_ple_row(row, &b));
+        bool fin = a.size() == hd && a == b;
+        for (uint16_t v : a) fin = fin && std::isfinite(bf2f(v));
+        ok += fin ? 1u : 0u;
+    }
+    CHECK(ok == 3);
+    std::vector<uint16_t> oob;
+    CHECK(!e->debug_dynamoq_ple_row(f.ple_rows, &oob).ok());
+}
+
+// P1a: T = 0 greedy parity off == suffix == mtp == dflash2 == suffix+dflash2 (tokens + logits 0-bit).
+void test_e2e_p1a(const fs::path& fx) {
+    std::printf("[P1a dq] off == suffix == mtp == dflash2 == suffix+dflash2 (T = 0, 0-bit)\n");
+    const fs::path dir = fx / "p1a";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path target = dir / "tiny-dq.dynamo";
+    fs::copy_file(fx / "tiny-dq.dynamo", target, fs::copy_options::overwrite_existing, ec);
+    CHECK(!ec);
+    const std::string tcfg = "{\"architectures\": [\"Qwen4TinyForCausalLM\"], \"p6c_tiny_dynamoq_target\": true}\n";
+    std::ofstream(dir / "config.json", std::ios::binary) << tcfg;
+    const std::string sha = format::sha256_hex(tcfg.data(), tcfg.size());
+    std::unique_ptr<Qwen4Engine> off;
+    CHECK_OK(open_engine(make_cfg(target, 64, false), &off));
+    if (!off) return;
+    const Qwen4Config& mc = off->config();
+    qwen4_df_fixture::TinyDrafterSpec s;
+    s.hidden = mc.hidden;
+    s.target_hidden = mc.hidden;
+    s.vocab = mc.vocab;
+    s.inter = 2u * mc.hidden;
+    s.mask_id = static_cast<int32_t>(mc.vocab) - 1;
+    for (uint32_t t : {0u, 1u, mc.num_layers - 2u}) {
+        if (t + 2u <= mc.num_layers && std::find(s.taps.begin(), s.taps.end(), t) == s.taps.end()) s.taps.push_back(t);
+    }
+    s.target_sha = sha;
+    s.seed = 2026;
+    const fs::path drafter = dir / "drafter";
+    fs::create_directories(drafter, ec);
+    CHECK(qwen4_df_fixture::write_tiny_drafter(drafter.string(), s));
+    bool fixed = false;
+    const std::vector<int32_t> ids = suffix_friendly_prompt(*off, make_ids(96, 91, mc.eos_id, {}), &fixed);
+    DebugForwardOptions o;
+    o.greedy_tokens = 32;
+    o.spec = true;
+    DebugForwardResult ref;
+    CHECK_OK(off->debug_forward(ids, o, &ref));
+    CHECK(ref.gen_tokens.size() == 33u);
+    struct Run {
+        const char* name;
+        SpecMode    mode;
+        bool        drafter;
+    };
+    const Run runs[] = {{"suffix", SpecMode::SuffixOnly, false},
+                        {"mtp", SpecMode::Mtp, false},
+                        {"dflash2", SpecMode::DFlash2, true},
+                        {"suffix+dflash2", SpecMode::SuffixDFlash2, true}};
+    for (const Run& r : runs) {
+        EngineConfig c = make_cfg(target, 64, false);
+        c.spec.mode = r.mode;
+        c.spec.max_draft_k = 7;
+        if (r.drafter) c.draft_model_path = drafter.string();
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(c, &e));
+        if (!e) continue;
+        CHECK(e->effective_spec_mode() == r.mode);
+        DebugForwardResult got;
+        CHECK_OK(e->debug_forward(ids, o, &got));
+        const size_t bd = bit_diff(got.gen_logits, ref.gen_logits);
+        const Qwen4Engine::P6Counters pc = e->debug_p6_counters();
+        const Qwen4Engine::DynamoQFacts f = e->debug_dynamoq_facts();
+        std::printf("  [P1a dq/%s] tokens %s, logits %zu-bit diff; suffix %llu/%llu, dflash2 %llu/%llu; mtp present %d "
+                    "(fp8 experts %d), q4 rotated head %d\n", r.name, got.gen_tokens == ref.gen_tokens ? "==" : "!=", bd,
+                    (unsigned long long)pc.suffix_accepted, (unsigned long long)pc.suffix_drafted,
+                    (unsigned long long)pc.dflash2_accepted, (unsigned long long)pc.dflash2_drafted, int(f.mtp_present),
+                    int(f.mtp_fp8_experts), int(f.q4_rotated_head));
+        CHECK(got.gen_tokens == ref.gen_tokens && bd == 0);
+        if (r.mode == SpecMode::Mtp) CHECK(f.mtp_present);
+        if (r.drafter) CHECK(e->debug_build_fp() != off->debug_build_fp());
+    }
+}
+
+// P2b: B = 1..16 lockstep decode == B = 1 (tokens + logits 0-bit); R = 1..8 STRICT prompt rows == the last-row run.
+void test_e2e_p2b(const fs::path& fx) {
+    EngineConfig c = make_cfg(fx / "tiny-dq.dynamo", 64, false);
+    c.max_num_seqs = 16;
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(c, &e));
+    if (!e) return;
+    std::vector<std::vector<int32_t>> prompts;
+    std::mt19937 rng(616);
+    for (uint32_t b = 0; b < 16; ++b) {
+        std::vector<int32_t> p(12 + 5 * b);
+        for (auto& t : p) t = static_cast<int32_t>(rng() % 270u);
+        prompts.push_back(std::move(p));
+    }
+    std::vector<DebugForwardResult> solo(16);
+    for (uint32_t b = 0; b < 16; ++b) {
+        std::vector<DebugForwardResult> one;
+        CHECK_OK(e->debug_decode_batch({prompts[b]}, 6, &one));
+        if (one.size() == 1) solo[b] = one[0];
+    }
+    uint32_t ok_b = 0;
+    for (uint32_t B = 2; B <= 16; ++B) {
+        std::vector<std::vector<int32_t>> ps(prompts.begin(), prompts.begin() + B);
+        std::vector<DebugForwardResult> out;
+        CHECK_OK(e->debug_decode_batch(ps, 6, &out));
+        bool same = out.size() == B;
+        for (uint32_t b = 0; same && b < B; ++b) {
+            same = out[b].gen_tokens == solo[b].gen_tokens && !out[b].gen_logits.empty() &&
+                   bit_diff(out[b].gen_logits, solo[b].gen_logits) == 0;
+        }
+        CHECK(same);
+        ok_b += same ? 1u : 0u;
+    }
+    // R = 1..8 STRICT rows: row r-1 of ONE 8-row prompt pass == the last row of an r-row pass (rows-exact trunk).
+    uint32_t ok_r = 0;
+    const uint32_t V = e->config().vocab;
+    DebugForwardOptions all;
+    all.all_logits = true;
+    DebugForwardResult whole;
+    const std::vector<int32_t> p8(prompts[15].begin(), prompts[15].begin() + 8);
+    CHECK_OK(e->debug_forward(p8, all, &whole));
+    for (uint32_t Rr = 1; Rr <= 8; ++Rr) {
+        std::vector<int32_t> p(prompts[15].begin(), prompts[15].begin() + Rr);
+        DebugForwardResult last;
+        CHECK_OK(e->debug_forward(p, DebugForwardOptions{}, &last));
+        const bool same = whole.logits.size() == size_t(8) * V && last.logits.size() >= V &&
+                          std::memcmp(&whole.logits[size_t(Rr - 1) * V], &last.logits[last.logits.size() - V],
+                                      size_t(V) * 4) == 0;
+        CHECK(same);
+        ok_r += same ? 1u : 0u;
+    }
+    const Qwen4Engine::DynamoQFacts f = e->debug_dynamoq_facts();
+    CHECK(f.moe_strict_calls > 0);
+    std::printf("[P2b dq] lockstep B=2..16 == B=1: %u/15; R=1..8 STRICT rows: %u/8; MoE calls strict %llu / nax %llu\n",
+                ok_b, ok_r, (unsigned long long)f.moe_strict_calls, (unsigned long long)f.moe_nax_calls);
+}
+
+// FAST NAX MoE prefill engagement (>= 16-row prompt passes) and its rollback DYNAMO_NO_P6C_DQ_NAX=1 (STRICT only);
+// FAST vs STRICT prompt logits at a top-1 / tolerance level.
+void test_e2e_nax(const fs::path& fx) {
+    const std::vector<int32_t> ids = make_ids(160, 77, 273, {90});
+    DebugForwardOptions all;
+    all.all_logits = true;
+    DebugForwardResult fast, strict;
+    bool nax = false;
+    Qwen4Engine::DynamoQFacts ff{}, fs_{};
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+        if (!e) return;
+        nax = e->nax_available();
+        CHECK_OK(e->debug_forward(ids, all, &fast));
+        ff = e->debug_dynamoq_facts();
+        if (nax) CHECK(ff.moe_nax_calls > 0);  // tiny bundle: INT4 G = 128 experts satisfy every FAST gate
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6C_DQ_NAX", "1");
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+        if (!e) return;
+        CHECK_OK(e->debug_forward(ids, all, &strict));
+        fs_ = e->debug_dynamoq_facts();
+        CHECK(fs_.moe_nax_calls == 0 && fs_.moe_strict_calls > 0);
+    }
+    const uint32_t V = 640, P = static_cast<uint32_t>(ids.size());
+    uint32_t agree = 0;
+    double max_abs = 0.0;
+    const bool sized = fast.logits.size() == size_t(P) * V && strict.logits.size() == fast.logits.size();
+    CHECK(sized);
+    for (uint32_t t = 0; sized && t < P; ++t) {
+        const float* a = &fast.logits[size_t(t) * V];
+        const float* b = &strict.logits[size_t(t) * V];
+        agree += std::max_element(a, a + V) - a == std::max_element(b, b + V) - b ? 1u : 0u;
+        for (uint32_t v = 0; v < V; ++v) max_abs = std::max(max_abs, double(std::fabs(a[v] - b[v])));
+    }
+    if (nax) CHECK(agree * 10u >= P * 9u);
+    else CHECK(bit_diff(fast.logits, strict.logits) == 0);  // no NAX: both engines run STRICT
+    std::printf("[NAX dq] nax %d: default engine MoE nax/strict calls %llu/%llu, NO_P6C_DQ_NAX %llu/%llu; FAST vs STRICT "
+                "top-1 %u/%u, max|dlogit| %.4f\n", int(nax), (unsigned long long)ff.moe_nax_calls,
+                (unsigned long long)ff.moe_strict_calls, (unsigned long long)fs_.moe_nax_calls,
+                (unsigned long long)fs_.moe_strict_calls, agree, P, max_abs);
+}
+
+struct ResumeOutcome {
+    uint32_t cached = 0;
+    size_t   prompt_bits = 0, gen_bits = 0, token_mismatch = 0;
+    bool     from_ssd = false;
+};
+
+ResumeOutcome compare_runs(const DebugForwardResult& cold, const DebugForwardResult& warm, uint32_t V, uint32_t P1) {
+    ResumeOutcome o;
+    o.cached = warm.cached_tokens;
+    o.from_ssd = warm.from_ssd;
+    std::vector<float> tail;
+    if (cold.logits.size() >= size_t(P1) * V) tail.assign(cold.logits.begin() + size_t(P1) * V, cold.logits.end());
+    o.prompt_bits = bit_diff(tail, warm.logits);
+    o.gen_bits = bit_diff(cold.gen_logits, warm.gen_logits);
+    o.token_mismatch = cold.gen_tokens == warm.gen_tokens ? 0 : 1;
+    return o;
+}
+
+// P4a: resume on the 64-token grid (RAM) and SSD `.idt` round-trip == cold, 0-bit (NAX prompt passes included).
+void test_e2e_p4a(const fs::path& fx) {
+    uint32_t ok = 0, total = 0;
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, true), &e));
+        if (!e) return;
+        const Qwen4Config& c = e->config();
+        struct Case { uint32_t p1, suffix, seed; std::vector<uint32_t> eos; };
+        const Case cases[] = {{320, 70, 31, {100, 200}}, {192, 41, 32, {50}}, {256, 9, 33, {}}};
+        for (const Case& cs : cases) {
+            const auto p1 = make_ids(cs.p1, cs.seed, c.eos_id, cs.eos);
+            auto p2 = p1;
+            const auto sfx = make_ids(cs.suffix, cs.seed + 100, c.eos_id, {});
+            p2.insert(p2.end(), sfx.begin(), sfx.end());
+            DebugForwardOptions cap;
+            cap.use_prefix_cache = true;
+            DebugForwardResult r0, rc, rw;
+            CHECK_OK(e->debug_forward(p1, cap, &r0));
+            DebugForwardOptions cold;
+            cold.all_logits = true;
+            cold.greedy_tokens = 6;
+            CHECK_OK(e->debug_forward(p2, cold, &rc));
+            DebugForwardOptions warm = cold;
+            warm.use_prefix_cache = true;
+            CHECK_OK(e->debug_forward(p2, warm, &rw));
+            const ResumeOutcome o = compare_runs(rc, rw, c.vocab, cs.p1);
+            const bool same = o.cached == cs.p1 && o.prompt_bits == 0 && o.gen_bits == 0 && o.token_mismatch == 0 &&
+                              !rw.logits.empty();
+            CHECK(same);
+            ok += same ? 1u : 0u;
+            ++total;
+        }
+        std::printf("[P4a dq] RAM resume at P1 = 320 / 192 / 256: %u/%u 0-bit (NAX MoE calls %llu)\n", ok, total,
+                    (unsigned long long)e->debug_dynamoq_facts().moe_nax_calls);
+    }
+    // SSD `.idt`: engine A captures -> destroyed (drains async writes) -> engine B resumes from SSD.
+    const fs::path dir = fx / "ssd_cache";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const auto p1 = make_ids(320, 41, 273, {64, 255});
+    auto p2 = p1;
+    const auto sfx = make_ids(57, 42, 273, {});
+    p2.insert(p2.end(), sfx.begin(), sfx.end());
+    DebugForwardOptions cold;
+    cold.all_logits = true;
+    cold.greedy_tokens = 5;
+    DebugForwardResult rc;
+    {
+        std::unique_ptr<Qwen4Engine> a;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, true, dir.string()), &a));
+        if (!a) return;
+        DebugForwardOptions cap;
+        cap.use_prefix_cache = true;
+        DebugForwardResult r0;
+        CHECK_OK(a->debug_forward(p1, cap, &r0));
+        CHECK_OK(a->debug_forward(p2, cold, &rc));
+    }
+    size_t idt = 0;
+    for (const auto& ent : fs::recursive_directory_iterator(dir, ec)) {
+        if (ent.path().extension() == ".idt") ++idt;
+    }
+    CHECK(idt >= 1);
+    std::unique_ptr<Qwen4Engine> b;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, true, dir.string()), &b));
+    if (!b) return;
+    DebugForwardOptions warm = cold;
+    warm.use_prefix_cache = true;
+    DebugForwardResult rw;
+    CHECK_OK(b->debug_forward(p2, warm, &rw));
+    const ResumeOutcome o = compare_runs(rc, rw, b->config().vocab, 320);
+    std::printf("[P4a dq] SSD: %zu .idt, cached=%u from_ssd=%d prompt bits=%zu gen bits=%zu token mismatch=%zu\n", idt,
+                o.cached, int(o.from_ssd), o.prompt_bits, o.gen_bits, o.token_mismatch);
+    CHECK(o.cached == 320 && o.from_ssd);
+    CHECK(o.prompt_bits == 0 && o.gen_bits == 0 && o.token_mismatch == 0);
+}
+
+// P4b: build_fp salted ONLY for DynamoQ (every rollback / opt-in flag distinct); FP8 digests unchanged by the flags.
+void test_e2e_p4b(const fs::path& fx, bool have_fp8) {
+    // Pure fingerprint function.
+    BuildFpInputs b{};
+    b.format_version = 2; b.weight_tier = 2; b.pass_rows = 64; b.page_tokens = 64; b.layout = 1;
+    const Hash256 base_fp8 = compute_build_fp(b);
+    uint32_t inert = 0;
+    for (int i = 0; i < 5; ++i) {
+        BuildFpInputs x = b;
+        if (i == 0) x.dq_no_nax = true;
+        if (i == 1) x.dq_no_i2_nax = true;
+        if (i == 2) x.dq_no_fused_wht = true;
+        if (i == 3) x.dq_no_shared_rot = true;
+        if (i == 4) x.dq_a8_prefill = true;
+        const bool same = compute_build_fp(x) == base_fp8;
+        CHECK(same);
+        inert += same ? 1u : 0u;
+    }
+    BuildFpInputs d = b;
+    d.dynamoq = true;
+    std::vector<Hash256> fps = {base_fp8, compute_build_fp(d)};
+    for (int i = 0; i < 5; ++i) {
+        BuildFpInputs x = d;
+        if (i == 0) x.dq_no_nax = true;
+        if (i == 1) x.dq_no_i2_nax = true;
+        if (i == 2) x.dq_no_fused_wht = true;
+        if (i == 3) x.dq_no_shared_rot = true;
+        if (i == 4) x.dq_a8_prefill = true;
+        fps.push_back(compute_build_fp(x));
+    }
+    uint32_t distinct = 0;
+    for (size_t i = 0; i < fps.size(); ++i) {
+        bool u = true;
+        for (size_t j = 0; j < fps.size(); ++j) u = u && (i == j || fps[i] != fps[j]);
+        CHECK(u);
+        distinct += u ? 1u : 0u;
+    }
+    // Engines: DynamoQ default vs each env flag (distinct whenever the flag changes an effective path); FP8 bundle
+    // digest independent of every DynamoQ flag.
+    Hash256 dq_default{};
+    bool nax = false;
+    {
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+        if (!e) return;
+        dq_default = e->debug_build_fp();
+        nax = e->nax_available();
+    }
+    const char* flags[] = {"DYNAMO_NO_P6C_DQ_NAX", "DYNAMO_NO_P6C_DQ_SHARED_ROT", "DYNAMO_NO_P6C_DQ_FUSED_WHT",
+                           "DYNAMO_NO_P6C_DQ_I2_NAX", "DYNAMO_P6_A8_PREFILL"};
+    uint32_t eng_distinct = 0;
+    for (const char* fl : flags) {
+        ScopedEnv se(fl, "1");
+        std::unique_ptr<Qwen4Engine> e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+        if (!e) continue;
+        const bool diff = e->debug_build_fp() != dq_default;
+        // NO_SHARED_ROT / FUSED_WHT / A8 always salt; NO_NAX only when NAX exists; I2_NAX only with the metal4.1 kernel.
+        if (std::strcmp(fl, "DYNAMO_NO_P6C_DQ_SHARED_ROT") == 0 || std::strcmp(fl, "DYNAMO_NO_P6C_DQ_FUSED_WHT") == 0 ||
+            std::strcmp(fl, "DYNAMO_P6_A8_PREFILL") == 0 || (nax && std::strcmp(fl, "DYNAMO_NO_P6C_DQ_NAX") == 0)) {
+            CHECK(diff);
+        }
+        eng_distinct += diff ? 1u : 0u;
+    }
+    uint32_t fp8_same = 0;
+    if (have_fp8) {
+        std::unique_ptr<Qwen4Engine> f0;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny-fp8.dynamo", 64, false), &f0));
+        if (f0) {
+            CHECK(f0->debug_build_fp() != dq_default);
+            CHECK(f0->server_info().weight_tier != "dynamoq");
+            for (const char* fl : {"DYNAMO_NO_P6C_DQ_NAX", "DYNAMO_NO_P6C_DQ_SHARED_ROT", "DYNAMO_NO_P6C_DQ_FUSED_WHT",
+                                   "DYNAMO_NO_P6C_DQ_I2_NAX", "DYNAMO_P6_A8_PREFILL"}) {
+                ScopedEnv se(fl, "1");
+                std::unique_ptr<Qwen4Engine> f1;
+                CHECK_OK(open_engine(make_cfg(fx / "tiny-fp8.dynamo", 64, false), &f1));
+                const bool same = f1 && f1->debug_build_fp() == f0->debug_build_fp();
+                CHECK(same);
+                fp8_same += same ? 1u : 0u;
+            }
+        }
+    } else {
+        std::printf("  [P4b dq] FP8 tiny bundle unavailable (packer deps): FP8 engine checks skipped\n");
+    }
+    std::printf("[P4b dq] pure: dq flags inert without DynamoQ %u/5, DynamoQ digests distinct %u/%zu; engine flags "
+                "changing build_fp %u/5 (nax %d); FP8 unchanged under DynamoQ flags %u/5\n", inert, distinct, fps.size(),
+                eng_distinct, int(nax), fp8_same);
+}
+
+// P5a: unwired PLE never in a residency set, no unwired wrappers, <= 20 weight + <= 4 runtime residency shards.
+void test_e2e_p5a(const fs::path& fx) {
+    std::unique_ptr<Qwen4Engine> e;
+    CHECK_OK(open_engine(make_cfg(fx / "tiny-dq.dynamo", 64, false), &e));
+    if (!e) return;
+    const ResidencyAudit a = e->residency_audit();
+    CHECK(e->unwired_ple_bytes_in_residency_sets() == 0);
+    CHECK(a.unwired_bytes_in_residency_sets == 0);
+    CHECK(a.bundle_unwired_buffers == 0);
+    CHECK(a.unwired_slab_bytes > 0);
+    CHECK(a.weight_shards >= 1 && a.weight_shards <= kWeightShardCount);
+    static_assert(kWeightShardCount <= 20 && kRuntimeShardCount <= 4, "P5a shard budget");
+    std::printf("[P5a dq] unwired-in-sets %llu, unwired PLE in sets %llu, unwired wrappers %u, weight shards %u (<= %u), "
+                "runtime shards %u, wired %llu B, spans %u\n", (unsigned long long)a.unwired_bytes_in_residency_sets,
+                (unsigned long long)e->unwired_ple_bytes_in_residency_sets(), a.bundle_unwired_buffers, a.weight_shards,
+                kWeightShardCount, kRuntimeShardCount, (unsigned long long)a.wired_weight_bytes, a.weight_spans);
+}
+
+// Returns 77 when the fixture could not be produced for environmental reasons.
+int test_e2e(bool keep) {
+    const fs::path repo = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    TempDir tmp;
+    std::error_code ec;
+    tmp.path = fs::temp_directory_path(ec) / ("qwen4_dynamoq_e2e_" + std::to_string(::getpid()));
+    if (keep) std::printf("  [dq fixture] --keep-fixture: %s is kept\n", tmp.path.string().c_str());
+    const int rc = generate_dq_fixture(repo, tmp.path);
+    if (rc != 0) {
+        if (keep) tmp.path.clear();
+        if (rc == 1) CHECK(false);
+        return rc;
+    }
+    const bool have_fp8 = read_text(tmp.path / "fixture.json").find("\"fp8\": true") != std::string::npos;
+    test_e2e_facts(tmp.path);
+    test_e2e_p1a(tmp.path);
+    test_e2e_p2b(tmp.path);
+    test_e2e_nax(tmp.path);
+    test_e2e_p4a(tmp.path);
+    test_e2e_p4b(tmp.path, have_fp8);
+    test_e2e_p5a(tmp.path);
+    if (keep) tmp.path.clear();
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool bench = true, e2e = true, kernels = true, keep = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
+        else if (std::strcmp(argv[i], "--no-e2e") == 0) e2e = false;
+        else if (std::strcmp(argv[i], "--e2e-only") == 0) kernels = bench = false;
+        else if (std::strcmp(argv[i], "--keep-fixture") == 0) keep = true;
+        else if (std::strcmp(argv[i], "--gpu") != 0) std::fprintf(stderr, "test_qwen4_dynamoq: ignoring %s\n", argv[i]);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    int e2e_rc = 0;
+    {
+        Gpu g;
+        if (!gpu_init(&g)) {
+            std::printf("test_qwen4_dynamoq: no Metal 4 device / qwen4 metallib -> SKIP\n");
+            return 77;
+        }
+        if (kernels) {
+            test_dq_moe(g, 256, 256, 12);
+            test_dq_moe(g, 128, 256, 12);
+            test_dq_moe_nax(g);
+            test_dq_head_q4(g);
+        }
+        if (bench) bench_dq_moe(g);
+    }
+    if (e2e) e2e_rc = test_e2e(keep);
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("test_qwen4_dynamoq: %d checks, %d failures (%.1f s)%s\n", g_checks, g_fail, sec,
+                e2e_rc == 77 ? " [e2e skipped: fixture prerequisites missing]" : "");
+    if (g_fail != 0) return 1;
+    return (!kernels && e2e_rc == 77) ? 77 : 0;
+}
