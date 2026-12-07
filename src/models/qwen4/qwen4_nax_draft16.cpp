@@ -42,7 +42,7 @@ std::string lower_str(std::string s) {
     return s;
 }
 
-constexpr const char* kNd16KernelNames[11] = {
+constexpr const char* kNd16KernelNames[12] = {
     "qw4_nd16_group_rms",
     "qw4_nd16_rmsnorm",
     "qw4_nd16_qk_rope_kv",
@@ -54,6 +54,7 @@ constexpr const char* kNd16KernelNames[11] = {
     "qw4_nd16_wht128_rows",
     "qw4_nd16_gemm_nax_i4_sg32",
     "qw4_nd16_gemm_nax_i4_sg128",
+    "qw4_nd16_copy_strided",
 };
 
 Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
@@ -187,10 +188,10 @@ uint32_t Qwen4NaxDraft16::slot_valid_pos_lo(uint32_t slot) const noexcept {
     return (slot < slots_.size()) ? slots_[slot].valid_pos_lo : 0u;
 }
 
-void Qwen4NaxDraft16::reset_slot(uint32_t slot) noexcept {
+void Qwen4NaxDraft16::reset_slot(uint32_t slot, uint32_t pos) noexcept {
     if (slot < slots_.size()) {
-        slots_[slot].kv_len = 0u;
-        slots_[slot].valid_pos_lo = 0u;
+        slots_[slot].kv_len = pos;
+        slots_[slot].valid_pos_lo = pos;
     }
 }
 
@@ -471,6 +472,17 @@ Status Qwen4NaxDraft16::create_synthetic_for_bench(MetalDevice& dev, const NaxDr
 
     ND16_TRY(self->init_pipelines_and_scratch(dev, 1u, shard, wire_weights));
     *out = std::move(self);
+    return Status::Ok();
+}
+
+Status Qwen4NaxDraft16::encode_tap_copy(MetalCommandStream& s, const BufferView& src, uint32_t src_stride,
+                                        const BufferView& dst, uint32_t dst_stride, uint32_t rows,
+                                        uint32_t cols) const {
+    if (rows == 0u || cols == 0u) return Status::Ok();
+    Qw4Nd16CopyParams p{rows, cols, src_stride ? src_stride : cols, dst_stride ? dst_stride : cols};
+    const std::array<BufferView, 2> bufs = {src, dst};
+    s.dispatch_threadgroups(pipes_[PipeCopyStrided], div_up(cols, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 2u, &p,
+                            sizeof(p), 0u);
     return Status::Ok();
 }
 

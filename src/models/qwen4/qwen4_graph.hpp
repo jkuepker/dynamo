@@ -143,6 +143,9 @@ struct BuildFpInputs {
     bool        dq_no_fused_wht  = false; // "P6QW": DYNAMO_NO_P6C_DQ_FUSED_WHT
     bool        dq_no_shared_rot = false; // "P6QR": DYNAMO_NO_P6C_DQ_SHARED_ROT
     bool        dq_a8_prefill    = false; // "P6A8": DYNAMO_P6_A8_PREFILL on a DynamoQ bundle
+    // ---- P6 Phase D NAX-Draft-16 (salted ONLY when active: M5 / B / C fingerprints are unchanged) ----
+    bool        p6_nd16          = false; // "P6N6": SpecMode::NaxDraft16 active
+    bool        p6_no_tree16     = false; // "P6NT": DYNAMO_NO_P6D_TREE16=1
 };
 Hash256 compute_build_fp(const BuildFpInputs& in);
 
@@ -208,6 +211,7 @@ public:
     Status submit(GenerationRequest req, TokenCallback on_event) override;
     Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                 PromptLogprobsResult* out) override;
+    Status dump_taps(const std::vector<int32_t>& prompt_tokens, uint32_t top_k, const std::string& out_dir) override;
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override;
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;

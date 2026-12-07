@@ -433,3 +433,22 @@ kernel void qw4_nd16_wht128_rows(
     *reinterpret_cast<device ushort4*>(out + ulong(r) * ulong(p.out_stride) + k0 + 4u * lane) =
         ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_nd16_copy_strided: copies BF16 [rows, cols] into strided destination rows (used for X_39 pre-mixer taps).
+// Grid (ceil(cols / 256), rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_nd16_copy_strided(
+    device const ushort*      src [[buffer(0)]],
+    device ushort*            dst [[buffer(1)]],
+    constant Qw4Nd16CopyParams& p [[buffer(2)]],
+    uint2                     tg  [[threadgroup_position_in_grid]],
+    uint                      tid [[thread_index_in_threadgroup]])
+{
+    const uint c = tg.x * 256u + tid;
+    const uint r = tg.y;
+    if (c >= p.cols || r >= p.rows) {
+        return;
+    }
+    dst[ulong(r) * p.dst_stride + c] = src[ulong(r) * p.src_stride + c];
+}

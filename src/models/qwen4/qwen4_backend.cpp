@@ -59,7 +59,8 @@ public:
                                      (1u << static_cast<uint32_t>(SpecMode::Mtp)) |
                                      (1u << static_cast<uint32_t>(SpecMode::DFlash2)) |
                                      (1u << static_cast<uint32_t>(SpecMode::SuffixDFlash2)) |
-                                     (1u << static_cast<uint32_t>(SpecMode::SuffixMtp));
+                                     (1u << static_cast<uint32_t>(SpecMode::SuffixMtp)) |
+                                     (1u << static_cast<uint32_t>(SpecMode::NaxDraft16));
         d.default_kv_dtype         = KVDtype::BF16;
         // WHT dtypes require head_dim == 128 (Qwen4 head_dim is 256).
         d.supported_kv_mask        = (1u << static_cast<uint32_t>(KVDtype::BF16)) |

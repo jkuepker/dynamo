@@ -45,7 +45,7 @@ Status alloc_zeroed(MetalDevice& dev, uint64_t bytes, MetalBuffer* out) {
 // Qwen4SlotState
 // =============================================================================================================
 Status Qwen4SlotState::create(MetalDevice& dev, const Qwen4Config& c, uint32_t max_model_len,
-                              std::unique_ptr<Qwen4SlotState>* out, bool with_mtp) {
+                              std::unique_ptr<Qwen4SlotState>* out, bool with_mtp, uint32_t gdn_tape_rows) {
     auto s = std::make_unique<Qwen4SlotState>();
     s->with_mtp = with_mtp;
     for (uint32_t i = 0; i < 2; ++i) {
@@ -56,7 +56,8 @@ Status Qwen4SlotState::create(MetalDevice& dev, const Qwen4Config& c, uint32_t m
         st = alloc_zeroed(dev, ple_ring_bytes(c), &s->ple_ring[i]);
         if (!st.ok()) return st;
     }
-    Status st = alloc_zeroed(dev, uint64_t(kGdnTapeRows) * c.num_gdn() * gdn_tape_row_bytes(c.lin_k_heads, c.lin_v_heads),
+    const uint32_t tape_rows = std::max(gdn_tape_rows, kGdnTapeRows);
+    Status st = alloc_zeroed(dev, uint64_t(tape_rows) * c.num_gdn() * gdn_tape_row_bytes(c.lin_k_heads, c.lin_v_heads),
                              &s->gdn_tape);
     if (!st.ok()) return st;
     st = alloc_zeroed(dev, qsa_tail_bytes(c, with_mtp), &s->qsa_tail);

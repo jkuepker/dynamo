@@ -784,6 +784,9 @@ struct BenchCli {
     std::string golden_path;
     std::string prompt_ids_csv;
     uint32_t top_k = 20;
+    bool top_k_explicit = false;
+    std::string out_dir;
+    uint32_t tap_prompt_len = 256;
     std::string json_out;
     // `--arm-{a,b}-spec <mode>` named SpecMode (applied to engine_cfg.spec.mode; A/B toggles spec on/off only).
     bool arm_mode_set = false;
@@ -796,10 +799,11 @@ struct BenchCli {
 
 void print_usage() {
     std::cout << "Usage: dynamo-bench --model <path.dynamo|path.fitq> [options]\n"
-              << "  --mode info|speed|golden-dump|ssd-bench|g0|nax-probe   (default: speed)\n"
+              << "  --mode info|speed|golden-dump|ssd-bench|g0|nax-probe|tap-dump   (default: speed)\n"
               << "      info       header/geometry of a .dynamo or .fitq bundle (no Metal); FITQ shows residency plan\n"
               << "      nax-probe  silicon NAX one-hot oracle for every dyn_nax_probe* kernel (no --model needed;\n"
               << "                 metallib: --metallib | --metallib-dir | $DYNAMO_METALLIB_PATH | $DYNAMO_METALLIB_DIR)\n"
+              << "      tap-dump   dump target hidden taps + top-K logits for drafter distillation (--out <dir>)\n"
               << "  --tokenizer-dir <dir>  --metallib <path>  --metallib-dir <dir>  --ssd-cache-dir <dir>\n"
               << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
               << "  --spec off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16\n"
@@ -810,7 +814,7 @@ void print_usage() {
               << "  --sizes 128,1024,4096,16384  --concurrency 1,4,16  --gen 128  --reps 3  --temp 0.0  --seed 42\n"
               << "  --abba --cycles 6 --abba-prompt 512 --arm-a-spec 0|1|<spec-mode> --arm-b-spec 0|1|<spec-mode>\n"
               << "  --arm-a-screen 0|1 --arm-b-screen 0|1 --arm-a-cut <f> --arm-b-cut <f>\n"
-              << "  --golden <top20.safetensors> --prompt-ids 1,2,3 --top-k 20\n"
+              << "  --golden <top20.safetensors> --prompt-ids 1,2,3 --top-k 20 --out <dir> --prompt-len 256\n"
               << "  --int8-qk  --no-macro-fused  --strict-rows-exact  --json-out <file.json>\n";
 }
 
@@ -1009,6 +1013,11 @@ BenchCli parse_cli(int argc, char** argv) {
             c.prompt_ids_csv = need(i, "--prompt-ids");
         } else if (a == "--top-k") {
             c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
+            c.top_k_explicit = true;
+        } else if (a == "--out") {
+            c.out_dir = need(i, "--out");
+        } else if (a == "--prompt-len") {
+            c.tap_prompt_len = static_cast<uint32_t>(std::stoul(need(i, "--prompt-len")));
         } else if (a == "--json-out") {
             c.json_out = need(i, "--json-out");
         } else {
@@ -1721,6 +1730,36 @@ int run_g0_smoke(dynamo::Engine& engine) {
     return 0;
 }
 
+int run_tap_dump(dynamo::Engine& engine, const BenchCli& cli) {
+    if (cli.out_dir.empty()) {
+        std::cerr << "--mode tap-dump requires --out <dir>\n";
+        return 2;
+    }
+    std::vector<int32_t> prompt;
+    if (!cli.prompt_ids_csv.empty()) {
+        prompt = parse_i32_list(cli.prompt_ids_csv);
+    } else {
+        if (cli.tap_prompt_len == 0) {
+            std::cerr << "--prompt-len must be > 0\n";
+            return 2;
+        }
+        prompt = make_synthetic_prompt(cli.tap_prompt_len, cli.seed);
+    }
+    const uint32_t top_k = cli.top_k_explicit ? cli.top_k : 64u;
+    const auto t0 = Clock::now();
+    const dynamo::Status st = engine.dump_taps(prompt, top_k, cli.out_dir);
+    if (!st.ok()) {
+        std::cerr << "tap-dump failed: " << st.message << "\n";
+        return 5;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    std::cout << "TAP DUMP PASS tokens=" << prompt.size()
+              << " top_k=" << top_k
+              << " elapsed_ms=" << std::fixed << std::setprecision(2) << ms
+              << " out=" << cli.out_dir << "\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1767,6 +1806,8 @@ int main(int argc, char** argv) {
             rc = run_ssd_bench(engine, cli);
         } else if (cli.mode == "g0") {
             rc = run_g0_smoke(*engine);
+        } else if (cli.mode == "tap-dump") {
+            rc = run_tap_dump(*engine, cli);
         } else {
             std::cerr << "Unknown --mode: " << cli.mode << "\n";
             rc = 2;

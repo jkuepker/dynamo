@@ -1,12 +1,15 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
 **Last Updated:** 2026-12-07
-**Branch:** `main` (Phase C COMPLETE & tagged `qwen4-v0.6.0`; Phase B `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
+**Branch:** `main` (Phase D Stages D-1 & D-2 COMPLETE & verified; Phase C `qwen4-v0.6.0` COMPLETE; Phase B `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Phase C (`qwen4-v0.6.0`, `DynamoQ` custom NAX `WHT-128` LDLQ/GPTQ `INT4/INT8` + `Fitq_Int8Row` PLE): COMPLETE & VERIFIED; starting Phase D (`NAX-Draft-16` custom `BM=16` hardware-aligned drafter).**
-`qwen4-35b-a3b-dynamoq.dynamo` (`24.456 GiB` wired = 40L `gate/up` LDLQ `WHT-INT4-g128` + 40L `down_proj` & non-routed `WHT-INT8-g128` + BF16 MTP + `19.372 GiB` unwired `Fitq_Int8Row` PLE, `-32.3%` wired RAM vs `36.119 GiB` FP8) achieves **`96.0%` `GSM8K-25` (`bare 0.880`) at `109.4 tok/s`** (`suffix+dflash2`, `25.0 s wall`) and **`92.9 tok/s`** (`mtp`, `28.0 s wall`), up to **`96.9` (`1K` df2) / `90.0 tok/s` (`16K` mtp)** sustained decode (`152.8–244.9` peak), **`2,904.2 tok/s`** `4K` prefill on `dynamo-bench --prefault-unwired` (`1.042×` FP8 on same host), `19/19 ctest`, `210` pytest, `3/3` G1 determinism, `0`-bit `10/10` 5-mode G3 `T=0` parity, and `short KL21 = 0.108683` PASS.
+**Phase D (`NAX-Draft-16`, custom `BM=16` hardware-aligned dense 4-layer speculative drafter + `R <= 16` tree verify): Stages D-1 & D-2 COMPLETE & VERIFIED; continuing with Stage D-3 (branched tree verify, `T > 0` Mode B RRS, Suffix+NAX-Draft-16 cascade) and Stage D-4 (`tap-dump` -> QAT trainer -> `.dynamo` round-trip).**
+- **Stage D-1 (`850d490`, `fleetq #16707`):** Implemented `NAX-Draft-16` Metal 4.0 kernels (`BM=16` `qw4_nd16_gemm_nax_i4`, barrier-free `execution_simdgroup` `_sg32`/`_sg128`, IEEE-strict ops + WHT128), `qwen4_tree_verify`, tree16 GDN/PLE/Ring kernels (`Qwen4Kernels::init_tree16`), `Qwen4NaxDraft16` bundle loader/forward (35B-geom proposal `gpu = 0.922/0.945 ms` at `V_s=32768` [`138.4 MiB`, `157.3 GB/s`], `1.053/1.070 ms` at `V_s=65536` [`171.5 MiB`, `170.8 GB/s`]), Python QAT/trainer/packer (`tools/train/nax_draft16/`), `20/20 ctest`, and `216` pytest.
+- **Stage D-2 (`fleetq #16711`):** Wired `SpecMode::NaxDraft16`, `R <= 16` verify/commit-by-replay, `X_39` pre-mixer tap capture, `DYNAMO_NO_P6D_TREE16=1` (`R = 8`) rollback, `Engine::dump_taps`, and `dynamo-bench --mode tap-dump`. Verified Release `-DDYNAMO_WERROR=ON` (`0` warnings), `check_kernel_prefixes.sh` (`218` decls OK), **`20/20 ctest`** (incl. full `Qwen4Engine` `SpecMode::Off == SpecMode::NaxDraft16` `0`-bit `T=0` parity, rollback parity, and `dump_taps` E2E), **`216` pytest** (`3` skipped), and live 35B DynamoQ `--mode tap-dump` (`64` tokens, `top_k=64`, `167.90 ms`, all taps & top-64 logits finite and monotonically sorted).
+
+Prior milestone: Phase C (`qwen4-v0.6.0`, `qwen4-35b-a3b-dynamoq.dynamo`) `24.456 GiB` wired + `19.372 GiB` unwired `Fitq_Int8Row` PLE (`-32.3%` wired RAM vs `36.119 GiB` FP8) delivers `96.0%` `GSM8K-25` at `109.4 tok/s` (`suffix+dflash2`, `25.0 s`), `2,904.2 tok/s` `4K` prefill, and `short KL21 = 0.108683`.
 
 ## Completed & Key Decisions
 
@@ -126,7 +129,8 @@
 
 ## Next Steps
 
-1. Execute **Phase D (`NAX-Draft-16`, dense 4-layer `BM=16` hardware-aligned speculative drafter)** per `docs/plans/2026-12-06-dynamo-quant-fitq-dflash-spec.md` §4 (`>= 1.10× suffix+dflash2` decode at 1K/4K/32K with 0-bit `T=0` parity).
+1. **Phase D Stage D-3 (`NAX-Draft-16` Branched Tree Verify, `T > 0` Mode B RRS, Suffix+NAX-Draft-16 Cascade):** Wire branched `R <= 16` attention/QSA/GDN/PLE tree verify (`TreePlan`, `max_branches <= 3`), shortlist-to-vocab sparse `DraftQ` export + `tree_verify_mode_b_rrs` at `T > 0`, Tier-0 Suffix + `NAX-Draft-16` cascade prioritization, and 35B synthetic parity/latency probes.
+2. **Phase D Stage D-4 (`tap-dump` -> PyTorch QAT Trainer -> `.dynamo` End-to-End Pipeline & Real Calibration/Distill Sweep):** Wire end-to-end training dataloader from `dynamo-bench --mode tap-dump` into `tools/train/nax_draft16/train.py` -> `pack_nd16.py` -> `Qwen4Engine`, verify 0-bit parity and acceptance on real taps, and run distributed/long distillation when ready.
 
 ## Reverted Losers (Do Not Retry)
 

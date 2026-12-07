@@ -16,6 +16,8 @@
 #include "dynamo/format.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
+#include "format/fitq_container.hpp"
+#include "format/hash.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -914,14 +917,11 @@ void write_tiny_v2_nd16(const std::string& path, const std::vector<BundleTensorS
     std::fclose(f);
 }
 
-void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
-    std::filesystem::create_directories(work_dir);
-    const std::string bundle_path = (work_dir / "tiny_nd16.dynamo").string();
-
-    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
-    constexpr uint32_t fin = 4u * H; // 2 taps + 2 pre_mixer streams
-    const std::string sha = "14f1a743b1ba0000111122223333444455556666777788889999aaaabbbbcccc";
-
+void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t layers, uint32_t H, uint32_t nq,
+                                      uint32_t nkv, uint32_t hd, uint32_t inter, uint32_t Vs, uint32_t pre_streams,
+                                      const std::vector<uint32_t>& tap_layers, uint32_t lut_base,
+                                      const std::string& target_sha) {
+    const uint32_t fin = (static_cast<uint32_t>(tap_layers.size()) + pre_streams) * H;
     std::mt19937 rng(777u);
     std::vector<BundleTensorSpec> items;
 
@@ -969,9 +969,9 @@ void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
         push_bf(p + "self_attn.k_norm.weight", hd, 1.0f);
         push_bf(p + "post_attention_layernorm.weight", H, 1.0f);
         const uint64_t gu_s = 1100 + l * 10 + 5;
-        push_q4(p + "mlp.gate_proj.weight", I, H, gu_s);
-        push_q4(p + "mlp.up_proj.weight", I, H, gu_s);
-        push_q4(p + "mlp.down_proj.weight", H, I, 1100 + l * 10 + 7);
+        push_q4(p + "mlp.gate_proj.weight", inter, H, gu_s);
+        push_q4(p + "mlp.up_proj.weight", inter, H, gu_s);
+        push_q4(p + "mlp.down_proj.weight", H, inter, 1100 + l * 10 + 7);
     }
     push_bf("norm.weight", H, 1.0f);
     push_q4("shortlist_head.weight", Vs, H, 1999);
@@ -980,19 +980,43 @@ void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
         t.name = "shortlist_lut"; t.dtype = DType::U32; t.qkind = QuantKind::None; t.shape = {Vs};
         t.data.resize(Vs * sizeof(uint32_t));
         auto* p = reinterpret_cast<uint32_t*>(t.data.data());
-        for (uint32_t i = 0; i < Vs; ++i) p[i] = 1000u + i;
+        for (uint32_t i = 0; i < Vs; ++i) p[i] = lut_base + i;
         items.push_back(std::move(t));
     }
+
+    std::string taps_json = "[";
+    for (size_t i = 0; i < tap_layers.size(); ++i) {
+        if (i) taps_json += ",";
+        taps_json += std::to_string(tap_layers[i]);
+    }
+    taps_json += "]";
 
     const std::string json =
         "{\"schema\":\"dynamo.bundle/v2\",\"family\":\"qwen4\",\"family_config_version\":1,"
         "\"tokenizer\":{\"kind\":\"qwen4_hf_tokenizer_json\"},"
-        "\"drafter\":{\"kind\":\"nax-draft-16\",\"target_config_sha256\":\"" +
-        sha +
-        "\",\"taps\":[19,23],\"pre_mixer\":true,\"pre_mixer_streams\":2,\"target_hidden\":128,"
-        "\"layers\":2,\"hidden\":128,\"heads\":1,\"kv_heads\":1,\"head_dim\":128,\"inter\":256,"
-        "\"block\":16,\"shortlist\":256,\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6}}";
+        "\"drafter\":{\"kind\":\"nax-draft-16\",\"target_config_sha256\":\"" + target_sha +
+        "\",\"taps\":" + taps_json +
+        ",\"pre_mixer\":true,\"pre_mixer_streams\":" + std::to_string(pre_streams) +
+        ",\"target_hidden\":" + std::to_string(H) +
+        ",\"layers\":" + std::to_string(layers) +
+        ",\"hidden\":" + std::to_string(H) +
+        ",\"heads\":" + std::to_string(nq) +
+        ",\"kv_heads\":" + std::to_string(nkv) +
+        ",\"head_dim\":" + std::to_string(hd) +
+        ",\"inter\":" + std::to_string(inter) +
+        ",\"block\":16,\"shortlist\":" + std::to_string(Vs) +
+        ",\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6}}";
     write_tiny_v2_nd16(bundle_path, items, json);
+}
+
+void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    const std::string bundle_path = (work_dir / "tiny_nd16.dynamo").string();
+
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    constexpr uint32_t fin = 4u * H; // 2 taps + 2 pre_mixer streams
+    const std::string sha = "14f1a743b1ba0000111122223333444455556666777788889999aaaabbbbcccc";
+    write_synthetic_tiny_nd16_bundle(bundle_path, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha);
 
     // Pairing rejection test
     {
@@ -1018,6 +1042,7 @@ void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
 
     MetalBuffer taps_buf;
     CHECK_OK(g.dev->alloc_shared(4u * fin * 2u, 128, &taps_buf));
+    std::mt19937 rng(777u);
     std::normal_distribution<float> dist(0.0f, 0.2f);
     for (uint32_t i = 0; i < 4u * fin; ++i) {
         static_cast<uint16_t*>(taps_buf.host_ptr)[i] = f32_to_bf16_u16(dist(rng));
@@ -1045,6 +1070,188 @@ void test_nd16_tiny_bundle_e2e(Gpu& g, const std::filesystem::path& work_dir) {
                 plan.R, unsigned(plan.is_tree));
 
     std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Stage D-2 E2E: full Qwen4Engine SpecMode::NaxDraft16 (R<=16 & DYNAMO_NO_P6D_TREE16=1) 0-bit parity + dump_taps
+// ---------------------------------------------------------------------------------------------------------
+std::filesystem::path find_repo_root() {
+    auto probe = [](std::filesystem::path p) -> std::filesystem::path {
+        for (int up = 0; up < 6; ++up) {
+            if (std::filesystem::exists(p / "tools" / "eval" / "qwen4_tiny.py")) return p;
+            if (!p.has_parent_path() || p.parent_path() == p) break;
+            p = p.parent_path();
+        }
+        return {};
+    };
+    if (auto r = probe(std::filesystem::current_path()); !r.empty()) return r;
+    if (const char* md = std::getenv("DYNAMO_METALLIB_DIR")) {
+        if (auto r = probe(std::filesystem::path(md)); !r.empty()) return r;
+    }
+    return std::filesystem::current_path();
+}
+
+void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root,
+                                          const std::filesystem::path& work_dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+    const std::filesystem::path ck_dir = work_dir / "ckpt";
+    const std::filesystem::path tgt_dir = work_dir / "target";
+    const std::filesystem::path tap_dir = work_dir / "taps";
+    std::filesystem::create_directories(tgt_dir);
+
+    const std::string py_script = (work_dir / "mk_tiny.py").string();
+    {
+        std::ofstream py(py_script);
+        py << "import shutil, sys\n"
+           << "from pathlib import Path\n"
+           << "sys.path.insert(0, " << "'" << repo_root.string() << "'" << ")\n"
+           << "from tools.eval import qwen4_tiny as qt\n"
+           << "from tools.packers.qwen4 import pack_qwen4 as pk\n"
+           << "cfg = qt.make_tiny_config(vocab_size=640, eos_token_id=273, qsa_budget=8, qsa_ratio=4, mtp=True)\n"
+           << "tc = cfg['text_config']\n"
+           << "tc.update({'head_dim':256,'indexer_head_dim':128,'linear_key_head_dim':128,'linear_value_head_dim':128,'partial_rotary_factor':0.25})\n"
+           << "tc['rope_parameters'].update({'mrope_section':[11,11,10],'partial_rotary_factor':0.25})\n"
+           << "qt.write_checkpoint(Path('" << ck_dir.string() << "'), cfg, qt.make_tiny_tensors(cfg, seed=11))\n"
+           << "shutil.copy2(Path('" << ck_dir.string() << "') / 'config.json', Path('" << tgt_dir.string() << "') / 'config.json')\n"
+           << "pk.pack(Path('" << ck_dir.string() << "'), Path('" << tgt_dir.string() << "') / 'target.dynamo', include_mtp=True, metadata_overrides={'im_end_id':275,'served_model_name':'qwen4-tiny','git_sha':'d2test'})\n";
+    }
+    const std::string cmd = "uv run --with numpy --with safetensors python '" + py_script + "' > '" +
+                            (work_dir / "mk_tiny.log").string() + "' 2>&1";
+    const int gen_rc = std::system(cmd.c_str());
+    CHECK(gen_rc == 0);
+    if (gen_rc != 0) {
+        std::ifstream log(work_dir / "mk_tiny.log");
+        std::string txt((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+        std::fprintf(stderr, "mk_tiny failed (%d):\n%s\n", gen_rc, txt.c_str());
+        std::filesystem::remove_all(work_dir, ec);
+        return;
+    }
+
+    // Compute exact config.json SHA-256 and pair tiny NAX-Draft-16 drafter bundle (taps [0,2], 4 pre_mixer streams)
+    std::string cfg_bytes;
+    {
+        std::ifstream cf(tgt_dir / "config.json", std::ios::binary);
+        cfg_bytes.assign((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    }
+    CHECK(!cfg_bytes.empty());
+    const std::string sha = format::sha256_hex(cfg_bytes.data(), cfg_bytes.size());
+    const std::string nd16_path = (work_dir / "nd16_paired.dynamo").string();
+    write_synthetic_tiny_nd16_bundle(nd16_path, /*layers=*/2, /*H=*/128, /*nq=*/1, /*nkv=*/1, /*hd=*/128,
+                                     /*inter=*/256, /*Vs=*/256, /*pre_streams=*/4, {0u, 2u}, /*lut_base=*/0u, sha);
+
+    auto make_cfg = [&](SpecMode sm, const std::string& draft_path) {
+        EngineConfig c;
+        c.model_path = (tgt_dir / "target.dynamo").string();
+        c.draft_model_path = draft_path;
+        c.spec.mode = sm;
+        c.max_model_len = 512;
+        c.max_num_seqs = 1;
+        c.prefill_chunk = 64;
+        c.enable_prefix_cache = false;
+        c.wire_weights_on_start = true;
+        if (const char* md = std::getenv("DYNAMO_METALLIB_DIR")) c.metallib_dir = md;
+        else c.metallib_dir = (repo_root / "build" / "metallib").string();
+        return c;
+    };
+
+    std::vector<int32_t> prompt(32);
+    for (uint32_t i = 0; i < 32; ++i) prompt[i] = static_cast<int32_t>((i * 37u + 13u) % 256u);
+
+    // 1. Baseline SpecMode::Off + standalone dump_taps
+    auto open_qwen4 = [](const EngineConfig& cfg, std::unique_ptr<Qwen4Engine>* out) -> Status {
+        BundleInfo info;
+        Status st = peek_bundle_info(cfg.model_path, &info);
+        if (!st.ok()) return st;
+        return Qwen4Engine::create(cfg, info, out);
+    };
+
+    DebugForwardResult r_off{};
+    {
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_qwen4(make_cfg(SpecMode::Off, ""), &eng));
+        DebugForwardOptions o;
+        o.greedy_tokens = 24;
+        o.spec = false;
+        CHECK_OK(eng->debug_forward(prompt, o, &r_off));
+        CHECK(r_off.gen_tokens.size() == 25u);
+
+        CHECK_OK(eng->dump_taps(prompt, 32u, tap_dir.string()));
+        CHECK(std::filesystem::exists(tap_dir / "manifest.json"));
+        CHECK(std::filesystem::file_size(tap_dir / "prompt_ids.i32") == 32u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "top32_ids.i32") == 32u * 32u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "top32_logits.f32") == 32u * 32u * 4u);
+        CHECK(std::filesystem::file_size(tap_dir / "f_t.bf16") == 32u * (3u + 4u) * 128u * 2u);
+
+        std::ifstream f_ids(tap_dir / "top32_ids.i32", std::ios::binary);
+        std::ifstream f_lg(tap_dir / "top32_logits.f32", std::ios::binary);
+        std::ifstream f_ft(tap_dir / "f_t.bf16", std::ios::binary);
+        std::vector<int32_t> tids(32u * 32u);
+        std::vector<float> tlgs(32u * 32u);
+        std::vector<uint16_t> taps(32u * 7u * 128u);
+        f_ids.read(reinterpret_cast<char*>(tids.data()), std::streamsize(tids.size() * 4u));
+        f_lg.read(reinterpret_cast<char*>(tlgs.data()), std::streamsize(tlgs.size() * 4u));
+        f_ft.read(reinterpret_cast<char*>(taps.data()), std::streamsize(taps.size() * 2u));
+        bool ids_ok = true, lg_ok = true, ft_finite = true, ft_nonzero = false;
+        for (uint32_t r = 0; r < 32u; ++r) {
+            for (uint32_t k = 0; k < 32u; ++k) {
+                const int32_t id = tids[size_t(r) * 32u + k];
+                const float lg = tlgs[size_t(r) * 32u + k];
+                ids_ok = ids_ok && (id >= 0 && id < 640);
+                lg_ok = lg_ok && std::isfinite(lg);
+                if (k > 0) lg_ok = lg_ok && (tlgs[size_t(r) * 32u + k - 1u] >= lg);
+            }
+        }
+        for (uint16_t b : taps) {
+            const float v = bf16_u16_to_f32(b);
+            ft_finite = ft_finite && std::isfinite(v);
+            if (v != 0.0f) ft_nonzero = true;
+        }
+        CHECK(ids_ok && lg_ok && ft_finite && ft_nonzero);
+    }
+
+    // 2. SpecMode::NaxDraft16 (R = 16 verify)
+    {
+        ::unsetenv("DYNAMO_NO_P6D_TREE16");
+        std::unique_ptr<Qwen4Engine> eng;
+        CHECK_OK(open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng));
+        CHECK(eng->effective_spec_mode() == SpecMode::NaxDraft16);
+        CHECK(eng->server_info().draft_tier == "nax-draft16");
+        DebugForwardOptions o;
+        o.greedy_tokens = 24;
+        o.spec = true;
+        DebugForwardResult r_nd16{};
+        CHECK_OK(eng->debug_forward(prompt, o, &r_nd16));
+        CHECK(r_nd16.gen_tokens == r_off.gen_tokens);
+        const auto pc = eng->debug_p6_counters();
+        CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
+        std::printf("[e2e-d2] SpecMode::NaxDraft16 (R=16): steps=%llu drafted=%llu accepted=%llu parity=0-bit PASS\n",
+                    (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted,
+                    (unsigned long long)pc.dflash2_accepted);
+    }
+
+    // 3. SpecMode::NaxDraft16 rollback with DYNAMO_NO_P6D_TREE16=1 (R = 8 verify)
+    {
+        ::setenv("DYNAMO_NO_P6D_TREE16", "1", 1);
+        std::unique_ptr<Qwen4Engine> eng;
+        Status cs = open_qwen4(make_cfg(SpecMode::NaxDraft16, nd16_path), &eng);
+        ::unsetenv("DYNAMO_NO_P6D_TREE16");
+        CHECK_OK(cs);
+        if (eng) {
+            DebugForwardOptions o;
+            o.greedy_tokens = 24;
+            o.spec = true;
+            DebugForwardResult r_rb{};
+            CHECK_OK(eng->debug_forward(prompt, o, &r_rb));
+            CHECK(r_rb.gen_tokens == r_off.gen_tokens);
+            const auto pc = eng->debug_p6_counters();
+            CHECK(pc.dflash2_steps > 0 && pc.dflash2_drafted > 0);
+            std::printf("[e2e-d2] DYNAMO_NO_P6D_TREE16=1 (R=8 rollback): steps=%llu drafted=%llu parity=0-bit PASS\n",
+                        (unsigned long long)pc.dflash2_steps, (unsigned long long)pc.dflash2_drafted);
+        }
+    }
+
     std::filesystem::remove_all(work_dir, ec);
 }
 
@@ -1103,15 +1310,9 @@ int main(int argc, char** argv) {
     test_g0_nd16_kernels(g);
     test_p2c_tree_gpu_parity(g);
 
-    // Derive repo work folder from DYNAMO_METALLIB_DIR or cwd cleanly
-    std::filesystem::path repo_root = std::filesystem::current_path();
-    if (const char* md = std::getenv("DYNAMO_METALLIB_DIR")) {
-        std::filesystem::path p(md);
-        if (p.has_parent_path() && p.parent_path().has_parent_path()) {
-            repo_root = p.parent_path().parent_path();
-        }
-    }
+    const std::filesystem::path repo_root = find_repo_root();
     test_nd16_tiny_bundle_e2e(g, repo_root / ".worktrees" / "nd16_test");
+    test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 
     if (do_bench) {
         bench_nd16_35b(g);

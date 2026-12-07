@@ -83,7 +83,7 @@ public:
 
     uint32_t slot_kv_len(uint32_t slot) const noexcept;
     uint32_t slot_valid_pos_lo(uint32_t slot) const noexcept;
-    void     reset_slot(uint32_t slot) noexcept;
+    void     reset_slot(uint32_t slot, uint32_t pos = 0u) noexcept;
 
     // Host accessors to scratch views (caller-visible on shared UM buffers).
     BufferView x0_scratch() const noexcept { return x0_.view(); }
@@ -108,6 +108,10 @@ public:
     Status propose_tree(MetalCommandStream& s, uint32_t slot, const BufferView& x0, int32_t anchor_tok,
                         uint32_t pos0, uint32_t max_branches, float branch_prob_thresh, TreePlan* out_plan,
                         bool manage_frame = true);
+
+    // Encodes strided BF16 tap copy (e.g. X_39 pre-mixer streams into sc.taps).
+    Status encode_tap_copy(MetalCommandStream& s, const BufferView& src, uint32_t src_stride, const BufferView& dst,
+                           uint32_t dst_stride, uint32_t rows, uint32_t cols) const;
 
     // Direct GEMM kernel dispatch helper (exposed cleanly for G0 kernel unit tests & microbenchmarks).
     Status encode_gemm_nax_i4(MetalCommandStream& s, const BufferView& w, const BufferView& scales,
@@ -165,6 +169,7 @@ private:
         PipeWht128Rows,
         PipeGemmNaxI4Sg32,
         PipeGemmNaxI4Sg128,
+        PipeCopyStrided,
         PipeCount,
     };
 

@@ -117,7 +117,7 @@ struct CascadeConfig {
     std::vector<int32_t> stop_ids;       // Qwen4 35B: {k35bImEndId, k35bEosId} (passed in from the engine)
 };
 
-enum class DraftTier : uint8_t { None = 0, Suffix = 1, DFlash2 = 2, Mtp = 3 };
+enum class DraftTier : uint8_t { None = 0, Suffix = 1, DFlash2 = 2, Mtp = 3, NaxDraft16 = 4 };
 
 struct CascadeDecision {
     DraftTier tier      = DraftTier::None;

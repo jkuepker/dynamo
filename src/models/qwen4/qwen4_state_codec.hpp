@@ -64,7 +64,8 @@ struct Qwen4SlotState final : FamilySlotState {
     std::array<int32_t, kMaxSpecK> cached_drafts{};
 
     static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
-                         std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false);
+                         std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false,
+                         uint32_t gdn_tape_rows = kGdnTapeRows);
     // Zero every recurrent buffer and reset cursors / n-gram context (cold admission).
     void     reset(int32_t eos) noexcept;
     uint64_t wired_bytes() const noexcept;

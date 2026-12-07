@@ -178,6 +178,14 @@ public:
                                         uint32_t top_k,
                                         PromptLogprobsResult* out) = 0;
 
+    // Offline distillation tap + top-k teacher logit capture (`dynamo-bench --mode tap-dump`).
+    virtual Status dump_taps(const std::vector<int32_t>& prompt_tokens,
+                             uint32_t top_k,
+                             const std::string& out_dir) {
+        (void)prompt_tokens; (void)top_k; (void)out_dir;
+        return Status::Err(ErrorCode::Unsupported, "dump_taps not supported by this backend");
+    }
+
     // Direct synchronous single-prompt benchmark hook (for `dynamo-bench` paired ABBA & runtime flag toggles).
     virtual Status set_runtime_ab_flags(bool spec_enabled,
                                         bool head_screen_enabled,

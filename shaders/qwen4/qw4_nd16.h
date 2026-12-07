@@ -147,6 +147,14 @@ struct Qw4Nd16ShortlistParams {
     qw4_nd16_u32 _pad0;
 };
 
+// qw4_nd16_copy_strided: copies BF16 [rows, cols] from src(stride=src_stride) to dst(stride=dst_stride).
+struct Qw4Nd16CopyParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 cols;
+    qw4_nd16_u32 src_stride;
+    qw4_nd16_u32 dst_stride;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Qw4Nd16GroupRmsParams) == 16, "Qw4Nd16GroupRmsParams layout");
 static_assert(sizeof(Qw4Nd16RmsNormParams) == 32, "Qw4Nd16RmsNormParams layout");
@@ -157,6 +165,7 @@ static_assert(sizeof(Qw4Nd16AddResParams) == 16, "Qw4Nd16AddResParams layout");
 static_assert(sizeof(Qw4Nd16NaxParams) == 48, "Qw4Nd16NaxParams layout");
 static_assert(sizeof(Qw4Nd16ShortlistParams) == 16, "Qw4Nd16ShortlistParams layout");
 static_assert(sizeof(Qw4Nd16WhtParams) == 32, "Qw4Nd16WhtParams layout");
+static_assert(sizeof(Qw4Nd16CopyParams) == 16, "Qw4Nd16CopyParams layout");
 #endif
 
 QW4_ND16_NS_END
