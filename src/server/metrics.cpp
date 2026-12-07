@@ -9,6 +9,8 @@
 //             `vllm:spec_decode_num_draft_tokens_total`,
 //             `vllm:spec_decode_num_accepted_tokens_total`,
 //             `vllm:spec_decode_num_drafts_total`.
+//   - ONLY when `snap.spec_enabled == true`: `dynamo_dflash2_draft_tokens_total`,
+//             `dynamo_dflash2_accepted_tokens_total` (same `absent_is_off` contract).
 //   - Always: `dynamo_*` telemetry (never collides with `localeval` ENGINES prefixes);
 //             `dynamo_ple_gather_seconds` is emitted only when `snap.ple_gather_seconds >= 0.0`.
 //   - v2: `dynamo_model_info{family="inkling2|qwen4",format="v1|v2"} 1` (appended last).
@@ -97,6 +99,16 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
     append_u64_metric(&out, "dynamo_suffix_accepted_tokens_total", "counter",
                       "Stage-0 Suffix Automaton accepted tokens.",
                       snap.suffix_accepted_tot);
+    // Standalone DFlash2 drafter counters: like `vllm:spec_decode_*`, omitted when spec is off so a plain lane
+    // reads as `absent_is_off` (spec §2.5: all spec counters omitted when spec is off).
+    if (snap.spec_enabled) {
+        append_u64_metric(&out, "dynamo_dflash2_draft_tokens_total", "counter",
+                          "Standalone DFlash2 drafter proposed tokens.",
+                          snap.dflash2_draft_tokens_tot);
+        append_u64_metric(&out, "dynamo_dflash2_accepted_tokens_total", "counter",
+                          "Standalone DFlash2 drafter accepted tokens.",
+                          snap.dflash2_accepted_tot);
+    }
     append_u64_metric(&out, "dynamo_ssd_cache_hits_total", "counter",
                       "Number of NVMe SSD prefix cache hits.",
                       snap.ssd_cache_hits_total);

@@ -26,6 +26,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -356,6 +357,12 @@ public:
         metrics_.spec_enabled = e;
         info_.spec_mode = e ? "cascade" : "off";
     }
+    // Spec mode by CLI name (`dflash2`, `suffix+dflash2`, ...); "off" disables spec counters.
+    void set_spec_mode(const std::string& mode) {
+        std::lock_guard<std::mutex> lock(mu_);
+        metrics_.spec_enabled = (mode != "off");
+        info_.spec_mode = mode;
+    }
     void set_cached_tokens(uint32_t c) {
         std::lock_guard<std::mutex> lock(mu_);
         cached_tokens_next_ = c;
@@ -393,6 +400,8 @@ public:
                 metrics_.spec_draft_tokens_total += 12;
                 metrics_.spec_accepted_total += 9;
                 metrics_.spec_drafts_total += 3;
+                metrics_.dflash2_draft_tokens_tot += 8;
+                metrics_.dflash2_accepted_tot += 5;
             }
         }
         // Dispatch asynchronously on a short-lived thread to exercise real async SSE streaming.
@@ -547,6 +556,72 @@ void test_prometheus_serializer() {
     CHECK(spec.find("vllm:spec_decode_num_drafts_total ") != std::string::npos);
     CHECK(spec.find("dynamo_model_info{family=\"qwen4\",format=\"v2\"} 1\n") != std::string::npos);
     CHECK(spec.find("vllm:spec_decode_num_drafts_total ") < spec.find("dynamo_suffix_draft_tokens_total "));
+
+    // dynamo_dflash2_* follow the same absent_is_off contract as vllm:spec_decode_*: omitted when spec is off,
+    // even with non-zero internal counters; emitted with HELP/TYPE counter lines when spec is on.
+    dynamo::PrometheusSnapshot d;
+    d.dflash2_draft_tokens_tot = 40;
+    d.dflash2_accepted_tot     = 25;
+    d.spec_enabled             = false;
+    for (const std::string& off : {dynamo::server::format_prometheus_metrics(d),
+                                   dynamo::server::format_prometheus_metrics(d, "qwen4", 1)}) {
+        CHECK(off.find("dflash2") == std::string::npos);
+        CHECK(off.find("spec_decode") == std::string::npos);
+    }
+    d.spec_enabled = true;
+    const std::string on = dynamo::server::format_prometheus_metrics(d, "qwen4", 1);
+    CHECK(on.find("# HELP dynamo_dflash2_draft_tokens_total ") != std::string::npos);
+    CHECK(on.find("# TYPE dynamo_dflash2_draft_tokens_total counter\n") != std::string::npos);
+    CHECK(on.find("\ndynamo_dflash2_draft_tokens_total 40\n") != std::string::npos);
+    CHECK(on.find("# HELP dynamo_dflash2_accepted_tokens_total ") != std::string::npos);
+    CHECK(on.find("# TYPE dynamo_dflash2_accepted_tokens_total counter\n") != std::string::npos);
+    CHECK(on.find("\ndynamo_dflash2_accepted_tokens_total 25\n") != std::string::npos);
+    CHECK(on.find("dynamo_model_info{family=\"qwen4\",format=\"v1\"} 1\n") != std::string::npos);
+}
+
+// ============================================================================
+// Test 1b: dynamo-serve CLI surface (`--spec` modes, `--draft-model`, `--mtp-sidecar`, `--verify-fitq-payload`)
+// ============================================================================
+// No model is passed, so a successful parse stops at "--model is required" (exit 2) without touching Metal.
+std::pair<int, std::string> run_serve(const std::string& bin, const std::string& args) {
+    const std::string cmd = "'" + bin + "' " + args + " 2>&1";
+    std::string out;
+    FILE* p = ::popen(cmd.c_str(), "r");
+    if (!p) return {-1, out};
+    char buf[512];
+    while (size_t n = std::fread(buf, 1, sizeof(buf), p)) out.append(buf, n);
+    const int rc = ::pclose(p);
+    return {WIFEXITED(rc) ? WEXITSTATUS(rc) : -1, out};
+}
+
+void test_serve_cli(const std::filesystem::path& serve_bin) {
+    fmt::print("[TEST] dynamo-serve CLI: --spec modes, --draft-model, --mtp-sidecar, --verify-fitq-payload...\n");
+    if (!std::filesystem::exists(serve_bin)) {
+        fmt::print(stderr, "NOTE: {} not found; skipping CLI surface checks\n", serve_bin.string());
+        return;
+    }
+    const std::string bin = serve_bin.string();
+    auto help = run_serve(bin, "--help");
+    CHECK_EQ(help.first, 0);
+    for (const char* tok : {"off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16",
+                            "--draft-model", "--mtp-sidecar", "--verify-fitq-payload", ".fitq"}) {
+        CHECK(help.second.find(tok) != std::string::npos);
+    }
+    for (const char* mode : {"off", "suffix", "dspark", "cascade", "mtp", "dflash2", "suffix+dflash2",
+                             "suffix+mtp", "nax-draft-16"}) {
+        auto r = run_serve(bin, std::string("--spec ") + mode +
+                                    " --draft-model /nonexistent/d.fitq --mtp-sidecar /nonexistent/m.dynamo"
+                                    " --verify-fitq-payload");
+        CHECK_EQ(r.first, 2);
+        CHECK(r.second.find("--model is required") != std::string::npos);
+        CHECK(r.second.find("unknown --spec mode") == std::string::npos);
+        CHECK(r.second.find("unknown argument") == std::string::npos);
+    }
+    auto bad = run_serve(bin, "--spec bogus");
+    CHECK_EQ(bad.first, 2);
+    CHECK(bad.second.find("unknown --spec mode: bogus") != std::string::npos);
+    CHECK_EQ(run_serve(bin, "--draft-model").first, 2);   // missing value
+    CHECK_EQ(run_serve(bin, "--mtp-sidecar").first, 2);
 }
 
 // ============================================================================
@@ -637,6 +712,31 @@ void test_http_server_contract() {
         CHECK(r.body.find("vllm:spec_decode_num_draft_tokens_total ") != std::string::npos);
         CHECK(r.body.find("vllm:spec_decode_num_accepted_tokens_total ") != std::string::npos);
         CHECK(r.body.find("vllm:spec_decode_num_drafts_total ") != std::string::npos);
+    }
+    engine.set_spec_enabled(false);
+
+    // 2d'. dynamo_dflash2_*: absent whenever spec is off (absent_is_off), present for every DFlash2 spec mode.
+    {
+        auto r = http_request(port, "GET", "/metrics");
+        CHECK_EQ(r.status, 200);
+        CHECK(r.body.find("dflash2") == std::string::npos);
+        CHECK(r.body.find("spec_decode") == std::string::npos);
+    }
+    for (const char* mode : {"dflash2", "suffix+dflash2"}) {
+        engine.set_spec_mode(mode);
+        auto r = http_request(port, "GET", "/metrics");
+        CHECK_EQ(r.status, 200);
+        CHECK(r.body.find("# HELP dynamo_dflash2_draft_tokens_total ") != std::string::npos);
+        CHECK(r.body.find("# TYPE dynamo_dflash2_draft_tokens_total counter\n") != std::string::npos);
+        CHECK(r.body.find("\ndynamo_dflash2_draft_tokens_total ") != std::string::npos);
+        CHECK(r.body.find("# HELP dynamo_dflash2_accepted_tokens_total ") != std::string::npos);
+        CHECK(r.body.find("# TYPE dynamo_dflash2_accepted_tokens_total counter\n") != std::string::npos);
+        CHECK(r.body.find("\ndynamo_dflash2_accepted_tokens_total ") != std::string::npos);
+        CHECK(r.body.find("vllm:spec_decode_num_draft_tokens_total ") != std::string::npos);
+        auto si = http_request(port, "GET", "/server_info");
+        simdjson::dom::element el;
+        CHECK(jp.parse(si.body).get(el) == simdjson::SUCCESS);
+        CHECK_EQ(std::string(el["spec_method"].get_string().value()), std::string(mode));
     }
     engine.set_spec_enabled(false);
 
@@ -1065,8 +1165,9 @@ void test_empty_parser_factory() {
 
 } // namespace
 
-int main() {
+int main(int /*argc*/, char** argv) {
     test_prometheus_serializer();
+    test_serve_cli(std::filesystem::path(argv[0]).parent_path() / "dynamo-serve");
     test_http_server_contract();
     test_empty_parser_factory();
     if (g_failures == 0) {

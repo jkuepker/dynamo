@@ -1,21 +1,21 @@
 // src/models/registry.cpp — `ModelRegistry` (explicit switch, no static self-registration) and the v0.18.0
 // `Engine::create` compatibility shim (roadmap §4.2, §8.1).
 //
-// `peek_bundle` is startup-only: one pread() of the 4096 B header (+ the JSON meta), decoded by the frozen
-// `decode_bundle_header` (v1 => Inkling2). No mmap, no Metal. A directory resolves through `config.json`
-// `model_type` (Inkling-only, as in v0.18.0).
+// `peek_bundle` is startup-only and header-only (no payload mmap, no Metal): `peek_any_bundle_info` sniffs the
+// container magic. `DYNAMO01` => frozen `decode_bundle_header` (v1 => Inkling2, v2 => header family). `FITQ` =>
+// family-agnostic `BundleInfo` (family Unknown) whose `meta.model_type` is mapped to a `ModelFamily` HERE by an
+// explicit table (`src/format/` never interprets `model_type`, AGENTS.md §2.3). A directory resolves through
+// `config.json` `model_type` (Inkling-only, as in v0.18.0).
 
 #include "inkling2/inkling2_backend.hpp"
 
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/model_registry.hpp"
+#include "format/fitq_container.hpp"
 
-#include <fcntl.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
-#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -30,12 +30,6 @@ const ModelBackend& backend() noexcept; // src/models/qwen4/qwen4_backend.cpp
 
 namespace {
 
-constexpr uint64_t kMaxJsonMetaBytes = 64ULL * 1024 * 1024;
-
-constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noexcept {
-    return offset <= limit && bytes <= (limit - offset);
-}
-
 const char* family_label(ModelFamily f) noexcept {
     switch (f) {
         case ModelFamily::Unknown:  return "unknown";
@@ -45,15 +39,10 @@ const char* family_label(ModelFamily f) noexcept {
     return "unknown";
 }
 
-bool pread_full(int fd, void* dst, uint64_t bytes, uint64_t offset) noexcept {
-    auto* p = static_cast<uint8_t*>(dst);
-    uint64_t done = 0;
-    while (done < bytes) {
-        const ssize_t n = ::pread(fd, p + done, static_cast<size_t>(bytes - done), static_cast<off_t>(offset + done));
-        if (n <= 0) return false;
-        done += static_cast<uint64_t>(n);
-    }
-    return true;
+// FITQ `meta.model.model_type` -> family. Explicit table; extend here when a family gains a FITQ producer.
+ModelFamily family_for_fitq_model_type(const std::string& model_type) noexcept {
+    if (model_type == "qwen4_moe") return ModelFamily::Qwen4;
+    return ModelFamily::Unknown;
 }
 
 // Minimal extraction of the top-level `"model_type": "<str>"` value (startup-only; no JSON dependency).
@@ -111,36 +100,27 @@ Status ModelRegistry::peek_bundle(const std::string& path, BundleInfo* out) {
         return peek_directory(path, out);
     }
 
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return Status::Err(ErrorCode::IoError, "peek_bundle: cannot open " + path);
-    }
-    DynamoHeader hdr{};
-    if (!pread_full(fd, &hdr, sizeof(hdr), 0)) {
-        ::close(fd);
-        return Status::Err(ErrorCode::FormatError, "peek_bundle: short read of the 4096 B header: " + path);
-    }
     BundleInfo info;
-    Status st = decode_bundle_header(hdr, &info);
-    if (!st.ok()) {
-        ::close(fd);
-        return st;
-    }
-    if (hdr.json_meta_bytes > 0) {
-        if (hdr.json_meta_bytes > kMaxJsonMetaBytes ||
-            hdr.json_meta_offset < kDynamoHeaderBytes ||
-            !range_within(hdr.json_meta_offset, hdr.json_meta_bytes, hdr.data_offset) ||
-            !range_within(hdr.json_meta_offset, hdr.json_meta_bytes, static_cast<uint64_t>(sb.st_size))) {
-            ::close(fd);
-            return Status::Err(ErrorCode::FormatError, "peek_bundle: JSON metadata out of bounds: " + path);
+    Status st = peek_any_bundle_info(path, &info);
+    if (!st.ok()) return st;
+    if (info.container == BundleContainer::Fitq) {
+        // The format layer leaves family Unknown; map meta.model.model_type (else meta.model.config.model_type).
+        FitqContainer        c;
+        FitqContainerOptions co;
+        co.allow_overlap = true;  // same options as peek_fitq_info
+        st = FitqContainer::open(path, co, &c);
+        if (!st.ok()) return st;
+        const std::string& model_type = c.meta().model_type;
+        if (model_type.empty()) {
+            return Status::Err(ErrorCode::FormatError,
+                               "peek_bundle: FITQ container has no meta.model.model_type: " + path);
         }
-        info.json_meta.resize(static_cast<size_t>(hdr.json_meta_bytes));
-        if (!pread_full(fd, info.json_meta.data(), hdr.json_meta_bytes, hdr.json_meta_offset)) {
-            ::close(fd);
-            return Status::Err(ErrorCode::IoError, "peek_bundle: short read of JSON metadata: " + path);
+        info.family = family_for_fitq_model_type(model_type);
+        if (info.family == ModelFamily::Unknown) {
+            return Status::Err(ErrorCode::Unsupported,
+                               "peek_bundle: unsupported FITQ model_type '" + model_type + "' (" + path + ")");
         }
     }
-    ::close(fd);
     info.path = path;
     *out = std::move(info);
     return Status::Ok();

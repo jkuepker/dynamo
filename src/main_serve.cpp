@@ -56,7 +56,7 @@ void print_usage(const char* argv0) {
         "Usage: {} --model <path> [options]\n"
         "\n"
         "Model & Runtime:\n"
-        "  --model <path>              Path to packed .dynamo bundle (v1 or v2) or HF snapshot directory (required)\n"
+        "  --model <path>              Path to packed .dynamo bundle (v1 or v2), FITQ .fitq container, or HF snapshot directory (required)\n"
         "  --family <f>                auto|inkling2|qwen4 (default: auto = from bundle header)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: family candidates next to the bundle, then HF cache)\n"
         "  --metallib <path>           Explicit .metallib override (wins over --metallib-dir)\n"
@@ -72,7 +72,12 @@ void print_usage(const char* argv0) {
         "  --prefault-unwired          Pre-fault unwired slabs (e.g. Qwen4 PLE) at startup (env DYNAMO_PREFAULT_UNWIRED)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash|dflash-tree|dflash-chain (default: family default)\n"
+        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16\n"
+        "                              (legacy Inkling2 aliases: dflash|dflash-tree|dflash-chain; default: family default;\n"
+        "                              modes a family does not support are rejected at startup)\n"
+        "  --draft-model <path>        Drafter checkpoint override: .fitq | safetensors dir | .dynamo (DFlash2 modes)\n"
+        "  --mtp-sidecar <path>        Optional MTP sidecar bundle (e.g. FP8 .dynamo) for targets without built-in MTP\n"
+        "  --verify-fitq-payload       Verify the full FITQ payload SHA-256 at startup (slow; off by default)\n"
         "  --draft-tier <tier>         bf16|fp8|nvfp4 (Inkling2 only; default: bf16)\n"
         "  --spec-k <N>                Max draft tokens (<= 7 for DSpark, <= 16 for DFlash2; default: 7)\n"
         "  --dflash-model <path>       Path to incoai/Inkling-2-Mini-DFlash2 HF directory or bundle (Inkling2 only)\n"
@@ -172,7 +177,7 @@ const char* kv_dtype_name(dynamo::KVDtype d) {
 
 std::string list_supported(uint32_t mask, bool spec) {
     std::string out;
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (uint32_t i = 0; i < 9; ++i) { // SpecMode 0..8 (NaxDraft16 = 8); KVDtype 0..3 (higher bits never set)
         if ((mask & (1u << i)) == 0) continue;
         if (!out.empty()) out.append(", ");
         out.append(spec ? spec_mode_name(static_cast<dynamo::SpecMode>(i))
@@ -248,6 +253,7 @@ int main(int argc, char** argv) {
     dynamo::ModelFamily forced_family = dynamo::ModelFamily::Unknown;
     std::string draft_tier_name;
     bool dflash_requested = false;
+    bool dflash2_literal  = false; // `--spec dflash2` given verbatim (Inkling2 keeps its legacy alias for it)
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
     // Max drafts per verify step for row-capped spec modes (1 + k <= kMaxTokensPerStep).
@@ -323,6 +329,7 @@ int main(int argc, char** argv) {
         } else if (flag == "--spec") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             explicit_flags.spec = true;
+            dflash2_literal = false;
             if (val == "off" || val == "none") {
                 engine_cfg.spec.mode = dynamo::SpecMode::Off;
                 dflash_requested = false;
@@ -338,7 +345,22 @@ int main(int argc, char** argv) {
             } else if (val == "mtp") {
                 engine_cfg.spec.mode = dynamo::SpecMode::Mtp;
                 dflash_requested = false;
-            } else if (val == "dflash" || val == "dflash2" || val == "dflash-cascade") {
+            } else if (val == "dflash2") {
+                // Standalone DFlash2 drafter (SpecMode::DFlash2). Inkling2's legacy `--spec dflash2` alias is
+                // remapped after the bundle family is resolved (step 3).
+                engine_cfg.spec.mode = dynamo::SpecMode::DFlash2;
+                dflash_requested = false;
+                dflash2_literal = true;
+            } else if (val == "suffix+dflash2") {
+                engine_cfg.spec.mode = dynamo::SpecMode::SuffixDFlash2;
+                dflash_requested = false;
+            } else if (val == "suffix+mtp") {
+                engine_cfg.spec.mode = dynamo::SpecMode::SuffixMtp;
+                dflash_requested = false;
+            } else if (val == "nax-draft-16") {
+                engine_cfg.spec.mode = dynamo::SpecMode::NaxDraft16;
+                dflash_requested = false;
+            } else if (val == "dflash" || val == "dflash-cascade") {
                 engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
                 dflash_requested = true;
             } else if (val == "dflash-tree" || val == "dflash2-tree" || val == "tree") {
@@ -353,6 +375,12 @@ int main(int argc, char** argv) {
                 fmt::print(stderr, "Error: unknown --spec mode: {}\n", val);
                 return 2;
             }
+        } else if (flag == "--draft-model") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.draft_model_path)) return 2;
+        } else if (flag == "--mtp-sidecar") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.mtp_sidecar_path)) return 2;
+        } else if (flag == "--verify-fitq-payload") {
+            engine_cfg.verify_fitq_payload = true;
         } else if (flag == "--dflash-tree") {
             std::string tval = std::string(eq_val);
             if (tval.empty() && (i + 1 < argc)) {
@@ -552,6 +580,17 @@ int main(int argc, char** argv) {
         fmt::print(stderr, "[dynamo-serve] {} defaults failed: {}\n", family_name, st.message);
         return 1;
     }
+    // Back-compat: `--spec dflash2` was historically an alias of the legacy DFlash2 cascade. A backend that does not
+    // advertise the standalone SpecMode::DFlash2 keeps that alias; one that does gets the standalone mode.
+    constexpr uint32_t kDFlash2Bit = 1u << static_cast<uint32_t>(dynamo::SpecMode::DFlash2);
+    if (dflash2_literal && engine_cfg.spec.mode == dynamo::SpecMode::DFlash2 &&
+        defaults.supported_spec_mask != 0 && (defaults.supported_spec_mask & kDFlash2Bit) == 0) {
+        engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
+        dflash_requested = true;
+    }
+    if (engine_cfg.verify_fitq_payload && info.container != dynamo::BundleContainer::Fitq) {
+        fmt::print(stderr, "[dynamo-serve] Warning: --verify-fitq-payload ignored (bundle is not a FITQ container)\n");
+    }
     if (!explicit_flags.served_model_name) engine_cfg.served_model_name = defaults.served_model_name;
     if (!explicit_flags.spec)              engine_cfg.spec.mode         = defaults.default_spec;
     if (!explicit_flags.kv_dtype)          engine_cfg.kv_dtype          = defaults.default_kv_dtype;
@@ -742,7 +781,8 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------------------------------
     launch_meta.model_family = family_name;
     launch_meta.bundle_format_version = info.format_version;
-    launch_meta.build_info = fmt::format("dynamo v2 C++20/Metal4 ({})", family_name);
+    launch_meta.build_info = fmt::format("dynamo v2 C++20/Metal4 ({}{})", family_name,
+                                         info.container == dynamo::BundleContainer::Fitq ? ", fitq" : "");
 
     const dynamo::Tokenizer& tok_ref = *tokenizer;
     dynamo::server::ParserFactory parser_factory = [backend, &tok_ref](bool starts_in_reasoning) {
@@ -779,9 +819,9 @@ int main(int argc, char** argv) {
             : (engine_cfg.metallib_dir.empty() ? std::string("<build default>")
                                                : engine_cfg.metallib_dir) + "/" + defaults.metallib_name;
     fmt::print(stderr,
-               "[dynamo-serve] family={} bundle=v{} wired={:.3f} GiB unwired={:.3f} GiB "
+               "[dynamo-serve] family={} bundle={}v{} wired={:.3f} GiB unwired={:.3f} GiB "
                "kv={} x {}h x {}d ({}; {} B/token, {} tok/page) spec={} metallib={}\n",
-               family_name, info.format_version,
+               family_name, info.container == dynamo::BundleContainer::Fitq ? "fitq-" : "", info.format_version,
                static_cast<double>(info.wired_data_bytes) / kGiB,
                static_cast<double>(info.unwired_data_bytes) / kGiB,
                kv_spec.num_full_layers, kv_spec.num_kv_heads, kv_spec.head_dim,
