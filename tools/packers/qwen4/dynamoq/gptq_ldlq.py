@@ -89,7 +89,7 @@ def dequantize(q: np.ndarray, scales: np.ndarray, group_size: int) -> np.ndarray
 def h_error(W: np.ndarray, W_hat: np.ndarray, H: np.ndarray) -> float:
     """`sum_r (w_r - w^_r) H (w_r - w^_r)^T` (the layer-output error GPTQ minimises)."""
     D = np.asarray(W, dtype=np.float64) - np.asarray(W_hat, dtype=np.float64)
-    return float(np.einsum("rk,kl,rl->", D, np.asarray(H, dtype=np.float64), D))
+    return float(np.sum((D @ np.asarray(H, dtype=np.float64)) * D))
 
 
 @dataclass

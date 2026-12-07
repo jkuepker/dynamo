@@ -987,3 +987,28 @@ def test_stacked_bf16_experts_expand_bitwise_equal(tiny_dir, tmp_path):
     out_bundle = tmp_path / "stacked.dynamo"
     hdr, _ = pd.pack_dynamoq(stacked_dir, out_bundle, shards_dir=tmp_path / "sh", checksums=False, fingerprint=False)
     assert hdr.weight_tier == 2 and hdr.num_tensors > 20
+
+
+def test_h_error_blas_matches_einsum_and_pool_expert_hessian(tiny_dir, tmp_path):
+    """BLAS `(D @ H) * D` matches exact einsum and `pool_expert_hessian=True, backend='numpy'` emits all shards."""
+    rng = np.random.default_rng(7)
+    W = rng.standard_normal((16, 128))
+    What = rng.standard_normal((16, 128))
+    A = rng.standard_normal((64, 128))
+    H = A.T @ A
+    D = W - What
+    expected = float(np.einsum("rk,kl,rl->", D, H, D))
+    got = gq.h_error(W, What, H)
+    assert abs(got - expected) / max(1.0, abs(expected)) <= 1e-12
+
+    pytest.importorskip("torch")
+    corpus = cc.build_corpus(tokenizer=cc.ByteTokenizer(eos_id=500), seq_len=32, max_tokens=64, seed=3)
+    cap = ch.HessianCapture(tiny_dir, corpus.tokens.astype(np.int32), tmp_path / "sc_pool", tmp_path / "out_pool",
+                            quantize_inline=True, shards_dir=tmp_path / "sh_pool", pool_expert_hessian=True,
+                            ram_gib=2.0, backend="numpy", allow_fp8_source=True, corpus_sha256=corpus.sha256())
+    try:
+        stats = cap.run()
+    finally:
+        cap.close(remove_scratch=True)
+    assert stats["peak_rss_gib"] < 2.0
+    assert pd.list_shards(tmp_path / "sh_pool") == ["L00", "L01", "L02", "L03", "lm_head"]

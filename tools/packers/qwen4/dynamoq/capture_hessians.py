@@ -443,6 +443,7 @@ class HessianCapture:
         device: str = "cpu",
         allow_fp8_source: bool = False,
         save_dense_hessians: bool = True,
+        pool_expert_hessian: bool = False,
         corpus_sha256: str | None = None,
         log: Any = None,
     ):
@@ -458,6 +459,7 @@ class HessianCapture:
         self.shards_dir = Path(shards_dir) if shards_dir else self.out / "shards"
         self.tau, self.base_seed, self.backend, self.device = float(tau), base_seed, backend, device
         self.save_dense = save_dense_hessians
+        self.pool_expert_hessian = bool(pool_expert_hessian)
         self.corpus_sha256 = corpus_sha256
         self.log = log or (lambda *a: print(*a, file=sys.stderr, flush=True))
         self.guard = RamGuard(ram_gib, enforce_ram)
@@ -466,7 +468,9 @@ class HessianCapture:
         self.tc = self.weights.ck.text_config
         self.ref = CaptureReference(self.weights, self.weights.config, base_seed)
         self.cfg = self.ref.cfg
-        if expert_group == "auto":
+        if self.pool_expert_hessian:
+            expert_group = 1
+        elif expert_group == "auto":
             expert_group = choose_expert_group(self.tc, seq_len=self.T, budget_gib=ram_gib)
         self.expert_group = int(expert_group)
         self.plan = plan_ram(self.tc, seq_len=self.T, expert_group=self.expert_group)
@@ -595,9 +599,34 @@ class HessianCapture:
         if pool_in is None or pool_dn is None:
             return out
         Hin_pool, Hdn_pool = pool_in.mean(), pool_dn.mean()
-        seed_in =wht.derive_seed(self.base_seed, layer, al.ACT_GROUP_CODE["moe_in"])
+        seed_in = wht.derive_seed(self.base_seed, layer, al.ACT_GROUP_CODE["moe_in"])
         seed_dn = wht.derive_seed(self.base_seed, layer, al.ACT_GROUP_CODE["expert_down"])
         prefix = f"{pq.LM}layers.{layer}.mlp.experts."
+        if self.pool_expert_hessian:
+            if not self.quantize_inline:
+                return out
+            fac_in = gq.prepare_hessian(Hin_pool, backend=self.backend or gq.default_backend(), device=self.device)
+            fac_dn = gq.prepare_hessian(Hdn_pool, backend=self.backend or gq.default_backend(), device=self.device)
+            for e in range(E):
+                for proj in ("gate", "up", "down"):
+                    n_ = f"{prefix}{e}.{proj}_proj.weight"
+                    role = al.classify(n_)
+                    fmt = self.fmts.get(n_, al.FMT_BF16)
+                    if not fmt.rotated:
+                        continue
+                    H = Hdn_pool if proj == "down" else Hin_pool
+                    fac = fac_dn if proj == "down" else fac_in
+                    ql = pd.quantize_linear(pd.source_rows_fn(self.reader, n_), tuple(self.weights.t[n_].shape), fmt,
+                                            seed=pd.seed_for(role, self.base_seed), H=H, factor=fac,
+                                            backend=self.backend, device=self.device)
+                    out.append(pd.dq_tensor_for(n_, ql, role, base_seed=self.base_seed,
+                                                num_layers=self.cfg.num_layers))
+                if (e & 15) == 15:
+                    self.guard.check(f"L{layer} pool experts ..{e}")
+            del fac_in, fac_dn, Hin_pool, Hdn_pool
+            gc.collect()
+            self.guard.check(f"L{layer} pool experts done")
+            return out
         for g0 in range(0, E, self.expert_group):
             g1 = min(E, g0 + self.expert_group)
             n = g1 - g0
@@ -721,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--formats-json")
     ap.add_argument("--routed-bits", type=int, default=4, choices=(2, 4, 8))
     ap.add_argument("--tau", type=float, default=DEFAULT_TAU)
+    ap.add_argument("--pool-expert-hessian", action="store_true")
     ap.add_argument("--expert-group", default="auto")
     ap.add_argument("--ram-gib", type=float, default=8.0)
     ap.add_argument("--no-enforce-ram", action="store_true")
@@ -740,7 +770,8 @@ def main(argv: list[str] | None = None) -> int:
         fmts = {k: al.FORMATS[v] for k, v in json.loads(Path(a.formats_json).read_text()).items()}
     cap = HessianCapture(
         a.model_dir, toks, a.scratch, a.out, quantize_inline=a.quantize_inline, shards_dir=a.shards, formats=fmts,
-        routed_bits=a.routed_bits, tau=a.tau, expert_group=a.expert_group if a.expert_group == "auto" else int(a.expert_group),
+        routed_bits=a.routed_bits, tau=a.tau, pool_expert_hessian=a.pool_expert_hessian,
+        expert_group=a.expert_group if a.expert_group == "auto" else int(a.expert_group),
         ram_gib=a.ram_gib, enforce_ram=not a.no_enforce_ram, base_seed=a.base_seed, backend=a.backend, device=a.device,
         allow_fp8_source=a.allow_fp8_source, corpus_sha256=corpus.sha256())
     try:
