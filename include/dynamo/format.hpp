@@ -247,6 +247,10 @@ static_assert(offsetof(DynamoTensorDesc, reserved)       == 216,  "v1 layout");
 inline constexpr uint32_t kDynamoQMetaMagic = 0x314D5144u; // 'DQM1'
 inline constexpr uint32_t kFitqMetaMagic    = 0x314D5146u; // 'FQM1'
 
+inline constexpr uint8_t kDynamoQFlagSymmetric     = 1u << 0;
+inline constexpr uint8_t kDynamoQFlagWeightHasInvB = 1u << 1;
+inline constexpr uint8_t kDynamoQFlagSharedActRot  = 1u << 2;
+
 #pragma pack(push, 1)
 struct DynamoQMeta {
     uint32_t magic;              // +0  (216) 'DQM1' = 0x314D5144
@@ -395,5 +399,6 @@ struct BundleInfo {
 // On success fills every BundleInfo field except `path` and `json_meta` (set by the caller, e.g.
 // ModelRegistry::peek_bundle, which reads the JSON meta separately).
 Status decode_bundle_header(const DynamoHeader& h, BundleInfo* out);
+Status validate_dynamoq_meta(const DynamoTensorDesc& d, uint32_t num_tensors);
 
 } // namespace dynamo
