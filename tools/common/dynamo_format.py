@@ -23,7 +23,10 @@ import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:
+    import numpy as np
 
 # ---------------------------------------------------------------------------
 # Constants (format.hpp "Header constants")
@@ -109,6 +112,10 @@ class DTypeId(IntEnum):
     FP4_E2M1_PACKED = 11
     P12_CODES = 12
     P12_AUX = 13
+    I4_PACKED = 14
+    I2_PACKED = 15
+    SIGN_BITS = 16
+    U4_PACKED = 17
 
 
 class QuantKind(IntEnum):
@@ -125,10 +132,24 @@ class QuantKind(IntEnum):
     EXL3_MCG_K3 = 10
     FP8_BLOCK128 = 11   # v2: Qwen4 routed experts; aux F32 weight_scale_inv [N/128, K/128]
     FP8_EMBEDDING = 12  # v2: Qwen4 PLE; one per-tensor scalar_scale, aux_bytes = 0
+    DYNAMOQ_WHT_INT8 = 13
+    DYNAMOQ_WHT_INT4 = 14
+    DYNAMOQ_WHT_INT2 = 15
+    DYNAMOQ_ROW_INT4 = 16
+    FITQ_PACKED = 17
+    FITQ_PLAIN8 = 18
+    FITQ_INT8ROW = 19
     # Aliases using the exact format.hpp spelling.
     P12_Lossless = 3
     FP8_Block128 = 11
     FP8_Embedding = 12
+    DynamoQ_WHT_Int8 = 13
+    DynamoQ_WHT_Int4 = 14
+    DynamoQ_WHT_Int2 = 15
+    DynamoQ_Row_Int4 = 16
+    Fitq_Packed = 17
+    Fitq_Plain8 = 18
+    Fitq_Int8Row = 19
 
 
 class TensorLayoutFlags:
@@ -137,6 +158,7 @@ class TensorLayoutFlags:
     DEINTERLEAVED_GU = 1 << 1
     P12_PLANE_AB = 1 << 2
     NAX_TILE_SWIZZLED = 1 << 3
+    NAX_NATIVE_PACKED = 1 << 4
 
 
 class TensorFlags:
@@ -164,6 +186,146 @@ assert HEADER_PREFIX_BYTES + DYNAMO_MODEL_DIMS_BYTES == OFF_UNWIRED_DATA_OFFSET
 assert HEADER_V1_PAD_BYTES == 3752
 assert OFF_UNWIRED_DATA_OFFSET + HEADER_V2_BYTES == OFF_V2_RESERVED + 7 == OFF_PADDING
 assert struct.calcsize(TENSOR_DESC_FMT) == DYNAMO_TENSOR_DESC_BYTES
+
+# ---------------------------------------------------------------------------
+# DynamoQ per-tensor overlay (`DynamoQMeta` in `DynamoTensorDesc::reserved[40]` @ 216)
+# ---------------------------------------------------------------------------
+DYNAMOQ_META_MAGIC = 0x314D5144  # 'DQM1'
+DYNAMOQ_FLAG_SYMMETRIC = 1 << 0
+DYNAMOQ_FLAG_WEIGHT_HAS_INV_B = 1 << 1
+DYNAMOQ_FLAG_SHARED_ACT_ROT = 1 << 2
+DYNAMOQ_NO_SIGN_TENSOR = 0xFFFFFFFF
+
+# Exact 40B matching C++ `DynamoQMeta`:
+#   magic(I), meta_version(B), bits(B), scale_dtype(B), rot_in_log2(B), rot_out_log2(B),
+#   sign_mode(B), pack_order(B), flags(B), sign_seed(Q), sign_tensor_index(I),
+#   act_group_id(I), calib_dkl(f), reserved(8s)
+DYNAMOQ_META_FMT = "<IBBBBBBBBQIIf8s"
+assert struct.calcsize(DYNAMOQ_META_FMT) == 40
+
+
+def _require_numpy() -> Any:
+    import numpy as _np
+
+    return _np
+
+
+def pack_dynamoq_meta(
+    bits: int,
+    scale_dtype: int = int(DTypeId.F16),
+    rot_in_log2: int = 7,
+    rot_out_log2: int = 0,
+    sign_mode: int = 0,
+    pack_order: int = 0,
+    flags: int = DYNAMOQ_FLAG_SYMMETRIC,
+    sign_seed: int = 0,
+    sign_tensor_index: int = DYNAMOQ_NO_SIGN_TENSOR,
+    act_group_id: int = 0,
+    calib_dkl: float = 0.0,
+    meta_version: int = 1,
+    magic: int = DYNAMOQ_META_MAGIC,
+    reserved: bytes = b"\x00" * 8,
+) -> bytes:
+    """Pack a 40-byte `DynamoQMeta` overlay matching C++ `DynamoQMeta` byte-for-byte."""
+    res_b = bytes(reserved)
+    if len(res_b) != 8:
+        raise ValueError(f"DynamoQMeta.reserved must be 8 bytes, got {len(res_b)}")
+    out = struct.pack(
+        DYNAMOQ_META_FMT,
+        int(magic),
+        int(meta_version),
+        int(bits),
+        int(scale_dtype),
+        int(rot_in_log2),
+        int(rot_out_log2),
+        int(sign_mode),
+        int(pack_order),
+        int(flags),
+        int(sign_seed),
+        int(sign_tensor_index),
+        int(act_group_id),
+        float(calib_dkl),
+        res_b,
+    )
+    assert len(out) == 40
+    return out
+
+
+def unpack_dynamoq_meta(raw: bytes) -> dict[str, Any]:
+    """Unpack a 40-byte `DynamoQMeta` overlay into a field dict."""
+    raw_b = bytes(raw)
+    if len(raw_b) != 40:
+        raise ValueError(f"DynamoQMeta overlay must be 40 bytes, got {len(raw_b)}")
+    vals = struct.unpack(DYNAMOQ_META_FMT, raw_b)
+    if vals[0] != DYNAMOQ_META_MAGIC:
+        raise ValueError(f"not a DynamoQMeta overlay (bad magic 0x{vals[0]:08x})")
+    keys = (
+        "magic", "meta_version", "bits", "scale_dtype", "rot_in_log2",
+        "rot_out_log2", "sign_mode", "pack_order", "flags", "sign_seed",
+        "sign_tensor_index", "act_group_id", "calib_dkl", "reserved",
+    )
+    return dict(zip(keys, vals))
+
+
+def _checked_int_array(q: np.ndarray, lo: int, hi: int, group_align: int, label: str) -> Any:
+    np = _require_numpy()
+    arr = np.asarray(q)
+    if arr.ndim < 1 or arr.shape[-1] % group_align != 0:
+        raise ValueError(
+            f"{label} requires ndim >= 1 and last dim divisible by {group_align}, got shape {arr.shape}"
+        )
+    if arr.dtype == np.bool_:
+        raise ValueError(f"{label} requires signed integer values, got bool")
+    if np.issubdtype(arr.dtype, np.floating):
+        if not np.all(np.isfinite(arr)) or not np.array_equal(arr, np.trunc(arr)):
+            raise ValueError(f"{label} received non-integral floating values")
+        arr = arr.astype(np.int64)
+    elif not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"{label} requires integer array, got dtype {arr.dtype}")
+    if arr.size > 0 and (int(arr.min()) < lo or int(arr.max()) > hi):
+        raise ValueError(f"{label} values out of signed range [{lo}, {hi}]: [{int(arr.min())}, {int(arr.max())}]")
+    return np.ascontiguousarray(arr, dtype=np.int16)
+
+
+def pack_i4_lsb(q: np.ndarray) -> bytes:
+    """Pack signed 4-bit two's-complement integers `[-8, 7]` in Metal 4 `int4b_format` LSB-first order."""
+    np = _require_numpy()
+    arr = _checked_int_array(q, -8, 7, 2, "pack_i4_lsb")
+    pairs = arr.reshape(-1, 2)
+    packed = ((pairs[:, 0] & 0x0F) | ((pairs[:, 1] & 0x0F) << 4)).astype(np.uint8)
+    return packed.tobytes()
+
+
+def pack_i2_lsb(q: np.ndarray) -> bytes:
+    """Pack signed 2-bit two's-complement integers `[-2, 1]` in Metal 4.1 `int2b_format` LSB-first order."""
+    np = _require_numpy()
+    arr = _checked_int_array(q, -2, 1, 4, "pack_i2_lsb")
+    quads = arr.reshape(-1, 4)
+    packed = (
+        (quads[:, 0] & 0x03)
+        | ((quads[:, 1] & 0x03) << 2)
+        | ((quads[:, 2] & 0x03) << 4)
+        | ((quads[:, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+    return packed.tobytes()
+
+
+def splitmix64_signs(seed: int, k: int) -> np.ndarray:
+    """Deterministic `int8` ±1 sign vector (`sigma_i = splitmix64(seed + i) >> 63 ? -1 : +1`)."""
+    if k < 0:
+        raise ValueError(f"k must be >= 0, got {k}")
+    np = _require_numpy()
+    if k == 0:
+        return np.empty((0,), dtype=np.int8)
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    with np.errstate(over="ignore"):
+        idx = np.arange(k, dtype=np.uint64)
+        z = idx + np.uint64(int(seed) & mask64) + np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = z ^ (z >> np.uint64(31))
+        neg = (z >> np.uint64(63)) != 0
+    return np.where(neg, np.int8(-1), np.int8(1))
 
 
 def align_up(x: int, align: int) -> int:
@@ -327,6 +489,12 @@ class DynamoTensorDesc:
     scalar_scale: float = 1.0
     tensor_flags: int = TensorFlags.NONE  # v1: forced to 0 on pack
     checksum_xxh64: int = 0
+    reserved: bytes = b"\x00" * 40
+
+    def __post_init__(self) -> None:
+        self.reserved = bytes(self.reserved)
+        if len(self.reserved) != 40:
+            raise ValueError(f"DynamoTensorDesc.reserved must be 40 bytes, got {len(self.reserved)}")
 
     def pack(self, format_version: int = FORMAT_VERSION_V2) -> bytes:
         name_b = self.name.encode("utf-8")
@@ -334,15 +502,19 @@ class DynamoTensorDesc:
             raise ValueError(f"Tensor name exceeds {DYNAMO_NAME_MAX - 1} bytes: {self.name}")
         if not 1 <= len(self.shape) <= 4:
             raise ValueError(f"ndim {len(self.shape)} not in 1..4 for {self.name}")
+        res_b = bytes(self.reserved)
+        if len(res_b) != 40:
+            raise ValueError(f"DynamoTensorDesc.reserved must be 40 bytes, got {len(res_b)}")
         padded = list(self.shape) + [0] * (4 - len(self.shape))
         tflags = int(self.tensor_flags) if format_version == FORMAT_VERSION_V2 else 0
+        res_out = res_b if format_version == FORMAT_VERSION_V2 else b"\x00" * 40
         return struct.pack(
             TENSOR_DESC_FMT,
             name_b.ljust(DYNAMO_NAME_MAX, b"\x00"),
             int(self.dtype), int(self.quant_kind), len(self.shape), int(self.layout_flags),
             int(self.group_size), *padded,
             self.data_offset, self.byte_length, self.aux_offset, self.aux_bytes,
-            float(self.scalar_scale), tflags, self.checksum_xxh64, b"\x00" * 40,
+            float(self.scalar_scale), tflags, self.checksum_xxh64, res_out,
         )
 
     @classmethod
@@ -350,12 +522,13 @@ class DynamoTensorDesc:
         if len(raw) != DYNAMO_TENSOR_DESC_BYTES:
             raise ValueError(f"descriptor must be {DYNAMO_TENSOR_DESC_BYTES} B, got {len(raw)}")
         (name_b, dtype, qk, ndim, lflags, gsz, s0, s1, s2, s3, doff, blen, aoff, abytes,
-         scale, tflags, xxh, _res) = struct.unpack(TENSOR_DESC_FMT, raw)
+         scale, tflags, xxh, res) = struct.unpack(TENSOR_DESC_FMT, raw)
         return cls(
             name=name_b.split(b"\x00", 1)[0].decode("utf-8"), dtype=dtype, quant_kind=qk,
             shape=(s0, s1, s2, s3)[:ndim], data_offset=doff, byte_length=blen, layout_flags=lflags,
             group_size=gsz, aux_offset=aoff, aux_bytes=abytes, scalar_scale=scale,
             tensor_flags=tflags if format_version == FORMAT_VERSION_V2 else 0, checksum_xxh64=xxh,
+            reserved=res if format_version == FORMAT_VERSION_V2 else b"\x00" * 40,
         )
 
 
@@ -427,6 +600,12 @@ class TensorInput:
     scalar_scale: float = 1.0
     tensor_flags: int = TensorFlags.NONE  # v2 only; kTensorUnwired routes into the unwired slab
     checksum_xxh64: int = 0
+    reserved: bytes = b"\x00" * 40
+
+    def __post_init__(self) -> None:
+        self.reserved = bytes(self.reserved)
+        if len(self.reserved) != 40:
+            raise ValueError(f"TensorInput.reserved must be 40 bytes, got {len(self.reserved)}")
 
 
 def _layout_slab(items: list[tuple[int, TensorInput]], descs: dict[int, DynamoTensorDesc]) -> tuple[int, list[tuple[int, bytes]]]:
@@ -452,6 +631,7 @@ def _layout_slab(items: list[tuple[int, TensorInput]], descs: dict[int, DynamoTe
             data_offset=off, byte_length=len(t.data), layout_flags=t.layout_flags,
             group_size=t.group_size, aux_offset=aux_off, aux_bytes=aux_len,
             scalar_scale=t.scalar_scale, tensor_flags=t.tensor_flags, checksum_xxh64=t.checksum_xxh64,
+            reserved=t.reserved,
         )
     return cursor, blobs
 
