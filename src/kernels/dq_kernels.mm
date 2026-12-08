@@ -24,11 +24,12 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemv_r10_i8", "dyn_dq_gemv_r10_i4", "dyn_dq_gemv_r10_i2",
     "dyn_dq_gemv_r12_i8", "dyn_dq_gemv_r12_i4", "dyn_dq_gemv_r12_i2",
     "dyn_dq_gemv_r16_i8", "dyn_dq_gemv_r16_i4", "dyn_dq_gemv_r16_i2",
+    "dyn_dq_gemm_nax_bm16_argmax_i8", "dyn_dq_argmax_blocks",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 
 static_assert(sizeof(DqRotParams) == 32 && sizeof(DqGemvParams) == 48 && sizeof(DqNaxParams) == 64 &&
-                  sizeof(DqGatherParams) == 32,
+                  sizeof(DqGatherParams) == 32 && sizeof(DqArgmaxParams) == 16,
               "shader parameter PODs must match the Metal structs in shaders/common/dyn_dq.h");
 static_assert(dq_gemv_lanes_per_row(64) == 8 && dq_gemv_lanes_per_row(8) == 8 && dq_gemv_lanes_per_row(7) == 4 &&
                   dq_gemv_lanes_per_row(2) == 2 && dq_gemv_lanes_per_row(1) == 1,
@@ -464,6 +465,71 @@ DqKernels::NaxTile DqKernels::nax_tile(uint32_t rows, uint32_t bits) {
         return NaxTile::Bm16;
     }
     return NaxTile::T64x64;
+}
+
+Status DqKernels::argmax_f32_rows(MetalCommandStream& s, const BufferView& logits, uint32_t rows, uint32_t n,
+                                  uint32_t row_stride, const BufferView& out_id, const BufferView& out_val) {
+    if (rows == 0 || n == 0) return bad("argmax_f32_rows: rows / n == 0");
+    DqArgmaxParams p;
+    p.rows = rows;
+    p.blocks = n;
+    p.row_stride = row_stride ? row_stride : n;
+    p.flags = kDqArgmaxImplicitIds;
+    if (!logits.valid() || logits.size < (uint64_t(rows - 1) * p.row_stride + n) * 4) {
+        return bad("argmax_f32_rows: logits buffer too small");
+    }
+    if (!out_id.valid() || out_id.size < uint64_t(rows) * 4 || !out_val.valid() || out_val.size < uint64_t(rows) * 4) {
+        return bad("argmax_f32_rows: out_id / out_val too small");
+    }
+    const BufferView b[4] = {logits, logits, out_id, out_val};
+    return dispatch(s, DqKernel::ArgmaxBlocks, rows, 1, 1024, b, 4, &p, sizeof p);
+}
+
+Status DqKernels::gemm_nax_bm16_argmax(MetalCommandStream& s, const DqGemmNaxArgmaxArgs& a) {
+    Status st = check_weight(a.w, "gemm_nax_bm16_argmax");
+    if (!st.ok()) return st;
+    if (a.w.bits != 8) return bad("gemm_nax_bm16_argmax: INT8 weights only");
+    if (a.rows == 0 || a.rows > kDqNaxBm16MaxRows) return bad("gemm_nax_bm16_argmax: rows must be 1..16");
+    const bool staged = a.amode != DqAMode::Bf16;
+    if (staged && a.w.k % 128 != 0) return bad("gemm_nax_bm16_argmax: staged A modes need k % 128 == 0");
+    if (a.amode == DqAMode::Fused) {
+        st = check_signs(a.signs, a.w.k, "gemm_nax_bm16_argmax");
+        if (!st.ok()) return st;
+    }
+    const uint32_t tiles = div_up(a.w.n, kDqNaxBN);
+    if (!a.scratch.valid() || a.scratch.size < dq_nax_bm16_argmax_scratch_bytes(a.rows, a.w.n)) {
+        return bad("gemm_nax_bm16_argmax: scratch too small (dq_nax_bm16_argmax_scratch_bytes)");
+    }
+    if (!a.out_id.valid() || a.out_id.size < uint64_t(a.rows) * 4 || !a.out_val.valid() ||
+        a.out_val.size < uint64_t(a.rows) * 4) {
+        return bad("gemm_nax_bm16_argmax: out_id / out_val too small");
+    }
+    DqNaxParams p;
+    p.M = a.rows;
+    p.N = a.w.n;
+    p.K = a.w.k;
+    p.G = a.w.group_size;
+    p.x_stride = a.x_stride ? a.x_stride : a.w.k;
+    p.y_stride = a.w.n;  // unused by the argmax epilogue
+    if (staged && p.x_stride % 4) return bad("gemm_nax_bm16_argmax: x_stride must be a multiple of 4 for staged A");
+    p.mode = (a.w.scale_bf16 ? kDqScaleBf16 : 0u) | (opts_.p6h_dq_nax_opt ? 0u : kDqModeNoP6hOpt);
+    p.amode = static_cast<uint32_t>(a.amode);
+    p.sign_mode = a.amode == DqAMode::Fused ? a.signs.mode : 0u;
+    p.seed_lo = uint32_t(a.signs.seed);
+    p.seed_hi = uint32_t(a.signs.seed >> 32);
+    const BufferView b[7] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.scratch, a.scratch, a.scratch};
+    const uint32_t kg = a.w.k / a.w.group_size;
+    const uint32_t tg_bytes = std::max(dq_nax_tg_bytes(staged, kDqNaxBm16, kg, opts_.p6h_dq_nax_opt), kDqNaxArgmaxTgBytes);
+    st = dispatch(s, DqKernel::NaxBm16ArgmaxI8, tiles, 1, kDqNaxThreads, b, 7, &p, sizeof p, tg_bytes);
+    if (!st.ok()) return st;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    DqArgmaxParams q;
+    q.rows = a.rows;
+    q.blocks = tiles;
+    q.row_stride = tiles;
+    const uint64_t half = uint64_t(a.rows) * tiles * 4;
+    const BufferView r[4] = {a.scratch.slice(0, half), a.scratch.slice(half, half), a.out_id, a.out_val};
+    return dispatch(s, DqKernel::ArgmaxBlocks, a.rows, 1, 1024, r, 4, &q, sizeof q);
 }
 
 Status DqKernels::wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a) {

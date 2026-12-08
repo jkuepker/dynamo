@@ -1831,6 +1831,278 @@ void test_bench_bm16() {
 }
 
 // =====================================================================================================================
+// argmax_fused (P6J): dyn_dq_gemm_nax_bm16_argmax_i8 + dyn_dq_argmax_blocks (DqKernels::gemm_nax_bm16_argmax) vs
+// dyn_dq_gemm_nax_bm16_i8 (FP32 logits) + argmax. G0: exact top-1 id (+ bit-exact value), incl. planted lowest-id ties,
+// R = 1, 6, 8, 12, 16; then V = 248320, D = 2048: exactness + paired ABBA vs dyn_dq_gemv_i8 + argmax and vs the BM=16 GEMM +
+// argmax (the three variants differ only in how the [R, V] logits become token ids).
+// =====================================================================================================================
+void cpu_argmax_row(const float* row, uint32_t n, uint32_t* id, float* val) {  // lowest id wins ties
+    uint32_t bi = 0;
+    float bv = row[0];
+    for (uint32_t i = 1; i < n; ++i) {
+        if (row[i] > bv) {
+            bv = row[i];
+            bi = i;
+        }
+    }
+    *id = bi;
+    *val = bv;
+}
+
+struct ArgmaxBufs {
+    Buf logits, scratch, rid, rval, fid, fval;
+    ArgmaxBufs(uint32_t N, uint32_t maxR)
+        : logits(make_buf(uint64_t(maxR) * N * 4)), scratch(make_buf(dq_nax_bm16_argmax_scratch_bytes(maxR, N))),
+          rid(make_buf(maxR * 4)), rval(make_buf(maxR * 4)), fid(make_buf(maxR * 4)), fval(make_buf(maxR * 4)) {}
+};
+
+// Reference (BM=16 NAX FP32 logits -> GPU argmax) and fused, both on the same operands. Reports + returns false on error.
+bool argmax_run_both(const DqWeight& w, const Buf& x, DqAMode amode, uint32_t R, ArgmaxBufs& b, bool ref_too = true) {
+    if (ref_too) {
+        DqGemmNaxArgs g;
+        g.w = w;
+        g.rows = R;
+        g.amode = amode;
+        g.x = x.view();
+        g.y = b.logits.view();
+        g.out_f32 = true;
+        const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+            Status e = DK().gemm_nax(s, g);
+            if (!e.ok()) return e;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            return DK().argmax_f32_rows(s, b.logits.view(), R, w.n, w.n, b.rid.view(), b.rval.view());
+        });
+        if (!st.ok()) {
+            report(false, "argmax ref R=%u: %s", R, st.message.c_str());
+            return false;
+        }
+    }
+    DqGemmNaxArgmaxArgs a;
+    a.w = w;
+    a.x = x.view();
+    a.amode = amode;
+    a.rows = R;
+    a.scratch = b.scratch.view();
+    a.out_id = b.fid.view();
+    a.out_val = b.fval.view();
+    const Status st = run_frame([&](MetalCommandStream& s) -> Status { return DK().gemm_nax_bm16_argmax(s, a); });
+    if (!st.ok()) {
+        report(false, "argmax fused R=%u: %s", R, st.message.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Fused vs reference vs CPU argmax over the materialized logits. Returns #rows that disagree (any source / value bits).
+uint32_t argmax_mismatches(const ArgmaxBufs& b, uint32_t R, uint32_t N) {
+    uint32_t bad = 0;
+    for (uint32_t r = 0; r < R; ++r) {
+        uint32_t cid;
+        float cv;
+        cpu_argmax_row(b.logits.as<float>() + size_t(r) * N, N, &cid, &cv);
+        const bool ok = b.fid.as<uint32_t>()[r] == cid && b.rid.as<uint32_t>()[r] == cid &&
+                        fbits(b.fval.as<float>()[r]) == fbits(cv) && fbits(b.rval.as<float>()[r]) == fbits(cv);
+        if (!ok) {
+            std::printf("    row %u: fused id %u val %.9g | gpu-ref id %u val %.9g | cpu id %u val %.9g\n", r,
+                        b.fid.as<uint32_t>()[r], b.fval.as<float>()[r], b.rid.as<uint32_t>()[r], b.rval.as<float>()[r],
+                        cid, cv);
+        }
+        bad += ok ? 0u : 1u;
+    }
+    return bad;
+}
+
+void test_argmax_fused() {
+    std::printf("\n-- argmax_fused: dyn_dq_gemm_nax_bm16_argmax_i8 + dyn_dq_argmax_blocks vs dyn_dq_gemm_nax_bm16_i8 + argmax "
+                "(G0: exact top-1 incl. lowest-id ties; then V = 248320, D = 2048 ABBA) --\n");
+    if (!DK().has_kernel(DqKernel::NaxBm16ArgmaxI8) || !DK().has_kernel(DqKernel::ArgmaxBlocks) ||
+        !DK().has_kernel(DqKernel::NaxBm16I8)) {
+        report(false, "dyn_dq_gemm_nax_bm16_argmax_i8 / dyn_dq_argmax_blocks missing from the metallib");
+        return;
+    }
+    const DqOpts saved_opts = DK().opts();
+    {
+        DqOpts o = saved_opts;
+        o.p6f_dq_nax_bm16 = true;  // the reference gemm_nax must be the BM=16 tile
+        DK().set_opts(o);
+    }
+    bool tile_ok = true;
+    for (uint32_t R : {1u, 6u, 8u, 12u, 16u}) tile_ok &= DK().nax_tile(R, 8) == DqKernels::NaxTile::Bm16;
+    report(tile_ok, "argmax_fused reference gemm_nax resolves to dyn_dq_gemm_nax_bm16_i8 for R = 1,6,8,12,16");
+    const uint32_t Rs[] = {1, 6, 8, 12, 16};
+
+    // ---------------- G0 on a ragged N (last tile 37 columns): random + planted ties ----------------
+    {
+        const uint32_t K = 2048, N = 8192 + 37, G = 128;
+        struct Case {
+            const char* name;
+            int         kind;  // 0 random | 1 hot {70, 3000, 3001, N-1} | 2 hot {N-1, N-2, 3001, 3000} | 3 all-zero weights
+            bool        bf;
+            DqAMode     am;
+        };
+        const Case cases[] = {{"random", 0, false, DqAMode::Bf16},
+                              {"random bf16-scales", 0, true, DqAMode::Bf16},
+                              {"random fused-A", 0, false, DqAMode::Fused},
+                              {"ties {70,3000,3001,N-1} -> 70", 1, false, DqAMode::Bf16},
+                              {"ties {N-1,N-2,3001,3000} -> 3000", 2, false, DqAMode::Bf16},
+                              {"ties bf16-scales {70,...} -> 70", 1, true, DqAMode::Bf16},
+                              {"all-zero logits -> 0", 3, false, DqAMode::Bf16},
+                              {"all-zero logits fused-A -> 0", 3, false, DqAMode::Fused}};
+        ArgmaxBufs b(N, 16);
+        for (const Case& c : cases) {
+            HostW hw = make_w(N, K, 8, G, 0xA6A6 + uint64_t(c.kind), c.bf);
+            std::vector<uint32_t> hot;
+            int expect = -1;
+            if (c.kind == 1) hot = {70, 3000, 3001, N - 1}, expect = 70;
+            if (c.kind == 2) hot = {N - 1, N - 2, 3001, 3000}, expect = 3000;
+            if (c.kind == 3) {
+                std::fill(hw.q.begin(), hw.q.end(), int8_t(0));
+                expect = 0;
+            }
+            for (uint32_t n : hot) {
+                for (uint32_t k = 0; k < K; ++k) hw.q[size_t(n) * K + k] = 127;
+                for (uint32_t g = 0; g < K / G; ++g) hw.s[size_t(n) * (K / G) + g] = c.bf ? f2bf(1.0f / 512.0f) : f2h(1.0f / 512.0f);
+            }
+            pack_w(hw);
+            const DevW dw = upload(hw);
+            std::vector<float> xf = rand_vec(size_t(16) * K, 0x77 + uint64_t(c.kind), 1.0);
+            if (!hot.empty()) {
+                for (auto& v : xf) v = 1.0f + 0.5f * v;  // strictly positive => the all-127 rows dominate every row
+            }
+            const Buf x = upload_vec(to_bf(xf));
+            uint32_t bad = 0, tie_bad = 0, lit_bad = 0;
+            bool ran = true;
+            for (uint32_t R : Rs) {
+                if (!(ran = argmax_run_both(dw.w, x, c.am, R, b))) break;
+                bad += argmax_mismatches(b, R, N);
+                for (uint32_t r = 0; r < R; ++r) {
+                    const float* lg = b.logits.as<float>() + size_t(r) * N;
+                    for (uint32_t n : hot) tie_bad += fbits(lg[n]) != fbits(lg[hot[0]]) ? 1u : 0u;
+                    lit_bad += (expect >= 0 && b.fid.as<uint32_t>()[r] != uint32_t(expect)) ? 1u : 0u;
+                }
+            }
+            if (!ran) continue;
+            report(bad == 0 && tie_bad == 0 && lit_bad == 0,
+                   "argmax_fused [%u->%u] %s, R = 1,6,8,12,16: %u row mismatches (fused vs ref vs CPU), planted logits %s, %u "
+                   "wrong lowest-id results",
+                   K, N, c.name, bad, tie_bad == 0 ? "bit-equal" : "NOT equal", lit_bad);
+        }
+        // rejects: rows > 16, wrong bits
+        {
+            DqGemmNaxArgmaxArgs a;
+            a.rows = 17;
+            const HostW hw = make_w(256, K, 8, G, 1);
+            const DevW dw = upload(hw);
+            const Buf x = upload_vec(to_bf(rand_vec(size_t(17) * K, 3, 1.0)));
+            a.w = dw.w;
+            a.x = x.view();
+            a.amode = DqAMode::Bf16;
+            a.scratch = b.scratch.view();
+            a.out_id = b.fid.view();
+            a.out_val = b.fval.view();
+            const Status st = run_frame([&](MetalCommandStream& ss) -> Status { return DK().gemm_nax_bm16_argmax(ss, a); });
+            report(!st.ok(), "gemm_nax_bm16_argmax rejects rows = 17");
+        }
+    }
+
+    // ---------------- LM-head scale: V = 248320, D = 2048 ----------------
+    const uint32_t V = 248320, D = 2048, G = 128;
+    Buf wq = make_buf(uint64_t(V) * D), ws = make_buf(uint64_t(V) * (D / G) * 2);
+    for (uint64_t i = 0; i < uint64_t(V) * D / 8; ++i) wq.as<uint64_t>()[i] = mix64(0x1234ull + i);
+    for (uint64_t i = 0; i < uint64_t(V) * (D / G); ++i) {
+        ws.as<uint16_t>()[i] = f2h(float((0.5 + double(mix64(0x9999ull + i) >> 40) * (1.0 / 16777216.0)) / 8192.0));
+    }
+    DqWeight w;
+    w.q = wq.view();
+    w.scales = ws.view();
+    w.n = V;
+    w.k = D;
+    w.bits = 8;
+    w.group_size = G;
+    const Buf xb = upload_vec(to_bf(rand_vec(size_t(16) * D, 0x51, 1.0)));
+    ArgmaxBufs b(V, 16);
+    {
+        uint32_t bad = 0;
+        bool ran = true;
+        for (uint32_t R : {1u, 6u, 8u, 12u, 16u}) {
+            if (!(ran = argmax_run_both(w, xb, DqAMode::Bf16, R, b))) break;
+            bad += argmax_mismatches(b, R, V);
+        }
+        if (ran) report(bad == 0, "argmax_fused V=%u D=%u R = 1,6,8,12,16: %u row mismatches (fused vs BM16 GEMM + argmax vs CPU)", V, D, bad);
+    }
+
+    // ---------------- paired ABBA (cycle 0 dropped): GEMV + argmax | BM16 GEMM + argmax | fused ----------------
+    std::printf("  ABBA x6 per R (cycle 0 dropped); log macmon alongside (AGENTS.md §6)\n");
+    bool ok = true;
+    const Buf xt = upload_vec(rand_vec(size_t(16) * D, 0x61, 1.0));
+    const uint32_t S = dq_gemv_split_k(V, D, 8);
+    Buf part = make_buf(S > 1 ? uint64_t(S) * 16 * V * 4 : 16);
+    constexpr uint32_t kIters = 8;
+    uint32_t wins_gemv = 0, wins_gemm = 0, nr = 0;
+    for (uint32_t R : {6u, 8u, 12u, 16u}) {
+        auto run = [&](uint32_t v) -> double {
+            auto enc = [&](MetalCommandStream& s) -> Status {
+                for (uint32_t i = 0; i < kIters; ++i) {
+                    Status st;
+                    if (v == 0) {
+                        DqGemvArgs g;
+                        g.w = w;
+                        g.xt = xt.view();
+                        g.y = b.logits.view();
+                        g.part = part.view();
+                        g.rows = R;
+                        g.out_f32 = true;
+                        st = DK().gemv(s, g);
+                        if (!st.ok()) return st;
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        st = DK().argmax_f32_rows(s, b.logits.view(), R, V, V, b.rid.view(), b.rval.view());
+                    } else if (v == 1) {
+                        DqGemmNaxArgs g;
+                        g.w = w;
+                        g.rows = R;
+                        g.amode = DqAMode::Bf16;
+                        g.x = xb.view();
+                        g.y = b.logits.view();
+                        g.out_f32 = true;
+                        st = DK().gemm_nax(s, g);
+                        if (!st.ok()) return st;
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        st = DK().argmax_f32_rows(s, b.logits.view(), R, V, V, b.rid.view(), b.rval.view());
+                    } else {
+                        DqGemmNaxArgmaxArgs a;
+                        a.w = w;
+                        a.x = xb.view();
+                        a.amode = DqAMode::Bf16;
+                        a.rows = R;
+                        a.scratch = b.scratch.view();
+                        a.out_id = b.fid.view();
+                        a.out_val = b.fval.view();
+                        st = DK().gemm_nax_bm16_argmax(s, a);
+                    }
+                    if (!st.ok()) return st;
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+            time_frame(enc, kIters, &ok);  // warm-up
+            return time_frame(enc, kIters, &ok);
+        };
+        const AbRes r = abba(3, 6, run);
+        ++nr;
+        wins_gemv += r.med[2] < r.med[0] ? 1u : 0u;
+        wins_gemm += r.med[2] < r.med[1] ? 1u : 0u;
+        std::printf("  [BENCH] lm-head argmax i8 [%u->%u] R=%2u: GEMV+argmax %.1f us | BM16 GEMM+argmax %.1f us | FUSED %.1f us "
+                    "=> fused %.3fx vs GEMV (%+.1f%%), %.3fx vs BM16 GEMM (%+.1f%%) (fused cycle spread %.1f..%.1f us)\n",
+                    D, V, R, r.med[0], r.med[1], r.med[2], r.med[0] / r.med[2], (r.med[0] / r.med[2] - 1.0) * 100.0,
+                    r.med[1] / r.med[2], (r.med[1] / r.med[2] - 1.0) * 100.0, r.lo[2], r.hi[2]);
+    }
+    std::printf("  [BENCH] lm-head argmax: fused faster than GEMV+argmax on %u / %u R, than BM16 GEMM+argmax on %u / %u R\n",
+                wins_gemv, nr, wins_gemm, nr);
+    DK().set_opts(saved_opts);
+    report(ok, "argmax_fused ABBA dispatches completed (timings are informational)");
+}
+
+// =====================================================================================================================
 // Phase G: STRICT GEMV R = 1..16 (dyn_dq_gemv_{i8,i4,i2} R <= 8 | monomorphic dyn_dq_gemv_r{6,8,10,12,16}_* + the tiered
 // wave plan for R = 9..16)
 // =====================================================================================================================
@@ -2688,7 +2960,8 @@ int main(int argc, char** argv) {
                            {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
                            {"linear", test_linear},     {"hc_fuse", test_hc_fuse},       {"gather", test_gather},
                            {"nax_tiles", test_nax_tiles}, {"bench", test_bench},
-                           {"bench_bm16", test_bench_bm16}, {"gemv_r16", test_gemv_r16},
+                           {"bench_bm16", test_bench_bm16}, {"argmax_fused", test_argmax_fused},
+                           {"gemv_r16", test_gemv_r16},
                            {"r16_opts", test_r16_opts},     {"bench_r16", test_bench_r16},
                            {"p6h_opts", test_p6h_opts},     {"bench_p6h", test_bench_p6h, true}};
         int ran = 0;

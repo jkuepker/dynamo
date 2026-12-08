@@ -187,6 +187,8 @@ Status Qwen4NaxKernels::dense_gemm(MetalCommandStream& s, const NaxDenseGemmArgs
         bm = 32; nsg = 2; k = NaxKernel::Dense32x64;
     } else if (tile == NaxDenseTile::T128x64) {
         bm = 128; nsg = 8; k = NaxKernel::Dense128x64;
+    } else if (tile == NaxDenseTile::T16x64) {
+        bm = 16; nsg = 4; k = NaxKernel::Dense16x64;
     }
     const uint32_t tiles_m = ceil_div(a.m, bm);
     const uint32_t tiles_n = ceil_div(a.n, 64u);

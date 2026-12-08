@@ -159,3 +159,20 @@ kernel void qw4_bf16_dense_prefill_nax_128x64(
 {
     qw4_dense_kernel<128, 64, 8>(x, w, y, hc_x, hc_inj, p, tg);
 }
+
+// P6J small-M tile (BM = 16 x BN = 64) for batched decode / tree verify M = 6..16 (one 16-row NAX tile per N-strip, no
+// padding to 32). Same epilogues (mode 0 / 1 / 2, out_f32) and swizzle as the 32x64 / 64x64 / 128x64 tiles.
+kernel void qw4_bf16_dense_prefill_nax_16x64(
+    device bfloat*             x      [[buffer(0)]],
+    device bfloat*             w      [[buffer(1)]],
+    device void*               y      [[buffer(2)]],
+    device ushort*             hc_x   [[buffer(3)]],
+    device const ushort*       hc_inj [[buffer(4)]],
+    constant Qw4NaxGemmParams& p      [[buffer(5)]],
+    uint2                      tg     [[threadgroup_position_in_grid]])
+{
+    // NSG = 4 (128 threads): paired ABBA (fleetq #17375, M5 Max, M = 6/8/12/16 x [2048->2048, 2048->4096, 2048->6144,
+    // 4096->2048]) measured NSG = 4 faster than NSG = 2 on 15/16 hot and 16/16 cold cells (geomean time 0.883x hot,
+    // 0.952x cold).
+    qw4_dense_kernel<16, 64, 4>(x, w, y, hc_x, hc_inj, p, tg);
+}

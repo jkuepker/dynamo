@@ -54,3 +54,74 @@ DQ_NAX_BF_KERNEL(i4, int4b_format)
 
 DQ_NAX_BM16_KERNEL(i8, int8_t)
 DQ_NAX_BM16_KERNEL(i4, int4b_format)
+
+// P6J fused BM=16 INT8 LM-head argmax, stage 1: the dyn_dq_gemm_nax_bm16_i8 tile, but the epilogue reduces every row of the
+// 16 x 64 FP32 tile to (max, lowest id of max) and writes ONE partial per (row, N tile) instead of the [R, N] logits:
+//   y = scratch: FP32 vals [M, T] then u32 ids [M, T] (T = ceil(N / 64)). hc_x / hc_inj are unused.
+// Same buffers / A modes / FP32 accumulation as dyn_dq_gemm_nax_bm16_i8 (=> the same winner as argmax(OUT_F32 logits)).
+// threadgroup(0) must hold >= 4 KiB (16 x 64 FP32 reduction tile aliasing the scale / A staging).
+kernel void dyn_dq_gemm_nax_bm16_argmax_i8(
+    device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]], device const void* x [[buffer(2)]],
+    device const uint* sign_bits [[buffer(3)]], device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],
+    device const ushort* hc_inj [[buffer(6)]], constant DqNaxParams& p [[buffer(7)]],
+    threadgroup bfloat* stage [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    dq_nax_gemm_bf_dispatch<int8_t, 16u, true>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, nullptr,
+                                               nullptr);
+}
+
+// Stage 2: one threadgroup (1024 threads) per row reduces `blocks` (max, id) candidates with the exact greedy order
+// `val > best || (val == best && id < best_id)` (a total order => the result is independent of the reduction tree).
+// DQ_ARGMAX_IMPLICIT_IDS: candidates are raw FP32 logits (id = index) — the baseline argmax over materialized logits.
+kernel void dyn_dq_argmax_blocks(device const float* vals [[buffer(0)]], device const uint* ids [[buffer(1)]],
+                                 device uint* out_id [[buffer(2)]], device float* out_val [[buffer(3)]],
+                                 constant DqArgmaxParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.rows) {
+        return;
+    }
+    threadgroup float tv[32];
+    threadgroup uint ti[32];
+    const bool implicit_ids = (p.flags & DQ_ARGMAX_IMPLICIT_IDS) != 0u;
+    const ulong base = ulong(row) * ulong(p.row_stride);
+    float best = -FLT_MAX;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint b = tid; b < p.blocks; b += 1024u) {
+        const float v = vals[base + b];
+        const uint i = implicit_ids ? b : ids[base + b];
+        if (dq_argmax_better(v, i, best, best_i)) {
+            best = v;
+            best_i = i;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_xor(best, ushort(off));
+        const uint oi = simd_shuffle_xor(best_i, ushort(off));
+        if (dq_argmax_better(ov, oi, best, best_i)) {
+            best = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        tv[sg] = best;
+        ti[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        best = tv[lane];
+        best_i = ti[lane];
+        for (uint off = 16u; off > 0u; off >>= 1) {
+            const float ov = simd_shuffle_xor(best, ushort(off));
+            const uint oi = simd_shuffle_xor(best_i, ushort(off));
+            if (dq_argmax_better(ov, oi, best, best_i)) {
+                best = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_id[row] = best_i;
+            out_val[row] = best;
+        }
+    }
+}

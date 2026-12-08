@@ -64,6 +64,15 @@ struct DqNaxParams {
 #define DQ_A_F32 1u    // A = pre-rotated FP32 x~, staged as rA(x~) into threadgroup memory
 #define DQ_A_FUSED 2u  // A = BF16 x (unrotated): register WHT-128 (+σ) fused into the A-tile staging
 
+// dyn_dq_argmax_blocks: stage 2 of the fused LM-head argmax (and a plain FP32 row argmax with DQ_ARGMAX_IMPLICIT_IDS).
+struct DqArgmaxParams {
+    uint rows;        // R
+    uint blocks;      // candidates per row (N tiles of the NAX stage 1, or N logits when ids are implicit)
+    uint row_stride;  // elements between rows of vals / ids
+    uint flags;       // DQ_ARGMAX_*
+};
+#define DQ_ARGMAX_IMPLICIT_IDS 1u  // candidate id = its index in the row (vals = raw FP32 logits; the ids buffer is unused)
+
 // dyn_dq_row_i4_gather
 struct DqGatherParams {
     uint tokens, dim, table_rows, heads, copies, out_stride, mode, pad0;
@@ -391,6 +400,66 @@ static inline void dq_nax_stage_a(threadgroup bfloat* stage, device const void* 
     }
 }
 
+// Total order for the greedy argmax: larger value wins, an exact tie goes to the LOWEST index (AGENTS.md §4). Being a
+// total order, any reduction tree gives the same result (deterministic).
+static inline bool dq_argmax_better(float v, uint i, float best, uint best_i) {
+    return v > best || (v == best && i < best_i);
+}
+
+// Fused LM-head argmax epilogue (BM = 16 tile, 128 threads): instead of storing the [16, 64] FP32 tile, reduce each row to
+// its (max, lowest-id-of-max) over the 64 columns and write ONE partial per (row, N tile):
+//   part vals  FP32 [M, T]  at y            (T = ceil(N / 64); this tile = column t.x)
+//   part ids   u32  [M, T]  right behind them
+// The FP32 accumulators are exactly the ones the OUT_F32 store would have written (same K loop / epilogue), so the winner
+// is the argmax of the materialized logits. `tg` = 16 x 64 floats of threadgroup memory (the host guarantees >= 4 KiB).
+template <typename CT>
+static inline void dq_nax_argmax_epilogue(thread CT& acc, device void* y, constant DqNaxParams& p, uint m0, uint n0,
+                                          uint tile, threadgroup float* tg, uint tid) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the K loop's scale tables alias `tg`
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto c = acc.get_multidimensional_index(i);
+            tg[uint(c[1]) * DQ_NAX_BN + uint(c[0])] = acc[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tid >> 3;  // 16 rows x 8 threads; each thread scans 8 ascending columns
+    const uint sub = tid & 7u;
+    float best = -FLT_MAX;
+    uint best_i = 0xFFFFFFFFu;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint cn = sub * 8u + j;
+        const uint n = n0 + cn;
+        if (n < p.N) {
+            const float v = tg[row * DQ_NAX_BN + cn];
+            if (dq_argmax_better(v, n, best, best_i)) {
+                best = v;
+                best_i = n;
+            }
+        }
+    }
+    // The 8 threads of a row live in one simdgroup (aligned groups of 8 lanes): all lanes shuffle, rows >= M just skip the store.
+    _Pragma("clang loop unroll(full)")
+    for (uint off = 1u; off < 8u; off <<= 1) {
+        const float ov = simd_shuffle_xor(best, ushort(off));
+        const uint oi = simd_shuffle_xor(best_i, ushort(off));
+        if (dq_argmax_better(ov, oi, best, best_i)) {
+            best = ov;
+            best_i = oi;
+        }
+    }
+    const uint m = m0 + row;
+    if (sub == 0u && m < p.M) {
+        const uint T = (p.N + DQ_NAX_BN - 1u) / DQ_NAX_BN;
+        device float* pv = reinterpret_cast<device float*>(y);
+        device uint* pi = reinterpret_cast<device uint*>(pv + ulong(p.M) * ulong(T));
+        pv[ulong(m) * ulong(T) + tile] = best;
+        pi[ulong(m) * ulong(T) + tile] = best_i;
+    }
+}
+
 template <bool FULL, typename CT>
 static inline void dq_nax_scale_acc_tg(thread CT& part, thread CT& acc, threadgroup const float* tg_s) {
     _Pragma("clang loop unroll(full)")
@@ -424,7 +493,7 @@ static inline void dq_nax_scale_acc_tg2(thread CT& p0, thread CT& p1, thread CT&
 
 // bfloat A x {int8_t | int4b_format | int2b_format} B (device) -> FP32, tilek = G, group-scale epilogue per chunk.
 // FULL = interior tile (static slices, no bounds predicates); the K loop / epilogue order is identical either way.
-template <typename TB, uint G, uint AMODE, bool FULL, uint BMT = DQ_NAX_BM>
+template <typename TB, uint G, uint AMODE, bool FULL, uint BMT = DQ_NAX_BM, bool ARGMAX = false>
 static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushort* s, device const void* x,
                                        device const uint* sign_bits, device void* y, device ushort* hc_x,
                                        device const ushort* hc_inj, constant DqNaxParams& p, uint m0,
@@ -534,7 +603,11 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
                 dq_nax_scale_acc_tg<FULL>(p0, acc, tg_s0);
             }
         }
-        dq_nax_store_bf_or_tile<BN, BM, FULL>(acc, op, sA0, sB0, y, hc_x, hc_inj, p, m0, n0);
+        if constexpr (ARGMAX) {
+            dq_nax_argmax_epilogue(acc, y, p, m0, n0, n0 / DQ_NAX_BN, reinterpret_cast<threadgroup float*>(stage), tid);
+        } else {
+            dq_nax_store_bf_or_tile<BN, BM, FULL>(acc, op, sA0, sB0, y, hc_x, hc_inj, p, m0, n0);
+        }
     } else {
         // The staged A tile is always a full BM x 128 block (rows >= M staged as 0).
         using TAT = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
@@ -605,11 +678,15 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
                 dq_nax_scale_acc_tg<FULL>(part, acc, tg_s0);
             }
         }
-        dq_nax_store_bf_or_tile<BN, BM, FULL>(acc, op, sA0, sB0, y, hc_x, hc_inj, p, m0, n0);
+        if constexpr (ARGMAX) {
+            dq_nax_argmax_epilogue(acc, y, p, m0, n0, n0 / DQ_NAX_BN, reinterpret_cast<threadgroup float*>(stage), tid);
+        } else {
+            dq_nax_store_bf_or_tile<BN, BM, FULL>(acc, op, sA0, sB0, y, hc_x, hc_inj, p, m0, n0);
+        }
     }
 }
 
-template <typename TB, uint G, uint AMODE, uint BMT>
+template <typename TB, uint G, uint AMODE, uint BMT, bool ARGMAX = false>
 static inline void dq_nax_gemm_bf(device const uchar* w, device const ushort* s, device const void* x,
                                   device const uint* sign_bits, device void* y, device ushort* hc_x,
                                   device const ushort* hc_inj, constant DqNaxParams& p, uint2 tg,
@@ -635,16 +712,16 @@ static inline void dq_nax_gemm_bf(device const uchar* w, device const ushort* s,
     const uint m0 = t.y * BMT;
     const uint n0 = t.x * DQ_NAX_BN;
     if (m0 + BMT <= p.M && n0 + DQ_NAX_BN <= p.N) {  // threadgroup-uniform
-        dq_nax_gemm_bf_tile<TB, G, AMODE, true, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, m0, n0, sg, lane, stage,
+        dq_nax_gemm_bf_tile<TB, G, AMODE, true, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, m0, n0, sg, lane, stage,
                                                      tg_s0, tg_s1);
     } else {
-        dq_nax_gemm_bf_tile<TB, G, AMODE, false, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, m0, n0, sg, lane, stage,
+        dq_nax_gemm_bf_tile<TB, G, AMODE, false, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, m0, n0, sg, lane, stage,
                                                       tg_s0, tg_s1);
     }
 }
 
 // Runtime (G, amode) -> monomorphic instantiation (uniform switch). BMT = output tile rows (64 default, 16 small-M).
-template <typename TB, uint BMT = DQ_NAX_BM>
+template <typename TB, uint BMT = DQ_NAX_BM, bool ARGMAX = false>
 static inline void dq_nax_gemm_bf_dispatch(device const uchar* w, device const ushort* s, device const void* x,
                                            device const uint* sign_bits, device void* y, device ushort* hc_x,
                                            device const ushort* hc_inj, constant DqNaxParams& p,
@@ -652,24 +729,24 @@ static inline void dq_nax_gemm_bf_dispatch(device const uchar* w, device const u
                                            threadgroup float* tg_s0, threadgroup float* tg_s1) {
     if (p.G == 128u) {
         if (p.amode == DQ_A_FUSED) {
-            dq_nax_gemm_bf<TB, 128u, DQ_A_FUSED, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage,
+            dq_nax_gemm_bf<TB, 128u, DQ_A_FUSED, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage,
                                                       tg_s0, tg_s1);
         } else if (p.amode == DQ_A_F32) {
-            dq_nax_gemm_bf<TB, 128u, DQ_A_F32, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
+            dq_nax_gemm_bf<TB, 128u, DQ_A_F32, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
                                                     tg_s1);
         } else {
-            dq_nax_gemm_bf<TB, 128u, DQ_A_BF16, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage,
+            dq_nax_gemm_bf<TB, 128u, DQ_A_BF16, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage,
                                                      tg_s0, tg_s1);
         }
     } else {
         if (p.amode == DQ_A_FUSED) {
-            dq_nax_gemm_bf<TB, 64u, DQ_A_FUSED, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
+            dq_nax_gemm_bf<TB, 64u, DQ_A_FUSED, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
                                                      tg_s1);
         } else if (p.amode == DQ_A_F32) {
-            dq_nax_gemm_bf<TB, 64u, DQ_A_F32, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
+            dq_nax_gemm_bf<TB, 64u, DQ_A_F32, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
                                                    tg_s1);
         } else {
-            dq_nax_gemm_bf<TB, 64u, DQ_A_BF16, BMT>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
+            dq_nax_gemm_bf<TB, 64u, DQ_A_BF16, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
                                                     tg_s1);
         }
     }

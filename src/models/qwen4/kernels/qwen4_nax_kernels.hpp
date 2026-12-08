@@ -44,6 +44,7 @@ enum class NaxKernel : uint32_t {
     QsaScoreNax64,  // M5 QSA indexer scoring, BM = 64
     QsaScoreNax32,  // M5 QSA indexer scoring, BM = 32
     QsaScoreM2,     // M2 qw4_qsa_score (IEEE-strict) — rollback / unaligned fallback of qsa_score()
+    Dense16x64,     // P6J small-M tile, BM = 16, NSG = 4
     Count
 };
 
@@ -66,6 +67,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_qsa_score_nax",
     "qw4_qsa_score_nax_bm32",
     "qw4_qsa_score",
+    "qw4_bf16_dense_prefill_nax_16x64",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -87,7 +89,7 @@ enum class NaxDenseMode : uint32_t {
     HcWrite = 2,  // Y = rA(acc); X_s <- rA(X_s + rA(Y * inj_s))  (== Qwen4Kernels::bf16_gemv hc_fuse)
 };
 
-enum class NaxDenseTile : uint32_t { Auto = 0, T32x64, T64x64, T128x64 };
+enum class NaxDenseTile : uint32_t { Auto = 0, T32x64, T64x64, T128x64, T16x64 };
 
 struct NaxDenseGemmArgs {
     BufferView   x;                 // BF16 [m, x_stride]
