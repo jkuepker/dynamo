@@ -53,10 +53,18 @@ struct AttnParams {
 struct SwigluParams {
     uint32_t T, I, pad0, pad1;
 };
+struct FuseParams {  // Qw4DfFuseParams (bf16 == 1: BF16 rA(x') + row sums for the NAX operand mode)
+    uint32_t T = 0, H = 0, group_size = 0, G = 0, branch = 0, has_res = 0, nsign = 0, slot_stride = 0;
+    uint32_t out_stride = 0, x_stride = 0, bf16 = 0, rs_stride = 0;
+    float    eps = 0.0f;
+    uint32_t nblk = 1, grid_blk = 1, pad4 = 0;
+};
+static_assert(sizeof(FuseParams) == 64, "param ABI");
 static_assert(sizeof(LinParams) == 32 && sizeof(NormParams) == 32 && sizeof(ConvParams) == 32, "param ABI");
 static_assert(sizeof(RopeParams) == 48 && sizeof(AttnParams) == 48 && sizeof(SwigluParams) == 16, "param ABI");
 
 constexpr uint64_t kPage = 16384;
+constexpr uint32_t kRsSlotFloats = 16;  // row-sum floats per rotated slot (>= kMaxTokensPerStep rows)
 
 Status err(ErrorCode c, const std::string& m) { return Status::Err(c, "dflash2: " + m); }
 Status bad(const std::string& m) { return err(ErrorCode::InvalidArgument, m); }
@@ -831,6 +839,13 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
     DF_TRY(dev.get_pipeline("qw4_df_attn", &pipes_.attn));
     DF_TRY(dev.get_pipeline("qw4_df_swiglu", &pipes_.swiglu));
     DF_TRY(dev.get_pipeline("qw4_df_tap_store", &pipes_.tap_store));
+    if (fmt_ == DFlash2WeightFormat::Fitq) {
+        DF_TRY(dev.get_pipeline("qw4_df_rmsnorm_rot2048", &pipes_.rn_rot));
+        DF_TRY(dev.get_pipeline("qw4_df_conv1_rmsnorm_rot2048", &pipes_.conv1_rn_rot));
+        DF_TRY(dev.get_pipeline("qw4_df_conv0_rot2048", &pipes_.conv0_rot));
+        DF_TRY(dev.get_pipeline("qw4_df_swiglu_rot2048", &pipes_.swiglu_rot));
+        DF_TRY(dev.get_pipeline("qw4_df_rot2048_2d", &pipes_.rot2d));
+    }
 
     // RoPE inverse frequencies, FP32 like torch's default init: 1 / theta ^ (float(2i) / hd).
     const uint32_t half = c.head_dim / 2;
@@ -875,6 +890,40 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
         fitq_kmax_ = std::max({c.fc_in(), c.inter, c.hidden, c.q_dim()});
         fitq_nmax_ = std::max({c.hidden, c.inter, c.kp_dim(), c.sel_rank, c.q_dim()});
         DF_TRY(alloc(fitq_linear_workspace_bytes(kDfMaxIngestRows, fitq_kmax_, fitq_nmax_, 8u), &fitq_ws_));
+        // Phase H: shape gate (resolved once; zero env lookups on the hot path). The fused kernels are specialised
+        // for hidden == 2048 and rot_in == 2048 on every linear; 2 * layers rotations must fit the 10-sign kernel.
+        bool gate = opt_on_ && c.hidden == 2048 && c.inter % 2048 == 0 && c.q_dim() % 2048 == 0 &&
+                    c.fc_in() % 2048 == 0 && c.block_size <= kMaxTokensPerStep && 2u * c.layers <= 10u &&
+                    c.conv_groups != 0 && c.hidden % c.conv_groups == 0 && c.head_dim == 128;
+        auto rot_ok = [&](const Lin& w) { return w.rot_in == 2048 && w.sign_in.valid() && w.k % 2048 == 0; };
+        gate = gate && rot_ok(fc_) && rot_ok(selproj_w_);
+        for (const Layer& L : layers_) {
+            gate = gate && rot_ok(L.q) && rot_ok(L.k) && rot_ok(L.v) && rot_ok(L.o) && rot_ok(L.gate) &&
+                   rot_ok(L.up) && rot_ok(L.down) && rot_ok(L.a_kp) && rot_ok(L.m_kp);
+        }
+        p6h_gate_ = gate;
+        const char* no_h = std::getenv("DYNAMO_NO_P6H_DF_OPT");
+        p6h_env_off_ = no_h != nullptr && no_h[0] != '\0' && std::string_view(no_h) != "0";
+        p6h_opt_on_ = gate && !p6h_env_off_;
+        if (gate) {
+            xrm_slot_bytes_ = round_up(uint64_t(kMaxTokensPerStep) * fitq_kmax_ * 4u, 256u);
+            DF_TRY(alloc(xrm_slot_bytes_ * 10u, &xrm_));
+            DF_TRY(alloc(uint64_t(10u) * kRsSlotFloats * 4u, &rsm_));
+            bool ro1_all = fc_.fq.rot_out == 1 && selproj_w_.fq.rot_out == 1;
+            for (const Layer& L : layers_) {
+                for (const Lin* w : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down, &L.a_kp, &L.m_kp}) {
+                    ro1_all = ro1_all && w->fq.rot_out == 1;
+                }
+            }
+            p6h_nax16_ok_ = ro1_all;
+            const char* nx = std::getenv("DYNAMO_P6H_DF_NAX16");
+            p6h_nax16_ = p6h_opt_on_ && p6h_nax16_ok_ && nx != nullptr && nx[0] != '\0' && std::string_view(nx) != "0";
+        }
+        // Proven-winner defaults (all behind DYNAMO_NO_P6H_DF_OPT): gemv_ro1 for T <= 8, BM=16 for ingest n > 8.
+        const char* nw = std::getenv("DYNAMO_NO_P6H_WIDE_BM16");
+        p6h_wide_bm16_ = p6h_nax16_ok_ && !(nw != nullptr && nw[0] != '\0' && std::string_view(nw) != "0");
+        p6h_ro1_ = fitq_k_ != nullptr && fitq_k_->opts().gemv_ro1;
+        apply_fitq_p6h();
     }
     slots_.assign(opts.slots, Slot{});
     for (Slot& s : slots_) {
@@ -905,11 +954,8 @@ Status Qwen4DFlash2::encode_linear(MetalCommandStream& s, const Lin& w, const Bu
         return Status::Ok();
     }
     if (opt_on_ && rows <= kMaxTokensPerStep) {
-        auto align256 = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
         const uint64_t xr_bytes = std::max<uint64_t>(uint64_t(rows) * w.k * 4u, 16u);
-        const uint64_t xr_cap = align256(uint64_t(kMaxTokensPerStep) * fitq_kmax_ * 4u);
         const BufferView x_rot = fitq_ws_.view(0, xr_bytes);
-        const BufferView part = fitq_ws_.view(xr_cap, fitq_ws_.size - xr_cap);
         const uint64_t saddr = w.sign_in.valid() ? w.sign_in.gpu_addr : 0ull;
         const bool hit = fq_rot_.valid && fq_rot_.x_addr == x.gpu_addr && fq_rot_.sign_addr == saddr &&
                          fq_rot_.rot_in == w.rot_in && fq_rot_.k == w.k && fq_rot_.rows == rows;
@@ -928,31 +974,7 @@ Status Qwen4DFlash2::encode_linear(MetalCommandStream& s, const Lin& w, const Bu
             s.stage_barrier(StageBarrier::DispatchToDispatch);
             fq_rot_ = FqRot{true, x.gpu_addr, saddr, w.rot_in, w.k, rows};
         }
-        uint32_t sk = 1u;
-        if (allow_split_k && (w.k % 16u) == 0u) {
-            const uint32_t kt = w.k / 16u;
-            if (w.n <= 512u && (kt % 8u) == 0u) sk = 8u;
-            else if (w.n <= 2048u && (kt % 4u) == 0u) sk = 4u;
-            if (uint64_t(sk) * kMaxTokensPerStep * w.n * 4u > part.size) sk = 1u;
-        }
-        FitqGemvArgs g;
-        g.code = w.fq.code;
-        g.streams = w.fq.streams;
-        g.s_row = w.fq.s_row;
-        g.out_signs = w.fq.out_signs;
-        g.x_rot = x_rot;
-        g.y = y;
-        g.part = part;
-        g.rows = rows;
-        g.n = w.n;
-        g.k = w.k;
-        g.rot_out = w.fq.rot_out;
-        g.split_k = sk;
-        g.x_stride = w.k;
-        g.y_stride = y_stride;
-        g.unit = w.fq.unit;
-        g.out_f32 = out_f32;
-        return fitq_k_->gemv(s, g);
+        return encode_gemv_rot(s, w, x_rot, rows, y, y_stride, out_f32, allow_split_k);
     }
     rot_reset();
     FitqLinearArgs a;
@@ -969,6 +991,413 @@ Status Qwen4DFlash2::encode_linear(MetalCommandStream& s, const Lin& w, const Bu
     a.out_f32   = out_f32;
     DF_TRY(fitq_k_->linear(s, a));
     s.stage_barrier(StageBarrier::DispatchToDispatch);  // the FITQ workspace is shared by every linear
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase H helpers
+// ---------------------------------------------------------------------------------------------------------
+Status Qwen4DFlash2::encode_gemv_rot(MetalCommandStream& s, const Lin& w, const BufferView& x_rot, uint32_t rows,
+                                     const BufferView& y, uint32_t y_stride, bool out_f32, bool allow_split_k) {
+    const BufferView xbase = xrm_.view();
+    if (p6h_nax16_ && x_rot.gpu_addr >= xbase.gpu_addr && x_rot.gpu_addr < xbase.gpu_addr + xbase.size) {
+        // BF16 operand mode: x_rot is a slot of xrm_ holding rA(x') (+ row sums in rsm_) -> BM=16 NAX tile.
+        const uint64_t slot = (x_rot.gpu_addr - xbase.gpu_addr) / xrm_slot_bytes_;
+        FitqGemmNaxArgs g;
+        g.code = w.fq.code;
+        g.streams = w.fq.streams;
+        g.s_row = w.fq.s_row;
+        g.out_signs = w.fq.out_signs;
+        g.x_bf16 = x_rot;
+        g.row_sums = rsm_.view(slot * kRsSlotFloats * 4u, kRsSlotFloats * 4u);
+        g.y = y;
+        g.rows = rows;
+        g.n = w.n;
+        g.k = w.k;
+        g.rot_out = w.fq.rot_out;
+        g.unit = w.fq.unit;
+        g.u8_direct = false;
+        return fitq_k_->gemm_nax_bm16(s, g, out_f32, w.k, y_stride);
+    }
+    const uint64_t xr_cap = round_up(uint64_t(kMaxTokensPerStep) * fitq_kmax_ * 4u, 256u);
+    const BufferView part = fitq_ws_.view(xr_cap, fitq_ws_.size - xr_cap);
+    uint32_t sk = 1u;
+    if (allow_split_k && (w.k % 16u) == 0u) {
+        const uint32_t kt = w.k / 16u;
+        if (w.n <= 512u && (kt % 8u) == 0u) sk = 8u;
+        else if (w.n <= 2048u && (kt % 4u) == 0u) sk = 4u;
+        if (uint64_t(sk) * kMaxTokensPerStep * w.n * 4u > part.size) sk = 1u;
+    }
+    FitqGemvArgs g;
+    g.code = w.fq.code;
+    g.streams = w.fq.streams;
+    g.s_row = w.fq.s_row;
+    g.out_signs = w.fq.out_signs;
+    g.x_rot = x_rot;
+    g.y = y;
+    g.part = part;
+    g.rows = rows;
+    g.n = w.n;
+    g.k = w.k;
+    g.rot_out = w.fq.rot_out;
+    g.split_k = sk;
+    g.x_stride = w.k;
+    g.y_stride = y_stride;
+    g.unit = w.fq.unit;
+    g.out_f32 = out_f32;
+    return fitq_k_->gemv(s, g);
+}
+
+BufferView Qwen4DFlash2::xrot_slot(uint32_t slot, uint32_t rows, uint32_t k) const {
+    return xrm_.view(uint64_t(slot) * xrm_slot_bytes_, std::max<uint64_t>(uint64_t(rows) * k * 4u, 16u));
+}
+
+void Qwen4DFlash2::fused_rmsnorm_rot(MetalCommandStream& s, const Vec& w, const BufferView& x, uint32_t x_stride,
+                                     const BufferView& y, uint32_t rows, const BufferView* signs, uint32_t nsign) {
+    FuseParams p;
+    p.T = rows;
+    p.H = cfg_.hidden;
+    p.nsign = nsign;
+    p.slot_stride = uint32_t(xrm_slot_bytes_ / 4u);
+    p.out_stride = cfg_.hidden;
+    p.x_stride = x_stride;
+    p.bf16 = p6h_nax16_ ? 1u : 0u;
+    p.rs_stride = kRsSlotFloats;
+    p.eps = cfg_.rms_eps;
+    BufferView b[15] = {x, w.buf, y, xrm_.view()};
+    for (uint32_t i = 0; i < 10u; ++i) b[4 + i] = signs[i < nsign ? i : 0u];
+    b[14] = rsm_.view();
+    s.dispatch_threadgroups(pipes_.rn_rot, rows, 1, 1, 256, 1, 1, b, 15, &p, sizeof p);
+}
+
+void Qwen4DFlash2::fused_conv1_rmsnorm_rot(MetalCommandStream& s, const BufferView& x, const Vec& base,
+                                           uint32_t branch, const BufferView& res, const Vec& w,
+                                           const BufferView& x_out, const BufferView& n_out, const BufferView& sign,
+                                           uint32_t rows) {
+    FuseParams p;
+    p.T = rows;
+    p.H = cfg_.hidden;
+    p.group_size = cfg_.conv_groups;
+    p.G = cfg_.num_groups();
+    p.branch = branch;
+    p.has_res = res.valid() ? 1u : 0u;
+    p.nsign = 1u;
+    p.slot_stride = uint32_t(xrm_slot_bytes_ / 4u);
+    p.out_stride = cfg_.hidden;
+    p.bf16 = p6h_nax16_ ? 1u : 0u;
+    p.rs_stride = kRsSlotFloats;
+    p.eps = cfg_.rms_eps;
+    const BufferView b[10] = {x, dyn_.view(), base.buf, res.valid() ? res : x, w.buf,
+                              x_out, n_out, xrm_.view(), sign, rsm_.view()};
+    s.dispatch_threadgroups(pipes_.conv1_rn_rot, rows, 1, 1, 256, 1, 1, b, 10, &p, sizeof p);
+}
+
+void Qwen4DFlash2::fused_conv0_rot(MetalCommandStream& s, const BufferView& x, const Vec& base,
+                                   const BufferView* signs, uint32_t nsign, uint32_t rows) {
+    FuseParams p;
+    p.T = rows;
+    p.H = cfg_.hidden;
+    p.group_size = cfg_.conv_groups;
+    p.G = cfg_.num_groups();
+    p.nsign = nsign;
+    p.slot_stride = uint32_t(xrm_slot_bytes_ / 4u);
+    p.out_stride = cfg_.hidden;
+    p.bf16 = p6h_nax16_ ? 1u : 0u;
+    p.rs_stride = kRsSlotFloats;
+    const BufferView b[8] = {x, dyn_.view(), base.buf, xrm_.view(),
+                             signs[0], signs[nsign > 1 ? 1u : 0u], signs[nsign > 2 ? 2u : 0u], rsm_.view()};
+    s.dispatch_threadgroups(pipes_.conv0_rot, rows, 1, 1, 256, 1, 1, b, 8, &p, sizeof p);
+}
+
+void Qwen4DFlash2::dispatch_rot2d(MetalCommandStream& s, const BufferView& x, uint32_t x_stride,
+                                  const BufferView& sign, uint32_t slot, uint32_t rows, uint32_t cols) {
+    // Parallel rot_in_b2048: grid (cols / 2048, rows) x one simdgroup. BF16 operand mode: all blocks of a row run
+    // on one simdgroup so the row sum accumulates in a fixed block order.
+    FuseParams p;
+    p.T = rows;
+    p.H = cols;
+    p.out_stride = cols;
+    p.x_stride = x_stride;
+    p.slot_stride = uint32_t(xrm_slot_bytes_ / 4u);
+    p.bf16 = p6h_nax16_ ? 1u : 0u;
+    p.rs_stride = kRsSlotFloats;
+    p.nblk = cols / 2048u;
+    p.grid_blk = p6h_nax16_ ? 1u : p.nblk;
+    // Rotated slot `slot`; the kernel writes slot 0 of the bound views, so bind slot-offset views.
+    const BufferView xr = xrm_.view(uint64_t(slot) * xrm_slot_bytes_, xrm_slot_bytes_);
+    const BufferView rs = rsm_.view(uint64_t(slot) * kRsSlotFloats * 4u, kRsSlotFloats * 4u);
+    const BufferView b[4] = {x, sign, xr, rs};
+    s.dispatch_threadgroups(pipes_.rot2d, p.grid_blk, rows, 1, 32, 1, 1, b, 4, &p, sizeof p);
+}
+
+Status Qwen4DFlash2::encode_block_fused(MetalCommandStream& s, uint32_t slot, uint32_t anchor_pos, uint32_t T,
+                                        uint32_t ctx_lo) {
+    const DFlash2Config& c = cfg_;
+    Slot& S = slots_[slot];
+    const uint32_t H = c.hidden, kvd = c.kv_dim(), qd = c.q_dim();
+    const uint64_t rb = uint64_t(kDfKvRingCap) * kvd * 2;
+    const auto barrier = [&s]() { s.stage_barrier(StageBarrier::DispatchToDispatch); };
+
+    // Layer 0 input norm + the a_kp rotation (the caller already issued the entry barrier).
+    {
+        const BufferView sg[1] = {layers_[0].a_kp.sign_in};
+        fused_rmsnorm_rot(s, layers_[0].ln1, x0_.view(), H, n_.view(), T, sg, 1);
+    }
+    barrier();
+    for (uint32_t l = 0; l < c.layers; ++l) {
+        const Layer& L = layers_[l];
+        const BufferView res = (l == 0) ? x0_.view() : x_.view();
+        const BufferView rk = S.ring.view(ring_layer_off(l, 0), rb);
+        const BufferView rv = S.ring.view(ring_layer_off(l, 1), rb);
+        // ---- attention half ----
+        DF_TRY(encode_gemv_rot(s, L.a_kp, xrot_slot(0, T, H), T, dyn_.view(), c.kp_dim(), false, true));
+        barrier();
+        {
+            const BufferView sg[3] = {L.q.sign_in, L.k.sign_in, L.v.sign_in};
+            fused_conv0_rot(s, n_.view(), L.a_base, sg, 3, T);
+        }
+        barrier();
+        // q / k / v read distinct rotated slots and write distinct outputs: no barrier between them (sk == 1).
+        DF_TRY(encode_gemv_rot(s, L.q, xrot_slot(0, T, H), T, q_.view(), qd, false, false));
+        DF_TRY(encode_gemv_rot(s, L.k, xrot_slot(1, T, H), T, kb_.view(), kvd, false, false));
+        DF_TRY(encode_gemv_rot(s, L.v, xrot_slot(2, T, H), T, vb_.view(), kvd, false, false));
+        barrier();
+        {
+            RopeParams p{T, c.heads, c.kv_heads, c.head_dim, anchor_pos, kDfKvRingCap, 0u, 0u, c.rms_eps, 0u, 0u, 0u};
+            const BufferView b[9] = {q_.view(), kb_.view(), vb_.view(), L.q_norm.buf, L.k_norm.buf,
+                                     qr_.view(), rk, rv, inv_freq_.view()};
+            s.dispatch_threadgroups(pipes_.rope, c.heads + 2 * c.kv_heads, T, 1, c.head_dim, 1, 1, b, 9, &p, sizeof p);
+        }
+        barrier();
+        {
+            AttnParams p{T, anchor_pos, c.heads, c.kv_heads, c.head_dim, kDfKvRingCap, ctx_lo, 0u,
+                         1.0f / std::sqrt(float(c.head_dim)), 0u, 0u, 0u};
+            const BufferView b[4] = {qr_.view(), rk, rv, att_.view()};
+            s.dispatch_threadgroups(pipes_.attn, c.heads, T, 1, 128, 1, 1, b, 4, &p, sizeof p);
+        }
+        barrier();
+        dispatch_rot2d(s, att_.view(), qd, L.o.sign_in, 0u, T, qd);
+        barrier();
+        DF_TRY(encode_gemv_rot(s, L.o, xrot_slot(0, T, qd), T, o_.view(), H, false, true));
+        barrier();
+        // conv(branch 1, res) + ln2 rmsnorm + m_kp rotation.
+        fused_conv1_rmsnorm_rot(s, o_.view(), L.a_base, 1, res, L.ln2, x_.view(), n_.view(), L.m_kp.sign_in, T);
+        barrier();
+        // ---- MLP half ----
+        DF_TRY(encode_gemv_rot(s, L.m_kp, xrot_slot(0, T, H), T, dyn_.view(), c.kp_dim(), false, true));
+        barrier();
+        {
+            const BufferView sg[2] = {L.gate.sign_in, L.up.sign_in};
+            fused_conv0_rot(s, n_.view(), L.m_base, sg, 2, T);
+        }
+        barrier();
+        DF_TRY(encode_gemv_rot(s, L.gate, xrot_slot(0, T, H), T, g_.view(), c.inter, false, false));
+        DF_TRY(encode_gemv_rot(s, L.up, xrot_slot(1, T, H), T, u_.view(), c.inter, false, false));
+        barrier();
+        {
+            FuseParams p;
+            p.T = T;
+            p.H = c.inter;
+            p.nsign = 1u;
+            p.out_stride = c.inter;
+            p.slot_stride = uint32_t(xrm_slot_bytes_ / 4u);
+            p.bf16 = p6h_nax16_ ? 1u : 0u;
+            p.rs_stride = kRsSlotFloats;
+            p.nblk = c.inter / 2048u;
+            p.grid_blk = p6h_nax16_ ? 1u : p.nblk;
+            const BufferView b[5] = {g_.view(), u_.view(), xrot_slot(0, T, c.inter), L.down.sign_in, rsm_.view()};
+            s.dispatch_threadgroups(pipes_.swiglu_rot, p.grid_blk, T, 1, 32, 1, 1, b, 5, &p, sizeof p);
+        }
+        barrier();
+        DF_TRY(encode_gemv_rot(s, L.down, xrot_slot(0, T, c.inter), T, o_.view(), H, false, true));
+        barrier();
+        // conv(branch 1, res = x_) + next layer's ln1 (or the final norm) + the next a_kp (or selproj) rotation.
+        const bool last = (l + 1 == c.layers);
+        fused_conv1_rmsnorm_rot(s, o_.view(), L.m_base, 1, x_.view(), last ? final_norm_ : layers_[l + 1].ln1,
+                                x_.view(), last ? hfinal_.view() : n_.view(),
+                                last ? selproj_w_.sign_in : layers_[l + 1].a_kp.sign_in, T);
+        barrier();
+    }
+    DF_TRY(encode_gemv_rot(s, selproj_w_, xrot_slot(0, T, H), T, selproj_.view(), c.sel_rank, true, true));
+    barrier();
+    return Status::Ok();
+}
+
+Status Qwen4DFlash2::encode_ingest_fused(MetalCommandStream& s, uint32_t slot, const BufferView& x, uint32_t stride,
+                                         uint32_t n, uint32_t r0) {
+    const DFlash2Config& c = cfg_;
+    Slot& S = slots_[slot];
+    const uint32_t H = c.hidden, kvd = c.kv_dim();
+    const auto barrier = [&s]() { s.stage_barrier(StageBarrier::DispatchToDispatch); };
+    // fc: parallel (blocks x rows) rotation, then the split-K GEMV.
+    dispatch_rot2d(s, x, stride, fc_.sign_in, 0u, n, fc_.k);
+    barrier();
+    DF_TRY(encode_gemv_rot(s, fc_, xrot_slot(0, n, fc_.k), n, ih_.view(), H, false, true));
+    barrier();
+    // hidden_norm + all 2 * layers (k, v) rotations of the normed rows in one dispatch.
+    BufferView signs[10];
+    const uint32_t nsign = 2u * c.layers;
+    for (uint32_t l = 0; l < c.layers; ++l) {
+        signs[2 * l]     = layers_[l].k.sign_in;
+        signs[2 * l + 1] = layers_[l].v.sign_in;
+    }
+    fused_rmsnorm_rot(s, hidden_norm_, ih_.view(), H, ihn_.view(), n, signs, nsign);
+    barrier();
+    const uint64_t lstride = uint64_t(kDfMaxIngestRows) * kvd * 2;
+    for (uint32_t l = 0; l < c.layers; ++l) {  // 2 * layers independent GEMVs (split_k == 1, distinct slots / outputs)
+        DF_TRY(encode_gemv_rot(s, layers_[l].k, xrot_slot(2 * l, n, H), n, ik_.view(l * lstride, lstride), kvd, false,
+                               false));
+        DF_TRY(encode_gemv_rot(s, layers_[l].v, xrot_slot(2 * l + 1, n, H), n, iv_.view(l * lstride, lstride), kvd,
+                               false, false));
+    }
+    barrier();
+    encode_ingest_ropes(s, S, n, r0);
+    barrier();
+    return Status::Ok();
+}
+
+void Qwen4DFlash2::encode_ingest_ropes(MetalCommandStream& s, Slot& S, uint32_t n, uint32_t r0) {
+    const DFlash2Config& c = cfg_;
+    const uint32_t kvd = c.kv_dim();
+    const uint64_t lstride = uint64_t(kDfMaxIngestRows) * kvd * 2;
+    for (uint32_t l = 0; l < c.layers; ++l) {
+        const BufferView kin = ik_.view(l * lstride, lstride);
+        RopeParams p{n, 0u, c.kv_heads, c.head_dim, r0, kDfKvRingCap, 0u, 0u, c.rms_eps, 0u, 0u, 0u};
+        const uint64_t rb = uint64_t(kDfKvRingCap) * kvd * 2;
+        const BufferView b[9] = {kin,
+                                 kin,
+                                 iv_.view(l * lstride, lstride),
+                                 layers_[l].k_norm.buf,
+                                 layers_[l].k_norm.buf,
+                                 kin,  // q_out: never written (nq = 0)
+                                 S.ring.view(ring_layer_off(l, 0), rb),
+                                 S.ring.view(ring_layer_off(l, 1), rb),
+                                 inv_freq_.view()};
+        s.dispatch_threadgroups(pipes_.rope, 2 * c.kv_heads, n, 1, c.head_dim, 1, 1, b, 9, &p, sizeof p);
+    }
+}
+
+void Qwen4DFlash2::apply_fitq_p6h() noexcept {
+    if (!fitq_k_) return;
+    FitqOpts o = fitq_k_->opts();
+    o.gemv_ro1 = p6h_opt_on_ && p6h_ro1_;  // p6h off => the exact pre-Phase-H kernels
+    o.bm16 = p6h_opt_on_ && p6h_wide_bm16_;
+    fitq_k_->set_opts(o);
+}
+
+void Qwen4DFlash2::set_p6h_opt(bool on) noexcept {
+    p6h_opt_on_ = on && p6h_gate_ && !p6h_env_off_;  // DYNAMO_NO_P6H_DF_OPT=1 at load is sticky
+    if (!p6h_opt_on_) p6h_nax16_ = false;
+    apply_fitq_p6h();
+}
+
+void Qwen4DFlash2::set_p6h_gemv_ro1(bool on) noexcept {
+    p6h_ro1_ = on;
+    apply_fitq_p6h();
+}
+
+bool Qwen4DFlash2::wide_ingest_ok(uint32_t n) const {
+    if (!p6h_opt_on_ || !p6h_wide_ingest_ || n <= kMaxTokensPerStep || n > kDfMaxIngestRows) return false;
+    const FitqOpts& fo = fitq_k_->opts();
+    if (!fo.nax || fo.a8_prefill) return false;  // the routed linear() takes the same NAX path only then
+    const uint64_t need = round_up(uint64_t(n) * cfg_.hidden * 2u, 256u) + round_up(uint64_t(n) * 4u, 256u);
+    if (need > xrm_slot_bytes_) return false;
+    for (const Layer& L : layers_) {
+        const FitqCodeInfo* ck = fitq_code_info(L.k.fq.code);
+        const FitqCodeInfo* cv = fitq_code_info(L.v.fq.code);
+        if (ck == nullptr || cv == nullptr || ck->plain || cv->plain) return false;
+        if (L.k.fq.rot_out != 1 || L.v.fq.rot_out != 1) return false;
+    }
+    return true;
+}
+
+// ingest rows > 8 (NAX): the 10 (k, v) projections are independent, so the 10 prefill rotations run concurrently
+// (distinct slots), one barrier, then the 10 GEMMs run concurrently, one barrier. Same kernels / operands as
+// FitqKernels::linear => bit-identical to the sequential path with BM=64; BM=16 (p6h_nax16_) is tolerance-equal.
+Status Qwen4DFlash2::encode_ingest_wide(MetalCommandStream& s, uint32_t slot, const BufferView& x, uint32_t stride,
+                                        uint32_t n, uint32_t r0) {
+    const DFlash2Config& c = cfg_;
+    Slot& S = slots_[slot];
+    const uint32_t H = c.hidden, kvd = c.kv_dim();
+    const auto barrier = [&s]() { s.stage_barrier(StageBarrier::DispatchToDispatch); };
+    if (p6h_wide_bm16_) {  // fc_ [N = 2048]: BM=16 beats BM=64 at every M <= 64 (barriered single-dispatch ABBA)
+        const uint32_t K = fc_.k;
+        const BufferView xb = fitq_ws_.view(0, uint64_t(n) * K * 2u);
+        const BufferView rs = fitq_ws_.view(round_up(uint64_t(n) * K * 2u, 256u), std::max<uint64_t>(uint64_t(n) * 4u, 16u));
+        FitqRotInArgs r;
+        r.x = x;
+        r.sign_bits = fc_.sign_in;
+        r.x_bf16 = xb;
+        r.row_sums = rs;
+        r.rows = n;
+        r.cols = K;
+        r.rot_in = fc_.rot_in;
+        r.x_stride = stride;
+        r.out_stride = K;
+        DF_TRY(fitq_k_->rot_in_prefill(s, r));
+        barrier();
+        FitqGemmNaxArgs g;
+        g.code = fc_.fq.code;
+        g.streams = fc_.fq.streams;
+        g.s_row = fc_.fq.s_row;
+        g.out_signs = fc_.fq.out_signs;
+        g.x_bf16 = xb;
+        g.row_sums = rs;
+        g.y = ih_.view();
+        g.rows = n;
+        g.n = fc_.n;
+        g.k = K;
+        g.rot_out = fc_.fq.rot_out;
+        g.unit = fc_.fq.unit;
+        DF_TRY(fitq_k_->gemm_nax_bm16(s, g, false, K, H));
+        barrier();
+    } else {
+        DF_TRY(encode_linear(s, fc_, x, stride, n, ih_.view(), H, false, true));  // ends with its own barrier
+    }
+    encode_rmsnorm(s, hidden_norm_, ih_.view(), H, ihn_.view(), n);
+    barrier();
+    const uint64_t lstride = uint64_t(kDfMaxIngestRows) * kvd * 2;
+    const uint64_t rs_off = round_up(uint64_t(n) * H * 2u, 256u);
+    const uint64_t rs_bytes = std::max<uint64_t>(uint64_t(n) * 4u, 16u);
+    for (uint32_t i = 0; i < 2u * c.layers; ++i) {
+        const Lin& W = (i & 1u) ? layers_[i >> 1].v : layers_[i >> 1].k;
+        FitqRotInArgs r;
+        r.x = ihn_.view();
+        r.sign_bits = W.sign_in;
+        r.x_bf16 = xrm_.view(uint64_t(i) * xrm_slot_bytes_, uint64_t(n) * H * 2u);
+        r.row_sums = xrm_.view(uint64_t(i) * xrm_slot_bytes_ + rs_off, rs_bytes);
+        r.rows = n;
+        r.cols = W.k;
+        r.rot_in = W.rot_in;
+        r.x_stride = H;
+        r.out_stride = W.k;
+        DF_TRY(fitq_k_->rot_in_prefill(s, r));
+    }
+    barrier();
+    for (uint32_t i = 0; i < 2u * c.layers; ++i) {
+        const uint32_t l = i >> 1;
+        const Lin& W = (i & 1u) ? layers_[l].v : layers_[l].k;
+        FitqGemmNaxArgs g;
+        g.code = W.fq.code;
+        g.streams = W.fq.streams;
+        g.s_row = W.fq.s_row;
+        g.out_signs = W.fq.out_signs;
+        g.x_bf16 = xrm_.view(uint64_t(i) * xrm_slot_bytes_, uint64_t(n) * H * 2u);
+        g.row_sums = xrm_.view(uint64_t(i) * xrm_slot_bytes_ + rs_off, rs_bytes);
+        g.y = (i & 1u) ? iv_.view(l * lstride, lstride) : ik_.view(l * lstride, lstride);
+        g.rows = n;
+        g.n = W.n;
+        g.k = W.k;
+        g.rot_out = W.fq.rot_out;
+        g.unit = W.fq.unit;
+        g.u8_direct = false;
+        // N = 256 (<= 512) and n <= 64: the BM=16 tile always wins (160 vs 20 threadgroups across the 10 matrices).
+        DF_TRY(p6h_wide_bm16_ ? fitq_k_->gemm_nax_bm16(s, g, false, W.k, kvd)
+                              : fitq_k_->gemm_nax(s, g, false, W.k, kvd));
+    }
+    barrier();
+    encode_ingest_ropes(s, S, n, r0);
+    barrier();
     return Status::Ok();
 }
 
@@ -1022,8 +1451,17 @@ Status Qwen4DFlash2::encode_ingest(MetalCommandStream& s, uint32_t slot, const B
         const uint32_t n = std::min(kDfMaxIngestRows, end - r0);
         const BufferView x = taps.slice(uint64_t(r0 - pos0) * stride * 2, uint64_t(n - 1) * stride * 2 + c.fc_in() * 2);
         rot_reset();
+        if (p6h_opt_on_ && n <= kMaxTokensPerStep) {
+            DF_TRY(encode_ingest_fused(s, slot, x, stride, n, r0));
+            continue;
+        }
+        if (wide_ingest_ok(n)) {
+            DF_TRY(encode_ingest_wide(s, slot, x, stride, n, r0));
+            continue;
+        }
         DF_TRY(encode_linear(s, fc_, x, stride, n, ih_.view(), c.hidden, false, true));
-        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        // n > 8 (p6h): FitqKernels::linear already ends with the stage barrier.
+        if (!(p6h_opt_on_ && n > kMaxTokensPerStep)) s.stage_barrier(StageBarrier::DispatchToDispatch);
         encode_rmsnorm(s, hidden_norm_, ih_.view(), c.hidden, ihn_.view(), n);
         s.stage_barrier(StageBarrier::DispatchToDispatch);
         rot_reset();
@@ -1071,6 +1509,7 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
 
     barrier();
     rot_reset();
+    if (p6h_opt_on_ && T <= kMaxTokensPerStep) return encode_block_fused(s, slot, anchor_pos, T, ctx_lo);
     for (uint32_t l = 0; l < c.layers; ++l) {
         const Layer& L = layers_[l];
         const BufferView res = (l == 0) ? x0_.view() : x_.view();

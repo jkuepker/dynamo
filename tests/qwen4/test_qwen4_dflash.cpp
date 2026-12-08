@@ -1559,6 +1559,157 @@ void section_df2_gpu_fitq_asset(int argc, char** argv) {
     const double ch = cosine(hb, hf), cs = cosine(sb, sf);
     std::printf("[k] FITQ 6.00 bpw vs BF16 drafter: hfinal cosine %.4f, selproj cosine %.4f\n", ch, cs);
     CHECK(finite && ch > 0.9 && cs > 0.9);
+
+    // ---- Phase H: fused (P6H) vs unfused (DYNAMO_NO_P6H_DF_OPT=1 path) 0-bit equivalence + optional ABBA bench ----
+    Qwen4DFlash2& d = *f;
+    if (!d.p6h_opt()) {
+        std::printf("[k] p6h A/B: SKIP (DYNAMO_NO_P6H_DF_OPT set or the fused shape gate is closed)\n");
+        return;
+    }
+    constexpr uint32_t kSteps[] = {1, 3, 8, 5, 2, 7, 4, 6};  // verify-style 1..8-row ingests after the 64-row chunk
+    uint32_t total = N;
+    for (uint32_t r : kSteps) total += r;
+    const std::vector<uint16_t> taps2 = fx::df_rand(&rng, size_t(total) * F, 1.7f);
+    MetalBuffer tb2;
+    CHECK_OK(g.dev->alloc_shared(taps2.size() * 2u, 16384, &tb2));
+    if (!tb2.valid()) return;
+    std::memcpy(tb2.host_ptr, taps2.data(), taps2.size() * 2u);
+    auto ingest_enc = [&](MetalCommandStream& s) -> Status {
+        Status st = d.encode_ingest(s, 0, tb2.view(0, uint64_t(N) * F * 2u), 0, N, 0);
+        uint32_t pos = N;
+        for (uint32_t r : kSteps) {
+            if (!st.ok()) return st;
+            st = d.encode_ingest(s, 0, tb2.view(uint64_t(pos) * F * 2u, uint64_t(r) * F * 2u), 0, r, pos);
+            pos += r;
+        }
+        return st;
+    };
+    struct Cap {
+        std::vector<uint16_t> h, ring;
+        std::vector<float>    sp;
+    };
+    auto run_cap = [&](bool on, uint32_t kk, Cap* cap, bool wide16 = false) {
+        d.set_p6h_wide_bm16(wide16);
+        d.set_p6h_opt(on);
+        CHECK(d.p6h_opt() == on);
+        d.reset_slot(0, 0);
+        CHECK_OK(g.run(ingest_enc));
+        std::memcpy(d.x0_scratch().host_ptr, x0.data(), size_t(kk + 1) * H * 2u);
+        CHECK_OK(g.run([&](MetalCommandStream& s) { return d.encode_block(s, 0, total, kk); }));
+        const auto* hp = static_cast<const uint16_t*>(d.hfinal().host_ptr);
+        cap->h.assign(hp, hp + size_t(kk + 1) * H);
+        const auto* sp = static_cast<const float*>(d.selproj().host_ptr);
+        cap->sp.assign(sp, sp + size_t(kk + 1) * d.config().sel_rank);
+        const uint16_t* rp = d.ring_host(0);
+        cap->ring.assign(rp, rp + d.ring_bytes_per_slot() / 2u);
+    };
+    for (uint32_t kk : {7u, 4u, 1u}) {
+        Cap off, on;
+        run_cap(false, kk, &off);
+        run_cap(true, kk, &on);
+        const bool same_h = off.h.size() == on.h.size() &&
+                            std::memcmp(off.h.data(), on.h.data(), off.h.size() * 2u) == 0;
+        const bool same_s = off.sp.size() == on.sp.size() &&
+                            std::memcmp(off.sp.data(), on.sp.data(), off.sp.size() * 4u) == 0;
+        const bool same_r = off.ring.size() == on.ring.size() &&
+                            std::memcmp(off.ring.data(), on.ring.data(), off.ring.size() * 2u) == 0;
+        std::printf("[k] p6h fused == unfused (k=%u, 64-row + 36 verify-ingest rows): hfinal %s, selproj %s, ring %s\n",
+                    kk, same_h ? "0-bit" : "DIFFERS", same_s ? "0-bit" : "DIFFERS", same_r ? "0-bit" : "DIFFERS");
+        CHECK(same_h && same_s && same_r);
+    }
+    {  // Default configuration (gemv_ro1 + BM=16 wide ingest): deterministic and tolerance-equal to unfused.
+        Cap off, w1, w2;
+        run_cap(false, 7, &off);
+        run_cap(true, 7, &w1, true);
+        run_cap(true, 7, &w2, true);
+        const bool det = w1.h == w2.h && w1.ring == w2.ring &&
+                         std::memcmp(w1.sp.data(), w2.sp.data(), w1.sp.size() * 4u) == 0;
+        const double c_ring = cosine(bf_vec(off.ring.data(), off.ring.size()), bf_vec(w1.ring.data(), w1.ring.size()));
+        const double c_h = cosine(bf_vec(off.h.data(), off.h.size()), bf_vec(w1.h.data(), w1.h.size()));
+        std::printf("[k] p6h default (ro1 + wide BM=16) vs unfused: deterministic %s, ring cosine %.6f, hfinal cosine %.6f\n",
+                    det ? "yes" : "NO", c_ring, c_h);
+        CHECK(det && c_ring > 0.9999 && c_h > 0.999);
+    }
+    d.set_p6h_wide_bm16(true);
+    d.set_p6h_opt(true);
+
+    // Opt-in paired ABBA bench: DYNAMO_BENCH_P6H_DF=1 (normal ctest stays fast).
+    if (const char* be = std::getenv("DYNAMO_BENCH_P6H_DF"); be != nullptr && std::string_view(be) == "1") {
+        constexpr int kReps = 8;  // encodes per frame (amortises frame / commit overhead)
+        struct Cfg {
+            const char* name;
+            bool        on, ro1, nax16, wide16;
+        };
+        constexpr int kCfg = 3;
+        const Cfg cfgs[kCfg] = {{"unfused", false, false, false, false},
+                                {"p6h-default", true, true, false, true},
+                                {"block-nax16", true, true, true, true}};
+        auto apply = [&](const Cfg& c) {
+            d.set_p6h_wide_bm16(c.wide16);
+            d.set_p6h_opt(c.on);
+            d.set_p6h_gemv_ro1(c.ro1);
+            d.set_p6h_nax16(c.nax16);
+        };
+        // Within-process paired ABBA: configs alternate forward / reverse every round; round 0 (warmup) is dropped
+        // (AGENTS.md §6). Reports median wall / GPU microseconds per encode and the GPU speedup vs unfused.
+        auto bench = [&](const char* name, const std::function<Status(MetalCommandStream&)>& fn) {
+            std::vector<double> wall[kCfg], gpu[kCfg];
+            for (int round = 0; round < 9; ++round) {
+                for (int q = 0; q < kCfg; ++q) {
+                    const int ci = (round & 1) ? kCfg - 1 - q : q;
+                    apply(cfgs[ci]);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                        for (int i = 0; i < kReps; ++i) {
+                            const Status st = fn(s);
+                            if (!st.ok()) return st;
+                        }
+                        return Status::Ok();
+                    }));
+                    if (round == 0) continue;
+                    wall[ci].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                       kReps);
+                    gpu[ci].push_back(g.s->last_gpu_duration_us() / kReps);
+                }
+            }
+            auto med = [](std::vector<double>& v) {
+                if (v.empty()) return 0.0;
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+            double mg[kCfg], mw[kCfg];
+            for (int i = 0; i < kCfg; ++i) {
+                mg[i] = med(gpu[i]);
+                mw[i] = med(wall[i]);
+            }
+            std::printf("[bench p6h] %-24s GPU/wall us:", name);
+            for (int i = 0; i < kCfg; ++i) {
+                std::printf("  %s %7.1f/%7.1f (%.2fx)", cfgs[i].name, mg[i], mw[i], mg[i] > 0 ? mg[0] / mg[i] : 0.0);
+            }
+            std::printf("\n");
+        };
+        apply(cfgs[0]);
+        d.reset_slot(0, 0);
+        CHECK_OK(g.run(ingest_enc));
+        for (uint32_t kk : {7u, 5u, 3u, 1u}) {
+            const std::string nm = "encode_block T=" + std::to_string(kk + 1);
+            bench(nm.c_str(), [&](MetalCommandStream& s) { return d.encode_block(s, 0, total, kk); });
+        }
+        const std::vector<uint16_t> taps3 = fx::df_rand(&rng, size_t(128) * F, 1.7f);
+        MetalBuffer tb3;
+        CHECK_OK(g.dev->alloc_shared(taps3.size() * 2u, 16384, &tb3));
+        if (tb3.valid()) {
+            std::memcpy(tb3.host_ptr, taps3.data(), taps3.size() * 2u);
+            for (uint32_t rows : {1u, 4u, 8u, 16u, 64u, 128u}) {
+                const std::string nm = "encode_ingest rows=" + std::to_string(rows);
+                bench(nm.c_str(), [&](MetalCommandStream& s) {
+                    return d.encode_ingest(s, 0, tb3.view(0, uint64_t(rows) * F * 2u), 0, rows, 0);
+                });
+            }
+        }
+        apply(cfgs[1]);
+    }
+    d.set_p6h_wide_bm16(true);
 }
 
 void df2_cleanup_fixtures() {
@@ -1568,6 +1719,303 @@ void df2_cleanup_fixtures() {
 }
 
 } // namespace
+
+// ---- m. Phase H fused kernels vs the unfused chains, T = 1..16, no staged weights needed ----------------------
+inline uint32_t df_div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+struct DfNormP { uint32_t rows, dim, x_stride, y_stride; float eps; uint32_t p0, p1, p2; };
+struct DfConvP { uint32_t T, H, gs, G, branch, has_res, p0, p1; };
+struct DfSwP { uint32_t T, I, p0, p1; };
+struct DfRotP { uint32_t rows, cols, x_stride, out_stride, flags, p0, p1, p2; };
+struct DfFuseP {
+    uint32_t T = 0, H = 0, group_size = 0, G = 0, branch = 0, has_res = 0, nsign = 0, slot_stride = 0;
+    uint32_t out_stride = 0, x_stride = 0, bf16 = 0, rs_stride = 0;
+    float    eps = 0.0f;
+    uint32_t nblk = 1, grid_blk = 1, pad4 = 0;
+};
+static_assert(sizeof(DfFuseP) == 64 && sizeof(DfNormP) == 32 && sizeof(DfConvP) == 32 && sizeof(DfRotP) == 32, "ABI");
+
+void section_df2_p6h_kernels() {
+    Gpu g;
+    if (!open_gpu(&g)) {
+        std::printf("[m] p6h kernels: SKIP (no Metal 4 device / qwen4.metallib)\n");
+        return;
+    }
+    MetalPipeline p_norm, p_conv, p_sw, p_rot, p_rn_rot, p_c1, p_c0, p_swr, p_r2d;
+    CHECK_OK(g.dev->get_pipeline("qw4_df_rmsnorm", &p_norm));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_dyn_conv", &p_conv));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_swiglu", &p_sw));
+    CHECK_OK(g.dev->get_pipeline("dyn_fitq_rot_in_b2048", &p_rot));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_rmsnorm_rot2048", &p_rn_rot));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_conv1_rmsnorm_rot2048", &p_c1));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_conv0_rot2048", &p_c0));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_swiglu_rot2048", &p_swr));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_rot2048_2d", &p_r2d));
+    constexpr uint32_t H = 2048, GS = 128, G = H / GS, kMaxT = 16, kMaxI = 10240, kSlot = 16u * kMaxI;
+    uint64_t rng = 0x6A11ull;
+    auto mk = [&](uint64_t bytes) {
+        MetalBuffer b;
+        CHECK_OK(g.dev->alloc_shared(std::max<uint64_t>(bytes, 256), 256, &b));
+        if (b.host_ptr != nullptr) std::memset(b.host_ptr, 0, b.size);
+        return b;
+    };
+    auto put16 = [&](MetalBuffer& b, const std::vector<uint16_t>& v) { std::memcpy(b.host_ptr, v.data(), v.size() * 2u); };
+    std::vector<MetalBuffer> sg(10);
+    for (MetalBuffer& b : sg) {
+        b = mk(kMaxI / 8u);
+        auto* w = static_cast<uint32_t*>(b.host_ptr);
+        for (uint32_t i = 0; i < kMaxI / 32u; ++i) w[i] = uint32_t(fx::df_splitmix(&rng) >> 17);
+    }
+    MetalBuffer w_ln = mk(H * 2), base = mk(4 * H * 2), dynb = mk(kMaxT * 4 * G * 2);
+    put16(w_ln, fx::df_rand(&rng, H, 0.3f, 1.0f));
+    put16(base, fx::df_rand(&rng, 4 * H, 0.5f));
+    put16(dynb, fx::df_rand(&rng, size_t(kMaxT) * 4 * G, 0.5f));
+    MetalBuffer xin = mk(kMaxT * (H + 64) * 2), res = mk(kMaxT * H * 2), o_in = mk(kMaxT * H * 2);
+    MetalBuffer gin = mk(kMaxT * 6144 * 2), uin = mk(kMaxT * 6144 * 2), xbig = mk(kMaxT * (kMaxI + 64) * 2);
+    put16(xin, fx::df_rand(&rng, size_t(kMaxT) * (H + 64), 2.0f));
+    put16(res, fx::df_rand(&rng, size_t(kMaxT) * H, 2.0f));
+    put16(o_in, fx::df_rand(&rng, size_t(kMaxT) * H, 2.0f));
+    put16(gin, fx::df_rand(&rng, size_t(kMaxT) * 6144, 3.0f));
+    put16(uin, fx::df_rand(&rng, size_t(kMaxT) * 6144, 3.0f));
+    put16(xbig, fx::df_rand(&rng, size_t(kMaxT) * (kMaxI + 64), 2.0f));
+    MetalBuffer y_u = mk(kMaxT * H * 2), y_f = mk(kMaxT * H * 2), n_u = mk(kMaxT * H * 2), n_f = mk(kMaxT * H * 2);
+    MetalBuffer xo_u = mk(kMaxT * H * 2), xo_f = mk(kMaxT * H * 2), c_u = mk(kMaxT * H * 2), m_u = mk(kMaxT * 6144 * 2);
+    MetalBuffer rot_ref = mk(10ull * kSlot * 4), rot_fus = mk(10ull * kSlot * 4), rs = mk(10 * 16 * 4);
+    auto same = [](const MetalBuffer& a, const MetalBuffer& b, uint64_t bytes) {
+        return std::memcmp(a.host_ptr, b.host_ptr, bytes) == 0;
+    };
+    auto rot_ref_run = [&](MetalCommandStream& s, const MetalBuffer& x, uint32_t x_stride, uint32_t rows, uint32_t cols,
+                           const MetalBuffer& sign, uint32_t slot) {
+        DfRotP p{rows, cols, x_stride, cols, 1u, 0u, 0u, 0u};
+        const BufferView b[3] = {x.view(), sign.view(), rot_ref.view(uint64_t(slot) * kSlot * 4, uint64_t(rows) * cols * 4)};
+        s.dispatch_threadgroups(p_rot, df_div_up(rows, 8), 1, 1, 256, 1, 1, b, 3, &p, sizeof p);
+    };
+    const auto bar = [](MetalCommandStream& s) { s.stage_barrier(StageBarrier::DispatchToDispatch); };
+    const uint32_t Ts[] = {1, 2, 3, 4, 7, 8, 9, 12, 15, 16};
+    const int fails0 = g_fail;
+    // (1) rmsnorm + nsign rotations
+    for (uint32_t T : Ts) {
+        for (uint32_t nsign : {1u, 3u, 10u}) {
+            CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                DfNormP np{T, H, H + 64, H, 1e-6f, 0, 0, 0};
+                const BufferView nb[3] = {xin.view(), w_ln.view(), y_u.view()};
+                s.dispatch_threadgroups(p_norm, T, 1, 1, 256, 1, 1, nb, 3, &np, sizeof np);
+                bar(s);
+                for (uint32_t i = 0; i < nsign; ++i) rot_ref_run(s, y_u, H, T, H, sg[i], i);
+                DfFuseP fp;
+                fp.T = T; fp.H = H; fp.nsign = nsign; fp.slot_stride = kSlot; fp.out_stride = H; fp.x_stride = H + 64;
+                fp.rs_stride = 16; fp.eps = 1e-6f;
+                BufferView b[15] = {xin.view(), w_ln.view(), y_f.view(), rot_fus.view()};
+                for (uint32_t i = 0; i < 10; ++i) b[4 + i] = sg[i < nsign ? i : 0].view();
+                b[14] = rs.view();
+                s.dispatch_threadgroups(p_rn_rot, T, 1, 1, 256, 1, 1, b, 15, &fp, sizeof fp);
+                return Status::Ok();
+            }));
+            bool ok = same(y_u, y_f, uint64_t(T) * H * 2);
+            for (uint32_t i = 0; i < nsign; ++i) {
+                ok = ok && std::memcmp(static_cast<const char*>(rot_ref.host_ptr) + uint64_t(i) * kSlot * 4,
+                                       static_cast<const char*>(rot_fus.host_ptr) + uint64_t(i) * kSlot * 4,
+                                       uint64_t(T) * H * 4) == 0;
+            }
+            CHECK(ok);
+        }
+    }
+    // (2) conv(branch 1) + rmsnorm + rotation, with / without residual, aliased and not
+    for (uint32_t T : Ts) {
+        for (uint32_t has_res : {0u, 1u}) {
+            for (uint32_t alias : {0u, 1u}) {
+                if (alias != 0 && has_res == 0) continue;
+                std::memcpy(xo_u.host_ptr, res.host_ptr, uint64_t(T) * H * 2);
+                std::memcpy(xo_f.host_ptr, res.host_ptr, uint64_t(T) * H * 2);
+                CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                    DfConvP cp{T, H, GS, G, 1u, has_res, 0u, 0u};
+                    const MetalBuffer& rsrc = alias ? xo_u : res;
+                    const BufferView cb[5] = {o_in.view(), dynb.view(), base.view(), rsrc.view(), xo_u.view()};
+                    s.dispatch_threadgroups(p_conv, df_div_up(H, 256), T, 1, 256, 1, 1, cb, 5, &cp, sizeof cp);
+                    bar(s);
+                    DfNormP np{T, H, H, H, 1e-6f, 0, 0, 0};
+                    const BufferView nb[3] = {xo_u.view(), w_ln.view(), n_u.view()};
+                    s.dispatch_threadgroups(p_norm, T, 1, 1, 256, 1, 1, nb, 3, &np, sizeof np);
+                    bar(s);
+                    rot_ref_run(s, n_u, H, T, H, sg[0], 0);
+                    DfFuseP fp;
+                    fp.T = T; fp.H = H; fp.group_size = GS; fp.G = G; fp.branch = 1; fp.has_res = has_res; fp.nsign = 1;
+                    fp.slot_stride = kSlot; fp.out_stride = H; fp.rs_stride = 16; fp.eps = 1e-6f;
+                    const MetalBuffer& fres = alias ? xo_f : res;
+                    const BufferView b[10] = {o_in.view(), dynb.view(), base.view(), fres.view(), w_ln.view(),
+                                              xo_f.view(), n_f.view(), rot_fus.view(), sg[0].view(), rs.view()};
+                    s.dispatch_threadgroups(p_c1, T, 1, 1, 256, 1, 1, b, 10, &fp, sizeof fp);
+                    return Status::Ok();
+                }));
+                CHECK(same(xo_u, xo_f, uint64_t(T) * H * 2) && same(n_u, n_f, uint64_t(T) * H * 2) &&
+                      std::memcmp(rot_ref.host_ptr, rot_fus.host_ptr, uint64_t(T) * H * 4) == 0);
+            }
+        }
+    }
+    // (3) conv(branch 0) + 2 / 3 rotations
+    for (uint32_t T : Ts) {
+        for (uint32_t nsign : {2u, 3u}) {
+            CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                DfConvP cp{T, H, GS, G, 0u, 0u, 0u, 0u};
+                const BufferView cb[5] = {n_u.view(), dynb.view(), base.view(), n_u.view(), c_u.view()};
+                s.dispatch_threadgroups(p_conv, df_div_up(H, 256), T, 1, 256, 1, 1, cb, 5, &cp, sizeof cp);
+                bar(s);
+                for (uint32_t i = 0; i < nsign; ++i) rot_ref_run(s, c_u, H, T, H, sg[i], i);
+                DfFuseP fp;
+                fp.T = T; fp.H = H; fp.group_size = GS; fp.G = G; fp.nsign = nsign; fp.slot_stride = kSlot;
+                fp.out_stride = H; fp.rs_stride = 16;
+                const BufferView b[8] = {n_u.view(), dynb.view(), base.view(), rot_fus.view(), sg[0].view(),
+                                         sg[nsign > 1 ? 1 : 0].view(), sg[nsign > 2 ? 2 : 0].view(), rs.view()};
+                s.dispatch_threadgroups(p_c0, T, 1, 1, 256, 1, 1, b, 8, &fp, sizeof fp);
+                return Status::Ok();
+            }));
+            bool ok = true;
+            for (uint32_t i = 0; i < nsign; ++i) {
+                ok = ok && std::memcmp(static_cast<const char*>(rot_ref.host_ptr) + uint64_t(i) * kSlot * 4,
+                                       static_cast<const char*>(rot_fus.host_ptr) + uint64_t(i) * kSlot * 4,
+                                       uint64_t(T) * H * 4) == 0;
+            }
+            CHECK(ok);
+        }
+    }
+    // (4) swiglu + rotation (I = 2048 / 4096 / 6144), FP32 mode bitwise and BF16 operand mode (bits + row sums)
+    for (uint32_t T : Ts) {
+        for (uint32_t I : {2048u, 4096u, 6144u}) {
+            for (uint32_t bf16 : {0u, 1u}) {
+                CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                    DfSwP sp{T, I, 0u, 0u};
+                    const BufferView sb[3] = {gin.view(), uin.view(), m_u.view()};
+                    s.dispatch_threadgroups(p_sw, df_div_up(I, 256), T, 1, 256, 1, 1, sb, 3, &sp, sizeof sp);
+                    bar(s);
+                    rot_ref_run(s, m_u, I, T, I, sg[0], 0);
+                    DfFuseP fp;
+                    fp.T = T; fp.H = I; fp.nsign = 1; fp.slot_stride = kSlot; fp.out_stride = I; fp.bf16 = bf16;
+                    fp.rs_stride = 16; fp.nblk = I / 2048u; fp.grid_blk = bf16 ? 1u : fp.nblk;
+                    const BufferView b[5] = {gin.view(), uin.view(), rot_fus.view(), sg[0].view(), rs.view()};
+                    s.dispatch_threadgroups(p_swr, fp.grid_blk, T, 1, 32, 1, 1, b, 5, &fp, sizeof fp);
+                    return Status::Ok();
+                }));
+                CHECK(bf16 ? true : std::memcmp(rot_ref.host_ptr, rot_fus.host_ptr, uint64_t(T) * I * 4) == 0);
+                if (bf16) {
+                    bool ok = true;
+                    const auto* rf = static_cast<const float*>(rot_ref.host_ptr);
+                    const auto* xb = static_cast<const uint16_t*>(rot_fus.host_ptr);
+                    const auto* rsum = static_cast<const float*>(rs.host_ptr);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        double sum = 0.0;
+                        for (uint32_t i = 0; i < I; ++i) {
+                            uint32_t u;
+                            std::memcpy(&u, &rf[size_t(t) * I + i], 4);
+                            u += 0x7FFFu + ((u >> 16) & 1u);
+                            const uint16_t want = uint16_t(u >> 16);
+                            ok = ok && xb[size_t(t) * I + i] == want;
+                            const uint32_t fb = uint32_t(want) << 16;
+                            float v;
+                            std::memcpy(&v, &fb, 4);
+                            sum += v;
+                        }
+                        ok = ok && std::fabs(double(rsum[t]) - sum) <= 1e-4 * std::max(1.0, std::fabs(sum)) + 1e-3;
+                    }
+                    CHECK(ok);
+                }
+            }
+        }
+    }
+    // (5) parallel rot_in_2048 (cols 2048 / 6144 / 10240, strided input), FP32 bitwise
+    for (uint32_t T : Ts) {
+        for (uint32_t cols : {2048u, 6144u, 10240u}) {
+            CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                rot_ref_run(s, xbig, kMaxI + 64, T, cols, sg[0], 0);
+                DfFuseP fp;
+                fp.T = T; fp.H = cols; fp.out_stride = cols; fp.x_stride = kMaxI + 64; fp.slot_stride = kSlot;
+                fp.rs_stride = 16; fp.nblk = cols / 2048u; fp.grid_blk = fp.nblk;
+                const BufferView b[4] = {xbig.view(), sg[0].view(), rot_fus.view(), rs.view()};
+                s.dispatch_threadgroups(p_r2d, fp.grid_blk, T, 1, 32, 1, 1, b, 4, &fp, sizeof fp);
+                return Status::Ok();
+            }));
+            CHECK(std::memcmp(rot_ref.host_ptr, rot_fus.host_ptr, uint64_t(T) * cols * 4) == 0);
+        }
+    }
+    std::printf("[m] p6h fused kernels == unfused chains (rmsnorm_rot x{1,3,10}, conv1_rmsnorm_rot +/-res +/-alias, "
+                "conv0_rot x{2,3}, swiglu_rot I{2048,4096,6144} FP32+BF16, rot2d cols{2048,6144,10240}) for T in "
+                "{1,2,3,4,7,8,9,12,15,16}: %s\n", g_fail == fails0 ? "0-bit" : "FAIL");
+}
+
+// ---- n. DYNAMO_NO_P6H_DF_OPT=1 rollback (staged FITQ drafter) -----------------------------------------------
+void section_df2_p6h_rollback() {
+    const std::string fitq_dir = staged("Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw");
+    if (!file_exists(fitq_dir)) {
+        std::printf("[n] p6h rollback: SKIP (staged FITQ drafter absent)\n");
+        return;
+    }
+    Gpu g;
+    if (!open_gpu(&g)) {
+        std::printf("[n] p6h rollback: SKIP (no Metal 4 device / qwen4.metallib)\n");
+        return;
+    }
+    auto load = [&](std::unique_ptr<Qwen4DFlash2>* out) {
+        DFlash2Options o;
+        o.path = fitq_dir;
+        o.slots = 1;
+        o.target_hidden = 2048;
+        o.target_vocab = 248320;
+        o.target_tap_layers_allowed_max = 38;
+        o.expected_target_config_sha256 = k35bTargetConfigSha256;
+        CHECK_OK(Qwen4DFlash2::load(*g.dev, o, out));
+    };
+    ::unsetenv("DYNAMO_NO_P6H_DF_OPT");
+    std::unique_ptr<Qwen4DFlash2> on, off;
+    load(&on);
+    ::setenv("DYNAMO_NO_P6H_DF_OPT", "1", 1);
+    load(&off);
+    ::unsetenv("DYNAMO_NO_P6H_DF_OPT");
+    if (!on || !off) return;
+    CHECK(on->p6h_opt());
+    CHECK(!off->p6h_opt());
+    off->set_p6h_opt(true);  // the test setter must not override the env rollback
+    CHECK(!off->p6h_opt());
+    std::printf("[n] DYNAMO_NO_P6H_DF_OPT=1: p6h_opt() == %d (default load: %d)\n", int(off->p6h_opt()), int(on->p6h_opt()));
+    // The env-rolled-back drafter and the default drafter forced off produce identical bits.
+    const uint32_t F = on->config().fc_in(), H = 2048;
+    uint64_t rng = 77;
+    const std::vector<uint16_t> taps = fx::df_rand(&rng, size_t(24) * F, 1.7f);
+    const std::vector<uint16_t> x0 = fx::df_rand(&rng, size_t(8) * H, 0.05f);
+    MetalBuffer tb;
+    CHECK_OK(g.dev->alloc_shared(taps.size() * 2u, 16384, &tb));
+    if (!tb.valid()) return;
+    std::memcpy(tb.host_ptr, taps.data(), taps.size() * 2u);
+    std::vector<uint16_t> h_off, h_on;
+    auto run = [&](Qwen4DFlash2& d, std::vector<uint16_t>* h) {
+        CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+            Status st = d.encode_ingest(s, 0, tb.view(0, uint64_t(16) * F * 2u), 0, 16, 0);
+            if (!st.ok()) return st;
+            return d.encode_ingest(s, 0, tb.view(uint64_t(16) * F * 2u, uint64_t(8) * F * 2u), 0, 8, 16);
+        }));
+        std::memcpy(d.x0_scratch().host_ptr, x0.data(), x0.size() * 2u);
+        CHECK_OK(g.run([&](MetalCommandStream& s) { return d.encode_block(s, 0, 24, 7); }));
+        const auto* hp = static_cast<const uint16_t*>(d.hfinal().host_ptr);
+        h->assign(hp, hp + size_t(8) * H);
+    };
+    run(*off, &h_off);
+    on->set_p6h_wide_bm16(false);  // strict arm: BM=64 wide ingest => bit-exact vs unfused
+    on->set_p6h_opt(false);
+    std::vector<uint16_t> h_forced;
+    run(*on, &h_forced);
+    on->set_p6h_opt(true);
+    run(*on, &h_on);
+    CHECK(h_off == h_forced);
+    CHECK(h_off == h_on);
+    std::printf("[n] env-rollback == forced-off == fused (gemv_ro1, BM=64 wide): hfinal %s\n",
+                (h_off == h_forced && h_off == h_on) ? "0-bit" : "DIFFERS");
+    // Default arm (BM=16 wide ingest): tolerance-equal to the rolled-back drafter.
+    on->set_p6h_wide_bm16(true);
+    std::vector<uint16_t> h_d1, h_d2;
+    run(*on, &h_d1);
+    run(*on, &h_d2);
+    const double cd = cosine(bf_vec(h_off.data(), h_off.size()), bf_vec(h_d1.data(), h_d1.size()));
+    CHECK(h_d1 == h_d2 && cd > 0.999);
+    std::printf("[n] default (BM=16 wide ingest): deterministic %s, hfinal cosine vs rollback %.6f\n",
+                h_d1 == h_d2 ? "yes" : "NO", cd);
+}
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
@@ -1590,6 +2038,8 @@ int main(int argc, char** argv) {
     section_df2_select();
     section_df2_gpu_tiny(argc, argv);
     section_df2_gpu_fitq_asset(argc, argv);
+    section_df2_p6h_kernels();
+    section_df2_p6h_rollback();
     df2_cleanup_fixtures();
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

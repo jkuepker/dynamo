@@ -17,6 +17,9 @@
 
 #include <metal_stdlib>
 
+#include "dyn_fitq.h"
+#include "dyn_wht.h"
+
 using namespace metal;
 
 // ---------------------------------------------------------------------------------------------------------
@@ -383,4 +386,322 @@ kernel void qw4_df_tap_store(
         return;
     }
     dst[ulong(r) * p.pad1 + c] = src[ulong(r) * p.pad0 + c];
+}
+
+// =========================================================================================================
+// Phase H (DYNAMO_NO_P6H_DF_OPT=0) fused DFlash2 ops. Every kernel reproduces the unfused sequence 0-bit:
+// the same expressions (BF16 rounding at every unfused store point), the same per-thread accumulation order
+// (`c = tid + 256 i`, i ascending, `fma(v, v, ss)`), and `dyn_fitq_rot_in_b2048` for the rotation (sign nibble,
+// `dyn_wht2048_kron<true>`, FP32 store). Requires hidden == 2048 for the norm / conv kernels.
+// =========================================================================================================
+// bf16 == 1 (NAX operand mode): the rotation is stored as BF16 bits (rA(x')) at `xrot` viewed as ushort
+// (slot stride 2 * slot_stride elements, row stride out_stride) and the row sum of the rounded values goes to
+// rs[slot * rs_stride + row]. Multi-block kernels then run ALL blocks of a row on one simdgroup (grid_blk == 1).
+struct Qw4DfFuseParams {
+    uint  T, H, group_size, G, branch, has_res, nsign, slot_stride;
+    uint  out_stride, x_stride, bf16, rs_stride;
+    float eps;
+    uint  nblk, grid_blk, pad4;
+};
+
+// Store one rotated 2048-block v[64] (lane layout 128*ih + 4*lane + j) at element offset `off` of the row.
+// FP32 mode: out_f[off + ...]. BF16 mode: out_b[off + ...] = rA(v) and the lane's partial row sum is returned.
+static inline float qw4_df_store_blk(thread const float* v, device float* out_f, device ushort* out_b, ulong off,
+                                     uint bf16, uint lane) {
+    float part = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint ih = 0u; ih < 16u; ++ih) {
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 4u; ++j) {
+            const ulong idx = off + 128u * ih + 4u * lane + j;
+            if (bf16 != 0u) {
+                const ushort b = qw4_df_ra(v[4u * ih + j]);
+                out_b[idx] = b;
+                part += qw4_df_bf(b);
+            } else {
+                out_f[idx] = v[4u * ih + j];
+            }
+        }
+    }
+    return part;
+}
+
+// One simdgroup: x' = H_2048(sigma (.) src) for one 2048-block held in threadgroup memory (BF16-valued floats).
+// `out` = row base (FP32) / `rs_out` = row-sum slot (BF16 mode), see Qw4DfFuseParams.
+static inline void qw4_df_rot2048_tg(threadgroup const float* src, device const uint* signs, device float* out,
+                                     device float* rs_out, uint bf16, uint lane) {
+    float v[64];
+    _Pragma("clang loop unroll(full)")
+    for (uint ih = 0u; ih < 16u; ++ih) {
+        const uint nib = dyn_wht2048_sign_nib(signs, 0u, ih, lane);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 4u; ++j) {
+            v[4u * ih + j] = dyn_sign_apply(src[128u * ih + 4u * lane + j], (nib >> j) & 1u);
+        }
+    }
+    dyn_wht2048_kron<true>(v, lane);
+    const float part = qw4_df_store_blk(v, out, reinterpret_cast<device ushort*>(out), ulong(0), bf16, lane);
+    if (bf16 != 0u) {
+        const float tot = simd_sum(part);
+        if (lane == 0u) {
+            rs_out[0] = tot;
+        }
+    }
+}
+
+// Row base of rotated slot `slot`, row `row` (FP32 element units, or BF16 element units reinterpreted).
+static inline device float* qw4_df_xrot_row(device float* xrot, uint slot, uint row, constant Qw4DfFuseParams& p) {
+    if (p.bf16 != 0u) {
+        return reinterpret_cast<device float*>(reinterpret_cast<device ushort*>(xrot) +
+                                               ulong(slot) * ulong(p.slot_stride) * ulong(2) + ulong(row) * ulong(p.out_stride));
+    }
+    return xrot + ulong(slot) * ulong(p.slot_stride) + ulong(row) * ulong(p.out_stride);
+}
+
+// rmsnorm (-> BF16 y) + nsign (<= 10) rotations of the BF16-rounded result. Grid T x 256. Sign s runs on simdgroup
+// s % 8 (s = sg, sg + 8).
+kernel void qw4_df_rmsnorm_rot2048(
+    device const ushort*         x    [[buffer(0)]],
+    device const ushort*         w    [[buffer(1)]],
+    device ushort*               y    [[buffer(2)]],
+    device float*                xrot [[buffer(3)]],
+    device const uint*           s0   [[buffer(4)]],
+    device const uint*           s1   [[buffer(5)]],
+    device const uint*           s2   [[buffer(6)]],
+    device const uint*           s3   [[buffer(7)]],
+    device const uint*           s4   [[buffer(8)]],
+    device const uint*           s5   [[buffer(9)]],
+    device const uint*           s6   [[buffer(10)]],
+    device const uint*           s7   [[buffer(11)]],
+    device const uint*           s8   [[buffer(12)]],
+    device const uint*           s9   [[buffer(13)]],
+    device float*                rs   [[buffer(14)]],
+    constant Qw4DfFuseParams&    p    [[buffer(15)]],
+    uint                         r    [[threadgroup_position_in_grid]],
+    uint                         tid  [[thread_index_in_threadgroup]],
+    uint                         sg   [[simdgroup_index_in_threadgroup]],
+    uint                         lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_ss[8];
+    threadgroup float tg_n[2048];
+    if (r >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    device const ushort* xr = x + ulong(r) * p.x_stride;
+    device ushort*       yr = y + ulong(r) * p.H;
+    float ss = 0.0f;
+    for (uint c = tid; c < p.H; c += 256u) {
+        const float v = qw4_df_bf(xr[c]);
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        tg_ss[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        tot += tg_ss[i];
+    }
+    const float inv = 1.0f / sqrt(tot / float(p.H) + p.eps);
+    for (uint c = tid; c < p.H; c += 256u) {
+        const ushort nb = qw4_df_ra((qw4_df_bf(xr[c]) * inv) * qw4_df_bf(w[c]));
+        yr[c]   = nb;
+        tg_n[c] = qw4_df_bf(nb);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const uint* sp[10] = {s0, s1, s2, s3, s4, s5, s6, s7, s8, s9};
+    for (uint s = sg; s < p.nsign; s += 8u) {
+        qw4_df_rot2048_tg(tg_n, sp[s], qw4_df_xrot_row(xrot, s, r, p), rs + ulong(s) * p.rs_stride + r, p.bf16, lane);
+    }
+}
+
+// conv(branch, residual) -> x_out (BF16) + rmsnorm(x_out) -> n_out (BF16) + one rotation of n_out. Grid T x 256.
+// `res` may alias `x_out` (each (t, c) is read then written by the same thread).
+kernel void qw4_df_conv1_rmsnorm_rot2048(
+    device const ushort*         x     [[buffer(0)]],
+    device const ushort*         dyn   [[buffer(1)]],
+    device const ushort*         base  [[buffer(2)]],
+    device const ushort*         res   [[buffer(3)]],
+    device const ushort*         w     [[buffer(4)]],
+    device ushort*               x_out [[buffer(5)]],
+    device ushort*               n_out [[buffer(6)]],
+    device float*                xrot  [[buffer(7)]],
+    device const uint*           s0    [[buffer(8)]],
+    device float*                rs    [[buffer(9)]],
+    constant Qw4DfFuseParams&    p     [[buffer(10)]],
+    uint                         t     [[threadgroup_position_in_grid]],
+    uint                         tid   [[thread_index_in_threadgroup]],
+    uint                         sg    [[simdgroup_index_in_threadgroup]],
+    uint                         lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_ss[8];
+    threadgroup float tg_n[2048];
+    if (t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    device const ushort* drow = dyn + ulong(t) * (4u * p.G) + (2u * p.branch) * p.G;
+    device const ushort* brow = base + ulong(2u * p.branch) * p.H;
+    float ss = 0.0f;
+    for (uint c = tid; c < p.H; c += 256u) {
+        const uint  g  = c / p.group_size;
+        const float k0 = qw4_df_bf(brow[c]) + qw4_df_bf(drow[g]);
+        float acc = k0 * qw4_df_bf(x[ulong(t) * p.H + c]);
+        if (t > 0u) {
+            const float k1 = qw4_df_bf(brow[p.H + c]) + qw4_df_bf(drow[p.G + g]);
+            acc = acc + k1 * qw4_df_bf(x[ulong(t - 1u) * p.H + c]);
+        }
+        if (p.has_res != 0u) {
+            acc = acc + qw4_df_bf(res[ulong(t) * p.H + c]);
+        }
+        const ushort xb = qw4_df_ra(acc);
+        x_out[ulong(t) * p.H + c] = xb;
+        const float v = qw4_df_bf(xb);
+        tg_n[c] = v;  // raw x row (BF16-valued), overwritten below by the normed row (same thread owns tg_n[c])
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        tg_ss[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        tot += tg_ss[i];
+    }
+    const float inv = 1.0f / sqrt(tot / float(p.H) + p.eps);
+    for (uint c = tid; c < p.H; c += 256u) {
+        const ushort nb = qw4_df_ra((tg_n[c] * inv) * qw4_df_bf(w[c]));
+        n_out[ulong(t) * p.H + c] = nb;
+        tg_n[c] = qw4_df_bf(nb);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < p.nsign) {
+        qw4_df_rot2048_tg(tg_n, s0, qw4_df_xrot_row(xrot, 0u, t, p), rs + t, p.bf16, lane);
+    }
+}
+
+// conv(branch 0, no residual) + nsign (<= 3) rotations of the BF16 conv output (q, k, v | gate, up). Grid T x 256.
+// The conv output itself is not stored (only the rotations are consumed downstream).
+kernel void qw4_df_conv0_rot2048(
+    device const ushort*         x    [[buffer(0)]],
+    device const ushort*         dyn  [[buffer(1)]],
+    device const ushort*         base [[buffer(2)]],
+    device float*                xrot [[buffer(3)]],
+    device const uint*           s0   [[buffer(4)]],
+    device const uint*           s1   [[buffer(5)]],
+    device const uint*           s2   [[buffer(6)]],
+    device float*                rs   [[buffer(7)]],
+    constant Qw4DfFuseParams&    p    [[buffer(8)]],
+    uint                         t    [[threadgroup_position_in_grid]],
+    uint                         tid  [[thread_index_in_threadgroup]],
+    uint                         sg   [[simdgroup_index_in_threadgroup]],
+    uint                         lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_c[2048];
+    if (t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    device const ushort* drow = dyn + ulong(t) * (4u * p.G) + (2u * p.branch) * p.G;
+    device const ushort* brow = base + ulong(2u * p.branch) * p.H;
+    for (uint c = tid; c < p.H; c += 256u) {
+        const uint  g  = c / p.group_size;
+        const float k0 = qw4_df_bf(brow[c]) + qw4_df_bf(drow[g]);
+        float acc = k0 * qw4_df_bf(x[ulong(t) * p.H + c]);
+        if (t > 0u) {
+            const float k1 = qw4_df_bf(brow[p.H + c]) + qw4_df_bf(drow[p.G + g]);
+            acc = acc + k1 * qw4_df_bf(x[ulong(t - 1u) * p.H + c]);
+        }
+        tg_c[c] = qw4_df_bf(qw4_df_ra(acc));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < p.nsign) {
+        device const uint* sp = (sg == 0u) ? s0 : ((sg == 1u) ? s1 : s2);
+        qw4_df_rot2048_tg(tg_c, sp, qw4_df_xrot_row(xrot, sg, t, p), rs + ulong(sg) * p.rs_stride + t, p.bf16, lane);
+    }
+}
+
+// swiglu + rotation of m (I = nb * 2048 = p.H). Grid (nb, T) x 32 threads: one simdgroup per (2048-block, row),
+// registers only, no threadgroup memory.
+kernel void qw4_df_swiglu_rot2048(
+    device const ushort*         g    [[buffer(0)]],
+    device const ushort*         u    [[buffer(1)]],
+    device float*                xrot [[buffer(2)]],
+    device const uint*           s0   [[buffer(3)]],
+    device float*                rs   [[buffer(4)]],
+    constant Qw4DfFuseParams&    p    [[buffer(5)]],
+    uint2                        tg   [[threadgroup_position_in_grid]],
+    uint                         lane [[thread_index_in_simdgroup]])
+{
+    const uint t = tg.y;
+    if (t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    const ulong row = ulong(t) * p.H;
+    device float* orow = qw4_df_xrot_row(xrot, 0u, t, p);
+    float rsum = 0.0f;
+    for (uint blk = tg.x; blk < p.nblk; blk += p.grid_blk) {
+        const uint base = blk * 2048u;
+        float v[64];
+        _Pragma("clang loop unroll(full)")
+        for (uint ih = 0u; ih < 16u; ++ih) {
+            const uint nib = dyn_wht2048_sign_nib(s0, base, ih, lane);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 4u; ++j) {
+                const ulong  o  = row + base + 128u * ih + 4u * lane + j;
+                const float  gv = qw4_df_bf(g[o]);
+                const float  a  = qw4_df_bf(qw4_df_ra(gv / (1.0f + precise::exp(-gv))));
+                const ushort mb = qw4_df_ra(a * qw4_df_bf(u[o]));
+                v[4u * ih + j]  = dyn_sign_apply(qw4_df_bf(mb), (nib >> j) & 1u);
+            }
+        }
+        dyn_wht2048_kron<true>(v, lane);
+        const float part = qw4_df_store_blk(v, orow, reinterpret_cast<device ushort*>(orow), base, p.bf16, lane);
+        if (p.bf16 != 0u) {
+            rsum += simd_sum(part);
+        }
+    }
+    if (p.bf16 != 0u && lane == 0u) {
+        rs[t] = rsum;
+    }
+}
+
+// Parallel `dyn_fitq_rot_in_b2048`: grid (cols / 2048 blocks, T rows) x 32 threads (one simdgroup per block).
+// Identical per-block math; the unfused kernel walks all blocks of a row on one simdgroup.
+kernel void qw4_df_rot2048_2d(
+    device const ushort*         x    [[buffer(0)]],
+    device const uint*           s0   [[buffer(1)]],
+    device float*                xrot [[buffer(2)]],
+    device float*                rs   [[buffer(3)]],
+    constant Qw4DfFuseParams&    p    [[buffer(4)]],
+    uint2                        tg   [[threadgroup_position_in_grid]],
+    uint                         lane [[thread_index_in_simdgroup]])
+{
+    const uint t = tg.y;
+    if (t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    device const ushort* xr   = x + ulong(t) * p.x_stride;
+    device float*        orow = qw4_df_xrot_row(xrot, 0u, t, p);
+    float rsum = 0.0f;
+    for (uint blk = tg.x; blk < p.nblk; blk += p.grid_blk) {
+        const uint base = blk * 2048u;
+        float v[64];
+        _Pragma("clang loop unroll(full)")
+        for (uint ih = 0u; ih < 16u; ++ih) {
+            const uint nib = dyn_wht2048_sign_nib(s0, base, ih, lane);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 4u; ++j) {
+                v[4u * ih + j] = dyn_sign_apply(dyn_bf2f(xr[base + 128u * ih + 4u * lane + j]), (nib >> j) & 1u);
+            }
+        }
+        dyn_wht2048_kron<true>(v, lane);
+        const float part = qw4_df_store_blk(v, orow, reinterpret_cast<device ushort*>(orow), base, p.bf16, lane);
+        if (p.bf16 != 0u) {
+            rsum += simd_sum(part);
+        }
+    }
+    if (p.bf16 != 0u && lane == 0u) {
+        rs[t] = rsum;
+    }
 }
