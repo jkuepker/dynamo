@@ -124,6 +124,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
     o.p6f_dq_nax_bm16 = !env_on("DYNAMO_NO_P6F_DQ_NAX_BM16");
     o.p6g_gemv_r16 = !env_on("DYNAMO_NO_P6G_GEMV_R16");
+    o.p6h_dq_nax_opt = !env_on("DYNAMO_NO_P6H_DQ_NAX_OPT");
     return o;
 }
 
@@ -449,8 +450,10 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     // [[threadgroup(0)]] is always bound (>= 16 B) so the encoder never carries a stale length into this kernel.
     const bool bm16 = nax_tile(a.rows, a.w.bits) == NaxTile::Bm16;
     const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
-    // staged: BM x 128 bfloat A tile; Bf16: 32 * 64 * 4 B preloaded scales.
-    const uint32_t tg_bytes = staged ? bm * 128u * 2u : 8192u;
+    // staged: BM x 128 bfloat A tile + 512 B tg_s0 / tg_s1; Bf16: KG * 256 B for KG <= 32, else 512 B; legacy 8 KiB.
+    if (!opts_.p6h_dq_nax_opt) p.mode |= kDqModeNoP6hOpt;
+    const uint32_t kg = a.w.group_size ? a.w.k / a.w.group_size : 1u;
+    const uint32_t tg_bytes = dq_nax_tg_bytes(staged, bm, kg, opts_.p6h_dq_nax_opt);
     return dispatch(s, bm16 ? dq_nax_bm16_kernel(a.w.bits) : dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN),
                     div_up(a.rows, bm), kDqNaxThreads, b, 7, &p, sizeof p, tg_bytes);
 }

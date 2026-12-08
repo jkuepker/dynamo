@@ -31,9 +31,8 @@
                                       uint2 tg [[threadgroup_position_in_grid]],                                   \
                                       uint sg [[simdgroup_index_in_threadgroup]],                                  \
                                       uint lane [[thread_index_in_simdgroup]]) {                                   \
-        threadgroup float tg_s0[DQ_NAX_BN];                                                                        \
-        threadgroup float tg_s1[DQ_NAX_BN];                                                                        \
-        dq_nax_gemm_bf_dispatch<TB>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0, tg_s1);    \
+        /* no static threadgroup arrays: tg_s0 / tg_s1 are carved from `stage` (nullptr => carve) */                \
+        dq_nax_gemm_bf_dispatch<TB>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, nullptr, nullptr); \
     }
 
 DQ_NAX_BF_KERNEL(i8, int8_t)
@@ -49,9 +48,8 @@ DQ_NAX_BF_KERNEL(i4, int4b_format)
         constant DqNaxParams& p [[buffer(7)]], threadgroup bfloat* stage [[threadgroup(0)]],                        \
         uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                      \
         uint lane [[thread_index_in_simdgroup]]) {                                                                  \
-        threadgroup float tg_s0[DQ_NAX_BN];                                                                         \
-        threadgroup float tg_s1[DQ_NAX_BN];                                                                         \
-        dq_nax_gemm_bf_dispatch<TB, 16u>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0, tg_s1);  \
+        dq_nax_gemm_bf_dispatch<TB, 16u>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, nullptr,      \
+                                         nullptr);                                                                  \
     }
 
 DQ_NAX_BM16_KERNEL(i8, int8_t)

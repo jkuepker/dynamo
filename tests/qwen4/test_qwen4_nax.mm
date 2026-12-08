@@ -41,6 +41,7 @@
 #include "dynamo/metal_ctx.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
@@ -2125,6 +2126,7 @@ void test_m5_bench() {
         }
         report(same_bytes(o1.as<uint8_t>(), o2.as<uint8_t>(), size_t(T) * D * 2),
                "T=%u: benchmark outputs M5 == M4 bitwise", T);
+        // (P6H dq-moe gather benchmark lives in test_dq_moe_bench: `test_qwen4_nax dqbench`)
 
         // Stage breakdown (informational): the gather alone on a bucketed workspace (from the runs above).
         const NaxMoeWorkspaceLayout L = nax_moe_workspace_layout(T, k, E, D, I);
@@ -2149,6 +2151,470 @@ void test_m5_bench() {
         const AbbaResult rg = abba(ga, gb, 10, 10);
         std::snprintf(nm, sizeof nm, "  stage gather T=%u (per-tile half-only vs per-row bf16+half)", T);
         print_abba(nm, "M5", "M4", rg);
+    }
+}
+
+// =========================================================================================================
+// P6H: DynamoQ zero-copy MoE gather (qw4_dq_moe_nax_gate_up_gather_{i8,i4}) vs gather + gate_up_{i8,i4}
+// =========================================================================================================
+struct DqMoeSet {
+    Buf blob, refs;
+    uint32_t E = 0, D = 0, I = 0;
+    uint32_t mask_gu = 0, mask_dn = 0;
+};
+
+uint16_t f2half(float v) {
+    const __fp16 h = static_cast<__fp16>(v);
+    uint16_t u;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
+// Expert e uses bits (e & 1 ? b : a) for gate/up and down. Random packed bytes are valid int8 / int4 payloads.
+bool make_dq_moe(DqMoeSet* out, uint32_t E, uint32_t D, uint32_t I, uint32_t gu_a, uint32_t gu_b, uint32_t dn_a,
+                 uint32_t dn_b, bool bf) {
+    auto al = [](uint64_t v) { return (v + 255u) & ~uint64_t(255u); };
+    std::vector<uint64_t> off(size_t(E) * 6);
+    uint64_t total = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t bg = (e & 1u) ? gu_b : gu_a, bd = (e & 1u) ? dn_b : dn_a;
+        const uint64_t sz[6] = {uint64_t(I) * D * bg / 8, uint64_t(I) * D * bg / 8, uint64_t(D) * I * bd / 8,
+                                uint64_t(I) * (D / 128) * 2, uint64_t(I) * (D / 128) * 2, uint64_t(D) * (I / 128) * 2};
+        for (int j = 0; j < 6; ++j) {
+            off[size_t(e) * 6 + j] = total;
+            total += al(sz[j]);
+        }
+        out->mask_gu |= bg == 8 ? 1u : 2u;
+        out->mask_dn |= bd == 8 ? 1u : 2u;
+    }
+    out->blob = make_buf(total);
+    out->refs = make_buf(uint64_t(E) * sizeof(Qw4DqExpertRef));
+    out->E = E;
+    out->D = D;
+    out->I = I;
+    uint64_t x = 0x9E3779B97F4A7C15ull ^ (uint64_t(E) << 20) ^ D;
+    auto* base = out->blob.as<uint8_t>();
+    auto* refs = out->refs.as<Qw4DqExpertRef>();
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t bg = (e & 1u) ? gu_b : gu_a, bd = (e & 1u) ? dn_b : dn_a;
+        const uint64_t sz[6] = {uint64_t(I) * D * bg / 8, uint64_t(I) * D * bg / 8, uint64_t(D) * I * bd / 8,
+                                uint64_t(I) * (D / 128) * 2, uint64_t(I) * (D / 128) * 2, uint64_t(D) * (I / 128) * 2};
+        for (int j = 0; j < 6; ++j) {
+            uint8_t* p = base + off[size_t(e) * 6 + j];
+            if (j < 3) {
+                for (uint64_t i = 0; i + 8 <= sz[j]; i += 8) {
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    std::memcpy(p + i, &x, 8);
+                }
+                for (uint64_t i = sz[j] & ~uint64_t(7); i < sz[j]; ++i) p[i] = uint8_t(i * 131u);
+            } else {
+                const float sc = (j == 5 ? bd : bg) == 8 ? 1.0f / 256.0f : 1.0f / 16.0f;
+                for (uint64_t i = 0; i < sz[j] / 2; ++i) {
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                    const float v = sc * (0.5f + float(x & 1023u) / 1023.0f);
+                    const uint16_t h = bf ? f2bf(v) : f2half(v);
+                    std::memcpy(p + 2 * i, &h, 2);
+                }
+            }
+        }
+        Qw4DqExpertRef& r = refs[e];
+        r.gate_q = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 0];
+        r.up_q = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 1];
+        r.down_q = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 2];
+        r.gate_s = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 3];
+        r.up_s = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 4];
+        r.down_s = out->blob.mb.gpu_addr + off[size_t(e) * 6 + 5];
+        r.bits_gu = (e & 1u) ? gu_b : gu_a;
+        r.bits_dn = (e & 1u) ? dn_b : dn_a;
+        r.group_gu = 128;
+        r.group_dn = 128;
+        r.scale_flags = bf ? (QW4_DQ_SCALE_GU_BF16 | QW4_DQ_SCALE_DN_BF16) : 0u;
+        r._pad0 = 0;
+    }
+    return true;
+}
+
+struct DqMoeRoute {
+    Buf ids, wts, xt;
+    uint32_t T = 0, top_k = 8, xs = 0;
+};
+
+// hot = every token also hits experts 0..2 (multi-tile experts + ragged tail); `invalid` marks ~6% of the
+// assignments unrouted (-1 or >= E).
+DqMoeRoute make_dq_route(uint32_t T, uint32_t E, uint32_t D, uint32_t xs, bool hot, bool invalid) {
+    DqMoeRoute r;
+    r.T = T;
+    r.xs = xs;
+    const uint32_t k = r.top_k;
+    std::vector<int32_t> ids(size_t(T) * k);
+    std::vector<uint16_t> w(size_t(T) * k);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t s = 0; s < k; ++s) {
+            int32_t e = hot && s < 3 ? int32_t(s) : irand(0, int(E) - 1);
+            if (invalid && irand(0, 15) == 0) e = (irand(0, 1) != 0) ? -1 : int32_t(E + irand(0, 7));
+            ids[size_t(t) * k + s] = e;
+            w[size_t(t) * k + s] = f2bf(urand(0.02f, 0.4f));
+        }
+    }
+    r.ids = make_buf_from(ids);
+    r.wts = make_buf_from(w);
+    std::vector<uint16_t> x(size_t(T) * xs, 0);
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t c = 0; c < D; ++c) x[size_t(t) * xs + c] = f2bf(urand(-1.0f, 1.0f));
+    r.xt = make_buf_from(x);
+    return r;
+}
+
+struct DqMoeRun {
+    Buf ws, signs;
+    DqMoeNaxArgs a;
+    DqMoeNaxLayout L;
+    Qw4DqMoeNaxParams p;
+};
+
+void setup_dq_run(DqMoeRun* R, const DqMoeSet& S, const DqMoeRoute& r, uint32_t sign_mode) {
+    R->L = dq_moe_nax_layout(r.T, r.top_k, S.E, S.D, S.I);
+    R->ws = make_buf(R->L.total);
+    R->signs = make_buf(std::max<uint32_t>(S.I / 8u, 16u));
+    for (uint32_t i = 0; i < S.I / 8u; ++i) R->signs.as<uint8_t>()[i] = uint8_t(irand(0, 255));
+    DqMoeNaxArgs& a = R->a;
+    a.refs = S.refs.view();
+    a.ids = r.ids.view();
+    a.weights = r.wts.view();
+    a.xt = r.xt.view();
+    a.sign_bits = sign_mode == 1u ? R->signs.view() : S.refs.view();
+    a.workspace = R->ws.view();
+    a.tokens = r.T;
+    a.top_k = r.top_k;
+    a.d_model = S.D;
+    a.d_ff = S.I;
+    a.x_stride = r.xs;
+    a.n_experts = S.E;
+    a.sign_mode = sign_mode;
+    a.seed = 0x5EEDull + sign_mode;
+    a.bucket_mask_gu = S.mask_gu;
+    a.bucket_mask_dn = S.mask_dn;
+    a.bucket_mask = S.mask_gu | S.mask_dn;
+    Qw4DqMoeNaxParams& p = R->p;
+    std::memset(&p, 0, sizeof p);
+    p.n_assign = r.T * r.top_k;
+    p.top_k = r.top_k;
+    p.d_model = S.D;
+    p.d_ff = S.I;
+    p.tokens = r.T;
+    p.n_experts = S.E;
+    p.max_tiles = R->L.max_tiles;
+    p.x_stride = r.xs;
+    p.sign_mode = sign_mode;
+    p.seed_lo = uint32_t(a.seed & 0xFFFFFFFFull);
+    p.seed_hi = uint32_t(a.seed >> 32);
+}
+
+// Encode the new fused kernel for every bucket present (needs the scan / bucket results already in R->ws).
+void encode_dq_gather_gu(MetalCommandStream& s, DqMoeRun& R, const DqMoeSet& S, const DqMoeRoute& r,
+                         const MetalPipeline* pg) {
+    const BufferView W = R.ws.view();
+    const BufferView sorted = W.slice(R.L.sorted, uint64_t(r.T) * r.top_k * 4u);
+    const BufferView hs = W.slice(R.L.hs, uint64_t(r.T) * r.top_k * S.I * 2u);
+    const BufferView ind = W.slice(R.L.ind_gu, 24u);
+    const BufferView sb = R.a.sign_mode == 1u ? R.a.sign_bits : R.a.refs;
+    for (uint32_t b = 0; b < 2u; ++b) {
+        if ((S.mask_gu & (1u << b)) == 0u) continue;
+        R.p.bucket = b;
+        const BufferView tiles = W.slice(R.L.tiles_gu + uint64_t(b) * R.L.max_tiles * 16u, uint64_t(R.L.max_tiles) * 16u);
+        const std::array<BufferView, 6> bufs = {R.a.refs, r.xt.view(), tiles, sorted, hs, sb};
+        s.dispatch_threadgroups_indirect(pg[b], ind.gpu_addr + uint64_t(b) * 12u, 128, 1, 1, bufs.data(), 6u, &R.p,
+                                         uint32_t(sizeof(R.p)), 0);
+    }
+}
+
+bool get_dq_gather_pipes(MetalPipeline* pg) {
+    const char* names[2] = {"qw4_dq_moe_nax_gate_up_gather_i8", "qw4_dq_moe_nax_gate_up_gather_i4"};
+    for (int b = 0; b < 2; ++b) {
+        const Status st = g_gpu->dev->get_pipeline(names[b], &pg[b]);
+        if (!st.ok() || !pg[b].valid()) {
+            report(false, "pipeline %s: %s", names[b], st.message.c_str());
+            return false;
+        }
+        info("%s: maxTotalThreadsPerThreadgroup = %u", names[b], unsigned(pg[b].max_threads_per_threadgroup));
+        if (!report(pg[b].max_threads_per_threadgroup >= 128u, "%s supports a 128-thread threadgroup", names[b]))
+            return false;
+    }
+    return true;
+}
+
+// Independent host FP64 oracle (sign_mode 0): hs = rA(H_128(silu(g) * u)) from the dequantized gate / up, and
+// ys = rA(Σ down · hs_gpu * w) from the GPU hs (decouples the two stages). rel_l2 <= 4e-3 (BF16 outputs).
+void dq_moe_oracle_case(const MetalPipeline* pg, uint32_t gu_a, uint32_t gu_b, uint32_t dn_a, uint32_t dn_b, bool bf) {
+    const uint32_t E = 4, D = 256, I = 128, T = 17;
+    DqMoeSet S;
+    make_dq_moe(&S, E, D, I, gu_a, gu_b, dn_a, dn_b, bf);
+    const DqMoeRoute r = make_dq_route(T, E, D, D, true, true);
+    DqMoeRun R;
+    setup_dq_run(&R, S, r, 0);
+    const uint32_t n_assign = T * r.top_k;
+    BufferView ys, inv;
+    Status st = run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R.a, &ys, &inv); });
+    if (!st.ok()) {
+        report(false, "oracle: dq_moe_nax failed: %s", st.message.c_str());
+        return;
+    }
+    std::memset(R.ws.as<uint8_t>() + R.L.hs, 0xFF, size_t(n_assign) * I * 2);
+    st = run_frame([&](MetalCommandStream& s) {
+        encode_dq_gather_gu(s, R, S, r, pg);
+        return Status::Ok();
+    });
+    if (!st.ok()) {
+        report(false, "oracle: gate_up_gather failed: %s", st.message.c_str());
+        return;
+    }
+    const uint32_t* sorted = reinterpret_cast<const uint32_t*>(R.ws.as<uint8_t>() + R.L.sorted);
+    const uint32_t nvalid = reinterpret_cast<const uint32_t*>(R.ws.as<uint8_t>() + R.L.offsets)[E];
+    const uint16_t* hs = reinterpret_cast<const uint16_t*>(R.ws.as<uint8_t>() + R.L.hs);
+    const uint16_t* ysg = reinterpret_cast<const uint16_t*>(R.ws.as<uint8_t>() + R.L.ys);
+    const int32_t* ids = r.ids.as<int32_t>();
+    const uint16_t* wts = r.wts.as<uint16_t>();
+    const uint16_t* xt = r.xt.as<uint16_t>();
+    const uint8_t* blob = S.blob.as<uint8_t>();
+    const Qw4DqExpertRef* refs = S.refs.as<Qw4DqExpertRef>();
+    auto ptr = [&](uint64_t addr) { return blob + (addr - S.blob.mb.gpu_addr); };
+    auto qv = [](const uint8_t* q, uint32_t bits, uint64_t i) -> double {
+        if (bits == 8) return double(int8_t(q[i]));
+        const uint8_t b = q[i >> 1];
+        const int v = (i & 1u) ? (b >> 4) : (b & 15);
+        return double(v >= 8 ? v - 16 : v);
+    };
+    auto sv = [&](const uint8_t* sp, uint64_t i) -> double {
+        uint16_t raw;
+        std::memcpy(&raw, sp + 2 * i, 2);
+        if (bf) return double(bf2f(raw));
+        __fp16 h;
+        std::memcpy(&h, &raw, 2);
+        return double(float(h));
+    };
+    std::vector<double> got_h, ref_h, got_y, ref_y;
+    for (uint32_t s = 0; s < nvalid; ++s) {
+        const uint32_t a = sorted[s], tok = a / r.top_k;
+        const Qw4DqExpertRef& e = refs[uint32_t(ids[a])];
+        std::vector<double> h(I);
+        for (uint32_t n = 0; n < I; ++n) {
+            double g = 0, u = 0;
+            for (uint32_t grp = 0; grp < D / 128; ++grp) {
+                double pg_ = 0, pu = 0;
+                for (uint32_t k = grp * 128; k < (grp + 1) * 128; ++k) {
+                    const double x = double(bf2f(xt[size_t(tok) * r.xs + k]));
+                    pg_ += x * qv(ptr(e.gate_q), e.bits_gu, uint64_t(n) * D + k);
+                    pu += x * qv(ptr(e.up_q), e.bits_gu, uint64_t(n) * D + k);
+                }
+                g += pg_ * sv(ptr(e.gate_s), uint64_t(n) * (D / 128) + grp);
+                u += pu * sv(ptr(e.up_s), uint64_t(n) * (D / 128) + grp);
+            }
+            h[n] = silu_d(g) * u;
+        }
+        for (uint32_t b0 = 0; b0 < I; b0 += 128) {  // unnormalized WHT-128 (Sylvester order)
+            for (uint32_t i = 0; i < 128; ++i) {
+                double acc = 0;
+                for (uint32_t j = 0; j < 128; ++j) acc += (__builtin_popcount(i & j) & 1) ? -h[b0 + j] : h[b0 + j];
+                ref_h.push_back(acc);
+                got_h.push_back(double(bf2f(hs[size_t(s) * I + b0 + i])));
+            }
+        }
+        const double w = double(bf2f(wts[a]));
+        for (uint32_t n = 0; n < D; ++n) {
+            double y = 0;
+            for (uint32_t grp = 0; grp < I / 128; ++grp) {
+                double part = 0;
+                for (uint32_t k = grp * 128; k < (grp + 1) * 128; ++k)
+                    part += double(bf2f(hs[size_t(s) * I + k])) * qv(ptr(e.down_q), e.bits_dn, uint64_t(n) * I + k);
+                y += part * sv(ptr(e.down_s), uint64_t(n) * (I / 128) + grp);
+            }
+            ref_y.push_back(y * w);
+            got_y.push_back(double(bf2f(ysg[size_t(s) * D + n])));
+        }
+    }
+    char nm[96];
+    std::snprintf(nm, sizeof nm, "oracle gu={%u,%u} dn={%u,%u} %s hs (gate_up_gather)", gu_a, gu_b, dn_a, dn_b,
+                  bf ? "bf16" : "fp16");
+    check_tol(nm, got_h, ref_h, Tol{2e-2, 4e-3});
+    std::snprintf(nm, sizeof nm, "oracle gu={%u,%u} dn={%u,%u} %s ys (down)", gu_a, gu_b, dn_a, dn_b, bf ? "bf16" : "fp16");
+    check_tol(nm, got_y, ref_y, Tol{2e-2, 4e-3});
+}
+
+void test_dq_moe_gather() {
+    std::printf("\n== DynamoQ MoE P6H: zero-copy gather_gate_up vs gather + gate_up (bitwise), ragged / hot / unrouted ==\n");
+    if (!K().init_dq_nax(*g_gpu->dev).ok()) {
+        skip("dq_moe_nax pipelines unavailable (no Metal 4 NAX metallib)");
+        return;
+    }
+    MetalPipeline pg[2];
+    if (!get_dq_gather_pipes(pg)) return;
+    dq_moe_oracle_case(pg, 4, 8, 8, 4, false);
+    dq_moe_oracle_case(pg, 8, 4, 4, 8, true);
+    struct Cfg {
+        uint32_t gu_a, gu_b, dn_a, dn_b;
+        bool bf;
+    };
+    // gu = i4 with dn = i8 is the Qwen4-35B-A3B dq-dn8 production config; experts alternate so both buckets run.
+    const Cfg cfgs[] = {{8, 4, 8, 4, false}, {4, 4, 8, 8, true}, {8, 8, 4, 4, false}, {4, 8, 8, 4, true}};
+    const uint32_t Ts[] = {1, 16, 17, 33, 64, 128, 300};
+    uint32_t case_id = 0;
+    for (const Cfg& c : cfgs) {
+        // (D, I): KG = 4 / 2 N-tiles; KG = 18 (> 16: two-pass scale fallback in legacy); 3 N-tiles (d_ff = 384);
+        // KG = 5 (odd: single-group tail of the g += 2 loop).
+        for (uint32_t di = 0; di < 4; ++di) {
+            const uint32_t D = di == 1 ? 2304u : (di == 3 ? 640u : 512u), E = 12, I = di == 2 ? 384u : 256u;
+            DqMoeSet S;
+            make_dq_moe(&S, E, D, I, c.gu_a, c.gu_b, c.dn_a, c.dn_b, c.bf);
+            size_t tot = 0, bad = 0, oob = 0;
+            int worst_ulp = 0;
+            for (uint32_t T : Ts) {
+                const uint32_t sign_mode = case_id % 3u;
+                const uint32_t xs = D + ((case_id & 1u) ? 16u : 0u);
+                const DqMoeRoute r = make_dq_route(T, E, D, xs, (T % 2u) == 1u, (case_id % 4u) == 3u);
+                ++case_id;
+                DqMoeRun R;
+                setup_dq_run(&R, S, r, sign_mode);
+                const size_t n_hs = size_t(T) * r.top_k * I;
+                std::memset(R.ws.as<uint8_t>() + R.L.hs, 0xFF, n_hs * 2);
+                BufferView ys, inv;
+                Status st = run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R.a, &ys, &inv); });
+                if (!st.ok()) {
+                    report(false, "dq_moe_nax (legacy) failed: %s", st.message.c_str());
+                    return;
+                }
+                std::vector<uint16_t> ref(n_hs);
+                std::memcpy(ref.data(), R.ws.as<uint8_t>() + R.L.hs, n_hs * 2);
+                std::memset(R.ws.as<uint8_t>() + R.L.hs, 0xFF, n_hs * 2);
+                st = run_frame([&](MetalCommandStream& s) {
+                    encode_dq_gather_gu(s, R, S, r, pg);
+                    return Status::Ok();
+                });
+                if (!st.ok()) {
+                    report(false, "gate_up_gather failed: %s", st.message.c_str());
+                    return;
+                }
+                const uint16_t* got = reinterpret_cast<const uint16_t*>(R.ws.as<uint8_t>() + R.L.hs);
+                for (size_t i = 0; i < n_hs; ++i) {
+                    if (got[i] != ref[i]) {
+                        ++bad;
+                        worst_ulp = std::max(worst_ulp, bf16_ulp(got[i], ref[i]));
+                    }
+                    oob += (ref[i] == 0xFFFFu) != (got[i] == 0xFFFFu);  // untouched <=> untouched (unrouted rows)
+                }
+                tot += n_hs;
+            }
+            report(bad == 0 && oob == 0,
+                   "gu={%u,%u} dn={%u,%u} %s D=%u (KG=%u): gather_gate_up vs gather+gate_up hs %zu/%zu bit-identical, max %d "
+                   "ULP, untouched-row mismatches %zu",
+                   c.gu_a, c.gu_b, c.dn_a, c.dn_b, c.bf ? "bf16-scales" : "fp16-scales", D, D / 128u, tot - bad, tot,
+                   worst_ulp, oob);
+        }
+    }
+}
+
+// On-demand paired ABBA (`test_qwen4_nax dqbench`): [gather + gate_up] vs zero-copy [gate_up_gather], Qwen4-35B-A3B
+// MoE dims (E = 256, top-8, D = 2048, I = 512, gu = i4, dn = i8). Both rows of tiles come from one scan + bucket.
+void test_dq_moe_bench() {
+    std::printf("\n== DynamoQ MoE P6H paired ABBA (within-process, cycle 0 dropped): gate_up_gather (A) vs gather + gate_up (B); ratio B/A > 1 => A faster ==\n");
+    if (!K().init_dq_nax(*g_gpu->dev).ok()) {
+        skip("dq_moe_nax pipelines unavailable");
+        return;
+    }
+    MetalPipeline pg[2], plg, plgu[2], pdn[2];
+    if (!g_gpu->dev->get_pipeline("qw4_dq_moe_nax_down_i8", &pdn[0]).ok() ||
+        !g_gpu->dev->get_pipeline("qw4_dq_moe_nax_down_i4", &pdn[1]).ok()) {
+        report(false, "down dq moe pipelines missing");
+        return;
+    }
+    if (!get_dq_gather_pipes(pg)) return;
+    if (!g_gpu->dev->get_pipeline("qw4_dq_moe_nax_gather", &plg).ok() ||
+        !g_gpu->dev->get_pipeline("qw4_dq_moe_nax_gate_up_i8", &plgu[0]).ok() ||
+        !g_gpu->dev->get_pipeline("qw4_dq_moe_nax_gate_up_i4", &plgu[1]).ok()) {
+        report(false, "legacy dq moe pipelines missing");
+        return;
+    }
+    const uint32_t E = 256, D = 2048, I = 512;
+    DqMoeSet S;
+    make_dq_moe(&S, E, D, I, 4, 4, 8, 8, false);
+    for (uint32_t T : {1024u, 2048u, 4096u}) {
+        const DqMoeRoute r = make_dq_route(T, E, D, D, false, false);
+        DqMoeRun R;
+        setup_dq_run(&R, S, r, 2);
+        BufferView ys, inv;
+        const Status st = run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R.a, &ys, &inv); });
+        if (!st.ok()) {
+            report(false, "dq_moe_nax failed: %s", st.message.c_str());
+            return;
+        }
+        const BufferView W = R.ws.view();
+        const uint64_t n = uint64_t(T) * r.top_k;
+        auto legacy = [&](MetalCommandStream& s) {
+            const BufferView sorted = W.slice(R.L.sorted, n * 4u), off = W.slice(R.L.offsets, (uint64_t(E) + 1u) * 4u);
+            const BufferView xs = W.slice(R.L.xs, n * D * 2u), hs = W.slice(R.L.hs, n * I * 2u);
+            const BufferView ind = W.slice(R.L.ind_gu, 24u);
+            {
+                const std::array<BufferView, 4> bufs = {r.xt.view(), sorted, off, xs};
+                s.dispatch_threadgroups(plg, uint32_t(n), 1, 1, 128, 1, 1, bufs.data(), 4u, &R.p, uint32_t(sizeof(R.p)), 0);
+            }
+            bar(s);
+            for (uint32_t b = 0; b < 2u; ++b) {
+                if ((S.mask_gu & (1u << b)) == 0u) continue;
+                R.p.bucket = b;
+                const BufferView tiles = W.slice(R.L.tiles_gu + uint64_t(b) * R.L.max_tiles * 16u, uint64_t(R.L.max_tiles) * 16u);
+                const std::array<BufferView, 5> bufs = {R.a.refs, xs, tiles, hs, R.a.refs};
+                s.dispatch_threadgroups_indirect(plgu[b], ind.gpu_addr + uint64_t(b) * 12u, 128, 1, 1, bufs.data(), 5u, &R.p,
+                                                 uint32_t(sizeof(R.p)), 0);
+            }
+            return Status::Ok();
+        };
+        auto fused = [&](MetalCommandStream& s) {
+            encode_dq_gather_gu(s, R, S, r, pg);
+            return Status::Ok();
+        };
+        // abba(A = candidate, B = baseline): B / A > 1 => the zero-copy kernel is faster.
+        const AbbaResult res = abba(fused, legacy, 8, 2);
+        char nm[128];
+        std::snprintf(nm, sizeof nm, "dq MoE gather+gate_up T=%u E=%u D=%u I=%u (gu=i4)", T, E, D, I);
+        print_abba(nm, "gate_up_gather", "gather+gate_up", res);
+        report(std::isfinite(res.a_us) && res.a_us > 0 && std::isfinite(res.b_us) && res.b_us > 0, "bench %s ran", nm);
+
+        // Full routed GEMM pipeline: [gate_up_gather + down] (A) vs [gather + gate_up + down] (B).
+        auto down = [&](MetalCommandStream& s) {
+            const BufferView sorted = W.slice(R.L.sorted, n * 4u);
+            const BufferView hs = W.slice(R.L.hs, n * I * 2u), ys = W.slice(R.L.ys, n * D * 2u);
+            const BufferView ind = W.slice(R.L.ind_dn, 24u);
+            for (uint32_t b = 0; b < 2u; ++b) {
+                if ((S.mask_dn & (1u << b)) == 0u) continue;
+                R.p.bucket = b;
+                const BufferView tiles = W.slice(R.L.tiles_dn + uint64_t(b) * R.L.max_tiles * 16u, uint64_t(R.L.max_tiles) * 16u);
+                const std::array<BufferView, 6> bufs = {R.a.refs, hs, tiles, sorted, R.a.weights, ys};
+                s.dispatch_threadgroups_indirect(pdn[b], ind.gpu_addr + uint64_t(b) * 12u, 128, 1, 1, bufs.data(), 6u, &R.p,
+                                                 uint32_t(sizeof(R.p)), 0);
+            }
+        };
+        auto fused_full = [&](MetalCommandStream& s) {
+            fused(s);
+            bar(s);
+            down(s);
+            return Status::Ok();
+        };
+        auto legacy_full = [&](MetalCommandStream& s) {
+            legacy(s);
+            bar(s);
+            down(s);
+            return Status::Ok();
+        };
+        const AbbaResult rf = abba(fused_full, legacy_full, 8, 2);
+        std::snprintf(nm, sizeof nm, "dq MoE gu + down T=%u E=%u D=%u I=%u (gu=i4, dn=i8)", T, E, D, I);
+        print_abba(nm, "gather_gu+down", "gather+gu+down", rf);
+
+        // down alone.
+        auto down_only = [&](MetalCommandStream& s) {
+            down(s);
+            return Status::Ok();
+        };
+        const AbbaResult rd = abba(down_only, down_only, 6, 2);
+        std::printf("  down alone T=%u: %.1f us\n", T, rd.a_us);
     }
 }
 
@@ -2224,7 +2690,8 @@ int main(int argc, char** argv) {
             {"m5moe", test_m5_moe, false},         {"qsa", test_qsa, false},
             {"gdn", test_gdn, false},              {"attn", test_attention, false},
             {"ulong", test_attention_ulong, false}, {"bench", test_bench, false},
-            {"m5bench", test_m5_bench, true},
+            {"m5bench", test_m5_bench, true},      {"dqmoe", test_dq_moe_gather, false},
+            {"dqbench", test_dq_moe_bench, true},
         };
         int ran = 0;
         for (const T& t : tests) {
