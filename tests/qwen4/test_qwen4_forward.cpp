@@ -4390,6 +4390,187 @@ void test_p6h_rollback(const fs::path& fx) {
     std::printf("  [P6h rollback] tiny.dynamo DYNAMO_NO_P6H_DECODE_FUSE=1 vs fused (decode, mtp, batch B=1,4,8): 0-bit PASS\n");
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6i PLE batch gather: decode_batch (B >= 4) shards the B per-slot PLE dequants over the persistent pool in one job.
+// 0-bit (tokens + logits) == DYNAMO_NO_P6I_PLE_BATCH=1 (serial per-slot gathers), multi-step, B = 4 / 8 / 16.
+// ---------------------------------------------------------------------------------------------------------
+void test_p6i_ple_batch(const fs::path& fx) {
+    std::printf("[TEST] P6i batched decode PLE gather: parallel B-row pool job == serial per-slot (0-bit), B = 4 / 8 / 16\n");
+    auto cfg_for = [&]() {
+        EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+        c.max_num_seqs = 16;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> on, off;
+    CHECK_OK(open_engine(cfg_for(), &on));
+    {
+        ScopedEnv se("DYNAMO_NO_P6I_PLE_BATCH", "1");
+        CHECK_OK(open_engine(cfg_for(), &off));
+    }
+    if (!on || !off) return;
+    CHECK(on->config().ple.present);  // otherwise the comparison below proves nothing
+    const Qwen4Config& c = on->config();
+    for (const uint32_t B : {4u, 8u, 16u}) {
+        std::vector<std::vector<int32_t>> prompts;
+        for (uint32_t i = 0; i < B; ++i) prompts.push_back(make_ids(24u + 9u * i, 700u + i, c.eos_id, {(24u + 9u * i) / 3u}));
+        std::vector<DebugForwardResult> a, b;
+        CHECK_OK(on->debug_decode_batch(prompts, 12, &a));
+        CHECK_OK(off->debug_decode_batch(prompts, 12, &b));
+        bool same = a.size() == B && b.size() == B;
+        size_t bits = 0;
+        for (uint32_t i = 0; same && i < B; ++i) {
+            bits += bit_diff(a[i].gen_logits, b[i].gen_logits);
+            same = a[i].gen_tokens == b[i].gen_tokens && a[i].gen_logits.size() == size_t(12) * c.vocab;
+        }
+        std::printf("  [P6i ple B=%u] tokens/logits vs NO_P6I_PLE_BATCH=1: %s (logits bit diff=%zu)\n", B,
+                    same && bits == 0 ? "0-bit" : "DIFFER", bits);
+        CHECK(same && bits == 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P6i fused Commit + Ingest + Next-DFlash2-Draft: the DFlash2 verify's commit frame also drafts the NEXT step (drafter
+// block + target top-16), so the next DFlash2 step skips its draft frame. Property: 0-bit (tokens + logits) ==
+// DYNAMO_NO_P6I_DF_FUSE=1 == spec off, on both target formats, for
+//   (a) dflash2 (cache hits observed through the M4 engagement counters; none under the rollback flag),
+//   (b) suffix+dflash2 with suffix transitions (the Suffix verify must drop the cached draft),
+//   (c) DF_WARM=0 + stop-token / max_tokens boundaries through the serving path (spec_finishes with the real sp).
+// ---------------------------------------------------------------------------------------------------------
+void test_p6i_df_fuse(const fs::path& fx) {
+    std::printf("[TEST] P6i fused Commit + Ingest + Next-DFlash2-Draft == DYNAMO_NO_P6I_DF_FUSE=1 == spec off (0-bit)\n");
+    P6DfFixture F;
+    CHECK(make_p6_df_fixture(fx, &F));
+    if (F.sha.empty()) return;
+    for (const fs::path& target : {F.dynamo, F.fitq}) {
+        const char* tn = target == F.fitq ? "fitq" : "fp8";
+        auto cfg_for = [&](SpecMode m, bool drafter) {
+            EngineConfig c = make_cfg(target, 64, false);
+            c.spec.mode = m;
+            c.spec.sampled_spec = true;
+            if (drafter) c.draft_model_path = F.drafter.string();
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> off;
+        CHECK_OK(open_any_engine(cfg_for(SpecMode::Off, false), &off));
+        if (!off) continue;
+        const int32_t eos = off->config().eos_id;
+        bool fixed = false;
+        const std::vector<int32_t> plain_ids = make_ids(96, 91, eos, {});
+        const std::vector<int32_t> sfx_ids = suffix_friendly_prompt(*off, plain_ids, &fixed);
+        CHECK(fixed);
+        DebugForwardOptions o;
+        o.greedy_tokens = 40;
+        o.spec = true;
+        // Spec-off references first (the debug path runs before the serving worker is started on this engine).
+        DebugForwardResult ref_plain, ref_sfx;
+        CHECK_OK(off->debug_forward(plain_ids, o, &ref_plain));
+        CHECK_OK(off->debug_forward(sfx_ids, o, &ref_sfx));
+        CHECK_OK(off->start());
+
+        struct Case {
+            const char* name;
+            SpecMode    mode;
+            const char* env;        // extra rollback flag set for BOTH engines of the pair
+            bool        suffix_prompt;
+            bool        serve;      // also run the serving-path stop-token / max_tokens boundaries
+        };
+        const Case cases[] = {{"dflash2", SpecMode::DFlash2, nullptr, false, false},
+                              {"suffix+dflash2", SpecMode::SuffixDFlash2, nullptr, true, false},
+                              {"suffix+dflash2/no_df_warm", SpecMode::SuffixDFlash2, "DYNAMO_NO_P6B_DF_WARM", true, true},
+                              {"dflash2/serve", SpecMode::DFlash2, nullptr, false, true}};
+        for (const Case& cs : cases) {
+            const std::vector<int32_t>& ids = cs.suffix_prompt ? sfx_ids : plain_ids;
+            std::unique_ptr<ScopedEnv> env;
+            if (cs.env != nullptr) env = std::make_unique<ScopedEnv>(cs.env, "1");
+            std::unique_ptr<Qwen4Engine> fused, unfused;
+            CHECK_OK(open_any_engine(cfg_for(cs.mode, true), &fused));
+            {
+                ScopedEnv se("DYNAMO_NO_P6I_DF_FUSE", "1");
+                CHECK_OK(open_any_engine(cfg_for(cs.mode, true), &unfused));
+            }
+            env.reset();
+            if (!fused || !unfused) continue;
+            const DebugForwardResult& ref = cs.suffix_prompt ? ref_sfx : ref_plain;
+            DebugForwardResult rf, ru;
+            CHECK_OK(fused->debug_forward(ids, o, &rf));
+            CHECK_OK(unfused->debug_forward(ids, o, &ru));
+            const M4DebugCounters mf = fused->debug_m4_counters(), mu = unfused->debug_m4_counters();
+            const Qwen4Engine::P6Counters pf = fused->debug_p6_counters(), pu = unfused->debug_p6_counters();
+            const size_t bd_u = bit_diff(rf.gen_logits, ru.gen_logits), bd_o = bit_diff(rf.gen_logits, ref.gen_logits);
+            std::printf("  [P6i %s/%s] tokens fused==unfused %s, ==off %s; logits bit diff vs unfused %zu / off %zu; "
+                        "fused frames %llu, cache hits %llu, misses %llu (rollback: %llu / %llu); dflash2 steps %llu/%llu, "
+                        "suffix steps %llu\n", tn, cs.name, rf.gen_tokens == ru.gen_tokens ? "yes" : "NO",
+                        rf.gen_tokens == ref.gen_tokens ? "yes" : "NO", bd_u, bd_o, (unsigned long long)mf.fused_frames,
+                        (unsigned long long)mf.cached_hits, (unsigned long long)mf.cached_misses,
+                        (unsigned long long)mu.fused_frames, (unsigned long long)mu.cached_hits,
+                        (unsigned long long)pf.dflash2_steps, (unsigned long long)pu.dflash2_steps,
+                        (unsigned long long)pf.suffix_steps);
+            CHECK(rf.gen_tokens == ru.gen_tokens && rf.gen_tokens == ref.gen_tokens && bd_u == 0 && bd_o == 0 &&
+                  rf.gen_tokens.size() == 41u);
+            CHECK(pf.dflash2_steps == pu.dflash2_steps && pf.dflash2_drafted == pu.dflash2_drafted &&
+                  pf.dflash2_accepted == pu.dflash2_accepted && pf.suffix_steps == pu.suffix_steps &&
+                  pf.df_ingests == pu.df_ingests && pf.df_ingest_rows == pu.df_ingest_rows);
+            CHECK(mu.fused_frames == 0 && mu.cached_hits == 0 && mu.cached_misses == 0);  // rollback flag: never engages
+            CHECK(mf.cached_hits <= mf.fused_frames && pf.dflash2_steps > 0);
+            if (cs.mode == SpecMode::DFlash2 && !cs.serve) CHECK(mf.fused_frames > 0 && mf.cached_hits > 0);
+            if (cs.mode == SpecMode::SuffixDFlash2 && cs.suffix_prompt) CHECK(pf.suffix_steps > 0);
+            if (!cs.serve) continue;
+
+            // Serving path: real SamplingParams (stop ids / max_tokens) feed spec_finishes -> fuse decision.
+            CHECK_OK(fused->start());
+            CHECK_OK(unfused->start());
+            struct Out {
+                std::vector<int32_t> toks;
+                FinishReason         fr = FinishReason::None;
+            };
+            auto serve = [&](Qwen4Engine& e, const SamplingParams& sp, uint64_t id) {
+                Collector col;
+                GenerationRequest req;
+                req.request_id = id;
+                req.prompt_tokens = ids;
+                req.sampling = sp;
+                CHECK_OK(e.submit(req, col.cb()));
+                CHECK(col.wait());
+                return Out{col.toks, col.fr};
+            };
+            std::vector<SamplingParams> sps;
+            for (uint32_t mt : {1u, 2u, 3u, 7u, 8u, 9u, 21u, 33u}) {  // odd / even boundaries around k + 1 commits
+                SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = mt;
+                sp.ignore_eos = true;
+                sps.push_back(sp);
+            }
+            for (uint32_t pos : {2u, 5u, 11u, 19u}) {  // stop token = the model's own token at a generation position
+                if (pos >= ref.gen_tokens.size()) continue;
+                SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens = 64;
+                sp.ignore_eos = false;
+                sp.stop_token_ids.push_back(ref.gen_tokens[pos]);
+                sps.push_back(sp);
+            }
+            uint32_t ok = 0;
+            uint64_t id = 100;
+            for (const SamplingParams& sp : sps) {
+                const Out a = serve(*off, sp, id++), b = serve(*fused, sp, id++), c = serve(*unfused, sp, id++);
+                const bool same = a.toks == b.toks && a.toks == c.toks && a.fr == b.fr && a.fr == c.fr && !a.toks.empty();
+                ok += same ? 1u : 0u;
+                CHECK(same);
+            }
+            const M4DebugCounters ms = fused->debug_m4_counters();
+            std::printf("  [P6i %s/%s serving] %u/%zu (max_tokens / stop-token) requests off == fused == unfused; "
+                        "fused frames %llu, cache hits %llu\n", tn, cs.name, ok, sps.size(),
+                        (unsigned long long)ms.fused_frames, (unsigned long long)ms.cached_hits);
+            CHECK(fused->debug_m4_counters().cached_hits <= fused->debug_m4_counters().fused_frames);
+            CHECK(unfused->debug_m4_counters().fused_frames == 0);
+            fused->stop();
+            unfused->stop();
+        }
+        off->stop();
+    }
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -4403,6 +4584,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6_mtp_sidecar(fx);
     test_p6_spec_parity(fx);
     test_p6h_rollback(fx);
+    test_p6i_df_fuse(fx);
 }
 
 } // namespace
@@ -4484,6 +4666,7 @@ int main(int argc, char** argv) {
     test_m5_batch_screen(scratch);
     test_m5_mtp_full(scratch);
     test_m5_prefill(scratch);
+    test_p6i_ple_batch(scratch);
     test_p6(repo, scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);
