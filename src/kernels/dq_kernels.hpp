@@ -58,6 +58,12 @@ struct DqOpts {
     // tile serve rows >= dq_nax_bm16_min_rows(bits, n).
     bool strict_rows_exact = true;
     bool p6g_gemv_r16 = true;  // !DYNAMO_NO_P6G_GEMV_R16: rows-exact STRICT GEMV up to R = 16 (else 8)
+    // !DYNAMO_NO_P6H_DQ_NAX_OPT: dense NAX GEMM schedule (bitwise-identical results; false = exact pre-P6H schedule):
+    //   * threadgroup(0) sized by dq_nax_tg_bytes: Bf16 A = KG * 256 B for KG <= 32 (else 512 B), no static TG memory;
+    //   * Bf16 A: row-coalesced scale preload; hardware fp16 scale decode;
+    //   * staged A: no leading barrier at kb == 0, paired op.run for G == 64;
+    //   * L2 M-tile swizzle swz_log = 3 / 4 on large grids.
+    bool p6h_dq_nax_opt = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -151,6 +157,17 @@ inline constexpr uint32_t kDqNaxBN           = 64;   // DQ_NAX_BN
 inline constexpr uint32_t kDqNaxBm16         = 16;   // small-M tile rows (dyn_dq_gemm_nax_bm16_*)
 inline constexpr uint32_t kDqNaxThreads      = 128;  // 4 simdgroups
 inline constexpr uint32_t kDqNaxStageBytes   = kDqNaxBM * 128 * 2;  // 64 x 128 bfloat A staging tile
+inline constexpr uint32_t kDqModeNoP6hOpt    = 16u;  // DQ_MODE_NO_P6H_OPT
+// Bf16 A scale-preload capacity (mirrors DQ_NAX_PRELOAD_KG in dyn_dq.h).
+inline constexpr uint32_t kDqNaxPreloadKg = 32;
+// gemm_nax threadgroup(0) bytes (single source for host + tests); the kernels declare no static threadgroup memory.
+//   staged: BM x 128 bfloat A tile + 512 B tg_s0/1 (carved behind it)
+//   Bf16  : P6H KG * 256 B when KG <= 32 (else 512 B for tg_s0/1); legacy 8 KiB
+constexpr uint32_t dq_nax_tg_bytes(bool staged, uint32_t bm, uint32_t kg, bool p6h) noexcept {
+    if (staged) return bm * 128u * 2u + 512u;
+    if (!p6h) return 8192u;
+    return kg <= kDqNaxPreloadKg ? (kg * 256u > 512u ? kg * 256u : 512u) : 512u;
+}
 
 // 16-byte weight chunks per row.
 constexpr uint32_t dq_gemv_chunks_per_row(uint32_t k, uint32_t bits) noexcept { return k * bits / 8 / 16; }

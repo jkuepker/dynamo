@@ -2436,6 +2436,211 @@ void test_bench_r16() {
 
 }  // namespace
 
+// =====================================================================================================================
+// P6H: dense NAX scale preload (DYNAMO_NO_P6H_DQ_NAX_OPT). Preloading only moves WHERE a scale is read; the per-element
+// fma order is unchanged, so p6h_dq_nax_opt = true vs false must be BITWISE identical in every configuration.
+// =====================================================================================================================
+void test_p6h_opts() {
+    std::printf("\n-- p6h_opts: DYNAMO_NO_P6H_DQ_NAX_OPT parsing, threadgroup sizing, scale-preload parity (on == off, bitwise) "
+                "+ FP64 oracle --\n");
+    const DqOpts saved = DK().opts();
+    // env parsing
+    {
+        unsetenv("DYNAMO_NO_P6H_DQ_NAX_OPT");
+        const bool def_on = dq_opts_from_env().p6h_dq_nax_opt;
+        setenv("DYNAMO_NO_P6H_DQ_NAX_OPT", "1", 1);
+        const bool off = !dq_opts_from_env().p6h_dq_nax_opt;
+        unsetenv("DYNAMO_NO_P6H_DQ_NAX_OPT");
+        report(def_on && off && DqOpts{}.p6h_dq_nax_opt, "DYNAMO_NO_P6H_DQ_NAX_OPT=1 clears DqOpts::p6h_dq_nax_opt (default on)");
+    }
+    // host threadgroup(0) sizing mirrors the shader capacities (KG * 64 floats) and stays within 32 KiB incl. tg_s0/1
+    {
+        const bool sz = dq_nax_tg_bytes(false, 64, 16, false) == 8192u && dq_nax_tg_bytes(false, 64, 16, true) == 4096u &&
+                        dq_nax_tg_bytes(false, 64, 32, true) == 8192u && dq_nax_tg_bytes(false, 64, 4, true) == 1024u &&
+                        dq_nax_tg_bytes(false, 64, 48, true) == 512u && dq_nax_tg_bytes(true, 64, 16, true) == 16384u + 512u &&
+                        dq_nax_tg_bytes(true, 64, 16, false) == 16384u + 512u &&
+                        dq_nax_tg_bytes(true, 16, 16, true) == 4096u + 512u && kDqModeNoP6hOpt == 16u;
+        report(sz, "dq_nax_tg_bytes: Bf16 KG * 256 B (P6H) vs 8 KiB legacy; staged BM x 256 B + 512 B");
+    }
+    struct Shape {
+        uint32_t k, n, G;
+    };
+    // KG = 16, 32 (<= 32), 48, 64 (<= 64 Bf16 preload), 72 (> 64 fallback loop); G = 64 and 128; ragged N
+    const Shape shapes[] = {{2048, 200, 128}, {4096, 520, 128}, {6144, 136, 128}, {8192, 136, 128},
+                            {9216, 72, 128},  {2048, 200, 64},  {4096, 136, 64},  {4608, 72, 64}};
+    uint64_t seed = 0x6A00;
+    for (uint32_t bits : {8u, 4u}) {
+        for (const Shape& sh : shapes) {
+            const uint32_t K = sh.k, N = sh.n, G = sh.G, Mmax = 150;
+            ++seed;
+            HostW w = make_w(N, K, bits, G, seed, (seed % 3) == 0);
+            if (!w.bf) {  // every 7th fp16 scale subnormal: hardware decode must match the software decoder bitwise
+                const uint16_t sub[3] = {0x0001, 0x03FF, 0x0155};
+                for (size_t i = 0; i < w.s.size(); i += 7) w.s[i] = sub[(i / 7) % 3];
+            }
+            DevW d = upload(w);
+            const std::vector<uint16_t> xb = to_bf(rand_vec(size_t(Mmax) * K, ++seed, 2.0));
+            const HostSigns hs = make_signs(1, K, 0x6B000000ull + seed);
+            Buf dbits = upload_vec(hs.bits);
+            Buf dx = upload_vec(xb);
+            Buf dxf = upload_vec(from_bf(xb));
+            // x with row stride K + 16 (same values, padding = 0)
+            std::vector<uint16_t> xbp(size_t(Mmax) * (K + 16), 0);
+            std::vector<float> xfp(size_t(Mmax) * (K + 16), 0.0f);
+            const std::vector<float> xff = from_bf(xb);
+            for (uint32_t m = 0; m < Mmax; ++m)
+                for (uint32_t k = 0; k < K; ++k) {
+                    xbp[size_t(m) * (K + 16) + k] = xb[size_t(m) * K + k];
+                    xfp[size_t(m) * (K + 16) + k] = xff[size_t(m) * K + k];
+                }
+            Buf dxp = upload_vec(xbp), dxfp = upload_vec(xfp);
+            for (DqAMode am : {DqAMode::Bf16, DqAMode::Fused, DqAMode::F32}) {
+                bool same = true, ran = true;
+                for (uint32_t M : {1u, 16u, 17u, 65u, 150u}) {
+                    // BF16 y | FP32 y | residual | strided y | hc_fuse (HC = 2) | strided x (K + 16)
+                    for (int epi = 0; epi < 6; ++epi) {
+                        constexpr uint32_t HC = 2;
+                        Buf y_on = make_buf(uint64_t(Mmax) * (N + 16) * 4), y_off = make_buf(uint64_t(Mmax) * (N + 16) * 4);
+                        Buf hc_on = make_buf(uint64_t(Mmax) * HC * N * 2), hc_off = make_buf(uint64_t(Mmax) * HC * N * 2);
+                        Buf inj = make_buf(uint64_t(Mmax) * HC * 2);
+                        for (size_t i = 0; i < size_t(Mmax) * (N + 16) * 2; ++i) {  // identical finite BF16 prefill (1.0)
+                            y_on.as<uint16_t>()[i] = 0x3F80;
+                            y_off.as<uint16_t>()[i] = 0x3F80;
+                        }
+                        for (size_t i = 0; i < size_t(Mmax) * HC * N; ++i) {
+                            hc_on.as<uint16_t>()[i] = 0x3F80;
+                            hc_off.as<uint16_t>()[i] = 0x3F80;
+                        }
+                        for (size_t i = 0; i < size_t(Mmax) * HC; ++i) inj.as<uint16_t>()[i] = 0x3F00;  // 0.5
+                        for (int on = 0; on < 2; ++on) {
+                            DqOpts o = saved;
+                            o.p6h_dq_nax_opt = on == 1;
+                            o.p6f_dq_nax_bm16 = true;
+                            DK().set_opts(o);
+                            Buf& y = on ? y_on : y_off;
+                            const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                                DqGemmNaxArgs g;
+                                g.w = d.w;
+                                g.rows = M;
+                                g.amode = am;
+                                g.signs = dev_signs(hs, &dbits);
+                                if (epi == 5) {
+                                    g.x = am == DqAMode::F32 ? dxfp.view() : dxp.view();
+                                    g.x_stride = K + 16;
+                                } else {
+                                    g.x = am == DqAMode::F32 ? dxf.view() : dx.view();
+                                }
+                                g.y = y.view();
+                                g.out_f32 = epi == 1;
+                                g.residual = epi == 2;
+                                if (epi == 3) g.y_stride = N + 16;
+                                if (epi == 4) {
+                                    g.hc_fuse = true;
+                                    g.hc_count = HC;
+                                    g.hc_x = (on ? hc_on : hc_off).view();
+                                    g.hc_inj = inj.view();
+                                }
+                                return DK().gemm_nax(s, g);
+                            });
+                            if (!st.ok()) {
+                                ran = false;
+                                report(false, "p6h_opts gemm_nax: %s", st.message.c_str());
+                            }
+                        }
+                        const size_t nb = epi == 3 ? size_t(M) * (N + 16) * 2 : size_t(M) * N * (epi == 1 ? 4 : 2);
+                        same &= std::memcmp(y_on.as<void>(), y_off.as<void>(), nb) == 0;
+                        if (epi == 4) {
+                            same &= std::memcmp(hc_on.as<void>(), hc_off.as<void>(), size_t(M) * HC * N * 2) == 0;
+                        }
+                    }
+                }
+                DK().set_opts(saved);
+                const char* an = am == DqAMode::Fused ? "fused" : am == DqAMode::Bf16 ? "bf16x~" : "f32x~";
+                report(ran && same, "%s G=%-3u [%4u->%4u] KG=%2u A=%-6s M={1,16,17,65,150} y bf16|f32|residual|strided|hc_fuse|strided-x: P6H on == off bitwise%s",
+                       bits_name(bits), G, K, N, K / G, an, w.bf ? " (bf16 scales)" : "");
+            }
+        }
+    }
+    DK().set_opts(saved);
+}
+
+// On-demand (`test_kernels_dq bench_p6h`): paired within-process ABBA, P6H on vs off, Qwen4 prefill dense shapes.
+void test_bench_p6h() {
+    std::printf("\n-- bench_p6h: dense NAX scale preload on vs off, within-process ABBA x6 (cycle 0 dropped); log macmon "
+                "alongside --\n");
+    bool ok = true;
+    const DqOpts saved = DK().opts();
+    for (DqKernel dk : {DqKernel::NaxI8, DqKernel::NaxI4}) {
+        MetalPipeline mp;
+        if (DK().pipeline(dk, &mp).ok()) {
+            std::printf("  %s: maxTotalThreadsPerThreadgroup = %u\n", dq_kernel_name(dk),
+                        unsigned(mp.max_threads_per_threadgroup));
+        }
+    }
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {2048, 4096}, {2048, 8192}, {3584, 2048}, {4096, 2048}, {4096, 5120}, {4096, 8192}};
+    for (uint32_t bits : {4u, 8u}) {
+        for (uint32_t G : {128u, 64u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n;
+                if (K % G != 0) continue;
+                const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+                Buf big = make_buf(align_up(wb, 16384) + align_up(sb, 16384));
+                std::memset(big.as<void>(), 0x5A, size_t(wb));
+                uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + align_up(wb, 16384));
+                for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;
+                DqWeight w;
+                w.q = big.at(0, wb);
+                w.scales = big.at(align_up(wb, 16384), sb);
+                w.n = N;
+                w.k = K;
+                w.bits = bits;
+                w.group_size = G;
+                const HostSigns hs = make_signs(1, K, 0x6C00 + K);
+                Buf dbits = upload_vec(hs.bits);
+                Buf dx = upload_vec(to_bf(rand_vec(size_t(4096) * K, 5, 2.0)));
+                Buf y = make_buf(uint64_t(4096) * N * 2);
+                for (DqAMode am : {DqAMode::Bf16, DqAMode::Fused}) {
+                    for (uint32_t M : {1024u, 2048u, 4096u}) {
+                        const uint32_t iters = 8;
+                        auto run = [&](uint32_t v) -> double {
+                            DqOpts o = saved;
+                            o.p6h_dq_nax_opt = v == 1;
+                            DK().set_opts(o);
+                            auto enc = [&](MetalCommandStream& s) -> Status {
+                                for (uint32_t i = 0; i < iters; ++i) {
+                                    DqGemmNaxArgs g;
+                                    g.w = w;
+                                    g.rows = M;
+                                    g.amode = am;
+                                    g.signs = dev_signs(hs, &dbits);
+                                    g.x = dx.view();
+                                    g.y = y.view();
+                                    const Status st = DK().gemm_nax(s, g);
+                                    if (!st.ok()) return st;
+                                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                                }
+                                return Status::Ok();
+                            };
+                            time_frame(enc, iters, &ok);  // warm-up
+                            return time_frame(enc, iters, &ok);
+                        };
+                        const AbRes r = abba(2, 6, run);
+                        std::printf("  [BENCH] p6h i%u G=%-3u [%u->%u] M=%u %-6s: legacy %.1f us | P6H %.1f us => %+.2f%% "
+                                    "(cycle spread P6H %.1f..%.1f us)\n",
+                                    bits, G, K, N, M, am == DqAMode::Fused ? "fused" : "bf16x~", r.med[0], r.med[1],
+                                    100.0 * (r.med[0] / r.med[1] - 1.0), r.lo[1], r.hi[1]);
+                    }
+                }
+            }
+        }
+    }
+    DK().set_opts(saved);
+    report(ok, "bench_p6h dispatches completed (timings are informational)");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2477,16 +2682,19 @@ int main(int argc, char** argv) {
         struct T {
             const char* name;
             void (*fn)();
+            bool on_demand = false;  // runs only when named on the command line (benchmarks)
         };
         const T tests[] = {{"splitmix", test_splitmix}, {"pack_probe", test_pack_probe}, {"wht", test_wht},
                            {"gemv", test_gemv},         {"nax", test_nax},               {"a8", test_a8},
                            {"linear", test_linear},     {"hc_fuse", test_hc_fuse},       {"gather", test_gather},
                            {"nax_tiles", test_nax_tiles}, {"bench", test_bench},
                            {"bench_bm16", test_bench_bm16}, {"gemv_r16", test_gemv_r16},
-                           {"r16_opts", test_r16_opts},     {"bench_r16", test_bench_r16}};
+                           {"r16_opts", test_r16_opts},     {"bench_r16", test_bench_r16},
+                           {"p6h_opts", test_p6h_opts},     {"bench_p6h", test_bench_p6h, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
+            if (only == nullptr && t.on_demand) continue;
             t.fn();
             ++ran;
         }
