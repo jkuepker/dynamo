@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -59,6 +60,17 @@ struct FuseParams {  // Qw4DfFuseParams (bf16 == 1: BF16 rA(x') + row sums for t
     float    eps = 0.0f;
     uint32_t nblk = 1, grid_blk = 1, pad4 = 0;
 };
+struct SplitParams {  // Qw4DfSplitParams (Phase J Split-KV attention + merge / merge_rot2048)
+    uint32_t T, pos0, nq, nkv, hd, ring_cap, ctx_lo, n_splits;
+    uint32_t chunk, bf16, out_stride, nblk, grid_blk, out_f32, pad1, pad2;
+    float    scale;
+    uint32_t pad3, pad4, pad5;
+};
+static_assert(sizeof(SplitParams) == 80 && offsetof(SplitParams, n_splits) == 28 &&
+                  offsetof(SplitParams, chunk) == 32 && offsetof(SplitParams, bf16) == 36 &&
+                  offsetof(SplitParams, grid_blk) == 48 && offsetof(SplitParams, out_f32) == 52 &&
+                  offsetof(SplitParams, scale) == 64,
+              "param ABI");
 static_assert(sizeof(FuseParams) == 64, "param ABI");
 static_assert(sizeof(LinParams) == 32 && sizeof(NormParams) == 32 && sizeof(ConvParams) == 32, "param ABI");
 static_assert(sizeof(RopeParams) == 48 && sizeof(AttnParams) == 48 && sizeof(SwigluParams) == 16, "param ABI");
@@ -839,6 +851,9 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
     DF_TRY(dev.get_pipeline("qw4_df_attn", &pipes_.attn));
     DF_TRY(dev.get_pipeline("qw4_df_swiglu", &pipes_.swiglu));
     DF_TRY(dev.get_pipeline("qw4_df_tap_store", &pipes_.tap_store));
+    DF_TRY(dev.get_pipeline("qw4_df_attn_split", &pipes_.attn_split));
+    DF_TRY(dev.get_pipeline("qw4_df_attn_merge", &pipes_.attn_merge));
+    DF_TRY(dev.get_pipeline("qw4_df_attn_merge_rot2048", &pipes_.attn_merge_rot));
     if (fmt_ == DFlash2WeightFormat::Fitq) {
         DF_TRY(dev.get_pipeline("qw4_df_rmsnorm_rot2048", &pipes_.rn_rot));
         DF_TRY(dev.get_pipeline("qw4_df_conv1_rmsnorm_rot2048", &pipes_.conv1_rn_rot));
@@ -884,6 +899,22 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
     DF_TRY(alloc(R * H * 2, &ihn_));
     DF_TRY(alloc(uint64_t(c.layers) * R * c.kv_dim() * 2, &ik_));
     DF_TRY(alloc(uint64_t(c.layers) * R * c.kv_dim() * 2, &iv_));
+    // Phase J Split-KV gate (resolved once; zero env lookups on the hot path). One simdgroup per query head of the GQA
+    // group => G * 32 threads must fit the split pipeline, and the kernel's tiles assume head_dim == 128, G <= 8.
+    {
+        const char* no_j = std::getenv("DYNAMO_NO_P6J_DF_SPLITKV");
+        p6j_env_off_ = no_j != nullptr && no_j[0] != '\0' && std::string_view(no_j) != "0";
+        const uint32_t G = c.kv_heads != 0 ? c.heads / c.kv_heads : 0u;
+        p6j_gate_ = c.head_dim == 128 && c.kv_heads != 0 && c.heads % c.kv_heads == 0 && G >= 1 && G <= 8 &&
+                    pipes_.attn_split.max_threads_per_threadgroup >= G * 32u;
+        if (p6j_gate_ && !p6j_env_off_) {
+            const uint64_t parts = uint64_t(16) * c.heads * kP6jMaxSplits;  // max_T = 16 rows
+            DF_TRY(alloc(parts * 4u, &df_split_m_));
+            DF_TRY(alloc(parts * 4u, &df_split_l_));
+            DF_TRY(alloc(parts * c.head_dim * 4u, &df_split_o_));
+        }
+        p6j_on_ = p6j_gate_ && !p6j_env_off_;
+    }
     if (fmt_ == DFlash2WeightFormat::Fitq) {
         const char* no_opt = std::getenv("DYNAMO_NO_P6B_DF_OPT");
         opt_on_ = !(no_opt != nullptr && no_opt[0] != '\0' && std::string_view(no_opt) != "0");
@@ -1131,6 +1162,58 @@ void Qwen4DFlash2::dispatch_rot2d(MetalCommandStream& s, const BufferView& x, ui
     s.dispatch_threadgroups(pipes_.rot2d, p.grid_blk, rows, 1, 32, 1, 1, b, 4, &p, sizeof p);
 }
 
+uint32_t Qwen4DFlash2::p6j_plan_for(uint32_t span, uint32_t T, uint32_t nkv, uint32_t* chunk) noexcept {
+    if (span < kP6jSplitMinSpan || T == 0 || T > 16u || nkv == 0) return 0;
+    // ~4 CTAs per core on 40 cores, but never chunks below 64 keys (a tile is 32 keys); chunk is a multiple of 32.
+    const uint32_t want = std::max(2u, div_up(160u, nkv * T));
+    const uint32_t cap  = std::max(2u, span / 64u);
+    const uint32_t S    = std::min({want, cap, kP6jMaxSplits});
+    const uint32_t ch   = div_up(div_up(span, S), 32u) * 32u;
+    *chunk = ch;
+    return div_up(span, ch);
+}
+
+bool Qwen4DFlash2::encode_attn_split(MetalCommandStream& s, const BufferView& rk, const BufferView& rv,
+                                     uint32_t anchor_pos, uint32_t T, uint32_t ctx_lo, const BufferView* rot_sign) {
+    uint32_t chunk = 0;
+    const uint32_t ns = p6j_plan(anchor_pos + T - ctx_lo, T, &chunk);
+    if (ns == 0) return false;
+    const DFlash2Config& c = cfg_;
+    SplitParams p{};
+    p.T = T;
+    p.pos0 = anchor_pos;
+    p.nq = c.heads;
+    p.nkv = c.kv_heads;
+    p.hd = c.head_dim;
+    p.ring_cap = kDfKvRingCap;
+    p.ctx_lo = ctx_lo;
+    p.n_splits = ns;
+    p.chunk = chunk;
+    p.scale = 1.0f / std::sqrt(float(c.head_dim));
+    const BufferView pm = df_split_m_.view(), pl = df_split_l_.view(), po = df_split_o_.view();
+    {
+        const BufferView b[6] = {qr_.view(), rk, rv, pm, pl, po};
+        s.dispatch_threadgroups(pipes_.attn_split, c.kv_heads, T, ns, (c.heads / c.kv_heads) * 32u, 1, 1, b, 6, &p,
+                                sizeof p);
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    if (rot_sign != nullptr) {
+        const uint32_t qd = c.q_dim();
+        p.bf16 = p6h_nax16_ ? 1u : 0u;
+        p.out_stride = qd;
+        p.nblk = qd / 2048u;
+        p.grid_blk = p6h_nax16_ ? 1u : p.nblk;
+        const BufferView xr = xrm_.view(0, xrm_slot_bytes_);
+        const BufferView rs = rsm_.view(0, kRsSlotFloats * 4u);
+        const BufferView b[6] = {pm, pl, po, *rot_sign, xr, rs};
+        s.dispatch_threadgroups(pipes_.attn_merge_rot, p.grid_blk, T, 1, 32, 1, 1, b, 6, &p, sizeof p);
+    } else {
+        const BufferView b[4] = {pm, pl, po, att_.view()};
+        s.dispatch_threadgroups(pipes_.attn_merge, c.heads, T, 1, 32, 1, 1, b, 4, &p, sizeof p);
+    }
+    return true;
+}
+
 Status Qwen4DFlash2::encode_block_fused(MetalCommandStream& s, uint32_t slot, uint32_t anchor_pos, uint32_t T,
                                         uint32_t ctx_lo) {
     const DFlash2Config& c = cfg_;
@@ -1170,14 +1253,14 @@ Status Qwen4DFlash2::encode_block_fused(MetalCommandStream& s, uint32_t slot, ui
             s.dispatch_threadgroups(pipes_.rope, c.heads + 2 * c.kv_heads, T, 1, c.head_dim, 1, 1, b, 9, &p, sizeof p);
         }
         barrier();
-        {
+        if (!encode_attn_split(s, rk, rv, anchor_pos, T, ctx_lo, &L.o.sign_in)) {  // Phase J: split + merge_rot2048
             AttnParams p{T, anchor_pos, c.heads, c.kv_heads, c.head_dim, kDfKvRingCap, ctx_lo, 0u,
                          1.0f / std::sqrt(float(c.head_dim)), 0u, 0u, 0u};
             const BufferView b[4] = {qr_.view(), rk, rv, att_.view()};
             s.dispatch_threadgroups(pipes_.attn, c.heads, T, 1, 128, 1, 1, b, 4, &p, sizeof p);
+            barrier();
+            dispatch_rot2d(s, att_.view(), qd, L.o.sign_in, 0u, T, qd);
         }
-        barrier();
-        dispatch_rot2d(s, att_.view(), qd, L.o.sign_in, 0u, T, qd);
         barrier();
         DF_TRY(encode_gemv_rot(s, L.o, xrot_slot(0, T, qd), T, o_.view(), H, false, true));
         barrier();
@@ -1536,7 +1619,7 @@ Status Qwen4DFlash2::encode_block(MetalCommandStream& s, uint32_t slot, uint32_t
             s.dispatch_threadgroups(pipes_.rope, c.heads + 2 * c.kv_heads, T, 1, c.head_dim, 1, 1, b, 9, &p, sizeof p);
         }
         barrier();
-        {
+        if (!encode_attn_split(s, rk, rv, anchor_pos, T, ctx_lo, nullptr)) {  // Phase J: Split-KV + plain merge
             AttnParams p{T, anchor_pos, c.heads, c.kv_heads, c.head_dim, kDfKvRingCap, ctx_lo, 0u,
                          1.0f / std::sqrt(float(c.head_dim)), 0u, 0u, 0u};
             const BufferView b[4] = {qr_.view(), rk, rv, att_.view()};
