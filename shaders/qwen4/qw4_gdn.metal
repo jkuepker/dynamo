@@ -987,3 +987,183 @@ kernel void qw4_ring_commit_tree(
     }
     new_state[ulong(i) * p.channels + ch] = v;
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase H: Fused GDN recurrent + gates with reduced barriers (9 -> 4 barriers for R = 1, 0-bit identical
+// to qw4_gdn_gates + qw4_gdn_recurrent / qw4_gdn_recurrent_batch).
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4GdnRecurrentGatesParams {
+    uint rows;
+    uint hv;
+    uint hk;
+    uint qkv_stride;
+    uint write_out;
+    uint write_tape;
+    uint tape_row_bytes;
+    uint a_stride;
+    uint b_stride;
+    uint a_row_step;
+    uint b_row_step;
+    uint pad0;
+};
+
+static inline void qw4_gdn_recurrent_gates_body(
+    device const ushort*             qkv,
+    device const ushort*             a,
+    device const ushort*             b,
+    device const ushort*             a_log,
+    device const ushort*             dt_bias,
+    device const float*              state_in,
+    device float*                    state_out,
+    device ushort*                   out,
+    device uchar*                    tape,
+    constant Qw4GdnRecurrentGatesParams& p,
+    threadgroup float*               tg_k,
+    threadgroup float*               tg_q,
+    threadgroup float                (*tg_red)[4],
+    threadgroup float                (*tg_part)[32],
+    threadgroup float                (*tg_part_o)[32],
+    uint3                            tg,
+    uint                             tid,
+    uint                             sgi,
+    uint                             lane)
+{
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint hk    = j / max(p.hv / p.hk, 1u);
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+
+    const float dtb = qw4_bf2f(dt_bias[j]);
+    const float neg_exp_alog = -precise::exp(qw4_bf2f(a_log[j]));
+    const uint R = p.rows;
+    const ulong ab_base_a = ulong(tg.z) * p.a_row_step;
+    const ulong ab_base_b = ulong(tg.z) * p.b_row_step;
+
+    for (uint r = 0u; r < R; ++r) {
+        device const ushort* row = qkv + ulong(r) * p.qkv_stride;
+        const ushort kbits = row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid];
+        const ushort qbits = row[hk * QW4_GDN_DK + tid];
+        const ushort vbits = row[2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v];
+        const float kraw = qw4_bf2f(kbits);
+        const float qraw = qw4_bf2f(qbits);
+        const float ks = qw4_simd_sum(kraw * kraw);
+        const float qs = qw4_simd_sum(qraw * qraw);
+        if (lane == 0u) {
+            tg_red[0][sgi] = ks;
+            tg_red[1][sgi] = qs;
+        }
+        const float bv = qw4_bf2f(b[ab_base_b + ulong(r) * p.b_stride + j]);
+        const float bt = qw4_rA(qw4_sigmoid(bv));
+        const float av = qw4_bf2f(a[ab_base_a + ulong(r) * p.a_stride + j]);
+        const float gt = neg_exp_alog * qw4_softplus(av + dtb);
+        const float decay = precise::exp(gt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float ssk = ((tg_red[0][0] + tg_red[0][1]) + tg_red[0][2]) + tg_red[0][3];
+        const float ssq = ((tg_red[1][0] + tg_red[1][1]) + tg_red[1][2]) + tg_red[1][3];
+        tg_k[tid] = kraw * precise::rsqrt(ssk + kQw4L2Eps);
+        tg_q[tid] = (qraw * precise::rsqrt(ssq + kQw4L2Eps)) * kQw4QScale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            S[i] = S[i] * decay;
+            acc = fma(S[i], tg_k[kb + i], acc);
+        }
+        tg_part[sgi][lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float kv = ((tg_part[0][lane] + tg_part[1][lane]) + tg_part[2][lane]) + tg_part[3][lane];
+        const float delta = (qw4_bf2f(vbits) - kv) * bt;
+        for (uint i = 0u; i < 32u; ++i) {
+            S[i] = fma(tg_k[kb + i], delta, S[i]);
+        }
+
+        if (p.write_out != 0u) {
+            float oacc = 0.0f;
+            for (uint i = 0u; i < 32u; ++i) {
+                oacc = fma(S[i], tg_q[kb + i], oacc);
+            }
+            tg_part_o[sgi][lane] = oacc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                const float o = ((tg_part_o[0][lane] + tg_part_o[1][lane]) + tg_part_o[2][lane]) + tg_part_o[3][lane];
+                out[(ulong(r) * p.hv + j) * QW4_GDN_DV + v] = qw4_f2bf(o);
+            }
+        }
+        if (p.write_tape != 0u && r + 1u < R) {
+            device uchar* trow = tape + ulong(r) * p.tape_row_bytes;
+            if (sgi == 0u) {
+                reinterpret_cast<device ushort*>(trow + qw4_tape_v_off(p.hk))[j * QW4_GDN_DV + v] = vbits;
+                if ((j % max(p.hv / p.hk, 1u)) == 0u) {
+                    reinterpret_cast<device ushort*>(trow)[hk * QW4_GDN_DK + v] =
+                        row[p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + v];
+                }
+            }
+            if (slice == 0u && tid == 0u) {
+                reinterpret_cast<device float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j] = gt;
+                reinterpret_cast<device float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j] = bt;
+            }
+        }
+        if (r + 1u < R) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint i = 0u; i < 32u; ++i) {
+        state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
+
+kernel void qw4_gdn_recurrent_gates(
+    device const ushort*             qkv       [[buffer(0)]],
+    device const ushort*             a         [[buffer(1)]],
+    device const ushort*             b         [[buffer(2)]],
+    device const ushort*             a_log     [[buffer(3)]],
+    device const ushort*             dt_bias   [[buffer(4)]],
+    device const float*              state_in  [[buffer(5)]],
+    device float*                    state_out [[buffer(6)]],
+    device ushort*                   out       [[buffer(7)]],
+    device uchar*                    tape      [[buffer(8)]],
+    constant Qw4GdnRecurrentGatesParams& p     [[buffer(9)]],
+    uint3                            tg        [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]],
+    uint                             sgi       [[simdgroup_index_in_threadgroup]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_q[QW4_GDN_DK];
+    threadgroup float tg_red[2][4];
+    threadgroup float tg_part[4][32];
+    threadgroup float tg_part_o[4][32];
+    qw4_gdn_recurrent_gates_body(qkv, a, b, a_log, dt_bias, state_in, state_out, out, tape, p,
+                                 tg_k, tg_q, tg_red, tg_part, tg_part_o, tg, tid, sgi, lane);
+}
+
+kernel void qw4_gdn_recurrent_batch_gates(
+    device const Qw4GdnBatchSlot*    slots     [[buffer(0)]],
+    device const ushort*             a         [[buffer(1)]],
+    device const ushort*             b         [[buffer(2)]],
+    device const ushort*             a_log     [[buffer(3)]],
+    device const ushort*             dt_bias   [[buffer(4)]],
+    constant Qw4GdnRecurrentGatesParams& p     [[buffer(5)]],
+    uint3                            tg        [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]],
+    uint                             sgi       [[simdgroup_index_in_threadgroup]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_k[QW4_GDN_DK];
+    threadgroup float tg_q[QW4_GDN_DK];
+    threadgroup float tg_red[2][4];
+    threadgroup float tg_part[4][32];
+    threadgroup float tg_part_o[4][32];
+    device const Qw4GdnBatchSlot& sl = slots[tg.z];
+    qw4_gdn_recurrent_gates_body(sl.qkv, a, b, a_log, dt_bias, sl.state_in, sl.state_out, sl.out, nullptr, p,
+                                 tg_k, tg_q, tg_red, tg_part, tg_part_o, tg, tid, sgi, lane);
+}

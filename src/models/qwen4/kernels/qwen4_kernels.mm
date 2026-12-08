@@ -251,6 +251,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6c_dq_moe_direct128 = !env_flag("DYNAMO_NO_P6C_DQ_MOE_DIRECT128");
     opts_.p6f_moe_dc_r1        = !env_flag("DYNAMO_NO_P6F_MOE_DC_R1");
     opts_.p6f_dq_head_screen   = !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
+    opts_.p6h_decode_fuse      = !env_flag("DYNAMO_NO_P6H_DECODE_FUSE");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -1124,6 +1125,26 @@ Status check_gdn_heads(uint32_t hv, uint32_t hk) {
 
 } // namespace
 
+namespace {
+struct Qw4GdnRecurrentGatesParams {
+    uint32_t rows, hv, hk, qkv_stride, write_out, write_tape, tape_row_bytes;
+    uint32_t a_stride, b_stride, a_row_step, b_row_step, pad0;
+};
+static_assert(sizeof(Qw4GdnRecurrentGatesParams) == 48, "Qw4GdnRecurrentGatesParams layout");
+
+struct Qw4AttnWhtParams {
+    Qw4AttnParams base;
+    uint32_t      rot_stride, sign_mode, seed_lo, seed_hi;
+};
+static_assert(sizeof(Qw4AttnWhtParams) == sizeof(Qw4AttnParams) + 16, "Qw4AttnWhtParams layout");
+
+struct Qw4AttnSplitWhtParams {
+    Qw4AttnSplitParams base;
+    uint32_t           rot_stride, sign_mode, seed_lo, seed_hi;
+};
+static_assert(sizeof(Qw4AttnSplitWhtParams) == sizeof(Qw4AttnSplitParams) + 16, "Qw4AttnSplitWhtParams layout");
+} // namespace
+
 Status Qwen4Kernels::gdn_recurrent(MetalCommandStream& s, const GdnRecurrentArgs& a) const {
     QW4_REQUIRE(ready_, "gdn_recurrent: kernels not initialised");
     QW4_TRY(check_gdn_heads(a.hv, a.hk));
@@ -1149,6 +1170,38 @@ Status Qwen4Kernels::gdn_recurrent(MetalCommandStream& s, const GdnRecurrentArgs
                                             a.write_out ? a.out : BufferView{},
                                             p.write_tape ? a.tape : BufferView{}};
     encode(s, pipeline(Kernel::GdnRecurrent), 4, a.hv, 1, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_recurrent_gates(MetalCommandStream& s, const GdnRecurrentGatesArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_recurrent_gates: kernels not initialised");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.rows > 0, "gdn_recurrent_gates: rows must be > 0");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t qs = or_default(a.qkv_stride, width);
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    QW4_REQUIRE(has(a.qkv, span(a.rows, qs, width, 2)), "gdn_recurrent_gates: qkv view too small");
+    QW4_REQUIRE(as >= a.hv && bs >= a.hv && has(a.a, span(a.rows, as, a.hv, 2)) &&
+                    has(a.b, span(a.rows, bs, a.hv, 2)) && has(a.a_log, uint64_t(a.hv) * 2u) &&
+                    has(a.dt_bias, uint64_t(a.hv) * 2u),
+                "gdn_recurrent_gates: gate views too small");
+    QW4_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes), "gdn_recurrent_gates: state views too small");
+    if (a.write_out) {
+        QW4_REQUIRE(has(a.out, uint64_t(a.rows) * a.hv * QW4_GDN_DV * 2u), "gdn_recurrent_gates: out view too small");
+    }
+    if (a.write_tape) {
+        QW4_REQUIRE(a.rows <= QW4_MAX_ROWS, "gdn_recurrent_gates: tape requires rows <= 8");
+        QW4_REQUIRE(trb >= gdn_tape_mixed_off(a.hk, a.hv), "gdn_recurrent_gates: tape row too small");
+        QW4_REQUIRE(a.rows < 2 || has(a.tape, uint64_t(a.rows - 1) * trb), "gdn_recurrent_gates: tape view too small");
+    }
+    Qw4GdnRecurrentGatesParams p{a.rows, a.hv, a.hk, qs, a.write_out ? 1u : 0u,
+                                 (a.write_tape && a.rows > 1) ? 1u : 0u, trb, as, bs, 0u, 0u, 0u};
+    const BufferView outv = a.write_out ? a.out : a.qkv;
+    const BufferView tv = p.write_tape ? a.tape : a.qkv;
+    const std::array<BufferView, 9> bufs = {a.qkv, a.a, a.b, a.a_log, a.dt_bias, a.state_in, a.state_out, outv, tv};
+    encode(s, pipeline(Kernel::GdnRecurrentGates), 4, a.hv, 1, 128, bufs, p);
     return Status::Ok();
 }
 
@@ -1393,10 +1446,34 @@ Status attn_check(const AttnArgs& a, uint32_t max_rows, Qw4AttnParams* out) {
 
 } // namespace
 
-Status Qwen4Kernels::attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const {
+Status Qwen4Kernels::attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k,
+                                 const AttnWhtArgs* w) const {
     QW4_REQUIRE(ready_, "attn: kernels not initialised");
     Qw4AttnParams p{};
-    QW4_TRY(attn_check(a, k == Kernel::AttnDecode ? QW4_MAX_ROWS : 0xFFFFFFFFu, &p));
+    QW4_TRY(attn_check(a, (k == Kernel::AttnDecode || k == Kernel::AttnDecodeWht128) ? QW4_MAX_ROWS : 0xFFFFFFFFu, &p));
+    if (w != nullptr && w->x_rot.valid() && k == Kernel::AttnDecode) {
+        const uint32_t rs = or_default(w->rot_stride, a.heads * a.head_dim);
+        QW4_REQUIRE((a.head_dim % 128u) == 0 && p.o_head_stride == a.head_dim &&
+                        rs >= a.heads * a.head_dim && (rs % 4u) == 0 && w->sign_mode <= 2u &&
+                        has(w->x_rot, span(a.rows, rs, a.heads * a.head_dim, 4)) && a16(w->x_rot),
+                    "attn_decode_wht128: bad WHT geometry / views");
+        QW4_REQUIRE(w->sign_mode != 1u || has(w->sign_bits, uint64_t(ceil_div(a.heads * a.head_dim, 32u)) * 4u),
+                    "attn_decode_wht128: sign_mode 1 needs sign_bits");
+        Qw4AttnWhtParams wp{p, rs, w->sign_mode, static_cast<uint32_t>(w->sign_seed),
+                            static_cast<uint32_t>(w->sign_seed >> 32)};
+        const std::array<BufferView, 10> bufs = {a.q,
+                                                 a.gate,
+                                                 a.k_pool,
+                                                 a.v_pool,
+                                                 a.page_table,
+                                                 a.sparse ? a.sel : BufferView{},
+                                                 a.sparse ? a.sel_count : BufferView{},
+                                                 a.out,
+                                                 w->x_rot,
+                                                 w->sign_mode == 1u ? w->sign_bits : a.out};
+        encode(s, pipeline(Kernel::AttnDecodeWht128), a.heads, a.rows, 1, 256, bufs, wp);
+        return Status::Ok();
+    }
     const std::array<BufferView, 8> bufs = {a.q,          a.gate, a.k_pool, a.v_pool, a.page_table,
                                             a.sparse ? a.sel : BufferView{},
                                             a.sparse ? a.sel_count : BufferView{}, a.out};
@@ -1412,7 +1489,8 @@ bool Qwen4Kernels::split_ok(const AttnArgs& a) const noexcept {
 }
 
 // Split pass + barrier + fixed-order merge pass (internal 2-slot partial ring).
-Status Qwen4Kernels::attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b) const {
+Status Qwen4Kernels::attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b,
+                                const AttnWhtArgs* w) const {
     Qw4AttnSplitParams p{};
     std::array<BufferView, 9> sb{};
     BufferView gate, sel_count, slots, out;
@@ -1474,9 +1552,38 @@ Status Qwen4Kernels::attn_split(MetalCommandStream& s, const AttnArgs* a, const 
     sb[8] = pml;
     encode(s, pipeline(Kernel::AttnSplit), hk, kAttnMaxSplits, p.rows, 256, sb, p);
     barrier(s);
+    if (w != nullptr && w->x_rot.valid()) {
+        const uint32_t rs = or_default(w->rot_stride, p.heads * p.head_dim);
+        QW4_REQUIRE((p.head_dim % 128u) == 0 && p.o_head_stride == p.head_dim &&
+                        rs >= p.heads * p.head_dim && (rs % 4u) == 0 && w->sign_mode <= 2u &&
+                        has(w->x_rot, span(p.rows, rs, p.heads * p.head_dim, 4)) && a16(w->x_rot),
+                    "attn_merge_wht128: bad WHT geometry / views");
+        QW4_REQUIRE(w->sign_mode != 1u || has(w->sign_bits, uint64_t(ceil_div(p.heads * p.head_dim, 32u)) * 4u),
+                    "attn_merge_wht128: sign_mode 1 needs sign_bits");
+        Qw4AttnSplitWhtParams wp{p, rs, w->sign_mode, static_cast<uint32_t>(w->sign_seed),
+                                 static_cast<uint32_t>(w->sign_seed >> 32)};
+        const std::array<BufferView, 8> mb = {gate, sel_count, slots, po, pml, out, w->x_rot,
+                                              w->sign_mode == 1u ? w->sign_bits : out};
+        encode(s, pipeline(Kernel::AttnMergeWht128), p.heads, p.rows, 1, 256, mb, wp);
+        return Status::Ok();
+    }
     const std::array<BufferView, 6> mb = {gate, sel_count, slots, po, pml, out};
     encode(s, pipeline(Kernel::AttnMerge), p.heads, p.rows, 1, 256, mb, p);
     return Status::Ok();
+}
+
+Status Qwen4Kernels::attn_decode_wht128(MetalCommandStream& s, const AttnArgs& a, const AttnWhtArgs& w) const {
+    QW4_REQUIRE(ready_, "attn_decode_wht128: kernels not initialised");
+    if (split_ok(a)) {
+        return attn_split(s, &a, nullptr, &w);
+    }
+    return attn_common(s, a, Kernel::AttnDecode, &w);
+}
+
+Status Qwen4Kernels::attn_decode_batch_wht128(MetalCommandStream& s, const AttnBatchArgs& a,
+                                              const AttnWhtArgs& w) const {
+    QW4_REQUIRE(ready_, "attn_decode_batch_wht128: kernels not initialised");
+    return attn_split(s, nullptr, &a, &w);
 }
 
 Status Qwen4Kernels::attn_decode(MetalCommandStream& s, const AttnArgs& a) const {
@@ -1614,6 +1721,46 @@ Status Qwen4Kernels::argmax(MetalCommandStream& s, const ArgmaxArgs& a) const {
     return Status::Ok();
 }
 
+namespace {
+struct Qw4DqHeadArgmaxParams {
+    uint32_t N, K, G, R, x_stride, n_blocks, mode, pad0;
+};
+static_assert(sizeof(Qw4DqHeadArgmaxParams) == 32, "Qw4DqHeadArgmaxParams layout mismatch");
+} // namespace
+
+Status Qwen4Kernels::dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgmaxArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_lm_head_argmax: kernels not initialised");
+    QW4_REQUIRE(a.rows >= 1u && a.rows <= 4u && a.n > 0 && a.k >= 16u && (a.k % 16u) == 0 &&
+                    (a.group_size == 64u || a.group_size == 128u) && (a.k % a.group_size) == 0,
+                "dq_lm_head_argmax: bad shape");
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    QW4_REQUIRE(xs >= a.k && (xs % 4u) == 0, "dq_lm_head_argmax: x_stride must be >= k and a multiple of 4");
+    QW4_REQUIRE(a16(a.w) && a16(a.xt), "dq_lm_head_argmax: w / xt must be 16-byte aligned");
+    QW4_REQUIRE(has(a.w, uint64_t(a.n) * a.k) &&
+                    has(a.scales, uint64_t(a.n) * (a.k / a.group_size) * 2u) &&
+                    has(a.xt, span(a.rows, xs, a.k, 4)) &&
+                    has(a.out_id, uint64_t(a.rows) * 4u) &&
+                    has(a.out_val, uint64_t(a.rows) * 4u) &&
+                    has(a.scratch, dq_lm_head_argmax_scratch_bytes(a.rows, a.n)),
+                "dq_lm_head_argmax: view too small");
+    const uint32_t cpt = a.k / 16u;
+    uint32_t lg = 8u;
+    while (lg > cpt && lg > 1u) lg >>= 1;
+    constexpr uint32_t kNsg = 8u;
+    const uint32_t rows_tg = kNsg * (32u / lg);
+    const uint32_t n_blocks = ceil_div(a.n, rows_tg);
+    const uint64_t bsz = (uint64_t(a.rows) * n_blocks * 4u + 255ull) & ~255ull;
+    const BufferView bv = a.scratch.slice(0, bsz);
+    const BufferView bi = a.scratch.slice(bsz, bsz);
+    Qw4DqHeadArgmaxParams p{a.n, a.k, a.group_size, a.rows, xs, n_blocks, a.scale_bf16 ? 4u : 0u, 0u};
+    const std::array<BufferView, 5> b1 = {a.w, a.scales, a.xt, bv, bi};
+    encode(s, pipeline(Kernel::DqLmHeadArgmaxI8), n_blocks, 1, 1, kNsg * 32u, b1, p);
+    barrier(s);
+    const std::array<BufferView, 4> b2 = {bv, bi, a.out_id, a.out_val};
+    encode(s, pipeline(Kernel::DqLmHeadArgmaxStage2), a.rows, 1, 1, 1024, b2, p);
+    return Status::Ok();
+}
+
 Status Qwen4Kernels::sample(MetalCommandStream& s, const SampleArgs& a) const {
     QW4_REQUIRE(ready_, "sample: kernels not initialised");
     const uint32_t st = or_default(a.stride, a.vocab);
@@ -1671,6 +1818,28 @@ Status Qwen4Kernels::gdn_recurrent_batch(MetalCommandStream& s, const GdnRecurre
     Qw4GdnParams p{a.rows, a.hv, a.hk, qs, a.write_out ? 1u : 0u, 0, 0, 0};
     const std::array<BufferView, 1> bufs = {a.slots};
     encode(s, pipeline(Kernel::GdnRecurrentBatch), 4, a.hv, a.batch, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_recurrent_batch_gates(MetalCommandStream& s, const GdnRecurrentBatchGatesArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_recurrent_batch_gates: kernels not initialised");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH && a.rows > 0,
+                "gdn_recurrent_batch_gates: batch must be 1..16");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4GdnBatchSlot)),
+                "gdn_recurrent_batch_gates: slots too small");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t qs = or_default(a.qkv_stride, width);
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    QW4_REQUIRE(qs >= width && as >= a.hv && bs >= a.hv, "gdn_recurrent_batch_gates: bad strides");
+    QW4_REQUIRE(has(a.a, span(a.batch * a.rows, as, a.hv, 2)) &&
+                    has(a.b, span(a.batch * a.rows, bs, a.hv, 2)) && has(a.a_log, uint64_t(a.hv) * 2u) &&
+                    has(a.dt_bias, uint64_t(a.hv) * 2u),
+                "gdn_recurrent_batch_gates: gate views too small");
+    Qw4GdnRecurrentGatesParams p{a.rows, a.hv, a.hk, qs, a.write_out ? 1u : 0u, 0u, 0u,
+                                 as, bs, a.rows * as, a.rows * bs, 0u};
+    const std::array<BufferView, 5> bufs = {a.slots, a.a, a.b, a.a_log, a.dt_bias};
+    encode(s, pipeline(Kernel::GdnRecurrentBatchGates), 4, a.hv, a.batch, 128, bufs, p);
     return Status::Ok();
 }
 

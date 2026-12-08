@@ -17,6 +17,7 @@
 #import <Foundation/Foundation.h>
 
 #include "models/qwen4/kernels/qwen4_kernels.hpp"
+#include "kernels/dq_kernels.hpp"
 
 #include "dynamo/metal_ctx.hpp"
 
@@ -6397,6 +6398,486 @@ void test_p6g_moe_bench() {
 } // namespace
 
 // =========================================================================================================
+// Phase H: Decode fusion G0 verification & paired ABBA
+// =========================================================================================================
+namespace {
+
+void test_p6h_head_argmax() {
+    std::printf("\n[test_p6h_head_argmax] Fused DynamoQ INT8 lm_head + argmax (0-bit == dyn_dq_gemv_i8 + qw4_argmax)\n");
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    std::mt19937 rng(0x50681234u);
+
+    auto run_parity = [&](uint32_t N, uint32_t K_dim, uint32_t G, uint32_t rows, bool scale_bf16, bool test_ties) {
+        const uint32_t KG = K_dim / G;
+        Buf w = make_buf(size_t(N) * K_dim);
+        Buf sc = make_buf(size_t(N) * KG * 2u);
+        Buf xt = make_buf(size_t(rows) * K_dim * 4u);
+        Buf logits = make_buf(size_t(rows) * N * 4u);
+        Buf part = make_buf(size_t(rows) * N * 4u);
+        Buf scratch = make_buf(dq_lm_head_argmax_scratch_bytes(rows, N));
+        Buf id_ref = make_buf(size_t(rows) * 4u);
+        Buf val_ref = make_buf(size_t(rows) * 4u);
+        Buf id_got = make_buf(size_t(rows) * 4u);
+        Buf val_got = make_buf(size_t(rows) * 4u);
+
+        std::uniform_int_distribution<int> i8d(-120, 120);
+        std::uniform_real_distribution<float> fsd(0.005f, 0.05f);
+        std::uniform_real_distribution<float> fxd(-1.5f, 1.5f);
+        int8_t* wp = w.as<int8_t>();
+        uint16_t* sp = sc.as<uint16_t>();
+        for (size_t i = 0; i < size_t(N) * K_dim; ++i) wp[i] = int8_t(i8d(rng));
+        for (size_t i = 0; i < size_t(N) * KG; ++i) {
+            float sv = fsd(rng);
+            if (scale_bf16) {
+                sp[i] = f2bf(sv);
+            } else {
+                // FP16 normal positive scale
+                __fp16 h = static_cast<__fp16>(sv);
+                std::memcpy(&sp[i], &h, 2);
+            }
+        }
+        float* xtp = xt.as<float>();
+        for (size_t i = 0; i < size_t(rows) * K_dim; ++i) xtp[i] = fxd(rng);
+
+        if (test_ties && N >= 200) {
+            // Make rows 17, 19, 137 identical and highest to verify lowest-id tie break!
+            for (uint32_t k = 0; k < K_dim; ++k) {
+                int8_t v = (k & 1u) ? 96 : -64;
+                wp[size_t(17) * K_dim + k] = v;
+                wp[size_t(19) * K_dim + k] = v;
+                wp[size_t(137) * K_dim + k] = v;
+            }
+            for (uint32_t g = 0; g < KG; ++g) {
+                uint16_t s_max = scale_bf16 ? f2bf(0.25f) : uint16_t(0x3400u); // fp16 0.25
+                sp[size_t(17) * KG + g] = s_max;
+                sp[size_t(19) * KG + g] = s_max;
+                sp[size_t(137) * KG + g] = s_max;
+            }
+            // Also plant an exact NaN weight scale on row 5 -> NaN must never win over valid row 17.
+            sp[size_t(5) * KG] = scale_bf16 ? uint16_t(0x7FC0u) : uint16_t(0x7E00u);
+        }
+
+        DqWeight dw{};
+        dw.q = w.view(); dw.scales = sc.view();
+        dw.n = N; dw.k = K_dim; dw.bits = 8; dw.group_size = G; dw.scale_bf16 = scale_bf16;
+
+        // Reference: dyn_dq_gemv (in <=8-row waves) + qw4_argmax
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            for (uint32_t r0 = 0; r0 < rows; r0 += 8u) {
+                const uint32_t rr = std::min<uint32_t>(8u, rows - r0);
+                DqGemvArgs ga{};
+                ga.w = dw;
+                ga.xt = xt.view().slice(uint64_t(r0) * K_dim * 4u, uint64_t(rr) * K_dim * 4u);
+                ga.y = logits.view().slice(uint64_t(r0) * N * 4u, uint64_t(rr) * N * 4u);
+                ga.part = part.view();
+                ga.rows = rr; ga.x_stride = K_dim; ga.y_stride = N; ga.out_f32 = true;
+                TRY_ST(dq.gemv(s, ga));
+            }
+            bar(s);
+            ArgmaxArgs am{};
+            am.logits = logits.view(); am.ids = id_ref.view(); am.vals = val_ref.view(); am.rows = rows; am.vocab = N;
+            return K().argmax(s, am);
+        }));
+
+        std::memset(id_got.as<uint8_t>(), 0xFF, size_t(rows) * 4u);
+        std::memset(val_got.as<uint8_t>(), 0xFF, size_t(rows) * 4u);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            DqLmHeadArgmaxArgs fa{};
+            fa.w = w.view(); fa.scales = sc.view(); fa.xt = xt.view();
+            fa.scratch = scratch.view(); fa.out_id = id_got.view(); fa.out_val = val_got.view();
+            fa.rows = rows; fa.n = N; fa.k = K_dim; fa.group_size = G; fa.x_stride = K_dim;
+            fa.scale_bf16 = scale_bf16;
+            return K().dq_lm_head_argmax(s, fa);
+        }));
+        bool id_ok = same_bytes(id_ref.as<uint8_t>(), id_got.as<uint8_t>(), size_t(rows) * 4u);
+        bool val_ok = same_bytes(val_ref.as<uint8_t>(), val_got.as<uint8_t>(), size_t(rows) * 4u);
+        report(id_ok && val_ok, "qw4_dq_lm_head_argmax_i8 N=%u K=%u G=%u R=%u bf16=%d == gemv+argmax (0-bit)",
+               N, K_dim, G, rows, int(scale_bf16));
+    };
+
+    for (uint32_t r : {1u, 2u, 3u, 4u}) {
+        run_parity(4099u, 512u, 128u, r, false, r == 1u);
+    }
+    run_parity(2560u, 256u, 64u, 4u, true, true);
+    run_parity(248320u, 2048u, 128u, 1u, false, true);
+    run_parity(248320u, 2048u, 128u, 4u, true, false);
+
+    // Paired ABBA on real Qwen4-35B lm_head shape (N=248320, K=2048, G=128)
+    {
+        const uint32_t N = 248320u, K_dim = 2048u, G = 128u;
+        Buf w = make_buf(size_t(N) * K_dim);
+        Buf sc = make_buf(size_t(N) * (K_dim / G) * 2u);
+        Buf xt = make_buf(4u * K_dim * 4u);
+        Buf logits = make_buf(4u * N * 4u);
+        Buf part = make_buf(4u * N * 4u);
+        Buf scratch = make_buf(dq_lm_head_argmax_scratch_bytes(4u, N));
+        Buf out_id = make_buf(4u * 4u);
+        Buf out_val = make_buf(4u * 4u);
+        std::uniform_int_distribution<int> i8d(-64, 64);
+        for (size_t i = 0; i < size_t(N) * K_dim; ++i) w.as<int8_t>()[i] = int8_t(i8d(rng));
+        for (size_t i = 0; i < size_t(N) * (K_dim / G); ++i) sc.as<uint16_t>()[i] = 0x3C00u; // fp16 1.0
+        for (size_t i = 0; i < 4u * K_dim; ++i) xt.as<float>()[i] = 0.01f * float((i % 31u) - 15);
+        DqWeight dw{};
+        dw.q = w.view(); dw.scales = sc.view();
+        dw.n = N; dw.k = K_dim; dw.bits = 8; dw.group_size = G; dw.scale_bf16 = false;
+
+        for (uint32_t R : {1u, 4u}) {
+            char label[96];
+            std::snprintf(label, sizeof label, "dq_lm_head_argmax R=%u vs gemv+argmax", R);
+            abba_pair(label, double(N) * K_dim + double(N) * (K_dim / G) * 2.0, 8,
+                      [&](MetalCommandStream& s) {
+                          DqGemvArgs ga{};
+                          ga.w = dw; ga.xt = xt.view(); ga.y = logits.view(); ga.part = part.view();
+                          ga.rows = R; ga.x_stride = K_dim; ga.y_stride = N; ga.out_f32 = true;
+                          TRY_ST(dq.gemv(s, ga));
+                          bar(s);
+                          ArgmaxArgs am{};
+                          am.logits = logits.view(); am.ids = out_id.view(); am.vals = out_val.view();
+                          am.rows = R; am.vocab = N;
+                          return K().argmax(s, am);
+                      },
+                      [&](MetalCommandStream& s) {
+                          DqLmHeadArgmaxArgs fa{};
+                          fa.w = w.view(); fa.scales = sc.view(); fa.xt = xt.view();
+                          fa.scratch = scratch.view(); fa.out_id = out_id.view(); fa.out_val = out_val.view();
+                          fa.rows = R; fa.n = N; fa.k = K_dim; fa.group_size = G; fa.x_stride = K_dim;
+                          fa.scale_bf16 = false;
+                          return K().dq_lm_head_argmax(s, fa);
+                      });
+        }
+    }
+}
+
+void test_p6h_gdn_attn() {
+    std::printf("\n[test_p6h_gdn_attn] GDN recurrent+gates barrier fusion & Attn decode/merge WHT-128\n");
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    std::mt19937 rng(0x50689ABCu);
+    std::uniform_real_distribution<float> f32d(-1.0f, 1.0f);
+
+    // 1. GDN recurrent + gates (0-bit == gdn_gates + barrier + gdn_recurrent)
+    {
+        const uint32_t Hv = 32u, Hk = 16u, C = 2u * Hk * 128u + Hv * 128u;
+        const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+        const uint64_t sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+        Buf qkv = make_buf(8u * C * 2u), a = make_buf(16u * Hv * 2u), b = make_buf(16u * Hv * 2u);
+        Buf a_log = make_buf(Hv * 2u), dt_bias = make_buf(Hv * 2u);
+        Buf beta = make_buf(16u * Hv * 4u), g = make_buf(16u * Hv * 4u);
+        Buf sin0 = make_buf(sbytes), sout_ref = make_buf(sbytes), sout_got = make_buf(sbytes);
+        Buf out_ref = make_buf(16u * Hv * 128u * 2u), out_got = make_buf(16u * Hv * 128u * 2u);
+        Buf tape_ref = make_buf(8u * trb), tape_got = make_buf(8u * trb);
+        for (size_t i = 0; i < 8u * C; ++i) qkv.as<uint16_t>()[i] = f2bf(f32d(rng));
+        for (size_t i = 0; i < 16u * Hv; ++i) {
+            a.as<uint16_t>()[i] = f2bf(0.2f * f32d(rng));
+            b.as<uint16_t>()[i] = f2bf(0.5f * f32d(rng));
+        }
+        for (size_t i = 0; i < Hv; ++i) {
+            a_log.as<uint16_t>()[i] = f2bf(0.1f * f32d(rng));
+            dt_bias.as<uint16_t>()[i] = f2bf(0.3f * f32d(rng));
+        }
+        for (size_t i = 0; i < sbytes / 4u; ++i) sin0.as<float>()[i] = 0.05f * f32d(rng);
+
+        for (uint32_t R : {1u, 4u, 8u}) {
+            bool wt = R > 1u;
+            fill_sentinel(sout_ref); fill_sentinel(sout_got);
+            fill_sentinel(out_ref); fill_sentinel(out_got);
+            fill_sentinel(tape_ref); fill_sentinel(tape_got);
+
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                GdnGatesArgs gg{a.view(), b.view(), a_log.view(), dt_bias.view(), beta.view(), g.view(), R, Hv, 0, 0};
+                TRY_ST(K().gdn_gates(s, gg));
+                bar(s);
+                GdnRecurrentArgs ra{qkv.view(), beta.view(), g.view(), sin0.view(), sout_ref.view(),
+                                    out_ref.view(), tape_ref.view(), R, Hv, Hk, 0, true, wt, trb};
+                return K().gdn_recurrent(s, ra);
+            }));
+
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                GdnRecurrentGatesArgs ra{qkv.view(), a.view(), b.view(), a_log.view(), dt_bias.view(), sin0.view(),
+                                         sout_got.view(), out_got.view(), tape_got.view(), R, Hv, Hk, 0, true, wt, trb,
+                                         Hv, Hv};
+                return K().gdn_recurrent_gates(s, ra);
+            }));
+
+            bool ok = same_bytes(sout_ref.as<uint8_t>(), sout_got.as<uint8_t>(), sbytes) &&
+                      same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), size_t(R) * Hv * 128u * 2u) &&
+                      (!wt || same_bytes(tape_ref.as<uint8_t>(), tape_got.as<uint8_t>(), size_t(R - 1u) * trb));
+            report(ok, "qw4_gdn_recurrent_gates R=%u tape=%d == gdn_gates+gdn_recurrent (0-bit)", R, int(wt));
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "gdn_recurrent_gates R=%u vs gates+recurrent", R);
+            abba_pair(lbl, double(sbytes) * 2.0, 16,
+                      [&](MetalCommandStream& s) {
+                          GdnGatesArgs gg{a.view(), b.view(), a_log.view(), dt_bias.view(), beta.view(), g.view(), R, Hv, 0, 0};
+                          TRY_ST(K().gdn_gates(s, gg));
+                          bar(s);
+                          GdnRecurrentArgs ra{qkv.view(), beta.view(), g.view(), sin0.view(), sout_ref.view(),
+                                              out_ref.view(), tape_ref.view(), R, Hv, Hk, 0, true, false, trb};
+                          return K().gdn_recurrent(s, ra);
+                      },
+                      [&](MetalCommandStream& s) {
+                          GdnRecurrentGatesArgs ra{qkv.view(), a.view(), b.view(), a_log.view(), dt_bias.view(), sin0.view(),
+                                                   sout_got.view(), out_got.view(), tape_got.view(), R, Hv, Hk, 0, true, false, trb,
+                                                   Hv, Hv};
+                          return K().gdn_recurrent_gates(s, ra);
+                      });
+        }
+
+        // Batch B=1, 4, 8, 16
+        const uint32_t Bmax = 16u;
+        Buf slots_buf = make_buf(Bmax * sizeof(Qw4GdnBatchSlot));
+        std::vector<Buf> st_in_b, st_out_ref_b, st_out_got_b, qkv_b, out_ref_b, out_got_b;
+        for (uint32_t b_i = 0; b_i < Bmax; ++b_i) {
+            st_in_b.push_back(make_buf(sbytes));
+            st_out_ref_b.push_back(make_buf(sbytes));
+            st_out_got_b.push_back(make_buf(sbytes));
+            qkv_b.push_back(make_buf(C * 2u));
+            out_ref_b.push_back(make_buf(Hv * 128u * 2u));
+            out_got_b.push_back(make_buf(Hv * 128u * 2u));
+            for (size_t i = 0; i < C; ++i) qkv_b.back().as<uint16_t>()[i] = f2bf(f32d(rng));
+            for (size_t i = 0; i < sbytes / 4u; ++i) st_in_b.back().as<float>()[i] = 0.05f * f32d(rng);
+        }
+
+        for (uint32_t B : {1u, 4u, 8u, 16u}) {
+            auto set_slots = [&](bool ref_mode) {
+                auto* sl = slots_buf.as<Qw4GdnBatchSlot>();
+                for (uint32_t bi = 0; bi < B; ++bi) {
+                    sl[bi].qkv = qkv_b[bi].view().gpu_addr;
+                    sl[bi].beta = beta.view().gpu_addr + bi * Hv * 4u;
+                    sl[bi].g = g.view().gpu_addr + bi * Hv * 4u;
+                    sl[bi].state_in = st_in_b[bi].view().gpu_addr;
+                    sl[bi].state_out = (ref_mode ? st_out_ref_b[bi] : st_out_got_b[bi]).view().gpu_addr;
+                    sl[bi].out = (ref_mode ? out_ref_b[bi] : out_got_b[bi]).view().gpu_addr;
+                }
+            };
+            for (uint32_t bi = 0; bi < B; ++bi) {
+                fill_sentinel(st_out_ref_b[bi]); fill_sentinel(st_out_got_b[bi]);
+                fill_sentinel(out_ref_b[bi]); fill_sentinel(out_got_b[bi]);
+            }
+            set_slots(true);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                GdnGatesArgs gg{a.view(), b.view(), a_log.view(), dt_bias.view(), beta.view(), g.view(), B, Hv, 0, 0};
+                TRY_ST(K().gdn_gates(s, gg));
+                bar(s);
+                GdnRecurrentBatchArgs ba{slots_buf.view(), B, 1u, Hv, Hk, 0u, true};
+                return K().gdn_recurrent_batch(s, ba);
+            }));
+            set_slots(false);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                GdnRecurrentBatchGatesArgs ba{slots_buf.view(), a.view(), b.view(), a_log.view(), dt_bias.view(),
+                                              B, 1u, Hv, Hk, 0u, true, Hv, Hv};
+                return K().gdn_recurrent_batch_gates(s, ba);
+            }));
+            bool bok = true;
+            for (uint32_t bi = 0; bi < B; ++bi) {
+                bok = bok && same_bytes(st_out_ref_b[bi].as<uint8_t>(), st_out_got_b[bi].as<uint8_t>(), sbytes) &&
+                             same_bytes(out_ref_b[bi].as<uint8_t>(), out_got_b[bi].as<uint8_t>(), Hv * 128u * 2u);
+            }
+            report(bok, "qw4_gdn_recurrent_batch_gates B=%u == gdn_gates+gdn_recurrent_batch (0-bit)", B);
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "gdn_recurrent_batch_gates B=%u vs gates+batch", B);
+            abba_pair(lbl, double(B) * double(sbytes) * 2.0, 12,
+                      [&](MetalCommandStream& s) {
+                          GdnGatesArgs gg{a.view(), b.view(), a_log.view(), dt_bias.view(), beta.view(), g.view(), B, Hv, 0, 0};
+                          TRY_ST(K().gdn_gates(s, gg));
+                          bar(s);
+                          GdnRecurrentBatchArgs ba{slots_buf.view(), B, 1u, Hv, Hk, 0u, true};
+                          return K().gdn_recurrent_batch(s, ba);
+                      },
+                      [&](MetalCommandStream& s) {
+                          GdnRecurrentBatchGatesArgs ba{slots_buf.view(), a.view(), b.view(), a_log.view(), dt_bias.view(),
+                                                        B, 1u, Hv, Hk, 0u, true, Hv, Hv};
+                          return K().gdn_recurrent_batch_gates(s, ba);
+                      });
+        }
+    }
+
+    // 2. Attn decode / merge + WHT-128 (0-bit == attn_decode + barrier + wht128)
+    {
+        const uint32_t Hq = 16u, Hk = 2u, hd = 256u, pt = 256u, seq_len = 512u, n_pages = 2u;
+        const uint32_t kv_w = Hk * hd, q_w = Hq * hd;
+        const uint64_t pool_elems = uint64_t(n_pages) * pt * kv_w;
+        Buf q = make_buf(8u * q_w * 2u), gate = make_buf(8u * q_w * 2u);
+        Buf kpool = make_buf(pool_elems * 2u), vpool = make_buf(pool_elems * 2u);
+        Buf ptbl = make_buf(n_pages * 4u);
+        Buf out_ref = make_buf(8u * q_w * 2u), out_got = make_buf(8u * q_w * 2u);
+        Buf xrot_ref = make_buf(8u * q_w * 4u), xrot_got = make_buf(8u * q_w * 4u);
+        Buf sbits = make_buf((q_w / 32u) * 4u);
+        for (size_t i = 0; i < 8u * q_w; ++i) {
+            q.as<uint16_t>()[i] = f2bf(f32d(rng));
+            gate.as<uint16_t>()[i] = f2bf(f32d(rng));
+        }
+        for (size_t i = 0; i < pool_elems; ++i) {
+            kpool.as<uint16_t>()[i] = f2bf(0.25f * f32d(rng));
+            vpool.as<uint16_t>()[i] = f2bf(0.25f * f32d(rng));
+        }
+        for (uint32_t i = 0; i < n_pages; ++i) ptbl.as<int32_t>()[i] = int32_t(i);
+        for (size_t i = 0; i < q_w / 32u; ++i) sbits.as<uint32_t>()[i] = rng();
+        const uint64_t seed = 0xCAFEBABEDEADBEEFull;
+
+        for (bool split : {false, true}) {
+            Qwen4KernelOpts opts = K().opts();
+            opts.split_kv = split;
+            K().set_opts(opts);
+            for (uint32_t R : {1u, 4u, 8u}) {
+                for (uint32_t smode : {0u, 2u}) {
+                    fill_sentinel(out_ref); fill_sentinel(out_got);
+                    fill_sentinel(xrot_ref); fill_sentinel(xrot_got);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        AttnArgs aa{q.view(), gate.view(), kpool.view(), vpool.view(), ptbl.view(),
+                                    {}, {}, out_ref.view(), R, seq_len - R, Hq, Hk, hd, pt};
+                        TRY_ST(K().attn_decode(s, aa));
+                        bar(s);
+                        DqWhtArgs wa{};
+                        wa.x = out_ref.view(); wa.xt = xrot_ref.view();
+                        wa.signs.mode = smode; wa.signs.bits = sbits.view(); wa.signs.seed = seed;
+                        wa.rows = R; wa.cols = q_w; wa.block = 128u;
+                        return dq.wht_rows(s, wa);
+                    }));
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        AttnArgs aa{q.view(), gate.view(), kpool.view(), vpool.view(), ptbl.view(),
+                                    {}, {}, out_got.view(), R, seq_len - R, Hq, Hk, hd, pt};
+                        AttnWhtArgs aw{xrot_got.view(), sbits.view(), q_w, smode, seed};
+                        return K().attn_decode_wht128(s, aa, aw);
+                    }));
+                    bool ok = same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), size_t(R) * q_w * 2u) &&
+                              same_bytes(xrot_ref.as<uint8_t>(), xrot_got.as<uint8_t>(), size_t(R) * q_w * 4u);
+                    report(ok, "qw4_attn_%s_wht128 R=%u smode=%u == attn+wht128 (0-bit)",
+                           split ? "merge" : "decode", R, smode);
+                }
+            }
+            for (uint32_t R : {1u, 4u}) {
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "attn_%s_wht128 R=%u vs attn+wht128", split ? "merge" : "decode", R);
+                abba_pair(lbl, double(seq_len) * kv_w * 4.0, 16,
+                          [&](MetalCommandStream& s) {
+                              AttnArgs aa{q.view(), gate.view(), kpool.view(), vpool.view(), ptbl.view(),
+                                          {}, {}, out_ref.view(), R, seq_len - R, Hq, Hk, hd, pt};
+                              TRY_ST(K().attn_decode(s, aa));
+                              bar(s);
+                              DqWhtArgs wa{};
+                              wa.x = out_ref.view(); wa.xt = xrot_ref.view();
+                              wa.signs.mode = 2u; wa.signs.seed = seed;
+                              wa.rows = R; wa.cols = q_w; wa.block = 128u;
+                              return dq.wht_rows(s, wa);
+                          },
+                          [&](MetalCommandStream& s) {
+                              AttnArgs aa{q.view(), gate.view(), kpool.view(), vpool.view(), ptbl.view(),
+                                          {}, {}, out_got.view(), R, seq_len - R, Hq, Hk, hd, pt};
+                              AttnWhtArgs aw{xrot_got.view(), sbits.view(), q_w, 2u, seed};
+                              return K().attn_decode_wht128(s, aa, aw);
+                          });
+            }
+        }
+        Qwen4KernelOpts opts = K().opts();
+        opts.split_kv = true;
+        K().set_opts(opts);
+    }
+
+    // 3. Batched Attn decode + WHT-128 (0-bit == attn_decode_batch + barrier + wht128)
+    {
+        const uint32_t Bmax = 16u, Hq = 16u, Hk = 2u, hd = 256u, pt = 256u, seq_len = 512u, n_pages = 2u;
+        const uint32_t kv_w = Hk * hd, q_w = Hq * hd;
+        const uint64_t pool_elems = uint64_t(n_pages) * pt * kv_w;
+        Buf q = make_buf(size_t(Bmax) * q_w * 2u), gate = make_buf(size_t(Bmax) * q_w * 2u);
+        Buf kpool = make_buf(pool_elems * 2u), vpool = make_buf(pool_elems * 2u);
+        Buf ptbl = make_buf(n_pages * 4u);
+        Buf out_ref = make_buf(size_t(Bmax) * q_w * 2u), out_got = make_buf(size_t(Bmax) * q_w * 2u);
+        Buf xrot_ref = make_buf(size_t(Bmax) * q_w * 4u), xrot_got = make_buf(size_t(Bmax) * q_w * 4u);
+        Buf sbits = make_buf((q_w / 32u) * 4u);
+        for (size_t i = 0; i < size_t(Bmax) * q_w; ++i) {
+            q.as<uint16_t>()[i] = f2bf(f32d(rng));
+            gate.as<uint16_t>()[i] = f2bf(f32d(rng));
+        }
+        for (size_t i = 0; i < pool_elems; ++i) {
+            kpool.as<uint16_t>()[i] = f2bf(0.25f * f32d(rng));
+            vpool.as<uint16_t>()[i] = f2bf(0.25f * f32d(rng));
+        }
+        for (uint32_t i = 0; i < n_pages; ++i) ptbl.as<int32_t>()[i] = int32_t(i);
+        for (size_t i = 0; i < q_w / 32u; ++i) sbits.as<uint32_t>()[i] = rng();
+        std::vector<Qw4AttnSlot> slots(Bmax);
+        for (uint32_t b = 0; b < Bmax; ++b) {
+            slots[b].page_table = ptbl.view().gpu_addr;
+            slots[b].t = seq_len - 1u - (b % 31u);
+            slots[b].sparse = 0u;
+        }
+        Buf bslots = make_buf_from(slots);
+        const uint64_t seed = 0x13572468ACE02468ull;
+
+        for (uint32_t B : {1u, 4u, 8u, 16u}) {
+            for (uint32_t smode : {0u, 2u}) {
+                fill_sentinel(out_ref); fill_sentinel(out_got);
+                fill_sentinel(xrot_ref); fill_sentinel(xrot_got);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    AttnBatchArgs ab{};
+                    ab.q = q.view(); ab.gate = gate.view(); ab.k_pool = kpool.view(); ab.v_pool = vpool.view();
+                    ab.slots = bslots.view(); ab.out = out_ref.view(); ab.batch = B;
+                    ab.heads = Hq; ab.hk = Hk; ab.head_dim = hd; ab.page_tokens = pt;
+                    ab.q_row_stride = q_w; ab.q_head_stride = hd;
+                    ab.g_row_stride = q_w; ab.g_head_stride = hd;
+                    ab.o_row_stride = q_w; ab.o_head_stride = hd;
+                    TRY_ST(K().attn_decode_batch(s, ab));
+                    bar(s);
+                    DqWhtArgs wa{};
+                    wa.x = out_ref.view(); wa.xt = xrot_ref.view();
+                    wa.signs.mode = smode; wa.signs.bits = sbits.view(); wa.signs.seed = seed;
+                    wa.rows = B; wa.cols = q_w; wa.block = 128u;
+                    return dq.wht_rows(s, wa);
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    AttnBatchArgs ab{};
+                    ab.q = q.view(); ab.gate = gate.view(); ab.k_pool = kpool.view(); ab.v_pool = vpool.view();
+                    ab.slots = bslots.view(); ab.out = out_got.view(); ab.batch = B;
+                    ab.heads = Hq; ab.hk = Hk; ab.head_dim = hd; ab.page_tokens = pt;
+                    ab.q_row_stride = q_w; ab.q_head_stride = hd;
+                    ab.g_row_stride = q_w; ab.g_head_stride = hd;
+                    ab.o_row_stride = q_w; ab.o_head_stride = hd;
+                    AttnWhtArgs aw{xrot_got.view(), sbits.view(), q_w, smode, seed};
+                    return K().attn_decode_batch_wht128(s, ab, aw);
+                }));
+                bool ok = same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), size_t(B) * q_w * 2u) &&
+                          same_bytes(xrot_ref.as<uint8_t>(), xrot_got.as<uint8_t>(), size_t(B) * q_w * 4u);
+                report(ok, "qw4_attn_merge_wht128_batch B=%u smode=%u == attn_decode_batch+wht128 (0-bit)", B, smode);
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "attn_merge_wht128_batch B=%u vs batch+wht128", B);
+            abba_pair(lbl, double(B) * double(seq_len) * kv_w * 4.0, 16,
+                      [&](MetalCommandStream& s) {
+                          AttnBatchArgs ab{};
+                          ab.q = q.view(); ab.gate = gate.view(); ab.k_pool = kpool.view(); ab.v_pool = vpool.view();
+                          ab.slots = bslots.view(); ab.out = out_ref.view(); ab.batch = B;
+                          ab.heads = Hq; ab.hk = Hk; ab.head_dim = hd; ab.page_tokens = pt;
+                          ab.q_row_stride = q_w; ab.q_head_stride = hd;
+                          ab.g_row_stride = q_w; ab.g_head_stride = hd;
+                          ab.o_row_stride = q_w; ab.o_head_stride = hd;
+                          TRY_ST(K().attn_decode_batch(s, ab));
+                          bar(s);
+                          DqWhtArgs wa{};
+                          wa.x = out_ref.view(); wa.xt = xrot_ref.view();
+                          wa.signs.mode = 2u; wa.signs.seed = seed;
+                          wa.rows = B; wa.cols = q_w; wa.block = 128u;
+                          return dq.wht_rows(s, wa);
+                      },
+                      [&](MetalCommandStream& s) {
+                          AttnBatchArgs ab{};
+                          ab.q = q.view(); ab.gate = gate.view(); ab.k_pool = kpool.view(); ab.v_pool = vpool.view();
+                          ab.slots = bslots.view(); ab.out = out_got.view(); ab.batch = B;
+                          ab.heads = Hq; ab.hk = Hk; ab.head_dim = hd; ab.page_tokens = pt;
+                          ab.q_row_stride = q_w; ab.q_head_stride = hd;
+                          ab.g_row_stride = q_w; ab.g_head_stride = hd;
+                          ab.o_row_stride = q_w; ab.o_head_stride = hd;
+                          AttnWhtArgs aw{xrot_got.view(), sbits.view(), q_w, 2u, seed};
+                          return K().attn_decode_batch_wht128(s, ab, aw);
+                      });
+        }
+    }
+}
+
+} // namespace
+
+// =========================================================================================================
 // main
 // =========================================================================================================
 int main(int argc, char** argv) {
@@ -6490,6 +6971,8 @@ int main(int argc, char** argv) {
             {"p6b_df_opt", test_p6b_df_opt},
             {"p6g_moe_unit", test_p6g_moe_unit},
             {"p6g_moe", test_p6g_moe_bench},
+            {"p6h_head", test_p6h_head_argmax},
+            {"p6h_gdn", test_p6h_gdn_attn},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

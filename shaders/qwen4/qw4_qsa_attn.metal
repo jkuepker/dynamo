@@ -18,6 +18,7 @@
 //   reference (prefill / parity), any number of rows.
 
 #include "qw4_common.h"
+#include "dyn_dq.h"
 
 constant float kQw4Log2e = 1.4426950408889634f;
 constant float kQw4SqrtQsaDim = 11.313708498984761f; // sqrt(128)
@@ -339,25 +340,76 @@ static inline uint qw4_visible_pos(thread const Qw4Visible& v, uint i) {
 // qw4_attn_decode. Buffers: 0 q BF16 | 1 gate BF16 | 2 k_pool | 3 v_pool | 4 page_table I32 | 5 sel I32
 //   [R, sel_stride] | 6 sel_count U32 [R] | 7 out BF16 | 8 params. Grid (H, R) x 256.
 // ---------------------------------------------------------------------------------------------------------
-kernel void qw4_attn_decode(
-    device const ushort*    q          [[buffer(0)]],
-    device const ushort*    gate       [[buffer(1)]],
-    device const ushort*    k_pool     [[buffer(2)]],
-    device const ushort*    v_pool     [[buffer(3)]],
-    device const int*       page_table [[buffer(4)]],
-    device const int*       sel        [[buffer(5)]],
-    device const uint*      sel_count  [[buffer(6)]],
-    device ushort*          out        [[buffer(7)]],
-    constant Qw4AttnParams& p          [[buffer(8)]],
-    uint2                   tg         [[threadgroup_position_in_grid]],
-    uint                    tid        [[thread_index_in_threadgroup]],
-    uint                    sg         [[simdgroup_index_in_threadgroup]],
-    uint                    lane       [[thread_index_in_simdgroup]])
-{
-    threadgroup float tg_m[8];
-    threadgroup float tg_l[8];
-    threadgroup float tg_o[8][QW4_ATTN_MAX_HEAD_DIM];
+struct Qw4AttnWhtParams {
+    Qw4AttnParams base;
+    uint          rot_stride;
+    uint          sign_mode;
+    uint          seed_lo;
+    uint          seed_hi;
+};
 
+struct Qw4AttnSplitWhtParams {
+    Qw4AttnSplitParams base;
+    uint               rot_stride;
+    uint               sign_mode;
+    uint               seed_lo;
+    uint               seed_hi;
+};
+
+static inline void qw4_attn_wht128_epilogue(
+    threadgroup const ushort* tg_wht,
+    device float*             x_rot,
+    device const uint*        sign_bits,
+    uint head_dim, uint rot_stride,
+    uint sign_mode, uint seed_lo, uint seed_hi,
+    uint h, uint r, uint sg, uint lane)
+{
+    for (uint b_off = sg * 128u; b_off < head_dim; b_off += 8u * 128u) {
+        const uint col = h * head_dim + b_off + 4u * lane;
+        float v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            v[i] = dq_bf16_to_f32(tg_wht[b_off + 4u * lane + i]);
+        }
+        if (sign_mode != 0u) {
+            const uint sb = dq_lane_signs<4u>(sign_mode, sign_bits, dq_seed(seed_lo, seed_hi), col);
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0u; i < 4u; ++i) {
+                v[i] = dq_sign_apply(v[i], (sb >> i) & 1u);
+            }
+        }
+        dyn_wht_sg<128u, false>(v, lane);
+        *reinterpret_cast<device float4*>(x_rot + ulong(r) * rot_stride + col) =
+            float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+template <bool WHT>
+inline void qw4_attn_decode_body(
+    device const ushort*    q,
+    device const ushort*    gate,
+    device const ushort*    k_pool,
+    device const ushort*    v_pool,
+    device const int*       page_table,
+    device const int*       sel,
+    device const uint*      sel_count,
+    device ushort*          out,
+    device float*           x_rot,
+    device const uint*      sign_bits,
+    constant Qw4AttnParams& p,
+    uint                    rot_stride,
+    uint                    sign_mode,
+    uint                    seed_lo,
+    uint                    seed_hi,
+    threadgroup float*      tg_m,
+    threadgroup float*      tg_l,
+    threadgroup float       (*tg_o)[QW4_ATTN_MAX_HEAD_DIM],
+    threadgroup ushort*     tg_wht,
+    uint2                   tg,
+    uint                    tid,
+    uint                    sg,
+    uint                    lane)
+{
     const uint h = tg.x;
     const uint r = tg.y;
     const uint t = p.pos0 + r;
@@ -416,8 +468,66 @@ kernel void qw4_attn_decode(
         }
         const float ov = qw4_rA(precise::divide(O, L));
         const float gv = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[ulong(r) * p.g_row_stride + ulong(h) * p.g_head_stride + d])));
-        out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = qw4_f2bf(ov * gv);
+        const ushort ob = qw4_f2bf(ov * gv);
+        out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = ob;
+        if (WHT) {
+            tg_wht[d] = ob;
+        }
     }
+    if (WHT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw4_attn_wht128_epilogue(tg_wht, x_rot, sign_bits, p.head_dim, rot_stride,
+                                 sign_mode, seed_lo, seed_hi, h, r, sg, lane);
+    }
+}
+
+kernel void qw4_attn_decode(
+    device const ushort*    q          [[buffer(0)]],
+    device const ushort*    gate       [[buffer(1)]],
+    device const ushort*    k_pool     [[buffer(2)]],
+    device const ushort*    v_pool     [[buffer(3)]],
+    device const int*       page_table [[buffer(4)]],
+    device const int*       sel        [[buffer(5)]],
+    device const uint*      sel_count  [[buffer(6)]],
+    device ushort*          out        [[buffer(7)]],
+    constant Qw4AttnParams& p          [[buffer(8)]],
+    uint2                   tg         [[threadgroup_position_in_grid]],
+    uint                    tid        [[thread_index_in_threadgroup]],
+    uint                    sg         [[simdgroup_index_in_threadgroup]],
+    uint                    lane       [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_o[8][QW4_ATTN_MAX_HEAD_DIM];
+    threadgroup ushort tg_wht[1];
+    qw4_attn_decode_body<false>(q, gate, k_pool, v_pool, page_table, sel, sel_count, out, nullptr, nullptr,
+                                p, 0u, 0u, 0u, 0u, tg_m, tg_l, tg_o, tg_wht, tg, tid, sg, lane);
+}
+
+kernel void qw4_attn_decode_wht128(
+    device const ushort*       q          [[buffer(0)]],
+    device const ushort*       gate       [[buffer(1)]],
+    device const ushort*       k_pool     [[buffer(2)]],
+    device const ushort*       v_pool     [[buffer(3)]],
+    device const int*          page_table [[buffer(4)]],
+    device const int*          sel        [[buffer(5)]],
+    device const uint*         sel_count  [[buffer(6)]],
+    device ushort*             out        [[buffer(7)]],
+    device float*              x_rot      [[buffer(8)]],
+    device const uint*         sign_bits  [[buffer(9)]],
+    constant Qw4AttnWhtParams& p          [[buffer(10)]],
+    uint2                      tg         [[threadgroup_position_in_grid]],
+    uint                       tid        [[thread_index_in_threadgroup]],
+    uint                       sg         [[simdgroup_index_in_threadgroup]],
+    uint                       lane       [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_o[8][QW4_ATTN_MAX_HEAD_DIM];
+    threadgroup ushort tg_wht[QW4_ATTN_MAX_HEAD_DIM];
+    qw4_attn_decode_body<true>(q, gate, k_pool, v_pool, page_table, sel, sel_count, out, x_rot, sign_bits,
+                               p.base, p.rot_stride, p.sign_mode, p.seed_lo, p.seed_hi,
+                               tg_m, tg_l, tg_o, tg_wht, tg, tid, sg, lane);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1031,16 +1141,26 @@ kernel void qw4_attn_split(
     }
 }
 
-kernel void qw4_attn_merge(
-    device const ushort*        gate      [[buffer(0)]],
-    device const uint*          sel_count [[buffer(1)]],
-    device const Qw4AttnSlot*   slots     [[buffer(2)]],
-    device const float*         part_o    [[buffer(3)]],
-    device const float*         part_ml   [[buffer(4)]],
-    device ushort*              out       [[buffer(5)]],
-    constant Qw4AttnSplitParams& p        [[buffer(6)]],
-    uint2                       tg        [[threadgroup_position_in_grid]],
-    uint                        tid       [[thread_index_in_threadgroup]])
+template <bool WHT>
+inline void qw4_attn_merge_body(
+    device const ushort*         gate,
+    device const uint*           sel_count,
+    device const Qw4AttnSlot*    slots,
+    device const float*          part_o,
+    device const float*          part_ml,
+    device ushort*               out,
+    device float*                x_rot,
+    device const uint*           sign_bits,
+    constant Qw4AttnSplitParams& p,
+    uint                         rot_stride,
+    uint                         sign_mode,
+    uint                         seed_lo,
+    uint                         seed_hi,
+    threadgroup ushort*          tg_wht,
+    uint2                        tg,
+    uint                         tid,
+    uint                         sg,
+    uint                         lane)
 {
     const uint h = tg.x;
     const uint r = tg.y;
@@ -1063,8 +1183,55 @@ kernel void qw4_attn_merge(
         }
         const float ov = qw4_rA(precise::divide(O, L));
         const float gv = qw4_rA(qw4_sigmoid(qw4_bf2f(gate[ulong(r) * p.g_row_stride + ulong(h) * p.g_head_stride + d])));
-        out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = qw4_f2bf(ov * gv);
+        const ushort ob = qw4_f2bf(ov * gv);
+        out[ulong(r) * p.o_row_stride + ulong(h) * p.o_head_stride + d] = ob;
+        if (WHT) {
+            tg_wht[d] = ob;
+        }
     }
+    if (WHT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qw4_attn_wht128_epilogue(tg_wht, x_rot, sign_bits, p.head_dim, rot_stride,
+                                 sign_mode, seed_lo, seed_hi, h, r, sg, lane);
+    }
+}
+
+kernel void qw4_attn_merge(
+    device const ushort*        gate      [[buffer(0)]],
+    device const uint*          sel_count [[buffer(1)]],
+    device const Qw4AttnSlot*   slots     [[buffer(2)]],
+    device const float*         part_o    [[buffer(3)]],
+    device const float*         part_ml   [[buffer(4)]],
+    device ushort*              out       [[buffer(5)]],
+    constant Qw4AttnSplitParams& p        [[buffer(6)]],
+    uint2                       tg        [[threadgroup_position_in_grid]],
+    uint                        tid       [[thread_index_in_threadgroup]],
+    uint                        sg        [[simdgroup_index_in_threadgroup]],
+    uint                        lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup ushort tg_wht[1];
+    qw4_attn_merge_body<false>(gate, sel_count, slots, part_o, part_ml, out, nullptr, nullptr,
+                               p, 0u, 0u, 0u, 0u, tg_wht, tg, tid, sg, lane);
+}
+
+kernel void qw4_attn_merge_wht128(
+    device const ushort*            gate      [[buffer(0)]],
+    device const uint*              sel_count [[buffer(1)]],
+    device const Qw4AttnSlot*       slots     [[buffer(2)]],
+    device const float*             part_o    [[buffer(3)]],
+    device const float*             part_ml   [[buffer(4)]],
+    device ushort*                  out       [[buffer(5)]],
+    device float*                   x_rot     [[buffer(6)]],
+    device const uint*              sign_bits [[buffer(7)]],
+    constant Qw4AttnSplitWhtParams& p         [[buffer(8)]],
+    uint2                           tg        [[threadgroup_position_in_grid]],
+    uint                            tid       [[thread_index_in_threadgroup]],
+    uint                            sg        [[simdgroup_index_in_threadgroup]],
+    uint                            lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup ushort tg_wht[QW4_ATTN_MAX_HEAD_DIM];
+    qw4_attn_merge_body<true>(gate, sel_count, slots, part_o, part_ml, out, x_rot, sign_bits,
+                              p.base, p.rot_stride, p.sign_mode, p.seed_lo, p.seed_hi, tg_wht, tg, tid, sg, lane);
 }
 
 // =========================================================================================================

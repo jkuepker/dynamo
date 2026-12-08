@@ -13,6 +13,7 @@
 //     is accepted emit a bonus sample from p_K. Exact rejection sampling: zero bias.
 
 #include "qw4_common.h"
+#include "dyn_dq.h"
 
 constant uint kQw4TagSample   = 0x53414D50u; // 'SAMP'
 constant uint kQw4TagAccept   = 0x41434350u; // 'ACCP'
@@ -308,4 +309,176 @@ kernel void qw4_philox_fill(
         return;
     }
     out[i] = qw4_philox4x32_10(uint4(p.ctr_x0 + i, p.ctr_y, p.ctr_z, p.ctr_w), uint2(p.key_lo, p.key_hi));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase H: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..8, 0-bit == dyn_dq_gemv_i8 + qw4_argmax).
+// Eliminates writing and reading R x vocab FP32 logits + intermediate barrier.
+// Stage 1: qw4_dq_lm_head_argmax_i8 (R = 1..4, NSG = 8 => 256 threads/TG, 32 rows/TG, 0-bit exact).
+//   Buffers: 0 w (I8 [N, K]) | 1 s (F16|BF16 [N, K/G]) | 2 x~ (F32 [R, x_stride])
+//            3 blk_val (F32 [R, n_blocks]) | 4 blk_id (U32 [R, n_blocks]) | 5 params.
+//   Grid: (n_blocks, 1, 1) x 256 threads.
+// Stage 2: qw4_dq_lm_head_argmax_stage2.
+//   Buffers: 0 blk_val | 1 blk_id | 2 out_id (I32 [R]) | 3 out_val (F32 [R]) | 4 params.
+//   Grid: (R, 1, 1) x 1024 threads.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4DqHeadArgmaxParams {
+    uint N;
+    uint K;
+    uint G;
+    uint R;
+    uint x_stride;
+    uint n_blocks;
+    uint mode;
+    uint pad0;
+};
+
+template <uint RMAX, bool FULL_R = (RMAX == 1u)>
+static inline void qw4_dq_head_argmax_run(device const uchar* w, device const ushort* s, device const float* xt,
+                                          device float* blk_val, device uint* blk_id,
+                                          constant Qw4DqHeadArgmaxParams& p, uint tg, uint sg, uint lane,
+                                          threadgroup float* tv, threadgroup uint* ti) {
+    constexpr uint NSG = 8u;
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint G = p.G;
+    const uint R = clamp(p.R, 1u, RMAX);
+    const uint CPT = K / 16u;
+    uint LG = 8u;
+    while (LG > CPT && LG > 1u) {
+        LG >>= 1;
+    }
+    const uint SLOTS = 32u / LG;
+    const uint ROWS_TG = NSG * SLOTS;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n = tg * ROWS_TG + sg * SLOTS + slot;
+    const bool ok = n < N;
+    const uint KG = K / G;
+    const bool bf = dq_scale_is_bf16(p.mode);
+
+    float acc[RMAX];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < RMAX; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint c = li; c < CPT; c += LG) {
+        const uint k0 = c * 16u;
+        const uint g = k0 / G;
+        const uint4 wv = ok ? *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(K) + ulong(c) * 16ul)
+                            : uint4(0u);
+        const float sc = ok ? dq_scale(s[ulong(n) * ulong(KG) + g], bf) : 0.0f;
+        const half4 h0 = half4(as_type<char4>(wv.x));
+        const half4 h1 = half4(as_type<char4>(wv.y));
+        const half4 h2 = half4(as_type<char4>(wv.z));
+        const half4 h3 = half4(as_type<char4>(wv.w));
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < RMAX; ++r) {
+            if (FULL_R || r < R) {
+                device const float4* xp =
+                    reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
+                float4 p4 = float4(0.0f);
+                p4 = fma(float4(h0), xp[0], p4);
+                p4 = fma(float4(h1), xp[1], p4);
+                p4 = fma(float4(h2), xp[2], p4);
+                p4 = fma(float4(h3), xp[3], p4);
+                const float d = (p4.x + p4.y) + (p4.z + p4.w);
+                acc[r] = fma(d, sc, acc[r]);
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < RMAX; ++r) {
+        if (FULL_R || r < R) {
+            float v = acc[r];
+            for (uint o = 1u; o < LG; o <<= 1) {
+                v += simd_shuffle_xor(v, ushort(o));
+            }
+            float bvr = (li == 0u && ok) ? v : as_type<float>(0x7FC00000u);
+            uint  bir = (li == 0u && ok) ? n : 0xFFFFFFFFu;
+            for (uint o = 16u; o >= LG; o >>= 1) {
+                const float ov = simd_shuffle_xor(bvr, ushort(o));
+                const uint  oi = simd_shuffle_xor(bir, ushort(o));
+                if (qw4_better(ov, oi, bvr, bir)) {
+                    bvr = ov;
+                    bir = oi;
+                }
+            }
+            if (lane == 0u) {
+                tv[sg * RMAX + r] = bvr;
+                ti[sg * RMAX + r] = bir;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint tid = sg * 32u + lane;
+    if (tid < R) {
+        float wv = tv[tid];
+        uint  wi = ti[tid];
+        for (uint ss = 1u; ss < NSG; ++ss) {
+            const float ov = tv[ss * RMAX + tid];
+            const uint  oi = ti[ss * RMAX + tid];
+            if (qw4_better(ov, oi, wv, wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        blk_val[ulong(tid) * ulong(p.n_blocks) + tg] = wv;
+        blk_id[ulong(tid) * ulong(p.n_blocks) + tg] = wi;
+    }
+}
+
+kernel void qw4_dq_lm_head_argmax_i8(
+    device const uchar*           w       [[buffer(0)]],
+    device const ushort*          s       [[buffer(1)]],
+    device const float*           xt      [[buffer(2)]],
+    device float*                 blk_val [[buffer(3)]],
+    device uint*                  blk_id  [[buffer(4)]],
+    constant Qw4DqHeadArgmaxParams& p     [[buffer(5)]],
+    uint                          tg      [[threadgroup_position_in_grid]],
+    uint                          sg      [[simdgroup_index_in_threadgroup]],
+    uint                          lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[32];
+    threadgroup uint  ti[32];
+    const uint R = p.R;
+    if (R <= 1u) {
+        qw4_dq_head_argmax_run<1u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
+    } else if (R == 2u) {
+        qw4_dq_head_argmax_run<2u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
+    } else {
+        qw4_dq_head_argmax_run<4u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
+    }
+}
+
+kernel void qw4_dq_lm_head_argmax_stage2(
+    device const float*           blk_val [[buffer(0)]],
+    device const uint*            blk_id  [[buffer(1)]],
+    device int*                   out_id  [[buffer(2)]],
+    device float*                 out_val [[buffer(3)]],
+    constant Qw4DqHeadArgmaxParams& p     [[buffer(4)]],
+    uint                          r       [[threadgroup_position_in_grid]],
+    uint                          tid     [[thread_index_in_threadgroup]],
+    uint                          sg      [[simdgroup_index_in_threadgroup]],
+    uint                          lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[33];
+    threadgroup uint  ti[33];
+    device const float* bv_row = blk_val + ulong(r) * ulong(p.n_blocks);
+    device const uint*  bi_row = blk_id  + ulong(r) * ulong(p.n_blocks);
+    float bv = as_type<float>(0x7FC00000u);
+    uint  bi = 0xFFFFFFFFu;
+    for (uint i = tid; i < p.n_blocks; i += 1024u) {
+        const float v = bv_row[i];
+        const uint  id = bi_row[i];
+        if (qw4_better(v, id, bv, bi)) {
+            bv = v;
+            bi = id;
+        }
+    }
+    qw4_tg_argmax(bv, bi, tv, ti, tid, sg, lane);
+    if (tid == 0u) {
+        out_id[r] = int(bi);
+        out_val[r] = bv;
+    }
 }
