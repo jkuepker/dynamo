@@ -4340,6 +4340,56 @@ void test_p6_spec_parity(const fs::path& fx) {
     }
 }
 
+void test_p6h_rollback(const fs::path& fx) {
+    const std::vector<int32_t> prompt = make_ids(48, 505, 273, {});
+    std::vector<std::vector<int32_t>> batch_prompts;
+    for (uint32_t b = 0; b < 8; ++b) batch_prompts.push_back(make_ids(16u + 3u * b, 601u + b, 273, {}));
+    auto cfg_for = [&](SpecMode sm, uint32_t nseq) {
+        EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+        c.max_num_seqs = nseq;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 7;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> ef_off, er_off, ef_mtp, er_mtp;
+    CHECK_OK(open_any_engine(cfg_for(SpecMode::Off, 8u), &ef_off));
+    CHECK_OK(open_any_engine(cfg_for(SpecMode::Mtp, 1u), &ef_mtp));
+    {
+        ScopedEnv se("DYNAMO_NO_P6H_DECODE_FUSE", "1");
+        CHECK_OK(open_any_engine(cfg_for(SpecMode::Off, 8u), &er_off));
+        CHECK_OK(open_any_engine(cfg_for(SpecMode::Mtp, 1u), &er_mtp));
+    }
+    if (!ef_off || !er_off || !ef_mtp || !er_mtp) return;
+
+    DebugForwardOptions o;
+    o.all_logits = true;
+    o.greedy_tokens = 12;
+    o.spec = true;
+    DebugForwardResult rf, rr, mf, mr;
+    CHECK_OK(ef_off->debug_forward(prompt, o, &rf));
+    CHECK_OK(er_off->debug_forward(prompt, o, &rr));
+    CHECK_OK(ef_mtp->debug_forward(prompt, o, &mf));
+    CHECK_OK(er_mtp->debug_forward(prompt, o, &mr));
+    CHECK(rf.gen_tokens == rr.gen_tokens && bit_diff(rf.logits, rr.logits) == 0 &&
+          bit_diff(rf.gen_logits, rr.gen_logits) == 0);
+    CHECK(mf.gen_tokens == mr.gen_tokens && mf.gen_tokens == rf.gen_tokens &&
+          bit_diff(mf.gen_logits, mr.gen_logits) == 0 && bit_diff(mf.gen_logits, rf.gen_logits) == 0);
+
+    for (uint32_t B : {1u, 4u, 8u}) {
+        std::vector<std::vector<int32_t>> sub(batch_prompts.begin(), batch_prompts.begin() + B);
+        std::vector<DebugForwardResult> bf, br;
+        CHECK_OK(ef_off->debug_decode_batch(sub, 6, &bf, false));
+        CHECK_OK(er_off->debug_decode_batch(sub, 6, &br, false));
+        bool ok = bf.size() == B && br.size() == B;
+        for (uint32_t i = 0; ok && i < B; ++i) {
+            ok = bf[i].gen_tokens == br[i].gen_tokens && bf[i].gen_top_vals == br[i].gen_top_vals &&
+                 bit_diff(bf[i].gen_logits, br[i].gen_logits) == 0;
+        }
+        CHECK(ok);
+    }
+    std::printf("  [P6h rollback] tiny.dynamo DYNAMO_NO_P6H_DECODE_FUSE=1 vs fused (decode, mtp, batch B=1,4,8): 0-bit PASS\n");
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -4352,6 +4402,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6_residency(fx);
     test_p6_mtp_sidecar(fx);
     test_p6_spec_parity(fx);
+    test_p6h_rollback(fx);
 }
 
 } // namespace

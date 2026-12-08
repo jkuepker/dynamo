@@ -212,6 +212,13 @@ enum class Kernel : uint32_t {
     DqHeadScreenQ4C2,
     DqHeadScreenQ4C4,
     DqHeadGatherI8,
+    // ---- Phase H: Decode fusion ----
+    DqLmHeadArgmaxI8,
+    DqLmHeadArgmaxStage2,
+    GdnRecurrentGates,
+    GdnRecurrentBatchGates,
+    AttnDecodeWht128,
+    AttnMergeWht128,
     Count
 };
 
@@ -287,6 +294,13 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_dq_head_screen_q4_c2",
     "qw4_dq_head_screen_q4_c4",
     "qw4_dq_head_gather_i8",
+    // ---- Phase H ----
+    "qw4_dq_lm_head_argmax_i8",
+    "qw4_dq_lm_head_argmax_stage2",
+    "qw4_gdn_recurrent_gates",
+    "qw4_gdn_recurrent_batch_gates",
+    "qw4_attn_decode_wht128",
+    "qw4_attn_merge_wht128",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -313,8 +327,14 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::DqMoeDownI2, "qw4_dq_moe_down_i2") &&
                   kernel_name_is(Kernel::DqHeadQuantizeQ4G64I8, "qw4_dq_head_quantize_q4_g64_i8") &&
                   kernel_name_is(Kernel::DqMoeDownCombineR1I8, "qw4_dq_moe_down_combine_r1_i8") &&
-                  kernel_name_is(Kernel::DqHeadGatherI8, "qw4_dq_head_gather_i8"),
-              "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::DqHeadGatherI8, "qw4_dq_head_gather_i8") &&
+                  kernel_name_is(Kernel::DqLmHeadArgmaxI8, "qw4_dq_lm_head_argmax_i8") &&
+                  kernel_name_is(Kernel::DqLmHeadArgmaxStage2, "qw4_dq_lm_head_argmax_stage2") &&
+                  kernel_name_is(Kernel::GdnRecurrentGates, "qw4_gdn_recurrent_gates") &&
+                  kernel_name_is(Kernel::GdnRecurrentBatchGates, "qw4_gdn_recurrent_batch_gates") &&
+                  kernel_name_is(Kernel::AttnDecodeWht128, "qw4_attn_decode_wht128") &&
+                  kernel_name_is(Kernel::AttnMergeWht128, "qw4_attn_merge_wht128"),
+              "M5 / P6 / P6h kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -374,6 +394,7 @@ struct Qwen4KernelOpts {
     // Tests widen it to [1, 16] to exercise the batched kernels at every R.
     uint32_t m5_batch_screen_lo = 2;
     uint32_t m5_batch_screen_hi = 3;
+    bool     p6h_decode_fuse    = true;  // !DYNAMO_NO_P6H_DECODE_FUSE
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -747,6 +768,20 @@ struct GdnRecurrentArgs {
     uint32_t   tape_row_bytes = 0;  // 0 => gdn_tape_row_bytes(hk, hv)
 };
 
+// Phase H: GDN recurrent with inline gate computation (0-bit == gdn_gates + gdn_recurrent).
+struct GdnRecurrentGatesArgs {
+    BufferView qkv, a, b, a_log, dt_bias, state_in, state_out, out, tape;
+    uint32_t   rows           = 1;
+    uint32_t   hv             = 32;
+    uint32_t   hk             = 16;
+    uint32_t   qkv_stride     = 0;
+    bool       write_out      = true;
+    bool       write_tape     = false;
+    uint32_t   tape_row_bytes = 0;
+    uint32_t   a_stride       = 0;
+    uint32_t   b_stride       = 0;
+};
+
 struct GdnReplayArgs {
     BufferView tape;       // U8 [accepted, tape_row_bytes]
     BufferView state_in;   // F32 committed
@@ -854,6 +889,15 @@ struct AttnArgs {
     bool       sparse        = false;
     uint32_t   sel_stride    = kQsaBudgetGroups;
     float      scale         = 0.0f; // 0 => 1 / sqrt(head_dim)
+};
+
+// Phase H: WHT-128 epilogue options for AttnDecodeWht128 / AttnMergeWht128.
+struct AttnWhtArgs {
+    BufferView x_rot;
+    BufferView sign_bits;
+    uint32_t   rot_stride = 0;
+    uint32_t   sign_mode  = 0;
+    uint64_t   sign_seed  = 0;
 };
 
 struct PleIdsArgs {
@@ -1052,6 +1096,18 @@ struct GdnRecurrentBatchArgs {
     uint32_t   hk         = 16;
     uint32_t   qkv_stride = 0; // 0 => 2*hk*128 + hv*128
     bool       write_out  = true;
+};
+
+struct GdnRecurrentBatchGatesArgs {
+    BufferView slots, a, b, a_log, dt_bias;
+    uint32_t   batch      = 1;
+    uint32_t   rows       = 1;
+    uint32_t   hv         = 32;
+    uint32_t   hk         = 16;
+    uint32_t   qkv_stride = 0;
+    bool       write_out  = true;
+    uint32_t   a_stride   = 0;
+    uint32_t   b_stride   = 0;
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1420,6 +1476,24 @@ struct DqHeadScreenArgs {
     bool       force_fallback = false;
 };
 
+// Phase H: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..4).
+struct DqLmHeadArgmaxArgs {
+    BufferView w, scales, xt;   // INT8 [n, k], F16|BF16 [n, k / group_size], FP32 [rows, x_stride]
+    BufferView scratch;         // >= dq_lm_head_argmax_scratch_bytes(rows, n)
+    BufferView out_id, out_val; // I32 [rows], F32 [rows]
+    uint32_t   rows       = 1;  // 1..4
+    uint32_t   n          = 0;
+    uint32_t   k          = 0;
+    uint32_t   group_size = 128;
+    uint32_t   x_stride   = 0;   // 0 => k
+    bool       scale_bf16 = false;
+};
+constexpr uint64_t dq_lm_head_argmax_scratch_bytes(uint32_t rows, uint32_t n) noexcept {
+    const uint64_t blks = (n + 31u) / 32u;
+    const uint64_t bsz = (uint64_t(rows) * blks * 4u + 255u) & ~255ull;
+    return 2u * bsz;
+}
+
 // Stage E-3: 0-bit WHT-128 fused epilogue kernels.
 struct RmsNormGatedWhtArgs {
     BufferView x, z, w;        // BF16: [rows, heads*128], [rows, heads*128], [128]
@@ -1607,6 +1681,11 @@ public:
     uint32_t dq_moe_gate_up_threads() const noexcept;  // resolved gate_up width (1024 expected; tests / bench report)
     Status dq_head_quantize_q4_g64(MetalCommandStream& s, const DqHeadQ4QuantArgs& a) const;
     Status dq_head_screen_argmax(MetalCommandStream& s, const DqHeadScreenArgs& a) const;
+    Status dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgmaxArgs& a) const;
+    Status gdn_recurrent_gates(MetalCommandStream& s, const GdnRecurrentGatesArgs& a) const;
+    Status gdn_recurrent_batch_gates(MetalCommandStream& s, const GdnRecurrentBatchGatesArgs& a) const;
+    Status attn_decode_wht128(MetalCommandStream& s, const AttnArgs& a, const AttnWhtArgs& w) const;
+    Status attn_decode_batch_wht128(MetalCommandStream& s, const AttnBatchArgs& a, const AttnWhtArgs& w) const;
     Status rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGatedWhtArgs& a) const;
     Status swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const;
     Status dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownCombineArgs& a) const;
@@ -1697,7 +1776,7 @@ public:
 
 private:
     Status dq_moe_check(const DqMoeArgs& a) const;
-    Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k) const;
+    Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k, const AttnWhtArgs* w = nullptr) const;
     Status gemv_rf(MetalCommandStream& s, const Bf16GemvArgs& a) const;
     Status gemv_rf_dispatch(MetalCommandStream& s, const Bf16GemvArgs& a, uint32_t r0, uint32_t rr, Kernel kk) const;
     Status qsa_select_rows(MetalCommandStream& s, const BufferView& scores, const BufferView& sel,
@@ -1705,7 +1784,8 @@ private:
                            uint32_t sls, uint32_t nch) const;
     Status down_combine_dispatch(MetalCommandStream& s, const MoeDownCombineArgs& a, Kernel kk) const;
     Status hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) const;
-    Status attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b) const;
+    Status attn_split(MetalCommandStream& s, const AttnArgs* a, const AttnBatchArgs* b,
+                      const AttnWhtArgs* w = nullptr) const;
     bool   split_ok(const AttnArgs& a) const noexcept;
 
     std::array<MetalPipeline, static_cast<size_t>(Kernel::Count)> pipes_{};
