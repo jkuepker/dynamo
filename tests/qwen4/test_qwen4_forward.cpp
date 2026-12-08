@@ -4571,6 +4571,109 @@ void test_p6i_df_fuse(const fs::path& fx) {
     }
 }
 
+void test_p6i_wiring_flags(const fs::path& fx) {
+    std::printf("[TEST] P6i wiring flags: DYNAMO_NO_P6I_GDN_CONV_FUSE / DYNAMO_NO_P6I_DF_TOP16 / DYNAMO_P6I_Q2_DRAFT (0-bit)\n");
+    const std::vector<int32_t> prompt = make_ids(48, 505, 273, {});
+    std::vector<std::vector<int32_t>> batch_prompts;
+    for (uint32_t b = 0; b < 4; ++b) batch_prompts.push_back(make_ids(16u + 3u * b, 601u + b, 273, {}));
+    auto tiny_cfg = [&](SpecMode sm, uint32_t nseq) {
+        EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+        c.max_num_seqs = nseq;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 7;
+        return c;
+    };
+
+    // 1. DYNAMO_NO_P6I_GDN_CONV_FUSE=1 (off, mtp, decode_batch B=4) + DYNAMO_P6I_Q2_DRAFT=1 (mtp)
+    std::unique_ptr<Qwen4Engine> ef_off, er_off, ef_mtp, er_mtp, eq2_mtp;
+    CHECK_OK(open_any_engine(tiny_cfg(SpecMode::Off, 8u), &ef_off));
+    CHECK_OK(open_any_engine(tiny_cfg(SpecMode::Mtp, 1u), &ef_mtp));
+    {
+        ScopedEnv se("DYNAMO_NO_P6I_GDN_CONV_FUSE", "1");
+        CHECK_OK(open_any_engine(tiny_cfg(SpecMode::Off, 8u), &er_off));
+        CHECK_OK(open_any_engine(tiny_cfg(SpecMode::Mtp, 1u), &er_mtp));
+    }
+    {
+        ScopedEnv se("DYNAMO_P6I_Q2_DRAFT", "1");
+        CHECK_OK(open_any_engine(tiny_cfg(SpecMode::Mtp, 1u), &eq2_mtp));
+    }
+    if (!ef_off || !er_off || !ef_mtp || !er_mtp || !eq2_mtp) return;
+
+    DebugForwardOptions o;
+    o.all_logits = true;
+    o.greedy_tokens = 12;
+    o.spec = true;
+    DebugForwardResult rf, rr, mf, mr, mq2;
+    CHECK_OK(ef_off->debug_forward(prompt, o, &rf));
+    CHECK_OK(er_off->debug_forward(prompt, o, &rr));
+    CHECK_OK(ef_mtp->debug_forward(prompt, o, &mf));
+    CHECK_OK(er_mtp->debug_forward(prompt, o, &mr));
+    CHECK_OK(eq2_mtp->debug_forward(prompt, o, &mq2));
+    CHECK(rf.gen_tokens == rr.gen_tokens && bit_diff(rf.logits, rr.logits) == 0 &&
+          bit_diff(rf.gen_logits, rr.gen_logits) == 0);
+    CHECK(mf.gen_tokens == mr.gen_tokens && mf.gen_tokens == rf.gen_tokens &&
+          bit_diff(mf.gen_logits, mr.gen_logits) == 0 && bit_diff(mf.gen_logits, rf.gen_logits) == 0);
+    CHECK(mq2.gen_tokens == rf.gen_tokens && bit_diff(mq2.gen_logits, rf.gen_logits) == 0);
+
+    std::vector<DebugForwardResult> bf, br;
+    CHECK_OK(ef_off->debug_decode_batch(batch_prompts, 6, &bf, false));
+    CHECK_OK(er_off->debug_decode_batch(batch_prompts, 6, &br, false));
+    bool batch_ok = bf.size() == 4 && br.size() == 4;
+    for (uint32_t i = 0; batch_ok && i < 4; ++i) {
+        batch_ok = bf[i].gen_tokens == br[i].gen_tokens && bf[i].gen_top_vals == br[i].gen_top_vals &&
+                   bit_diff(bf[i].gen_logits, br[i].gen_logits) == 0;
+    }
+    CHECK(batch_ok);
+
+    // Also confirm eq2_mtp executes serving spec steps with T=0 exact output.
+    CHECK_OK(eq2_mtp->start());
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 12;
+    sp0.ignore_eos = true;
+    RequestMetrics m_q2;
+    const auto served_q2 = run_submit(*eq2_mtp, prompt, sp0, 1, &m_q2);
+    CHECK(served_q2.size() == 12 && m_q2.spec_steps > 0);
+    for (size_t i = 0; i < served_q2.size(); ++i) CHECK(served_q2[i] == rf.gen_tokens[i]);
+    eq2_mtp->stop();
+
+    // 2. DYNAMO_NO_P6I_DF_TOP16=1 (dflash2 k=7 on FITQ fixture)
+    P6DfFixture F;
+    CHECK(make_p6_df_fixture(fx, &F));
+    if (!F.sha.empty()) {
+        auto df_cfg = [&](SpecMode sm, bool drafter) {
+            EngineConfig c = make_cfg(F.fitq, 64, false);
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 7;
+            if (drafter) c.draft_model_path = F.drafter.string();
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> df_off, df_on, df_no_top16;
+        CHECK_OK(open_any_engine(df_cfg(SpecMode::Off, false), &df_off));
+        CHECK_OK(open_any_engine(df_cfg(SpecMode::DFlash2, true), &df_on));
+        {
+            ScopedEnv se("DYNAMO_NO_P6I_DF_TOP16", "1");
+            CHECK_OK(open_any_engine(df_cfg(SpecMode::DFlash2, true), &df_no_top16));
+        }
+        if (df_off && df_on && df_no_top16) {
+            const std::vector<int32_t> df_ids = make_ids(96, 91, df_off->config().eos_id, {});
+            DebugForwardOptions do_opt;
+            do_opt.greedy_tokens = 24;
+            do_opt.spec = true;
+            DebugForwardResult roff, ron, rno;
+            CHECK_OK(df_off->debug_forward(df_ids, do_opt, &roff));
+            CHECK_OK(df_on->debug_forward(df_ids, do_opt, &ron));
+            CHECK_OK(df_no_top16->debug_forward(df_ids, do_opt, &rno));
+            CHECK(ron.gen_tokens == roff.gen_tokens && ron.gen_tokens == rno.gen_tokens &&
+                  bit_diff(ron.gen_logits, roff.gen_logits) == 0 &&
+                  bit_diff(ron.gen_logits, rno.gen_logits) == 0);
+            CHECK(df_on->debug_p6_counters().dflash2_steps > 0 &&
+                  df_no_top16->debug_p6_counters().dflash2_steps == df_on->debug_p6_counters().dflash2_steps);
+        }
+    }
+    std::printf("  [P6i wiring flags] GDN_CONV_FUSE / DF_TOP16 (k=7) / Q2_DRAFT: 0-bit PASS\n");
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -4585,6 +4688,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6_spec_parity(fx);
     test_p6h_rollback(fx);
     test_p6i_df_fuse(fx);
+    test_p6i_wiring_flags(fx);
 }
 
 } // namespace
