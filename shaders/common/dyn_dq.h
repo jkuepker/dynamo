@@ -507,18 +507,6 @@ static inline void dq_nax_scale_acc_tg_h(thread CT& part, thread CT& acc, thread
     }
 }
 
-template <bool FULL, typename CT>
-static inline void dq_nax_scale_acc_tg2_h(thread CT& p0, thread CT& p1, thread CT& acc,
-                                          threadgroup const half* tg_h0, threadgroup const half* tg_h1) {
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
-            const uint cn = uint(acc.get_multidimensional_index(i)[0]);
-            acc[i] = fma(p1[i], float(tg_h1[cn]), fma(p0[i], float(tg_h0[cn]), acc[i]));
-        }
-    }
-}
-
 // Verify once per thread (outside the K loop) that cooperative_tensor<64, 64> has the 4-aligned 2-block column
 // layout (col_lo+0..3, col_hi+0..3) so scale loads can be vectorized as half4/float4 and hoisted into registers.
 template <typename CT>
@@ -665,9 +653,11 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
             }
         }
         uint col_lo = 0u, col_hi = 0u;
+        const bool tg_carved = (tg_s0 == nullptr);
         const bool hoist4 = p6k && (BMT == 64u) && dq_nax_check_hoist4(acc, col_lo, col_hi);
+        const bool hoist4_tail = hoist4 && tg_carved;
         uint g = 0u;
-        if (tg_s0 == nullptr) {  // no static arrays in the kernel: carve them from the front of `stage`
+        if (tg_carved) {  // no static arrays in the kernel: carve them from the front of `stage` (16B aligned)
             tg_s0 = reinterpret_cast<threadgroup float*>(stage);
             tg_s1 = tg_s0 + DQ_NAX_BN;
         }
@@ -742,7 +732,7 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
                 auto tB1 = dq_nax_slice<GK, BN, FULL>(tB, int((g + 1u) * G), int(n0));
                 op.run(tA0, tB0, p0);
                 op.run(tA1, tB1, p1);
-                if (hoist4) {
+                if (hoist4_tail) {
                     const float4 s0l = *reinterpret_cast<threadgroup const float4*>(tg_s0 + col_lo);
                     const float4 s0h = *reinterpret_cast<threadgroup const float4*>(tg_s0 + col_hi);
                     const float4 s1l = *reinterpret_cast<threadgroup const float4*>(tg_s1 + col_lo);
@@ -764,7 +754,7 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
                 auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * G), int(m0));
                 auto tB0 = dq_nax_slice<GK, BN, FULL>(tB, int(g * G), int(n0));
                 op.run(tA0, tB0, p0);
-                if (hoist4) {
+                if (hoist4_tail) {
                     const float4 s0l = *reinterpret_cast<threadgroup const float4*>(tg_s0 + col_lo);
                     const float4 s0h = *reinterpret_cast<threadgroup const float4*>(tg_s0 + col_hi);
                     dq_nax_scale_acc_hoist1(p0, acc, s0l, s0h);

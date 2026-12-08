@@ -1456,25 +1456,33 @@ void test_dq_moe_nax_p6k(Gpu& g) {
 
     struct Shape {
         uint32_t D, I, E, K, T;
+        bool inject_neg1;
     };
     const Shape shapes[] = {
-        {256u, 256u, 10u, 8u, 100u},
-        {2048u, 512u, 16u, 8u, 160u},
+        {256u, 256u, 10u, 8u, 100u, false},
+        {384u, 256u, 10u, 8u, 101u, true},  // odd T (n_assign not /16), odd KG=3 (two==false tail), -1 unrouted ids
+        {2048u, 512u, 16u, 8u, 160u, false},
     };
     for (const Shape& sh : shapes) {
         const uint32_t D = sh.D, I = sh.I, E = sh.E, K = sh.K, T = sh.T, n = T * K;
         ExpertSet es;
-        if (!make_experts(g, &es, E, D, I, 0x6B00ull + D,
+        if (!make_experts(g, &es, E, D, I, 0x6B00ull + D + T,
                           [](uint32_t e) { return (e % 2u == 0u) ? 8u : 4u; },
-                          [](uint32_t) { return 128u; }, sh.D == 256u)) {
+                          [](uint32_t) { return 128u; }, sh.D != 2048u)) {
             CHECK(false);
             return;
         }
-        std::mt19937_64 rng(0x506B6E61ULL + D);
+        std::mt19937_64 rng(0x506B6E61ULL + D + T);
         std::vector<int32_t> ids;
         std::vector<uint16_t> wts;
         std::vector<float> xt;
         fill_routing(rng, E, K, D, &ids, &wts, &xt, T);
+        if (sh.inject_neg1) {
+            for (uint32_t s = 3u; s < n; s += 17u) {
+                ids[s] = -1;
+                wts[s] = 0u;
+            }
+        }
         std::vector<uint16_t> xb(xt.size());
         for (size_t i = 0; i < xt.size(); ++i) {
             xb[i] = f2bf(xt[i]);
@@ -1493,8 +1501,8 @@ void test_dq_moe_nax_p6k(Gpu& g) {
         std::memcpy(bw.host_ptr, wts.data(), size_t(n) * 2);
         std::memcpy(bx.host_ptr, xb.data(), xb.size() * 2);
 
-        auto run_pipe = [&](const MetalBuffer& ws, uint32_t tok, bool p6k_on,
-                            std::vector<uint16_t>* out_assign_order) {
+        auto run_pipe = [&](const MetalBuffer& ws, uint32_t tok_off, uint32_t tok, bool p6k_on,
+                            std::vector<uint16_t>* out_assign_order, std::vector<uint8_t>* out_valid) {
             const uint32_t na = tok * K;
             const DqMoeNaxLayout L = dq_moe_nax_layout(T, K, E, D, I);
             const uint32_t max_t = p6k_on ? max_tiles_16 : L.max_tiles;
@@ -1510,24 +1518,27 @@ void test_dq_moe_nax_p6k(Gpu& g) {
             const BufferView xsv = v(L.xs, uint64_t(na) * D * 2u);
             const BufferView hs = v(L.hs, uint64_t(na) * I * 2u);
             const BufferView ys = v(L.ys, uint64_t(na) * D * 2u);
+            const BufferView bids_sub = bids.view(uint64_t(tok_off) * K * 4u, uint64_t(na) * 4u);
+            const BufferView bw_sub = bw.view(uint64_t(tok_off) * K * 2u, uint64_t(na) * 2u);
+            const BufferView bx_sub = bx.view(uint64_t(tok_off) * D * 2u, uint64_t(tok) * D * 2u);
             Qw4DqMoeNaxParams p{};
             p.n_assign = na; p.top_k = K; p.d_model = D; p.d_ff = I; p.tokens = tok;
             p.n_experts = E; p.max_tiles = max_t; p.x_stride = D;
             p.sign_mode = 2u; p.seed_lo = uint32_t(seed_dn); p.seed_hi = uint32_t(seed_dn >> 32);
             p.bucket = p6k_on ? 0u : DQ_MODE_NO_P6K_OPT;
             CHECK_OK(run_frame(g, [&]() -> Status {
-                const BufferView bsc[9] = {bids.view(), es.refs.view(), offsets, counts, tiles_gu, tiles_dn,
+                const BufferView bsc[9] = {bids_sub, es.refs.view(), offsets, counts, tiles_gu, tiles_dn,
                                            ind_gu, ind_dn, invv};
                 g.s->dispatch_threadgroups(p_scan_p6k, 1u, 1u, 1u, 1024u, 1u, 1u, bsc, 9u, &p, sizeof(p));
                 g.s->stage_barrier(StageBarrier::DispatchToDispatch);
-                const BufferView bbk[5] = {bids.view(), offsets, counts, sorted, invv};
+                const BufferView bbk[5] = {bids_sub, offsets, counts, sorted, invv};
                 g.s->dispatch_threadgroups(p_bucket, E, 1u, 1u, 256u, 1u, 1u, bbk, 5u, &p, sizeof(p));
                 g.s->stage_barrier(StageBarrier::DispatchToDispatch);
                 if (p6k_on) {
                     for (uint32_t b = 0; b < 2u; ++b) {
                         p.bucket = b;
                         const BufferView bgu[6] = {
-                            es.refs.view(), bx.view(),
+                            es.refs.view(), bx_sub,
                             tiles_gu.slice(uint64_t(b) * max_t * 16u, uint64_t(max_t) * 16u), sorted, hs,
                             es.refs.view()};
                         g.s->dispatch_threadgroups_indirect(b == 0u ? p_zcg_i8 : p_zcg_i4,
@@ -1535,7 +1546,7 @@ void test_dq_moe_nax_p6k(Gpu& g) {
                                                             &p, sizeof(p), 0u);
                     }
                 } else {
-                    const BufferView bga[4] = {bx.view(), sorted, offsets, xsv};
+                    const BufferView bga[4] = {bx_sub, sorted, offsets, xsv};
                     g.s->dispatch_threadgroups(p_gather, na, 1u, 1u, 128u, 1u, 1u, bga, 4u, &p, sizeof(p));
                     g.s->stage_barrier(StageBarrier::DispatchToDispatch);
                     for (uint32_t b = 0; b < 2u; ++b) {
@@ -1554,7 +1565,7 @@ void test_dq_moe_nax_p6k(Gpu& g) {
                     const BufferView bdn[6] = {
                         es.refs.view(), hs,
                         tiles_dn.slice(uint64_t(b) * max_t * 16u, uint64_t(max_t) * 16u), sorted,
-                        bw.view(), ys};
+                        bw_sub, ys};
                     g.s->dispatch_threadgroups_indirect(b == 0u ? p_dn128_i8 : p_dn128_i4,
                                                         ind_dn.gpu_addr + uint64_t(b) * 12u, 128u, 1u, 1u, bdn, 6u, &p,
                                                         sizeof(p), 0u);
@@ -1563,48 +1574,69 @@ void test_dq_moe_nax_p6k(Gpu& g) {
             }));
             const auto* yp = static_cast<const uint16_t*>(ys.host_ptr);
             const auto* ip = static_cast<const uint32_t*>(invv.host_ptr);
-            out_assign_order->resize(size_t(na) * D);
+            out_assign_order->assign(size_t(na) * D, 0u);
+            out_valid->assign(na, 0u);
             for (uint32_t s = 0; s < na; ++s) {
+                const int32_t id = ids[tok_off * K + s];
+                if (id < 0) {
+                    CHECK(ip[s] == 0xFFFFFFFFu);
+                    continue;
+                }
                 CHECK(ip[s] < na);
                 if (ip[s] < na) {
+                    (*out_valid)[s] = 1u;
                     std::memcpy(out_assign_order->data() + size_t(s) * D, yp + size_t(ip[s]) * D, size_t(D) * 2u);
                 }
             }
         };
 
         std::vector<uint16_t> y_off, y_on, y_sub;
+        std::vector<uint8_t> v_off, v_on, v_sub;
         std::memset(ws_off.host_ptr, 0xFF, ws_off.size);
         std::memset(ws_on.host_ptr, 0xFF, ws_on.size);
         std::memset(ws_sub.host_ptr, 0xFF, ws_sub.size);
-        run_pipe(ws_off, T, false, &y_off);
-        run_pipe(ws_on, T, true, &y_on);
-        run_pipe(ws_sub, 40u, true, &y_sub);
+        run_pipe(ws_off, 0u, T, false, &y_off, &v_off);
+        run_pipe(ws_on, 0u, T, true, &y_on, &v_on);
+        const uint32_t sub_off = (T == 160u) ? 40u : 0u;
+        run_pipe(ws_sub, sub_off, 40u, true, &y_sub, &v_sub);
 
         double md = 0.0, mr = 0.0;
-        size_t nonfin = 0;
-        for (size_t i = 0; i < y_off.size(); ++i) {
-            const double a = bf2f(y_off[i]), b = bf2f(y_on[i]);
-            if (!std::isfinite(a) || !std::isfinite(b)) ++nonfin;
-            md = std::max(md, std::fabs(a - b));
-            mr = std::max(mr, std::fabs(a));
+        size_t nonfin = 0, on_off_bits = 0;
+        for (uint32_t s = 0; s < n; ++s) {
+            CHECK(v_off[s] == v_on[s]);
+            if (!v_on[s]) continue;
+            for (uint32_t c = 0; c < D; ++c) {
+                const size_t idx = size_t(s) * D + c;
+                if (y_off[idx] != y_on[idx]) ++on_off_bits;
+                const double a = bf2f(y_off[idx]), b = bf2f(y_on[idx]);
+                if (!std::isfinite(a) || !std::isfinite(b)) ++nonfin;
+                md = std::max(md, std::fabs(a - b));
+                mr = std::max(mr, std::fabs(a));
+            }
         }
         const double rel_par = md / std::max(mr, 1e-30);
-        std::printf("  [p6k] zcg_bm16 vs NO_P6K_OPT (D=%u I=%u T=%u): rel=%.3e nonfin=%zu (lim 3.0e-03)\n", D, I, T,
-                    rel_par, nonfin);
+        std::printf("  [p6k] zcg_bm16 vs NO_P6K_OPT (D=%u I=%u T=%u%s): diff=%zu/%zu rel=%.3e nonfin=%zu (lim 3.0e-03)\n",
+                    D, I, T, sh.inject_neg1 ? " -1ids" : "", on_off_bits, y_on.size(), rel_par, nonfin);
         CHECK(nonfin == 0u && mr > 1e-3 && rel_par <= 3e-3);
 
         size_t sub_bits = 0;
-        for (size_t i = 0; i < y_sub.size(); ++i) {
-            if (y_sub[i] != y_on[i]) ++sub_bits;
+        for (uint32_t s = 0; s < 40u * K; ++s) {
+            CHECK(v_sub[s] == v_on[sub_off * K + s]);
+            if (!v_sub[s]) continue;
+            for (uint32_t c = 0; c < D; ++c) {
+                if (y_sub[size_t(s) * D + c] != y_on[size_t(sub_off * K + s) * D + c]) ++sub_bits;
+            }
         }
-        std::printf("  [p6k] zcg_bm16 40-token sub-pass vs T=%u full pass: %zu differing BF16 outputs\n", T, sub_bits);
+        std::printf("  [p6k] zcg_bm16 [%u,%u) sub-pass vs T=%u full pass: %zu differing BF16 outputs\n", sub_off,
+                    sub_off + 40u, T, sub_bits);
         CHECK(sub_bits == 0u);
 
-        if (D == 256u) {
+        if (D != 2048u) {
             double max_err = 0.0, max_ref = 0.0;
             std::vector<double> ht_ref;
             std::vector<float> ye_ref;
             for (uint32_t s = 0; s < n; ++s) {
+                if (ids[s] < 0) continue;
                 const uint32_t t = s / K;
                 oracle_pair(es, uint32_t(ids[s]), &xt[size_t(t) * D], bf2f(wts[s]), seed_dn, &ht_ref, &ye_ref);
                 for (uint32_t c = 0; c < D; ++c) {

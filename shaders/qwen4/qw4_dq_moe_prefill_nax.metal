@@ -1227,7 +1227,8 @@ static inline void qw4_dq_nax_gu_gather_bm16_tile(device const Qw4DqExpertRef& r
         uint tid [[thread_index_in_threadgroup]]) {                                                                 \
         threadgroup ushort4 st_h4[QW4_DQ_NAX_GU_BM_16 * (QW4_DQ_NAX_GU_BN / 4u)];                                   \
         threadgroup uint4 st_x16[2u * QW4_DQ_NAX_GU_BM_16 * (QW4_DQ_NAX_GU_BN / 8u)];                               \
-        threadgroup float tg_s01[2u * QW4_DQ_NAX_GU_BN];                                                            \
+        threadgroup float4 tg_s01_4[2u * (QW4_DQ_NAX_GU_BN / 4u)];                                                  \
+        threadgroup float* tg_s01 = reinterpret_cast<threadgroup float*>(tg_s01_4);                                 \
         const uint4 t = tiles[tg.x];                                                                                \
         device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
         if (t.z == 0u || t.y >= p.n_assign || ref.bits_gu != BITS || ref.group_gu != 128u) {                       \

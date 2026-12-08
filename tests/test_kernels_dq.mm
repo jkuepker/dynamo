@@ -2918,27 +2918,29 @@ void test_bench_p6h() {
 // verifies parity across shapes, scale dtypes, KGs, M values, and epilogues.
 // =====================================================================================================================
 void test_p6k_opts() {
-    std::printf("\n-- p6k_opts: DQ_MODE_NO_P6K_OPT bit, ON vs NO_P6K_OPT parity & FP64 oracle --\n");
+    std::printf("\n-- p6k_opts: DQ_MODE_NO_P6K_OPT bit, ON == NO_P6K_OPT (0-bit, i8/i4/i2) & FP64 oracle --\n");
     const uint32_t bit_check = (1u << 8);
     const bool no_collide =
         (bit_check & (kDqModeOutF32 | kDqModeResidual | kDqScaleBf16 | kDqModeHcFuse | kDqModeNoP6hOpt)) == 0u;
     report(no_collide, "DQ_MODE_NO_P6K_OPT (1u << 8) does not collide with kDqMode* / kDqScaleBf16 / kDqModeNoP6hOpt");
 
-    MetalPipeline p_i8, p_i4;
-    if (!g_gpu->dev->get_pipeline("dyn_dq_gemm_nax_i8", &p_i8).ok() ||
-        !g_gpu->dev->get_pipeline("dyn_dq_gemm_nax_i4", &p_i4).ok()) {
-        report(false, "missing dyn_dq_gemm_nax_{i8,i4}");
-        return;
-    }
-
     struct Shape {
         uint32_t k, n, G;
     };
-    const Shape shapes[] = {{2048, 200, 128}, {4096, 520, 128}, {6144, 136, 128}, {2048, 2048, 128},
-                            {2048, 200, 64},  {4096, 136, 64}};
+    // Covers KG <= 32 (odd & even: 5, 16, 32) and KG > 32 (odd & even: 35, 48, 64), G in {64, 128}, ragged N.
+    const Shape shapes[] = {{640, 200, 128},  {2048, 200, 128}, {4096, 520, 128}, {4480, 136, 128},
+                            {6144, 136, 128}, {2048, 2048, 128}, {2048, 200, 64},  {4096, 136, 64}};
     uint64_t seed = 0x6B00;
-    for (uint32_t bits : {8u, 4u}) {
-        MetalPipeline& mp = (bits == 8u) ? p_i8 : p_i4;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        if (bits == 2u && !DK().has_kernel(DqKernel::NaxI2)) {
+            note("dyn_dq_gemm_nax_i2 unavailable (metal4.1 TU absent) — skipped");
+            continue;
+        }
+        MetalPipeline mp;
+        if (!g_gpu->dev->get_pipeline(dq_kernel_name(dq_nax_kernel(bits)), &mp).ok()) {
+            report(false, "missing %s", dq_kernel_name(dq_nax_kernel(bits)));
+            continue;
+        }
         for (const Shape& sh : shapes) {
             const uint32_t K = sh.k, N = sh.n, G = sh.G, KG = K / G, Mmax = 150;
             ++seed;
@@ -2960,7 +2962,8 @@ void test_p6k_opts() {
             Buf dx = upload_vec(xb), dxp = upload_vec(xbp);
             const uint32_t tg_bytes = dq_nax_tg_bytes(false, kDqNaxBM, KG, true);
 
-            double worst_rel = 0.0, worst_diff_rel = 0.0;
+            double worst_rel = 0.0;
+            size_t diff_bits = 0;
             bool ran = true, bounds_ok = true;
             for (uint32_t M : {1u, 17u, 65u, 150u}) {
                 // 0: BF16 y | 1: FP32 y | 2: residual | 3: strided y | 4: hc_fuse | 5: strided x
@@ -3007,49 +3010,41 @@ void test_p6k_opts() {
                             report(false, "p6k_opts: %s", st.message.c_str());
                         }
                     }
-                    if (epi == 0 || epi == 1) {
+                    if (epi == 1) {
                         const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
-                        if (epi == 1) {
-                            const Err ef = compare(refM, gather_rows(y_on.as<float>(), M, N, ns));
-                            worst_rel = std::max(worst_rel, ef.rel_l2 * 20.0);
-                            double md = 0.0, mr = 0.0;
-                            for (size_t i = 0; i < size_t(M) * N; ++i) {
-                                md = std::max<double>(md, std::fabs(y_on.as<float>()[i] - y_off.as<float>()[i]));
-                                mr = std::max<double>(mr, std::fabs(y_off.as<float>()[i]));
-                            }
-                            worst_diff_rel = std::max(worst_diff_rel, md / std::max(mr, 1e-30));
-                        } else {
+                        const Err ef = compare(refM, gather_rows(y_on.as<float>(), M, N, ns));
+                        worst_rel = std::max(worst_rel, ef.rel_l2 * 20.0);
+                        for (size_t i = 0; i < size_t(M) * N; ++i) {
+                            if (y_on.as<uint32_t>()[i] != y_off.as<uint32_t>()[i]) ++diff_bits;
+                        }
+                    } else if (epi == 4) {
+                        for (size_t i = 0; i < size_t(M) * HC * N; ++i) {
+                            if (hc_on.as<uint16_t>()[i] != hc_off.as<uint16_t>()[i]) ++diff_bits;
+                        }
+                    } else {
+                        const uint32_t ystr = (epi == 3) ? (N + 16) : N;
+                        if (epi == 0) {
+                            const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
                             const Err eb = compare(refM, gather_rows_bf(y_on.as<uint16_t>(), M, N, ns));
                             worst_rel = std::max(worst_rel, eb.rel_l2);
                             for (size_t i = size_t(M) * N; i < size_t(Mmax) * N; ++i)
                                 bounds_ok &= y_on.as<uint16_t>()[i] == 0x3F80;
                         }
-                    } else if (epi == 2 || epi == 3 || epi == 5) {
-                        const uint32_t ystr = (epi == 3) ? (N + 16) : N;
-                        double md = 0.0, mr = 0.0;
                         for (uint32_t m = 0; m < M; ++m) {
                             for (uint32_t n = 0; n < N; ++n) {
-                                const float a = bf2f(y_on.as<uint16_t>()[size_t(m) * ystr + n]);
-                                const float b = bf2f(y_off.as<uint16_t>()[size_t(m) * ystr + n]);
-                                md = std::max<double>(md, std::fabs(a - b));
-                                mr = std::max<double>(mr, std::fabs(b));
+                                if (y_on.as<uint16_t>()[size_t(m) * ystr + n] !=
+                                    y_off.as<uint16_t>()[size_t(m) * ystr + n]) {
+                                    ++diff_bits;
+                                }
                             }
                         }
-                        worst_diff_rel = std::max(worst_diff_rel, md / std::max(mr, 1e-30));
-                    } else if (epi == 4) {
-                        double md = 0.0, mr = 0.0;
-                        for (size_t i = 0; i < size_t(M) * HC * N; ++i) {
-                            const float a = bf2f(hc_on.as<uint16_t>()[i]), b = bf2f(hc_off.as<uint16_t>()[i]);
-                            md = std::max<double>(md, std::fabs(a - b));
-                            mr = std::max<double>(mr, std::fabs(b));
-                        }
-                        worst_diff_rel = std::max(worst_diff_rel, md / std::max(mr, 1e-30));
                     }
                 }
             }
-            report(ran && bounds_ok && worst_rel <= 2e-3 && worst_diff_rel <= 1e-2,
-                   "%s G=%-3u [%4u->%4u] KG=%2u P6K ON vs NO_P6K_OPT & FP64 oracle: rel_l2 %.1e, on-vs-off %.1e, bounds %s%s",
-                   bits_name(bits), G, K, N, KG, worst_rel, worst_diff_rel, bounds_ok ? "ok" : "VIOLATED",
+            report(ran && bounds_ok && worst_rel <= 2e-3 && diff_bits == 0u,
+                   "%s G=%-3u [%4u->%4u] KG=%2u P6K ON == NO_P6K_OPT (0-bit, diff=%zu) & FP64 oracle rel_l2 %.1e, "
+                   "bounds %s%s",
+                   bits_name(bits), G, K, N, KG, diff_bits, worst_rel, bounds_ok ? "ok" : "VIOLATED",
                    w.bf ? " (bf16)" : "");
         }
     }
