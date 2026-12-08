@@ -129,6 +129,8 @@ struct Fwd {
     // P6i: Batch mode only. DynamoQ dense projections of >= dq_nax_bm16_min_rows rows (<= kMaxDecodeBatch) take the
     // BM=16 NAX tile (tolerance-equal, NOT rows-exact). Router / head / shared expert / routed experts stay STRICT.
     bool             batch_nax = false;
+    // P6j: Batch mode (B >= 12) for FP8/BF16 dense projections on 16x64 BF16 NAX (!strict_rows_exact).
+    bool             fp8_batch_nax = false;
     bool             collect = false;  // debug dumps (trunk Prompt only)
     bool             mtp = false;      // the MTP layer (QSA grouped by cache index, RoPE at c + 1)
     uint32_t         rows = 0;
@@ -460,6 +462,8 @@ struct Qwen4Engine::Impl {
     //   no_p6i_df_fuse   : DYNAMO_NO_P6I_DF_FUSE=1   -> DFlash2 next-draft frame is never fused into the commit frame
     bool no_p6i_batch_nax = false, no_p6i_ple_batch = false, no_p6i_df_fuse = false;
     bool no_p6i_gdn_conv_fuse = false, no_p6i_df_top16 = false, p6i_q2_draft = false;
+    bool no_p6j_batch_lm_nax = false, p6j_fp8_batch_nax = false;
+    bool p6j_sh_batch_nax = false, no_p6j_hc_mix_wht = false;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
     bool p6g_dq_ready = false;     // Phase G DynamoQ MoE pipelines resolved
@@ -1423,7 +1427,10 @@ struct Qwen4Engine::Impl {
     // the 64 grid); the HC injection projection [W -> hc] stays on the IEEE GEMV. Otherwise the rows-exact path.
     // `tap` (P6 fused AttnNext epilogue): x_in rows are also stored to tap [rows, tap_stride].
     Status hc_read(const HcWeights& hw, uint64_t row0, uint32_t rows, bool inj, const BufferView& x_in,
-                   bool use_nax = false, const BufferView* tap = nullptr, uint32_t tap_stride = 0) {
+                   bool use_nax = false, const BufferView* tap = nullptr, uint32_t tap_stride = 0,
+                   NaxDenseTile dense_tile = NaxDenseTile::T64x64, const DqLin* rot_for = nullptr,
+                   bool* rot_seeded = nullptr) {
+        if (rot_seeded != nullptr) *rot_seeded = false;
         const uint32_t rank = mc.hc_lowrank;
         if (use_nax && (W % 8u) == 0 && (rank % 8u) == 0) {
             const BufferView xv = sc.X.view(row0 * W * 2);
@@ -1436,7 +1443,7 @@ struct Qwen4Engine::Impl {
                 barrier();
                 NaxDenseGemmArgs g{};
                 g.x = sc.normed.view(); g.w = hw.down; g.y = sc.hd.view(); g.m = rows; g.n = rank; g.k = W;
-                g.tile = NaxDenseTile::T64x64;
+                g.tile = dense_tile;
                 Q4_TRY(nax.dense_gemm(*stream, g));
                 if (inj) Q4_TRY(gemv(sc.normed.view(), hw.inject, sc.inj_raw.view(), rows, HC, W));
                 barrier();
@@ -1447,9 +1454,29 @@ struct Qwen4Engine::Impl {
                 barrier();
                 NaxDenseGemmArgs u{};
                 u.x = sc.ha.view(); u.w = hw.up; u.y = sc.hu.view(); u.m = rows; u.n = W; u.k = rank;
-                u.tile = NaxDenseTile::T64x64;
+                u.tile = dense_tile;
                 Q4_TRY(nax.dense_gemm(*stream, u));
                 barrier();
+                const bool can_wht = row0 == 0 && rot_for != nullptr && rot_for->valid() && rot_for->rot == 128u &&
+                                     rot_for->w.k == D && D <= dq_kmax && rows <= RX && !no_p6j_hc_mix_wht &&
+                                     !no_dq_shared_rot && !dq.opts().a8_prefill && (D % 128u) == 0 &&
+                                     (tap == nullptr || (tap_stride >= D && (tap_stride % 4u) == 0));
+                if (can_wht) {
+                    fq_reset();
+                    HcMixWhtArgs wa{};
+                    wa.normed = sc.normed.view(); wa.u = sc.hu.view(); wa.sign_bits = rot_for->signs().bits;
+                    wa.x_in = x_in; wa.xt = dq_xt_view(0u, 1u, rows, D);
+                    wa.rows = rows; wa.d_model = D; wa.hc_count = HC;
+                    wa.sign_mode = rot_for->sign_mode; wa.seed = rot_for->sign_seed; wa.out_bf16 = true;
+                    if (tap != nullptr) {
+                        wa.tap = *tap;
+                        wa.tap_stride = tap_stride;
+                    }
+                    Q4_TRY(k.hc_mix_wht128(*stream, wa));
+                    dq_seed_rot_cache(0u, x_in, *rot_for, rows, 1u);
+                    if (rot_seeded != nullptr) *rot_seeded = true;
+                    return Status::Ok();
+                }
                 HcMixArgs mx{};
                 mx.normed = sc.normed.view(); mx.u = sc.hu.view(); mx.x_in = x_in; mx.rows = rows; mx.d_model = D;
                 mx.hc_count = HC;
@@ -1483,13 +1510,15 @@ struct Qwen4Engine::Impl {
         return k.bf16_gemv(*stream, g);
     }
 
-    // Dense projection: NAX GEMM (prompt passes >= 16 rows; tile pinned to 64x64 so a row's result never depends on
-    // the pass size) or the IEEE rows-exact GEMV. HcWrite epilogue == gemv hc_fuse.
+    // Dense projection: NAX GEMM (prompt passes >= 16 rows on 64x64, or Phase J FP8 decode_batch >= 12 rows on
+    // 16x64 for n >= 128) or the IEEE rows-exact GEMV. HcWrite epilogue == gemv hc_fuse.
     Status proj(const Fwd& f, const BufferView& x, const BufferView& wt, const BufferView& y, uint32_t rows, uint32_t n,
                 uint32_t kk, bool hc_fuse = false) {
-        if (f.nax && (kk % 8u) == 0 && a16(x) && a16(wt) && a16(y)) {
+        const bool use_fp8_batch = f.fp8_batch_nax && n >= 128u;
+        if ((f.nax || use_fp8_batch) && (kk % 8u) == 0 && a16(x) && a16(wt) && a16(y)) {
             NaxDenseGemmArgs g{};
-            g.x = x; g.w = wt; g.y = y; g.m = rows; g.n = n; g.k = kk; g.tile = NaxDenseTile::T64x64;
+            g.x = x; g.w = wt; g.y = y; g.m = rows; g.n = n; g.k = kk;
+            g.tile = use_fp8_batch ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
             if (hc_fuse) {
                 g.mode = NaxDenseMode::HcWrite; g.hc_x = sc.X.view(); g.hc_inj = sc.inj.view(); g.hc_count = HC;
             }
@@ -1790,6 +1819,29 @@ struct Qwen4Engine::Impl {
     }
 
     // F32 lm_head logits of `rows` rows of x (BF16 [rows, D]) -> out [rows, V] (rows-exact on both tiers).
+    bool can_dq_nax_lm_head_argmax(uint32_t rows) noexcept {
+        return !no_p6j_batch_lm_nax && !dq.opts().strict_rows_exact && dq.opts().nax && dq.opts().p6f_dq_nax_bm16 &&
+               rows >= 6u && rows <= kMaxDecodeBatch && w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u &&
+               dq.has_kernel(DqKernel::NaxBm16ArgmaxI8) &&
+               sc.logits.size >= dq_nax_bm16_argmax_scratch_bytes(rows, V);
+    }
+    Status head_nax_argmax_greedy(const BufferView& x, uint32_t rows) {
+        fq_reset();
+        BufferView xt;
+        Q4_TRY(dq_rotate(x, w->dq_lm_head, rows, 1u, &xt));
+        DqGemmNaxArgmaxArgs a{};
+        a.w = w->dq_lm_head.w;
+        a.x = xt;
+        a.scratch = sc.logits.view();
+        a.out_id = sc.am_ids.view();
+        a.out_val = sc.am_vals.view();
+        a.rows = rows;
+        a.x_stride = D;
+        a.amode = DqAMode::Bf16;
+        const Status s = dq.gemm_nax_bm16_argmax(*stream, a);
+        fq_reset();
+        return s;
+    }
     bool can_dq_lm_head_argmax(uint32_t rows) const noexcept {
         return !no_p6h_decode_fuse && k.opts().p6h_decode_fuse && rows >= 1u && rows <= 4u &&
                w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u && dq_gemv_split_k(V, D, 8u) == 1u &&
@@ -1994,16 +2046,16 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    Status encode_moe_dq(const Fwd& f, const LayerWeights& L, uint32_t l) {
+    Status encode_moe_dq(const Fwd& f, const LayerWeights& L, uint32_t l, bool keep_xin_rot = false) {
         const MoeWeights& Mw = L.moe;
         const DqMoeWeights& X = Mw.dq_experts;
         const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Is = mc.shared_inter, Iff = mc.moe_inter;
-        // P6i: the shared expert stays STRICT in decode_batch (its fused gate/up + SwiGLU-WHT producers seed tier-0
-        // rotations); only the dense attention / GDN projections take the batch BM=16 NAX tile. Every sh_* `lin`
-        // below takes `fs`, so no consumer can ask for a tier its producer did not write.
+        // P6j opt-in (DYNAMO_P6J_SH_BATCH_NAX=1): BM=16 NAX shared expert for B >= 8; default OFF after live 35B ABBA
+        // (-2.72% at c=8, -0.62% at c=16) lost to P6i p6g_sh_gu fused qw4_dq_sh_gu_nowht + qw4_dq_sh_wht128.
         Fwd fs = f;
-        fs.batch_nax = false;
-        fq_reset();
+        fs.batch_nax = f.batch_nax && p6j_sh_batch_nax && rows >= 8u && Mw.dq_sh_gate.valid() &&
+                       Mw.dq_sh_up.valid() && Mw.dq_sh_down.valid();
+        if (!keep_xin_rot) fq_reset();
         Q4_TRY(gemv(sc.x_in.view(), Mw.router, sc.m_logits.view(), rows, E, D));
         Q4_TRY(gemv(sc.x_in.view(), Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
         const bool overlap_moe = !no_p6e_schedule && !no_dq_shared_rot && !dq.opts().a8_prefill &&
@@ -2013,7 +2065,7 @@ struct Qwen4Engine::Impl {
                                    Mw.dq_sh_down.valid() && Mw.dq_sh_down.rot == 128u && (Is % 128u) == 0 &&
                                    Mw.dq_sh_down.w.k == Is && Mw.dq_sh_down.sign_mode != 1u &&
                                    rows <= RX && Is <= dq_kmax && (use_nax_moe || !f.nax);
-        const bool p6g_sh_gu = p6g_dq_ready && !f.nax && !use_nax_moe && overlap_moe && fuse_shdn_wht &&
+        const bool p6g_sh_gu = p6g_dq_ready && !f.nax && !fs.batch_nax && !use_nax_moe && overlap_moe && fuse_shdn_wht &&
                                Mw.dq_sh_up.valid() && Mw.dq_sh_up.rot == 128u &&
                                Mw.dq_sh_gate.w.k == D && Mw.dq_sh_up.w.k == D &&
                                Mw.dq_sh_gate.w.n == Is && Mw.dq_sh_up.w.n == Is &&
@@ -2078,11 +2130,14 @@ struct Qwen4Engine::Impl {
                 sh_wht_pending = false;
             }
         } else {
-            if (overlap_moe) {
+            // When keep_xin_rot is true (e.g. P6J_HC_MIX_WHT pre-seeded slot 0), dq_rotate would hit cache without
+            // emitting a barrier between gemv(router -> m_logits) and moe_route; fall through so router/sh_gate_scalar
+            // overlap directly with sh_gate + sh_up before the single barrier() at line 2146.
+            if (overlap_moe && !keep_xin_rot) {
                 // Overlap router + sh_gate_scalar with x_in's WHT-128 rotation, then run moe_route in parallel with
                 // sh_gate + sh_up (same x_in rotation slot).
                 BufferView xt_rot;
-                const uint32_t tier = (f.nax && dq_nax_ok(Mw.dq_sh_gate)) ? 1u : 0u;
+                const uint32_t tier = dq_use_nax(!f.nax, fs.batch_nax, Mw.dq_sh_gate, rows) ? 1u : 0u;
                 Q4_TRY(dq_rotate(sc.x_in.view(), Mw.dq_sh_gate, rows, tier, &xt_rot));
                 MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
                 Q4_TRY(k.moe_route(*stream, ra));
@@ -2096,9 +2151,9 @@ struct Qwen4Engine::Impl {
                 MoeRouteArgs ra{sc.m_logits.view(), sc.m_ids.view(), sc.m_w.view(), sc.m_probs.view(), rows, E, K, E};
                 Q4_TRY(k.moe_route(*stream, ra));
             }
-            if (fuse_shdn_wht) {
-                const bool shdn_nax = use_nax_moe && rows >= kDqNaxMinRows && dq_nax_ok(Mw.dq_sh_down);
-                const uint32_t tier = shdn_nax ? 1u : 0u;
+            const bool shdn_nax = dq_use_nax(!f.nax, fs.batch_nax, Mw.dq_sh_down, rows);
+            if (fuse_shdn_wht && !shdn_nax) {
+                const uint32_t tier = 0u;
                 SwigluWhtArgs sw{};
                 sw.g = sc.m_shg.view(); sw.u = sc.m_shu.view();
                 sw.out = dq_xt_view(1u, tier, rows, Is);
@@ -2126,12 +2181,13 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(encode_moe_dq_nax(f, L));
             }
         } else {
+            const bool shdn_nax_dc = dq_use_nax(!f.nax, fs.batch_nax, Mw.dq_sh_down, rows);
             BufferView xt;
             Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 0, &xt));  // σ_gu (act group moe_in), FP32
-            const bool fuse_shdn_mixed_i4_sh8 = p6g_dq_ready && fused_dn && fuse_shdn_wht && dn_bits == 4u &&
+            const bool fuse_shdn_mixed_i4_sh8 = p6g_dq_ready && !shdn_nax_dc && fused_dn && fuse_shdn_wht && dn_bits == 4u &&
                                                 Mw.dq_sh_down.valid() && Mw.dq_sh_down.w.bits == 8u &&
                                                 Iff >= 256u && Is >= 128u;
-            const bool fuse_shdn_in_dc = (fused_dn && fuse_shdn_wht && Mw.dq_sh_down.valid() &&
+            const bool fuse_shdn_in_dc = (!shdn_nax_dc && fused_dn && fuse_shdn_wht && Mw.dq_sh_down.valid() &&
                                           Mw.dq_sh_down.w.bits == dn_bits &&
                                           (dn_bits == 8u ? (Iff >= 128u && Is >= 128u) : (Iff >= 256u && Is >= 256u))) ||
                                          fuse_shdn_mixed_i4_sh8;
@@ -2326,10 +2382,10 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    Status encode_gdn(const Fwd& f, const LayerWeights& L) {
+    Status encode_gdn(const Fwd& f, const LayerWeights& L, bool keep_xin_rot = false) {
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), rows = f.rows;
         const GdnWeights& G = L.gdn;
-        fq_reset();
+        if (!keep_xin_rot) fq_reset();
         if (!no_p6e_schedule && G.dq_qkv.valid()) {
             Q4_TRY(lin(f, sc.x_in.view(), G.fq_b, G.b, sc.gb.view(), rows, Hv, D));
             Q4_TRY(lin(f, sc.x_in.view(), G.fq_a, G.a, sc.ga.view(), rows, Hv, D));
@@ -2531,12 +2587,12 @@ struct Qwen4Engine::Impl {
         return lin(f, sc.gnorm.view(), G.fq_out, G.dq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true);
     }
 
-    Status encode_attn(const Fwd& f, const LayerWeights& L) {
+    Status encode_attn(const Fwd& f, const LayerWeights& L, bool keep_xin_rot = false) {
         const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
         const uint32_t rows = f.rows, fl = L.sub, bg = mc.budget_groups();
         const AttnWeights& A = L.attn;
         const uint32_t qk_w = (ih + 1u) * 128u;
-        fq_reset();
+        if (!keep_xin_rot) fq_reset();
         if (!no_p6e_schedule && A.dq_q.valid()) {
             Q4_TRY(lin(f, sc.x_in.view(), A.fq_k, A.k, sc.k.view(), rows, Hk * hd, D));
             Q4_TRY(lin(f, sc.x_in.view(), A.fq_v, A.v, sc.v.view(), rows, Hk * hd, D));
@@ -2883,10 +2939,10 @@ struct Qwen4Engine::Impl {
         return lin(f, sc.attn_out.view(), A.fq_o, A.dq_o, A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true);
     }
 
-    Status encode_moe(const Fwd& f, const LayerWeights& L, uint32_t l) {
+    Status encode_moe(const Fwd& f, const LayerWeights& L, uint32_t l, bool keep_xin_rot = false) {
         const MoeWeights& Mw = L.moe;
         if (Mw.fq_experts.present) return encode_moe_fitq(f, L, l);
-        if (Mw.dq_experts.present) return encode_moe_dq(f, L, l);
+        if (Mw.dq_experts.present) return encode_moe_dq(f, L, l, keep_xin_rot);
         if (f.nax) {
             // NAX grouped-expert MoE over the whole pass. Router logits stay on the IEEE GEMV (routing parity with
             // the rows-exact path); shared expert projections use the NAX GEMM.
@@ -2941,16 +2997,26 @@ struct Qwen4Engine::Impl {
                                 a16(ew.w_gate) && a16(ew.w_up) && (D % 128u) == 0 && (Iff % 128u) == 0;
             const bool p6g_2d = p6g_fp8_ready && rf && k.opts().m4_moe_2d && n >= 4u &&
                                 sc.m_ye.size >= uint64_t(n) * K * D * 2u && (Iff % 128u) == 0 && (D % 16u) == 0;
-            if (p6g_gu || p6g_2d) {
-                Bf16GemvArgs g{};
-                g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = n; g.n = E; g.k = D;
-                Q4_TRY(k.bf16_gemv(*stream, g));
-                g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
-                Q4_TRY(k.bf16_gemv(*stream, g));
-                g.w = a.w_sh_up; g.y = a.sh_u;
-                Q4_TRY(k.bf16_gemv(*stream, g));
-                g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1;
-                Q4_TRY(k.bf16_gemv(*stream, g));
+            if (p6g_2d) {
+                if (f.fp8_batch_nax) {
+                    Bf16GemvArgs g{};
+                    g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = n; g.n = E; g.k = D;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                    Q4_TRY(proj(f, a.x, a.w_sh_gate, a.sh_g, n, Is, D));
+                    Q4_TRY(proj(f, a.x, a.w_sh_up, a.sh_u, n, Is, D));
+                    g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                } else {
+                    Bf16GemvArgs g{};
+                    g.x = a.x; g.w = a.w_router; g.y = a.logits; g.rows = n; g.n = E; g.k = D;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                    g.w = a.w_sh_gate; g.y = a.sh_g; g.n = Is;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                    g.w = a.w_sh_up; g.y = a.sh_u;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                    g.w = a.w_sh_gate_scalar; g.y = a.sh_gate; g.n = 1;
+                    Q4_TRY(k.bf16_gemv(*stream, g));
+                }
                 barrier();
 
                 MoeRouteArgs ra{a.logits, a.ids, a.weights, a.probs, n, E, K, E};
@@ -2961,9 +3027,13 @@ struct Qwen4Engine::Impl {
 
                 MoeUnionArgs ua{a.ids, a.union_ids, a.union_count, n, K, E};
                 Q4_TRY(k.moe_union(*stream, ua));
-                Bf16GemvArgs gd{};
-                gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = n; gd.n = D; gd.k = Is;
-                Q4_TRY(k.bf16_gemv(*stream, gd));
+                if (f.fp8_batch_nax) {
+                    Q4_TRY(proj(f, a.sh_h, a.w_sh_down, a.sh_out, n, D, Is));
+                } else {
+                    Bf16GemvArgs gd{};
+                    gd.x = a.sh_h; gd.w = a.w_sh_down; gd.y = a.sh_out; gd.rows = n; gd.n = D; gd.k = Is;
+                    Q4_TRY(k.bf16_gemv(*stream, gd));
+                }
                 barrier();
 
                 if (p6g_gu) {
@@ -3016,18 +3086,25 @@ struct Qwen4Engine::Impl {
     }
 
     Status encode_layer(const Fwd& f, const LayerWeights& L, uint32_t l) {
-        const bool hn = f.nax && !no_m4_nax_all; // M4: NAX HcRead low-rank projections (prompt passes >= 16 rows)
+        const bool hn = (f.nax || f.fp8_batch_nax) && !no_m4_nax_all; // M4/P6j: NAX HcRead low-rank projections
+        const NaxDenseTile dt = f.fp8_batch_nax ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
+        const DqLin* rot_attn = nullptr;
+        if (f.nax && dynamoq && hn) {
+            const DqLin& cand = L.full ? L.attn.dq_q : L.gdn.dq_qkv;
+            if (cand.valid() && dq_nax_ok(cand)) rot_attn = &cand;
+        }
+        bool rot_seeded = false;
         // P6 / Phase D AttnNext tap: HcRead x_in feeding layer id + 1's mixer -> tap slot `ti`.
         const int32_t ti = (f.taps && l < df_tap_of_layer.size()) ? df_tap_of_layer[l] : -1;
         if (ti < 0) {
-            Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn));
+            Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn, nullptr, 0, dt, rot_attn, &rot_seeded));
         } else {
             const BufferView tv = sc.taps.view(uint64_t(ti) * D * 2u);
             const uint32_t ts = effective_tap_stride();
             if (p6_tap_fuse) {
-                Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn, &tv, ts));
+                Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn, &tv, ts, dt, rot_attn, &rot_seeded));
             } else {
-                Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn));
+                Q4_TRY(hc_read(L.attn_hc, 0, f.rows, true, sc.x_in.view(), hn, nullptr, 0, dt, rot_attn, &rot_seeded));
                 barrier();
                 if (df != nullptr) {
                     Q4_TRY(df->encode_tap_store(*stream, sc.x_in.view(), D, tv, ts, f.rows, D));
@@ -3037,11 +3114,21 @@ struct Qwen4Engine::Impl {
             }
         }
         barrier();
-        Q4_TRY(L.full ? encode_attn(f, L) : encode_gdn(f, L));
+        Q4_TRY(L.full ? encode_attn(f, L, rot_seeded) : encode_gdn(f, L, rot_seeded));
         barrier();
-        Q4_TRY(hc_read(L.mlp_hc, 0, f.rows, true, sc.x_in.view(), hn));
+        const DqLin* rot_mlp = nullptr;
+        if (f.nax && dynamoq && hn && L.moe.dq_experts.present) {
+            if (L.moe.dq_sh_gate.valid() && dq_nax_ok(L.moe.dq_sh_gate)) {
+                rot_mlp = &L.moe.dq_sh_gate;
+            } else if (!L.moe.dq_experts.gate.empty() && L.moe.dq_experts.gate[0].valid() &&
+                       dq_nax_ok(L.moe.dq_experts.gate[0])) {
+                rot_mlp = &L.moe.dq_experts.gate[0];
+            }
+        }
+        bool mlp_rot_seeded = false;
+        Q4_TRY(hc_read(L.mlp_hc, 0, f.rows, true, sc.x_in.view(), hn, nullptr, 0, dt, rot_mlp, &mlp_rot_seeded));
         barrier();
-        return encode_moe(f, L, l);
+        return encode_moe(f, L, l, mlp_rot_seeded);
     }
 
     // embed -> [PLE] -> every trunk layer, streams left in sc.X.
@@ -3699,12 +3786,16 @@ struct Qwen4Engine::Impl {
         // under strict_rows_exact, DYNAMO_NO_P6I_BATCH_NAX, DYNAMO_NO_P6C_DQ_SHARED_ROT / DYNAMO_P6_A8_PREFILL.
         f.batch_nax = dynamoq && !no_nax && !no_p6i_batch_nax && !dq.opts().strict_rows_exact && dq.opts().nax &&
                       dq.opts().p6f_dq_nax_bm16 && !no_dq_shared_rot && !dq.opts().a8_prefill && B >= 6u;
+        // P6j opt-in (DYNAMO_P6J_FP8_BATCH_NAX=1): default OFF after live 35B FP8 c=16 ABBA lost -4.22% to BF16 GEMV.
+        f.fp8_batch_nax = !dynamoq && !w->fitq && !no_nax && p6j_fp8_batch_nax && !dq.opts().strict_rows_exact &&
+                          nax_ready && B >= 12u;
         Q4_TRY(encode_trunk(f, E));
         if (f.taps) {
             for (uint32_t b = 0; b < B; ++b) Q4_TRY(p6_ingest(bs[b].st, b, 1, bs[b].pos));
             barrier();
         }
-        Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view()));
+        Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view(), f.fp8_batch_nax && !no_m4_nax_all, nullptr, 0,
+                       f.fp8_batch_nax ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
         barrier();
         if (use_screen) {
             Q4_TRY(single_screen(sc.h.view(), sc.logits.view(), sc.am_ids.view(), sc.am_vals.view()));
@@ -3712,8 +3803,17 @@ struct Qwen4Engine::Impl {
             Q4_TRY(batch_screen(B));
         } else if (all_greedy && logits_out == nullptr && can_dq_lm_head_argmax(B)) {
             Q4_TRY(head_argmax_greedy(sc.h.view(), B));
+        } else if (all_greedy && logits_out == nullptr && f.batch_nax && can_dq_nax_lm_head_argmax(B)) {
+            Q4_TRY(head_nax_argmax_greedy(sc.h.view(), B));
         } else {
-            Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), B));
+            if (f.batch_nax && !no_p6j_batch_lm_nax && w->dq_lm_head.valid()) {
+                fq_reset();
+                Q4_TRY(dq_linear(true, sc.h.view(), w->dq_lm_head, sc.logits.view(), B, false, /*out_f32=*/true,
+                                 /*batch_nax=*/true));
+                fq_reset();
+            } else {
+                Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), B));
+            }
             barrier();
             if (any_greedy) {
                 ArgmaxArgs am{};
@@ -5677,6 +5777,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6i_gdn_conv_fuse = env_flag("DYNAMO_NO_P6I_GDN_CONV_FUSE");
     I.no_p6i_df_top16 = env_flag("DYNAMO_NO_P6I_DF_TOP16");
     I.p6i_q2_draft = env_flag("DYNAMO_P6I_Q2_DRAFT");
+    I.no_p6j_batch_lm_nax = env_flag("DYNAMO_NO_P6J_BATCH_LM_NAX");
+    I.p6j_fp8_batch_nax = env_flag("DYNAMO_P6J_FP8_BATCH_NAX");
+    I.p6j_sh_batch_nax = env_flag("DYNAMO_P6J_SH_BATCH_NAX");
+    I.no_p6j_hc_mix_wht = env_flag("DYNAMO_NO_P6J_HC_MIX_WHT");
     I.no_p6d_tree16 = env_flag(kEnvNoTree16);
     I.no_p6d_tree_branch = env_flag(kEnvNoTreeBranch);
     if (const char* ev = std::getenv("DYNAMO_P6D_BRANCH_THRESH"); ev != nullptr && ev[0] != '\0') {

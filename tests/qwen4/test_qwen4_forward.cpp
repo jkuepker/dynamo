@@ -4674,6 +4674,81 @@ void test_p6i_wiring_flags(const fs::path& fx) {
     std::printf("  [P6i wiring flags] GDN_CONV_FUSE / DF_TOP16 (k=7) / Q2_DRAFT: 0-bit PASS\n");
 }
 
+void test_p6j_wiring_flags(const fs::path& fx) {
+    std::printf("[TEST] P6j wiring flags: DYNAMO_P6J_FP8_BATCH_NAX / DYNAMO_NO_P6J_DF_SPLITKV\n");
+    // 1. FP8 dense 16x64 batch NAX opt-in (DYNAMO_P6J_FP8_BATCH_NAX=1, B = 12, 16) vs default & strict_rows_exact=true
+    auto fp8_cfg = [&](bool strict) {
+        EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+        c.max_num_seqs = 16;
+        c.strict_rows_exact = strict;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> f_st, f_nax, f_roll;
+    CHECK_OK(open_any_engine(fp8_cfg(true), &f_st));
+    CHECK_OK(open_any_engine(fp8_cfg(false), &f_roll));
+    {
+        ScopedEnv se("DYNAMO_P6J_FP8_BATCH_NAX", "1");
+        CHECK_OK(open_any_engine(fp8_cfg(false), &f_nax));
+    }
+    if (f_st && f_nax && f_roll) {
+        std::vector<std::vector<int32_t>> bprompts;
+        for (uint32_t b = 0; b < 16u; ++b) bprompts.push_back(make_ids(16u + (b % 4u), 701u + b, 273, {}));
+        for (uint32_t B : {12u, 16u}) {
+            std::vector<std::vector<int32_t>> sub(bprompts.begin(), bprompts.begin() + B);
+            std::vector<DebugForwardResult> st, nax, rol, rep;
+            CHECK_OK(f_st->debug_decode_batch(sub, 4, &st, false));
+            CHECK_OK(f_nax->debug_decode_batch(sub, 4, &nax, false));
+            CHECK_OK(f_roll->debug_decode_batch(sub, 4, &rol, false));
+            CHECK_OK(f_nax->debug_decode_batch(sub, 4, &rep, false));
+            bool ok = st.size() == B && nax.size() == B && rol.size() == B && rep.size() == B;
+            for (uint32_t b = 0; ok && b < B; ++b) {
+                ok = ok && rol[b].gen_tokens == st[b].gen_tokens &&
+                     bit_diff(rol[b].gen_logits, st[b].gen_logits) == 0 &&
+                     nax[b].gen_tokens == rep[b].gen_tokens &&
+                     bit_diff(nax[b].gen_logits, rep[b].gen_logits) == 0 &&
+                     nax[b].gen_tokens == st[b].gen_tokens;
+            }
+            CHECK(ok);
+        }
+    }
+
+    // 2. DFlash2 Split-KV (prompt >= 280 -> kv_span >= 256): default vs DYNAMO_NO_P6J_DF_SPLITKV=1 vs off (0-bit)
+    P6DfFixture F;
+    CHECK(make_p6_df_fixture(fx, &F));
+    if (!F.sha.empty()) {
+        auto df_cfg = [&](SpecMode sm, bool drafter) {
+            EngineConfig c = make_cfg(F.fitq, 512, false);
+            c.max_model_len = 512;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 7;
+            if (drafter) c.draft_model_path = F.drafter.string();
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> d_off, d_on, d_roll;
+        CHECK_OK(open_any_engine(df_cfg(SpecMode::Off, false), &d_off));
+        CHECK_OK(open_any_engine(df_cfg(SpecMode::SuffixDFlash2, true), &d_on));
+        {
+            ScopedEnv se("DYNAMO_NO_P6J_DF_SPLITKV", "1");
+            CHECK_OK(open_any_engine(df_cfg(SpecMode::SuffixDFlash2, true), &d_roll));
+        }
+        if (d_off && d_on && d_roll) {
+            const std::vector<int32_t> long_ids = make_ids(288, 131, d_off->config().eos_id, {});
+            DebugForwardOptions do_opt;
+            do_opt.greedy_tokens = 24;
+            do_opt.spec = true;
+            DebugForwardResult roff, ron, rroll;
+            CHECK_OK(d_off->debug_forward(long_ids, do_opt, &roff));
+            CHECK_OK(d_on->debug_forward(long_ids, do_opt, &ron));
+            CHECK_OK(d_roll->debug_forward(long_ids, do_opt, &rroll));
+            CHECK(ron.gen_tokens == roff.gen_tokens && ron.gen_tokens == rroll.gen_tokens &&
+                  bit_diff(ron.gen_logits, roff.gen_logits) == 0 &&
+                  bit_diff(ron.gen_logits, rroll.gen_logits) == 0 &&
+                  d_on->debug_p6_counters().dflash2_steps > 0);
+        }
+    }
+    std::printf("  [P6j wiring flags] FP8_BATCH_NAX (opt-in, B=12,16) / DF_SPLITKV (span>=256): 0-bit PASS\n");
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -4689,6 +4764,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6h_rollback(fx);
     test_p6i_df_fuse(fx);
     test_p6i_wiring_flags(fx);
+    test_p6j_wiring_flags(fx);
 }
 
 } // namespace

@@ -7401,20 +7401,6 @@ void test_p6i_bench() {
 // =========================================================================================================
 // Phase J: IEEE-strict fused qw4_hc_mix_wht128 & qw4_hc_mix_tap_wht128 G0 0-bit parity + paired ABBA
 // =========================================================================================================
-struct Qw4HcMixWhtParams {
-    uint32_t rows;
-    uint32_t d_model;
-    uint32_t hc_count;
-    uint32_t sign_mode;
-    uint32_t seed_lo;
-    uint32_t seed_hi;
-    uint32_t out_bf16;
-    uint32_t _pad0;
-};
-static_assert(sizeof(Qw4HcMixWhtParams) == 32, "Qw4HcMixWhtParams size");
-static_assert(offsetof(Qw4HcMixWhtParams, sign_mode) == 12 && offsetof(Qw4HcMixWhtParams, out_bf16) == 24 &&
-                  offsetof(Qw4HcMixWhtParams, _pad0) == 28,
-              "Qw4HcMixWhtParams offsets");
 
 void test_p6j_hc() {
     std::printf("\n[test_p6j_hc] qw4_hc_mix_wht128 & qw4_hc_mix_tap_wht128 G0 0-bit parity\n");

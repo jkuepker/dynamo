@@ -122,18 +122,7 @@ kernel void qw4_hc_lowrank_act(
     }
 }
 
-// Stage 2: coordinator will lift Qw4HcMixWhtParams to shaders/qwen4/qw4_common.h.
-struct Qw4HcMixWhtParams {
-    qw4_u32 rows;
-    qw4_u32 d_model;
-    qw4_u32 hc_count;
-    qw4_u32 sign_mode;
-    qw4_u32 seed_lo;
-    qw4_u32 seed_hi;
-    qw4_u32 out_bf16;
-    qw4_u32 _pad0;  // tap_stride (0 -> d_model) for qw4_hc_mix_tap_wht128
-};
-static_assert(sizeof(Qw4HcMixWhtParams) == 32, "Qw4HcMixWhtParams layout");
+// Qw4HcMixWhtParams is defined in shaders/qwen4/qw4_common.h.
 
 // ---------------------------------------------------------------------------------------------------------
 // Phase J: qw4_hc_mix_wht128 / qw4_hc_mix_tap_wht128 (IEEE-strict, 0-bit identical to qw4_hc_mix (+_tap) +

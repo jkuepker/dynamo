@@ -1020,6 +1020,19 @@ static_assert(sizeof(Qw4RmsNormWhtParams) == 64, "Qw4RmsNormWhtParams layout");
 static_assert(sizeof(Qw4HeadQ4Top16Params) == 16, "Qw4HeadQ4Top16Params layout");
 static_assert(sizeof(Qw4HeadQ2Params) == 16, "Qw4HeadQ2Params layout");
 static_assert(sizeof(Qw4HeadQ2DqParams) == 32, "Qw4HeadQ2DqParams layout");
+
+// Phase J: qw4_hc_mix_wht128 / qw4_hc_mix_tap_wht128
+struct Qw4HcMixWhtParams {
+    qw4_u32 rows;
+    qw4_u32 d_model;
+    qw4_u32 hc_count;
+    qw4_u32 sign_mode;
+    qw4_u32 seed_lo;
+    qw4_u32 seed_hi;
+    qw4_u32 out_bf16;
+    qw4_u32 _pad0;  // tap_stride (0 -> d_model) for qw4_hc_mix_tap_wht128
+};
+static_assert(sizeof(Qw4HcMixWhtParams) == 32, "Qw4HcMixWhtParams layout");
 #ifndef __METAL_VERSION__
 static_assert(offsetof(Qw4GdnConvBatchGatesSlot, conv_state_out) == 16 &&
                   offsetof(Qw4GdnConvBatchGatesSlot, state_in) == 24 &&
@@ -1027,6 +1040,9 @@ static_assert(offsetof(Qw4GdnConvBatchGatesSlot, conv_state_out) == 16 &&
               "Qw4GdnConvBatchGatesSlot offsets");
 static_assert(offsetof(Qw4RmsNormWhtParams, eps) == 36 && offsetof(Qw4RmsNormWhtParams, flags) == 44,
               "Qw4RmsNormWhtParams offsets");
+static_assert(offsetof(Qw4HcMixWhtParams, sign_mode) == 12 && offsetof(Qw4HcMixWhtParams, out_bf16) == 24 &&
+                  offsetof(Qw4HcMixWhtParams, _pad0) == 28,
+              "Qw4HcMixWhtParams offsets");
 static_assert(offsetof(Qw4QsaBatchSlot, pool) == 16 && offsetof(Qw4QsaBatchSlot, pos0) == 24 &&
                   offsetof(Qw4QsaBatchSlot, rows) == 28 && offsetof(Qw4QsaBatchSlot, pos_offset) == 32,
               "Qw4QsaBatchSlot offsets");

@@ -180,6 +180,7 @@ static_assert(sizeof(Qw4GatedNormWhtParams) == 48, "Qw4GatedNormWhtParams size")
 static_assert(sizeof(Qw4SwigluWhtParams) == 48, "Qw4SwigluWhtParams size");
 static_assert(sizeof(Qw4DqMoeDownCombineParams) == 64, "Qw4DqMoeDownCombineParams size");
 static_assert(sizeof(Qw4DqExpertRef) == 72, "Qw4DqExpertRef must be 72 B on host and GPU");
+static_assert(QW4_DQ_NAX_DN_BM <= QW4_DQ_NAX_BM, "QW4_DQ_NAX_DN_BM must be <= QW4_DQ_NAX_BM for max_tiles");
 static_assert(offsetof(Qw4DqExpertRef, bits_gu) == 48 && offsetof(Qw4DqExpertRef, scale_flags) == 64,
               "Qw4DqExpertRef layout");
 static_assert(sizeof(Qw4DqMoeParams) == 48, "Qw4DqMoeParams size");

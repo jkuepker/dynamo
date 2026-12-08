@@ -3549,6 +3549,128 @@ void test_e2e_p6g_rollback(const fs::path& fx, bool have_fp8) {
 
 // P6h decode fusion rollback (DYNAMO_NO_P6H_DECODE_FUSE=1) e2e 0-bit parity:
 // verifies single decode, head_argmax_greedy (head_screen=true), MTP verify, and batched decode (B=1,4,8).
+void test_e2e_p6j_wiring(const fs::path& fx) {
+    std::printf("[TEST] P6j DynamoQ wiring & rollback flags (BATCH_LM_NAX / SH_BATCH_NAX / HC_MIX_WHT / DQ_MOE_PREFILL)\n");
+    const fs::path bundle = fx / "tiny-dq.dynamo";
+    auto cfg_for = [&](bool strict, uint32_t nseq) {
+        EngineConfig c = make_cfg(bundle, 128, false);
+        c.strict_rows_exact = strict;
+        c.max_num_seqs = nseq;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> e_strict, e_def, e_no_hc, e_no_moe, e_no_lm, e_no_sh;
+    CHECK_OK(open_engine(cfg_for(true, 16u), &e_strict));
+    CHECK_OK(open_engine(cfg_for(false, 16u), &e_def));
+    {
+        ScopedEnv se("DYNAMO_NO_P6J_HC_MIX_WHT", "1");
+        CHECK_OK(open_engine(cfg_for(false, 16u), &e_no_hc));
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6J_DQ_MOE_PREFILL", "1");
+        CHECK_OK(open_engine(cfg_for(false, 16u), &e_no_moe));
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6J_BATCH_LM_NAX", "1");
+        CHECK_OK(open_engine(cfg_for(false, 16u), &e_no_lm));
+    }
+    {
+        ScopedEnv se("DYNAMO_P6J_SH_BATCH_NAX", "1");
+        CHECK_OK(open_engine(cfg_for(false, 16u), &e_no_sh));
+    }
+    if (!e_strict || !e_def || !e_no_hc || !e_no_moe || !e_no_lm || !e_no_sh) return;
+
+    auto cos_sim = [](const float* a, const float* b, size_t n) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            dot += double(a[i]) * double(b[i]);
+            na += double(a[i]) * double(a[i]);
+            nb += double(b[i]) * double(b[i]);
+        }
+        const double d = std::sqrt(na) * std::sqrt(nb);
+        return d > 0.0 ? dot / d : (na == nb ? 1.0 : 0.0);
+    };
+    const std::vector<int32_t> p64 = make_ids(64, 701, e_def->config().eos_id, {});
+    DebugForwardOptions po;
+    po.all_logits = true;
+    po.greedy_tokens = 8;
+    DebugForwardResult r_def, r_no_hc, r_no_moe;
+    CHECK_OK(e_def->debug_forward(p64, po, &r_def));
+    CHECK_OK(e_no_hc->debug_forward(p64, po, &r_no_hc));
+    CHECK_OK(e_no_moe->debug_forward(p64, po, &r_no_moe));
+    // Property check: HC_MIX_WHT is strictly deterministic (3x 0-bit repeat) and 0-bit identical to unfused HcMix+WHT128.
+    for (int rep = 0; rep < 3; ++rep) {
+        DebugForwardResult r_chk;
+        CHECK_OK(e_def->debug_forward(p64, po, &r_chk));
+        CHECK(r_chk.gen_tokens == r_def.gen_tokens && bit_diff(r_chk.logits, r_def.logits) == 0 &&
+              bit_diff(r_chk.gen_logits, r_def.gen_logits) == 0);
+    }
+    CHECK(r_def.gen_tokens == r_no_hc.gen_tokens && bit_diff(r_def.logits, r_no_hc.logits) == 0 &&
+          bit_diff(r_def.gen_logits, r_no_hc.gen_logits) == 0);
+    // DQ_MOE_PREFILL BM=32xBN=128 vs BM=32xBN=64 matches prompt tokens + cosine >= 0.9999.
+    CHECK(r_def.gen_tokens == r_no_moe.gen_tokens && !r_def.logits.empty() &&
+          cos_sim(r_def.logits.data(), r_no_moe.logits.data(), r_def.logits.size()) >= 0.9999);
+
+    auto argmax_v = [](const std::vector<float>& lg, size_t step, size_t vocab) -> int32_t {
+        const float* row = &lg[step * vocab];
+        return static_cast<int32_t>(std::max_element(row, row + vocab) - row);
+    };
+    auto check_batch_cos = [&](const char* tag, const std::vector<DebugForwardResult>& got,
+                               const std::vector<DebugForwardResult>& ref, uint32_t B) {
+        bool ok = got.size() == B && ref.size() == B;
+        uint32_t tie_flips = 0;
+        for (uint32_t b = 0; ok && b < B; ++b) {
+            const size_t V = e_def->config().vocab;
+            const size_t n = std::min<size_t>(got[b].gen_logits.size() / V, ref[b].gen_logits.size() / V);
+            ok = ok && n > 0 && got[b].gen_logits.size() == ref[b].gen_logits.size() &&
+                 got[b].gen_tokens.size() == ref[b].gen_tokens.size();
+            for (size_t s = 0; ok && s < n; ++s) {
+                const double c = cos_sim(&got[b].gen_logits[s * V], &ref[b].gen_logits[s * V], V);
+                const bool same_top1 = argmax_v(got[b].gen_logits, s, V) == argmax_v(ref[b].gen_logits, s, V);
+                float margin = 0.0f, md = 0.0f;
+                bool near_tie_ok = same_top1;
+                if (!same_top1 || c < 0.99) {
+                    const float* r = &ref[b].gen_logits[s * V];
+                    const float* q = &got[b].gen_logits[s * V];
+                    std::vector<float> srt(r, r + V);
+                    std::partial_sort(srt.begin(), srt.begin() + 2, srt.end(), std::greater<float>());
+                    margin = srt[0] - srt[1];
+                    for (size_t i = 0; i < V; ++i) md = std::max(md, std::fabs(q[i] - r[i]));
+                    near_tie_ok = !same_top1 && margin < 0.02f && c >= 0.999;
+                    if (near_tie_ok) ++tie_flips;
+                    if (c < 0.99 || !near_tie_ok || tie_flips > 1u) {
+                        std::printf("    [P6j diag %s] B=%u slot %u step %zu: cos %.6f top1 %s ref margin %.5f max|dlogit| %.5f\n",
+                                    tag, B, b, s, c, same_top1 ? "same" : "FLIP", margin, md);
+                    }
+                }
+                ok = ok && c >= 0.99 && near_tie_ok && tie_flips <= 1u;
+                if (!same_top1 || got[b].gen_tokens[s + 1] != ref[b].gen_tokens[s + 1]) break;
+            }
+        }
+        return ok;
+    };
+
+    std::vector<std::vector<int32_t>> bprompts;
+    for (uint32_t b = 0; b < 16u; ++b) bprompts.push_back(make_ids(16u + (b % 5u), 800u + b * 7u, e_def->config().eos_id, {}));
+    for (uint32_t B : {8u, 16u}) {
+        std::vector<std::vector<int32_t>> ps(bprompts.begin(), bprompts.begin() + B);
+        std::vector<DebugForwardResult> r_st, r_df, r_lm, r_sh, r_rep;
+        CHECK_OK(e_strict->debug_decode_batch(ps, 4, &r_st));
+        CHECK_OK(e_def->debug_decode_batch(ps, 4, &r_df));
+        CHECK_OK(e_no_lm->debug_decode_batch(ps, 4, &r_lm));
+        CHECK_OK(e_no_sh->debug_decode_batch(ps, 4, &r_sh));
+        CHECK_OK(e_def->debug_decode_batch(ps, 4, &r_rep));
+        bool ok = r_st.size() == B && r_df.size() == B && r_lm.size() == B && r_sh.size() == B && r_rep.size() == B;
+        for (uint32_t b = 0; ok && b < B; ++b) {
+            ok = ok && r_df[b].gen_tokens == r_rep[b].gen_tokens &&
+                 bit_diff(r_df[b].gen_logits, r_rep[b].gen_logits) == 0;
+        }
+        ok = ok && check_batch_cos("df", r_df, r_st, B) && check_batch_cos("lm", r_lm, r_st, B) &&
+             check_batch_cos("sh", r_sh, r_st, B);
+        CHECK(ok);
+    }
+    std::printf("  [P6j wiring] HC_MIX_WHT (0-bit) + DQ_MOE_PREFILL + BATCH_LM_NAX + SH_BATCH_NAX: PASS\n");
+}
+
 void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
     const std::vector<int32_t> prompt = make_ids(48, 808, 273, {});
     std::vector<std::vector<int32_t>> batch_prompts;
@@ -3676,6 +3798,7 @@ int test_e2e(bool keep) {
     test_e2e_p5a(tmp.path);
     test_e2e_p6g_rollback(tmp.path, have_fp8);
     test_e2e_p6h_rollback(tmp.path, have_fp8);
+    test_e2e_p6j_wiring(tmp.path);
     if (keep) tmp.path.clear();
     return 0;
 }

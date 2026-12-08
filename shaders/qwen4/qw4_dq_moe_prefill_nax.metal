@@ -939,15 +939,17 @@ static inline void qw4_dq_nax_dn_bm32_bn128_tile(device const Qw4DqExpertRef& re
         threadgroup float* tg_s1 = tg_s_all + QW4_DQ_NAX_DN_BN_128;                                                 \
         const uint4 t = tiles[tg.x];                                                                                \
         device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
-        if (t.z == 0u || ref.bits_dn != BITS || ref.group_dn != 128u) {                                             \
+        const uint n0 = tg.y * QW4_DQ_NAX_DN_BN_128;                                                                \
+        if (t.z == 0u || t.y >= p.n_assign || n0 + QW4_DQ_NAX_DN_BN_128 > p.d_model ||                              \
+            ref.bits_dn != BITS || ref.group_dn != 128u) {                                                          \
             return; /* threadgroup-uniform */                                                                       \
         }                                                                                                           \
-        const uint n0 = tg.y * QW4_DQ_NAX_DN_BN_128;                                                                \
+        const uint mrows = min(t.z, QW4_DQ_NAX_DN_BM);                                                              \
         if (t.y + QW4_DQ_NAX_DN_BM <= p.n_assign) {                                                                 \
-            qw4_dq_nax_dn_bm32_bn128_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0,          \
+            qw4_dq_nax_dn_bm32_bn128_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, mrows, n0, tid, tg_s0,        \
                                                     tg_s1, tg_wt, tg_s_all);                                        \
         } else {                                                                                                    \
-            qw4_dq_nax_dn_bm32_bn128_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0,         \
+            qw4_dq_nax_dn_bm32_bn128_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, mrows, n0, tid, tg_s0,       \
                                                      tg_s1, tg_wt, tg_s_all);                                       \
         }                                                                                                           \
     }

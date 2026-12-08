@@ -254,6 +254,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6h_decode_fuse      = !env_flag("DYNAMO_NO_P6H_DECODE_FUSE");
     opts_.p6h_dq_nax_opt       = !env_flag("DYNAMO_NO_P6H_DQ_NAX_OPT");
     opts_.p6h_dq_moe_zcg       = env_flag("DYNAMO_P6H_DQ_MOE_ZCG");
+    opts_.p6j_dq_moe_prefill   = !env_flag("DYNAMO_NO_P6J_DQ_MOE_PREFILL");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -1014,6 +1015,54 @@ Status Qwen4Kernels::hc_mix(MetalCommandStream& s, const HcMixArgs& a) const {
     Qw4HcMixParams p{a.rows, a.d_model, a.hc_count, ns, us, os, 0, 0};
     const std::array<BufferView, 3> bufs = {a.normed, a.u, a.x_in};
     encode(s, pipeline(Kernel::HcMix), ceil_div(a.d_model, 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::hc_mix_wht128(MetalCommandStream& s, const HcMixWhtArgs& a) const {
+    QW4_REQUIRE(ready_, "hc_mix_wht128: kernels not initialised");
+    QW4_REQUIRE(a.rows > 0 && a.d_model > 0 && (a.d_model % 128u) == 0 && a.hc_count > 0 && a.sign_mode <= 2u,
+                "hc_mix_wht128: bad shape or sign_mode");
+    const uint64_t w_elems = uint64_t(a.hc_count) * a.d_model;
+    const uint64_t xt_bytes = uint64_t(a.rows) * a.d_model * (a.out_bf16 ? 2u : 4u);
+    QW4_REQUIRE(has(a.normed, uint64_t(a.rows) * w_elems * 2u) && has(a.u, uint64_t(a.rows) * w_elems * 2u) &&
+                    has(a.x_in, uint64_t(a.rows) * a.d_model * 2u) && has(a.xt, xt_bytes),
+                "hc_mix_wht128: view too small");
+    QW4_REQUIRE((a.normed.gpu_addr & 7u) == 0 && (a.u.gpu_addr & 7u) == 0 && (a.x_in.gpu_addr & 7u) == 0 &&
+                    (a.out_bf16 ? (a.xt.gpu_addr & 7u) == 0 : a16(a.xt)),
+                "hc_mix_wht128: misaligned views");
+    QW4_REQUIRE(!overlaps(a.x_in, a.xt), "hc_mix_wht128: x_in and xt must not alias");
+    if (a.sign_mode == 1u) {
+        QW4_REQUIRE(has(a.sign_bits, uint64_t(a.d_model / 32u) * 4u) && (a.sign_bits.gpu_addr & 3u) == 0,
+                    "hc_mix_wht128: sign_mode 1 needs aligned sign_bits");
+    }
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.normed;
+    if (a.tap.valid()) {
+        const uint32_t ts = or_default(a.tap_stride, a.d_model);
+        QW4_REQUIRE(ts >= a.d_model && (ts % 4u) == 0 && (a.tap.gpu_addr & 7u) == 0 &&
+                        has(a.tap, span(a.rows, ts, a.d_model, 2)),
+                    "hc_mix_wht128: bad tap view / stride");
+        Qw4HcMixWhtParams p{a.rows,
+                            a.d_model,
+                            a.hc_count,
+                            a.sign_mode,
+                            static_cast<uint32_t>(a.seed & 0xFFFFFFFFull),
+                            static_cast<uint32_t>(a.seed >> 32),
+                            a.out_bf16 ? 1u : 0u,
+                            ts};
+        const std::array<BufferView, 6> bufs = {a.normed, a.u, sb, a.x_in, a.tap, a.xt};
+        encode(s, pipeline(Kernel::HcMixTapWht128), a.d_model / 128u, a.rows, 1u, 32u, bufs, p);
+        return Status::Ok();
+    }
+    Qw4HcMixWhtParams p{a.rows,
+                        a.d_model,
+                        a.hc_count,
+                        a.sign_mode,
+                        static_cast<uint32_t>(a.seed & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(a.seed >> 32),
+                        a.out_bf16 ? 1u : 0u,
+                        0u};
+    const std::array<BufferView, 5> bufs = {a.normed, a.u, sb, a.x_in, a.xt};
+    encode(s, pipeline(Kernel::HcMixWht128), a.d_model / 128u, a.rows, 1u, 32u, bufs, p);
     return Status::Ok();
 }
 
@@ -2732,10 +2781,14 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
     }
     QW4_REQUIRE(dq_nax_pipes_[0].max_threads_per_threadgroup >= 1024u &&
                     dq_nax_pipes_[1].max_threads_per_threadgroup >= 256u &&
-                    dq_nax_pipes_[2].max_threads_per_threadgroup >= 128u,
+                    dq_nax_pipes_[2].max_threads_per_threadgroup >= 128u &&
+                    dq_nax_pipes_[9].max_threads_per_threadgroup >= 1024u,
                 "init_dq_nax: scan / bucket / gather pipelines below their threadgroup sizes");
-    for (size_t i = 3; i < kDqMoeNaxKernelCount; ++i) {
+    for (size_t i = 3; i < 9u; ++i) {
         QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: GEMM pipeline < 128 threads");
+    }
+    for (size_t i = 10u; i < kDqMoeNaxKernelCount; ++i) {
+        QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: p6j down pipeline < 128 threads");
     }
     dq_nax_ready_ = true;
     return Status::Ok();
@@ -2796,9 +2849,10 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
     p.bucket = 0;
 
+    const bool use_p6j_down = opts_.p6j_dq_moe_prefill;
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
-        encode(s, dq_nax_pipes_[0], 1, 1, 1, 1024, bufs, p);
+        encode(s, dq_nax_pipes_[use_p6j_down ? 9u : 0u], 1, 1, 1, 1024, bufs, p);
     }
     barrier(s);
     {
@@ -2839,7 +2893,8 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         const std::array<BufferView, 6> bufs = {
             a.refs, hs, tiles_dn.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
             sorted, a.weights, ys};
-        s.dispatch_threadgroups_indirect(dq_nax_pipes_[5u + b], ind_dn.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+        s.dispatch_threadgroups_indirect(dq_nax_pipes_[(use_p6j_down ? 10u : 5u) + b],
+                                         ind_dn.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
                                          bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
     }
     *y_sorted = ys;

@@ -231,6 +231,9 @@ enum class Kernel : uint32_t {
     HeadQ2ArgmaxStage1C1,
     HeadQ2ArgmaxStage1C2,
     HeadQ2ArgmaxStage1C4,
+    // ---- Phase J ----
+    HcMixWht128,
+    HcMixTapWht128,
     Count
 };
 
@@ -325,6 +328,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_head_q2_argmax_stage1_c1",
     "qw4_head_q2_argmax_stage1_c2",
     "qw4_head_q2_argmax_stage1_c4",
+    // ---- Phase J ----
+    "qw4_hc_mix_wht128",
+    "qw4_hc_mix_tap_wht128",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -359,8 +365,10 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::AttnDecodeWht128, "qw4_attn_decode_wht128") &&
                   kernel_name_is(Kernel::AttnMergeWht128, "qw4_attn_merge_wht128") &&
                   kernel_name_is(Kernel::GdnConvRecurrentGates, "qw4_gdn_conv_recurrent_gates") &&
-                  kernel_name_is(Kernel::HeadQ2ArgmaxStage1C4, "qw4_head_q2_argmax_stage1_c4"),
-              "M5 / P6 / P6h / P6i kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::HeadQ2ArgmaxStage1C4, "qw4_head_q2_argmax_stage1_c4") &&
+                  kernel_name_is(Kernel::HcMixWht128, "qw4_hc_mix_wht128") &&
+                  kernel_name_is(Kernel::HcMixTapWht128, "qw4_hc_mix_tap_wht128"),
+              "M5 / P6 / P6h / P6i / P6j kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -423,6 +431,7 @@ struct Qwen4KernelOpts {
     bool     p6h_decode_fuse    = true;  // !DYNAMO_NO_P6H_DECODE_FUSE
     bool     p6h_dq_nax_opt     = true;  // !DYNAMO_NO_P6H_DQ_NAX_OPT
     bool     p6h_dq_moe_zcg     = false; // DYNAMO_P6H_DQ_MOE_ZCG=1 opt-in (16 KiB 2-TG/core wins +25% at 4K)
+    bool     p6j_dq_moe_prefill = true;  // !DYNAMO_NO_P6J_DQ_MOE_PREFILL (BM=32xBN=128 MoE down)
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -701,6 +710,23 @@ struct HcMixArgs {
     uint32_t   out_stride   = 0;    // 0 => D
     BufferView tap;                 // P6: optional tap copy of x_in [rows, tap_stride]
     uint32_t   tap_stride   = 0;
+};
+
+// Phase J: IEEE-strict fused qw4_hc_mix(_tap)_wht128 (0-bit == qw4_hc_mix + dyn_dq_wht128_rows on contiguous views).
+struct HcMixWhtArgs {
+    BufferView normed;     // BF16 [rows, hc_count * d_model]
+    BufferView u;          // BF16 [rows, hc_count * d_model]
+    BufferView sign_bits;  // U32 [d_model / 32] (sign_mode == 1)
+    BufferView x_in;       // BF16 [rows, d_model]
+    BufferView xt;         // F32 | BF16 [rows, d_model]
+    BufferView tap;        // optional BF16 [rows, tap_stride]
+    uint32_t   rows       = 1;
+    uint32_t   d_model    = 2048;  // % 128 == 0
+    uint32_t   hc_count   = 4;
+    uint32_t   sign_mode  = 2;
+    uint64_t   seed       = 0;
+    bool       out_bf16   = false;
+    uint32_t   tap_stride = 0;     // 0 => d_model; must be >= d_model and % 4 == 0 when tap valid
 };
 
 struct HcWriteArgs {
@@ -1456,11 +1482,12 @@ struct DqMoeArgs {
 // DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal, metal4.0). INT8 / INT4 experts only (G = 128);
 // a layer with any INT2 expert must take the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32
 // [n_assign] (views into `workspace`) for Qwen4NaxKernels::moe_combine_inv.
-inline constexpr uint32_t kDqMoeNaxKernelCount = 9;
+inline constexpr uint32_t kDqMoeNaxKernelCount = 12;
 inline constexpr std::array<const char*, kDqMoeNaxKernelCount> kDqMoeNaxKernelNames = {
     "qw4_dq_moe_nax_scan",           "qw4_dq_moe_nax_bucket",         "qw4_dq_moe_nax_gather",
     "qw4_dq_moe_nax_gate_up_i8",     "qw4_dq_moe_nax_gate_up_i4",     "qw4_dq_moe_nax_down_i8",
     "qw4_dq_moe_nax_down_i4",        "qw4_dq_moe_nax_gate_up_gather_i8", "qw4_dq_moe_nax_gate_up_gather_i4",
+    "qw4_dq_moe_nax_scan_p6j",       "qw4_dq_moe_nax_down_bm32_bn128_i8", "qw4_dq_moe_nax_down_bm32_bn128_i4",
 };
 
 struct DqMoeNaxArgs {
@@ -1754,6 +1781,7 @@ public:
     Status hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) const;
     Status hc_lowrank_act(MetalCommandStream& s, const HcLowrankActArgs& a) const;
     Status hc_mix(MetalCommandStream& s, const HcMixArgs& a) const;
+    Status hc_mix_wht128(MetalCommandStream& s, const HcMixWhtArgs& a) const;
     Status gdn_conv_batch(MetalCommandStream& s, const GdnConvBatchArgs& a) const;
     Status ple_conv_batch(MetalCommandStream& s, const PleConvBatchArgs& a) const;
     Status kv_append_batch(MetalCommandStream& s, const KvAppendBatchArgs& a) const;
