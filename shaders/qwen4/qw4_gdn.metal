@@ -1172,30 +1172,8 @@ kernel void qw4_gdn_recurrent_batch_gates(
 // Phase I: Fused GDN depthwise conv4 + recurrent + gates (0-bit identical to qw4_gdn_conv +
 // qw4_gdn_recurrent_gates / qw4_gdn_conv_batch + qw4_gdn_recurrent_batch_gates). Eliminates 30 dispatches,
 // 30 DispatchToDispatch barriers, and sc.conv_out DRAM round-trips per forward pass.
+// ABI structs Qw4GdnConvRecurrentGatesParams / Qw4GdnConvBatchGatesSlot live in qw4_common.h.
 // ---------------------------------------------------------------------------------------------------------
-struct Qw4GdnConvRecurrentGatesParams {
-    uint rows;
-    uint hv;
-    uint hk;
-    uint x_stride;       // elements between rows of mixed (default C = 2*hk*128 + hv*128)
-    uint write_out;
-    uint write_tape;
-    uint tape_row_bytes;
-    uint tape_mixed_off; // byte offset of mixed_qkv inside a tape row
-    uint a_stride;
-    uint b_stride;
-    uint a_row_step;     // batch step in elements for `a` (rows * a_stride)
-    uint b_row_step;     // batch step in elements for `b` (rows * b_stride)
-};
-
-struct Qw4GdnConvBatchGatesSlot {
-    device const ushort* mixed;          // BF16 [rows, x_stride] pre-conv
-    device const ushort* conv_state_in;  // BF16 [3, C]
-    device ushort*       conv_state_out; // BF16 [3, C] (must not alias conv_state_in)
-    device const float*  state_in;       // F32 [hv, 128, 128]
-    device float*        state_out;      // F32 [hv, 128, 128] (may alias state_in)
-    device ushort*       out;            // BF16 [rows, hv, 128]
-};
 
 template <bool ALLOW_TAPE>
 static inline void qw4_gdn_conv_recurrent_gates_body(

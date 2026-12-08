@@ -1426,15 +1426,9 @@ kernel void qw4_logits_top16_stage2(
 // sorted top-16 per row and a final 8-list merge (one simdgroup per row) emits the block's sorted top-16.
 // Output (blk_val F32 / blk_id U32 [rows, n_blocks, 16]) matches qw4_head_q4_gemv + qw4_logits_top16_stage1
 // (NaN never selected, padding (NaN, 0xFFFFFFFF), ties -> lowest id, -0 == +0) and feeds qw4_logits_top16_stage2.
-// Buffers: 0 x BF16 [rows, D] | 1 q4 U8 [V, D / 2] | 2 scales F16 [V, D / 64] | 3 blk_val | 4 blk_id | 5 params.
+// Buffers: 0 x BF16 [rows, D] | 1 q4 U8 [V, D / 2] | 2 scales F16 [V, D / 64] | 3 blk_val | 4 blk_id | 5 params (qw4_common.h).
 // Grid n_blocks x 256 (n_blocks <= 256 and per_blk <= 1024, i.e. vocab <= 262144; larger vocabs stay 2-pass).
 // =========================================================================================================
-struct Qw4HeadQ4Top16Params {
-    uint vocab;
-    uint d;         // 512 / 1024 / 2048 (CPL = d / 512)
-    uint rows;      // 1..7
-    uint n_blocks;  // top16_blocks(vocab)
-};
 
 template <uint CPL>
 kernel void qw4_head_q4_top16_stage1(
@@ -1600,25 +1594,8 @@ template [[host_name("qw4_head_q4_top16_stage1_c4")]] kernel void qw4_head_q4_to
 // half(amax / 1.5) (0 for an all-zero, non-finite or half-overflowing group; its codes are 2, i.e. 0xAA bytes).
 // Code of a group element w (nearest level, midpoints -s / 0 / +s, ties to the higher code, no division):
 //   w < -s -> 0 | w < 0 -> 1 | w < s -> 2 | otherwise 3  (-0 == +0 -> 2).
-// Storage: q2 U8 [V, D / 4] + scales F16 [V, D / 64] (V * D / 4 + V * D / 32 bytes).
+// Storage: q2 U8 [V, D / 4] + scales F16 [V, D / 64] (V * D / 4 + V * D / 32 bytes). Structs in qw4_common.h.
 // =========================================================================================================
-struct Qw4HeadQ2Params {
-    uint vocab;
-    uint d;         // % 64 == 0 (quantize), 512 / 1024 / 2048 (argmax)
-    uint groups;    // d / 64
-    uint n_blocks;  // stage-1 threadgroups (stage 2 input count); layout-identical to Qw4HeadQ4Params
-};
-
-struct Qw4HeadQ2DqParams {
-    uint vocab;
-    uint d;           // % 64 == 0
-    uint groups;      // d / 64
-    uint group_size;  // DynamoQ scale group (64 | 128)
-    uint scale_bf16;  // 1: scales are bf16, 0: fp16
-    uint pad0;
-    uint pad1;
-    uint pad2;
-};
 
 static inline uint qw4_q2_code(float w, float sf) {
     return (w < -sf) ? 0u : ((w < 0.0f) ? 1u : ((w < sf) ? 2u : 3u));

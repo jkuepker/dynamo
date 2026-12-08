@@ -6882,52 +6882,6 @@ void test_p6h_gdn_attn() {
 // =========================================================================================================
 namespace {
 
-struct Qw4GdnConvRecurrentGatesParams {
-    uint32_t rows;
-    uint32_t hv;
-    uint32_t hk;
-    uint32_t x_stride;
-    uint32_t write_out;
-    uint32_t write_tape;
-    uint32_t tape_row_bytes;
-    uint32_t tape_mixed_off;
-    uint32_t a_stride;
-    uint32_t b_stride;
-    uint32_t a_row_step;
-    uint32_t b_row_step;
-};
-static_assert(sizeof(Qw4GdnConvRecurrentGatesParams) == 48, "Qw4GdnConvRecurrentGatesParams layout");
-
-struct Qw4GdnConvBatchGatesSlot {
-    uint64_t mixed;
-    uint64_t conv_state_in;
-    uint64_t conv_state_out;
-    uint64_t state_in;
-    uint64_t state_out;
-    uint64_t out;
-};
-static_assert(sizeof(Qw4GdnConvBatchGatesSlot) == 48, "Qw4GdnConvBatchGatesSlot layout");
-
-struct Qw4RmsNormWhtParams {
-    uint32_t rows;
-    uint32_t n_seg;
-    uint32_t seg_len;
-    uint32_t x_row_stride;
-    uint32_t x_seg_stride;
-    uint32_t y_row_stride;
-    uint32_t y_seg_stride;
-    uint32_t w_len;
-    uint32_t add_one;
-    float    eps;
-    uint32_t sign_mode;
-    uint32_t flags;
-    uint32_t seed_lo;
-    uint32_t seed_hi;
-    uint32_t _pad0;
-    uint32_t _pad1;
-};
-static_assert(sizeof(Qw4RmsNormWhtParams) == 64, "Qw4RmsNormWhtParams layout");
-
 void test_p6i_gdn() {
     std::printf("\n[test_p6i_gdn] Fused GDN conv+recurrent+gates & qw4_rmsnorm_wht128 G0 0-bit parity\n");
     MetalPipeline p_conv_rec, p_conv_rec_batch, p_norm_wht;

@@ -3190,4 +3190,195 @@ Status Qwen4Kernels::gather_rows_bf16(MetalCommandStream& s, const GatherRowsArg
     return Status::Ok();
 }
 
+// =========================================================================================================
+// Phase I: GDN conv4+recurrent+gates, rmsnorm+wht128, Q4 top-16, Q2-g64 MTP draft head
+// =========================================================================================================
+Status Qwen4Kernels::gdn_conv_recurrent_gates(MetalCommandStream& s, const GdnConvRecurrentGatesArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_conv_recurrent_gates: kernels not initialised");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.rows > 0 && a.rows <= QW4_MAX_ROWS, "gdn_conv_recurrent_gates: rows must be 1..8");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t xs = or_default(a.x_stride, width);
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint32_t tmo = or_default(a.tape_mixed_off, gdn_tape_mixed_off(a.hk, a.hv));
+    const uint64_t cbytes = uint64_t(3) * width * 2u;
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    QW4_REQUIRE(xs >= width && as >= a.hv && bs >= a.hv, "gdn_conv_recurrent_gates: bad strides");
+    QW4_REQUIRE(!overlaps(a.conv_state_in, a.conv_state_out),
+                "gdn_conv_recurrent_gates: conv_state_out must not alias conv_state_in");
+    QW4_REQUIRE(has(a.mixed, span(a.rows, xs, width, 2)) && has(a.conv_state_in, cbytes) &&
+                    has(a.conv_state_out, cbytes) && has(a.conv_w, uint64_t(width) * QW4_GDN_CONV_K * 2u),
+                "gdn_conv_recurrent_gates: conv views too small");
+    QW4_REQUIRE(has(a.a, span(a.rows, as, a.hv, 2)) && has(a.b, span(a.rows, bs, a.hv, 2)) &&
+                    has(a.a_log, uint64_t(a.hv) * 2u) && has(a.dt_bias, uint64_t(a.hv) * 2u),
+                "gdn_conv_recurrent_gates: gate views too small");
+    QW4_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes),
+                "gdn_conv_recurrent_gates: state views too small");
+    if (a.write_out) {
+        QW4_REQUIRE(has(a.out, uint64_t(a.rows) * a.hv * QW4_GDN_DV * 2u),
+                    "gdn_conv_recurrent_gates: out view too small");
+    }
+    const bool wt = a.write_tape && a.rows > 1;
+    if (a.write_tape) {
+        QW4_REQUIRE(tmo >= gdn_tape_mixed_off(a.hk, a.hv) && trb >= tmo + width * 2u,
+                    "gdn_conv_recurrent_gates: tape row too small");
+        QW4_REQUIRE(!wt || has(a.tape, uint64_t(a.rows - 1) * trb), "gdn_conv_recurrent_gates: tape view too small");
+    }
+    Qw4GdnConvRecurrentGatesParams p{a.rows, a.hv, a.hk, xs, a.write_out ? 1u : 0u, wt ? 1u : 0u,
+                                     trb,    tmo,  as,   bs, 0u,                    0u};
+    const BufferView outv = a.write_out ? a.out : a.mixed;
+    const BufferView tv = wt ? a.tape : a.mixed;
+    const std::array<BufferView, 12> bufs = {a.mixed,  a.conv_state_in, a.conv_w, a.conv_state_out,
+                                             a.a,      a.b,             a.a_log,  a.dt_bias,
+                                             a.state_in, a.state_out,   outv,     tv};
+    encode(s, pipeline(Kernel::GdnConvRecurrentGates), 4, a.hv, 1, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_conv_recurrent_batch_gates(MetalCommandStream& s,
+                                                    const GdnConvRecurrentBatchGatesArgs& a) const {
+    QW4_REQUIRE(ready_, "gdn_conv_recurrent_batch_gates: kernels not initialised");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.batch > 0 && a.batch <= QW4_MAX_BATCH && a.rows > 0 && a.rows <= QW4_MAX_ROWS,
+                "gdn_conv_recurrent_batch_gates: batch 1..16 and rows 1..8 required");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t xs = or_default(a.x_stride, width);
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    QW4_REQUIRE(xs >= width && as >= a.hv && bs >= a.hv, "gdn_conv_recurrent_batch_gates: bad strides");
+    QW4_REQUIRE(has(a.slots, uint64_t(a.batch) * sizeof(Qw4GdnConvBatchGatesSlot)) &&
+                    has(a.conv_w, uint64_t(width) * QW4_GDN_CONV_K * 2u),
+                "gdn_conv_recurrent_batch_gates: slots / conv_w view too small");
+    QW4_REQUIRE(has(a.a, span(a.batch * a.rows, as, a.hv, 2)) &&
+                    has(a.b, span(a.batch * a.rows, bs, a.hv, 2)) && has(a.a_log, uint64_t(a.hv) * 2u) &&
+                    has(a.dt_bias, uint64_t(a.hv) * 2u),
+                "gdn_conv_recurrent_batch_gates: gate views too small");
+    Qw4GdnConvRecurrentGatesParams p{a.rows, a.hv, a.hk, xs, a.write_out ? 1u : 0u, 0u,
+                                     0u,     0u,   as,   bs, a.rows * as,           a.rows * bs};
+    const std::array<BufferView, 6> bufs = {a.slots, a.conv_w, a.a, a.b, a.a_log, a.dt_bias};
+    encode(s, pipeline(Kernel::GdnConvRecurrentBatchGates), 4, a.hv, a.batch, 128, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::rmsnorm_wht128(MetalCommandStream& s, const RmsNormWhtArgs& a) const {
+    QW4_REQUIRE(ready_, "rmsnorm_wht128: kernels not initialised");
+    const uint32_t L = a.seg_len;
+    QW4_REQUIRE(a.rows > 0 && a.n_seg > 0 && L >= 128u && (L % 128u) == 0,
+                "rmsnorm_wht128: bad rows / n_seg / seg_len");
+    const uint32_t xss = or_default(a.x_seg_stride, L);
+    const uint32_t yss = or_default(a.y_seg_stride, L);
+    const uint32_t xrs = or_default(a.x_row_stride, a.n_seg * xss);
+    const uint32_t yrs = or_default(a.y_row_stride, a.n_seg * yss);
+    const uint32_t wl = or_default(a.w_len, L);
+    const uint32_t oe = a.out_bf16 ? 2u : 4u;
+    QW4_REQUIRE(xss >= L && yss >= L && xrs >= a.n_seg * xss && yrs >= a.n_seg * yss && (wl % L) == 0,
+                "rmsnorm_wht128: bad strides / w_len");
+    QW4_REQUIRE((xss % 4u) == 0 && (xrs % 4u) == 0 && (yss % 4u) == 0 && (yrs % 4u) == 0,
+                "rmsnorm_wht128: strides must be multiples of 4 elements");
+    QW4_REQUIRE((a.x.gpu_addr & 7u) == 0 && (a.w.gpu_addr & 7u) == 0 &&
+                    (a.out.gpu_addr & (a.out_bf16 ? 7u : 15u)) == 0,
+                "rmsnorm_wht128: misaligned views");
+    QW4_REQUIRE(a.sign_mode <= 2u && has(a.x, span(a.rows, xrs, 0, 2) + span(a.n_seg, xss, L, 2)) &&
+                    has(a.w, uint64_t(wl) * 2u) &&
+                    has(a.out, span(a.rows, yrs, 0, oe) + span(a.n_seg, yss, L, oe)),
+                "rmsnorm_wht128: view too small");
+    const uint32_t total_cols = a.n_seg * L;
+    QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, uint64_t(total_cols / 32u) * 4u),
+                "rmsnorm_wht128: sign_bits too small");
+    Qw4RmsNormWhtParams p{};
+    p.rows = a.rows; p.n_seg = a.n_seg; p.seg_len = L;
+    p.x_row_stride = xrs; p.x_seg_stride = xss; p.y_row_stride = yrs; p.y_seg_stride = yss;
+    p.w_len = wl; p.add_one = a.add_one ? 1u : 0u; p.eps = a.eps;
+    p.sign_mode = a.sign_mode; p.flags = a.out_bf16 ? 1u : 0u;
+    p.seed_lo = static_cast<uint32_t>(a.seed); p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
+    const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.x;
+    const std::array<BufferView, 4> bufs = {a.x, a.w, sb, a.out};
+    encode(s, pipeline(Kernel::RmsNormWht128), a.n_seg, a.rows, 1u, 256u, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q4_top16(MetalCommandStream& s, const HeadQ4Top16Args& a) const {
+    QW4_REQUIRE(ready_, "head_q4_top16: kernels not initialised");
+    Kernel kt = Kernel::Count;
+    if (a.d == 512u) kt = Kernel::HeadQ4Top16Stage1C1;
+    else if (a.d == 1024u) kt = Kernel::HeadQ4Top16Stage1C2;
+    else if (a.d == 2048u) kt = Kernel::HeadQ4Top16Stage1C4;
+    QW4_REQUIRE(a.vocab > 0 && a.vocab <= 262144u && a.rows >= 1u && a.rows <= 7u && kt != Kernel::Count,
+                "head_q4_top16: rows must be 1..7, vocab <= 262144, d in {512, 1024, 2048}");
+    const uint32_t nb = top16_blocks(a.vocab);
+    QW4_REQUIRE(a16(a.x) && a16(a.q4) && (a.scales.gpu_addr & 1u) == 0, "head_q4_top16: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.rows) * a.d * 2u) && has(a.q4, head_q4_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)) &&
+                    has(a.blk_val, uint64_t(a.rows) * nb * 16u * 4u) &&
+                    has(a.blk_id, uint64_t(a.rows) * nb * 16u * 4u) &&
+                    has(a.out_val, uint64_t(a.rows) * 16u * 4u) &&
+                    has(a.out_id, uint64_t(a.rows) * 16u * 4u),
+                "head_q4_top16: view too small");
+    Qw4HeadQ4Top16Params p{a.vocab, a.d, a.rows, nb};
+    const std::array<BufferView, 5> b1 = {a.x, a.q4, a.scales, a.blk_val, a.blk_id};
+    encode(s, pipeline(kt), nb, 1u, 1u, 256u, b1, p);
+    barrier(s);
+    Qw4Top16Params tp{a.vocab, a.rows, nb, 0u};
+    const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_val, a.out_id};
+    encode(s, pipeline(Kernel::LogitsTop16Stage2), 1u, a.rows, 1u, 256u, b2, tp);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_quantize_q2_bf16(MetalCommandStream& s, const HeadQ2QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "head_quantize_q2_bf16: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 64u) == 0, "head_quantize_q2_bf16: d % 64 == 0 required");
+    QW4_REQUIRE(a16(a.w) && a16(a.q2) && (a.scales.gpu_addr & 1u) == 0, "head_quantize_q2_bf16: misaligned views");
+    QW4_REQUIRE(has(a.w, uint64_t(a.vocab) * a.d * 2u) && has(a.q2, head_q2_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "head_quantize_q2_bf16: view too small");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "head_quantize_q2_bf16: too many groups for a 1D grid");
+    Qw4HeadQ2Params p{a.vocab, a.d, a.d / 64u, 0u};
+    const std::array<BufferView, 3> bufs = {a.w, a.q2, a.scales};
+    encode(s, pipeline(Kernel::HeadQuantizeQ2Bf16), static_cast<uint32_t>((groups + 255u) / 256u), 1u, 1u, 256u,
+           bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_head_quantize_q2(MetalCommandStream& s, const DqHeadQ2QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_head_quantize_q2: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 128u) == 0 && (a.group_size == 64u || a.group_size == 128u),
+                "dq_head_quantize_q2: d % 128 == 0 and group_size in {64, 128} required");
+    QW4_REQUIRE(a16(a.q) && a16(a.q2) && (a.s.gpu_addr & 1u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "dq_head_quantize_q2: misaligned views");
+    QW4_REQUIRE(has(a.q, uint64_t(a.vocab) * a.d) && has(a.s, uint64_t(a.vocab) * (a.d / a.group_size) * 2u) &&
+                    has(a.q2, head_q2_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "dq_head_quantize_q2: view too small");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "dq_head_quantize_q2: too many groups for a 1D grid");
+    Qw4HeadQ2DqParams p{a.vocab, a.d, a.d / 64u, a.group_size, a.scale_bf16 ? 1u : 0u, 0u, 0u, 0u};
+    const std::array<BufferView, 4> bufs = {a.q, a.s, a.q2, a.scales};
+    encode(s, pipeline(Kernel::HeadQuantizeQ2DqI8), static_cast<uint32_t>((groups + 255u) / 256u), 1u, 1u, 256u,
+           bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q2_argmax(MetalCommandStream& s, const HeadQ2ArgmaxArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q2_argmax: kernels not initialised");
+    Kernel k1 = Kernel::Count;
+    if (a.d == 512u) k1 = Kernel::HeadQ2ArgmaxStage1C1;
+    else if (a.d == 1024u) k1 = Kernel::HeadQ2ArgmaxStage1C2;
+    else if (a.d == 2048u) k1 = Kernel::HeadQ2ArgmaxStage1C4;
+    QW4_REQUIRE(a.vocab > 0 && k1 != Kernel::Count, "head_q2_argmax: d must be 512, 1024 or 2048");
+    const uint32_t nb = head_q4_blocks(a.vocab);
+    QW4_REQUIRE(a16(a.x) && a16(a.q2) && (a.scales.gpu_addr & 1u) == 0, "head_q2_argmax: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.d) * 2u) && has(a.q2, head_q2_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)) && has(a.blk_val, uint64_t(nb) * 4u) &&
+                    has(a.blk_id, uint64_t(nb) * 4u) && has(a.out_id, 4u) && has(a.out_val, 4u),
+                "head_q2_argmax: view too small");
+    Qw4HeadQ2Params p{a.vocab, a.d, a.d / 64u, nb};
+    const std::array<BufferView, 5> b1 = {a.x, a.q2, a.scales, a.blk_val, a.blk_id};
+    encode(s, pipeline(k1), nb, 1u, 1u, 256u, b1, p);
+    barrier(s);
+    Qw4HeadQ4Params sp{a.vocab, a.d, a.d / 64u, nb};
+    const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
+    encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1u, 1u, 1u, 1024u, b2, sp);
+    return Status::Ok();
+}
+
 } // namespace dynamo::qwen4

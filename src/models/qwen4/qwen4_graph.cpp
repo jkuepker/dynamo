@@ -459,11 +459,14 @@ struct Qwen4Engine::Impl {
     //   no_p6i_ple_batch : DYNAMO_NO_P6I_PLE_BATCH=1 -> decode_batch gathers the PLE rows serially per slot
     //   no_p6i_df_fuse   : DYNAMO_NO_P6I_DF_FUSE=1   -> DFlash2 next-draft frame is never fused into the commit frame
     bool no_p6i_batch_nax = false, no_p6i_ple_batch = false, no_p6i_df_fuse = false;
+    bool no_p6i_gdn_conv_fuse = false, no_p6i_df_top16 = false, p6i_q2_draft = false;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
     bool p6g_dq_ready = false;     // Phase G DynamoQ MoE pipelines resolved
     bool q4_draft_ok = false;      // Q4-g64 MTP draft head quantised (init_head_screen)
-    std::atomic<uint64_t> c_nax_qsa{0}, c_batch_screened{0}, c_prompt_screened{0}, c_q4_drafts{0};
+    bool q2_draft_ok = false;      // Phase I: Q2-g64 MTP draft head quantised (opt-in DYNAMO_P6I_Q2_DRAFT=1)
+    bool q2_rotated  = false;      // Phase I: Q2 draft head in DynamoQ σ_lm rotated basis
+    std::atomic<uint64_t> c_nax_qsa{0}, c_batch_screened{0}, c_prompt_screened{0}, c_q4_drafts{0}, c_q2_drafts{0};
     std::atomic<uint64_t> c_fused_norm_rope{0}, c_batched_qsa{0}, c_replay_all{0}, c_ple_async_hits{0};
 
     // ---- scratch -------------------------------------------------------------------------------------------
@@ -476,12 +479,13 @@ struct Qwen4Engine::Impl {
         MetalBuffer h, logits, am_ids, am_vals, inv_freq;
         MetalBuffer nax_ws;                                  // shared NAX workspace (MoE / GDN)
         MetalBuffer gdn_slots, attn_slots;                   // batched-decode GPU descriptors
-        MetalBuffer gdn_conv_slots, ple_conv_slots, kv_append_slots; // M4 batched conv / KV append descriptors
+        MetalBuffer gdn_conv_slots, gdn_conv_rec_slots, ple_conv_slots, kv_append_slots; // M4/P6i batched conv / KV descriptors
         MetalBuffer ikeep, qprobs, mb_tokens, mb_count;      // spec verify
         MetalBuffer me, men, mehat, mn, mids, mpos, mh, mlogits, mdraft, ones, mtail_keep; // MTP
         MetalBuffer mtail_next;                              // M4 fused commit: committed MTP tail [0, S_next)
         MetalBuffer head_q, head_scale, head_err, hs_hi, hs_blk, hs_cand, hs_ccnt, hs_list, hs_hdr, hs_ind, hs_info;
         MetalBuffer head_q4, head_q4_scale, hq4_blk_val, hq4_blk_id; // M5 Q4-g64 MTP draft head
+        MetalBuffer head_q2, head_q2_scale;                          // P6i Q2-g64 MTP draft head
         MetalBuffer qsa_slots;                               // M5 batched QSA key descriptors [NP, kMaxDecodeBatch]
         MetalBuffer dump;  // lazily allocated: [L, R, W] BF16 (collect_layers)
         MetalBuffer sel_dump, cnt_dump; // lazily allocated: [Lf, R, bg] I32 / [Lf, R] U32 QSA selections (collect)
@@ -1084,6 +1088,8 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_rt(gdn_chunk_work_bytes(std::min<uint32_t>(R, kGdnChunkCallTokens), mc.lin_v_heads), &sc.work));
             Q4_TRY(alloc_rt(uint64_t(mc.num_gdn()) * kMaxDecodeBatch * sizeof(Qw4GdnBatchSlot), &sc.gdn_slots));
             Q4_TRY(alloc_rt(uint64_t(mc.num_gdn()) * kMaxDecodeBatch * sizeof(Qw4GdnConvBatchSlot), &sc.gdn_conv_slots));
+            Q4_TRY(alloc_rt(uint64_t(mc.num_gdn()) * kMaxDecodeBatch * sizeof(Qw4GdnConvBatchGatesSlot),
+                            &sc.gdn_conv_rec_slots));
         }
         if (mc.num_full() > 0) {
             Q4_TRY(alloc_rt(r * 2 * Hq * hd * 2, &sc.qg));
@@ -1247,6 +1253,8 @@ struct Qwen4Engine::Impl {
         screen_ok = false;
         dq_screen_ok = false;
         q4_draft_ok = false;
+        q2_draft_ok = false;
+        q2_rotated = false;
         const bool dim_ok = (D == 512u || D == 1024u || D == 2048u);
         const bool can_screen = !no_screen && !w->fitq && w->lm_head.valid() && dim_ok && (D % 16u) == 0 &&
                                 a16(w->lm_head);
@@ -1262,9 +1270,11 @@ struct Qwen4Engine::Impl {
         const bool want_q4 = ((mtp_active && !w->fitq && !no_m5_mtp_q4_head) || (df != nullptr && !no_p6b_df_opt)) &&
                              k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 &&
                              (fitq_q4_head || bf16_q4_head || dq_q4_head);
+        const bool want_q2 = p6i_q2_draft && mtp_active && !w->fitq && !no_m5_mtp_q4_head &&
+                             k.opts().m5_q4_draft && dim_ok && (D % 64u) == 0 && (bf16_q4_head || dq_q4_head);
         const bool have_q4 = want_q4 || can_dq_screen;
         q4_rotated = false;
-        if (!can_screen && !have_q4) return Status::Ok();
+        if (!can_screen && !have_q4 && !want_q2) return Status::Ok();
         if (can_screen || can_dq_screen) {
             const uint64_t hr = (can_dq_screen || no_m5_batch_screen) ? 1u : kMaxDecodeBatch;
             if (can_screen) {
@@ -1284,10 +1294,14 @@ struct Qwen4Engine::Impl {
         if (have_q4) {
             Q4_TRY(alloc_rt(head_q4_bytes(V, D), &sc.head_q4));
             Q4_TRY(alloc_rt(head_q4_scale_bytes(V, D), &sc.head_q4_scale));
-            if (want_q4 && mtp_active) {
-                Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_val));
-                Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_id));
-            }
+        }
+        if (want_q2) {
+            Q4_TRY(alloc_rt(head_q2_bytes(V, D), &sc.head_q2));
+            Q4_TRY(alloc_rt(head_q4_scale_bytes(V, D), &sc.head_q2_scale));
+        }
+        if ((want_q4 || want_q2) && mtp_active) {
+            Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_val));
+            Q4_TRY(alloc_rt(uint64_t(head_q4_blocks(V)) * 4, &sc.hq4_blk_id));
         }
         Q4_TRY(stream->begin_frame());
         if (can_screen) {
@@ -1314,11 +1328,27 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.head_quantize_q4_g64(*stream, qa));
             }
         }
+        if (want_q2) {
+            if (dq_q4_head) {
+                const DqLin& h = w->dq_lm_head;
+                DqHeadQ2QuantArgs qd{};
+                qd.q = h.w.q; qd.s = h.w.scales; qd.q2 = sc.head_q2.view(); qd.scales = sc.head_q2_scale.view();
+                qd.vocab = V; qd.d = D; qd.group_size = h.w.group_size; qd.scale_bf16 = h.w.scale_bf16;
+                Q4_TRY(k.dq_head_quantize_q2(*stream, qd));
+            } else {
+                HeadQ2QuantArgs qa{};
+                qa.w = w->lm_head; qa.q2 = sc.head_q2.view(); qa.scales = sc.head_q2_scale.view();
+                qa.vocab = V; qa.d = D;
+                Q4_TRY(k.head_quantize_q2_bf16(*stream, qa));
+            }
+        }
         Q4_TRY(commit_wait());
         screen_ok = can_screen || can_dq_screen;
         dq_screen_ok = can_dq_screen;
         q4_draft_ok = want_q4;
         q4_rotated = want_q4 && dq_q4_head;
+        q2_draft_ok = want_q2;
+        q2_rotated = want_q2 && dq_q4_head;
         return Status::Ok();
     }
 
@@ -2315,6 +2345,42 @@ struct Qwen4Engine::Impl {
         fq_reset();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+        const bool fuse_gdn_gates =
+            !no_p6h_decode_fuse && k.opts().p6h_decode_fuse &&
+            (f.mode == Mode::Batch ||
+             (f.mode != Mode::Prompt && !(f.mode == Mode::Verify && (rows > QW4_MAX_ROWS || (f.tree != nullptr && f.tree->is_tree != 0)))));
+        const bool fuse_conv_rec =
+            !no_p6i_gdn_conv_fuse && fuse_gdn_gates && rows <= QW4_MAX_ROWS &&
+            (f.mode != Mode::Batch || !no_m4_batch_conv);
+        if (fuse_conv_rec) {
+            if (f.mode == Mode::Batch) {
+                GdnConvRecurrentBatchGatesArgs ba{};
+                ba.slots = sc.gdn_conv_rec_slots.view(uint64_t(L.sub) * kMaxDecodeBatch * sizeof(Qw4GdnConvBatchGatesSlot));
+                ba.conv_w = G.conv;
+                ba.a = sc.ga.view(); ba.b = sc.gb.view(); ba.a_log = G.a_log; ba.dt_bias = G.dt_bias;
+                ba.batch = rows; ba.rows = 1; ba.hv = Hv; ba.hk = Hk; ba.write_out = true;
+                ba.a_stride = Hv; ba.b_stride = Hv;
+                Q4_TRY(k.gdn_conv_recurrent_batch_gates(*stream, ba));
+            } else {
+                Qwen4SlotState& st = *f.st;
+                const BufferView S = st.gdn_state[st.gdn_cur].view(L.sub * ss, ss);
+                GdnConvRecurrentGatesArgs ra{};
+                ra.mixed = sc.mixed.view();
+                ra.conv_state_in = st.gdn_conv[st.conv_cur].view(L.sub * cs, cs);
+                ra.conv_w = G.conv;
+                ra.conv_state_out = st.gdn_conv[st.conv_cur ^ 1u].view(L.sub * cs, cs);
+                ra.a = sc.ga.view(); ra.b = sc.gb.view(); ra.a_log = G.a_log; ra.dt_bias = G.dt_bias;
+                ra.state_in = S; ra.state_out = S; ra.out = sc.gout.view();
+                ra.rows = rows; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
+                ra.a_stride = Hv; ra.b_stride = Hv;
+                if (f.mode == Mode::Verify) {
+                    ra.state_out = st.gdn_state[st.gdn_cur ^ 1u].view(L.sub * ss, ss);
+                    ra.write_tape = rows > 1; ra.tape = tape_view(st, L.sub); ra.tape_row_bytes = trb;
+                    ra.tape_mixed_off = gdn_tape_mixed_off(Hk, Hv);
+                }
+                Q4_TRY(k.gdn_conv_recurrent_gates(*stream, ra));
+            }
+        } else {
         if (f.mode == Mode::Batch && !no_m4_batch_conv) {
             GdnConvBatchArgs ba{};
             ba.w = G.conv; ba.slots = sc.gdn_conv_slots.view(uint64_t(L.sub) * kMaxDecodeBatch * sizeof(Qw4GdnConvBatchSlot));
@@ -2358,10 +2424,6 @@ struct Qwen4Engine::Impl {
             }
             Q4_TRY(k.gdn_conv(*stream, ca));
         }
-        const bool fuse_gdn_gates =
-            !no_p6h_decode_fuse && k.opts().p6h_decode_fuse &&
-            (f.mode == Mode::Batch ||
-             (f.mode != Mode::Prompt && !(f.mode == Mode::Verify && (rows > QW4_MAX_ROWS || (f.tree != nullptr && f.tree->is_tree != 0)))));
         if (!fuse_gdn_gates) {
             GdnGatesArgs gg{};
             gg.a = sc.ga.view(); gg.b = sc.gb.view(); gg.a_log = G.a_log; gg.dt_bias = G.dt_bias;
@@ -2440,6 +2502,7 @@ struct Qwen4Engine::Impl {
                 }
                 Q4_TRY(k.gdn_recurrent(*stream, ra));
             }
+        }
         }
         barrier();
         const bool fuse_gdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
@@ -3509,7 +3572,9 @@ struct Qwen4Engine::Impl {
             // M4 batched conv / KV append descriptors (same views as the per-slot M3 calls).
             if (mc.num_gdn() > 0) {
                 const uint64_t C = mc.gdn_conv_dim(), cs = uint64_t(3) * C * 2u;
+                const uint64_t sbs = uint64_t(mc.lin_v_heads) * 128u * 128u * 4u, Hv = mc.lin_v_heads;
                 auto* gcd = static_cast<Qw4GdnConvBatchSlot*>(sc.gdn_conv_slots.host_ptr);
+                auto* gcr = static_cast<Qw4GdnConvBatchGatesSlot*>(sc.gdn_conv_rec_slots.host_ptr);
                 for (uint32_t l = 0; l < mc.num_layers; ++l) {
                     const LayerWeights& L = w->layers[l];
                     if (L.full) continue;
@@ -3520,6 +3585,14 @@ struct Qwen4Engine::Impl {
                         d.state_in = st.gdn_conv[st.conv_cur].gpu_addr + uint64_t(L.sub) * cs;
                         d.y = sc.conv_out.gpu_addr + uint64_t(b) * C * 2u;
                         d.state_out = st.gdn_conv[st.conv_cur ^ 1u].gpu_addr + uint64_t(L.sub) * cs;
+
+                        Qw4GdnConvBatchGatesSlot& dr = gcr[size_t(L.sub) * kMaxDecodeBatch + b];
+                        dr.mixed = d.mixed;
+                        dr.conv_state_in = d.state_in;
+                        dr.conv_state_out = d.state_out;
+                        dr.state_in = st.gdn_state[st.gdn_cur].gpu_addr + uint64_t(L.sub) * sbs;
+                        dr.state_out = dr.state_in;
+                        dr.out = sc.gout.gpu_addr + uint64_t(b) * Hv * 128u * 2u;
                     }
                 }
             }
@@ -4464,6 +4537,14 @@ struct Qwen4Engine::Impl {
             } else if (q4_rotated) {
                 Q4_TRY(dq_head_rotate(h_draft, kk, &hx));  // DynamoQ: rotated Q4 head (σ_lm, WHT-128)
             }
+            if (df_t16 && !no_p6i_df_top16 && kk == 7u && V <= 262144u) {
+                HeadQ4Top16Args ta{};
+                ta.x = hx; ta.q4 = sc.head_q4.view(); ta.scales = sc.head_q4_scale.view();
+                ta.blk_val = sc.df_t16_bval.view(); ta.blk_id = sc.df_t16_bid.view();
+                ta.out_val = sc.df_t16_val.view(); ta.out_id = sc.df_t16_id.view();
+                ta.rows = kk; ta.vocab = V; ta.d = D;
+                return k.head_q4_top16(*stream, ta);
+            }
             HeadQ4GemvArgs ga{};
             ga.x = hx; ga.q4 = sc.head_q4.view(); ga.scales = sc.head_q4_scale.view(); ga.logits = sc.logits.view();
             ga.rows = kk; ga.vocab = V; ga.d = D;
@@ -4600,6 +4681,17 @@ struct Qwen4Engine::Impl {
     // M5: with the Q4-g64 draft head quantised, `screen` picks run the approximate Q4 argmax instead (a draft is only
     // a proposal: the verify frame decides every emitted token, so T = 0 output stays 0-bit == Off).
     Status mtp_pick(uint32_t j, bool screen, const BufferView& logits) {
+        if (screen && q2_draft_ok) {
+            HeadQ2ArgmaxArgs qa{};
+            qa.x = sc.mh.view(0, uint64_t(D) * 2u);
+            if (q2_rotated) Q4_TRY(dq_head_rotate(qa.x, 1, &qa.x));  // DynamoQ: Q2 head lives in the σ_lm basis
+            qa.q2 = sc.head_q2.view(); qa.scales = sc.head_q2_scale.view();
+            qa.blk_val = sc.hq4_blk_val.view(); qa.blk_id = sc.hq4_blk_id.view();
+            qa.out_id = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u); qa.out_val = sc.am_vals.view(uint64_t(j) * 4u, 4u);
+            qa.vocab = V; qa.d = D;
+            c_q2_drafts.fetch_add(1, std::memory_order_relaxed);
+            return k.head_q2_argmax(*stream, qa);
+        }
         if (screen && use_q4()) {
             HeadQ4ArgmaxArgs qa{};
             qa.x = sc.mh.view(0, uint64_t(D) * 2u);
@@ -5582,6 +5674,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6i_batch_nax = env_flag("DYNAMO_NO_P6I_BATCH_NAX");
     I.no_p6i_ple_batch = env_flag("DYNAMO_NO_P6I_PLE_BATCH");
     I.no_p6i_df_fuse = env_flag("DYNAMO_NO_P6I_DF_FUSE");
+    I.no_p6i_gdn_conv_fuse = env_flag("DYNAMO_NO_P6I_GDN_CONV_FUSE");
+    I.no_p6i_df_top16 = env_flag("DYNAMO_NO_P6I_DF_TOP16");
+    I.p6i_q2_draft = env_flag("DYNAMO_P6I_Q2_DRAFT");
     I.no_p6d_tree16 = env_flag(kEnvNoTree16);
     I.no_p6d_tree_branch = env_flag(kEnvNoTreeBranch);
     if (const char* ev = std::getenv("DYNAMO_P6D_BRANCH_THRESH"); ev != nullptr && ev[0] != '\0') {

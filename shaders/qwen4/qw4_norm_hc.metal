@@ -455,29 +455,11 @@ kernel void qw4_mtp_qsa_compress(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Phase I probe: qw4_rmsnorm_wht128 (IEEE-strict, 0-bit identical to qw4_rmsnorm + barrier + dyn_dq_wht128_rows).
+// Phase I: qw4_rmsnorm_wht128 (IEEE-strict, 0-bit identical to qw4_rmsnorm + barrier + dyn_dq_wht128_rows).
 // seg_len must be a multiple of 128; x / w / out 8-byte (or 16-byte for FP32 out) aligned per block.
-// Buffers: 0 x BF16 | 1 w BF16 [w_len] | 2 sign_bits u32 | 3 out (FP32 or BF16) | 4 params.
+// Buffers: 0 x BF16 | 1 w BF16 [w_len] | 2 sign_bits u32 | 3 out (FP32 or BF16) | 4 params (qw4_common.h).
 // Grid (n_seg, rows) x 256.
 // ---------------------------------------------------------------------------------------------------------
-struct Qw4RmsNormWhtParams {
-    uint  rows;
-    uint  n_seg;
-    uint  seg_len;
-    uint  x_row_stride;
-    uint  x_seg_stride;
-    uint  y_row_stride;
-    uint  y_seg_stride;
-    uint  w_len;
-    uint  add_one;
-    float eps;
-    uint  sign_mode;
-    uint  flags; // bit 0: OUT_BF16
-    uint  seed_lo;
-    uint  seed_hi;
-    uint  _pad0;
-    uint  _pad1;
-};
 
 kernel void qw4_rmsnorm_wht128(
     device const ushort*          x         [[buffer(0)]],

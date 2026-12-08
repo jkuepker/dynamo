@@ -878,6 +878,77 @@ struct Qw4PleHashConsts {
     qw4_u32 off[16];
 };
 
+// =========================================================================================================
+// Phase I ABI structs (GDN conv4+recurrent+gates, rmsnorm+wht128, Q4 top-16, Q2-g64 MTP draft head)
+// =========================================================================================================
+struct Qw4GdnConvRecurrentGatesParams {
+    qw4_u32 rows;
+    qw4_u32 hv;
+    qw4_u32 hk;
+    qw4_u32 x_stride;       // elements between rows of mixed (default C = 2*hk*128 + hv*128)
+    qw4_u32 write_out;
+    qw4_u32 write_tape;
+    qw4_u32 tape_row_bytes;
+    qw4_u32 tape_mixed_off; // byte offset of mixed_qkv inside a tape row
+    qw4_u32 a_stride;
+    qw4_u32 b_stride;
+    qw4_u32 a_row_step;     // batch step in elements for `a` (rows * a_stride)
+    qw4_u32 b_row_step;     // batch step in elements for `b` (rows * b_stride)
+};
+
+struct Qw4GdnConvBatchGatesSlot {
+    QW4_DPTR(const ushort) mixed;          // BF16 [rows, x_stride] pre-conv
+    QW4_DPTR(const ushort) conv_state_in;  // BF16 [3, C]
+    QW4_DPTR(ushort)       conv_state_out; // BF16 [3, C] (must not alias conv_state_in)
+    QW4_DPTR(const float)  state_in;       // F32 [hv, 128, 128]
+    QW4_DPTR(float)        state_out;      // F32 [hv, 128, 128] (may alias state_in)
+    QW4_DPTR(ushort)       out;            // BF16 [rows, hv, 128]
+};
+
+struct Qw4RmsNormWhtParams {
+    qw4_u32 rows;
+    qw4_u32 n_seg;
+    qw4_u32 seg_len;
+    qw4_u32 x_row_stride;
+    qw4_u32 x_seg_stride;
+    qw4_u32 y_row_stride;
+    qw4_u32 y_seg_stride;
+    qw4_u32 w_len;
+    qw4_u32 add_one;
+    qw4_f32 eps;
+    qw4_u32 sign_mode;
+    qw4_u32 flags; // bit 0: OUT_BF16
+    qw4_u32 seed_lo;
+    qw4_u32 seed_hi;
+    qw4_u32 _pad0;
+    qw4_u32 _pad1;
+};
+
+struct Qw4HeadQ4Top16Params {
+    qw4_u32 vocab;
+    qw4_u32 d;         // 512 / 1024 / 2048
+    qw4_u32 rows;      // 1..7
+    qw4_u32 n_blocks;  // top16_blocks(vocab) <= 256
+};
+
+struct Qw4HeadQ2Params {
+    qw4_u32 vocab;
+    qw4_u32 d;         // % 64 == 0 (quantize), 512 / 1024 / 2048 (argmax)
+    qw4_u32 groups;    // d / 64
+    qw4_u32 n_blocks;  // stage-1 threadgroups (stage 2 input count)
+};
+
+struct Qw4HeadQ2DqParams {
+    qw4_u32 vocab;
+    qw4_u32 d;           // % 64 == 0
+    qw4_u32 groups;      // d / 64
+    qw4_u32 group_size;  // DynamoQ scale group (64 | 128)
+    qw4_u32 scale_bf16;  // 1: scales are bf16, 0: fp16
+    qw4_u32 pad0;
+    qw4_u32 pad1;
+    qw4_u32 pad2;
+};
+
 static_assert(sizeof(Qw4GemvParams) == 48, "Qw4GemvParams layout");
 static_assert(sizeof(Qw4RouteParams) == 16, "Qw4RouteParams layout");
 static_assert(sizeof(Qw4MoeUnionParams) == 16, "Qw4MoeUnionParams layout");
@@ -943,7 +1014,19 @@ static_assert(sizeof(Qw4AttnSplitTreeParams) == 352, "Qw4AttnSplitTreeParams lay
 static_assert(sizeof(Qw4AttnDecodeTreeParams) == 352, "Qw4AttnDecodeTreeParams layout");
 static_assert(sizeof(Qw4KvAppendTreeParams) == 48, "Qw4KvAppendTreeParams layout");
 static_assert(sizeof(Qw4GatherRowsParams) == 32, "Qw4GatherRowsParams layout");
+static_assert(sizeof(Qw4GdnConvRecurrentGatesParams) == 48, "Qw4GdnConvRecurrentGatesParams layout");
+static_assert(sizeof(Qw4GdnConvBatchGatesSlot) == 48, "Qw4GdnConvBatchGatesSlot layout");
+static_assert(sizeof(Qw4RmsNormWhtParams) == 64, "Qw4RmsNormWhtParams layout");
+static_assert(sizeof(Qw4HeadQ4Top16Params) == 16, "Qw4HeadQ4Top16Params layout");
+static_assert(sizeof(Qw4HeadQ2Params) == 16, "Qw4HeadQ2Params layout");
+static_assert(sizeof(Qw4HeadQ2DqParams) == 32, "Qw4HeadQ2DqParams layout");
 #ifndef __METAL_VERSION__
+static_assert(offsetof(Qw4GdnConvBatchGatesSlot, conv_state_out) == 16 &&
+                  offsetof(Qw4GdnConvBatchGatesSlot, state_in) == 24 &&
+                  offsetof(Qw4GdnConvBatchGatesSlot, out) == 40,
+              "Qw4GdnConvBatchGatesSlot offsets");
+static_assert(offsetof(Qw4RmsNormWhtParams, eps) == 36 && offsetof(Qw4RmsNormWhtParams, flags) == 44,
+              "Qw4RmsNormWhtParams offsets");
 static_assert(offsetof(Qw4QsaBatchSlot, pool) == 16 && offsetof(Qw4QsaBatchSlot, pos0) == 24 &&
                   offsetof(Qw4QsaBatchSlot, rows) == 28 && offsetof(Qw4QsaBatchSlot, pos_offset) == 32,
               "Qw4QsaBatchSlot offsets");

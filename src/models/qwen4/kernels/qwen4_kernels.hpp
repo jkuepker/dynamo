@@ -219,6 +219,18 @@ enum class Kernel : uint32_t {
     GdnRecurrentBatchGates,
     AttnDecodeWht128,
     AttnMergeWht128,
+    // ---- Phase I: GDN conv+recurrent+gates, rmsnorm+wht128, Q4 top-16, Q2-g64 MTP draft head ----
+    GdnConvRecurrentGates,
+    GdnConvRecurrentBatchGates,
+    RmsNormWht128,
+    HeadQ4Top16Stage1C1,
+    HeadQ4Top16Stage1C2,
+    HeadQ4Top16Stage1C4,
+    HeadQuantizeQ2Bf16,
+    HeadQuantizeQ2DqI8,
+    HeadQ2ArgmaxStage1C1,
+    HeadQ2ArgmaxStage1C2,
+    HeadQ2ArgmaxStage1C4,
     Count
 };
 
@@ -301,6 +313,18 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_gdn_recurrent_batch_gates",
     "qw4_attn_decode_wht128",
     "qw4_attn_merge_wht128",
+    // ---- Phase I ----
+    "qw4_gdn_conv_recurrent_gates",
+    "qw4_gdn_conv_recurrent_batch_gates",
+    "qw4_rmsnorm_wht128",
+    "qw4_head_q4_top16_stage1_c1",
+    "qw4_head_q4_top16_stage1_c2",
+    "qw4_head_q4_top16_stage1_c4",
+    "qw4_head_quantize_q2_bf16",
+    "qw4_head_quantize_q2_dq_i8",
+    "qw4_head_q2_argmax_stage1_c1",
+    "qw4_head_q2_argmax_stage1_c2",
+    "qw4_head_q2_argmax_stage1_c4",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -333,8 +357,10 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::GdnRecurrentGates, "qw4_gdn_recurrent_gates") &&
                   kernel_name_is(Kernel::GdnRecurrentBatchGates, "qw4_gdn_recurrent_batch_gates") &&
                   kernel_name_is(Kernel::AttnDecodeWht128, "qw4_attn_decode_wht128") &&
-                  kernel_name_is(Kernel::AttnMergeWht128, "qw4_attn_merge_wht128"),
-              "M5 / P6 / P6h kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::AttnMergeWht128, "qw4_attn_merge_wht128") &&
+                  kernel_name_is(Kernel::GdnConvRecurrentGates, "qw4_gdn_conv_recurrent_gates") &&
+                  kernel_name_is(Kernel::HeadQ2ArgmaxStage1C4, "qw4_head_q2_argmax_stage1_c4"),
+              "M5 / P6 / P6h / P6i kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -782,6 +808,34 @@ struct GdnRecurrentGatesArgs {
     uint32_t   tape_row_bytes = 0;
     uint32_t   a_stride       = 0;
     uint32_t   b_stride       = 0;
+};
+
+// Phase I: GDN depthwise conv4 + recurrent + gates fused (0-bit == gdn_conv + gdn_recurrent_gates).
+struct GdnConvRecurrentGatesArgs {
+    BufferView mixed, conv_state_in, conv_w, conv_state_out;
+    BufferView a, b, a_log, dt_bias, state_in, state_out, out, tape;
+    uint32_t   rows           = 1;  // 1..8
+    uint32_t   hv             = 32;
+    uint32_t   hk             = 16;
+    uint32_t   x_stride       = 0;  // 0 => 2*hk*128 + hv*128
+    bool       write_out      = true;
+    bool       write_tape     = false;
+    uint32_t   tape_row_bytes = 0;  // 0 => gdn_tape_row_bytes(hk, hv)
+    uint32_t   tape_mixed_off = 0;  // 0 => gdn_tape_mixed_off(hk, hv)
+    uint32_t   a_stride       = 0;
+    uint32_t   b_stride       = 0;
+};
+
+struct GdnConvRecurrentBatchGatesArgs {
+    BufferView slots, conv_w, a, b, a_log, dt_bias; // slots: Qw4GdnConvBatchGatesSlot [batch]
+    uint32_t   batch      = 1; // 1..16
+    uint32_t   rows       = 1;
+    uint32_t   hv         = 32;
+    uint32_t   hk         = 16;
+    uint32_t   x_stride   = 0; // 0 => 2*hk*128 + hv*128
+    bool       write_out  = true;
+    uint32_t   a_stride   = 0;
+    uint32_t   b_stride   = 0;
 };
 
 struct GdnReplayArgs {
@@ -1491,6 +1545,61 @@ struct DqLmHeadArgmaxArgs {
     uint32_t   x_stride   = 0;   // 0 => k
     bool       scale_bf16 = false;
 };
+
+// Phase I: IEEE-strict fused RMSNorm + WHT-128 (0-bit == rmsnorm + dyn_dq_wht128_rows).
+struct RmsNormWhtArgs {
+    BufferView x, w, sign_bits, out; // BF16 x/w, U32 sign_bits (sign_mode==1), FP32 or BF16 out
+    uint32_t   rows         = 1;
+    uint32_t   n_seg        = 1;
+    uint32_t   seg_len      = 0;     // multiple of 128
+    uint32_t   x_row_stride = 0;
+    uint32_t   x_seg_stride = 0;
+    uint32_t   y_row_stride = 0;
+    uint32_t   y_seg_stride = 0;
+    uint32_t   w_len        = 0;
+    bool       add_one      = true;
+    float      eps          = kRmsEps;
+    uint32_t   sign_mode    = 2;
+    uint64_t   seed         = 0;
+    bool       out_bf16     = false;
+};
+
+// Phase I: fused Q4-g64 GEMV + block top-16 Stage 1 -> existing LogitsTop16Stage2 (R = 1..7, vocab <= 262144).
+struct HeadQ4Top16Args {
+    BufferView x, q4, scales; // BF16 [rows, d], U8 [vocab, d/2], F16 [vocab, d/64]
+    BufferView blk_val, blk_id, out_val, out_id; // same views as LogitsTop16Args
+    uint32_t   rows  = 1;
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;     // 512 / 1024 / 2048
+};
+
+// Phase I: Q2-g64 MTP draft head (143.0 MB at Qwen4 248320x2048 vs 270.2 MB Q4-g64).
+inline constexpr uint64_t head_q2_bytes(uint32_t vocab, uint32_t d) { return uint64_t(vocab) * d / 4u; }
+inline constexpr uint64_t head_q2_total_bytes(uint32_t vocab, uint32_t d) {
+    return head_q2_bytes(vocab, d) + head_q4_scale_bytes(vocab, d);
+}
+static_assert(head_q2_bytes(248320, 2048) == 127139840ull && head_q2_total_bytes(248320, 2048) == 143032320ull,
+              "Q2-g64 lm_head footprint at Qwen4 geometry (143.0 MB)");
+
+struct HeadQ2QuantArgs {
+    BufferView w, q2, scales; // BF16 [vocab, d], U8 [vocab, d/4], F16 [vocab, d/64]
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;
+};
+
+struct DqHeadQ2QuantArgs {
+    BufferView q, s, q2, scales; // INT8 [vocab, d], F16|BF16 [vocab, d/group_size], Q2 outputs
+    uint32_t   vocab      = 0;
+    uint32_t   d          = 0;
+    uint32_t   group_size = 128;
+    bool       scale_bf16 = false;
+};
+
+struct HeadQ2ArgmaxArgs {
+    BufferView x, q2, scales, blk_val, blk_id, out_id, out_val;
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0; // 512 / 1024 / 2048
+};
 constexpr uint64_t dq_lm_head_argmax_scratch_bytes(uint32_t rows, uint32_t n) noexcept {
     const uint64_t blks = (n + 31u) / 32u;
     const uint64_t bsz = (uint64_t(rows) * blks * 4u + 255u) & ~255ull;
@@ -1692,6 +1801,14 @@ public:
     Status rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGatedWhtArgs& a) const;
     Status swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const;
     Status dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownCombineArgs& a) const;
+    // ---- Phase I ----
+    Status gdn_conv_recurrent_gates(MetalCommandStream& s, const GdnConvRecurrentGatesArgs& a) const;
+    Status gdn_conv_recurrent_batch_gates(MetalCommandStream& s, const GdnConvRecurrentBatchGatesArgs& a) const;
+    Status rmsnorm_wht128(MetalCommandStream& s, const RmsNormWhtArgs& a) const;
+    Status head_q4_top16(MetalCommandStream& s, const HeadQ4Top16Args& a) const;
+    Status head_quantize_q2_bf16(MetalCommandStream& s, const HeadQ2QuantArgs& a) const;
+    Status dq_head_quantize_q2(MetalCommandStream& s, const DqHeadQ2QuantArgs& a) const;
+    Status head_q2_argmax(MetalCommandStream& s, const HeadQ2ArgmaxArgs& a) const;
     // FAST NAX MoE prefill pipelines resolve lazily and OUTSIDE the all-or-nothing Kernel table (a miss only
     // disables this path; the FP8 / FITQ engines never call it).
     Status init_dq_nax(MetalDevice& dev);
