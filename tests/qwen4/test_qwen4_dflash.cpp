@@ -2015,6 +2015,22 @@ void section_df2_p6h_rollback() {
     CHECK(h_d1 == h_d2 && cd > 0.999);
     std::printf("[n] default (BM=16 wide ingest): deterministic %s, hfinal cosine vs rollback %.6f\n",
                 h_d1 == h_d2 ? "yes" : "NO", cd);
+    // DYNAMO_NO_P6H_NAX_BM16=1 at load disables the wide BM=16 ingest (and stays disabled through the setters).
+    ::setenv("DYNAMO_NO_P6H_NAX_BM16", "1", 1);
+    std::unique_ptr<Qwen4DFlash2> nobm;
+    load(&nobm);
+    ::unsetenv("DYNAMO_NO_P6H_NAX_BM16");
+    if (nobm) {
+        CHECK(nobm->p6h_opt());
+        CHECK(!nobm->p6h_wide_bm16());
+        nobm->set_p6h_wide_bm16(true);
+        CHECK(!nobm->p6h_wide_bm16());
+        std::vector<uint16_t> h_nb;
+        run(*nobm, &h_nb);
+        CHECK(h_nb == h_off);  // BM=64 wide ingest + gemv_ro1 => bit-exact vs the rolled-back drafter
+        std::printf("[n] DYNAMO_NO_P6H_NAX_BM16=1: p6h_wide_bm16() == %d, hfinal %s unfused\n",
+                    int(nobm->p6h_wide_bm16()), h_nb == h_off ? "0-bit ==" : "DIFFERS from");
+    }
 }
 
 int main(int argc, char** argv) {

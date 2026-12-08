@@ -91,7 +91,7 @@ struct FitqOpts {
     bool opt        = true;   // !DYNAMO_NO_P6B_FITQ_OPT
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
     bool gemv_ro1   = true;   // !DYNAMO_NO_P6H_GEMV_RO1: rot_out == 1 packed GEMV via the barrier-free dyn_fitq_gemv_ro1_* (0-bit)
-    bool bm16       = true;   // !DYNAMO_NO_P6H_NAX_BM16: linear() uses the BM=16 tile for rot_out == 1 when M <= 32 || (N <= 512 && M <= 64)
+    bool bm16       = true;   // !DYNAMO_NO_P6H_NAX_BM16: linear() uses the BM=16 tile for rot_out == 1 when M <= 64
 };
 
 FitqOpts fitq_opts_from_env() noexcept;

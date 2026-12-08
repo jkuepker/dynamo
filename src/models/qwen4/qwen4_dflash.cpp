@@ -921,7 +921,8 @@ Status Qwen4DFlash2::init_common(MetalDevice& dev, const DFlash2Options& opts) {
         }
         // Proven-winner defaults (all behind DYNAMO_NO_P6H_DF_OPT): gemv_ro1 for T <= 8, BM=16 for ingest n > 8.
         const char* nw = std::getenv("DYNAMO_NO_P6H_WIDE_BM16");
-        p6h_wide_bm16_ = p6h_nax16_ok_ && !(nw != nullptr && nw[0] != '\0' && std::string_view(nw) != "0");
+        p6h_bm16_ = fitq_k_ != nullptr && fitq_k_->opts().bm16;  // DYNAMO_NO_P6H_NAX_BM16=1 clears it
+        p6h_wide_bm16_ = p6h_bm16_ && p6h_nax16_ok_ && !(nw != nullptr && nw[0] != '\0' && std::string_view(nw) != "0");
         p6h_ro1_ = fitq_k_ != nullptr && fitq_k_->opts().gemv_ro1;
         apply_fitq_p6h();
     }
@@ -1281,7 +1282,7 @@ void Qwen4DFlash2::apply_fitq_p6h() noexcept {
     if (!fitq_k_) return;
     FitqOpts o = fitq_k_->opts();
     o.gemv_ro1 = p6h_opt_on_ && p6h_ro1_;  // p6h off => the exact pre-Phase-H kernels
-    o.bm16 = p6h_opt_on_ && p6h_wide_bm16_;
+    o.bm16 = p6h_opt_on_ && p6h_bm16_ && p6h_wide_bm16_;
     fitq_k_->set_opts(o);
 }
 

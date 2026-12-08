@@ -252,15 +252,17 @@ public:
     void set_p6h_opt(bool on) noexcept;
     // Wide ingest (n > 8) BM=16 tile (default on; tolerance-equal to the BM=64 path, 6.5x faster at 64 / 128 rows).
     void set_p6h_wide_bm16(bool on) noexcept {
-        p6h_wide_bm16_ = on && p6h_nax16_ok_;
+        p6h_wide_bm16_ = on && p6h_nax16_ok_ && p6h_bm16_;
         apply_fitq_p6h();
     }
     bool p6h_wide_bm16() const noexcept { return p6h_wide_bm16_; }
     bool p6h_opt() const noexcept { return p6h_opt_on_; }
-    // Experimental (ABBA-gated, default off; env DYNAMO_P6H_DF_NAX16=1 / DYNAMO_P6H_GEMV_RO1=1 at load):
+    // Defaults (all on while the fused path is on): ro1 (gemv_ro1), wide BM=16 ingest. Rollbacks at load:
+    //   DYNAMO_NO_P6H_DF_OPT=1 (everything), DYNAMO_NO_P6H_GEMV_RO1=1, DYNAMO_NO_P6H_NAX_BM16=1 (also disables the
+    //   wide BM=16 ingest), DYNAMO_NO_P6H_WIDE_BM16=1. Experimental, default off: DYNAMO_P6H_DF_NAX16=1 (block nax16).
     //   nax16  : fused block / ingest(n <= 8) projections run rotation -> BF16 + row sums -> gemm_nax_bm16 (FAST,
     //            tolerance-equal, NOT bit-equal to the STRICT GEMV); also routes ingest(n > 8) through BM=16.
-    //   ro1    : rot_out == 1 packed GEMVs use dyn_fitq_gemv_ro1_* (STRICT, bit-identical to dyn_fitq_gemv_*).
+    //   ro1    : rot_out == 1 packed GEMVs use dyn_fitq_gemv_ro1_* (STRICT, bit-identical to dyn_fitq_gemv_*; default on).
     void set_p6h_nax16(bool on) noexcept { p6h_nax16_ = on && p6h_opt_on_ && p6h_nax16_ok_; }
     bool p6h_nax16() const noexcept { return p6h_nax16_; }
     void set_p6h_gemv_ro1(bool on) noexcept;
@@ -377,7 +379,8 @@ private:
     bool                p6h_nax16_ = false;   // see set_p6h_nax16()
     bool                p6h_nax16_ok_ = false;  // every linear has rot_out == 1
     bool                p6h_env_off_ = false;   // DYNAMO_NO_P6H_DF_OPT was set at load
-    bool                p6h_ro1_ = true;        // desired gemv_ro1 while p6h is on (default !DYNAMO_NO_P6H_GEMV_RO1)
+    bool                p6h_bm16_ = true;       // FitqKernels bm16 as resolved at load (!DYNAMO_NO_P6H_NAX_BM16)
+    bool                p6h_ro1_ = true;      // desired gemv_ro1 while p6h is on (default !DYNAMO_NO_P6H_GEMV_RO1)
     bool                p6h_wide_bm16_ = false; // BM=16 in encode_ingest_wide (default !DYNAMO_NO_P6H_WIDE_BM16)
     void                apply_fitq_p6h() noexcept;
     struct FqRot {
