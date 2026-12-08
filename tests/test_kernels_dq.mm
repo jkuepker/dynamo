@@ -2913,6 +2913,206 @@ void test_bench_p6h() {
     report(ok, "bench_p6h dispatches completed (timings are informational)");
 }
 
+// =====================================================================================================================
+// P6K: dense NAX p0+half+hoist4 (DQ_MODE_NO_P6K_OPT = 1u << 8). Exercises BOTH ON and NO_P6K_OPT vs FP64 oracle and
+// verifies parity across shapes, scale dtypes, KGs, M values, and epilogues.
+// =====================================================================================================================
+void test_p6k_opts() {
+    std::printf("\n-- p6k_opts: DQ_MODE_NO_P6K_OPT bit, ON == NO_P6K_OPT (0-bit, i8/i4/i2) & FP64 oracle --\n");
+    const uint32_t bit_check = (1u << 8);
+    const bool no_collide =
+        (bit_check & (kDqModeOutF32 | kDqModeResidual | kDqScaleBf16 | kDqModeHcFuse | kDqModeNoP6hOpt)) == 0u;
+    report(no_collide, "DQ_MODE_NO_P6K_OPT (1u << 8) does not collide with kDqMode* / kDqScaleBf16 / kDqModeNoP6hOpt");
+
+    struct Shape {
+        uint32_t k, n, G;
+    };
+    // Covers KG <= 32 (odd & even: 5, 16, 32) and KG > 32 (odd & even: 35, 48, 64), G in {64, 128}, ragged N.
+    const Shape shapes[] = {{640, 200, 128},  {2048, 200, 128}, {4096, 520, 128}, {4480, 136, 128},
+                            {6144, 136, 128}, {2048, 2048, 128}, {2048, 200, 64},  {4096, 136, 64}};
+    uint64_t seed = 0x6B00;
+    for (uint32_t bits : {8u, 4u, 2u}) {
+        if (bits == 2u && !DK().has_kernel(DqKernel::NaxI2)) {
+            note("dyn_dq_gemm_nax_i2 unavailable (metal4.1 TU absent) — skipped");
+            continue;
+        }
+        MetalPipeline mp;
+        if (!g_gpu->dev->get_pipeline(dq_kernel_name(dq_nax_kernel(bits)), &mp).ok()) {
+            report(false, "missing %s", dq_kernel_name(dq_nax_kernel(bits)));
+            continue;
+        }
+        for (const Shape& sh : shapes) {
+            const uint32_t K = sh.k, N = sh.n, G = sh.G, KG = K / G, Mmax = 150;
+            ++seed;
+            const bool use_bf16_scales = ((&sh - shapes) % 2) == 1;
+            HostW w = make_w(N, K, bits, G, seed, use_bf16_scales);
+            if (!w.bf) {
+                const uint16_t sub[3] = {0x0001, 0x03FF, 0x0155};
+                for (size_t i = 0; i < w.s.size(); i += 7) w.s[i] = sub[(i / 7) % 3];
+            }
+            DevW d = upload(w);
+            const std::vector<float> xf = rand_vec(size_t(Mmax) * K, ++seed, 2.0);
+            const std::vector<uint16_t> xb = to_bf(xf);
+            const std::vector<float> xr = from_bf(xb);
+            const std::vector<uint32_t> ns = all_rows(N);
+            const std::vector<double> ref = oracle(w, xr, Mmax, K, ns);
+
+            std::vector<uint16_t> xbp(size_t(Mmax) * (K + 16), 0);
+            for (uint32_t m = 0; m < Mmax; ++m)
+                for (uint32_t k = 0; k < K; ++k) xbp[size_t(m) * (K + 16) + k] = xb[size_t(m) * K + k];
+            Buf dx = upload_vec(xb), dxp = upload_vec(xbp);
+            const uint32_t tg_bytes = dq_nax_tg_bytes(false, kDqNaxBM, KG, true);
+
+            double worst_rel = 0.0;
+            size_t diff_bits = 0;
+            bool ran = true, bounds_ok = true;
+            for (uint32_t M : {1u, 17u, 65u, 150u}) {
+                // 0: BF16 y | 1: FP32 y | 2: residual | 3: strided y | 4: hc_fuse | 5: strided x
+                for (int epi = 0; epi < 6; ++epi) {
+                    constexpr uint32_t HC = 2;
+                    Buf y_on = make_buf(uint64_t(Mmax) * (N + 16) * 4), y_off = make_buf(uint64_t(Mmax) * (N + 16) * 4);
+                    Buf hc_on = make_buf(uint64_t(Mmax) * HC * N * 2), hc_off = make_buf(uint64_t(Mmax) * HC * N * 2);
+                    Buf inj = make_buf(uint64_t(Mmax) * HC * 2);
+                    for (size_t i = 0; i < size_t(Mmax) * (N + 16) * 2; ++i) {
+                        y_on.as<uint16_t>()[i] = 0x3F80;
+                        y_off.as<uint16_t>()[i] = 0x3F80;
+                    }
+                    for (size_t i = 0; i < size_t(Mmax) * HC * N; ++i) {
+                        hc_on.as<uint16_t>()[i] = 0x3F80;
+                        hc_off.as<uint16_t>()[i] = 0x3F80;
+                    }
+                    for (size_t i = 0; i < size_t(Mmax) * HC; ++i) inj.as<uint16_t>()[i] = 0x3F00;
+                    for (int on = 0; on < 2; ++on) {
+                        DqNaxParams p{};
+                        p.M = M; p.N = N; p.K = K; p.G = G;
+                        p.x_stride = (epi == 5) ? (K + 16) : K;
+                        p.y_stride = (epi == 3) ? (N + 16) : N;
+                        p.amode = 0u;
+                        p.mode = (w.bf ? kDqScaleBf16 : 0u) | (on ? 0u : (1u << 8));
+                        if (epi == 1) p.mode |= kDqModeOutF32;
+                        if (epi == 2) p.mode |= kDqModeResidual;
+                        if (epi == 4) {
+                            p.mode |= kDqModeHcFuse;
+                            p.hc_count = HC;
+                            p.hc_row_stride = HC * N;
+                            p.inj_stride = HC;
+                        }
+                        Buf& y = on ? y_on : y_off;
+                        Buf& hc = on ? hc_on : hc_off;
+                        const BufferView bufs[7] = {d.w.q, d.w.scales, (epi == 5 ? dxp : dx).view(), dx.view(),
+                                                    y.view(), hc.view(), inj.view()};
+                        const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                            s.dispatch_threadgroups(mp, (N + 63u) / 64u, (M + 63u) / 64u, 1u, 128u, 1u, 1u, bufs, 7u,
+                                                    &p, sizeof(p), tg_bytes);
+                            return Status::Ok();
+                        });
+                        if (!st.ok()) {
+                            ran = false;
+                            report(false, "p6k_opts: %s", st.message.c_str());
+                        }
+                    }
+                    if (epi == 1) {
+                        const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
+                        const Err ef = compare(refM, gather_rows(y_on.as<float>(), M, N, ns));
+                        worst_rel = std::max(worst_rel, ef.rel_l2 * 20.0);
+                        for (size_t i = 0; i < size_t(M) * N; ++i) {
+                            if (y_on.as<uint32_t>()[i] != y_off.as<uint32_t>()[i]) ++diff_bits;
+                        }
+                    } else if (epi == 4) {
+                        for (size_t i = 0; i < size_t(M) * HC * N; ++i) {
+                            if (hc_on.as<uint16_t>()[i] != hc_off.as<uint16_t>()[i]) ++diff_bits;
+                        }
+                    } else {
+                        const uint32_t ystr = (epi == 3) ? (N + 16) : N;
+                        if (epi == 0) {
+                            const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
+                            const Err eb = compare(refM, gather_rows_bf(y_on.as<uint16_t>(), M, N, ns));
+                            worst_rel = std::max(worst_rel, eb.rel_l2);
+                            for (size_t i = size_t(M) * N; i < size_t(Mmax) * N; ++i)
+                                bounds_ok &= y_on.as<uint16_t>()[i] == 0x3F80;
+                        }
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t n = 0; n < N; ++n) {
+                                if (y_on.as<uint16_t>()[size_t(m) * ystr + n] !=
+                                    y_off.as<uint16_t>()[size_t(m) * ystr + n]) {
+                                    ++diff_bits;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            report(ran && bounds_ok && worst_rel <= 2e-3 && diff_bits == 0u,
+                   "%s G=%-3u [%4u->%4u] KG=%2u P6K ON == NO_P6K_OPT (0-bit, diff=%zu) & FP64 oracle rel_l2 %.1e, "
+                   "bounds %s%s",
+                   bits_name(bits), G, K, N, KG, diff_bits, worst_rel, bounds_ok ? "ok" : "VIOLATED",
+                   w.bf ? " (bf16)" : "");
+        }
+    }
+}
+
+void test_bench_p6k() {
+    std::printf("\n-- bench_p6k: WHT-INT8-g128 dense NAX (DQ_A_BF16) P6K ON vs NO_P6K_OPT paired ABBA x7 (cycle 0 dropped) --\n");
+    bool ok = true;
+    MetalPipeline p_i8, p_i4;
+    if (!g_gpu->dev->get_pipeline("dyn_dq_gemm_nax_i8", &p_i8).ok() ||
+        !g_gpu->dev->get_pipeline("dyn_dq_gemm_nax_i4", &p_i4).ok()) {
+        report(false, "missing dyn_dq_gemm_nax_{i8,i4}");
+        return;
+    }
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 8192}, {2048, 4096}, {4096, 2048}, {2048, 6144}};
+    const uint32_t Ms[] = {128u, 1024u, 2048u, 4096u};
+    for (uint32_t bits : {8u, 4u}) {
+        MetalPipeline& mp = (bits == 8u) ? p_i8 : p_i4;
+        double geo_log = 0.0;
+        int n_cases = 0;
+        for (const Shape& sh : shapes) {
+            const uint32_t K = sh.k, N = sh.n, G = 128u, KG = K / G;
+            const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+            Buf big = make_buf(align_up(wb, 16384) + align_up(sb, 16384));
+            std::memset(big.as<void>(), 0x5A, size_t(wb));
+            uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + align_up(wb, 16384));
+            for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = 0x2C00;
+            Buf dx = upload_vec(to_bf(rand_vec(size_t(4096) * K, 5, 2.0)));
+            Buf y = make_buf(uint64_t(4096) * N * 2);
+            const BufferView bufs[7] = {big.at(0, wb), big.at(align_up(wb, 16384), sb), dx.view(), dx.view(),
+                                        y.view(), y.view(), y.view()};
+            const uint32_t tg_bytes = dq_nax_tg_bytes(false, kDqNaxBM, KG, true);
+            for (uint32_t M : Ms) {
+                const uint32_t iters = (M <= 128u) ? 16u : (M <= 2048u ? 8u : 4u);
+                auto run_v = [&](uint32_t v) -> double {
+                    DqNaxParams p{};
+                    p.M = M; p.N = N; p.K = K; p.G = G;
+                    p.x_stride = K; p.y_stride = N; p.amode = 0u;
+                    p.mode = (v == 0u) ? (1u << 8) : 0u;  // 0 = NO_P6K_OPT (main), 1 = P6K ON
+                    auto enc = [&](MetalCommandStream& s) -> Status {
+                        for (uint32_t i = 0; i < iters; ++i) {
+                            s.dispatch_threadgroups(mp, (N + 63u) / 64u, (M + 63u) / 64u, 1u, 128u, 1u, 1u, bufs, 7u,
+                                                    &p, sizeof(p), tg_bytes);
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        }
+                        return Status::Ok();
+                    };
+                    time_frame(enc, iters, &ok);
+                    return time_frame(enc, iters, &ok);
+                };
+                const AbRes r = abba(2, 7, run_v);
+                const double ratio = r.med[0] / r.med[1];
+                geo_log += std::log(ratio);
+                ++n_cases;
+                std::printf("  [P6K i%u ABBA] [%u->%u] M=%4u | NO_P6K %7.1f us | P6K %7.1f us (%.3fx, spread %.3f..%.3f)\n",
+                            bits, K, N, M, r.med[0], r.med[1], ratio, r.lo[1] > 0 ? r.lo[0] / r.hi[1] : 0.0,
+                            r.hi[0] / r.lo[1]);
+            }
+        }
+        std::printf("  [P6K i%u GEOMEAN across %d cases] %.4fx\n", bits, n_cases, std::exp(geo_log / n_cases));
+    }
+    report(ok, "bench_p6k dispatches completed (timings are informational)");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -2963,7 +3163,8 @@ int main(int argc, char** argv) {
                            {"bench_bm16", test_bench_bm16}, {"argmax_fused", test_argmax_fused},
                            {"gemv_r16", test_gemv_r16},
                            {"r16_opts", test_r16_opts},     {"bench_r16", test_bench_r16},
-                           {"p6h_opts", test_p6h_opts},     {"bench_p6h", test_bench_p6h, true}};
+                           {"p6h_opts", test_p6h_opts},     {"bench_p6h", test_bench_p6h, true},
+                           {"p6k_opts", test_p6k_opts},     {"bench_p6k", test_bench_p6k, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

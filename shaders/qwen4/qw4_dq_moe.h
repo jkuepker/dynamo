@@ -88,6 +88,12 @@ struct Qw4DqMoeParams {
 // BM=32x128 won 1.25x-1.46x (32 floats/CT, 4.125 KiB TG, half the hs reads and half the TGs).
 #define QW4_DQ_NAX_DN_BM     32u   // down assignment rows per tile (one expert per tile)
 #define QW4_DQ_NAX_DN_BN_128 128u  // down output columns per tile
+#define QW4_DQ_NAX_GU_BM_16  16u   // Phase K: BM=16 gate_up zero-copy gather tile rows
+
+// P6K rollback (DYNAMO_NO_P6K_DQ_NAX=1): carried in Qw4DqMoeNaxParams::bucket (bit 8).
+#ifndef DQ_MODE_NO_P6K_OPT
+#define DQ_MODE_NO_P6K_OPT (1u << 8)
+#endif
 
 struct Qw4DqMoeNaxParams {
     qw4_u32 n_assign;    // tokens * top_k
@@ -101,7 +107,7 @@ struct Qw4DqMoeNaxParams {
     qw4_u32 sign_mode;   // σ_dn (fused down-input WHT-128)
     qw4_u32 seed_lo;
     qw4_u32 seed_hi;
-    qw4_u32 bucket;      // gate_up / down: bit-width bucket of this dispatch (0 INT8, 1 INT4)
+    qw4_u32 bucket;      // gate_up / down: bit-width bucket (0 INT8, 1 INT4) | optional DQ_MODE_NO_P6K_OPT (bit 8)
 };
 
 // qw4_dq_head_quantize_q4_g64_i8: DynamoQ WHT-INT8 lm_head [V, D] (group scales [V, D / group]) -> Q4-g64 draft head
@@ -181,6 +187,8 @@ static_assert(sizeof(Qw4SwigluWhtParams) == 48, "Qw4SwigluWhtParams size");
 static_assert(sizeof(Qw4DqMoeDownCombineParams) == 64, "Qw4DqMoeDownCombineParams size");
 static_assert(sizeof(Qw4DqExpertRef) == 72, "Qw4DqExpertRef must be 72 B on host and GPU");
 static_assert(QW4_DQ_NAX_DN_BM <= QW4_DQ_NAX_BM, "QW4_DQ_NAX_DN_BM must be <= QW4_DQ_NAX_BM for max_tiles");
+static_assert(QW4_DQ_NAX_GU_BM_16 == 16u, "QW4_DQ_NAX_GU_BM_16 must be 16");
+static_assert((DQ_MODE_NO_P6K_OPT & 0xFFu) == 0u, "DQ_MODE_NO_P6K_OPT must not collide with bucket/mode low bits");
 static_assert(offsetof(Qw4DqExpertRef, bits_gu) == 48 && offsetof(Qw4DqExpertRef, scale_flags) == 64,
               "Qw4DqExpertRef layout");
 static_assert(sizeof(Qw4DqMoeParams) == 48, "Qw4DqMoeParams size");
