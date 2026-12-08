@@ -253,7 +253,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6f_dq_head_screen   = !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
     opts_.p6h_decode_fuse      = !env_flag("DYNAMO_NO_P6H_DECODE_FUSE");
     opts_.p6h_dq_nax_opt       = !env_flag("DYNAMO_NO_P6H_DQ_NAX_OPT");
-    opts_.p6h_dq_moe_zcg       = !env_flag("DYNAMO_NO_P6H_DQ_MOE_ZCG");
+    opts_.p6h_dq_moe_zcg       = env_flag("DYNAMO_P6H_DQ_MOE_ZCG");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));

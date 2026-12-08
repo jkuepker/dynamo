@@ -396,7 +396,7 @@ struct Qwen4KernelOpts {
     uint32_t m5_batch_screen_hi = 3;
     bool     p6h_decode_fuse    = true;  // !DYNAMO_NO_P6H_DECODE_FUSE
     bool     p6h_dq_nax_opt     = true;  // !DYNAMO_NO_P6H_DQ_NAX_OPT
-    bool     p6h_dq_moe_zcg     = true;  // !DYNAMO_NO_P6H_DQ_MOE_ZCG (zero-copy gate_up_gather)
+    bool     p6h_dq_moe_zcg     = false; // DYNAMO_P6H_DQ_MOE_ZCG=1 opt-in (16 KiB 2-TG/core wins +25% at 4K)
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
