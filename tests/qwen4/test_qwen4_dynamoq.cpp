@@ -4095,6 +4095,74 @@ void test_e2e_p6j_wiring(const fs::path& fx) {
     std::printf("  [P6j wiring] HC_MIX_WHT (0-bit) + DQ_MOE_PREFILL + BATCH_LM_NAX + SH_BATCH_NAX: PASS\n");
 }
 
+void test_e2e_p6k_wiring(const fs::path& fx) {
+    std::printf("[TEST] P6k DynamoQ wiring & rollback flags (DQ_NAX / DQ_MOE_ZCG16 / DECODE_FUSE)\n");
+    const fs::path bundle = fx / "tiny-dq.dynamo";
+    auto cfg_for = [&](uint32_t nseq) {
+        EngineConfig c = make_cfg(bundle, 128, false);
+        c.strict_rows_exact = false;
+        c.max_num_seqs = nseq;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> e_def, e_no_nax, e_no_zcg16, e_no_dec;
+    CHECK_OK(open_engine(cfg_for(8u), &e_def));
+    {
+        ScopedEnv se("DYNAMO_NO_P6K_DQ_NAX", "1");
+        CHECK_OK(open_engine(cfg_for(8u), &e_no_nax));
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6K_DQ_MOE_ZCG16", "1");
+        CHECK_OK(open_engine(cfg_for(8u), &e_no_zcg16));
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6K_DECODE_FUSE", "1");
+        CHECK_OK(open_engine(cfg_for(8u), &e_no_dec));
+    }
+    if (!e_def || !e_no_nax || !e_no_zcg16 || !e_no_dec) return;
+
+    auto cos_sim = [](const float* a, const float* b, size_t n) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            dot += double(a[i]) * double(b[i]);
+            na += double(a[i]) * double(a[i]);
+            nb += double(b[i]) * double(b[i]);
+        }
+        const double d = std::sqrt(na) * std::sqrt(nb);
+        return d > 0.0 ? dot / d : (na == nb ? 1.0 : 0.0);
+    };
+    const std::vector<int32_t> p64 = make_ids(64, 711, e_def->config().eos_id, {});
+    DebugForwardOptions po;
+    po.all_logits = true;
+    po.greedy_tokens = 8;
+    DebugForwardResult r_def, r_nax, r_zcg16, r_dec;
+    CHECK_OK(e_def->debug_forward(p64, po, &r_def));
+    CHECK_OK(e_no_nax->debug_forward(p64, po, &r_nax));
+    CHECK_OK(e_no_zcg16->debug_forward(p64, po, &r_zcg16));
+    CHECK_OK(e_no_dec->debug_forward(p64, po, &r_dec));
+    // P6K dense NAX opt is 0-bit identical to DYNAMO_NO_P6K_DQ_NAX=1.
+    CHECK(r_def.gen_tokens == r_nax.gen_tokens && bit_diff(r_def.logits, r_nax.logits) == 0 &&
+          bit_diff(r_def.gen_logits, r_nax.gen_logits) == 0);
+    // P6K DECODE_FUSE is 0-bit identical to DYNAMO_NO_P6K_DECODE_FUSE=1.
+    CHECK(r_def.gen_tokens == r_dec.gen_tokens && bit_diff(r_def.logits, r_dec.logits) == 0 &&
+          bit_diff(r_def.gen_logits, r_dec.gen_logits) == 0);
+    // P6K ZCG16 matches prompt tokens + cos >= 0.9999 vs gather+BM32.
+    CHECK(r_def.gen_tokens == r_zcg16.gen_tokens && !r_def.logits.empty() &&
+          cos_sim(r_def.logits.data(), r_zcg16.logits.data(), r_def.logits.size()) >= 0.9999);
+    // Check B=2 and B=8 decode_batch 0-bit determinism vs DYNAMO_NO_P6K_DECODE_FUSE=1 (exercises R=2 and R=8 down_inj).
+    for (uint32_t B : {2u, 8u}) {
+        std::vector<std::vector<int32_t>> ps;
+        for (uint32_t b = 0; b < B; ++b) ps.push_back(make_ids(16u + b, 850u + b * 3u, e_def->config().eos_id, {}));
+        std::vector<DebugForwardResult> a, b;
+        CHECK_OK(e_def->debug_decode_batch(ps, 4, &a));
+        CHECK_OK(e_no_dec->debug_decode_batch(ps, 4, &b));
+        CHECK(a.size() == B && b.size() == B);
+        for (uint32_t i = 0; i < B; ++i) {
+            CHECK(a[i].gen_tokens == b[i].gen_tokens && bit_diff(a[i].gen_logits, b[i].gen_logits) == 0);
+        }
+    }
+    std::printf("  [P6k wiring] DQ_NAX (0-bit) + DQ_MOE_ZCG16 (cos>=0.9999) + DECODE_FUSE (0-bit, R=2/8): PASS\n");
+}
+
 void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
     const std::vector<int32_t> prompt = make_ids(48, 808, 273, {});
     std::vector<std::vector<int32_t>> batch_prompts;
@@ -4223,6 +4291,7 @@ int test_e2e(bool keep) {
     test_e2e_p6g_rollback(tmp.path, have_fp8);
     test_e2e_p6h_rollback(tmp.path, have_fp8);
     test_e2e_p6j_wiring(tmp.path);
+    test_e2e_p6k_wiring(tmp.path);
     if (keep) tmp.path.clear();
     return 0;
 }

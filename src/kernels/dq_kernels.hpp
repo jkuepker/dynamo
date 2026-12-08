@@ -64,6 +64,8 @@ struct DqOpts {
     //   * staged A: no leading barrier at kb == 0, paired op.run for G == 64;
     //   * L2 M-tile swizzle swz_log = 3 / 4 on large grids.
     bool p6h_dq_nax_opt = true;
+    // !DYNAMO_NO_P6K_DQ_NAX: Phase K Bf16-A p0-only + half scale preload + float4 scale hoist (bitwise 0-bit).
+    bool p6k_dq_nax_opt = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -164,7 +166,8 @@ inline constexpr uint32_t kDqNaxBN           = 64;   // DQ_NAX_BN
 inline constexpr uint32_t kDqNaxBm16         = 16;   // small-M tile rows (dyn_dq_gemm_nax_bm16_*)
 inline constexpr uint32_t kDqNaxThreads      = 128;  // 4 simdgroups
 inline constexpr uint32_t kDqNaxStageBytes   = kDqNaxBM * 128 * 2;  // 64 x 128 bfloat A staging tile
-inline constexpr uint32_t kDqModeNoP6hOpt    = 16u;  // DQ_MODE_NO_P6H_OPT
+inline constexpr uint32_t kDqModeNoP6hOpt    = 16u;       // DQ_MODE_NO_P6H_OPT
+inline constexpr uint32_t kDqModeNoP6kOpt    = 1u << 8;   // DQ_MODE_NO_P6K_OPT
 // Bf16 A scale-preload capacity (mirrors DQ_NAX_PRELOAD_KG in dyn_dq.h).
 inline constexpr uint32_t kDqNaxPreloadKg = 32;
 // gemm_nax threadgroup(0) bytes (single source for host + tests); the kernels declare no static threadgroup memory.

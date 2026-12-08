@@ -126,6 +126,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6f_dq_nax_bm16 = !env_on("DYNAMO_NO_P6F_DQ_NAX_BM16");
     o.p6g_gemv_r16 = !env_on("DYNAMO_NO_P6G_GEMV_R16");
     o.p6h_dq_nax_opt = !env_on("DYNAMO_NO_P6H_DQ_NAX_OPT");
+    o.p6k_dq_nax_opt = !env_on("DYNAMO_NO_P6K_DQ_NAX");
     return o;
 }
 
@@ -453,6 +454,7 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
     // staged: BM x 128 bfloat A tile + 512 B tg_s0 / tg_s1; Bf16: KG * 256 B for KG <= 32, else 512 B; legacy 8 KiB.
     if (!opts_.p6h_dq_nax_opt) p.mode |= kDqModeNoP6hOpt;
+    if (!opts_.p6k_dq_nax_opt) p.mode |= kDqModeNoP6kOpt;
     const uint32_t kg = a.w.group_size ? a.w.k / a.w.group_size : 1u;
     const uint32_t tg_bytes = dq_nax_tg_bytes(staged, bm, kg, opts_.p6h_dq_nax_opt);
     return dispatch(s, bm16 ? dq_nax_bm16_kernel(a.w.bits) : dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN),
@@ -512,7 +514,8 @@ Status DqKernels::gemm_nax_bm16_argmax(MetalCommandStream& s, const DqGemmNaxArg
     p.x_stride = a.x_stride ? a.x_stride : a.w.k;
     p.y_stride = a.w.n;  // unused by the argmax epilogue
     if (staged && p.x_stride % 4) return bad("gemm_nax_bm16_argmax: x_stride must be a multiple of 4 for staged A");
-    p.mode = (a.w.scale_bf16 ? kDqScaleBf16 : 0u) | (opts_.p6h_dq_nax_opt ? 0u : kDqModeNoP6hOpt);
+    p.mode = (a.w.scale_bf16 ? kDqScaleBf16 : 0u) | (opts_.p6h_dq_nax_opt ? 0u : kDqModeNoP6hOpt) |
+             (opts_.p6k_dq_nax_opt ? 0u : kDqModeNoP6kOpt);
     p.amode = static_cast<uint32_t>(a.amode);
     p.sign_mode = a.amode == DqAMode::Fused ? a.signs.mode : 0u;
     p.seed_lo = uint32_t(a.signs.seed);

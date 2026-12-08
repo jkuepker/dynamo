@@ -256,6 +256,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6h_dq_moe_zcg       = env_flag("DYNAMO_P6H_DQ_MOE_ZCG");
     opts_.p6j_dq_moe_prefill   = !env_flag("DYNAMO_NO_P6J_DQ_MOE_PREFILL");
     opts_.p6k_decode_fuse      = !env_flag("DYNAMO_NO_P6K_DECODE_FUSE");
+    opts_.p6k_dq_moe_zcg16     = !env_flag("DYNAMO_NO_P6K_DQ_MOE_ZCG16");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -2777,7 +2778,7 @@ DqMoeNaxLayout dq_moe_nax_layout(uint32_t tokens, uint32_t top_k, uint32_t n_exp
     DqMoeNaxLayout L{};
     const uint64_t n = uint64_t(tokens) * top_k;
     const uint64_t E = n_experts;
-    L.max_tiles = static_cast<uint32_t>((n + QW4_DQ_NAX_BM - 1u) / QW4_DQ_NAX_BM + std::min<uint64_t>(E, n));
+    L.max_tiles = static_cast<uint32_t>((n + QW4_DQ_NAX_GU_BM_16 - 1u) / QW4_DQ_NAX_GU_BM_16 + std::min<uint64_t>(E, n));
     uint64_t off = 0;
     auto take = [&](uint64_t bytes) {
         const uint64_t o = off;
@@ -2814,13 +2815,17 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
     QW4_REQUIRE(dq_nax_pipes_[0].max_threads_per_threadgroup >= 1024u &&
                     dq_nax_pipes_[1].max_threads_per_threadgroup >= 256u &&
                     dq_nax_pipes_[2].max_threads_per_threadgroup >= 128u &&
-                    dq_nax_pipes_[9].max_threads_per_threadgroup >= 1024u,
+                    dq_nax_pipes_[9].max_threads_per_threadgroup >= 1024u &&
+                    dq_nax_pipes_[12].max_threads_per_threadgroup >= 1024u,
                 "init_dq_nax: scan / bucket / gather pipelines below their threadgroup sizes");
     for (size_t i = 3; i < 9u; ++i) {
         QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: GEMM pipeline < 128 threads");
     }
-    for (size_t i = 10u; i < kDqMoeNaxKernelCount; ++i) {
+    for (size_t i = 10u; i < 12u; ++i) {
         QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: p6j down pipeline < 128 threads");
+    }
+    for (size_t i = 13u; i < kDqMoeNaxKernelCount; ++i) {
+        QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: p6k bm16 pipeline < 128 threads");
     }
     dq_nax_ready_ = true;
     return Status::Ok();
@@ -2882,9 +2887,12 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     p.bucket = 0;
 
     const bool use_p6j_down = opts_.p6j_dq_moe_prefill;
+    const bool use_p6k_gu =
+        opts_.p6k_dq_moe_zcg16 && use_p6j_down && !(opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg);
+    const uint32_t scan_idx = use_p6k_gu ? 12u : (use_p6j_down ? 9u : 0u);
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
-        encode(s, dq_nax_pipes_[use_p6j_down ? 9u : 0u], 1, 1, 1, 1024, bufs, p);
+        encode(s, dq_nax_pipes_[scan_idx], 1, 1, 1, 1024, bufs, p);
     }
     barrier(s);
     {
@@ -2893,7 +2901,17 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     }
     barrier(s);
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
-    if (opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg) {
+    if (use_p6k_gu) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (((mgu & 3u) & (1u << b)) == 0u) continue;
+            p.bucket = b;
+            const std::array<BufferView, 6> bufs = {
+                a.refs, a.xt, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
+                sorted, hs, sb};
+            s.dispatch_threadgroups_indirect(dq_nax_pipes_[13u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+                                             bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+        }
+    } else if (opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg) {
         for (uint32_t b = 0; b < 2u; ++b) {
             if (((mgu & 3u) & (1u << b)) == 0u) continue;
             p.bucket = b;
