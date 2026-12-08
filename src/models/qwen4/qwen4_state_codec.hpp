@@ -62,6 +62,18 @@ struct Qwen4SlotState final : FamilySlotState {
     int32_t                        cached_t0        = -1;
     uint32_t                       cached_k         = 0;
     std::array<int32_t, kMaxSpecK> cached_drafts{};
+    // P6i fused Commit + Next-DFlash2-Draft (greedy): the drafter's block pass + target top-16 for the NEXT DFlash2
+    // step, computed in the previous verify step's commit frame (rows 1..k of the block: k * kDfTopK candidates).
+    // Valid only for the exact (seq_len, last token, k) they were drafted for. Host-only (not wired, never
+    // snapshotted / serialized); consumed or cleared by every DFlash2 step, any other step that mutates the slot
+    // (plain decode, verify, tree verify, MTP spec step, prompt pass) and by the engine on reset / restore.
+    // (Qwen4StateCodec::reset / restore do not know these fields: the engine clears them at its call sites.)
+    bool                                         cached_df_valid = false;
+    uint32_t                                     cached_df_S     = 0;
+    int32_t                                      cached_df_t0    = -1;
+    uint32_t                                     cached_df_k     = 0;
+    std::array<float, kMaxSpecK * kDfTopK>       cached_df_val{};
+    std::array<int32_t, kMaxSpecK * kDfTopK>     cached_df_id{};
 
     static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
                          std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false,
