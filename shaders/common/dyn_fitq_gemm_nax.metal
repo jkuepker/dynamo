@@ -233,3 +233,111 @@ DYN_FITQ_GEMM_NAX_A8_KERNEL(t4, DYN_FITQ_CT_T4)
 DYN_FITQ_GEMM_NAX_A8_KERNEL(t5, DYN_FITQ_CT_T5)
 DYN_FITQ_GEMM_NAX_A8_KERNEL(t6, DYN_FITQ_CT_T6)
 DYN_FITQ_GEMM_NAX_A8_KERNEL(plain8, DYN_FITQ_CT_PLAIN8)
+
+// ---------------------------------------------------------------------------------------------------------
+// BM = 16 x BN = 64 small-M tile (rot_out == 1 only; Phase H). Grid (ceil(N/64), ceil(M/16)) x 128 threads, 8 KiB
+// weight staging. Same math / epilogue as dyn_fitq_gemm_nax_<code> (bfloat x int8 -> float, Δc row-sum correction,
+// `(acc * unit) * f16(s_row)`, BF16 | FP32 store); only the tile geometry and the 3-op SWAR `q - z` differ.
+// Buffers identical to dyn_fitq_gemm_nax_<code>: 0 streams | 1 s_row | 2 out_signs | 3 x_bf16 | 4 row_sums | 5 y | 6 p.
+// ---------------------------------------------------------------------------------------------------------
+#define DYN_NAX16_BM 16u
+#define DYN_NAX16_BN 64u
+
+// Packed per-byte (q - Z) as int8 for Z < 128 without cross-byte borrow: lo7 = (a | 0x80) - Z never borrows across
+// bytes, and bit 7 of (a - Z) = a7 ^ ~d7. Bit-identical to fitq_sub_z.
+template <int CT> static inline uint dyn_fitq_sub_z_swar(uint v) {
+    constexpr int Z = FitqTraits<CT>::Z;
+    if constexpr (Z == 128) {
+        return v ^ 0x80808080u;
+    } else if constexpr (Z == 0) {
+        return v;
+    } else {
+        return ((v | 0x80808080u) - 0x01010101u * uint(Z)) ^ (~v & 0x80808080u);
+    }
+}
+
+template <int CT>
+static inline void dyn_fitq_nax16_stage_b(threadgroup int8_t* wt, device const uint* streams, uint K, uint nrow0,
+                                          uint ncols, uint k0, uint kc, uint sg, uint lane) {
+    const FitqLaneMap m = fitq_lane_map<CT>(lane);
+    const uint tiles_k = kc / 16u;
+    const uint ntiles = (ncols / 16u) * tiles_k;
+    for (uint i = sg; i < ntiles; i += 4u) {
+        const uint tn = i / tiles_k;
+        const uint tk = i % tiles_k;
+        const uint2 v = fitq_fetch_tile_sg<CT>(streams, K, nrow0 / 16u + tn, k0 / 16u + tk, m, lane);
+        *reinterpret_cast<threadgroup uint2*>(wt + (tn * 16u + (lane & 15u)) * DYN_NAX_BK + tk * 16u +
+                                              8u * (lane >> 4)) =
+            uint2(dyn_fitq_sub_z_swar<CT>(v.x), dyn_fitq_sub_z_swar<CT>(v.y));
+    }
+}
+
+template <int CT>
+static inline void dyn_fitq_gemm_nax_bm16_impl(device const uint* streams, device const ushort* s_row,
+                                               device const uint* out_signs, device bfloat* xb,
+                                               device const float* rs, device void* y,
+                                               constant DynFitqNaxParams& p, uint2 tg, uint sg, uint lane,
+                                               threadgroup int8_t* wt) {
+    using namespace mpp::tensor_ops;
+    const uint m0 = tg.y * DYN_NAX16_BM;
+    const uint n0 = tg.x * DYN_NAX16_BN;
+    if (m0 >= p.M || n0 >= p.N) {
+        return;
+    }
+    const uint mrows = min(DYN_NAX16_BM, p.M - m0);
+    const uint ncols = min(DYN_NAX16_BN, p.N - n0);
+    const float dc = fitq_delta_c<CT>();
+    DynFitqNaxEpi epi = dyn_fitq_nax_epi(y, s_row, out_signs, rs, reinterpret_cast<threadgroup float*>(wt), p, tg, sg,
+                                         lane, dc, dc != 0.0f);
+    epi.m0 = m0;
+    epi.mrows = mrows;
+    epi.n0 = n0;
+    epi.rs = rs + m0;
+    constexpr auto desc = matmul2d_descriptor(int(DYN_NAX16_BM), int(DYN_NAX16_BN), static_cast<int>(dynamic_extent),
+                                              false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using TA = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TB = tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>;
+    device bfloat* A = xb + ulong(m0) * ulong(p.x_stride);
+    auto acc0 = op.template get_destination_cooperative_tensor<TA, TB, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+        }
+    }
+    for (uint k0 = 0u; k0 < p.K; k0 += DYN_NAX_BK) {
+        const uint kc = min(DYN_NAX_BK, p.K - k0);
+        TA tA(A + k0, dextents<int, 2>(int(kc), int(mrows)), array<int, 2>{1, int(p.x_stride)});
+        TB tB(wt, dextents<int, 2>(int(kc), int(ncols)), array<int, 2>{1, int(DYN_NAX_BK)});
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        dyn_fitq_nax16_stage_b<CT>(wt, streams, p.K, n0, ncols, k0, kc, sg, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, acc0);
+    }
+    epi(acc0, acc0, acc0);
+}
+
+#define DYN_FITQ_GEMM_NAX_BM16_KERNEL(SUF, CT)                                                                     \
+    kernel void dyn_fitq_gemm_nax_bm16_##SUF(device const uint* streams [[buffer(0)]],                            \
+                                             device const ushort* s_row [[buffer(1)]],                            \
+                                             device const uint* out_signs [[buffer(2)]],                          \
+                                             device bfloat* xb [[buffer(3)]], device const float* rs [[buffer(4)]], \
+                                             device void* y [[buffer(5)]],                                        \
+                                             constant DynFitqNaxParams& p [[buffer(6)]],                          \
+                                             uint2 tg [[threadgroup_position_in_grid]],                           \
+                                             uint sg [[simdgroup_index_in_threadgroup]],                          \
+                                             uint lane [[thread_index_in_simdgroup]]) {                           \
+        threadgroup uint tg_raw[(DYN_NAX16_BN * DYN_NAX_BK) / 4u];                                                \
+        threadgroup int8_t* wt = reinterpret_cast<threadgroup int8_t*>(tg_raw);                                   \
+        dyn_fitq_gemm_nax_bm16_impl<CT>(streams, s_row, out_signs, xb, rs, y, p, tg, sg, lane, wt);              \
+    }
+
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t2, DYN_FITQ_CT_T2)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t2p5, DYN_FITQ_CT_T2P5)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t3, DYN_FITQ_CT_T3)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t3p5, DYN_FITQ_CT_T3P5)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t4, DYN_FITQ_CT_T4)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t5, DYN_FITQ_CT_T5)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(t6, DYN_FITQ_CT_T6)
+DYN_FITQ_GEMM_NAX_BM16_KERNEL(plain8, DYN_FITQ_CT_PLAIN8)

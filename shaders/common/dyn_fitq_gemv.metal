@@ -155,6 +155,29 @@ static inline void dyn_fitq_gemv_impl(device const uint* streams, device const u
         }
         return;
     }
+    if (p.rot_out == 1u) {
+        // rot_out == 1: every 16-row tile is independent, so each lane writes its own element directly (same
+        // `(acc * unit) * s_row` value and the same store/residual semantics as dyn_fitq_gemv_store) — no staging
+        // buffer and no threadgroup barrier. `active` implies n < N (N % 16 == 0).
+        if (active && kh == 0u) {
+            const float sr = fitq_f16(s_row[n]);
+            const bool out_f32 = (p.flags & DYN_GEMV_OUT_F32) != 0u;
+            const bool residual = (p.flags & DYN_GEMV_RESIDUAL) != 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < 8u; ++r) {
+                if (r < R) {
+                    const float o = (acc[r] * p.unit) * sr;
+                    if (out_f32) {
+                        reinterpret_cast<device float*>(y)[ulong(r) * ulong(p.y_stride) + n] = o;
+                    } else {
+                        device ushort* yb = reinterpret_cast<device ushort*>(y) + ulong(r) * ulong(p.y_stride);
+                        yb[n] = residual ? dyn_f2bf(dyn_bf2f(yb[n]) + dyn_rA(o)) : dyn_f2bf(o);
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (active && kh == 0u) {
         const float sr = fitq_f16(s_row[n]);
         _Pragma("clang loop unroll(full)")
@@ -167,6 +190,121 @@ static inline void dyn_fitq_gemv_impl(device const uint* streams, device const u
     threadgroup_barrier(mem_flags::mem_threadgroup);
     dyn_fitq_gemv_store(buf, out_signs, y, p, tg.x, sg, lane);
 }
+
+// rot_out == 1 GEMV (packed codes): 4 simdgroups x 16 rows = 64 rows per threadgroup (grid (ceil(N/64), split_k)),
+// no staging buffer, no threadgroup memory, no barrier; R == 8 is a compile-time specialisation (no `r < R` tests
+// in the K loop). Per-lane FMA order, shuffle reduction, split-K partial layout and the final `(acc * unit) * s_row`
+// store are IDENTICAL to dyn_fitq_gemv_impl => bit-identical output (and combine-compatible `part`).
+template <int CT, uint RFIX>
+static inline void dyn_fitq_gemv_ro1_impl(device const uint* streams, device const ushort* s_row,
+                                          device const float* xr, device void* y, device float* part,
+                                          constant DynFitqGemvParams& p, uint2 tg, uint sg, uint lane) {
+    const uint N = p.N;
+    const uint K = p.K;
+    constexpr uint R = RFIX;  // compile-time row count: rows r >= RFIX are dead code after the full unroll
+    const uint KT = K / 16u;
+    const uint S = max(p.split_k, 1u);
+    const uint kt0 = tg.y * (KT / S);
+    const uint kt1 = kt0 + KT / S;
+    const uint nt = tg.x * 4u + sg;
+    if (nt * 16u >= N) {
+        return;  // uniform per simdgroup; no threadgroup barrier below
+    }
+    const uint kh = lane >> 4;
+    float acc[8];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < 8u; ++r) {
+        acc[r] = 0.0f;
+    }
+    const float c = fitq_centre<CT>();
+    const FitqLaneMap m = fitq_lane_map<CT>(lane);
+    for (uint kt = kt0; kt < kt1; ++kt) {
+        const uint2 v = fitq_fetch_tile_sg<CT>(streams, K, nt, kt, m, lane);
+        float w[8];
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 8u; ++j) {
+            w[j] = float(fitq_byte(v, j)) - c;
+        }
+        const uint k = kt * 16u + 8u * kh;
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 8u; ++r) {
+            if (r < R) {
+                device const float4* xp = reinterpret_cast<device const float4*>(xr + ulong(r) * ulong(p.x_stride) + k);
+                const float4 a = xp[0];
+                const float4 b = xp[1];
+                float s = acc[r];
+                s = fma(w[0], a.x, s);
+                s = fma(w[1], a.y, s);
+                s = fma(w[2], a.z, s);
+                s = fma(w[3], a.w, s);
+                s = fma(w[4], b.x, s);
+                s = fma(w[5], b.y, s);
+                s = fma(w[6], b.z, s);
+                s = fma(w[7], b.w, s);
+                acc[r] = s;
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < 8u; ++r) {
+        acc[r] += simd_shuffle_xor(acc[r], ushort(16));
+    }
+    if (kh != 0u) {
+        return;
+    }
+    const uint n = nt * 16u + (lane & 15u);
+    if (S > 1u) {
+        for (uint r = 0u; r < R; ++r) {
+            part[(ulong(tg.y) * ulong(R) + ulong(r)) * ulong(N) + ulong(n)] = acc[r];
+        }
+        return;
+    }
+    const float sr = fitq_f16(s_row[n]);
+    const bool out_f32 = (p.flags & DYN_GEMV_OUT_F32) != 0u;
+    const bool residual = (p.flags & DYN_GEMV_RESIDUAL) != 0u;
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < 8u; ++r) {
+        if (r < R) {
+            const float o = (acc[r] * p.unit) * sr;
+            if (out_f32) {
+                reinterpret_cast<device float*>(y)[ulong(r) * ulong(p.y_stride) + n] = o;
+            } else {
+                device ushort* yb = reinterpret_cast<device ushort*>(y) + ulong(r) * ulong(p.y_stride);
+                yb[n] = residual ? dyn_f2bf(dyn_bf2f(yb[n]) + dyn_rA(o)) : dyn_f2bf(o);
+            }
+        }
+    }
+}
+
+#define DYN_FITQ_GEMV_RO1_KERNEL(SUF, CT)                                                                        \
+    kernel void dyn_fitq_gemv_ro1_##SUF(device const uint* streams [[buffer(0)]],                               \
+                                        device const ushort* s_row [[buffer(1)]],                               \
+                                        device const uint* out_signs [[buffer(2)]],                             \
+                                        device const float* xr [[buffer(3)]], device void* y [[buffer(4)]],     \
+                                        device float* part [[buffer(5)]],                                       \
+                                        constant DynFitqGemvParams& p [[buffer(6)]],                            \
+                                        uint2 tg [[threadgroup_position_in_grid]],                              \
+                                        uint sg [[simdgroup_index_in_threadgroup]],                             \
+                                        uint lane [[thread_index_in_simdgroup]]) {                              \
+        switch (min(p.R, 8u)) {                                                                                  \
+            case 1u: dyn_fitq_gemv_ro1_impl<CT, 1u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 2u: dyn_fitq_gemv_ro1_impl<CT, 2u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 3u: dyn_fitq_gemv_ro1_impl<CT, 3u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 4u: dyn_fitq_gemv_ro1_impl<CT, 4u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 5u: dyn_fitq_gemv_ro1_impl<CT, 5u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 6u: dyn_fitq_gemv_ro1_impl<CT, 6u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            case 7u: dyn_fitq_gemv_ro1_impl<CT, 7u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;      \
+            default: dyn_fitq_gemv_ro1_impl<CT, 8u>(streams, s_row, xr, y, part, p, tg, sg, lane); break;     \
+        }                                                                                                        \
+    }
+
+DYN_FITQ_GEMV_RO1_KERNEL(t2, DYN_FITQ_CT_T2)
+DYN_FITQ_GEMV_RO1_KERNEL(t2p5, DYN_FITQ_CT_T2P5)
+DYN_FITQ_GEMV_RO1_KERNEL(t3, DYN_FITQ_CT_T3)
+DYN_FITQ_GEMV_RO1_KERNEL(t3p5, DYN_FITQ_CT_T3P5)
+DYN_FITQ_GEMV_RO1_KERNEL(t4, DYN_FITQ_CT_T4)
+DYN_FITQ_GEMV_RO1_KERNEL(t5, DYN_FITQ_CT_T5)
+DYN_FITQ_GEMV_RO1_KERNEL(t6, DYN_FITQ_CT_T6)
 
 // Coalesced row-major plain8 GEMV: all 32 lanes read consecutive 8-byte chunks along K (256-B cacheline bursts)
 // for each row n = nt*16 + nr. Deterministic per-row FMA + simd_sum order preserves R = 1..8 rows-exactness.

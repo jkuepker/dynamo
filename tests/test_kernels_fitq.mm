@@ -1678,6 +1678,255 @@ void test_p6b_opt() {
 
 }  // namespace
 
+// =====================================================================================================================
+// Phase H — dyn_fitq_gemv_ro1_* (STRICT, rot_out == 1) and dyn_fitq_gemm_nax_bm16_* (FAST BM=16 x BN=64)
+// =====================================================================================================================
+void test_p6h_small_m() {
+    std::printf("\n-- Phase H: dyn_fitq_gemv_ro1_* == dyn_fitq_gemv_* (0-bit, R=1..8, FP32 + BF16) and "
+                "dyn_fitq_gemm_nax_bm16_* FP64 oracle, ragged M / N\n");
+    Fixture& f = fx();
+    const FitqOpts base = FK().opts();
+    {  // ---- gemv_ro1 vs gemv: bit-identical for every packed code, split-K and ragged N
+        struct S {
+            uint32_t k, n, split;
+        };
+        const S shapes[] = {{2048, 16, 1},   {2048, 48, 1},   {2048, 64, 1},   {2048, 144, 1}, {2048, 256, 1},
+                            {2048, 512, 1},  {2048, 512, 4},  {2048, 2048, 1}, {2048, 2560, 1}, {2048, 6144, 1},
+                            {6144, 2048, 4}, {272, 144, 1}};
+        constexpr uint32_t R = 8;
+        Buf x = make_buf(R * 6144 * 4), ya = make_buf(uint64_t(R) * 6144 * 4), yb = make_buf(uint64_t(R) * 6144 * 4),
+            part = make_buf(uint64_t(8) * R * 6144 * 4);
+        float* xf = x.as<float>();
+        for (uint32_t i = 0; i < R * 6144; ++i) xf[i] = float(int(splitmix(0x6A1ull + i) % 4097) - 2048) / 2048.0f;
+        for (int c = 0; c < 7; ++c) {  // packed codes only (plain8 keeps the 8-SG kernel)
+            const SpecCode& sc = kSpec[c];
+            for (const S& sh : shapes) {
+                const FitqWeight w = weight_view(sc, 4096 * uint64_t(c), sh.n, sh.k, 1);
+                bool same = true;
+                uint32_t bad_r = 0;
+                for (int f32i = 0; f32i < 2; ++f32i) {
+                    const bool f32 = f32i != 0;
+                    const size_t esz = f32 ? 4 : 2;
+                    for (uint32_t rows = 1; rows <= R; ++rows) {
+                        for (int ro1 = 0; ro1 < 2; ++ro1) {
+                            FitqOpts o = base;
+                            o.gemv_ro1 = ro1 != 0;
+                            FK().set_opts(o);
+                            Buf& y = ro1 ? yb : ya;
+                            std::memset(y.as<uint8_t>(), 0xFF, size_t(y.mb.size));
+                            RUN_OK("gemv ro1", {
+                                FitqGemvArgs a;
+                                a.code = sc.code;
+                                a.streams = w.streams;
+                                a.s_row = w.s_row;
+                                a.out_signs = w.out_signs;
+                                a.x_rot = x.view();
+                                a.y = y.view();
+                                a.part = part.view();
+                                a.rows = rows;
+                                a.n = sh.n;
+                                a.k = sh.k;
+                                a.rot_out = 1;
+                                a.split_k = sh.split;
+                                a.x_stride = sh.k;
+                                a.y_stride = sh.n;
+                                a.unit = w.unit;
+                                a.out_f32 = f32;
+                                return FK().gemv(s, a);
+                            });
+                        }
+                        if (std::memcmp(ya.as<uint8_t>(), yb.as<uint8_t>(), size_t(rows) * sh.n * esz) != 0) {
+                            if (same) bad_r = rows;
+                            same = false;
+                        }
+                    }
+                }
+                FK().set_opts(base);
+                char msg[32];
+                std::snprintf(msg, sizeof msg, same ? "0-bit" : "MISMATCH at R=%u", bad_r);
+                report(same, "%-6s [%4u->%5u] split %u: gemv_ro1 == gemv R=1..8 (FP32 + BF16) %s", sc.name, sh.k, sh.n,
+                       sh.split, msg);
+            }
+        }
+    }
+    {  // ---- gemm_nax_bm16 vs the FP64 oracle (same operands / tolerances as test_nax)
+        constexpr uint32_t MM = 65, KM = 2048;
+        Buf xb = make_buf(MM * KM * 2), rs = make_buf(MM * 4), y = make_buf(MM * 512 * 4);
+        uint16_t* xh = xb.as<uint16_t>();
+        for (uint32_t i = 0; i < MM * KM; ++i) xh[i] = f2bf(float(int(splitmix(0xB16ull + i) % 4001) - 2000) / 2048.0f);
+        const uint16_t* s16 = f.s_row.as<uint16_t>();
+        const uint32_t Ms[] = {1, 2, 4, 7, 8, 9, 15, 16, 17, 32, 33, 64, 65};
+        struct NShape {
+            uint32_t k, n;
+        };
+        const NShape shapes[] = {{2048, 64}, {2048, 256}, {2048, 512}, {272, 144}, {2048, 48}};
+        for (int c = 0; c < 8; ++c) {
+            const SpecCode& sc = kSpec[c];
+            for (const NShape& sh : shapes) {
+                const FitqWeight w = weight_view(sc, 8192 * uint64_t(c), sh.n, sh.k, 1);
+                for (uint32_t m = 0; m < MM; ++m) {
+                    double sum = 0;
+                    for (uint32_t k = 0; k < sh.k; ++k) sum += bf2f(xh[m * sh.k + k]);
+                    rs.as<float>()[m] = float(sum);
+                }
+                const std::vector<uint8_t> q = oracle_rows(sc, f.w.as<uint8_t>() + 8192 * uint64_t(c), sh.k, 0, sh.n);
+                std::vector<std::vector<double>> yref(MM), ymag(MM);
+                for (uint32_t m = 0; m < MM; ++m) {
+                    std::vector<double> xd(sh.k);
+                    for (uint32_t k = 0; k < sh.k; ++k) xd[k] = bf2f(xh[m * sh.k + k]);
+                    oracle_dot(sc, q, sh.k, sh.n, xd.data(), s16, 0, sc.plain ? 1.0 : double(float(sc.unit)), &yref[m],
+                               &ymag[m]);
+                }
+                Cmp cmp;
+                for (uint32_t M : Ms) {
+                    std::memset(y.as<uint8_t>(), 0xFF, size_t(y.mb.size));
+                    RUN_OK("gemm_nax_bm16", {
+                        FitqGemmNaxArgs a;
+                        a.code = sc.code;
+                        a.streams = w.streams;
+                        a.s_row = w.s_row;
+                        a.out_signs = w.out_signs;
+                        a.x_bf16 = xb.view();
+                        a.row_sums = rs.view();
+                        a.y = y.view();
+                        a.rows = M;
+                        a.n = sh.n;
+                        a.k = sh.k;
+                        a.rot_out = 1;
+                        a.unit = w.unit;
+                        return FK().gemm_nax_bm16(s, a, true);
+                    });
+                    for (uint32_t m = 0; m < M; ++m)
+                        for (uint32_t n = 0; n < sh.n; ++n) {
+                            const size_t idx = size_t(m) * sh.n + n;
+                            cmp.add(double(y.as<float>()[idx]), yref[m][n], 2e-5 * ymag[m][n]);
+                        }
+                }
+                report(cmp.gate(), "%-6s [%4u->%3u] bm16 M in {1,2,4,7,8,9,15,16,17,32,33,64,65}: %zu pts rel_l2 %.2e "
+                       "max_err %.2e (worst %.2f of tol) %zu bad", sc.name, sh.k, sh.n, cmp.n, cmp.rel(), cmp.max_err,
+                       cmp.worst_ratio, cmp.bad + cmp.gate_bad);
+            }
+        }
+    }
+    // ---- opt-in paired ABBA shape bench (DYNAMO_BENCH_P6H_DF=1): the matmul stage only (activations pre-rotated)
+    const char* be = std::getenv("DYNAMO_BENCH_P6H_DF");
+    if (be == nullptr || std::string(be) != "1") return;
+    struct BS {
+        uint32_t k, n;
+    };
+    const BS bshapes[] = {{2048, 2048}, {2048, 2560}, {2560, 2048}, {2048, 256}, {2048, 64},
+                          {2048, 512},  {2048, 6144}, {6144, 2048}, {10240, 2048}};
+    const uint32_t Ts[] = {2, 4, 6, 8, 16, 64};
+    constexpr uint32_t MAXM = 64, MAXK = 10240, kReps = 16;
+    Buf xr = make_buf(uint64_t(8) * MAXK * 4), xbb = make_buf(uint64_t(MAXM) * MAXK * 2), rsb = make_buf(MAXM * 4),
+        yb = make_buf(uint64_t(MAXM) * 6144 * 4), part = make_buf(uint64_t(8) * 8 * 6144 * 4);
+    for (uint32_t i = 0; i < 8 * MAXK; ++i) xr.as<float>()[i] = float(int(splitmix(0xBE1ull + i) % 4097) - 2048) / 2048.0f;
+    for (uint32_t i = 0; i < MAXM * MAXK; ++i) xbb.as<uint16_t>()[i] = f2bf(xr.as<float>()[i % (8 * MAXK)]);
+    for (uint32_t m = 0; m < MAXM; ++m) rsb.as<float>()[m] = 1.0f;
+    // Rotation operands: xbb is the BF16 activation source; xr / xb2+rs2 receive the rotated activations.
+    Buf signs = make_buf(MAXK / 8), xb2 = make_buf(uint64_t(MAXM) * MAXK * 2), rs2 = make_buf(MAXM * 4);
+    fill_random(signs.as<uint8_t>(), MAXK / 8, 0x516ull);
+    const SpecCode& sc = kSpec[6];  // t6
+    const char* vn[4] = {"rot+gemv", "rot+ro1", "rotp+nax64", "rotp+bm16"};
+    std::printf("[bench p6h shapes] t6 rot_out=1, GPU us per (rotation + barrier + matmul + barrier) chain (median, drop "
+                "warmup, ABBA-alternating), %u dependent reps/frame\n", kReps);
+    for (const BS& sh : bshapes) {
+        const FitqWeight w = weight_view(sc, 4096 * uint64_t(6), sh.n, sh.k, 1);
+        for (uint32_t T : Ts) {
+            std::vector<double> t[4];
+            for (int round = 0; round < 7; ++round) {
+                for (int q = 0; q < 4; ++q) {
+                    const int v = (round & 1) ? 3 - q : q;
+                    if (T > 8 && v < 2) continue;  // STRICT GEMV is R <= 8 only
+                    FitqOpts o = base;
+                    o.gemv_ro1 = (v == 1);
+                    FK().set_opts(o);
+                    const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                        for (uint32_t i = 0; i < kReps; ++i) {
+                            Status e = Status::Ok();
+                            {  // rotation + barrier + matmul + barrier per rep (dependent chain, as in the model)
+                                FitqRotInArgs r;
+                                r.x = xbb.view();
+                                r.sign_bits = signs.view();
+                                r.rows = T;
+                                r.cols = sh.k;
+                                r.rot_in = (sh.k % 2048 == 0) ? 2048 : 256;
+                                r.x_stride = sh.k;
+                                r.out_stride = sh.k;
+                                if (v < 2) {
+                                    r.x_rot = xr.view();
+                                    e = FK().rot_in(s, r);
+                                } else {
+                                    r.x_bf16 = xb2.view();
+                                    r.row_sums = rs2.view();
+                                    e = FK().rot_in_prefill(s, r);
+                                }
+                                if (!e.ok()) return e;
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            if (v < 2) {
+                                FitqGemvArgs a;
+                                a.code = sc.code;
+                                a.streams = w.streams;
+                                a.s_row = w.s_row;
+                                a.out_signs = w.out_signs;
+                                a.x_rot = xr.view();
+                                a.y = yb.view();
+                                a.part = part.view();
+                                a.rows = T;
+                                a.n = sh.n;
+                                a.k = sh.k;
+                                a.rot_out = 1;
+                                a.split_k = 1;
+                                a.x_stride = sh.k;
+                                a.y_stride = sh.n;
+                                a.unit = w.unit;
+                                a.out_f32 = true;
+                                e = FK().gemv(s, a);
+                            } else {
+                                FitqGemmNaxArgs a;
+                                a.code = sc.code;
+                                a.streams = w.streams;
+                                a.s_row = w.s_row;
+                                a.out_signs = w.out_signs;
+                                a.x_bf16 = xb2.view();
+                                a.row_sums = rs2.view();
+                                a.y = yb.view();
+                                a.rows = T;
+                                a.n = sh.n;
+                                a.k = sh.k;
+                                a.rot_out = 1;
+                                a.unit = w.unit;
+                                e = (v == 2) ? FK().gemm_nax(s, a, true) : FK().gemm_nax_bm16(s, a, true);
+                            }
+                            if (!e.ok()) return e;
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        }
+                        return Status::Ok();
+                    });
+                    if (!st.ok()) {
+                        report(false, "bench: %s", st.message.c_str());
+                        FK().set_opts(base);
+                        return;
+                    }
+                    if (round > 0) t[v].push_back(g_gpu->stream->last_gpu_duration_us() / kReps);
+                }
+            }
+            FK().set_opts(base);
+            std::printf("[bench p6h shapes] [%5u->%5u] T=%-2u", sh.k, sh.n, T);
+            for (int v = 0; v < 4; ++v) {
+                if (t[v].empty()) {
+                    std::printf("  %-9s    n/a", vn[v]);
+                    continue;
+                }
+                std::sort(t[v].begin(), t[v].end());
+                std::printf("  %-9s %7.1f", vn[v], t[v][t[v].size() / 2]);
+            }
+            std::printf("\n");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);  // keep progress visible if a dispatch crashes
@@ -1724,7 +1973,7 @@ int main(int argc, char** argv) {
         const T tests[] = {{"wht", test_wht},       {"unpack", test_unpack}, {"gemv", test_gemv}, {"nax", test_nax},
                            {"nax_shapes", test_nax_shapes},
                            {"linear", test_linear}, {"moe", test_moe},       {"gather", test_gather},
-                           {"p6b_opt", test_p6b_opt}};
+                           {"p6b_opt", test_p6b_opt}, {"p6h_small_m", test_p6h_small_m}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

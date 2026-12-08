@@ -57,6 +57,11 @@ constexpr std::array<const char*, kFitqKernelCount> kNames = {{
     "dyn_nax_probe_bf_i8", "dyn_nax_probe_bf_u8", "dyn_nax_probe_bf_i4", "dyn_nax_probe_bf_u4",
     "dyn_nax_probe_i8_i8", "dyn_nax_probe_i8_i4",
     "dyn_nax_probe_bf_i2", "dyn_nax_probe_bf_u2", "dyn_nax_probe_i8_i2",
+    "dyn_fitq_gemv_ro1_t2", "dyn_fitq_gemv_ro1_t2p5", "dyn_fitq_gemv_ro1_t3", "dyn_fitq_gemv_ro1_t3p5",
+    "dyn_fitq_gemv_ro1_t4", "dyn_fitq_gemv_ro1_t5", "dyn_fitq_gemv_ro1_t6",
+    "dyn_fitq_gemm_nax_bm16_t2", "dyn_fitq_gemm_nax_bm16_t2p5", "dyn_fitq_gemm_nax_bm16_t3",
+    "dyn_fitq_gemm_nax_bm16_t3p5", "dyn_fitq_gemm_nax_bm16_t4", "dyn_fitq_gemm_nax_bm16_t5",
+    "dyn_fitq_gemm_nax_bm16_t6", "dyn_fitq_gemm_nax_bm16_plain8",
 }};
 
 static_assert(kNames[kFitqKernelCount - 1] != nullptr, "kernel name table must cover every FitqKernel");
@@ -124,6 +129,8 @@ FitqOpts fitq_opts_from_env() noexcept {
     o.u8direct = !env_on("DYNAMO_NO_P6B_FITQ_U8DIRECT");
     o.opt = !env_on("DYNAMO_NO_P6B_FITQ_OPT");
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
+    o.gemv_ro1 = !env_on("DYNAMO_NO_P6H_GEMV_RO1");
+    o.bm16 = !env_on("DYNAMO_NO_P6H_NAX_BM16");
     return o;
 }
 
@@ -508,7 +515,11 @@ Status FitqKernels::gemv(MetalCommandStream& s, const FitqGemvArgs& a) {
     p.unit = ci->plain ? 1.0f : a.unit;
     if (S > 1 && (!a.part.valid() || a.part.size < uint64_t(S) * a.rows * a.n * 4)) return bad("gemv: split_k needs part");
     const BufferView b[6] = {a.streams, a.s_row, pick(a.out_signs, a.s_row), a.x_rot, a.y, pick(a.part, a.y)};
-    Status st = dispatch(s, fitq_code_kernel(FitqKernel::GemvT2, a.code), div_up(a.n, 128), S, 256, b, 6, &p, sizeof p);
+    const bool ro1 = opts_.gemv_ro1 && a.rot_out == 1 && !ci->plain;
+    Status st = ro1 ? dispatch(s, fitq_code_kernel(FitqKernel::GemvRo1T2, a.code), div_up(a.n, kFitqGemvRo1Rows), S, 128,
+                               b, 6, &p, sizeof p)
+                    : dispatch(s, fitq_code_kernel(FitqKernel::GemvT2, a.code), div_up(a.n, 128), S, 256, b, 6, &p,
+                               sizeof p);
     if (!st.ok() || S == 1) return st;
     s.stage_barrier(StageBarrier::DispatchToDispatch);
     const BufferView c[4] = {a.part, a.s_row, pick(a.out_signs, a.s_row), a.y};
@@ -649,6 +660,27 @@ Status FitqKernels::gemm_nax(MetalCommandStream& s, const FitqGemmNaxArgs& a, bo
     return dispatch(s, k, div_up(a.n, kFitqNaxBN), div_up(a.rows, kFitqNaxBM), 128, b, 6, &p, sizeof p);
 }
 
+Status FitqKernels::gemm_nax_bm16(MetalCommandStream& s, const FitqGemmNaxArgs& a, bool out_f32, uint32_t x_stride,
+                                  uint32_t y_stride) {
+    const FitqCodeInfo* ci = fitq_code_info(a.code);
+    if (ci == nullptr) return bad("gemm_nax_bm16: code must be t2..t6 | plain8");
+    if (a.rows == 0 || a.n == 0 || a.k == 0 || a.n % 16 || a.k % 16) return bad("gemm_nax_bm16: geometry");
+    if (a.rot_out != 1) return bad("gemm_nax_bm16: rot_out must be 1");
+    if (ci->delta_c() != 0.0 && !a.row_sums.valid()) return bad("gemm_nax_bm16: row_sums required");
+    FitqNaxParams p;
+    p.M = a.rows;
+    p.N = a.n;
+    p.K = a.k;
+    p.x_stride = x_stride ? x_stride : a.k;
+    p.y_stride = y_stride ? y_stride : a.n;
+    p.rot_out = a.rot_out;
+    p.flags = out_f32 ? 1u : 0u;
+    p.unit = ci->plain ? 1.0f : a.unit;
+    const BufferView b[6] = {a.streams, a.s_row, pick(a.out_signs, a.s_row), a.x_bf16, pick(a.row_sums, a.s_row), a.y};
+    const FitqKernel k = ci->plain ? FitqKernel::GemmNaxBm16Plain8 : fitq_code_kernel(FitqKernel::GemmNaxBm16T2, a.code);
+    return dispatch(s, k, div_up(a.n, kFitqNaxBN64), div_up(a.rows, kFitqNaxBM16), 128, b, 6, &p, sizeof p);
+}
+
 Status FitqKernels::gemm_nax_a8(MetalCommandStream& s, const FitqGemmNaxA8Args& a) {
     const FitqCodeInfo* ci = fitq_code_info(a.w.code);
     if (ci == nullptr) return bad("gemm_nax_a8: code");
@@ -754,6 +786,12 @@ Status FitqKernels::linear(MetalCommandStream& s, const FitqLinearArgs& a) {
     g.rot_out = a.w.rot_out;
     g.unit = a.w.unit;
     g.u8_direct = ci->plain && opts_.u8direct && K % 128 == 0;
+    // Silicon-measured (Phase H, barriered single-dispatch ABBA): the BM=16 x BN=64 tile beats the BM=64 tile on
+    // every measured shape up to M = 64 (1.3x - 2.9x at M = 64, incl. [10240->2048] and [2048->6144]).
+    if (opts_.opt && opts_.bm16 && a.w.rot_out == 1 && !ci->plain && M <= 64) {
+        g.u8_direct = false;
+        return gemm_nax_bm16(s, g, a.out_f32, K, ys);
+    }
     return gemm_nax(s, g, a.out_f32, K, ys);
 }
 

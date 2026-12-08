@@ -244,6 +244,29 @@ public:
     // Block of k + 1 rows (anchor + k masks, 1 <= k <= block_size - 1) at anchor_pos.. ; anchor_pos must be in
     // [valid_pos_lo, kv_len] (anchor_pos < kv_len clamps kv_len := anchor_pos).
     Status encode_block(MetalCommandStream& s, uint32_t slot, uint32_t anchor_pos, uint32_t k);
+    // Phase H fused FITQ block / ingest path (DYNAMO_NO_P6H_DF_OPT=1 => off). Bit-identical to the unfused path;
+    // active only when the shape gate holds (FITQ, P6B opt on, hidden == 2048, every linear rot_in == 2048, ...).
+    // set_p6h_opt() is the in-process A/B hook (tests / benches); it can never enable an ungated shape.
+    // Also switches the drafter's FitqKernels Phase H routing (gemv_ro1, BM=16 linear) so "off" is the exact
+    // pre-Phase-H kernel set.
+    void set_p6h_opt(bool on) noexcept;
+    // Wide ingest (n > 8) BM=16 tile (default on; tolerance-equal to the BM=64 path, 6.5x faster at 64 / 128 rows).
+    void set_p6h_wide_bm16(bool on) noexcept {
+        p6h_wide_bm16_ = on && p6h_nax16_ok_ && p6h_bm16_;
+        apply_fitq_p6h();
+    }
+    bool p6h_wide_bm16() const noexcept { return p6h_wide_bm16_; }
+    bool p6h_opt() const noexcept { return p6h_opt_on_; }
+    // Defaults (all on while the fused path is on): ro1 (gemv_ro1), wide BM=16 ingest. Rollbacks at load:
+    //   DYNAMO_NO_P6H_DF_OPT=1 (everything), DYNAMO_NO_P6H_GEMV_RO1=1, DYNAMO_NO_P6H_NAX_BM16=1 (also disables the
+    //   wide BM=16 ingest), DYNAMO_NO_P6H_WIDE_BM16=1. Experimental, default off: DYNAMO_P6H_DF_NAX16=1 (block nax16).
+    //   nax16  : fused block / ingest(n <= 8) projections run rotation -> BF16 + row sums -> gemm_nax_bm16 (FAST,
+    //            tolerance-equal, NOT bit-equal to the STRICT GEMV); also routes ingest(n > 8) through BM=16.
+    //   ro1    : rot_out == 1 packed GEMVs use dyn_fitq_gemv_ro1_* (STRICT, bit-identical to dyn_fitq_gemv_*; default on).
+    void set_p6h_nax16(bool on) noexcept { p6h_nax16_ = on && p6h_opt_on_ && p6h_nax16_ok_; }
+    bool p6h_nax16() const noexcept { return p6h_nax16_; }
+    void set_p6h_gemv_ro1(bool on) noexcept;
+    bool p6h_wide_ingest_ = true;  // concurrent 10-way k/v for ingest(n > 8) (bit-identical); test knob
     BufferView hfinal() const noexcept { return hfinal_.view(); }    // BF16 [block_size, hidden]
     BufferView selproj() const noexcept { return selproj_.view(); }  // FP32 [block_size, rank]
 
@@ -298,6 +321,7 @@ private:
     Qwen4DFlash2() = default;
     struct Pipes {
         MetalPipeline linear, rmsnorm, conv, rope, attn, swiglu, tap_store;
+        MetalPipeline rn_rot, conv1_rn_rot, conv0_rot, swiglu_rot, rot2d;  // Phase H fused ops (FITQ only)
     };
     struct Slot {
         MetalBuffer ring;
@@ -314,6 +338,26 @@ private:
                           const BufferView& y, uint32_t rows);
     void   encode_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn, const Vec& base,
                        uint32_t branch, const BufferView& res, const BufferView& out, uint32_t rows);
+    // Phase H helpers (FITQ, p6h_opt_on_): GEMV on an already-rotated FP32 x_rot view (shared split-K policy).
+    Status encode_gemv_rot(MetalCommandStream& s, const Lin& w, const BufferView& x_rot, uint32_t rows,
+                           const BufferView& y, uint32_t y_stride, bool out_f32, bool allow_split_k);
+    BufferView xrot_slot(uint32_t slot, uint32_t rows, uint32_t k) const;
+    void     fused_rmsnorm_rot(MetalCommandStream& s, const Vec& w, const BufferView& x, uint32_t x_stride,
+                               const BufferView& y, uint32_t rows, const BufferView* signs, uint32_t nsign);
+    void     fused_conv1_rmsnorm_rot(MetalCommandStream& s, const BufferView& x, const Vec& base, uint32_t branch,
+                                     const BufferView& res, const Vec& w, const BufferView& x_out,
+                                     const BufferView& n_out, const BufferView& sign, uint32_t rows);
+    void     fused_conv0_rot(MetalCommandStream& s, const BufferView& x, const Vec& base, const BufferView* signs,
+                             uint32_t nsign, uint32_t rows);
+    void     encode_ingest_ropes(MetalCommandStream& s, Slot& S, uint32_t n, uint32_t r0);
+    bool     wide_ingest_ok(uint32_t n) const;
+    void     dispatch_rot2d(MetalCommandStream& s, const BufferView& x, uint32_t x_stride, const BufferView& sign,
+                            uint32_t slot, uint32_t rows, uint32_t cols);
+    Status   encode_ingest_wide(MetalCommandStream& s, uint32_t slot, const BufferView& x, uint32_t stride, uint32_t n,
+                                uint32_t r0);
+    Status   encode_block_fused(MetalCommandStream& s, uint32_t slot, uint32_t anchor_pos, uint32_t T, uint32_t ctx_lo);
+    Status   encode_ingest_fused(MetalCommandStream& s, uint32_t slot, const BufferView& x, uint32_t stride,
+                                 uint32_t n, uint32_t r0);
     uint64_t ring_layer_off(uint32_t layer, uint32_t kv) const noexcept;
     void     ref_ingest_rows(DFlash2RefSlot* st, const uint16_t* taps, uint32_t stride, uint32_t rows,
                              uint32_t pos0) const;
@@ -329,6 +373,16 @@ private:
     uint32_t            residency_shard_ = 0;
     uint32_t            fitq_kmax_ = 0, fitq_nmax_ = 0;
     bool                opt_on_ = true;
+    bool                p6h_gate_ = false;    // shape gate for the Phase H fused path (resolved once at load)
+    bool                p6h_opt_on_ = false;  // gate && !DYNAMO_NO_P6H_DF_OPT (resolved once at load; no hot-path getenv)
+    uint64_t            xrm_slot_bytes_ = 0;  // bytes per rotated-activation slot of xrm_
+    bool                p6h_nax16_ = false;   // see set_p6h_nax16()
+    bool                p6h_nax16_ok_ = false;  // every linear has rot_out == 1
+    bool                p6h_env_off_ = false;   // DYNAMO_NO_P6H_DF_OPT was set at load
+    bool                p6h_bm16_ = true;       // FitqKernels bm16 as resolved at load (!DYNAMO_NO_P6H_NAX_BM16)
+    bool                p6h_ro1_ = true;      // desired gemv_ro1 while p6h is on (default !DYNAMO_NO_P6H_GEMV_RO1)
+    bool                p6h_wide_bm16_ = false; // BM=16 in encode_ingest_wide (default !DYNAMO_NO_P6H_WIDE_BM16)
+    void                apply_fitq_p6h() noexcept;
     struct FqRot {
         bool     valid = false;
         uint64_t x_addr = 0, sign_addr = 0;
@@ -359,6 +413,8 @@ private:
     MetalBuffer inv_freq_, x0_, x_, n_, dyn_, c_, q_, kb_, vb_, qr_, att_, o_, g_, u_, m_, hfinal_, selproj_;
     MetalBuffer ih_, ihn_, ik_, iv_;  // ingest: [kDfMaxIngestRows, hidden] x2, [layers, rows, kv_dim] x2
     MetalBuffer fitq_ws_;
+    MetalBuffer rsm_;  // Phase H: row sums of the BF16 rotated slots (10 x 16 FP32)
+    MetalBuffer xrm_;  // Phase H: 10 rotated FP32 activation slots [8 rows, fitq_kmax_] (concurrent projections)
     std::vector<MetalBuffer> scratch_list_;
 };
 

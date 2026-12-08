@@ -90,6 +90,8 @@ struct FitqOpts {
     bool u8direct   = true;   // !DYNAMO_NO_P6B_FITQ_U8DIRECT
     bool opt        = true;   // !DYNAMO_NO_P6B_FITQ_OPT
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
+    bool gemv_ro1   = true;   // !DYNAMO_NO_P6H_GEMV_RO1: rot_out == 1 packed GEMV via the barrier-free dyn_fitq_gemv_ro1_* (0-bit)
+    bool bm16       = true;   // !DYNAMO_NO_P6H_NAX_BM16: linear() uses the BM=16 tile for rot_out == 1 when M <= 64
 };
 
 FitqOpts fitq_opts_from_env() noexcept;
@@ -138,6 +140,10 @@ enum class FitqKernel : uint32_t {
     // dyn_nax_probe.metal (FAST, metal4.0) + dyn_nax_probe_i2.metal (metal4.1 opt-in; absent from a 4.0 build)
     ProbeBfI8, ProbeBfU8, ProbeBfI4, ProbeBfU4, ProbeI8I8, ProbeI8I4,
     ProbeBfI2, ProbeBfU2, ProbeI8I2,
+    // Phase H: dyn_fitq_gemv.metal rot_out == 1 GEMV (STRICT) + dyn_fitq_gemm_nax.metal BM=16 x BN=64 tile (FAST)
+    GemvRo1T2, GemvRo1T2p5, GemvRo1T3, GemvRo1T3p5, GemvRo1T4, GemvRo1T5, GemvRo1T6,
+    GemmNaxBm16T2, GemmNaxBm16T2p5, GemmNaxBm16T3, GemmNaxBm16T3p5, GemmNaxBm16T4, GemmNaxBm16T5, GemmNaxBm16T6,
+    GemmNaxBm16Plain8,
     Count
 };
 
@@ -217,6 +223,9 @@ struct FitqMoeTile {
 };
 inline constexpr uint32_t kFitqNaxBM = 64;   // NAX M tile
 inline constexpr uint32_t kFitqNaxBN = 128;  // NAX N tile (= rot_out block)
+inline constexpr uint32_t kFitqNaxBM16 = 16;  // small-M tile (gemm_nax_bm16)
+inline constexpr uint32_t kFitqNaxBN64 = 64;
+inline constexpr uint32_t kFitqGemvRo1Rows = 64;  // output rows per dyn_fitq_gemv_ro1 threadgroup
 
 // =====================================================================================================================
 // Composite argument PODs (internal extensions of include/dynamo/kernels.hpp FitqRotInArgs / FitqGemvArgs /
@@ -397,6 +406,9 @@ public:
     Status gemm_nax(MetalCommandStream& s, const FitqGemmNaxArgs& a, bool out_f32 = false, uint32_t x_stride = 0,
                     uint32_t y_stride = 0);
     Status gemm_nax_a8(MetalCommandStream& s, const FitqGemmNaxA8Args& a);
+    // BM=16 x BN=64 small-M tile (rot_out == 1 only; same operands / epilogue as gemm_nax, never the u8direct form).
+    Status gemm_nax_bm16(MetalCommandStream& s, const FitqGemmNaxArgs& a, bool out_f32 = false, uint32_t x_stride = 0,
+                         uint32_t y_stride = 0);
     Status moe_nax_gpu(MetalCommandStream& s, const FitqMoeNaxGpuArgs& a, BufferView* out_y_sorted = nullptr,
                        BufferView* out_inv = nullptr);
 
