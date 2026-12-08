@@ -4749,6 +4749,196 @@ void test_p6j_wiring_flags(const fs::path& fx) {
     std::printf("  [P6j wiring flags] FP8_BATCH_NAX (opt-in, B=12,16) / DF_SPLITKV (span>=256): 0-bit PASS\n");
 }
 
+// 40. Phase K scheduling: budget-consuming prefill drain (DYNAMO_NO_P6K_PREFILL_DRAIN) and the 128-row minimum
+// snapshot threshold (DYNAMO_NO_P6K_MIN_SNAP). Both default ON and must be 0-bit == their rollback engines.
+void test_p6k_prefill_sched(const fs::path& fx) {
+    std::printf("[TEST] 40. P6k prefill drain + min snapshot threshold: default == DYNAMO_NO_P6K_* rollback, 0-bit\n");
+    const fs::path bundle = fx / "tiny.dynamo";
+    const bool snap_off_env = env_on("DYNAMO_NO_P6K_MIN_SNAP");
+
+    // (a) 16 concurrent 100-token requests: the drain finishes every prompt in the first tick (prefill_chunk 2048)
+    //     and the lockstep decode batch reaches B = 16; tokens == the legacy one-request-per-tick engine.
+    {
+        EngineConfig cfg = make_cfg(bundle, 2048, false);
+        cfg.max_num_seqs = 16;
+        cfg.busy_chunk = 64;
+        std::unique_ptr<Qwen4Engine> e, ref;
+        CHECK_OK(open_engine(cfg, &e));
+        {
+            ScopedEnv se("DYNAMO_NO_P6K_PREFILL_DRAIN", "1");
+            CHECK_OK(open_engine(cfg, &ref));
+        }
+        if (!e || !ref) return;
+        const int32_t eos = e->config().eos_id;
+        std::vector<std::vector<int32_t>> prompts;
+        for (uint32_t i = 0; i < 16; ++i) prompts.push_back(make_ids(100, 9100u + i, eos, {}));
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens = 48;
+        sp.ignore_eos = true;
+        auto run16 = [&](Qwen4Engine& eng, std::vector<std::vector<int32_t>>* out) {
+            eng.debug_reset_max_decode_batch();
+            CHECK_OK(eng.start());
+            std::vector<std::unique_ptr<RunCollector>> cols;
+            for (uint32_t i = 0; i < 16; ++i) {
+                cols.push_back(std::make_unique<RunCollector>());
+                submit_req(eng, prompts[i], sp, 4000u + i, cols.back().get());
+            }
+            for (uint32_t i = 0; i < 16; ++i) {
+                CHECK(cols[i]->wait());
+                CHECK(cols[i]->fr == FinishReason::Length && cols[i]->err.empty());
+                out->push_back(cols[i]->toks);
+            }
+            eng.stop();
+        };
+        std::vector<std::vector<int32_t>> got, want;
+        run16(*e, &got);
+        const uint32_t maxb = e->debug_max_decode_batch();
+        run16(*ref, &want);
+        uint32_t same = 0;
+        for (uint32_t i = 0; i < 16 && i < got.size() && i < want.size(); ++i) same += got[i] == want[i] ? 1u : 0u;
+        std::printf("  [drain B=16] %u/16 requests == NO_P6K_PREFILL_DRAIN, max decode batch=%u (rollback engine %u)\n", same, maxb,
+                    ref->debug_max_decode_batch());
+        CHECK(same == 16 && got.size() == 16 && want.size() == 16);
+        CHECK(maxb == 16);
+    }
+
+    // (b) 64 < P < 128 snapshot skip: P = 100 default == DYNAMO_NO_P6K_MIN_SNAP=1 (tokens + every logit 0-bit);
+    //     P1 = 64 / 192 / 256 snapshots stay exact and resume 0-bit on both engines.
+    {
+        EngineConfig cfg = make_cfg(bundle, 64, true);
+        std::unique_ptr<Qwen4Engine> e, ref;
+        CHECK_OK(open_engine(cfg, &e));
+        {
+            ScopedEnv se("DYNAMO_NO_P6K_MIN_SNAP", "1");
+            CHECK_OK(open_engine(cfg, &ref));
+        }
+        if (!e || !ref) return;
+        const Qwen4Config& c = e->config();
+        const uint32_t V = c.vocab;
+        {
+            const auto ids = make_ids(100, 9300, c.eos_id, {40});
+            DebugForwardOptions o;
+            o.all_logits = true;
+            o.greedy_tokens = 12;
+            o.use_prefix_cache = true;
+            DebugForwardResult ra, rb, ra2, rb2;
+            CHECK_OK(e->debug_forward(ids, o, &ra));
+            CHECK_OK(ref->debug_forward(ids, o, &rb));
+            const size_t bits = bit_diff(ra.logits, rb.logits) + bit_diff(ra.gen_logits, rb.gen_logits);
+            CHECK(bits == 0 && ra.gen_tokens == rb.gen_tokens && ra.logits.size() == size_t(100) * V);
+            // A second identical prompt: the default engine took no 64-row snapshot (cold again), the rollback engine did.
+            CHECK_OK(e->debug_forward(ids, o, &ra2));
+            CHECK_OK(ref->debug_forward(ids, o, &rb2));
+            std::printf("  [P=100] default vs MIN_SNAP rollback: bit diff=%zu | re-run cached tokens default=%u rollback=%u\n",
+                        bits, ra2.cached_tokens, rb2.cached_tokens);
+            CHECK(ra2.cached_tokens == (snap_off_env ? 64u : 0u));
+            CHECK(rb2.cached_tokens == 64u);
+            CHECK(bit_diff(ra2.gen_logits, ra.gen_logits) == 0 && ra2.gen_tokens == ra.gen_tokens);
+            CHECK(bit_diff(rb2.gen_logits, rb.gen_logits) == 0 && rb2.gen_tokens == rb.gen_tokens);
+        }
+        uint32_t resumed = 0, n = 0;
+        for (const uint32_t p1 : {64u, 192u, 256u}) {
+            const auto a1 = make_ids(p1, 9400u + p1, c.eos_id, {p1 / 2u});
+            auto a2 = a1;
+            const auto s = make_ids(37u, 9500u + p1, c.eos_id, {});
+            a2.insert(a2.end(), s.begin(), s.end());
+            for (Qwen4Engine* eng : {e.get(), ref.get()}) {
+                DebugForwardOptions cap;
+                cap.use_prefix_cache = true;
+                DebugForwardResult r0, rc, rw;
+                CHECK_OK(eng->debug_forward(a1, cap, &r0));
+                DebugForwardOptions cold;
+                cold.all_logits = true;
+                cold.greedy_tokens = 8;
+                CHECK_OK(eng->debug_forward(a2, cold, &rc));
+                DebugForwardOptions warm = cold;
+                warm.use_prefix_cache = true;
+                CHECK_OK(eng->debug_forward(a2, warm, &rw));
+                const ResumeOutcome r = compare_runs(rc, rw, V, p1);
+                const bool ok = r.cached == p1 && r.prompt_bits == 0 && r.gen_bits == 0 && r.token_mismatch == 0;
+                if (!ok) {
+                    std::fprintf(stderr, "  [p6k snap P1=%u %s] cached=%u prompt bits=%zu gen bits=%zu token mismatch=%zu\n", p1,
+                                 eng == e.get() ? "default" : "rollback", r.cached, r.prompt_bits, r.gen_bits, r.token_mismatch);
+                }
+                CHECK(ok);
+                resumed += ok ? 1u : 0u;
+                ++n;
+            }
+        }
+        std::printf("  [P1 = 64 / 192 / 256] %u/%u resumes exact (cached == P1) and 0-bit on default + rollback engines\n", resumed, n);
+    }
+
+    // (c) P = 512 admitted next to 2 decoding requests: prefill is metered at busy_chunk (64) per tick, so the
+    //     decoders emit one token per tick (>= 7 between the long request's admission and its first token) and
+    //     every stream == the legacy engine's.
+    {
+        EngineConfig cfg = make_cfg(bundle, 512, false);
+        cfg.busy_chunk = 64;
+        std::unique_ptr<Qwen4Engine> e, ref;
+        CHECK_OK(open_engine(cfg, &e));
+        {
+            ScopedEnv se("DYNAMO_NO_P6K_PREFILL_DRAIN", "1");
+            CHECK_OK(open_engine(cfg, &ref));
+        }
+        if (!e || !ref) return;
+        const int32_t eos = e->config().eos_id;
+        const auto long_ids = make_ids(512, 9600, eos, {100, 300});
+        const std::vector<std::vector<int32_t>> short_ids = {make_ids(20, 9601, eos, {}), make_ids(33, 9602, eos, {})};
+        SamplingParams dsp;
+        dsp.temperature = 0.0f;
+        dsp.max_tokens = 120;
+        dsp.ignore_eos = true;
+        SamplingParams lsp = dsp;
+        lsp.max_tokens = 30;
+        struct Out {
+            std::vector<int32_t> lng, d0, d1;
+            size_t ticks_during_prefill = 0;
+        };
+        auto scenario = [&](Qwen4Engine& eng, Out* out) {
+            CHECK_OK(eng.start());
+            RunCollector d0, d1, lng;
+            submit_req(eng, short_ids[0], dsp, 5000, &d0);
+            submit_req(eng, short_ids[1], dsp, 5001, &d1);
+            auto ntoks = [](RunCollector& c) {
+                std::lock_guard<std::mutex> lk(c.m);
+                return c.toks.size();
+            };
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while ((ntoks(d0) < 2 || ntoks(d1) < 2) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(ntoks(d0) >= 2 && ntoks(d1) >= 2);
+            const size_t base0 = ntoks(d0), base1 = ntoks(d1);
+            size_t at_first0 = 0, at_first1 = 0;
+            // Runs on the worker thread between engine steps: the decoders' counters at the long request's first token.
+            lng.on_tok = [&](size_t n) {
+                if (n != 1) return;
+                { std::lock_guard<std::mutex> lk(d0.m); at_first0 = d0.toks.size(); }
+                { std::lock_guard<std::mutex> lk(d1.m); at_first1 = d1.toks.size(); }
+            };
+            submit_req(eng, long_ids, lsp, 5002, &lng);
+            CHECK(lng.wait() && d0.wait() && d1.wait());
+            CHECK(lng.fr == FinishReason::Length && d0.fr == FinishReason::Length && d1.fr == FinishReason::Length);
+            out->lng = lng.toks;
+            out->d0 = d0.toks;
+            out->d1 = d1.toks;
+            out->ticks_during_prefill = std::min(at_first0 - base0, at_first1 - base1);
+            eng.stop();
+        };
+        Out a, b;
+        scenario(*e, &a);
+        scenario(*ref, &b);
+        std::printf("  [P=512 + 2 decoders] decoder tokens during the long prefill: default=%zu rollback=%zu (512 / busy_chunk 64 = 8 ticks)\n",
+                    a.ticks_during_prefill, b.ticks_during_prefill);
+        CHECK(a.lng == b.lng && a.d0 == b.d0 && a.d1 == b.d1);
+        CHECK(a.lng.size() == 30u && a.d0.size() == 120u && a.d1.size() == 120u);
+        // busy_chunk respected: 512 rows at 64 / tick is >= 7 decode steps before the first token (the first token's
+        // own tick decodes after it); a drain that ignored busy_chunk would finish the prompt in 1 tick.
+        CHECK(a.ticks_during_prefill >= 7u && b.ticks_during_prefill >= 7u);
+    }
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -4847,6 +5037,7 @@ int main(int argc, char** argv) {
     test_m5_mtp_full(scratch);
     test_m5_prefill(scratch);
     test_p6i_ple_batch(scratch);
+    test_p6k_prefill_sched(scratch);
     test_p6(repo, scratch);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("%s: qwen4_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail, secs);

@@ -464,6 +464,10 @@ struct Qwen4Engine::Impl {
     bool no_p6i_gdn_conv_fuse = false, no_p6i_df_top16 = false, p6i_q2_draft = false;
     bool no_p6j_batch_lm_nax = false, p6j_fp8_batch_nax = false;
     bool p6j_sh_batch_nax = false, no_p6j_hc_mix_wht = false;
+    // ---- P6k rollback flags (AGENTS.md §7, read once in create) -----------------------------------------------
+    //   no_p6k_prefill_drain : DYNAMO_NO_P6K_PREFILL_DRAIN=1 -> one prefill_step of ONE prefilling request per tick
+    //   no_p6k_min_snap      : DYNAMO_NO_P6K_MIN_SNAP=1      -> capture a snapshot for every P >= 64 (even 65..127)
+    bool no_p6k_prefill_drain = false, no_p6k_min_snap = false;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
     bool p6g_dq_ready = false;     // Phase G DynamoQ MoE pipelines resolved
@@ -5214,7 +5218,9 @@ struct Qwen4Engine::Impl {
         const uint32_t ns = (j.P / kResumeGranularity) * kResumeGranularity;
         // Without ring snapshots a Qwen4 prefix is never resumable (GDN / conv / PLE / QSA state live only in the
         // snapshot), so nothing is inserted into the radix tree at all (matches Inkling, roadmap §6.5).
-        j.cap_at = (capture && snapshots_enabled() && ns > j.start) ? ns : 0u;
+        // P6k: a prompt of 65..127 tokens only has the 64-row prefix to snapshot; the extra capture splits the prefill
+        // into two passes for a prefix too short to pay back, so it is skipped (P == 64 and P >= 128 unchanged).
+        j.cap_at = (capture && snapshots_enabled() && ns > j.start && (no_p6k_min_snap || ns >= 128u || j.P == ns)) ? ns : 0u;
         j.pos = j.start;
         j.mtp_logged = j.start > 0 ? j.start - 1u : 0u;
         // P6: the drafter ring is not part of the prefix snapshot -> a resumed prompt starts with a hole below start.
@@ -5683,11 +5689,40 @@ struct Qwen4Engine::Impl {
                 }
                 dec.push_back(&a);
             }
-            // One prefill chunk (busy_chunk while others decode, else prefill_chunk), then one decode step.
-            if (pre != nullptr) {
-                const uint32_t chunk = dec.empty() ? cfg.prefill_chunk : cfg.busy_chunk;
-                const uint32_t budget = std::max(kResumeGranularity, (chunk / kResumeGranularity) * kResumeGranularity);
-                prefill_step(*pre, budget);
+            // Prefill budget of this tick (busy_chunk while others decode, else prefill_chunk), then one decode step.
+            const bool any_dec = !dec.empty();
+            uint32_t budget = std::max(kResumeGranularity,
+                                       ((any_dec ? cfg.busy_chunk : cfg.prefill_chunk) / kResumeGranularity) * kResumeGranularity);
+            if (no_p6k_prefill_drain) {
+                if (pre != nullptr) prefill_step(*pre, budget);
+            } else if (pre != nullptr) {
+                // P6k: spend the WHOLE budget across prefilling requests (oldest first) instead of one request's
+                // partial chunk; Active nodes are std::list entries, so pointers stay valid until the remove_if below.
+                while (budget > 0) {
+                    Active* cur = nullptr;
+                    for (Active& a : active) {
+                        if (!a.done && a.prefilling) {
+                            cur = &a;
+                            break;
+                        }
+                    }
+                    if (cur == nullptr) break;
+                    const uint32_t before = cur->pj.pos;
+                    prefill_step(*cur, budget);
+                    // A finished-without-progress request (cancel / error) is done and leaves the candidate set, so
+                    // the loop terminates; anything else always charges >= 1 row.
+                    const uint32_t adv = cur->pj.pos > before ? (cur->pj.pos - before) : (cur->done ? 0u : 1u);
+                    budget -= std::min(budget, adv);
+                    // Bitwise cold == chunked requires every non-final pass to end on the absolute 64-row grid (GDN
+                    // chunk grid). A prompt that ended mid-chunk leaves a ragged remainder; hand the next request only
+                    // whole 64-row chunks (the remainder is spent next tick) so its passes stay grid-aligned.
+                    budget = (budget / kResumeGranularity) * kResumeGranularity;
+                }
+                // Requests that finished prefill in this tick join the lockstep decode batch immediately.
+                dec.clear();
+                for (Active& a : active) {
+                    if (!a.done && !a.prefilling) dec.push_back(&a);
+                }
             }
             decode_step(dec);
             active.remove_if([](const Active& a) { return a.done; }); // node-based: live entries never move
@@ -5781,6 +5816,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.p6j_fp8_batch_nax = env_flag("DYNAMO_P6J_FP8_BATCH_NAX");
     I.p6j_sh_batch_nax = env_flag("DYNAMO_P6J_SH_BATCH_NAX");
     I.no_p6j_hc_mix_wht = env_flag("DYNAMO_NO_P6J_HC_MIX_WHT");
+    I.no_p6k_prefill_drain = env_flag("DYNAMO_NO_P6K_PREFILL_DRAIN");
+    I.no_p6k_min_snap = env_flag("DYNAMO_NO_P6K_MIN_SNAP");
     I.no_p6d_tree16 = env_flag(kEnvNoTree16);
     I.no_p6d_tree_branch = env_flag(kEnvNoTreeBranch);
     if (const char* ev = std::getenv("DYNAMO_P6D_BRANCH_THRESH"); ev != nullptr && ev[0] != '\0') {
