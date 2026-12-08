@@ -7398,6 +7398,215 @@ void test_p6i_bench() {
     }
 }
 
+// =========================================================================================================
+// Phase J: IEEE-strict fused qw4_hc_mix_wht128 & qw4_hc_mix_tap_wht128 G0 0-bit parity + paired ABBA
+// =========================================================================================================
+struct Qw4HcMixWhtParams {
+    uint32_t rows;
+    uint32_t d_model;
+    uint32_t hc_count;
+    uint32_t sign_mode;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t out_bf16;
+    uint32_t _pad0;
+};
+static_assert(sizeof(Qw4HcMixWhtParams) == 32, "Qw4HcMixWhtParams size");
+static_assert(offsetof(Qw4HcMixWhtParams, sign_mode) == 12 && offsetof(Qw4HcMixWhtParams, out_bf16) == 24 &&
+                  offsetof(Qw4HcMixWhtParams, _pad0) == 28,
+              "Qw4HcMixWhtParams offsets");
+
+void test_p6j_hc() {
+    std::printf("\n[test_p6j_hc] qw4_hc_mix_wht128 & qw4_hc_mix_tap_wht128 G0 0-bit parity\n");
+    MetalPipeline p_mix_wht, p_mix_tap_wht;
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_mix_wht128", &p_mix_wht));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_mix_tap_wht128", &p_mix_tap_wht));
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+
+    std::mt19937 rng(0x506A4843ULL);
+    std::uniform_real_distribution<float> f32d(-2.0f, 2.0f);
+
+    const uint32_t D = 2048u, hc = 4u, Rmax = 64u, W = hc * D;
+    const uint32_t tap_stride = D * 3u;  // test non-default tap stride too
+    Buf nrm = make_buf(uint64_t(Rmax) * W * 2u);
+    Buf u = make_buf(uint64_t(Rmax) * W * 2u);
+    Buf sbits = make_buf((D / 32u) * 4u);
+    Buf out_ref = make_buf(uint64_t(Rmax) * D * 2u);
+    Buf out_got = make_buf(uint64_t(Rmax) * D * 2u);
+    Buf tap_ref = make_buf(uint64_t(Rmax) * tap_stride * 2u);
+    Buf tap_got = make_buf(uint64_t(Rmax) * tap_stride * 2u);
+    Buf xt_ref = make_buf(uint64_t(Rmax) * D * 4u);
+    Buf xt_got = make_buf(uint64_t(Rmax) * D * 4u);
+
+    for (size_t i = 0; i < uint64_t(Rmax) * W; ++i) {
+        nrm.as<uint16_t>()[i] = f2bf(f32d(rng));
+        u.as<uint16_t>()[i] = f2bf(f32d(rng));
+    }
+    for (size_t i = 0; i < D / 32u; ++i) {
+        sbits.as<uint32_t>()[i] = rng();
+    }
+    const uint64_t seed = 0xCAFE12349876BEEFULL;
+
+    for (uint32_t R : {1u, 8u, 16u, 64u}) {
+        for (uint32_t smode : {0u, 1u, 2u}) {
+            for (bool out_bf16 : {false, true}) {
+                // 1) qw4_hc_mix_wht128 == qw4_hc_mix + dyn_dq_wht128_rows
+                fill_sentinel(out_ref);
+                fill_sentinel(out_got);
+                fill_sentinel(xt_ref);
+                fill_sentinel(xt_got);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    HcMixArgs mx{};
+                    mx.normed = nrm.view(); mx.u = u.view(); mx.x_in = out_ref.view();
+                    mx.rows = R; mx.d_model = D; mx.hc_count = hc;
+                    TRY_ST(K().hc_mix(s, mx));
+                    bar(s);
+                    DqWhtArgs wa{};
+                    wa.x = out_ref.view(); wa.xt = xt_ref.view();
+                    wa.signs.mode = smode; wa.signs.bits = sbits.view(); wa.signs.seed = seed;
+                    wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = out_bf16;
+                    return dq.wht_rows(s, wa);
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Qw4HcMixWhtParams mp{R, D, hc, smode, uint32_t(seed), uint32_t(seed >> 32),
+                                         out_bf16 ? 1u : 0u, 0u};
+                    const BufferView bufs[5] = {nrm.view(), u.view(), sbits.view(), out_got.view(), xt_got.view()};
+                    s.dispatch_threadgroups(p_mix_wht, D / 128u, R, 1u, 32u, 1u, 1u, bufs, 5u, &mp, sizeof(mp));
+                    return Status::Ok();
+                }));
+                const size_t obytes = size_t(R) * D * 2u;
+                const size_t xbytes = size_t(R) * D * (out_bf16 ? 2u : 4u);
+                const bool ok_out = count_sentinel_u16(out_got.as<uint16_t>(), size_t(R) * D) == 0 &&
+                                    same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), obytes);
+                const bool ok_xt = same_bytes(xt_ref.as<uint8_t>(), xt_got.as<uint8_t>(), xbytes);
+                report(ok_out && ok_xt,
+                       "qw4_hc_mix_wht128 R=%u sm=%u bf16=%d == hc_mix+wht128 (out=%d, xt=%d, 0-bit)",
+                       R, smode, int(out_bf16), int(ok_out), int(ok_xt));
+
+                // 2) qw4_hc_mix_tap_wht128 == qw4_hc_mix_tap + dyn_dq_wht128_rows (with strided tap)
+                fill_sentinel(out_ref);
+                fill_sentinel(out_got);
+                fill_sentinel(tap_ref);
+                fill_sentinel(tap_got);
+                fill_sentinel(xt_ref);
+                fill_sentinel(xt_got);
+                const uint32_t ts = (R == 1u) ? 0u : tap_stride;  // cover both default (0 -> D) and strided tap
+                const uint32_t eff_ts = (ts != 0u) ? ts : D;
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    HcMixArgs mx{};
+                    mx.normed = nrm.view(); mx.u = u.view(); mx.x_in = out_ref.view();
+                    mx.tap = tap_ref.view(); mx.tap_stride = eff_ts;
+                    mx.rows = R; mx.d_model = D; mx.hc_count = hc;
+                    TRY_ST(K().hc_mix(s, mx));
+                    bar(s);
+                    DqWhtArgs wa{};
+                    wa.x = out_ref.view(); wa.xt = xt_ref.view();
+                    wa.signs.mode = smode; wa.signs.bits = sbits.view(); wa.signs.seed = seed;
+                    wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = out_bf16;
+                    return dq.wht_rows(s, wa);
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Qw4HcMixWhtParams mp{R, D, hc, smode, uint32_t(seed), uint32_t(seed >> 32),
+                                         out_bf16 ? 1u : 0u, ts};
+                    const BufferView bufs[6] = {nrm.view(), u.view(), sbits.view(), out_got.view(),
+                                                tap_got.view(), xt_got.view()};
+                    s.dispatch_threadgroups(p_mix_tap_wht, D / 128u, R, 1u, 32u, 1u, 1u, bufs, 6u, &mp, sizeof(mp));
+                    return Status::Ok();
+                }));
+                bool ok_tap = true;
+                for (uint32_t r = 0; r < R; ++r) {
+                    const uint16_t* tr = tap_ref.as<uint16_t>() + size_t(r) * eff_ts;
+                    const uint16_t* tg = tap_got.as<uint16_t>() + size_t(r) * eff_ts;
+                    if (count_sentinel_u16(tg, D) != 0 || !same_bytes(tr, tg, size_t(D) * 2u)) {
+                        ok_tap = false;
+                        break;
+                    }
+                }
+                const bool ok_tout = count_sentinel_u16(out_got.as<uint16_t>(), size_t(R) * D) == 0 &&
+                                     same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), obytes);
+                const bool ok_txt = same_bytes(xt_ref.as<uint8_t>(), xt_got.as<uint8_t>(), xbytes);
+                report(ok_tout && ok_tap && ok_txt,
+                       "qw4_hc_mix_tap_wht128 R=%u sm=%u bf16=%d ts=%u == hc_mix_tap+wht128 (0-bit)",
+                       R, smode, int(out_bf16), eff_ts);
+            }
+        }
+    }
+}
+
+void test_p6j_bench() {
+    std::printf("\n[p6jbench] qw4_hc_mix_wht128 & qw4_hc_mix_tap_wht128 paired ABBA (D=2048, hc=4)\n");
+    MetalPipeline p_mix_wht, p_mix_tap_wht;
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_mix_wht128", &p_mix_wht));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_mix_tap_wht128", &p_mix_tap_wht));
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+
+    const uint32_t D = 2048u, hc = 4u, Rmax = 2048u, W = hc * D;
+    Buf nrm = make_buf(uint64_t(Rmax) * W * 2u);
+    Buf u = make_buf(uint64_t(Rmax) * W * 2u);
+    Buf sbits = make_buf((D / 32u) * 4u);
+    Buf out = make_buf(uint64_t(Rmax) * D * 2u);
+    Buf tap = make_buf(uint64_t(Rmax) * D * 2u);
+    Buf xt = make_buf(uint64_t(Rmax) * D * 4u);
+    fast_bf16(nrm.as<uint16_t>(), uint64_t(Rmax) * W, 0.8f);
+    fast_bf16(u.as<uint16_t>(), uint64_t(Rmax) * W, 0.4f);
+    const uint64_t seed = 0x1122334455667788ULL;
+
+    for (uint32_t R : {1u, 16u, 64u, 512u, 2048u}) {
+        const int reps = (R >= 512u) ? 4 : 32;
+        const bool out_bf16 = (R >= 16u);
+        const double bytes = double(R) * (2.0 * W * 2.0 + double(D) * (2.0 + (out_bf16 ? 2.0 : 4.0)));
+        char lbl[96];
+        std::snprintf(lbl, sizeof lbl, "qw4_hc_mix_wht128 R=%u (%s)", R, out_bf16 ? "BF16" : "F32");
+        abba_pair(lbl, bytes, reps,
+                  [&](MetalCommandStream& s) {
+                      HcMixArgs mx{};
+                      mx.normed = nrm.view(); mx.u = u.view(); mx.x_in = out.view();
+                      mx.rows = R; mx.d_model = D; mx.hc_count = hc;
+                      TRY_ST(K().hc_mix(s, mx));
+                      bar(s);
+                      DqWhtArgs wa{};
+                      wa.x = out.view(); wa.xt = xt.view();
+                      wa.signs.mode = 2u; wa.signs.seed = seed;
+                      wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = out_bf16;
+                      return dq.wht_rows(s, wa);
+                  },
+                  [&](MetalCommandStream& s) {
+                      Qw4HcMixWhtParams mp{R, D, hc, 2u, uint32_t(seed), uint32_t(seed >> 32),
+                                           out_bf16 ? 1u : 0u, 0u};
+                      const BufferView bufs[5] = {nrm.view(), u.view(), sbits.view(), out.view(), xt.view()};
+                      s.dispatch_threadgroups(p_mix_wht, D / 128u, R, 1u, 32u, 1u, 1u, bufs, 5u, &mp, sizeof(mp));
+                      return Status::Ok();
+                  });
+
+        if (R == 16u || R == 512u || R == 2048u) {
+            std::snprintf(lbl, sizeof lbl, "qw4_hc_mix_tap_wht128 R=%u (BF16)", R);
+            abba_pair(lbl, bytes + double(R) * D * 2.0, reps,
+                      [&](MetalCommandStream& s) {
+                          HcMixArgs mx{};
+                          mx.normed = nrm.view(); mx.u = u.view(); mx.x_in = out.view();
+                          mx.tap = tap.view(); mx.tap_stride = D;
+                          mx.rows = R; mx.d_model = D; mx.hc_count = hc;
+                          TRY_ST(K().hc_mix(s, mx));
+                          bar(s);
+                          DqWhtArgs wa{};
+                          wa.x = out.view(); wa.xt = xt.view();
+                          wa.signs.mode = 2u; wa.signs.seed = seed;
+                          wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = true;
+                          return dq.wht_rows(s, wa);
+                      },
+                      [&](MetalCommandStream& s) {
+                          Qw4HcMixWhtParams mp{R, D, hc, 2u, uint32_t(seed), uint32_t(seed >> 32), 1u, D};
+                          const BufferView bufs[6] = {nrm.view(), u.view(), sbits.view(), out.view(),
+                                                      tap.view(), xt.view()};
+                          s.dispatch_threadgroups(p_mix_tap_wht, D / 128u, R, 1u, 32u, 1u, 1u, bufs, 6u, &mp, sizeof(mp));
+                          return Status::Ok();
+                      });
+        }
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -7498,6 +7707,8 @@ int main(int argc, char** argv) {
             {"p6h_gdn", test_p6h_gdn_attn},
             {"p6i_gdn", test_p6i_gdn},
             {"p6ibench", test_p6i_bench},
+            {"p6j_hc", test_p6j_hc},
+            {"p6jbench", test_p6j_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

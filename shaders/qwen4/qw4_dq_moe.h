@@ -83,6 +83,12 @@ struct Qw4DqMoeParams {
 #define QW4_DQ_NAX_DN_BN 64u   // down output columns per tile
 #define QW4_DQ_NAX_BN    QW4_DQ_NAX_GU_BN
 
+// Phase J: BM=32 x BN=128 NAX grouped MoE down prefill (additive; existing BM=32 / BN=64 ABI unchanged).
+// Paired ABBA at E=256 K=8 D=2048 I=512 T=512..2048: BM=64x128 & BM=64x64 regressed (0.45x-0.87x);
+// BM=32x128 won 1.25x-1.46x (32 floats/CT, 4.125 KiB TG, half the hs reads and half the TGs).
+#define QW4_DQ_NAX_DN_BM     32u   // down assignment rows per tile (one expert per tile)
+#define QW4_DQ_NAX_DN_BN_128 128u  // down output columns per tile
+
 struct Qw4DqMoeNaxParams {
     qw4_u32 n_assign;    // tokens * top_k
     qw4_u32 top_k;

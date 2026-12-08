@@ -122,6 +122,114 @@ kernel void qw4_hc_lowrank_act(
     }
 }
 
+// Stage 2: coordinator will lift Qw4HcMixWhtParams to shaders/qwen4/qw4_common.h.
+struct Qw4HcMixWhtParams {
+    qw4_u32 rows;
+    qw4_u32 d_model;
+    qw4_u32 hc_count;
+    qw4_u32 sign_mode;
+    qw4_u32 seed_lo;
+    qw4_u32 seed_hi;
+    qw4_u32 out_bf16;
+    qw4_u32 _pad0;  // tap_stride (0 -> d_model) for qw4_hc_mix_tap_wht128
+};
+static_assert(sizeof(Qw4HcMixWhtParams) == 32, "Qw4HcMixWhtParams layout");
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase J: qw4_hc_mix_wht128 / qw4_hc_mix_tap_wht128 (IEEE-strict, 0-bit identical to qw4_hc_mix (+_tap) +
+// dyn_dq_wht128_rows). Grid (D / 128, rows) x 32 (one simdgroup per (block, row), 4 elements per lane).
+// Buffers (qw4_hc_mix_wht128):     0 nrm | 1 u | 2 sign_bits | 3 out | 4 xt | 5 params
+// Buffers (qw4_hc_mix_tap_wht128): 0 nrm | 1 u | 2 sign_bits | 3 out | 4 tap | 5 xt | 6 params
+// ---------------------------------------------------------------------------------------------------------
+template <bool TAP>
+inline void qw4_hc_mix_wht128_body(
+    device const ushort*        nrm,
+    device const ushort*        u,
+    device const uint*          sign_bits,
+    device ushort*              out,
+    device ushort*              tap,
+    device void*                xt,
+    constant Qw4HcMixWhtParams& p,
+    uint2                       tg,
+    uint                        lane)
+{
+    const uint col0 = tg.x * 128u;
+    const uint r = tg.y;
+    if (col0 >= p.d_model || r >= p.rows) {
+        return;  // uniform per simdgroup
+    }
+    const uint c0 = col0 + 4u * lane;
+    const ulong row_w = ulong(r) * ulong(p.hc_count) * ulong(p.d_model);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = 0u; s < p.hc_count; ++s) {
+        const ulong off = row_w + ulong(s) * ulong(p.d_model) + c0;
+        const ushort4 u4 = *reinterpret_cast<device const ushort4*>(u + off);
+        const ushort4 n4 = *reinterpret_cast<device const ushort4*>(nrm + off);
+        const ushort uv[4] = {u4.x, u4.y, u4.z, u4.w};
+        const ushort nv[4] = {n4.x, n4.y, n4.z, n4.w};
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            const float m = qw4_rA(qw4_sigmoid(qw4_bf2f(uv[i])));
+            const float pv = qw4_rA(m * qw4_bf2f(nv[i]));
+            acc[i] += pv;
+        }
+    }
+    const float hc_f = float(p.hc_count);
+    ushort out_u[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        out_u[i] = qw4_f2bf(precise::divide(acc[i], hc_f));
+    }
+    const ushort4 out4 = ushort4(out_u[0], out_u[1], out_u[2], out_u[3]);
+    *reinterpret_cast<device ushort4*>(out + ulong(r) * ulong(p.d_model) + c0) = out4;
+    if (TAP) {
+        const uint tap_stride = (p._pad0 != 0u) ? p._pad0 : p.d_model;
+        *reinterpret_cast<device ushort4*>(tap + ulong(r) * ulong(tap_stride) + c0) = out4;
+    }
+    const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, dq_seed(p.seed_lo, p.seed_hi), c0);
+    float v[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        v[i] = dq_sign_apply(qw4_bf2f(out_u[i]), (sb >> i) & 1u);
+    }
+    dyn_wht128_sg<false>(v, lane);
+    const ulong xt_off = ulong(r) * ulong(p.d_model) + c0;
+    if (p.out_bf16 != 0u) {
+        *reinterpret_cast<device ushort4*>(reinterpret_cast<device ushort*>(xt) + xt_off) =
+            ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
+    } else {
+        *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(xt) + xt_off) =
+            float4(v[0], v[1], v[2], v[3]);
+    }
+}
+
+kernel void qw4_hc_mix_wht128(
+    device const ushort*        nrm       [[buffer(0)]],
+    device const ushort*        u         [[buffer(1)]],
+    device const uint*          sign_bits [[buffer(2)]],
+    device ushort*              out       [[buffer(3)]],
+    device void*                xt        [[buffer(4)]],
+    constant Qw4HcMixWhtParams& p         [[buffer(5)]],
+    uint2                       tg        [[threadgroup_position_in_grid]],
+    uint                        lane      [[thread_index_in_simdgroup]])
+{
+    qw4_hc_mix_wht128_body<false>(nrm, u, sign_bits, out, out, xt, p, tg, lane);
+}
+
+kernel void qw4_hc_mix_tap_wht128(
+    device const ushort*        nrm       [[buffer(0)]],
+    device const ushort*        u         [[buffer(1)]],
+    device const uint*          sign_bits [[buffer(2)]],
+    device ushort*              out       [[buffer(3)]],
+    device ushort*              tap       [[buffer(4)]],
+    device void*                xt        [[buffer(5)]],
+    constant Qw4HcMixWhtParams& p         [[buffer(6)]],
+    uint2                       tg        [[threadgroup_position_in_grid]],
+    uint                        lane      [[thread_index_in_simdgroup]])
+{
+    qw4_hc_mix_wht128_body<true>(nrm, u, sign_bits, out, tap, xt, p, tg, lane);
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // qw4_hc_mix. Buffers: 0 N BF16 [R, hc*D] | 1 u BF16 [R, hc*D] | 2 x_in BF16 [R, D] | 3 params.
 // Grid (ceil(D / 256), rows) x 256.
