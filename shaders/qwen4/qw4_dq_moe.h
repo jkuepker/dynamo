@@ -88,6 +88,12 @@ struct Qw4DqMoeParams {
 // BM=32x128 won 1.25x-1.46x (32 floats/CT, 4.125 KiB TG, half the hs reads and half the TGs).
 #define QW4_DQ_NAX_DN_BM     32u   // down assignment rows per tile (one expert per tile)
 #define QW4_DQ_NAX_DN_BN_128 128u  // down output columns per tile
+#define QW4_DQ_NAX_GU_BM_16  16u   // Phase K: BM=16 gate_up zero-copy gather tile rows
+
+// P6K rollback (DYNAMO_NO_P6K_DQ_NAX=1): carried in Qw4DqMoeNaxParams::bucket (bit 8).
+#ifndef DQ_MODE_NO_P6K_OPT
+#define DQ_MODE_NO_P6K_OPT (1u << 8)
+#endif
 
 struct Qw4DqMoeNaxParams {
     qw4_u32 n_assign;    // tokens * top_k
