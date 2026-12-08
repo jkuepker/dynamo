@@ -97,6 +97,8 @@ enum class DqKernel : uint32_t {
     GemvR10I8, GemvR10I4, GemvR10I2,        //                            RMAX = 10
     GemvR12I8, GemvR12I4, GemvR12I2,        //                            RMAX = 12
     GemvR16I8, GemvR16I4, GemvR16I2,        //                            RMAX = 16
+    NaxBm16ArgmaxI8,                        // dyn_dq_gemm_nax.metal: fused BM=16 INT8 LM-head argmax, stage 1 (FAST)
+    ArgmaxBlocks,                           // dyn_dq_gemm_nax.metal: stage 2 / FP32 row argmax (lowest-id tie-break)
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -128,6 +130,11 @@ struct DqNaxParams {  // DqNaxParams
     uint32_t sign_mode = 0, seed_lo = 0, seed_hi = 0, pad0 = 0;
     uint32_t hc_count = 0, hc_row_stride = 0, inj_stride = 0, pad1 = 0;
 };
+
+struct DqArgmaxParams {  // DqArgmaxParams
+    uint32_t rows = 0, blocks = 0, row_stride = 0, flags = 0;
+};
+inline constexpr uint32_t kDqArgmaxImplicitIds = 1u;  // DQ_ARGMAX_IMPLICIT_IDS
 
 struct DqGatherParams {  // DqGatherParams
     uint32_t tokens = 0, dim = 0, table_rows = 0, heads = 1, copies = 1, out_stride = 0, mode = 0, pad0 = 0;
@@ -168,6 +175,14 @@ constexpr uint32_t dq_nax_tg_bytes(bool staged, uint32_t bm, uint32_t kg, bool p
     if (!p6h) return 8192u;
     return kg <= kDqNaxPreloadKg ? (kg * 256u > 512u ? kg * 256u : 512u) : 512u;
 }
+
+// Scratch of DqKernels::gemm_nax_bm16_argmax: FP32 vals [rows, T] + u32 ids [rows, T], T = ceil(n / kDqNaxBN) (256-B aligned).
+constexpr uint64_t dq_nax_bm16_argmax_scratch_bytes(uint32_t rows, uint32_t n) noexcept {
+    const uint64_t bytes = uint64_t(rows) * ((uint64_t(n) + kDqNaxBN - 1) / kDqNaxBN) * 8;
+    return (bytes + 255) & ~uint64_t(255);
+}
+// Threadgroup(0) floor of the argmax kernel: the 16 x 64 FP32 reduction tile.
+inline constexpr uint32_t kDqNaxArgmaxTgBytes = kDqNaxBm16 * kDqNaxBN * 4;
 
 // 16-byte weight chunks per row.
 constexpr uint32_t dq_gemv_chunks_per_row(uint32_t k, uint32_t bits) noexcept { return k * bits / 8 / 16; }
@@ -313,6 +328,19 @@ struct DqGemmNaxArgs {
     uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
 };
 
+// Fused BM=16 INT8 LM-head argmax (P6J): out_id[r] / out_val[r] = lowest-id argmax_n of y[r, n] = Σ_g s[n,g] · Σ_k rA(x~[r,k]) · q[n,k]
+// (the FP32 logits of dyn_dq_gemm_nax_bm16_i8 with out_f32) WITHOUT materializing the [rows, n] logits. FAST (NAX).
+struct DqGemmNaxArgmaxArgs {
+    DqWeight   w;          // bits == 8
+    BufferView x;          // as DqGemmNaxArgs::x
+    DqSigns    signs;      // Fused only
+    BufferView scratch;    // >= dq_nax_bm16_argmax_scratch_bytes(rows, w.n): per-(row, 64-column tile) (max, id) partials
+    BufferView out_id;     // u32 [rows]
+    BufferView out_val;    // FP32 [rows]
+    uint32_t   rows = 0, x_stride = 0;
+    DqAMode    amode = DqAMode::Fused;
+};
+
 // A8 activations: q int8 [rows, x_stride], s_x FP32 [rows, k/128].
 struct DqA8Act {
     BufferView q, s_x;
@@ -398,6 +426,12 @@ public:
     enum class NaxTile : uint32_t { T64x64 = 0, Bm16 = 1 };
     NaxTile nax_tile(uint32_t rows, uint32_t bits);
     Status gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a);
+    // Fused BM=16 INT8 LM-head argmax (rows <= 16): stage 1 (dyn_dq_gemm_nax_bm16_argmax_i8) + its own stage_barrier +
+    // stage 2 (dyn_dq_argmax_blocks). Ties resolve to the lowest id. Unavailable (Unsupported) when absent from the metallib.
+    Status gemm_nax_bm16_argmax(MetalCommandStream& s, const DqGemmNaxArgmaxArgs& a);
+    // Baseline: lowest-id argmax of FP32 logits [rows, row_stride] (n columns) -> u32 id [rows] + FP32 value [rows].
+    Status argmax_f32_rows(MetalCommandStream& s, const BufferView& logits, uint32_t rows, uint32_t n, uint32_t row_stride,
+                           const BufferView& out_id, const BufferView& out_val);
     Status wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a);
     Status gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a);
 

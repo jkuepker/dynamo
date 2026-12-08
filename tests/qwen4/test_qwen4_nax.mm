@@ -373,6 +373,7 @@ const char* tile_name(NaxDenseTile t) {
     case NaxDenseTile::T32x64: return "32x64";
     case NaxDenseTile::T64x64: return "64x64";
     case NaxDenseTile::T128x64: return "128x64";
+    case NaxDenseTile::T16x64: return "16x64";
     }
     return "?";
 }
@@ -413,7 +414,8 @@ void test_dense() {
         for (uint32_t m = 0; m < c.m; ++m)
             std::memcpy(&simt_dense[size_t(m) * c.n], ysimt.as<uint16_t>() + size_t(m) * ys, size_t(c.n) * 2);
 
-        for (NaxDenseTile t : {NaxDenseTile::Auto, NaxDenseTile::T32x64, NaxDenseTile::T64x64, NaxDenseTile::T128x64}) {
+        for (NaxDenseTile t : {NaxDenseTile::Auto, NaxDenseTile::T32x64, NaxDenseTile::T64x64, NaxDenseTile::T128x64,
+                               NaxDenseTile::T16x64}) {
             Buf by = make_buf(size_t(c.m) * ys * 2);
             fill_sentinel(by);
             REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
@@ -2070,6 +2072,163 @@ void print_abba(const char* name, const char* an, const char* bn, const AbbaResu
                 r.r_min > 1.0 ? "CLEAN WIN" : (r.r_max < 1.0 ? "CLEAN LOSS" : "range crosses 1.0"));
 }
 
+// =========================================================================================================
+// P6J: small-M BF16 dense NAX tile 16x64 (qw4_bf16_dense_prefill_nax_16x64, NSG = 4)
+// =========================================================================================================
+void test_dense_16x64() {
+    std::printf("\n== P6J: qw4_bf16_dense_prefill_nax_16x64: G0 vs FP64 (R = 6,8,12,16; Store / out_f32 / Residual / HcWrite) "
+                "+ paired ABBA vs qw4_bf16_gemv ==\n");
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 2048}, {2048, 4096}, {2048, 6144}, {4096, 2048}};
+    const uint32_t Rs[] = {6, 8, 12, 16};
+    struct Cell {
+        Shape shape;
+        uint32_t m;
+        bool cold;
+        AbbaResult vs_gemv, vs_t32;  // ratios B / A (A = 16x64): gemv / 16x64, 32x64 / 16x64
+    };
+    std::vector<Cell> cells;
+    for (const Shape& sh : shapes) {
+        const uint32_t Kk = sh.k, Nn = sh.n;
+        const uint64_t wbytes = uint64_t(Nn) * Kk * 2;
+        const uint32_t M16 = 16;
+        auto X = rand_bf16(size_t(M16) * Kk, -1.0f, 1.0f);
+        const float ws = 1.7f / std::sqrt(float(Kk));
+        auto W = rand_bf16(size_t(Nn) * Kk, -ws, ws);
+        Buf bx = make_buf_from(X);
+        // weight copies: copy 0 serves the G0 checks, all copies rotate in the cold ABBA (> SLC working set)
+        const uint64_t stride = (wbytes + 16383) / 16384 * 16384;
+        const uint32_t ncopy = uint32_t(std::min<uint64_t>(96, std::max<uint64_t>(2, (768ull << 20) / stride)));
+        Buf bw = make_buf(stride * ncopy);
+        for (uint32_t c = 0; c < ncopy; ++c) std::memcpy(bw.as<uint8_t>() + c * stride, W.data(), size_t(wbytes));
+        const std::vector<double> acc = dense_ref(X, Kk, W, M16, Nn, Kk);  // rows are independent of R
+        auto Y0all = rand_bf16(size_t(M16) * Nn, -2.0f, 2.0f);
+        auto HXall = rand_bf16(size_t(M16) * 4 * Nn, -2.0f, 2.0f);
+        std::vector<uint16_t> inj(size_t(M16) * 4);
+        for (auto& v : inj) v = f2bf(2.0f * rA(urand(0.05f, 0.95f)));
+        Buf binj = make_buf_from(inj);
+
+        for (uint32_t R : Rs) {
+            char nm[200];
+            auto dispatch = [&](NaxDenseTile t, const Buf& y, bool f32, NaxDenseMode mode, const Buf* hcx) {
+                return run_frame([&](MetalCommandStream& s) {
+                    NaxDenseGemmArgs a{};
+                    a.x = bx.view(); a.w = bw.at(0, wbytes); a.y = y.view(); a.m = R; a.n = Nn; a.k = Kk;
+                    a.tile = t; a.out_f32 = f32; a.mode = mode;
+                    if (hcx != nullptr) { a.hc_x = hcx->view(); a.hc_inj = binj.view(); a.hc_count = 4; }
+                    return N().dense_gemm(s, a);
+                });
+            };
+            const size_t cnt = size_t(R) * Nn;
+            std::vector<double> ref(cnt), accr(cnt);
+            for (size_t i = 0; i < cnt; ++i) { accr[i] = acc[i]; ref[i] = rAd(acc[i]); }
+            for (NaxDenseTile t : {NaxDenseTile::T16x64}) {
+                const char* tn = "16x64";
+                // mode 0 (Store, BF16) + out_f32
+                Buf by = make_buf(cnt * 2);
+                fill_sentinel(by);
+                REQUIRE_OK(dispatch(t, by, false, NaxDenseMode::Store, nullptr));
+                size_t sent = 0;
+                for (size_t i = 0; i < cnt; ++i) sent += by.as<uint16_t>()[i] == 0xFFFFu;
+                std::snprintf(nm, sizeof nm, "%s [%u->%u] R=%u mode 0 BF16 vs FP64 (<= 5e-3; sentinels %zu)", tn, Kk, Nn, R, sent);
+                report(sent == 0, "%s: all outputs written", nm);
+                check_tol(nm, bf16_to_d(by.as<uint16_t>(), cnt), ref, Tol{5e-3, 5e-3});
+                Buf bf = make_buf(cnt * 4);
+                REQUIRE_OK(dispatch(t, bf, true, NaxDenseMode::Store, nullptr));
+                std::snprintf(nm, sizeof nm, "%s [%u->%u] R=%u out_f32 vs FP64", tn, Kk, Nn, R);
+                check_tol(nm, f32_to_d(bf.as<float>(), cnt), accr, Tol{1e-5, 1e-5});
+                // Residual: oracle rA(Y0 + rA(acc)) (<= 5e-3) + bitwise twin on this kernel's own F32 acc
+                Buf br = make_buf_from(Y0all);
+                REQUIRE_OK(dispatch(t, br, false, NaxDenseMode::Residual, nullptr));
+                std::vector<double> rref(cnt);
+                size_t rbad = 0;
+                for (size_t i = 0; i < cnt; ++i) {
+                    rref[i] = rAd(double(bf2f(Y0all[i])) + rAd(acc[i]));
+                    rbad += br.as<uint16_t>()[i] != f2bf(bf2f(Y0all[i]) + rA(bf.as<float>()[i]));
+                }
+                std::snprintf(nm, sizeof nm, "%s [%u->%u] R=%u Residual vs FP64 (<= 5e-3)", tn, Kk, Nn, R);
+                check_tol(nm, bf16_to_d(br.as<uint16_t>(), cnt), rref, Tol{5e-3, 5e-3});
+                report(rbad == 0, "%s [%u->%u] R=%u Residual == rA(Y0 + rA(acc)) twin (bitwise; %zu diffs)", tn, Kk, Nn, R, rbad);
+                // HcWrite (hc = 4): Y == mode 0 Y bitwise, X_s == rA(X_s + rA(Y * inj_s)) twin bitwise
+                Buf bhx = make_buf_from(HXall), byh = make_buf(cnt * 2);
+                fill_sentinel(byh);
+                REQUIRE_OK(dispatch(t, byh, false, NaxDenseMode::HcWrite, &bhx));
+                size_t hbad = 0, ydiff = 0;
+                for (uint32_t m = 0; m < R; ++m)
+                    for (uint32_t n = 0; n < Nn; ++n) {
+                        const size_t yi = size_t(m) * Nn + n;
+                        ydiff += byh.as<uint16_t>()[yi] != by.as<uint16_t>()[yi];
+                        for (uint32_t st = 0; st < 4; ++st) {
+                            const size_t xi = (size_t(m) * 4 + st) * Nn + n;
+                            hbad += bhx.as<uint16_t>()[xi] != hc_write_elem(HXall[xi], bf2f(byh.as<uint16_t>()[yi]), bf2f(inj[size_t(m) * 4 + st]));
+                        }
+                    }
+                std::snprintf(nm, sizeof nm, "%s [%u->%u] R=%u HcWrite Y vs FP64 (<= 5e-3)", tn, Kk, Nn, R);
+                check_tol(nm, bf16_to_d(byh.as<uint16_t>(), cnt), ref, Tol{5e-3, 5e-3});
+                report(hbad == 0 && ydiff == 0, "%s [%u->%u] R=%u HcWrite twin bitwise (%zu X_s diffs, %zu Y != mode 0)", tn, Kk, Nn, R, hbad, ydiff);
+            }
+            // informational: vs the 32x64 tile (same K walk?) — bit differences in BF16 outputs
+            {
+                Buf a16 = make_buf(cnt * 2), a32 = make_buf(cnt * 2);
+                REQUIRE_OK(dispatch(NaxDenseTile::T16x64, a16, false, NaxDenseMode::Store, nullptr));
+                REQUIRE_OK(dispatch(NaxDenseTile::T32x64, a32, false, NaxDenseMode::Store, nullptr));
+                const BitCmp c = cmp_bf16(a16.as<uint16_t>(), a32.as<uint16_t>(), cnt);
+                info("[%u->%u] R=%u 16x64 vs 32x64 BF16 outputs: %zu / %zu differ (max %d ULP)", Kk, Nn, R, c.mism, cnt, c.max_ulp);
+                report(c.max_ulp <= 1, "[%u->%u] R=%u 16x64 within 1 BF16 ULP of 32x64 (max %d ULP)", Kk, Nn, R, c.max_ulp);
+            }
+        }
+
+        // ---- paired ABBA: A = 16x64; B = qw4_bf16_gemv | 32x64. hot (1 weight) and cold (rotating copies) ----
+        Buf by = make_buf(size_t(M16) * Nn * 2);
+        for (uint32_t R : Rs) {
+            for (int cold = 0; cold < 2; ++cold) {
+                uint32_t it = 0;
+                auto wview = [&]() { return bw.at(uint64_t(cold ? (it++ % ncopy) : 0u) * stride, wbytes); };
+                auto enc_t = [&](NaxDenseTile t) {
+                    return [&, t](MetalCommandStream& s) -> Status {
+                        NaxDenseGemmArgs a{};
+                        a.x = bx.view(); a.w = wview(); a.y = by.view(); a.m = R; a.n = Nn; a.k = Kk; a.tile = t;
+                        return N().dense_gemm(s, a);
+                    };
+                };
+                auto a16 = enc_t(NaxDenseTile::T16x64);
+                auto b32 = enc_t(NaxDenseTile::T32x64);
+                auto bgemv = [&](MetalCommandStream& s) -> Status {
+                    Bf16GemvArgs g{};
+                    g.x = bx.view(); g.w = wview(); g.y = by.view(); g.rows = R; g.n = Nn; g.k = Kk;
+                    return K().bf16_gemv(s, g);
+                };
+                Cell c{sh, R, cold != 0, {}, {}};
+                c.vs_gemv = abba(a16, bgemv, 10, 8);
+                c.vs_t32 = abba(a16, b32, 10, 8);
+                cells.push_back(c);
+                char nm[96];
+                std::snprintf(nm, sizeof nm, "16x64 vs gemv [%u->%u] M=%2u %s", Kk, Nn, R, cold ? "cold" : "hot ");
+                print_abba(nm, "16x64", "gemv", c.vs_gemv);
+            }
+        }
+    }
+    // Summary: 16x64 vs the 32x64 tile / the SIMT GEMV, over the 16 shape x M cells (hot and cold).
+    for (int cold = 0; cold < 2; ++cold) {
+        double g_t32 = 0, g_gemv = 0;
+        uint32_t n = 0, t32_wins = 0, gemv_wins = 0;
+        for (const Cell& c : cells) {
+            if (c.cold != (cold != 0)) continue;
+            ++n;
+            g_t32 += std::log(c.vs_t32.speedup);
+            g_gemv += std::log(c.vs_gemv.speedup);
+            t32_wins += c.vs_t32.speedup > 1.0;
+            gemv_wins += c.vs_gemv.speedup > 1.0;
+        }
+        std::printf("  [BENCH] %s over %u cells: 16x64 faster than 32x64 on %u (geomean %.4fx); 16x64 faster than "
+                    "qw4_bf16_gemv on %u (geomean %.4fx)\n",
+                    cold ? "cold" : "hot ", n, t32_wins, std::exp(g_t32 / n), gemv_wins, std::exp(g_gemv / n));
+    }
+    report(!cells.empty(), "dense_16x64 ABBA completed (%zu cells; timings informational)", cells.size());
+}
+
 void test_m5_bench() {
     std::printf("\n== M5 paired ABBA benchmarks (within-process, cycle 0 dropped; ratio = B / A, > 1 => A faster) ==\n");
     OptsGuard guard;
@@ -3456,6 +3615,7 @@ int main(int argc, char** argv) {
             {"dqbench", test_dq_moe_bench, true},
             {"p6i_argmax16", test_p6i_argmax16, false}, {"p6i_top16", test_p6i_top16, false},
             {"p6i_q2", test_p6i_q2, false},
+            {"dense16", test_dense_16x64, false},
         };
         int ran = 0;
         for (const T& t : tests) {
