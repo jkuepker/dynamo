@@ -718,3 +718,239 @@ QW4_DQ_MOE_NAX_KERNELS(i4, int4b_format, 4u)
 
 QW4_DQ_MOE_NAX_GATHER_KERNEL(i8, int8_t, 8u)
 QW4_DQ_MOE_NAX_GATHER_KERNEL(i4, int4b_format, 4u)
+
+// =========================================================================================================
+// Phase J: BM=32 x BN=128 NAX grouped MoE down prefill (additive; BM=32/BN=64 kernels above untouched)
+// Paired ABBA at E=256 K=8 D=2048 I=512 T=512..2048 proved BM=32 x BN=128 (1.25x-1.46x) beats BM=64x128
+// (0.45x-0.87x) and BM=64x64 (0.50x-0.75x): 32 floats/CT avoids stack spill and matches <= 64 rows/expert.
+// =========================================================================================================
+
+// Scan (Phase J): identical 10-buffer ABI to qw4_dq_moe_nax_scan, writing BM=32 tiles for gate_up (BN=128)
+// and BM=32 tiles for down (BN=128).
+kernel void qw4_dq_moe_nax_scan_p6j(device const int*            ids      [[buffer(0)]],
+                                    device const Qw4DqExpertRef* refs     [[buffer(1)]],
+                                    device uint*                 offsets  [[buffer(2)]],
+                                    device uint*                 counts   [[buffer(3)]],
+                                    device uint4*                tiles_gu [[buffer(4)]],
+                                    device uint4*                tiles_dn [[buffer(5)]],
+                                    device uint*                 ind_gu   [[buffer(6)]],
+                                    device uint*                 ind_dn   [[buffer(7)]],
+                                    device uint*                 inv      [[buffer(8)]],
+                                    constant Qw4DqMoeNaxParams&  p        [[buffer(9)]],
+                                    uint                         tid      [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[1024];
+    const uint E = min(p.n_experts, 1024u);
+    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        inv[a] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        const int e = ids[a];
+        if (e >= 0 && uint(e) < E) {
+            atomic_fetch_add_explicit(&hist[uint(e)], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) {
+        return;
+    }
+    uint off = 0u;
+    for (uint e = 0u; e < E; ++e) {
+        const uint ce = atomic_load_explicit(&hist[e], memory_order_relaxed);
+        offsets[e] = off;
+        counts[e] = ce;
+        off += ce;
+    }
+    offsets[E] = off;
+    for (uint b = 0u; b < 2u; ++b) {
+        const uint bits = b == 0u ? 8u : 4u;
+        uint kgu = 0u;
+        uint kdn = 0u;
+        for (uint e = 0u; e < E; ++e) {
+            const uint ce = counts[e];
+            if (ce == 0u) {
+                continue;
+            }
+            const uint base = offsets[e];
+            if (refs[e].bits_gu == bits) {
+                for (uint m0 = 0u; m0 < ce && kgu < p.max_tiles; m0 += QW4_DQ_NAX_BM) {
+                    tiles_gu[b * p.max_tiles + kgu++] = uint4(e, base + m0, min(QW4_DQ_NAX_BM, ce - m0), 0u);
+                }
+            }
+            if (refs[e].bits_dn == bits) {
+                for (uint m0 = 0u; m0 < ce && kdn < p.max_tiles; m0 += QW4_DQ_NAX_DN_BM) {
+                    tiles_dn[b * p.max_tiles + kdn++] = uint4(e, base + m0, min(QW4_DQ_NAX_DN_BM, ce - m0), 0u);
+                }
+            }
+        }
+        ind_gu[b * 3u + 0u] = kgu;
+        ind_gu[b * 3u + 1u] = p.d_ff / QW4_DQ_NAX_GU_BN;
+        ind_gu[b * 3u + 2u] = 1u;
+        ind_dn[b * 3u + 0u] = kdn;
+        ind_dn[b * 3u + 1u] = p.d_model / QW4_DQ_NAX_DN_BN_128;
+        ind_dn[b * 3u + 2u] = 1u;
+    }
+}
+
+// Phase J down tile (BM=32 x BN=128, 4 simdgroups, 32 floats/CT):
+// tg_wt[32] (128 B) + tg_s_all[8 * 128] (4096 B) = 4224 B (4.125 KiB) TG total.
+template <typename TB, bool FULL>
+static inline void qw4_dq_nax_dn_bm32_bn128_tile(device const Qw4DqExpertRef& ref, device const bfloat* hs,
+                                                  device const uint* sorted, device const ushort* wts,
+                                                  device ushort* ys, constant Qw4DqMoeNaxParams& p, uint row0,
+                                                  uint mrows, uint n0, uint tid, threadgroup float* tg_s0,
+                                                  threadgroup float* tg_s1, threadgroup float* tg_wt,
+                                                  threadgroup float* tg_s_all) {
+    using namespace mpp::tensor_ops;
+    constexpr int GK = 128;
+    constexpr int BM = int(QW4_DQ_NAX_DN_BM);
+    constexpr int BN = int(QW4_DQ_NAX_DN_BN_128);
+    const uint K = p.d_ff;
+    const uint D = p.d_model;
+    const uint KG = K / 128u;
+    const bool bf = (ref.scale_flags & QW4_DQ_SCALE_DN_BF16) != 0u;
+    if (tid < mrows) {
+        tg_wt[tid] = dq_bf16_to_f32(wts[sorted[row0 + tid]]);
+    }
+    using TAT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TBT = tensor<device TB, dextents<int, 2>, tensor_inline>;
+    TAT tA(const_cast<device bfloat*>(hs), dextents<int, 2>(int(K), int(p.n_assign)), array<int, 2>{1, int(K)});
+    TBT tB(reinterpret_cast<typename TBT::data_handle_type>(const_cast<device uchar*>(ref.down_q)),
+           dextents<int, 2>(int(K), int(D)), array<int, 2>{1, int(K)});
+    constexpr auto desc = matmul2d_descriptor(BM, BN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA0 = dq_nax_slice<GK, BM, FULL>(tA, 0, int(row0));
+    auto sB0 = dq_nax_slice<GK, BN, true>(tB, 0, int(n0));
+    auto p0 = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto p1 = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+    if (KG <= 8u) {
+        for (uint i = tid; i < KG * QW4_DQ_NAX_DN_BN_128; i += 128u) {
+            const uint c = i / KG;
+            const uint kg = i - c * KG;
+            tg_s_all[kg * QW4_DQ_NAX_DN_BN_128 + c] = dq_nax_scale(ref.down_s[ulong(n0 + c) * ulong(KG) + kg], bf);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_DN_BN_128;
+            threadgroup const float* s1p = tg_s_all + (g + 1u) * QW4_DQ_NAX_DN_BN_128;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], s1p[cn], fma(p0[i], s0p[cn], acc[i]));
+                }
+            }
+        }
+        if (g < KG) {
+            threadgroup const float* s0p = tg_s_all + g * QW4_DQ_NAX_DN_BN_128;
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], s0p[cn], acc[i]);
+                }
+            }
+        }
+    } else {
+        uint g = 0u;
+        for (; g + 1u < KG; g += 2u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < QW4_DQ_NAX_DN_BN_128) {
+                tg_s0[tid] = dq_nax_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+                tg_s1[tid] = dq_nax_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + (g + 1u)], bf);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            auto tA1 = dq_nax_slice<GK, BM, FULL>(tA, int((g + 1u) * 128u), int(row0));
+            auto tB1 = dq_nax_slice<GK, BN, true>(tB, int((g + 1u) * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            op.run(tA1, tB1, p1);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p1[i], tg_s1[cn], fma(p0[i], tg_s0[cn], acc[i]));
+                }
+            }
+        }
+        if (g < KG) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < QW4_DQ_NAX_DN_BN_128) {
+                tg_s0[tid] = dq_nax_scale(ref.down_s[ulong(n0 + tid) * ulong(KG) + g], bf);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * 128u), int(row0));
+            auto tB0 = dq_nax_slice<GK, BN, true>(tB, int(g * 128u), int(n0));
+            op.run(tA0, tB0, p0);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const uint cn = uint(acc.get_multidimensional_index(i)[0]);
+                    acc[i] = fma(p0[i], tg_s0[cn], acc[i]);
+                }
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto c = acc.get_multidimensional_index(i);
+            const uint nl = uint(c[0]);
+            const uint ml = uint(c[1]);
+            if (ml < mrows) {
+                ys[ulong(row0 + ml) * ulong(D) + n0 + nl] = dq_f2bf(dq_rA(acc[i]) * tg_wt[ml]);
+            }
+        }
+    }
+}
+
+#define QW4_DQ_MOE_NAX_DN_BM32_BN128_KERNEL(SUF, TB, BITS)                                                          \
+    kernel void qw4_dq_moe_nax_down_bm32_bn128_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                 \
+                                                     device const bfloat* hs [[buffer(1)]],                         \
+                                                     device const uint4* tiles [[buffer(2)]],                       \
+                                                     device const uint* sorted [[buffer(3)]],                       \
+                                                     device const ushort* wts [[buffer(4)]],                        \
+                                                     device ushort* ys [[buffer(5)]],                               \
+                                                     constant Qw4DqMoeNaxParams& p [[buffer(6)]],                   \
+                                                     uint2 tg [[threadgroup_position_in_grid]],                     \
+                                                     uint tid [[thread_index_in_threadgroup]]) {                    \
+        threadgroup float tg_wt[QW4_DQ_NAX_DN_BM];                                                                  \
+        threadgroup float tg_s_all[8u * QW4_DQ_NAX_DN_BN_128];                                                      \
+        threadgroup float* tg_s0 = tg_s_all;                                                                        \
+        threadgroup float* tg_s1 = tg_s_all + QW4_DQ_NAX_DN_BN_128;                                                 \
+        const uint4 t = tiles[tg.x];                                                                                \
+        device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
+        if (t.z == 0u || ref.bits_dn != BITS || ref.group_dn != 128u) {                                             \
+            return; /* threadgroup-uniform */                                                                       \
+        }                                                                                                           \
+        const uint n0 = tg.y * QW4_DQ_NAX_DN_BN_128;                                                                \
+        if (t.y + QW4_DQ_NAX_DN_BM <= p.n_assign) {                                                                 \
+            qw4_dq_nax_dn_bm32_bn128_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0,          \
+                                                    tg_s1, tg_wt, tg_s_all);                                        \
+        } else {                                                                                                    \
+            qw4_dq_nax_dn_bm32_bn128_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, t.z, n0, tid, tg_s0,         \
+                                                     tg_s1, tg_wt, tg_s_all);                                       \
+        }                                                                                                           \
+    }
+
+QW4_DQ_MOE_NAX_DN_BM32_BN128_KERNEL(i8, int8_t, 8u)
+QW4_DQ_MOE_NAX_DN_BM32_BN128_KERNEL(i4, int4b_format, 4u)
