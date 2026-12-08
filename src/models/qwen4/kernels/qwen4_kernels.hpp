@@ -395,6 +395,8 @@ struct Qwen4KernelOpts {
     uint32_t m5_batch_screen_lo = 2;
     uint32_t m5_batch_screen_hi = 3;
     bool     p6h_decode_fuse    = true;  // !DYNAMO_NO_P6H_DECODE_FUSE
+    bool     p6h_dq_nax_opt     = true;  // !DYNAMO_NO_P6H_DQ_NAX_OPT
+    bool     p6h_dq_moe_zcg     = true;  // !DYNAMO_NO_P6H_DQ_MOE_ZCG (zero-copy gate_up_gather)
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1400,10 +1402,11 @@ struct DqMoeArgs {
 // DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal, metal4.0). INT8 / INT4 experts only (G = 128);
 // a layer with any INT2 expert must take the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32
 // [n_assign] (views into `workspace`) for Qwen4NaxKernels::moe_combine_inv.
-inline constexpr uint32_t kDqMoeNaxKernelCount = 7;
+inline constexpr uint32_t kDqMoeNaxKernelCount = 9;
 inline constexpr std::array<const char*, kDqMoeNaxKernelCount> kDqMoeNaxKernelNames = {
-    "qw4_dq_moe_nax_scan",      "qw4_dq_moe_nax_bucket",  "qw4_dq_moe_nax_gather", "qw4_dq_moe_nax_gate_up_i8",
-    "qw4_dq_moe_nax_gate_up_i4", "qw4_dq_moe_nax_down_i8", "qw4_dq_moe_nax_down_i4",
+    "qw4_dq_moe_nax_scan",           "qw4_dq_moe_nax_bucket",         "qw4_dq_moe_nax_gather",
+    "qw4_dq_moe_nax_gate_up_i8",     "qw4_dq_moe_nax_gate_up_i4",     "qw4_dq_moe_nax_down_i8",
+    "qw4_dq_moe_nax_down_i4",        "qw4_dq_moe_nax_gate_up_gather_i8", "qw4_dq_moe_nax_gate_up_gather_i4",
 };
 
 struct DqMoeNaxArgs {

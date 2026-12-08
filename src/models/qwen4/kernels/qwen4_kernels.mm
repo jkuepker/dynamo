@@ -252,6 +252,8 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6f_moe_dc_r1        = !env_flag("DYNAMO_NO_P6F_MOE_DC_R1");
     opts_.p6f_dq_head_screen   = !env_flag("DYNAMO_NO_P6F_DQ_HEAD_SCREEN");
     opts_.p6h_decode_fuse      = !env_flag("DYNAMO_NO_P6H_DECODE_FUSE");
+    opts_.p6h_dq_nax_opt       = !env_flag("DYNAMO_NO_P6H_DQ_NAX_OPT");
+    opts_.p6h_dq_moe_zcg       = !env_flag("DYNAMO_NO_P6H_DQ_MOE_ZCG");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -2804,18 +2806,31 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         encode(s, dq_nax_pipes_[1], a.n_experts, 1, 1, 256, bufs, p);
     }
     barrier(s);
-    {
-        const std::array<BufferView, 4> bufs = {a.xt, sorted, offsets, xsv};
-        encode(s, dq_nax_pipes_[2], p.n_assign, 1, 1, 128, bufs, p);
-    }
-    barrier(s);
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
-    for (uint32_t b = 0; b < 2u; ++b) {
-        if (((mgu & 3u) & (1u << b)) == 0u) continue;
-        p.bucket = b;
-        const std::array<BufferView, 5> bufs = {a.refs, xsv, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u), hs, sb};
-        s.dispatch_threadgroups_indirect(dq_nax_pipes_[3u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
-                                         bufs.data(), 5u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+    if (opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (((mgu & 3u) & (1u << b)) == 0u) continue;
+            p.bucket = b;
+            const std::array<BufferView, 6> bufs = {
+                a.refs, a.xt, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
+                sorted, hs, sb};
+            s.dispatch_threadgroups_indirect(dq_nax_pipes_[7u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+                                             bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+        }
+    } else {
+        {
+            const std::array<BufferView, 4> bufs = {a.xt, sorted, offsets, xsv};
+            encode(s, dq_nax_pipes_[2], p.n_assign, 1, 1, 128, bufs, p);
+        }
+        barrier(s);
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (((mgu & 3u) & (1u << b)) == 0u) continue;
+            p.bucket = b;
+            const std::array<BufferView, 5> bufs = {
+                a.refs, xsv, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u), hs, sb};
+            s.dispatch_threadgroups_indirect(dq_nax_pipes_[3u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+                                             bufs.data(), 5u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+        }
     }
     barrier(s);
     for (uint32_t b = 0; b < 2u; ++b) {
