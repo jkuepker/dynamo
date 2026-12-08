@@ -2944,7 +2944,8 @@ void test_p6k_opts() {
         for (const Shape& sh : shapes) {
             const uint32_t K = sh.k, N = sh.n, G = sh.G, KG = K / G, Mmax = 150;
             ++seed;
-            HostW w = make_w(N, K, bits, G, seed, (seed % 2) == 0);
+            const bool use_bf16_scales = ((&sh - shapes) % 2) == 1;
+            HostW w = make_w(N, K, bits, G, seed, use_bf16_scales);
             if (!w.bf) {
                 const uint16_t sub[3] = {0x0001, 0x03FF, 0x0155};
                 for (size_t i = 0; i < w.s.size(); i += 7) w.s[i] = sub[(i / 7) % 3];
