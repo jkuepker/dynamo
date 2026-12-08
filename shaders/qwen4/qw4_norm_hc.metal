@@ -19,6 +19,7 @@
 // All reductions: per-thread fma chains over a fixed stride + fixed xor tree + fixed simdgroup order.
 
 #include "qw4_common.h"
+#include "dyn_dq.h"
 
 // ---------------------------------------------------------------------------------------------------------
 // qw4_rmsnorm. Buffers: 0 x BF16 | 1 w BF16 [w_len] | 2 y BF16 | 3 params. Grid (n_seg, rows) x 256.
@@ -450,5 +451,94 @@ kernel void qw4_mtp_qsa_compress(
         dst[d + QW4_ROT_PAIRS] = y2;
     } else if (d >= QW4_ROT_DIM) {
         dst[d] = qw4_f2bf(tg_kn[d]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase I probe: qw4_rmsnorm_wht128 (IEEE-strict, 0-bit identical to qw4_rmsnorm + barrier + dyn_dq_wht128_rows).
+// seg_len must be a multiple of 128; x / w / out 8-byte (or 16-byte for FP32 out) aligned per block.
+// Buffers: 0 x BF16 | 1 w BF16 [w_len] | 2 sign_bits u32 | 3 out (FP32 or BF16) | 4 params.
+// Grid (n_seg, rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4RmsNormWhtParams {
+    uint  rows;
+    uint  n_seg;
+    uint  seg_len;
+    uint  x_row_stride;
+    uint  x_seg_stride;
+    uint  y_row_stride;
+    uint  y_seg_stride;
+    uint  w_len;
+    uint  add_one;
+    float eps;
+    uint  sign_mode;
+    uint  flags; // bit 0: OUT_BF16
+    uint  seed_lo;
+    uint  seed_hi;
+    uint  _pad0;
+    uint  _pad1;
+};
+
+kernel void qw4_rmsnorm_wht128(
+    device const ushort*          x         [[buffer(0)]],
+    device const ushort*          w         [[buffer(1)]],
+    device const uint*            sign_bits [[buffer(2)]],
+    device void*                  out       [[buffer(3)]],
+    constant Qw4RmsNormWhtParams& p         [[buffer(4)]],
+    uint2                         tg        [[threadgroup_position_in_grid]],
+    uint                          tid       [[thread_index_in_threadgroup]],
+    uint                          sg        [[simdgroup_index_in_threadgroup]],
+    uint                          lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float red[8];
+    const uint j = tg.x;
+    const uint r = tg.y;
+    if (j >= p.n_seg || r >= p.rows) {
+        return;
+    }
+    const uint L = p.seg_len;
+    device const ushort* xin = x + ulong(r) * p.x_row_stride + ulong(j) * p.x_seg_stride;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = qw4_bf2f(xin[c]);
+        ss = fma(v, v, ss);
+    }
+    const float total = qw4_tg_sum256(ss, red, sg, lane);
+    const float mean = precise::divide(total, float(L));
+    const float rs = precise::rsqrt(mean + p.eps);
+
+    const uint wsegs = max(p.w_len / L, 1u);
+    device const ushort* wseg = w + ulong(j % wsegs) * L;
+    const uint nblk = L / 128u;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const bool out_bf16 = (p.flags & 1u) != 0u;
+
+    for (uint b = sg; b < nblk; b += 8u) {
+        const uint off_in = b * 128u + 4u * lane;
+        const uint col0 = j * L + off_in;
+        const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, col0);
+        const ushort4 x4 = *reinterpret_cast<device const ushort4*>(xin + off_in);
+        const ushort4 w4 = *reinterpret_cast<device const ushort4*>(wseg + off_in);
+        const ushort xv[4] = {x4.x, x4.y, x4.z, x4.w};
+        const ushort wv[4] = {w4.x, w4.y, w4.z, w4.w};
+        float v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            const float xf = qw4_bf2f(xv[i]);
+            const float wf = qw4_bf2f(wv[i]);
+            const float g = (p.add_one != 0u) ? (1.0f + wf) : wf;
+            const float yv = qw4_rA((xf * rs) * g);
+            v[i] = dq_sign_apply(yv, (sb >> i) & 1u);
+        }
+        dyn_wht128_sg<false>(v, lane);
+        const ulong out_off = ulong(r) * ulong(p.y_row_stride) + ulong(j) * ulong(p.y_seg_stride) + off_in;
+        if (out_bf16) {
+            *reinterpret_cast<device ushort4*>(reinterpret_cast<device ushort*>(out) + out_off) =
+                ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
+        } else {
+            *reinterpret_cast<device float4*>(reinterpret_cast<device float*>(out) + out_off) =
+                float4(v[0], v[1], v[2], v[3]);
+        }
     }
 }

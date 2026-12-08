@@ -6878,6 +6878,575 @@ void test_p6h_gdn_attn() {
 } // namespace
 
 // =========================================================================================================
+// Phase I: Fused GDN conv4 + recurrent + gates & 40-core qw4_rmsnorm_wht128 probe
+// =========================================================================================================
+namespace {
+
+struct Qw4GdnConvRecurrentGatesParams {
+    uint32_t rows;
+    uint32_t hv;
+    uint32_t hk;
+    uint32_t x_stride;
+    uint32_t write_out;
+    uint32_t write_tape;
+    uint32_t tape_row_bytes;
+    uint32_t tape_mixed_off;
+    uint32_t a_stride;
+    uint32_t b_stride;
+    uint32_t a_row_step;
+    uint32_t b_row_step;
+};
+static_assert(sizeof(Qw4GdnConvRecurrentGatesParams) == 48, "Qw4GdnConvRecurrentGatesParams layout");
+
+struct Qw4GdnConvBatchGatesSlot {
+    uint64_t mixed;
+    uint64_t conv_state_in;
+    uint64_t conv_state_out;
+    uint64_t state_in;
+    uint64_t state_out;
+    uint64_t out;
+};
+static_assert(sizeof(Qw4GdnConvBatchGatesSlot) == 48, "Qw4GdnConvBatchGatesSlot layout");
+
+struct Qw4RmsNormWhtParams {
+    uint32_t rows;
+    uint32_t n_seg;
+    uint32_t seg_len;
+    uint32_t x_row_stride;
+    uint32_t x_seg_stride;
+    uint32_t y_row_stride;
+    uint32_t y_seg_stride;
+    uint32_t w_len;
+    uint32_t add_one;
+    float    eps;
+    uint32_t sign_mode;
+    uint32_t flags;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(Qw4RmsNormWhtParams) == 64, "Qw4RmsNormWhtParams layout");
+
+void test_p6i_gdn() {
+    std::printf("\n[test_p6i_gdn] Fused GDN conv+recurrent+gates & qw4_rmsnorm_wht128 G0 0-bit parity\n");
+    MetalPipeline p_conv_rec, p_conv_rec_batch, p_norm_wht;
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_gdn_conv_recurrent_gates", &p_conv_rec));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_gdn_conv_recurrent_batch_gates", &p_conv_rec_batch));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_rmsnorm_wht128", &p_norm_wht));
+
+    std::mt19937 rng(0x5069474EULL);
+    std::uniform_real_distribution<float> f32d(-1.2f, 1.2f);
+
+    struct GdnShape {
+        uint32_t hk, hv;
+    };
+    const GdnShape shapes[] = {{16u, 32u}, {2u, 4u}, {2u, 2u}};
+
+    // 1. Single-sequence qw4_gdn_conv_recurrent_gates (R = 1, 2, 4, 8; tape on/off; strides; denormal/neg edge cases)
+    for (const GdnShape& sh : shapes) {
+        const uint32_t Hk = sh.hk, Hv = sh.hv;
+        const uint32_t C = 2u * Hk * 128u + Hv * 128u;
+        const uint32_t xs = C + 16u;
+        const uint32_t as = Hv + 4u;
+        const uint32_t bs = Hv + 8u;
+        const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
+        const uint32_t tmo = gdn_tape_mixed_off(Hk, Hv);
+        const uint64_t sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+        const uint64_t cbytes = uint64_t(3) * C * 2u;
+        const uint32_t Rmax = 8u;
+
+        Buf mixed = make_buf(uint64_t(Rmax) * xs * 2u);
+        Buf csin = make_buf(cbytes);
+        Buf cw = make_buf(uint64_t(C) * 8u);
+        Buf conv_out_ref = make_buf(uint64_t(Rmax) * C * 2u);
+        Buf csout_ref = make_buf(cbytes), csout_got = make_buf(cbytes);
+        Buf a = make_buf(uint64_t(Rmax) * as * 2u), b = make_buf(uint64_t(Rmax) * bs * 2u);
+        Buf a_log = make_buf(uint64_t(Hv) * 2u), dt_bias = make_buf(uint64_t(Hv) * 2u);
+        Buf sin0 = make_buf(sbytes), sout_ref = make_buf(sbytes), sout_got = make_buf(sbytes);
+        Buf out_ref = make_buf(uint64_t(Rmax) * Hv * 128u * 2u), out_got = make_buf(uint64_t(Rmax) * Hv * 128u * 2u);
+        Buf tape_ref = make_buf(uint64_t(Rmax) * trb), tape_got = make_buf(uint64_t(Rmax) * trb);
+
+        for (size_t i = 0; i < uint64_t(Rmax) * xs; ++i) mixed.as<uint16_t>()[i] = f2bf(f32d(rng));
+        for (size_t i = 0; i < uint64_t(3) * C; ++i) csin.as<uint16_t>()[i] = f2bf(f32d(rng));
+        for (size_t i = 0; i < uint64_t(C) * 4u; ++i) cw.as<uint16_t>()[i] = f2bf(0.5f * f32d(rng));
+        for (size_t i = 0; i < uint64_t(Rmax) * as; ++i) a.as<uint16_t>()[i] = f2bf(2.0f * f32d(rng));
+        for (size_t i = 0; i < uint64_t(Rmax) * bs; ++i) b.as<uint16_t>()[i] = f2bf(1.5f * f32d(rng));
+        for (size_t i = 0; i < Hv; ++i) {
+            a_log.as<uint16_t>()[i] = f2bf(0.4f * f32d(rng));
+            dt_bias.as<uint16_t>()[i] = f2bf(0.6f * f32d(rng));
+        }
+        for (size_t i = 0; i < sbytes / 4u; ++i) sin0.as<float>()[i] = 0.05f * f32d(rng);
+
+        // Inject negative zero, BF16 subnormals, large negative/positive gate edge cases across q/k/v channels.
+        const uint16_t edge_bf16[6] = {0x8000u, 0x0001u, 0x8001u, 0x0080u, f2bf(-18.5f), f2bf(25.0f)};
+        for (uint32_t e = 0; e < 6u; ++e) {
+            mixed.as<uint16_t>()[e] = edge_bf16[e];                                   // q
+            mixed.as<uint16_t>()[Hk * 128u + e] = edge_bf16[(e + 1u) % 6u];          // k
+            mixed.as<uint16_t>()[2u * Hk * 128u + e] = edge_bf16[(e + 2u) % 6u];     // v
+            csin.as<uint16_t>()[e] = edge_bf16[(e + 3u) % 6u];
+            csin.as<uint16_t>()[C + Hk * 128u + e] = edge_bf16[(e + 4u) % 6u];
+            csin.as<uint16_t>()[2u * C + 2u * Hk * 128u + e] = edge_bf16[(e + 5u) % 6u];
+        }
+        a.as<uint16_t>()[0] = f2bf(-50.0f);
+        a.as<uint16_t>()[as] = f2bf(24.0f);
+        dt_bias.as<uint16_t>()[0] = f2bf(0.0f);
+
+        for (uint32_t R : {1u, 2u, 4u, 8u}) {
+            for (bool wt : {false, true}) {
+                if (R == 1u && wt) continue;
+                fill_sentinel(csout_ref); fill_sentinel(csout_got);
+                fill_sentinel(sout_ref); fill_sentinel(sout_got);
+                fill_sentinel(out_ref); fill_sentinel(out_got);
+                fill_sentinel(tape_ref); fill_sentinel(tape_got);
+
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    GdnConvArgs ca{};
+                    ca.mixed = mixed.view(); ca.state_in = csin.view(); ca.w = cw.view();
+                    ca.y = conv_out_ref.view(); ca.state_out = csout_ref.view();
+                    ca.tape = tape_ref.view(); ca.rows = R; ca.channels = C; ca.x_stride = xs;
+                    ca.write_tape = wt; ca.tape_row_bytes = trb; ca.tape_mixed_off = tmo;
+                    TRY_ST(K().gdn_conv(s, ca));
+                    bar(s);
+                    GdnRecurrentGatesArgs ra{};
+                    ra.qkv = conv_out_ref.view(); ra.a = a.view(); ra.b = b.view();
+                    ra.a_log = a_log.view(); ra.dt_bias = dt_bias.view();
+                    ra.state_in = sin0.view(); ra.state_out = sout_ref.view(); ra.out = out_ref.view();
+                    ra.tape = tape_ref.view(); ra.rows = R; ra.hv = Hv; ra.hk = Hk;
+                    ra.write_out = true; ra.write_tape = wt; ra.tape_row_bytes = trb;
+                    ra.a_stride = as; ra.b_stride = bs;
+                    return K().gdn_recurrent_gates(s, ra);
+                }));
+
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Qw4GdnConvRecurrentGatesParams p{R, Hv, Hk, xs, 1u, (wt && R > 1u) ? 1u : 0u,
+                                                     trb, tmo, as, bs, 0u, 0u};
+                    const BufferView bufs[12] = {mixed.view(), csin.view(), cw.view(), csout_got.view(),
+                                                 a.view(), b.view(), a_log.view(), dt_bias.view(),
+                                                 sin0.view(), sout_got.view(), out_got.view(),
+                                                 (wt && R > 1u) ? tape_got.view() : mixed.view()};
+                    s.dispatch_threadgroups(p_conv_rec, 4u, Hv, 1u, 128u, 1u, 1u, bufs, 12u, &p, sizeof(p));
+                    return Status::Ok();
+                }));
+
+                const bool ok_sent = count_sentinel_u16(csout_got.as<uint16_t>(), uint64_t(3) * C) == 0 &&
+                                     count_sentinel_u32(sout_got.as<uint32_t>(), sbytes / 4u) == 0 &&
+                                     count_sentinel_u16(out_got.as<uint16_t>(), uint64_t(R) * Hv * 128u) == 0;
+                const bool ok_out = same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), uint64_t(R) * Hv * 128u * 2u);
+                const bool ok_st = same_bytes(sout_ref.as<uint8_t>(), sout_got.as<uint8_t>(), sbytes);
+                const bool ok_cs = same_bytes(csout_ref.as<uint8_t>(), csout_got.as<uint8_t>(), cbytes);
+                const bool ok_tp = !wt || same_bytes(tape_ref.as<uint8_t>(), tape_got.as<uint8_t>(),
+                                                     uint64_t(R - 1u) * trb);
+                report(ok_sent && ok_out && ok_st && ok_cs && ok_tp,
+                       "qw4_gdn_conv_recurrent_gates (Hk=%u,Hv=%u) R=%u tape=%d == conv+rec_gates (0-bit: "
+                       "sent=%d out=%d st=%d cs=%d tape=%d)",
+                       Hk, Hv, R, int(wt), ok_sent, ok_out, ok_st, ok_cs, ok_tp);
+            }
+        }
+
+        // Verify in-place state_in == state_out + write_out = 0 + commit-by-replay from fused tape (R = 8).
+        {
+            std::vector<Buf> seq_cs(Rmax + 1), seq_st(Rmax + 1), seq_out(Rmax);
+            seq_cs[0] = make_buf(cbytes);
+            seq_st[0] = make_buf(sbytes);
+            std::memcpy(seq_cs[0].mb.host_ptr, csin.mb.host_ptr, cbytes);
+            std::memcpy(seq_st[0].mb.host_ptr, sin0.mb.host_ptr, sbytes);
+            for (uint32_t r = 0; r < Rmax; ++r) {
+                seq_cs[r + 1] = make_buf(cbytes);
+                seq_st[r + 1] = make_buf(sbytes);
+                std::memcpy(seq_st[r + 1].mb.host_ptr, seq_st[r].mb.host_ptr, sbytes); // test state_in == state_out
+                seq_out[r] = make_buf(uint64_t(Hv) * 128u * 2u);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Qw4GdnConvRecurrentGatesParams p{1u, Hv, Hk, xs, 1u, 0u, trb, tmo, as, bs, 0u, 0u};
+                    const BufferView bufs[12] = {mixed.at(uint64_t(r) * xs * 2u, uint64_t(xs) * 2u),
+                                                 seq_cs[r].view(), cw.view(), seq_cs[r + 1].view(),
+                                                 a.at(uint64_t(r) * as * 2u, uint64_t(as) * 2u),
+                                                 b.at(uint64_t(r) * bs * 2u, uint64_t(bs) * 2u),
+                                                 a_log.view(), dt_bias.view(),
+                                                 seq_st[r + 1].view(), seq_st[r + 1].view(),
+                                                 seq_out[r].view(), mixed.view()};
+                    s.dispatch_threadgroups(p_conv_rec, 4u, Hv, 1u, 128u, 1u, 1u, bufs, 12u, &p, sizeof(p));
+                    return Status::Ok();
+                }));
+            }
+            bool ok_seq = true;
+            for (uint32_t r = 0; r < Rmax; ++r) {
+                ok_seq = ok_seq && same_bytes(out_got.as<uint8_t>() + uint64_t(r) * Hv * 128u * 2u,
+                                              seq_out[r].as<uint8_t>(), uint64_t(Hv) * 128u * 2u);
+            }
+            ok_seq = ok_seq && same_bytes(sout_got.as<uint8_t>(), seq_st[Rmax].as<uint8_t>(), sbytes) &&
+                     same_bytes(csout_got.as<uint8_t>(), seq_cs[Rmax].as<uint8_t>(), cbytes);
+            report(ok_seq, "qw4_gdn_conv_recurrent_gates (Hk=%u,Hv=%u) R=8 == 8 sequential R=1 (in-place state)", Hk, Hv);
+
+            bool ok_rep = true;
+            for (uint32_t acc = 1u; acc < Rmax; ++acc) {
+                Buf r_st = make_buf(sbytes), r_cs = make_buf(cbytes);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    TRY_ST(K().gdn_replay(s, GdnReplayArgs{tape_got.view(), sin0.view(), r_st.view(), acc, Hv, Hk, trb}));
+                    return K().ring_commit(s, RingCommitArgs{csin.view(), tape_got.view(), r_cs.view(), 3u, C, acc, trb, tmo});
+                }));
+                ok_rep = ok_rep && same_bytes(r_st.as<uint8_t>(), seq_st[acc].as<uint8_t>(), sbytes) &&
+                         same_bytes(r_cs.as<uint8_t>(), seq_cs[acc].as<uint8_t>(), cbytes);
+            }
+            report(ok_rep, "qw4_gdn_conv_recurrent_gates (Hk=%u,Hv=%u) tape replay + ring_commit (acc=1..7, 0-bit)", Hk, Hv);
+        }
+    }
+
+    // 2. Batched qw4_gdn_conv_recurrent_batch_gates (B = 1, 4, 8, 16; R = 1, 2; 35B & tiny shapes)
+    for (const GdnShape& sh : shapes) {
+        const uint32_t Hk = sh.hk, Hv = sh.hv;
+        const uint32_t C = 2u * Hk * 128u + Hv * 128u;
+        const uint32_t xs = C + 8u, as = Hv + 4u, bs = Hv + 4u;
+        const uint64_t sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+        const uint64_t cbytes = uint64_t(3) * C * 2u;
+        const uint32_t Bmax = 16u, Rmax = 2u;
+
+        Buf cw = make_buf(uint64_t(C) * 8u);
+        Buf a = make_buf(uint64_t(Bmax) * Rmax * as * 2u), b = make_buf(uint64_t(Bmax) * Rmax * bs * 2u);
+        Buf a_log = make_buf(uint64_t(Hv) * 2u), dt_bias = make_buf(uint64_t(Hv) * 2u);
+        for (size_t i = 0; i < uint64_t(C) * 4u; ++i) cw.as<uint16_t>()[i] = f2bf(0.5f * f32d(rng));
+        for (size_t i = 0; i < uint64_t(Bmax) * Rmax * as; ++i) a.as<uint16_t>()[i] = f2bf(2.0f * f32d(rng));
+        for (size_t i = 0; i < uint64_t(Bmax) * Rmax * bs; ++i) b.as<uint16_t>()[i] = f2bf(1.5f * f32d(rng));
+        for (size_t i = 0; i < Hv; ++i) {
+            a_log.as<uint16_t>()[i] = f2bf(0.4f * f32d(rng));
+            dt_bias.as<uint16_t>()[i] = f2bf(0.6f * f32d(rng));
+        }
+
+        std::vector<Buf> mx_b(Bmax), csin_b(Bmax), csout_ref_b(Bmax), csout_got_b(Bmax), cvy_b(Bmax);
+        std::vector<Buf> sin_b(Bmax), sout_ref_b(Bmax), sout_got_b(Bmax), out_ref_b(Bmax), out_got_b(Bmax);
+        for (uint32_t bi = 0; bi < Bmax; ++bi) {
+            mx_b[bi] = make_buf(uint64_t(Rmax) * xs * 2u);
+            csin_b[bi] = make_buf(cbytes);
+            csout_ref_b[bi] = make_buf(cbytes);
+            csout_got_b[bi] = make_buf(cbytes);
+            cvy_b[bi] = make_buf(uint64_t(Rmax) * C * 2u);
+            sin_b[bi] = make_buf(sbytes);
+            sout_ref_b[bi] = make_buf(sbytes);
+            sout_got_b[bi] = make_buf(sbytes);
+            out_ref_b[bi] = make_buf(uint64_t(Rmax) * Hv * 128u * 2u);
+            out_got_b[bi] = make_buf(uint64_t(Rmax) * Hv * 128u * 2u);
+            for (size_t i = 0; i < uint64_t(Rmax) * xs; ++i) mx_b[bi].as<uint16_t>()[i] = f2bf(f32d(rng));
+            for (size_t i = 0; i < uint64_t(3) * C; ++i) csin_b[bi].as<uint16_t>()[i] = f2bf(f32d(rng));
+            for (size_t i = 0; i < sbytes / 4u; ++i) sin_b[bi].as<float>()[i] = 0.05f * f32d(rng);
+            if (bi == 0u) {
+                mx_b[bi].as<uint16_t>()[0] = 0x8000u;
+                mx_b[bi].as<uint16_t>()[Hk * 128u] = 0x0001u;
+                mx_b[bi].as<uint16_t>()[2u * Hk * 128u] = 0x8001u;
+            }
+        }
+        Buf c_slots = make_buf(Bmax * sizeof(Qw4GdnConvBatchSlot));
+        Buf r_slots = make_buf(Bmax * sizeof(Qw4GdnBatchSlot));
+        Buf f_slots = make_buf(Bmax * sizeof(Qw4GdnConvBatchGatesSlot));
+
+        for (uint32_t R : {1u, 2u}) {
+            for (uint32_t B : {1u, 4u, 8u, 16u}) {
+                auto* csl = c_slots.as<Qw4GdnConvBatchSlot>();
+                auto* rsl = r_slots.as<Qw4GdnBatchSlot>();
+                auto* fsl = f_slots.as<Qw4GdnConvBatchGatesSlot>();
+                for (uint32_t bi = 0; bi < B; ++bi) {
+                    fill_sentinel(csout_ref_b[bi]); fill_sentinel(csout_got_b[bi]);
+                    fill_sentinel(sout_ref_b[bi]); fill_sentinel(sout_got_b[bi]);
+                    fill_sentinel(out_ref_b[bi]); fill_sentinel(out_got_b[bi]);
+                    csl[bi] = {mx_b[bi].view().gpu_addr, csin_b[bi].view().gpu_addr, cvy_b[bi].view().gpu_addr,
+                               csout_ref_b[bi].view().gpu_addr};
+                    rsl[bi] = {cvy_b[bi].view().gpu_addr, 0ull, 0ull, sin_b[bi].view().gpu_addr,
+                               sout_ref_b[bi].view().gpu_addr, out_ref_b[bi].view().gpu_addr};
+                    fsl[bi] = {mx_b[bi].view().gpu_addr, csin_b[bi].view().gpu_addr, csout_got_b[bi].view().gpu_addr,
+                               sin_b[bi].view().gpu_addr, sout_got_b[bi].view().gpu_addr, out_got_b[bi].view().gpu_addr};
+                }
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    GdnConvBatchArgs cb{cw.view(), c_slots.view(), B, R, C, xs, C};
+                    TRY_ST(K().gdn_conv_batch(s, cb));
+                    bar(s);
+                    GdnRecurrentBatchGatesArgs rb{r_slots.view(), a.view(), b.view(), a_log.view(), dt_bias.view(),
+                                                  B, R, Hv, Hk, C, true, as, bs};
+                    return K().gdn_recurrent_batch_gates(s, rb);
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Qw4GdnConvRecurrentGatesParams p{R, Hv, Hk, xs, 1u, 0u, 0u, 0u, as, bs, R * as, R * bs};
+                    const BufferView bufs[6] = {f_slots.view(), cw.view(), a.view(), b.view(), a_log.view(), dt_bias.view()};
+                    s.dispatch_threadgroups(p_conv_rec_batch, 4u, Hv, B, 128u, 1u, 1u, bufs, 6u, &p, sizeof(p));
+                    return Status::Ok();
+                }));
+                bool bok = true;
+                for (uint32_t bi = 0; bi < B; ++bi) {
+                    bok = bok &&
+                          count_sentinel_u16(csout_got_b[bi].as<uint16_t>(), uint64_t(3) * C) == 0 &&
+                          count_sentinel_u32(sout_got_b[bi].as<uint32_t>(), sbytes / 4u) == 0 &&
+                          count_sentinel_u16(out_got_b[bi].as<uint16_t>(), uint64_t(R) * Hv * 128u) == 0 &&
+                          same_bytes(csout_ref_b[bi].as<uint8_t>(), csout_got_b[bi].as<uint8_t>(), cbytes) &&
+                          same_bytes(sout_ref_b[bi].as<uint8_t>(), sout_got_b[bi].as<uint8_t>(), sbytes) &&
+                          same_bytes(out_ref_b[bi].as<uint8_t>(), out_got_b[bi].as<uint8_t>(), uint64_t(R) * Hv * 128u * 2u);
+                }
+                report(bok, "qw4_gdn_conv_recurrent_batch_gates (Hk=%u,Hv=%u) B=%u R=%u == conv_b+rec_b_gates (0-bit)",
+                       Hk, Hv, B, R);
+            }
+        }
+    }
+
+    // 3. qw4_rmsnorm_wht128 G0 0-bit parity (D = 2048 and n_seg = 4 x 512, R = 1, 4, 8, 16)
+    {
+        DqKernels dq;
+        REQUIRE_OK(dq.init(*g_gpu->dev));
+        struct NormCase {
+            uint32_t n_seg, L;
+        };
+        const NormCase cases[] = {{1u, 2048u}, {4u, 512u}};
+        for (const NormCase& nc : cases) {
+            const uint32_t D = nc.n_seg * nc.L;
+            const uint32_t Rmax = 16u;
+            Buf x = make_buf(uint64_t(Rmax) * D * 2u);
+            Buf w = make_buf(uint64_t(D) * 2u);
+            Buf y_ref = make_buf(uint64_t(Rmax) * D * 2u);
+            Buf out_ref = make_buf(uint64_t(Rmax) * D * 4u);
+            Buf out_got = make_buf(uint64_t(Rmax) * D * 4u);
+            Buf sbits = make_buf((D / 32u) * 4u);
+            for (size_t i = 0; i < uint64_t(Rmax) * D; ++i) x.as<uint16_t>()[i] = f2bf(f32d(rng));
+            for (size_t i = 0; i < D; ++i) w.as<uint16_t>()[i] = f2bf(0.5f * f32d(rng));
+            for (size_t i = 0; i < D / 32u; ++i) sbits.as<uint32_t>()[i] = rng();
+            const uint64_t seed = 0x9876543210ABCDEFULL;
+
+            for (uint32_t R : {1u, 4u, 8u, 16u}) {
+                for (uint32_t smode : {0u, 1u, 2u}) {
+                    for (bool out_bf16 : {false, true}) {
+                        const bool add_one = (smode != 1u);
+                        fill_sentinel(out_ref); fill_sentinel(out_got);
+                        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                            RmsNormArgs na{x.view(), w.view(), y_ref.view(), R, nc.n_seg, nc.L, D, nc.L, D, nc.L, D,
+                                           add_one, kRmsEps};
+                            TRY_ST(K().rmsnorm(s, na));
+                            bar(s);
+                            DqWhtArgs wa{};
+                            wa.x = y_ref.view(); wa.xt = out_ref.view();
+                            wa.signs.mode = smode; wa.signs.bits = sbits.view(); wa.signs.seed = seed;
+                            wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = out_bf16;
+                            return dq.wht_rows(s, wa);
+                        }));
+                        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                            Qw4RmsNormWhtParams np{R, nc.n_seg, nc.L, D, nc.L, D, nc.L, D,
+                                                   add_one ? 1u : 0u, kRmsEps, smode, out_bf16 ? 1u : 0u,
+                                                   uint32_t(seed), uint32_t(seed >> 32), 0u, 0u};
+                            const BufferView bufs[4] = {x.view(), w.view(), sbits.view(), out_got.view()};
+                            s.dispatch_threadgroups(p_norm_wht, nc.n_seg, R, 1u, 256u, 1u, 1u, bufs, 4u, &np, sizeof(np));
+                            return Status::Ok();
+                        }));
+                        const size_t obytes = size_t(R) * D * (out_bf16 ? 2u : 4u);
+                        const bool ok = same_bytes(out_ref.as<uint8_t>(), out_got.as<uint8_t>(), obytes);
+                        report(ok, "qw4_rmsnorm_wht128 (%ux%u) R=%u smode=%u bf16=%d add1=%d == rmsnorm+wht128 (0-bit)",
+                               nc.n_seg, nc.L, R, smode, int(out_bf16), int(add_one));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_p6i_bench() {
+    std::printf("\n[p6ibench] 30-layer GDN conv+recurrent+gates & qw4_rmsnorm_wht128 paired ABBA\n");
+    MetalPipeline p_conv_rec, p_conv_rec_batch, p_norm_wht;
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_gdn_conv_recurrent_gates", &p_conv_rec));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_gdn_conv_recurrent_batch_gates", &p_conv_rec_batch));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_rmsnorm_wht128", &p_norm_wht));
+
+    const uint32_t L_GDN = 30u;
+    const uint32_t Hv = 32u, Hk = 16u, C = 2u * Hk * 128u + Hv * 128u;
+    const uint32_t trb = gdn_tape_row_bytes(Hk, Hv), tmo = gdn_tape_mixed_off(Hk, Hv);
+    const uint64_t sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+    const uint64_t cbytes = uint64_t(3) * C * 2u;
+
+    // 1. 30-layer single-sequence decode/verify: R = 1, 4, 8
+    {
+        const uint32_t Rmax = 8u;
+        Buf mixed = make_buf(uint64_t(Rmax) * C * 2u);
+        Buf conv_out = make_buf(uint64_t(Rmax) * C * 2u);
+        Buf a = make_buf(uint64_t(Rmax) * Hv * 2u), b = make_buf(uint64_t(Rmax) * Hv * 2u);
+        Buf gout = make_buf(uint64_t(Rmax) * Hv * 128u * 2u);
+        std::vector<Buf> cw(L_GDN), csin(L_GDN), csout(L_GDN), alog(L_GDN), dtb(L_GDN), st_in(L_GDN), st_out(L_GDN), tape(L_GDN);
+        for (uint32_t l = 0; l < L_GDN; ++l) {
+            cw[l] = make_buf(uint64_t(C) * 8u);
+            csin[l] = make_buf(cbytes);
+            csout[l] = make_buf(cbytes);
+            alog[l] = make_buf(uint64_t(Hv) * 2u);
+            dtb[l] = make_buf(uint64_t(Hv) * 2u);
+            st_in[l] = make_buf(sbytes);
+            st_out[l] = make_buf(sbytes);
+            tape[l] = make_buf(uint64_t(Rmax) * trb);
+            fast_bf16(cw[l].as<uint16_t>(), uint64_t(C) * 4u, 0.5f);
+        }
+        fast_bf16(mixed.as<uint16_t>(), uint64_t(Rmax) * C, 1.0f);
+        fast_bf16(a.as<uint16_t>(), uint64_t(Rmax) * Hv, 0.2f);
+        fast_bf16(b.as<uint16_t>(), uint64_t(Rmax) * Hv, 0.5f);
+
+        for (uint32_t R : {1u, 4u, 8u}) {
+            const bool wt = (R > 1u);
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "30L GDN conv+rec+gates R=%u (tape=%d)", R, int(wt));
+            const double bytes30 = double(L_GDN) * (double(sbytes) * 2.0 + double(R) * C * 4.0);
+            abba_pair(lbl, bytes30, 4,
+                      [&](MetalCommandStream& s) {
+                          for (uint32_t l = 0; l < L_GDN; ++l) {
+                              if (l > 0u) bar(s);
+                              GdnConvArgs ca{};
+                              ca.mixed = mixed.view(); ca.state_in = csin[l].view(); ca.w = cw[l].view();
+                              ca.y = conv_out.view(); ca.state_out = csout[l].view();
+                              ca.tape = tape[l].view(); ca.rows = R; ca.channels = C;
+                              ca.write_tape = wt; ca.tape_row_bytes = trb; ca.tape_mixed_off = tmo;
+                              TRY_ST(K().gdn_conv(s, ca));
+                              bar(s);
+                              GdnRecurrentGatesArgs ra{};
+                              ra.qkv = conv_out.view(); ra.a = a.view(); ra.b = b.view();
+                              ra.a_log = alog[l].view(); ra.dt_bias = dtb[l].view();
+                              ra.state_in = st_in[l].view(); ra.state_out = wt ? st_out[l].view() : st_in[l].view();
+                              ra.out = gout.view(); ra.tape = tape[l].view();
+                              ra.rows = R; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
+                              ra.write_tape = wt; ra.tape_row_bytes = trb;
+                              TRY_ST(K().gdn_recurrent_gates(s, ra));
+                          }
+                          return Status::Ok();
+                      },
+                      [&](MetalCommandStream& s) {
+                          Qw4GdnConvRecurrentGatesParams p{R, Hv, Hk, C, 1u, wt ? 1u : 0u, trb, tmo, Hv, Hv, 0u, 0u};
+                          for (uint32_t l = 0; l < L_GDN; ++l) {
+                              if (l > 0u) bar(s);
+                              const BufferView bufs[12] = {mixed.view(), csin[l].view(), cw[l].view(), csout[l].view(),
+                                                           a.view(), b.view(), alog[l].view(), dtb[l].view(),
+                                                           st_in[l].view(), wt ? st_out[l].view() : st_in[l].view(),
+                                                           gout.view(), wt ? tape[l].view() : mixed.view()};
+                              s.dispatch_threadgroups(p_conv_rec, 4u, Hv, 1u, 128u, 1u, 1u, bufs, 12u, &p, sizeof(p));
+                          }
+                          return Status::Ok();
+                      });
+        }
+    }
+
+    // 2. 30-layer batched decode: B = 1, 4, 8, 16 (R = 1, in-place GDN state)
+    {
+        const uint32_t Bmax = 16u;
+        Buf mixed = make_buf(uint64_t(Bmax) * C * 2u);
+        Buf conv_out = make_buf(uint64_t(Bmax) * C * 2u);
+        Buf a = make_buf(uint64_t(Bmax) * Hv * 2u), b = make_buf(uint64_t(Bmax) * Hv * 2u);
+        Buf gout = make_buf(uint64_t(Bmax) * Hv * 128u * 2u);
+        fast_bf16(mixed.as<uint16_t>(), uint64_t(Bmax) * C, 1.0f);
+        fast_bf16(a.as<uint16_t>(), uint64_t(Bmax) * Hv, 0.2f);
+        fast_bf16(b.as<uint16_t>(), uint64_t(Bmax) * Hv, 0.5f);
+
+        std::vector<Buf> cw(L_GDN), alog(L_GDN), dtb(L_GDN);
+        std::vector<Buf> csin_l(L_GDN), csout_l(L_GDN), st_l(L_GDN);
+        std::vector<Buf> c_slots_l(L_GDN), r_slots_l(L_GDN), f_slots_l(L_GDN);
+        for (uint32_t l = 0; l < L_GDN; ++l) {
+            cw[l] = make_buf(uint64_t(C) * 8u);
+            alog[l] = make_buf(uint64_t(Hv) * 2u);
+            dtb[l] = make_buf(uint64_t(Hv) * 2u);
+            csin_l[l] = make_buf(uint64_t(Bmax) * cbytes);
+            csout_l[l] = make_buf(uint64_t(Bmax) * cbytes);
+            st_l[l] = make_buf(uint64_t(Bmax) * sbytes);
+            c_slots_l[l] = make_buf(Bmax * sizeof(Qw4GdnConvBatchSlot));
+            r_slots_l[l] = make_buf(Bmax * sizeof(Qw4GdnBatchSlot));
+            f_slots_l[l] = make_buf(Bmax * sizeof(Qw4GdnConvBatchGatesSlot));
+            auto* csl = c_slots_l[l].as<Qw4GdnConvBatchSlot>();
+            auto* rsl = r_slots_l[l].as<Qw4GdnBatchSlot>();
+            auto* fsl = f_slots_l[l].as<Qw4GdnConvBatchGatesSlot>();
+            for (uint32_t bi = 0; bi < Bmax; ++bi) {
+                const uint64_t mx_addr = mixed.view().gpu_addr + uint64_t(bi) * C * 2u;
+                const uint64_t cy_addr = conv_out.view().gpu_addr + uint64_t(bi) * C * 2u;
+                const uint64_t csi_addr = csin_l[l].view().gpu_addr + uint64_t(bi) * cbytes;
+                const uint64_t cso_addr = csout_l[l].view().gpu_addr + uint64_t(bi) * cbytes;
+                const uint64_t st_addr = st_l[l].view().gpu_addr + uint64_t(bi) * sbytes;
+                const uint64_t go_addr = gout.view().gpu_addr + uint64_t(bi) * Hv * 128u * 2u;
+                csl[bi] = {mx_addr, csi_addr, cy_addr, cso_addr};
+                rsl[bi] = {cy_addr, 0ull, 0ull, st_addr, st_addr, go_addr};
+                fsl[bi] = {mx_addr, csi_addr, cso_addr, st_addr, st_addr, go_addr};
+            }
+        }
+
+        for (uint32_t B : {1u, 4u, 8u, 16u}) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "30L GDN conv+rec+gates batch B=%u", B);
+            const double bytes30 = double(L_GDN) * double(B) * (double(sbytes) * 2.0 + double(C) * 4.0);
+            abba_pair(lbl, bytes30, 4,
+                      [&](MetalCommandStream& s) {
+                          for (uint32_t l = 0; l < L_GDN; ++l) {
+                              if (l > 0u) bar(s);
+                              GdnConvBatchArgs cb{cw[l].view(), c_slots_l[l].view(), B, 1u, C, C, C};
+                              TRY_ST(K().gdn_conv_batch(s, cb));
+                              bar(s);
+                              GdnRecurrentBatchGatesArgs rb{r_slots_l[l].view(), a.view(), b.view(), alog[l].view(),
+                                                            dtb[l].view(), B, 1u, Hv, Hk, C, true, Hv, Hv};
+                              TRY_ST(K().gdn_recurrent_batch_gates(s, rb));
+                          }
+                          return Status::Ok();
+                      },
+                      [&](MetalCommandStream& s) {
+                          Qw4GdnConvRecurrentGatesParams p{1u, Hv, Hk, C, 1u, 0u, 0u, 0u, Hv, Hv, Hv, Hv};
+                          for (uint32_t l = 0; l < L_GDN; ++l) {
+                              if (l > 0u) bar(s);
+                              const BufferView bufs[6] = {f_slots_l[l].view(), cw[l].view(), a.view(), b.view(),
+                                                          alog[l].view(), dtb[l].view()};
+                              s.dispatch_threadgroups(p_conv_rec_batch, 4u, Hv, B, 128u, 1u, 1u, bufs, 6u, &p, sizeof(p));
+                          }
+                          return Status::Ok();
+                      });
+        }
+    }
+
+    // 3. qw4_rmsnorm_wht128 probe: R = 1, 4, 8, 16 (D = 2048)
+    {
+        DqKernels dq;
+        REQUIRE_OK(dq.init(*g_gpu->dev));
+        const uint32_t D = 2048u, Rmax = 16u;
+        Buf x = make_buf(uint64_t(Rmax) * D * 2u), w = make_buf(uint64_t(D) * 2u);
+        Buf y = make_buf(uint64_t(Rmax) * D * 2u), xt = make_buf(uint64_t(Rmax) * D * 4u);
+        Buf sbits = make_buf((D / 32u) * 4u);
+        fast_bf16(x.as<uint16_t>(), uint64_t(Rmax) * D, 1.0f);
+        fast_bf16(w.as<uint16_t>(), D, 0.5f);
+        const uint64_t seed = 0x1122334455667788ULL;
+
+        for (uint32_t R : {1u, 4u, 8u, 16u}) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "qw4_rmsnorm_wht128 D=2048 R=%u (F32 out)", R);
+            abba_pair(lbl, double(R) * D * 8.0, 40,
+                      [&](MetalCommandStream& s) {
+                          RmsNormArgs na{x.view(), w.view(), y.view(), R, 1u, D, D, D, D, D, D, true, kRmsEps};
+                          TRY_ST(K().rmsnorm(s, na));
+                          bar(s);
+                          DqWhtArgs wa{};
+                          wa.x = y.view(); wa.xt = xt.view();
+                          wa.signs.mode = 2u; wa.signs.seed = seed;
+                          wa.rows = R; wa.cols = D; wa.block = 128u; wa.out_bf16 = false;
+                          return dq.wht_rows(s, wa);
+                      },
+                      [&](MetalCommandStream& s) {
+                          Qw4RmsNormWhtParams np{R, 1u, D, D, D, D, D, D, 1u, kRmsEps, 2u, 0u,
+                                                 uint32_t(seed), uint32_t(seed >> 32), 0u, 0u};
+                          const BufferView bufs[4] = {x.view(), w.view(), sbits.view(), xt.view()};
+                          s.dispatch_threadgroups(p_norm_wht, 1u, R, 1u, 256u, 1u, 1u, bufs, 4u, &np, sizeof(np));
+                          return Status::Ok();
+                      });
+        }
+        abba_pair("qw4_rmsnorm_wht128 D=2048 R=16 (BF16 out)", double(16u) * D * 6.0, 40,
+                  [&](MetalCommandStream& s) {
+                      RmsNormArgs na{x.view(), w.view(), y.view(), 16u, 1u, D, D, D, D, D, D, true, kRmsEps};
+                      TRY_ST(K().rmsnorm(s, na));
+                      bar(s);
+                      DqWhtArgs wa{};
+                      wa.x = y.view(); wa.xt = xt.view();
+                      wa.signs.mode = 2u; wa.signs.seed = seed;
+                      wa.rows = 16u; wa.cols = D; wa.block = 128u; wa.out_bf16 = true;
+                      return dq.wht_rows(s, wa);
+                  },
+                  [&](MetalCommandStream& s) {
+                      Qw4RmsNormWhtParams np{16u, 1u, D, D, D, D, D, D, 1u, kRmsEps, 2u, 1u,
+                                             uint32_t(seed), uint32_t(seed >> 32), 0u, 0u};
+                      const BufferView bufs[4] = {x.view(), w.view(), sbits.view(), xt.view()};
+                      s.dispatch_threadgroups(p_norm_wht, 1u, 16u, 1u, 256u, 1u, 1u, bufs, 4u, &np, sizeof(np));
+                      return Status::Ok();
+                  });
+    }
+}
+
+} // namespace
+
+// =========================================================================================================
 // main
 // =========================================================================================================
 int main(int argc, char** argv) {
@@ -6973,6 +7542,8 @@ int main(int argc, char** argv) {
             {"p6g_moe", test_p6g_moe_bench},
             {"p6h_head", test_p6h_head_argmax},
             {"p6h_gdn", test_p6h_gdn_attn},
+            {"p6i_gdn", test_p6i_gdn},
+            {"p6ibench", test_p6i_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
