@@ -312,12 +312,15 @@ kernel void qw4_philox_fill(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Phase H: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..4, 0-bit == dyn_dq_gemv_i8 + qw4_argmax).
+// Phase H / P6i: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..16, 0-bit == dyn_dq_gemv_i8 + qw4_argmax).
 // Eliminates writing and reading R x vocab FP32 logits + intermediate barrier.
-// Stage 1: qw4_dq_lm_head_argmax_i8 (R = 1..4, NSG = 8 => 256 threads/TG, 32 rows/TG, 0-bit exact).
+// Stage 1: qw4_dq_lm_head_argmax_i8 (NSG = 8 => 256 threads/TG, 32 rows/TG, 0-bit exact).
+//   R = 1, 2, 3..4 use the RMAX = 1 / 2 / 4 instantiations (row_base == 0, code unchanged); R = 5..8 use RMAX = 8;
+//   R = 9..16 run two 8-row waves on a 2D grid (tg.y = 0 -> rows 0..7, tg.y = 1 -> rows 8..R-1) of the SAME
+//   RMAX = 8 body (every row's accumulation is independent of R / wave, so rows stay bit-identical).
 //   Buffers: 0 w (I8 [N, K]) | 1 s (F16|BF16 [N, K/G]) | 2 x~ (F32 [R, x_stride])
 //            3 blk_val (F32 [R, n_blocks]) | 4 blk_id (U32 [R, n_blocks]) | 5 params.
-//   Grid: (n_blocks, 1, 1) x 256 threads.
+//   Grid: (n_blocks, R > 8 ? 2 : 1, 1) x 256 threads.
 // Stage 2: qw4_dq_lm_head_argmax_stage2.
 //   Buffers: 0 blk_val | 1 blk_id | 2 out_id (I32 [R]) | 3 out_val (F32 [R]) | 4 params.
 //   Grid: (R, 1, 1) x 1024 threads.
@@ -336,13 +339,19 @@ struct Qw4DqHeadArgmaxParams {
 template <uint RMAX, bool FULL_R = (RMAX == 1u)>
 static inline void qw4_dq_head_argmax_run(device const uchar* w, device const ushort* s, device const float* xt,
                                           device float* blk_val, device uint* blk_id,
-                                          constant Qw4DqHeadArgmaxParams& p, uint tg, uint sg, uint lane,
+                                          constant Qw4DqHeadArgmaxParams& p, uint2 tgp, uint sg, uint lane,
                                           threadgroup float* tv, threadgroup uint* ti) {
     constexpr uint NSG = 8u;
     const uint N = p.N;
     const uint K = p.K;
     const uint G = p.G;
-    const uint R = clamp(p.R, 1u, RMAX);
+    const uint tg = tgp.x;
+    // Only the RMAX = 8 body is launched as a 2-wave grid; RMAX <= 4 keeps row_base == 0 and R == clamp(p.R, 1, RMAX).
+    const uint row_base = (RMAX == 8u) ? tgp.y * 8u : 0u;
+    if (row_base >= max(p.R, 1u)) {
+        return; // uniform per threadgroup, before any barrier
+    }
+    const uint R = (RMAX == 8u) ? min(p.R - row_base, 8u) : clamp(p.R, 1u, RMAX);
     const uint CPT = K / 16u;
     uint LG = 8u;
     while (LG > CPT && LG > 1u) {
@@ -376,7 +385,7 @@ static inline void qw4_dq_head_argmax_run(device const uchar* w, device const us
         for (uint r = 0u; r < RMAX; ++r) {
             if (FULL_R || r < R) {
                 device const float4* xp =
-                    reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
+                    reinterpret_cast<device const float4*>(xt + ulong(row_base + r) * ulong(p.x_stride) + k0);
                 float4 p4 = float4(0.0f);
                 p4 = fma(float4(h0), xp[0], p4);
                 p4 = fma(float4(h1), xp[1], p4);
@@ -387,44 +396,56 @@ static inline void qw4_dq_head_argmax_run(device const uchar* w, device const us
             }
         }
     }
+    // Cross-simdgroup reduction through tv / ti (32 entries each): rows are reduced RH (<= 4) at a time, so the
+    // RMAX <= 4 bodies keep exactly one pass (and the original 8 * RMAX layout); RMAX = 8 does two 4-row halves.
+    constexpr uint RH = (RMAX > 4u) ? 4u : RMAX;
+    constexpr uint NH = RMAX / RH;
+    const uint tid = sg * 32u + lane;
     _Pragma("clang loop unroll(full)")
-    for (uint r = 0u; r < RMAX; ++r) {
-        if (FULL_R || r < R) {
-            float v = acc[r];
-            for (uint o = 1u; o < LG; o <<= 1) {
-                v += simd_shuffle_xor(v, ushort(o));
-            }
-            float bvr = (li == 0u && ok) ? v : as_type<float>(0x7FC00000u);
-            uint  bir = (li == 0u && ok) ? n : 0xFFFFFFFFu;
-            for (uint o = 16u; o >= LG; o >>= 1) {
-                const float ov = simd_shuffle_xor(bvr, ushort(o));
-                const uint  oi = simd_shuffle_xor(bir, ushort(o));
-                if (qw4_better(ov, oi, bvr, bir)) {
-                    bvr = ov;
-                    bir = oi;
+    for (uint hf = 0u; hf < NH; ++hf) {
+        _Pragma("clang loop unroll(full)")
+        for (uint rr = 0u; rr < RH; ++rr) {
+            const uint r = hf * RH + rr;
+            if (FULL_R || r < R) {
+                float v = acc[r];
+                for (uint o = 1u; o < LG; o <<= 1) {
+                    v += simd_shuffle_xor(v, ushort(o));
+                }
+                float bvr = (li == 0u && ok) ? v : as_type<float>(0x7FC00000u);
+                uint  bir = (li == 0u && ok) ? n : 0xFFFFFFFFu;
+                for (uint o = 16u; o >= LG; o >>= 1) {
+                    const float ov = simd_shuffle_xor(bvr, ushort(o));
+                    const uint  oi = simd_shuffle_xor(bir, ushort(o));
+                    if (qw4_better(ov, oi, bvr, bir)) {
+                        bvr = ov;
+                        bir = oi;
+                    }
+                }
+                if (lane == 0u) {
+                    tv[sg * RH + rr] = bvr;
+                    ti[sg * RH + rr] = bir;
                 }
             }
-            if (lane == 0u) {
-                tv[sg * RMAX + r] = bvr;
-                ti[sg * RMAX + r] = bir;
-            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint tid = sg * 32u + lane;
-    if (tid < R) {
-        float wv = tv[tid];
-        uint  wi = ti[tid];
-        for (uint ss = 1u; ss < NSG; ++ss) {
-            const float ov = tv[ss * RMAX + tid];
-            const uint  oi = ti[ss * RMAX + tid];
-            if (qw4_better(ov, oi, wv, wi)) {
-                wv = ov;
-                wi = oi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint rem = (R > hf * RH) ? min(R - hf * RH, RH) : 0u;
+        if (tid < rem) {
+            float wv = tv[tid];
+            uint  wi = ti[tid];
+            for (uint ss = 1u; ss < NSG; ++ss) {
+                const float ov = tv[ss * RH + tid];
+                const uint  oi = ti[ss * RH + tid];
+                if (qw4_better(ov, oi, wv, wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
             }
+            blk_val[ulong(row_base + hf * RH + tid) * ulong(p.n_blocks) + tg] = wv;
+            blk_id[ulong(row_base + hf * RH + tid) * ulong(p.n_blocks) + tg] = wi;
         }
-        blk_val[ulong(tid) * ulong(p.n_blocks) + tg] = wv;
-        blk_id[ulong(tid) * ulong(p.n_blocks) + tg] = wi;
+        if (hf + 1u < NH) {
+            threadgroup_barrier(mem_flags::mem_threadgroup); // tv / ti are reused by the next half
+        }
     }
 }
 
@@ -435,7 +456,7 @@ kernel void qw4_dq_lm_head_argmax_i8(
     device float*                 blk_val [[buffer(3)]],
     device uint*                  blk_id  [[buffer(4)]],
     constant Qw4DqHeadArgmaxParams& p     [[buffer(5)]],
-    uint                          tg      [[threadgroup_position_in_grid]],
+    uint2                         tg      [[threadgroup_position_in_grid]],
     uint                          sg      [[simdgroup_index_in_threadgroup]],
     uint                          lane    [[thread_index_in_simdgroup]])
 {
@@ -446,8 +467,10 @@ kernel void qw4_dq_lm_head_argmax_i8(
         qw4_dq_head_argmax_run<1u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
     } else if (R == 2u) {
         qw4_dq_head_argmax_run<2u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
-    } else {
+    } else if (R <= 4u) {
         qw4_dq_head_argmax_run<4u>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
+    } else {
+        qw4_dq_head_argmax_run<8u, false>(w, s, xt, blk_val, blk_id, p, tg, sg, lane, tv, ti);
     }
 }
 

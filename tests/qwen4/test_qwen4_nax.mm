@@ -31,12 +31,21 @@
 //   * m5bench (on demand): paired ABBA QSA NAX vs M2 (rows 64 / 1024, ng 8192) and NAX MoE M5 vs M4
 //     (T = 1024 / 2048, E = 256, top-8, D = 2048, I = 512), plus the gather stage alone.
 //
+// P6i draft-head kernels (tests `p6i_argmax16`, `p6i_top16`, `p6i_q2`; each ends with its paired ABBA benchmark):
+//   * qw4_dq_lm_head_argmax_i8 R = 1..16 (2-wave Y grid for R > 8): 0-bit (out_id AND out_val) == dyn_dq_gemv_i8 +
+//     qw4_argmax, lowest-id ties, NaN loses, fp16 / bf16 (normal + subnormal) scales, odd N / n_blocks;
+//   * qw4_head_q4_top16_stage1_c{1,2,4} (+ qw4_logits_top16_stage2): 0-bit == qw4_head_q4_gemv_c* +
+//     qw4_logits_top16_stage1 + stage2 (block lists AND final top-16), NaN / Inf / ties / vocab tails;
+//   * Q2-g64 draft head: qw4_head_quantize_q2_{bf16,dq_i8} bit-exact vs a CPU quantizer, qw4_head_q2_argmax_stage1_c*
+//     (+ the existing qw4_head_q4_argmax_stage2) vs a CPU FP64 oracle over the dequantized codes.
+//
 // Usage: test_qwen4_nax [path/qwen4.metallib] [--bench] [test-name]
 //   Exit code: 0 = pass, 1 = failure (or no checks ran), 77 = no Metal 4 device.
 
 #import <Foundation/Foundation.h>
 
 #include "models/qwen4/kernels/qwen4_nax_kernels.hpp"
+#include "kernels/dq_kernels.hpp"
 
 #include "dynamo/metal_ctx.hpp"
 
@@ -2618,6 +2627,759 @@ void test_dq_moe_bench() {
     }
 }
 
+// =========================================================================================================
+// 9. P6i draft-head kernels: fused DQ lm_head argmax R <= 16, fused Q4 top-16 stage 1, Q2-g64 draft head
+// =========================================================================================================
+// Mirrors of the shader-local parameter PODs (qw4_sampler.metal / qw4_head_screen.metal).
+struct P6iDqHeadArgmaxParams {
+    uint32_t N, K, G, R, x_stride, n_blocks, mode, pad0;
+};
+struct P6iHeadQ4Top16Params {
+    uint32_t vocab, d, rows, n_blocks;
+};
+struct P6iHeadQ2Params {
+    uint32_t vocab, d, groups, n_blocks;
+};
+struct P6iHeadQ2DqParams {
+    uint32_t vocab, d, groups, group_size, scale_bf16, pad0, pad1, pad2;
+};
+static_assert(sizeof(P6iDqHeadArgmaxParams) == 32 && sizeof(P6iHeadQ4Top16Params) == 16 &&
+                  sizeof(P6iHeadQ2Params) == 16 && sizeof(P6iHeadQ2DqParams) == 32,
+              "P6i parameter mirrors must match the shader structs");
+
+bool p6i_pipeline(const char* name, MetalPipeline* out) {
+    const Status st = g_gpu->dev->get_pipeline(name, out);
+    if (!st.ok()) report(false, "pipeline %s: %s", name, st.message.c_str());
+    return st.ok();
+}
+
+template <size_t NB, typename P>
+void p6i_dispatch(MetalCommandStream& s, const MetalPipeline& pl, uint32_t gx, uint32_t gy, uint32_t tx,
+                  const std::array<BufferView, NB>& b, const P& p) {
+    s.dispatch_threadgroups(pl, gx, gy, 1, tx, 1, 1, b.data(), uint32_t(NB), &p, uint32_t(sizeof(P)), 0);
+}
+
+inline uint32_t as_u32(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+inline uint16_t p6i_f2h(float f) {
+    const __fp16 h = static_cast<__fp16>(f);
+    uint16_t b;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+inline float p6i_h2f(uint16_t b) {
+    __fp16 h;
+    std::memcpy(&h, &b, 2);
+    return float(h);
+}
+
+struct P6iRng {
+    uint64_t s;
+    explicit P6iRng(uint64_t seed) : s(seed ? seed : 0x9E3779B97F4A7C15ULL) {}
+    uint64_t next() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    }
+    float uni() { return float(next() >> 40) * (1.0f / 16777216.0f); } // [0, 1)
+    float sym() { return 2.0f * uni() - 1.0f; }
+    float normal() { return (uni() + uni() + uni() + uni() - 2.0f) * 1.7320508f; } // Irwin-Hall, unit variance
+};
+
+// ---------------------------------------------------------------------------------------------------------
+// 9.1 qw4_dq_lm_head_argmax_i8 R = 1..16 vs dyn_dq_gemv_i8 + qw4_argmax (0-bit)
+// ---------------------------------------------------------------------------------------------------------
+struct P6iDqHead {
+    uint32_t N = 0, Kd = 0, G = 0;
+    bool bf16 = false;
+    Buf w, sc, xt, logits, part, bv, bi, id_ref, val_ref, id_got, val_got;
+    MetalPipeline p1, p2;
+    DqKernels* dq = nullptr;
+
+    uint32_t n_blocks() const {
+        uint32_t lg = 8u;
+        while (lg > Kd / 16u && lg > 1u) lg >>= 1;
+        const uint32_t rows_tg = 8u * (32u / lg);
+        return (N + rows_tg - 1u) / rows_tg;
+    }
+    Status base(MetalCommandStream& s, uint32_t R) const {
+        DqWeight dw{};
+        dw.q = w.view(); dw.scales = sc.view(); dw.n = N; dw.k = Kd; dw.bits = 8; dw.group_size = G;
+        dw.scale_bf16 = bf16;
+        DqGemvArgs ga{};
+        ga.w = dw; ga.xt = xt.view(); ga.y = logits.view(); ga.part = part.view();
+        ga.rows = R; ga.x_stride = Kd; ga.y_stride = N; ga.out_f32 = true;
+        TRY_ST(dq->gemv(s, ga));
+        bar(s);
+        ArgmaxArgs am{};
+        am.logits = logits.view(); am.ids = id_ref.view(); am.vals = val_ref.view(); am.rows = R; am.vocab = N;
+        return K().argmax(s, am);
+    }
+    // The host launches (n_blocks, R > 8 ? 2 : 1, 1) x 256 threads, then (R, 1, 1) x 1024 threads for stage 2.
+    Status fused(MetalCommandStream& s, uint32_t R) const {
+        const uint32_t nb = n_blocks();
+        const P6iDqHeadArgmaxParams p{N, Kd, G, R, Kd, nb, bf16 ? 4u : 0u, 0u};
+        p6i_dispatch<5>(s, p1, nb, R > 8u ? 2u : 1u, 256, {w.view(), sc.view(), xt.view(), bv.view(), bi.view()}, p);
+        bar(s);
+        p6i_dispatch<4>(s, p2, R, 1, 1024, {bv.view(), bi.view(), id_got.view(), val_got.view()}, p);
+        return Status::Ok();
+    }
+};
+
+void p6i_dq_head_config(DqKernels& dq, uint32_t N, uint32_t Kd, uint32_t G, bool bf16, int flavor,
+                        const std::vector<uint32_t>& Rs, bool bench) {
+    const uint32_t KG = Kd / G, RM = 16;
+    P6iDqHead h;
+    h.N = N; h.Kd = Kd; h.G = G; h.bf16 = bf16; h.dq = &dq;
+    if (!p6i_pipeline("qw4_dq_lm_head_argmax_i8", &h.p1) || !p6i_pipeline("qw4_dq_lm_head_argmax_stage2", &h.p2)) return;
+    const uint32_t nb = h.n_blocks();
+    h.w = make_buf(size_t(N) * Kd);
+    h.sc = make_buf(size_t(N) * KG * 2u);
+    h.xt = make_buf(size_t(RM) * Kd * 4u);
+    h.logits = make_buf(size_t(RM) * N * 4u);
+    h.part = make_buf(size_t(8) * RM * N * 4u);
+    h.bv = make_buf(size_t(RM) * nb * 4u);
+    h.bi = make_buf(size_t(RM) * nb * 4u);
+    h.id_ref = make_buf(RM * 4u); h.val_ref = make_buf(RM * 4u);
+    h.id_got = make_buf(RM * 4u); h.val_got = make_buf(RM * 4u);
+
+    P6iRng rng(0x9E3779B97F4A7C15ULL ^ (uint64_t(N) << 20) ^ (uint64_t(Kd) << 3) ^ uint64_t(flavor + 1));
+    int8_t* wp = h.w.as<int8_t>();
+    uint16_t* sp = h.sc.as<uint16_t>();
+    float* xp = h.xt.as<float>();
+    for (size_t i = 0; i < size_t(N) * Kd; ++i) wp[i] = int8_t(int(rng.next() % 241u) - 120);
+    for (size_t i = 0; i < size_t(N) * KG; ++i) {
+        const float sv = 0.005f + 0.045f * rng.uni();
+        sp[i] = bf16 ? f2bf(sv) : p6i_f2h(sv);
+    }
+    for (size_t i = 0; i < size_t(RM) * Kd; ++i) xp[i] = flavor == 1 ? 0.1f + 1.4f * rng.uni() : 3.0f * rng.uni() - 1.5f;
+    const uint32_t tie_ids[4] = {17u, 19u, 137u, N >= 200u ? N - 3u : 0u};
+    if (N >= 8) { // normal / subnormal scales of both formats
+        sp[size_t(3) * KG] = bf16 ? uint16_t(0x0040u) : uint16_t(0x0200u);
+        sp[size_t(4) * KG + KG - 1u] = uint16_t(0x0001u);
+    }
+    if (flavor == 1) {
+        for (uint32_t t : tie_ids) {
+            for (uint32_t k = 0; k < Kd; ++k) wp[size_t(t) * Kd + k] = 100;
+            for (uint32_t g = 0; g < KG; ++g) sp[size_t(t) * KG + g] = bf16 ? f2bf(0.25f) : uint16_t(0x3400u);
+        }
+        sp[size_t(5) * KG] = bf16 ? uint16_t(0x7FC0u) : uint16_t(0x7E00u); // NaN scale -> NaN logit must lose
+    }
+    for (uint32_t R : Rs) {
+        std::vector<float> saved;
+        if (flavor == 2) { // one NaN activation row: its logits are all NaN, both paths must agree bit-for-bit
+            saved.assign(xp + size_t(R - 1) * Kd, xp + size_t(R) * Kd);
+            for (uint32_t k = 0; k < Kd; ++k) xp[size_t(R - 1) * Kd + k] = std::nanf("");
+        }
+        fill_sentinel(h.id_got); fill_sentinel(h.val_got); fill_sentinel(h.bv); fill_sentinel(h.bi);
+        const Status s1 = run_frame([&](MetalCommandStream& s) { return h.base(s, R); });
+        const Status s2 = run_frame([&](MetalCommandStream& s) { return h.fused(s, R); });
+        if (flavor == 2) std::memcpy(xp + size_t(R - 1) * Kd, saved.data(), saved.size() * 4u);
+        if (!s1.ok() || !s2.ok()) {
+            report(false, "p6i dq head N=%u K=%u R=%u: %s", N, Kd, R, (s1.ok() ? s2 : s1).message.c_str());
+            continue;
+        }
+        const bool id_ok = same_bytes(h.id_ref.as<uint8_t>(), h.id_got.as<uint8_t>(), size_t(R) * 4u);
+        const bool val_ok = same_bytes(h.val_ref.as<uint8_t>(), h.val_got.as<uint8_t>(), size_t(R) * 4u);
+        bool extra = true;
+        if (flavor == 1) { // planted exact ties: the lowest id (17) wins every row; the NaN-scale row 5 never does
+            for (uint32_t r = 0; r < R; ++r) extra = extra && h.id_got.as<int32_t>()[r] == 17;
+        }
+        report(id_ok && val_ok && extra, "dq_lm_head_argmax N=%u K=%u G=%u R=%2u %s flavor %d == gemv + argmax (0-bit id+val%s)",
+               N, Kd, G, R, bf16 ? "bf16" : "fp16", flavor, flavor == 1 ? ", ties -> id 17" : "");
+    }
+    if (bench) {
+        std::printf("\n  -- paired ABBA (A = fused qw4_dq_lm_head_argmax_i8 + stage2, B = dyn_dq_gemv_i8 + qw4_argmax), "
+                    "N=%u K=%u G=%u, cycle 0 dropped, ratio B / A --\n", N, Kd, G);
+        for (uint32_t R : {1u, 2u, 4u, 7u, 8u, 12u, 16u}) { // R = 1 / 2 / 4: unchanged-path regression guards
+            auto a = [&](MetalCommandStream& s) { return h.fused(s, R); };
+            auto b = [&](MetalCommandStream& s) { return h.base(s, R); };
+            const AbbaResult r = abba(a, b, 10, 4);
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "dq lm_head argmax R=%u N=%u D=%u", R, N, Kd);
+            print_abba(nm, "fused", "gemv+argmax", r);
+            report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "bench %s ran", nm);
+        }
+    }
+}
+
+void test_p6i_argmax16() {
+    std::printf("\n== P6i: qw4_dq_lm_head_argmax_i8 R = 1..16 (2-wave Y grid for R > 8) vs dyn_dq_gemv_i8 + qw4_argmax ==\n");
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    std::vector<uint32_t> all(16);
+    std::iota(all.begin(), all.end(), 1u);
+    const std::vector<uint32_t> some = {1, 2, 4, 5, 8, 9, 12, 16};
+    p6i_dq_head_config(dq, 4099, 512, 128, false, 0, all, false);
+    p6i_dq_head_config(dq, 4099, 512, 128, false, 1, all, false);
+    p6i_dq_head_config(dq, 4099, 512, 128, false, 2, some, false);
+    p6i_dq_head_config(dq, 2561, 256, 64, true, 0, all, false);
+    p6i_dq_head_config(dq, 2561, 256, 64, true, 1, all, false);
+    p6i_dq_head_config(dq, 2561, 256, 64, true, 2, some, false);
+    p6i_dq_head_config(dq, 33, 64, 64, false, 0, all, false);
+    p6i_dq_head_config(dq, 1, 64, 64, true, 0, some, false);
+    p6i_dq_head_config(dq, 248320, 2048, 128, false, 0, some, true);
+    p6i_dq_head_config(dq, 248320, 2048, 64, true, 1, {7, 16}, false);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 9.2 qw4_head_q4_top16_stage1_c{1,2,4} (+ stage 2) vs qw4_head_q4_gemv + qw4_logits_top16_stage1 + stage 2 (0-bit)
+// ---------------------------------------------------------------------------------------------------------
+struct P6iTop16Run {
+    uint32_t V = 0, D = 0, nb = 0;
+    Buf x, q4, sc, logits, rbv, rbi, rov, roi, fbv, fbi, fov, foi;
+    MetalPipeline p1, p2;
+
+    Status base(MetalCommandStream& s, uint32_t rows) const {
+        HeadQ4GemvArgs g{};
+        g.x = x.view(); g.q4 = q4.view(); g.scales = sc.view(); g.logits = logits.view();
+        g.rows = rows; g.vocab = V; g.d = D;
+        TRY_ST(K().head_q4_gemv(s, g));
+        bar(s);
+        LogitsTop16Args t{};
+        t.logits = logits.view(); t.blk_val = rbv.view(); t.blk_id = rbi.view(); t.out_val = rov.view();
+        t.out_id = roi.view(); t.rows = rows; t.vocab = V;
+        return K().logits_top16(s, t);
+    }
+    Status fused(MetalCommandStream& s, uint32_t rows) const {
+        const P6iHeadQ4Top16Params p{V, D, rows, nb};
+        p6i_dispatch<5>(s, p1, nb, 1, 256, {x.view(), q4.view(), sc.view(), fbv.view(), fbi.view()}, p);
+        bar(s);
+        const Qw4Top16Params q{V, rows, nb, 0u};
+        p6i_dispatch<4>(s, p2, 1, rows, 256, {fbv.view(), fbi.view(), fov.view(), foi.view()}, q);
+        return Status::Ok();
+    }
+};
+
+void p6i_top16_config(uint32_t V, uint32_t D, const std::vector<uint32_t>& rows_list, bool bench) {
+    P6iTop16Run t;
+    t.V = V; t.D = D; t.nb = top16_blocks(V);
+    const uint32_t RM = 7;
+    const char* nm = D == 512 ? "qw4_head_q4_top16_stage1_c1" : (D == 1024 ? "qw4_head_q4_top16_stage1_c2" : "qw4_head_q4_top16_stage1_c4");
+    if (!p6i_pipeline(nm, &t.p1) || !p6i_pipeline("qw4_logits_top16_stage2", &t.p2)) return;
+    const size_t blk = size_t(RM) * t.nb * 16u * 4u;
+    t.x = make_buf(size_t(RM) * D * 2u);
+    t.q4 = make_buf(head_q4_bytes(V, D));
+    t.sc = make_buf(head_q4_scale_bytes(V, D));
+    t.logits = make_buf(size_t(RM) * V * 4u);
+    t.rbv = make_buf(blk); t.rbi = make_buf(blk); t.fbv = make_buf(blk); t.fbi = make_buf(blk);
+    t.rov = make_buf(RM * 16u * 4u); t.roi = make_buf(RM * 16u * 4u);
+    t.fov = make_buf(RM * 16u * 4u); t.foi = make_buf(RM * 16u * 4u);
+    Buf wbuf = make_buf(size_t(V) * D * 2u);
+    P6iRng rng(0xC0FFEE1234567ULL ^ (uint64_t(V) << 12) ^ D);
+    uint16_t* wp = wbuf.as<uint16_t>();
+    uint16_t* xp = t.x.as<uint16_t>();
+    for (size_t i = 0; i < size_t(V) * D; ++i) wp[i] = f2bf(0.04f * rng.normal());
+    for (size_t i = 0; i < size_t(RM) * D; ++i) xp[i] = f2bf(rng.sym());
+    auto quantize = [&]() {
+        return run_frame([&](MetalCommandStream& s) {
+            HeadQ4QuantArgs qa{};
+            qa.w = wbuf.view(); qa.q4 = t.q4.view(); qa.scales = t.sc.view(); qa.vocab = V; qa.d = D;
+            return K().head_quantize_q4_g64(s, qa);
+        });
+    };
+    if (!report(quantize().ok(), "p6i top16 V=%u D=%u: head_quantize_q4_g64", V, D)) return;
+
+    std::vector<uint32_t> planted;
+    for (uint32_t id : {5u, 6u, 63u, 64u, 65u, 1000u, 1023u, 1024u, V / 2u, V >= 2u ? V - 2u : 0u, V - 1u}) {
+        if (id < V) planted.push_back(id);
+    }
+    std::sort(planted.begin(), planted.end());
+    planted.erase(std::unique(planted.begin(), planted.end()), planted.end());
+
+    auto run = [&](uint32_t rows, int flavor) {
+        std::vector<uint16_t> saved(xp, xp + size_t(RM) * D);
+        if (flavor == 1) {
+            for (size_t i = 0; i < size_t(RM) * D; ++i) xp[i] = f2bf(0.1f + 0.9f * std::fabs(rng.sym()));
+        } else if (flavor == 2) { // last row all-NaN, first row (rows > 1) carries a +Inf
+            for (uint32_t k = 0; k < D; ++k) xp[size_t(rows - 1) * D + k] = 0x7FC0u;
+            if (rows > 1) xp[3] = 0x7F80u;
+        }
+        fill_sentinel(t.rbv); fill_sentinel(t.rbi); fill_sentinel(t.fbv); fill_sentinel(t.fbi);
+        fill_sentinel(t.rov); fill_sentinel(t.roi); fill_sentinel(t.fov); fill_sentinel(t.foi);
+        const Status s1 = run_frame([&](MetalCommandStream& s) { return t.base(s, rows); });
+        const Status s2 = run_frame([&](MetalCommandStream& s) { return t.fused(s, rows); });
+        std::memcpy(xp, saved.data(), saved.size() * 2u);
+        if (!s1.ok() || !s2.ok()) {
+            report(false, "p6i top16 V=%u D=%u rows=%u: %s", V, D, rows, (s1.ok() ? s2 : s1).message.c_str());
+            return;
+        }
+        const size_t nblk = size_t(rows) * t.nb * 16u * 4u, nout = size_t(rows) * 16u * 4u;
+        const bool blk_ok = same_bytes(t.rbv.as<uint8_t>(), t.fbv.as<uint8_t>(), nblk) &&
+                            same_bytes(t.rbi.as<uint8_t>(), t.fbi.as<uint8_t>(), nblk);
+        const bool out_ok = same_bytes(t.rov.as<uint8_t>(), t.fov.as<uint8_t>(), nout) &&
+                            same_bytes(t.roi.as<uint8_t>(), t.foi.as<uint8_t>(), nout);
+        bool ties_ok = true;
+        if (flavor == 1) { // identical planted rows: the lowest ids, ascending, lead every row's top-16
+            const size_t m = std::min<size_t>(16, planted.size());
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (size_t i = 0; i < m; ++i) ties_ok = ties_ok && uint32_t(t.foi.as<int32_t>()[r * 16u + i]) == planted[i];
+            }
+        }
+        report(blk_ok && out_ok && ties_ok, "top16 V=%u D=%u(c%u) rows=%u flavor %d: block lists + top-16 0-bit == gemv + top16 stage1/2%s",
+               V, D, D / 512u, rows, flavor, flavor == 1 ? " (ties -> ascending ids)" : "");
+    };
+    for (uint32_t rows : rows_list) run(rows, 0);
+    for (uint32_t rows : {1u, rows_list.back()}) run(rows, 2);
+    // Planted identical rows (equal logits for every x) -> ties.
+    for (uint32_t id : planted) {
+        for (uint32_t k = 0; k < D; ++k) wp[size_t(id) * D + k] = 0x3F00u; // 0.5
+    }
+    if (quantize().ok()) {
+        for (uint32_t rows : {1u, rows_list.back()}) run(rows, 1);
+    }
+
+    if (bench) {
+        std::printf("\n  -- paired ABBA (A = qw4_head_q4_top16_stage1_c%u + stage2, B = qw4_head_q4_gemv_c%u + top16 stage1 + "
+                    "stage2), V=%u D=%u, cycle 0 dropped, ratio B / A --\n", D / 512u, D / 512u, V, D);
+        for (uint32_t rows : {7u, 4u, 1u}) {
+            auto a = [&](MetalCommandStream& s) { return t.fused(s, rows); };
+            auto b = [&](MetalCommandStream& s) { return t.base(s, rows); };
+            const AbbaResult r = abba(a, b, 10, 4);
+            char name[96];
+            std::snprintf(name, sizeof name, "q4 top16 rows=%u V=%u D=%u", rows, V, D);
+            print_abba(name, "fused", "gemv+top16", r);
+            report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "bench %s ran", name);
+        }
+    }
+}
+
+void test_p6i_top16() {
+    std::printf("\n== P6i: qw4_head_q4_top16_stage1_c{1,2,4} vs qw4_head_q4_gemv + qw4_logits_top16_stage1 (0-bit) ==\n");
+    p6i_top16_config(5, 512, {1, 4, 7}, false);          // V < 16: padding ids
+    p6i_top16_config(17, 512, {1, 7}, false);
+    p6i_top16_config(1025, 1024, {1, 2, 3, 4, 5, 6, 7}, false);
+    p6i_top16_config(4099, 512, {1, 2, 3, 4, 5, 6, 7}, false);
+    p6i_top16_config(20011, 2048, {1, 2, 3, 4, 5, 6, 7}, false);
+    p6i_top16_config(100003, 1024, {1, 4, 7}, false);
+    p6i_top16_config(248320, 2048, {1, 4, 7}, true);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 9.3 Q2-g64 draft head
+// ---------------------------------------------------------------------------------------------------------
+struct P6iQ2Host {
+    std::vector<uint8_t> q;
+    std::vector<uint16_t> s;
+};
+
+inline uint32_t p6i_q2_code(float w, float sf) { return (w < -sf) ? 0u : ((w < 0.0f) ? 1u : ((w < sf) ? 2u : 3u)); }
+
+P6iQ2Host p6i_q2_quant_bf16(const std::vector<uint16_t>& w, uint32_t V, uint32_t D) {
+    const size_t ng = size_t(V) * (D / 64u);
+    P6iQ2Host h;
+    h.q.assign(size_t(V) * D / 4u, 0);
+    h.s.assign(ng, 0);
+    for (size_t g = 0; g < ng; ++g) {
+        uint32_t amax = 0;
+        bool bad = false;
+        for (size_t e = 0; e < 64; ++e) {
+            const uint32_t a = w[g * 64 + e] & 0x7FFFu;
+            bad = bad || a >= 0x7F80u;
+            amax = std::max(amax, a);
+        }
+        const uint16_t sh = p6i_f2h(bf2f(uint16_t(amax)) / 1.5f);
+        const float sf = p6i_h2f(sh);
+        const bool ok = !bad && amax != 0 && std::isfinite(sf) && sf > 0.0f;
+        h.s[g] = ok ? sh : uint16_t(0);
+        for (size_t e = 0; e < 64; ++e) {
+            const uint32_t code = ok ? p6i_q2_code(bf2f(w[g * 64 + e]), sf) : 2u;
+            h.q[(g * 64 + e) / 4] = uint8_t(h.q[(g * 64 + e) / 4] | (code << (2u * (e % 4))));
+        }
+    }
+    return h;
+}
+
+P6iQ2Host p6i_q2_quant_dq(const std::vector<int8_t>& q8, const std::vector<uint16_t>& s, uint32_t V, uint32_t D,
+                          uint32_t G, bool bf16) {
+    const size_t groups = D / 64u, ng = size_t(V) * groups;
+    P6iQ2Host h;
+    h.q.assign(size_t(V) * D / 4u, 0);
+    h.s.assign(ng, 0);
+    for (size_t g = 0; g < ng; ++g) {
+        const size_t n = g / groups, gi = g % groups;
+        const uint16_t sraw = s[n * (D / G) + (gi * 64) / G];
+        const float scale = bf16 ? bf2f(sraw) : p6i_h2f(sraw);
+        uint32_t amax_q = 0;
+        for (size_t e = 0; e < 64; ++e) amax_q = std::max<uint32_t>(amax_q, uint32_t(std::abs(int(q8[g * 64 + e]))));
+        const float amax = float(amax_q) * std::fabs(scale);
+        const uint16_t sh = p6i_f2h(amax / 1.5f);
+        const float sf = p6i_h2f(sh);
+        const bool ok = std::isfinite(scale) && amax_q != 0 && std::isfinite(sf) && sf > 0.0f;
+        h.s[g] = ok ? sh : uint16_t(0);
+        for (size_t e = 0; e < 64; ++e) {
+            const uint32_t code = ok ? p6i_q2_code(float(int(q8[g * 64 + e])) * scale, sf) : 2u;
+            h.q[(g * 64 + e) / 4] = uint8_t(h.q[(g * 64 + e) / 4] | (code << (2u * (e % 4))));
+        }
+    }
+    return h;
+}
+
+Status p6i_gpu_q2_bf16(const Buf& w, const Buf& q2, const Buf& sc, uint32_t V, uint32_t D) {
+    MetalPipeline pl;
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_quantize_q2_bf16", &pl));
+    const uint64_t groups = uint64_t(V) * (D / 64u);
+    const P6iHeadQ2Params p{V, D, D / 64u, 0};
+    return run_frame([&](MetalCommandStream& s) {
+        p6i_dispatch<3>(s, pl, uint32_t((groups + 255u) / 256u), 1, 256, {w.view(), q2.view(), sc.view()}, p);
+        return Status::Ok();
+    });
+}
+
+Status p6i_gpu_q2_dq(const Buf& wq, const Buf& ws, const Buf& q2, const Buf& sc, uint32_t V, uint32_t D, uint32_t G,
+                     bool bf16) {
+    MetalPipeline pl;
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_quantize_q2_dq_i8", &pl));
+    const uint64_t groups = uint64_t(V) * (D / 64u);
+    const P6iHeadQ2DqParams p{V, D, D / 64u, G, bf16 ? 1u : 0u, 0u, 0u, 0u};
+    return run_frame([&](MetalCommandStream& s) {
+        p6i_dispatch<4>(s, pl, uint32_t((groups + 255u) / 256u), 1, 256, {wq.view(), ws.view(), q2.view(), sc.view()}, p);
+        return Status::Ok();
+    });
+}
+
+bool p6i_same_q2(const char* what, const P6iQ2Host& h, const Buf& q2, const Buf& sc) {
+    size_t qm = 0, sm = 0;
+    const uint8_t* qp = q2.as<uint8_t>();
+    const uint16_t* sp = sc.as<uint16_t>();
+    for (size_t i = 0; i < h.q.size(); ++i) qm += qp[i] != h.q[i];
+    for (size_t i = 0; i < h.s.size(); ++i) sm += sp[i] != h.s[i];
+    return report(qm == 0 && sm == 0, "%s: GPU == CPU quantizer (code bytes %zu / %zu differ, scales %zu / %zu differ)",
+                  what, qm, h.q.size(), sm, h.s.size());
+}
+
+// FP64 logits of the dequantized Q2 head; returns ||x|| * max_n ||w_n|| (error-scale bound).
+double p6i_q2_logits(const P6iQ2Host& h, const std::vector<uint16_t>& xbf, uint32_t V, uint32_t D, std::vector<double>& z) {
+    const size_t groups = D / 64u;
+    z.assign(V, 0.0);
+    double xn = 0;
+    std::vector<double> x(D);
+    for (uint32_t k = 0; k < D; ++k) { x[k] = bf2f(xbf[k]); xn += x[k] * x[k]; }
+    double wmax = 0;
+    for (uint32_t n = 0; n < V; ++n) {
+        double acc = 0, wn = 0;
+        for (size_t g = 0; g < groups; ++g) {
+            const double sf = p6i_h2f(h.s[size_t(n) * groups + g]);
+            double d = 0;
+            for (size_t e = 0; e < 64; ++e) {
+                const size_t i = (size_t(n) * groups + g) * 64 + e;
+                const double v = double((h.q[i / 4] >> (2u * (i % 4))) & 3u) - 1.5;
+                d += v * x[g * 64 + e];
+                wn += (v * sf) * (v * sf);
+            }
+            acc += sf * d;
+        }
+        z[n] = acc;
+        wmax = std::max(wmax, std::sqrt(wn));
+    }
+    return std::sqrt(xn) * wmax;
+}
+
+// GPU pick must be a (numerical) maximiser; with a decisive margin it must be exactly the lowest-id maximiser.
+bool p6i_check_argmax(const char* what, const std::vector<double>& z, int got_id, float got_val, double tol) {
+    double zmax = -INFINITY, z2 = -INFINITY;
+    int imax = -1;
+    for (size_t n = 0; n < z.size(); ++n) {
+        if (z[n] > zmax) { z2 = zmax; zmax = z[n]; imax = int(n); }
+        else if (z[n] > z2) { z2 = z[n]; }
+    }
+    const bool in_range = got_id >= 0 && size_t(got_id) < z.size();
+    const bool near = in_range && std::fabs(z[size_t(got_id)] - zmax) <= tol;
+    const bool decisive = zmax - z2 > 4.0 * tol;
+    const bool exact = !decisive || got_id == imax;
+    const bool val_ok = in_range && std::isfinite(got_val) && std::fabs(double(got_val) - z[size_t(got_id)]) <= tol;
+    return report(near && exact && val_ok, "%s: id %d (oracle %d, %s) val %.6f (oracle %.6f) tol %.2e", what, got_id, imax,
+                  decisive ? "decisive" : "near-tie", double(got_val), in_range ? z[size_t(got_id)] : NAN, tol);
+}
+
+Status p6i_q2_argmax_gpu(const Buf& x, const Buf& q2, const Buf& sc, uint32_t V, uint32_t D, int* id, float* val) {
+    MetalPipeline p1, p2;
+    const char* nm = D == 512 ? "qw4_head_q2_argmax_stage1_c1" : (D == 1024 ? "qw4_head_q2_argmax_stage1_c2" : "qw4_head_q2_argmax_stage1_c4");
+    TRY_ST(g_gpu->dev->get_pipeline(nm, &p1));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_argmax_stage2", &p2));
+    const uint32_t nb = (V + 63u) / 64u;
+    Buf bv = make_buf(size_t(nb) * 4u), bi = make_buf(size_t(nb) * 4u), oid = make_buf(4), oval = make_buf(4);
+    const P6iHeadQ2Params p{V, D, D / 64u, nb};
+    TRY_ST(run_frame([&](MetalCommandStream& s) {
+        p6i_dispatch<5>(s, p1, nb, 1, 256, {x.view(), q2.view(), sc.view(), bv.view(), bi.view()}, p);
+        bar(s);
+        p6i_dispatch<4>(s, p2, 1, 1, 1024, {bv.view(), bi.view(), oid.view(), oval.view()}, p);
+        return Status::Ok();
+    }));
+    *id = oid.as<int32_t>()[0];
+    *val = oval.as<float>()[0];
+    return Status::Ok();
+}
+
+// Quantizers (bf16 + dq_i8, both scale formats / DynamoQ groups) vs the CPU quantizer, incl. edge groups.
+void p6i_q2_quantizer_tests() {
+    // ---- BF16 ----
+    {
+        const uint32_t V = 3001, D = 512, groups = D / 64;
+        P6iRng rng(0x51F0A7ULL);
+        std::vector<uint16_t> w(size_t(V) * D);
+        for (auto& v : w) v = f2bf(0.03f * rng.normal());
+        auto set_group = [&](uint32_t n, uint32_t g, auto&& fn) {
+            for (uint32_t e = 0; e < 64; ++e) w[(size_t(n) * groups + g) * 64 + e] = fn(e);
+        };
+        set_group(0, 0, [](uint32_t) { return uint16_t(0); });                                   // all zero (amax == 0)
+        set_group(0, 1, [](uint32_t e) { return e == 7 ? uint16_t(0x7FC0u) : f2bf(0.02f); });      // NaN
+        set_group(0, 2, [](uint32_t e) { return e == 9 ? uint16_t(0x7F80u) : f2bf(-0.02f); });     // +Inf
+        set_group(0, 3, [](uint32_t e) { return e == 0 ? uint16_t(0xFF80u) : f2bf(0.5f); });       // -Inf
+        set_group(0, 4, [](uint32_t e) { return e == 1 ? f2bf(1e-30f) : uint16_t(0); });           // scale underflows to 0
+        set_group(0, 5, [](uint32_t e) { return e == 2 ? f2bf(1e5f) : f2bf(1.0f); });              // scale overflows half
+        set_group(0, 6, [](uint32_t e) { return e == 2 ? f2bf(3e38f) : f2bf(1.0f); });             // overflows half
+        // amax = 1.5 -> scale exactly 1.0: boundary values -1 / -0 / +0 / just below +1 / +1 / 1.5 / -1.5.
+        set_group(0, 7, [](uint32_t e) {
+            const uint16_t v[8] = {f2bf(1.5f), f2bf(-1.5f), f2bf(1.0f), f2bf(-1.0f), uint16_t(0x8000u), uint16_t(0),
+                                   uint16_t(0x3F7Fu), uint16_t(0xBF7Fu)};
+            return v[e % 8];
+        });
+        set_group(1, 0, [](uint32_t e) { return e % 2 ? f2bf(-0.01f) : f2bf(0.01f); });
+        Buf wb = make_buf_from(w), q2 = make_buf(size_t(V) * D / 4u), sc = make_buf(size_t(V) * groups * 2u);
+        fill_sentinel(q2); fill_sentinel(sc);
+        REQUIRE_OK(p6i_gpu_q2_bf16(wb, q2, sc, V, D));
+        const P6iQ2Host cpu = p6i_q2_quant_bf16(w, V, D);
+        p6i_same_q2("qw4_head_quantize_q2_bf16 V=3001 D=512 (zero / NaN / Inf / underflow / overflow / boundary groups)",
+                    cpu, q2, sc);
+        report(cpu.s[0] == 0 && cpu.s[1] == 0 && cpu.s[2] == 0 && cpu.s[3] == 0 && cpu.s[4] == 0 && cpu.s[5] == 0 &&
+                   cpu.s[6] == 0 && cpu.s[7] == 0x3C00u,
+               "Q2 edge groups: non-finite / zero / half-overflow groups -> scale 0; amax 1.5 -> scale 1.0 (CPU oracle sanity)");
+        const uint8_t* qp = q2.as<uint8_t>();
+        // group 7 of row 0: elements 0..7 = {1.5, -1.5, 1.0, -1.0, -0, +0, 0.996, -0.996} -> codes {3, 0, 3, 1, 2, 2, 2, 1}
+        const uint32_t exp_codes[8] = {3, 0, 3, 1, 2, 2, 2, 1};
+        bool ok = true;
+        for (uint32_t e = 0; e < 8; ++e) ok = ok && ((qp[(7u * 64u + e) / 4u] >> (2u * (e % 4u))) & 3u) == exp_codes[e];
+        report(ok, "Q2 code boundaries: -s -> 1, -0 / +0 -> 2, +s -> 3, |w| < s keeps the inner codes");
+    }
+    // ---- DQ INT8 ----
+    for (uint32_t G : {64u, 128u}) {
+        for (bool bf16 : {false, true}) {
+            const uint32_t V = 600, D = 512, KG = D / G;
+            P6iRng rng(0xD0A1ULL + G + (bf16 ? 7 : 0));
+            std::vector<int8_t> q8(size_t(V) * D);
+            std::vector<uint16_t> s(size_t(V) * KG);
+            for (auto& v : q8) v = int8_t(int(rng.next() % 256u) - 128);
+            for (auto& v : s) { const float f = (rng.sym() >= 0 ? 1.0f : -1.0f) * (0.001f + 0.02f * rng.uni()); v = bf16 ? f2bf(f) : p6i_f2h(f); }
+            for (uint32_t k = 0; k < 64; ++k) q8[k] = 0;                                  // zero group
+            s[size_t(1) * KG] = bf16 ? uint16_t(0x7FC0u) : uint16_t(0x7E00u);              // NaN scale row 1 group
+            s[size_t(2) * KG] = bf16 ? uint16_t(0x7F80u) : uint16_t(0x7C00u);              // +Inf scale
+            s[size_t(3) * KG] = 0;                                                         // zero scale
+            s[size_t(4) * KG] = bf16 ? uint16_t(0x0040u) : uint16_t(0x0200u);              // subnormal scale
+            s[size_t(5) * KG] = bf16 ? f2bf(30000.0f) : uint16_t(0x7BFFu);                 // scale * 128 overflows half
+            for (uint32_t k = 0; k < 64; ++k) q8[size_t(6) * D + k] = int8_t(k % 3 == 0 ? -128 : 127);
+            Buf wq = make_buf_from(q8), ws = make_buf_from(s), q2 = make_buf(size_t(V) * D / 4u),
+                sc = make_buf(size_t(V) * (D / 64u) * 2u);
+            fill_sentinel(q2); fill_sentinel(sc);
+            REQUIRE_OK(p6i_gpu_q2_dq(wq, ws, q2, sc, V, D, G, bf16));
+            const P6iQ2Host cpu = p6i_q2_quant_dq(q8, s, V, D, G, bf16);
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "qw4_head_quantize_q2_dq_i8 V=%u D=%u G=%u %s (NaN/Inf/zero/subnormal scales)", V, D, G,
+                          bf16 ? "bf16" : "fp16");
+            p6i_same_q2(nm, cpu, q2, sc);
+        }
+    }
+}
+
+// One argmax configuration: GPU-quantized Q2 head, c1 / c2 / c4 by D, vs FP64 oracle over the dequantized codes.
+void p6i_q2_argmax_config(uint32_t V, uint32_t D) {
+    const uint32_t groups = D / 64;
+    P6iRng rng(0xA11CE5ULL ^ (uint64_t(V) << 8) ^ D);
+    std::vector<uint16_t> w(size_t(V) * D);
+    for (auto& v : w) v = f2bf(0.05f * rng.normal());
+    auto plant = [&](uint32_t n, uint16_t v) { for (uint32_t k = 0; k < D; ++k) w[size_t(n) * D + k] = v; };
+    // Non-finite weight groups (the quantizer zeroes them): NaN in row 10, +Inf in row 11, -Inf in row V - 1.
+    w[size_t(10) * D + 70] = 0x7FC0u;
+    w[size_t(11) * D + 3] = 0x7F80u;
+    w[size_t(V - 1) * D + 5] = 0xFF80u;
+    plant(12, 0); // an all-zero row (amax == 0)
+    Buf wb = make_buf_from(w), q2 = make_buf(size_t(V) * D / 4u), sc = make_buf(size_t(V) * groups * 2u);
+    char what[160];
+    auto requant = [&]() -> P6iQ2Host {
+        wb = make_buf_from(w);
+        const Status st = p6i_gpu_q2_bf16(wb, q2, sc, V, D);
+        report(st.ok(), "p6i q2 V=%u D=%u: quantize ran", V, D);
+        const P6iQ2Host cpu = p6i_q2_quant_bf16(w, V, D);
+        std::snprintf(what, sizeof what, "Q2 quantize V=%u D=%u", V, D);
+        p6i_same_q2(what, cpu, q2, sc);
+        return cpu;
+    };
+    P6iQ2Host cpu = requant();
+    // Random activations (normal-ish BF16): several trials.
+    for (int trial = 0; trial < 6; ++trial) {
+        std::vector<uint16_t> x(D);
+        for (auto& v : x) v = f2bf(rng.normal());
+        Buf xb = make_buf_from(x);
+        std::vector<double> z;
+        const double mag = p6i_q2_logits(cpu, x, V, D, z);
+        int id = -1; float val = NAN;
+        if (!p6i_q2_argmax_gpu(xb, q2, sc, V, D, &id, &val).ok()) { report(false, "q2 argmax run"); return; }
+        std::snprintf(what, sizeof what, "q2_argmax_c%u V=%u D=%u trial %d (random x)", D / 512u, V, D, trial);
+        p6i_check_argmax(what, z, id, val, double(D) * 6e-8 * mag);
+    }
+    // Exact ties across 64-row blocks and threadgroups: identical planted rows, positive x.
+    const uint32_t tie_a[3] = {63u, 64u, V - 1u};
+    const uint32_t tie_b[3] = {200u < V ? 200u : 100u, 64u, V - 1u};
+    for (int variant = 0; variant < 2; ++variant) {
+        const uint32_t* ids = variant == 0 ? tie_a : tie_b;
+        for (uint32_t i = 0; i < 3; ++i) plant(ids[i], 0x3F00u); // 0.5
+        cpu = requant();
+        std::vector<uint16_t> x(D);
+        for (auto& v : x) v = f2bf(0.2f + 0.8f * rng.uni());
+        Buf xb = make_buf_from(x);
+        int id = -1; float val = NAN;
+        if (!p6i_q2_argmax_gpu(xb, q2, sc, V, D, &id, &val).ok()) { report(false, "q2 argmax run"); return; }
+        const int expect = int(*std::min_element(ids, ids + 3));
+        report(id == expect, "q2_argmax_c%u V=%u D=%u planted equal rows {%u, %u, %u} -> lowest id %d (got %d)", D / 512u, V, D,
+               ids[0], ids[1], ids[2], expect, id);
+        std::vector<double> z;
+        const double mag = p6i_q2_logits(cpu, x, V, D, z);
+        std::snprintf(what, sizeof what, "q2_argmax_c%u V=%u D=%u planted ties oracle", D / 512u, V, D);
+        p6i_check_argmax(what, z, id, val, double(D) * 6e-8 * mag);
+        for (uint32_t i = 0; i < 3; ++i) { for (uint32_t k = 0; k < D; ++k) w[size_t(ids[i]) * D + k] = f2bf(0.05f * rng.normal()); }
+    }
+    // NaN activations: Q2 follows exactly the Q4 draft head's (NaN loses, then lowest id) convention.
+    {
+        cpu = requant();
+        std::vector<uint16_t> x(D);
+        for (auto& v : x) v = f2bf(rng.normal());
+        x[D / 2] = 0x7FC0u;
+        Buf xb = make_buf_from(x);
+        int id2 = -1; float val2 = 0;
+        const bool ran = p6i_q2_argmax_gpu(xb, q2, sc, V, D, &id2, &val2).ok();
+        Buf q4 = make_buf(head_q4_bytes(V, D)), s4 = make_buf(head_q4_scale_bytes(V, D));
+        Buf bv = make_buf(size_t(head_q4_blocks(V)) * 4u), bi = make_buf(size_t(head_q4_blocks(V)) * 4u), oid = make_buf(4), oval = make_buf(4);
+        const Status st = run_frame([&](MetalCommandStream& s) {
+            HeadQ4QuantArgs qa{};
+            qa.w = wb.view(); qa.q4 = q4.view(); qa.scales = s4.view(); qa.vocab = V; qa.d = D;
+            TRY_ST(K().head_quantize_q4_g64(s, qa));
+            bar(s);
+            HeadQ4ArgmaxArgs aa{};
+            aa.x = xb.view(); aa.q4 = q4.view(); aa.scales = s4.view(); aa.blk_val = bv.view(); aa.blk_id = bi.view();
+            aa.out_id = oid.view(); aa.out_val = oval.view(); aa.vocab = V; aa.d = D;
+            return K().head_q4_argmax(s, aa);
+        });
+        report(ran && st.ok() && id2 == oid.as<int32_t>()[0] && std::isnan(val2) && std::isnan(oval.as<float>()[0]),
+               "q2_argmax_c%u V=%u D=%u NaN activation: id %d / NaN val == Q4 draft head (id %d)", D / 512u, V, D, id2,
+               oid.as<int32_t>()[0]);
+    }
+}
+
+// Fraction of trials where the Q2 head's argmax equals the argmax of the EXACT (unquantized) head, on peaky logits.
+double p6i_q2_agreement(bool dq, uint32_t V, uint32_t D, int trials, const char* label) {
+    P6iRng rng(dq ? 0xD00D5ULL : 0xBF16ULL);
+    std::vector<float> wex(size_t(V) * D);
+    Buf q2 = make_buf(size_t(V) * D / 4u), sc = make_buf(size_t(V) * (D / 64u) * 2u);
+    if (!dq) {
+        std::vector<uint16_t> w(size_t(V) * D);
+        for (size_t i = 0; i < w.size(); ++i) { w[i] = f2bf(0.05f * rng.normal()); wex[i] = bf2f(w[i]); }
+        Buf wb = make_buf_from(w);
+        if (!p6i_gpu_q2_bf16(wb, q2, sc, V, D).ok()) return -1.0;
+    } else {
+        const uint32_t G = 128;
+        std::vector<int8_t> q8(size_t(V) * D);
+        std::vector<uint16_t> s(size_t(V) * (D / G));
+        for (auto& v : q8) v = int8_t(int(rng.next() % 255u) - 127);
+        for (auto& v : s) v = p6i_f2h(0.002f + 0.004f * rng.uni());
+        for (size_t i = 0; i < q8.size(); ++i) wex[i] = float(q8[i]) * p6i_h2f(s[(i / D) * (D / G) + (i % D) / G]);
+        Buf wq = make_buf_from(q8), ws = make_buf_from(s);
+        if (!p6i_gpu_q2_dq(wq, ws, q2, sc, V, D, G, false).ok()) return -1.0;
+    }
+    double ss = 0;
+    for (float v : wex) ss += double(v) * v;
+    const double sigma = std::sqrt(ss / double(wex.size()));
+    int agree = 0;
+    for (int t = 0; t < trials; ++t) {
+        const uint32_t tgt = uint32_t(rng.next() % V);
+        std::vector<uint16_t> x(D);
+        std::vector<double> xd(D);
+        for (uint32_t k = 0; k < D; ++k) {
+            x[k] = f2bf(rng.normal() + 0.3f * wex[size_t(tgt) * D + k] / float(sigma));
+            xd[k] = bf2f(x[k]);
+        }
+        int exact = 0;
+        double best = -INFINITY;
+        for (uint32_t n = 0; n < V; ++n) {
+            double a = 0;
+            for (uint32_t k = 0; k < D; ++k) a += double(wex[size_t(n) * D + k]) * xd[k];
+            if (a > best) { best = a; exact = int(n); }
+        }
+        Buf xb = make_buf_from(x);
+        int id = -1; float val = 0;
+        if (!p6i_q2_argmax_gpu(xb, q2, sc, V, D, &id, &val).ok()) return -1.0;
+        agree += id == exact;
+    }
+    const double rate = double(agree) / double(trials);
+    info("Q2-g64 %s top-1 agreement vs exact %s head (peaky logits, V=%u D=%u): %d / %d = %.1f%%", label, dq ? "DQ-INT8" : "BF16", V,
+         D, agree, trials, 100.0 * rate);
+    return rate;
+}
+
+void test_p6i_q2() {
+    std::printf("\n== P6i: Q2-g64 MTP draft head (quantizers, argmax c1/c2/c4, agreement, ABBA vs Q4-g64) ==\n");
+    p6i_q2_quantizer_tests();
+    p6i_q2_argmax_config(4099, 512);
+    p6i_q2_argmax_config(3333, 1024);
+    p6i_q2_argmax_config(20011, 2048);
+    p6i_q2_argmax_config(100003, 1024); // n_blocks = 1563 > 1024: stage 2 strided loop
+    // All-zero row beating all-negative rows: val exactly +0.
+    {
+        const uint32_t V = 70, D = 512;
+        P6iRng rng(0x2E10ULL);
+        std::vector<uint16_t> w(size_t(V) * D), x(D);
+        for (auto& v : w) v = f2bf(-(0.01f + 0.05f * rng.uni()));
+        for (uint32_t k = 0; k < D; ++k) { w[size_t(33) * D + k] = 0; x[k] = f2bf(0.1f + rng.uni()); }
+        Buf wb = make_buf_from(w), xb = make_buf_from(x), q2 = make_buf(size_t(V) * D / 4u), sc = make_buf(size_t(V) * (D / 64u) * 2u);
+        int id = -1; float val = NAN;
+        const bool ran = p6i_gpu_q2_bf16(wb, q2, sc, V, D).ok() && p6i_q2_argmax_gpu(xb, q2, sc, V, D, &id, &val).ok();
+        report(ran && id == 33 && as_u32(val) == 0u, "q2_argmax zero row (amax == 0 -> scale 0) wins over negative rows: id %d val bits 0x%08X", id, as_u32(val));
+    }
+    // Top-1 agreement on peaky vectors vs the exact weights.
+    const double r_bf = p6i_q2_agreement(false, 20011, 512, 64, "bf16-quantized");
+    report(r_bf >= 0.60, "Q2 (BF16 source) top-1 agreement %.1f%% >= 60%%", 100.0 * r_bf);
+    const double r_dq = p6i_q2_agreement(true, 20011, 512, 64, "dq_i8-quantized");
+    report(r_dq >= 0.60, "Q2 (DQ-INT8 source) top-1 agreement %.1f%% >= 60%%", 100.0 * r_dq);
+
+    // Paired ABBA: Q2-g64 c4 + stage2 (A) vs Q4-g64 c4 + stage2 (B) at the real lm_head geometry.
+    {
+        const uint32_t V = 248320, D = 2048, nb = (V + 63u) / 64u;
+        MetalPipeline p2s, p4s, ps2;
+        if (!p6i_pipeline("qw4_head_q2_argmax_stage1_c4", &p2s) || !p6i_pipeline("qw4_head_q4_argmax_stage1_c4", &p4s) ||
+            !p6i_pipeline("qw4_head_q4_argmax_stage2", &ps2)) return;
+        P6iRng rng(0xABBA5EEDULL);
+        Buf q2 = make_buf(size_t(V) * D / 4u), s2 = make_buf(size_t(V) * (D / 64u) * 2u);
+        Buf q4 = make_buf(head_q4_bytes(V, D)), s4 = make_buf(head_q4_scale_bytes(V, D));
+        for (size_t i = 0; i < size_t(V) * D / 4u; ++i) q2.as<uint8_t>()[i] = uint8_t(rng.next());
+        for (size_t i = 0; i < size_t(V) * D / 2u; ++i) q4.as<uint8_t>()[i] = uint8_t(rng.next());
+        for (size_t i = 0; i < size_t(V) * (D / 64u); ++i) { s2.as<uint16_t>()[i] = p6i_f2h(0.002f + 0.03f * rng.uni()); s4.as<uint16_t>()[i] = p6i_f2h(0.002f + 0.03f * rng.uni()); }
+        Buf x = make_buf_from(rand_bf16(D, -1.0f, 1.0f));
+        Buf bv = make_buf(size_t(nb) * 4u), bi = make_buf(size_t(nb) * 4u), oid = make_buf(4), oval = make_buf(4);
+        const P6iHeadQ2Params p{V, D, D / 64u, nb};
+        auto a = [&](MetalCommandStream& s) {
+            p6i_dispatch<5>(s, p2s, nb, 1, 256, {x.view(), q2.view(), s2.view(), bv.view(), bi.view()}, p);
+            bar(s);
+            p6i_dispatch<4>(s, ps2, 1, 1, 1024, {bv.view(), bi.view(), oid.view(), oval.view()}, p);
+            return Status::Ok();
+        };
+        auto b = [&](MetalCommandStream& s) {
+            p6i_dispatch<5>(s, p4s, nb, 1, 256, {x.view(), q4.view(), s4.view(), bv.view(), bi.view()}, p);
+            bar(s);
+            p6i_dispatch<4>(s, ps2, 1, 1, 1024, {bv.view(), bi.view(), oid.view(), oval.view()}, p);
+            return Status::Ok();
+        };
+        std::printf("\n  -- paired ABBA (A = qw4_head_q2_argmax_stage1_c4 + stage2, B = qw4_head_q4_argmax_stage1_c4 + stage2), "
+                    "V=%u D=%u, cycle 0 dropped, ratio B / A --\n", V, D);
+        const AbbaResult r = abba(a, b, 12, 8);
+        print_abba("q2 vs q4 draft head argmax V=248320 D=2048", "q2", "q4", r);
+        report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "bench q2 vs q4 argmax ran");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2692,6 +3454,8 @@ int main(int argc, char** argv) {
             {"ulong", test_attention_ulong, false}, {"bench", test_bench, false},
             {"m5bench", test_m5_bench, true},      {"dqmoe", test_dq_moe_gather, false},
             {"dqbench", test_dq_moe_bench, true},
+            {"p6i_argmax16", test_p6i_argmax16, false}, {"p6i_top16", test_p6i_top16, false},
+            {"p6i_q2", test_p6i_q2, false},
         };
         int ran = 0;
         for (const T& t : tests) {
