@@ -14,6 +14,8 @@
 //   qw4_df_qk_rope     : per-head RMSNorm (q_norm / k_norm) + NeoX RoPE; K/V written to the ring row pos % cap
 //   qw4_df_attn        : causal GQA attention over ring keys [ctx_lo, pos0 + t] (online softmax, 4 key lanes)
 //   qw4_df_swiglu      : m = rA(rA(silu(g)) * u)
+//   qw4_df_attn_split / _merge / _merge_rot2048 : Phase J Split-KV GQA attention (+ fused o_proj rotation); the
+//                        split path's summation tree depends on (T, span), so row t is not T-invariant there.
 
 #include <metal_stdlib>
 
@@ -344,6 +346,219 @@ kernel void qw4_df_attn(
         }
     }
     out[ulong(t) * q_dim + hq * p.hd + tid] = qw4_df_ra(ll > 0.0f ? oo / ll : 0.0f);
+}
+
+// =========================================================================================================
+// Phase J (DYNAMO_NO_P6J_DF_SPLITKV=0) GQA Split-KV attention. Same math as qw4_df_attn (causal, online softmax,
+// exact `precise::exp`), different summation tree: the span is cut into `n_splits` chunks of `chunk` keys, one
+// threadgroup per (kv head, row t, split) with ONE simdgroup per query head of the GQA group (G = nq / nkv <= 8),
+// so each K / V row is loaded from the ring once per (hk, kp) and shared by all G query heads through threadgroup
+// memory. Partials (m, l, o) are merged in ascending split order by qw4_df_attn_merge[_rot2048] (deterministic: no
+// atomics, fixed simd reduction trees => 0-bit run-to-run repeatable). The split plan (n_splits, chunk) depends on
+// T and the span, so row t is NOT bit-identical across different T on this path (the drafter never needs that).
+// =========================================================================================================
+struct Qw4DfSplitParams {
+    uint  T, pos0, nq, nkv, hd, ring_cap, ctx_lo, n_splits;
+    uint  chunk, bf16, out_stride, nblk, grid_blk, out_f32, pad1, pad2;
+    float scale;
+    uint  pad3, pad4, pad5;
+};
+
+constant constexpr uint kQw4SplitKT = 32u;  // keys per tile (lane = key during scoring)
+
+// 8 BF16 (one uint4 of ring / threadgroup memory) -> 2 x float4, exact.
+static inline void qw4_df_unpack8(uint4 w, thread float4& lo, thread float4& hi) {
+    lo = float4(as_type<float>(w.x << 16), as_type<float>(w.x & 0xFFFF0000u),
+                as_type<float>(w.y << 16), as_type<float>(w.y & 0xFFFF0000u));
+    hi = float4(as_type<float>(w.z << 16), as_type<float>(w.z & 0xFFFF0000u),
+                as_type<float>(w.w << 16), as_type<float>(w.w & 0xFFFF0000u));
+}
+
+// Grid (nkv, T, n_splits) x (G * 32) threads. Split `z` covers absolute key positions
+// [ctx_lo + z * chunk, min(pos0 + t, ctx_lo + (z + 1) * chunk - 1)] (empty => m = -inf, l = 0, o = 0).
+// Partial layout: idx = (t * nq + hq) * n_splits + z; part_m / part_l [idx], part_o [idx * 128 + d] (FP32).
+kernel void qw4_df_attn_split(
+    device const ushort*         q      [[buffer(0)]],
+    device const ushort*         ring_k [[buffer(1)]],
+    device const ushort*         ring_v [[buffer(2)]],
+    device float*                part_m [[buffer(3)]],
+    device float*                part_l [[buffer(4)]],
+    device float*                part_o [[buffer(5)]],
+    constant Qw4DfSplitParams&   p      [[buffer(6)]],
+    uint3                        tg     [[threadgroup_position_in_grid]],
+    uint                         tid    [[thread_index_in_threadgroup]],
+    uint                         sg     [[simdgroup_index_in_threadgroup]],
+    uint                         lane   [[thread_index_in_simdgroup]])
+{
+    threadgroup uint4  tg_k[kQw4SplitKT * 17u];  // BF16 K tile, row stride 17 uint4 (136 ushort: conflict padding)
+    threadgroup uint4  tg_v[kQw4SplitKT * 16u];  // BF16 V tile, row stride 16 uint4
+    threadgroup float4 tg_q[8u * 32u];           // FP32 q of the (<= 8) query heads of this kv head
+    const uint hk = tg.x;
+    const uint t  = tg.y;
+    const uint z  = tg.z;
+    if (hk >= p.nkv || t >= p.T || z >= p.n_splits) {
+        return;  // uniform per threadgroup
+    }
+    const uint G      = p.nq / p.nkv;
+    const uint nthr   = G * 32u;  // threads per threadgroup (host dispatches exactly G simdgroups)
+    const uint hq     = hk * G + sg;
+    const uint q_dim  = p.nq * p.hd;
+    const uint kv_dim = p.nkv * p.hd;
+    const uint q_pos  = p.pos0 + t;
+    const uint lo     = p.ctx_lo + z * p.chunk;
+    const uint hi     = min(q_pos, lo + p.chunk - 1u);
+    const uint pidx   = (t * p.nq + hq) * p.n_splits + z;
+    const uint d0     = lane * 4u;
+
+    float  m = -INFINITY;
+    float  l = 0.0f;
+    float4 o = float4(0.0f);
+    if (lo <= hi) {  // uniform per threadgroup
+        for (uint i = tid; i < G * 32u; i += nthr) {
+            const ulong qo = ulong(t) * q_dim + ulong(hk * G) * p.hd + ulong(i) * 4u;
+            tg_q[i] = qw4_df_bf4(*reinterpret_cast<device const ushort4*>(q + qo));
+        }
+        for (uint tile = lo; tile <= hi; tile += kQw4SplitKT) {
+            const uint nvalid = min(kQw4SplitKT, hi - tile + 1u);
+            for (uint i = tid; i < nvalid * 16u; i += nthr) {
+                const uint  r   = i >> 4u;
+                const uint  c   = i & 15u;
+                const ulong off = ulong((tile + r) % p.ring_cap) * kv_dim + ulong(hk) * p.hd + c * 8u;
+                tg_k[r * 17u + c] = *reinterpret_cast<device const uint4*>(ring_k + off);
+                tg_v[r * 16u + c] = *reinterpret_cast<device const uint4*>(ring_v + off);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Scores: lane = key. Fixed 4-accumulator FMA chain, fixed combine order.
+            float s = -INFINITY;
+            if (lane < nvalid) {
+                float4 acc = float4(0.0f);
+                for (uint c = 0u; c < 16u; ++c) {
+                    float4 k0, k1;
+                    qw4_df_unpack8(tg_k[lane * 17u + c], k0, k1);
+                    acc = fma(tg_q[sg * 32u + 2u * c], k0, acc);
+                    acc = fma(tg_q[sg * 32u + 2u * c + 1u], k1, acc);
+                }
+                s = ((acc.x + acc.y) + (acc.z + acc.w)) * p.scale;
+            }
+            const float mn = max(m, simd_max(s));
+            const float a  = (m == -INFINITY) ? 0.0f : precise::exp(m - mn);
+            const float pr = (lane < nvalid) ? precise::exp(s - mn) : 0.0f;
+            l = l * a + simd_sum(pr);
+            o = o * a;
+            threadgroup const ushort* vt = reinterpret_cast<threadgroup const ushort*>(tg_v);
+            for (uint k = 0u; k < nvalid; ++k) {
+                const float  pk = simd_broadcast(pr, ushort(k));
+                const float4 v4 = qw4_df_bf4(*reinterpret_cast<threadgroup const ushort4*>(vt + k * 128u + d0));
+                o = fma(float4(pk), v4, o);
+            }
+            m = mn;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (lane == 0u) {
+        part_m[pidx] = m;
+        part_l[pidx] = l;
+    }
+    *reinterpret_cast<device float4*>(part_o + ulong(pidx) * 128u + d0) = o;
+}
+
+// Ascending-order merge of the n_splits partials of (t, hq) for the 4 dims d0 .. d0 + 3 of one lane. Shared by the
+// plain and the rot2048 merge so both produce the same BF16 bits. Returns the BF16-rounded output as 4 floats.
+static inline float4 qw4_df_merge4(device const float* part_m, device const float* part_l, device const float* part_o,
+                                   uint pbase, uint n_splits, uint d0) {
+    float mm = -INFINITY;
+    for (uint z = 0u; z < n_splits; ++z) {
+        mm = max(mm, part_m[pbase + z]);
+    }
+    float  ll = 0.0f;
+    float4 oo = float4(0.0f);
+    for (uint z = 0u; z < n_splits; ++z) {
+        const float mz = part_m[pbase + z];
+        if (mz != -INFINITY) {
+            const float wgt = precise::exp(mz - mm);
+            ll = ll + part_l[pbase + z] * wgt;
+            oo = oo + *reinterpret_cast<device const float4*>(part_o + ulong(pbase + z) * 128u + d0) * wgt;
+        }
+    }
+    return (ll > 0.0f) ? oo / ll : float4(0.0f);
+}
+
+// Plain merge: grid (nq, T) x 32 threads (lane holds 4 dims). out[t, hq * 128 + d] = rA(merged) as BF16 bits, or the
+// unrounded FP32 value when p.out_f32 (G0 oracle comparison).
+kernel void qw4_df_attn_merge(
+    device const float*          part_m [[buffer(0)]],
+    device const float*          part_l [[buffer(1)]],
+    device const float*          part_o [[buffer(2)]],
+    device void*                 out    [[buffer(3)]],
+    constant Qw4DfSplitParams&   p      [[buffer(4)]],
+    uint2                        tg     [[threadgroup_position_in_grid]],
+    uint                         lane   [[thread_index_in_simdgroup]])
+{
+    const uint hq = tg.x;
+    const uint t  = tg.y;
+    if (hq >= p.nq || t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    const uint   d0 = lane * 4u;
+    const float4 r  = qw4_df_merge4(part_m, part_l, part_o, (t * p.nq + hq) * p.n_splits, p.n_splits, d0);
+    const ulong  oo = ulong(t) * (p.nq * p.hd) + ulong(hq) * p.hd + d0;
+    if (p.out_f32 != 0u) {
+        *reinterpret_cast<device float4*>(static_cast<device float*>(out) + oo) = r;
+    } else {
+        *reinterpret_cast<device ushort4*>(static_cast<device ushort*>(out) + oo) =
+            ushort4(qw4_df_ra(r.x), qw4_df_ra(r.y), qw4_df_ra(r.z), qw4_df_ra(r.w));
+    }
+}
+
+// Defined in the Phase H section below (shared rotated-block store).
+static inline float qw4_df_store_blk(thread const float* v, device float* out_f, device ushort* out_b, ulong off,
+                                     uint bf16, uint lane);
+
+// Merge + o_proj input rotation: x' = H_2048(sigma (.) rA(merged)) per 2048-block (16 heads), exactly the math of
+// qw4_df_rot2048_2d applied to the plain merge's BF16 output (lane layout 128 * ih + 4 * lane + j == head ih, dims
+// 4 * lane + j of the block). Grid (grid_blk, T) x 32 threads; p.bf16 / out_stride / nblk / grid_blk as in
+// Qw4DfFuseParams. `xrot` / `rs` are the slot-0 views (FP32 rotated row at row * out_stride, or BF16 bits + row sum).
+kernel void qw4_df_attn_merge_rot2048(
+    device const float*          part_m [[buffer(0)]],
+    device const float*          part_l [[buffer(1)]],
+    device const float*          part_o [[buffer(2)]],
+    device const uint*           s0     [[buffer(3)]],
+    device float*                xrot   [[buffer(4)]],
+    device float*                rs     [[buffer(5)]],
+    constant Qw4DfSplitParams&   p      [[buffer(6)]],
+    uint2                        tg     [[threadgroup_position_in_grid]],
+    uint                         lane   [[thread_index_in_simdgroup]])
+{
+    const uint t = tg.y;
+    if (t >= p.T) {
+        return;  // uniform per threadgroup
+    }
+    device float* orow = (p.bf16 != 0u)
+        ? reinterpret_cast<device float*>(reinterpret_cast<device ushort*>(xrot) + ulong(t) * ulong(p.out_stride))
+        : xrot + ulong(t) * ulong(p.out_stride);
+    float rsum = 0.0f;
+    for (uint blk = tg.x; blk < p.nblk; blk += p.grid_blk) {
+        const uint base = blk * 2048u;
+        float v[64];
+        _Pragma("clang loop unroll(full)")
+        for (uint ih = 0u; ih < 16u; ++ih) {
+            const uint   nib = dyn_wht2048_sign_nib(s0, base, ih, lane);
+            const uint   hq  = blk * 16u + ih;
+            const float4 r   = qw4_df_merge4(part_m, part_l, part_o, (t * p.nq + hq) * p.n_splits, p.n_splits, lane * 4u);
+            v[4u * ih + 0u] = dyn_sign_apply(qw4_df_bf(qw4_df_ra(r.x)), (nib >> 0u) & 1u);
+            v[4u * ih + 1u] = dyn_sign_apply(qw4_df_bf(qw4_df_ra(r.y)), (nib >> 1u) & 1u);
+            v[4u * ih + 2u] = dyn_sign_apply(qw4_df_bf(qw4_df_ra(r.z)), (nib >> 2u) & 1u);
+            v[4u * ih + 3u] = dyn_sign_apply(qw4_df_bf(qw4_df_ra(r.w)), (nib >> 3u) & 1u);
+        }
+        dyn_wht2048_kron<true>(v, lane);
+        const float part = qw4_df_store_blk(v, orow, reinterpret_cast<device ushort*>(orow), base, p.bf16, lane);
+        if (p.bf16 != 0u) {
+            rsum += simd_sum(part);
+        }
+    }
+    if (p.bf16 != 0u && lane == 0u) {
+        rs[t] = rsum;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------

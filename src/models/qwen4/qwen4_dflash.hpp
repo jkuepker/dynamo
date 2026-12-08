@@ -266,6 +266,23 @@ public:
     void set_p6h_nax16(bool on) noexcept { p6h_nax16_ = on && p6h_opt_on_ && p6h_nax16_ok_; }
     bool p6h_nax16() const noexcept { return p6h_nax16_; }
     void set_p6h_gemv_ro1(bool on) noexcept;
+    // Phase J Split-KV attention (default on; rollback DYNAMO_NO_P6J_DF_SPLITKV=1 read once at load, sticky). Engages
+    // per block when span = anchor_pos + T - ctx_lo >= kP6jSplitMinSpan and the shape gate holds (head_dim == 128,
+    // heads / kv_heads <= 8): GQA-shared K/V tiles, n_splits in [2, 16], ascending deterministic merge; on the
+    // fused (FITQ) path the merge also applies the o_proj rotation. Below the threshold the exact pre-Phase-J
+    // qw4_df_attn path runs (0-bit equal to the rollback). set_p6j_splitkv() is the in-process A/B hook; it can never
+    // override the env rollback or enable an ungated shape.
+    static constexpr uint32_t kP6jSplitMinSpan = 256;
+    static constexpr uint32_t kP6jMaxSplits    = 16;
+    void set_p6j_splitkv(bool on) noexcept { p6j_on_ = on && p6j_gate_ && !p6j_env_off_; }
+    bool p6j_splitkv() const noexcept { return p6j_on_; }
+    // Split plan for a span of `span` keys and T rows: returns n_splits (0 = use qw4_df_attn) and the chunk.
+    uint32_t p6j_plan(uint32_t span, uint32_t T, uint32_t* chunk) const noexcept {
+        return p6j_on_ ? p6j_plan_for(span, T, cfg_.kv_heads, chunk) : 0u;
+    }
+    // Device-free planner (tests / benches): ~4 CTAs per core on 40 cores, chunks >= 64 keys (multiple of 32),
+    // n_splits in [2, 16], ns * chunk >= span > (ns - 1) * chunk; 0 when span < kP6jSplitMinSpan or T > 16.
+    static uint32_t p6j_plan_for(uint32_t span, uint32_t T, uint32_t nkv, uint32_t* chunk) noexcept;
     bool p6h_wide_ingest_ = true;  // concurrent 10-way k/v for ingest(n > 8) (bit-identical); test knob
     BufferView hfinal() const noexcept { return hfinal_.view(); }    // BF16 [block_size, hidden]
     BufferView selproj() const noexcept { return selproj_.view(); }  // FP32 [block_size, rank]
@@ -322,6 +339,7 @@ private:
     struct Pipes {
         MetalPipeline linear, rmsnorm, conv, rope, attn, swiglu, tap_store;
         MetalPipeline rn_rot, conv1_rn_rot, conv0_rot, swiglu_rot, rot2d;  // Phase H fused ops (FITQ only)
+        MetalPipeline attn_split, attn_merge, attn_merge_rot;              // Phase J Split-KV attention
     };
     struct Slot {
         MetalBuffer ring;
@@ -389,6 +407,13 @@ private:
         uint32_t rot_in = 0, k = 0, rows = 0;
     } fq_rot_;
     void rot_reset() noexcept { fq_rot_.valid = false; }
+    bool p6j_gate_    = false;  // shape gate for Split-KV (head_dim == 128, G <= 8, scratch allocated)
+    bool p6j_env_off_ = false;  // DYNAMO_NO_P6J_DF_SPLITKV was set at load
+    bool p6j_on_      = false;  // gate && !env (resolved once at load; no hot-path getenv)
+    // Split-KV attention for one layer into att_ (plain merge, `rot_sign` invalid) or straight into the rotated
+    // o_proj input slot 0 (merge_rot2048, fused path). Returns false (nothing encoded) when the plan says "no split".
+    bool encode_attn_split(MetalCommandStream& s, const BufferView& rk, const BufferView& rv, uint32_t anchor_pos,
+                           uint32_t T, uint32_t ctx_lo, const BufferView* rot_sign);
 
     // weights
     Lin                fc_, selproj_w_;
@@ -413,6 +438,7 @@ private:
     MetalBuffer inv_freq_, x0_, x_, n_, dyn_, c_, q_, kb_, vb_, qr_, att_, o_, g_, u_, m_, hfinal_, selproj_;
     MetalBuffer ih_, ihn_, ik_, iv_;  // ingest: [kDfMaxIngestRows, hidden] x2, [layers, rows, kv_dim] x2
     MetalBuffer fitq_ws_;
+    MetalBuffer df_split_m_, df_split_l_, df_split_o_;  // Phase J: Split-KV partials [T][nq][<= 16 splits] (+ x 128)
     MetalBuffer rsm_;  // Phase H: row sums of the BF16 rotated slots (10 x 16 FP32)
     MetalBuffer xrm_;  // Phase H: 10 rotated FP32 activation slots [8 rows, fitq_kmax_] (concurrent projections)
     std::vector<MetalBuffer> scratch_list_;

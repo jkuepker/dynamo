@@ -41,6 +41,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1323,6 +1324,64 @@ double cosine(const std::vector<float>& a, const std::vector<float>& b) {
     return ab / std::max(std::sqrt(aa * bb), 1e-30);
 }
 
+// Phase J: within-process paired ABBA of Qwen4DFlash2::encode_block(T = 8) at several context lengths, Split-KV ON vs
+// OFF (the rollback DYNAMO_NO_P6J_DF_SPLITKV=1 path). Config order alternates every round (A B / B A); round 0 is
+// dropped (AGENTS.md §6). The sliding window caps the attended span at 2048 + T, so every kv_len >= 4096 attends the
+// same number of keys (only the ring-wrap phase differs).
+void p6j_abba_drafter(Gpu& g, Qwen4DFlash2& d, const char* tag) {
+    constexpr uint32_t kRows = 128, kReps = 8, kRounds = 9, kK = 7;
+    const uint32_t F = d.config().fc_in();
+    uint64_t rng = 0x6A5A11ull;
+    const std::vector<uint16_t> taps = fx::df_rand(&rng, size_t(kRows) * F, 1.7f);
+    const std::vector<uint16_t> x0 = fx::df_rand(&rng, size_t(kK + 1) * d.config().hidden, 0.05f);
+    MetalBuffer tb;
+    CHECK_OK(g.dev->alloc_shared(taps.size() * 2u, 16384, &tb));
+    if (!tb.valid()) return;
+    std::memcpy(tb.host_ptr, taps.data(), taps.size() * 2u);
+    const bool saved = d.p6j_splitkv();
+    for (uint32_t kv : {128u, 1024u, 4096u, 16384u, 32768u}) {
+        const uint32_t lo = kv > kDfSlidingWindow ? kv - kDfSlidingWindow : 0u;
+        d.reset_slot(0, lo);
+        for (uint32_t pos = lo; pos < kv; pos += kRows) {
+            const uint32_t rows = std::min(kRows, kv - pos);
+            CHECK_OK(g.run([&](MetalCommandStream& s) {
+                return d.encode_ingest(s, 0, tb.view(0, uint64_t(rows) * F * 2u), 0, rows, pos);
+            }));
+        }
+        std::memcpy(d.x0_scratch().host_ptr, x0.data(), x0.size() * 2u);
+        std::vector<double> gpu[2], wall[2];  // [0] = split OFF (rollback), [1] = split ON
+        for (uint32_t round = 0; round < kRounds; ++round) {
+            for (uint32_t q = 0; q < 2; ++q) {
+                const uint32_t ci = (round & 1u) ? 1u - q : q;  // ABBA
+                d.set_p6j_splitkv(ci == 1u);
+                const auto t0 = std::chrono::steady_clock::now();
+                CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                    for (uint32_t i = 0; i < kReps; ++i) {
+                        const Status st = d.encode_block(s, 0, kv, kK);
+                        if (!st.ok()) return st;
+                    }
+                    return Status::Ok();
+                }));
+                if (round == 0) continue;
+                wall[ci].push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                   kReps);
+                gpu[ci].push_back(g.s->last_gpu_duration_us() / kReps);
+            }
+        }
+        auto med = [](std::vector<double>& v) {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        const double g0 = med(gpu[0]), g1 = med(gpu[1]), w0 = med(wall[0]), w1 = med(wall[1]);
+        const uint32_t span = kv - std::max(lo, kv > 2047u ? kv - 2047u : 0u) + kK + 1u;
+        std::printf("[bench p6j] %s encode_block T=8 kv_len=%-5u (span %4u): off GPU/wall %8.1f/%8.1f us, on %8.1f/%8.1f us "
+                    "=> GPU %.3fx, wall %.3fx\n",
+                    tag, kv, span, g0, w0, g1, w1, g1 > 0 ? g0 / g1 : 0.0, w1 > 0 ? w0 / w1 : 0.0);
+    }
+    d.set_p6j_splitkv(saved);
+}
+
 void section_df2_gpu_tiny(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -1630,6 +1689,62 @@ void section_df2_gpu_fitq_asset(int argc, char** argv) {
                     det ? "yes" : "NO", c_ring, c_h);
         CHECK(det && c_ring > 0.9999 && c_h > 0.999);
     }
+    d.set_p6h_wide_bm16(true);
+    d.set_p6h_opt(true);
+
+    // ---- Phase J: Split-KV on the real FITQ drafter at a >= 256-key span ----
+    if (d.p6j_splitkv()) {
+        constexpr uint32_t NJ = 320;  // anchor 320, T <= 8 => span 321..328 >= 256: Split-KV engaged
+        const std::vector<uint16_t> tapsj = fx::df_rand(&rng, size_t(NJ) * F, 1.7f);
+        MetalBuffer tbj;
+        CHECK_OK(g.dev->alloc_shared(tapsj.size() * 2u, 16384, &tbj));
+        if (tbj.valid()) {
+            std::memcpy(tbj.host_ptr, tapsj.data(), tapsj.size() * 2u);
+            auto run_j = [&](bool p6h_on, bool j_on, uint32_t kk, Cap* cap) {
+                d.set_p6h_wide_bm16(false);  // strict arm: BM=64 wide ingest => bit-exact fused vs unfused
+                d.set_p6h_opt(p6h_on);
+                d.set_p6j_splitkv(j_on);
+                CHECK(d.p6h_opt() == p6h_on && d.p6j_splitkv() == j_on);
+                d.reset_slot(0, 0);
+                for (uint32_t pos = 0; pos < NJ; pos += 64) {
+                    CHECK_OK(g.run([&](MetalCommandStream& s) {
+                        return d.encode_ingest(s, 0, tbj.view(uint64_t(pos) * F * 2u, uint64_t(64) * F * 2u), 0, 64, pos);
+                    }));
+                }
+                std::memcpy(d.x0_scratch().host_ptr, x0.data(), size_t(kk + 1) * H * 2u);
+                CHECK_OK(g.run([&](MetalCommandStream& s) { return d.encode_block(s, 0, NJ, kk); }));
+                const auto* hp = static_cast<const uint16_t*>(d.hfinal().host_ptr);
+                cap->h.assign(hp, hp + size_t(kk + 1) * H);
+                const auto* sp = static_cast<const float*>(d.selproj().host_ptr);
+                cap->sp.assign(sp, sp + size_t(kk + 1) * d.config().sel_rank);
+                const uint16_t* rp = d.ring_host(0);
+                cap->ring.assign(rp, rp + d.ring_bytes_per_slot() / 2u);
+            };
+            for (uint32_t kk : {7u, 4u, 1u}) {
+                Cap fu, un, fu2, off;
+                run_j(true, true, kk, &fu);    // fused: split + merge_rot2048
+                run_j(false, true, kk, &un);   // unfused: split + plain merge -> att_ -> rot_in
+                run_j(true, true, kk, &fu2);
+                run_j(true, false, kk, &off);  // rollback: qw4_df_attn + rot2d
+                const bool same = fu.h == un.h && fu.ring == un.ring &&
+                                  std::memcmp(fu.sp.data(), un.sp.data(), fu.sp.size() * 4u) == 0;
+                const bool det = fu.h == fu2.h && fu.ring == fu2.ring &&
+                                 std::memcmp(fu.sp.data(), fu2.sp.data(), fu.sp.size() * 4u) == 0;
+                const double ch = cosine(bf_vec(off.h.data(), off.h.size()), bf_vec(fu.h.data(), fu.h.size()));
+                const double cr = cosine(bf_vec(off.ring.data(), off.ring.size()), bf_vec(fu.ring.data(), fu.ring.size()));
+                std::printf("[k] p6j (anchor %u, k=%u, split-KV engaged): fused merge_rot2048 == unfused merge+rot_in %s, "
+                            "2x repeat %s, vs rollback: hfinal cosine %.6f, ring cosine %.6f\n",
+                            NJ, kk, same ? "0-bit" : "DIFFERS", det ? "0-bit" : "DIFFERS", ch, cr);
+                CHECK(same && det && ch > 0.9999 && cr > 0.99999);
+            }
+        }
+        d.set_p6j_splitkv(true);
+        d.set_p6h_wide_bm16(true);
+        d.set_p6h_opt(true);
+    }
+
+    // Phase J paired ABBA (always on; ~1 min): encode_block(T = 8), Split-KV ON vs DYNAMO_NO_P6J_DF_SPLITKV=1.
+    p6j_abba_drafter(g, d, "FITQ");
     d.set_p6h_wide_bm16(true);
     d.set_p6h_opt(true);
 
@@ -2033,6 +2148,487 @@ void section_df2_p6h_rollback() {
     }
 }
 
+// ---- p. Phase J: GQA Split-KV attention + merge / merge_rot2048 (kernel level, no staged weights) -----------------
+struct DfSplitP {  // Qw4DfSplitParams
+    uint32_t T = 0, pos0 = 0, nq = 0, nkv = 0, hd = 128, ring_cap = 0, ctx_lo = 0, n_splits = 0;
+    uint32_t chunk = 0, bf16 = 0, out_stride = 0, nblk = 0, grid_blk = 0, out_f32 = 0, p1 = 0, p2 = 0;
+    float    scale = 0.0f;
+    uint32_t p3 = 0, p4 = 0, p5 = 0;
+};
+struct DfAttnP {  // Qw4DfAttnParams
+    uint32_t T = 0, pos0 = 0, nq = 0, nkv = 0, hd = 128, ring_cap = 0, ctx_lo = 0, p0 = 0;
+    float    scale = 0.0f;
+    uint32_t p1 = 0, p2 = 0, p3 = 0;
+};
+static_assert(sizeof(DfSplitP) == 80 && offsetof(DfSplitP, n_splits) == 28 && offsetof(DfSplitP, chunk) == 32 &&
+                  offsetof(DfSplitP, bf16) == 36 && offsetof(DfSplitP, grid_blk) == 48 &&
+                  offsetof(DfSplitP, out_f32) == 52 && offsetof(DfSplitP, scale) == 64 && sizeof(DfAttnP) == 48 &&
+                  offsetof(DfAttnP, scale) == 32,
+              "ABI");
+
+static uint16_t df_ra16(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+// FP64 oracle of causal GQA attention over the ring: out[t, hq * 128 + d].
+static void df_attn_oracle(const std::vector<float>& q, const std::vector<float>& kf, const std::vector<float>& vf,
+                           uint32_t T, uint32_t pos0, uint32_t nq, uint32_t nkv, uint32_t ring_cap, uint32_t ctx_lo,
+                           std::vector<double>* out) {
+    constexpr uint32_t hd = 128;
+    const uint32_t     G = nq / nkv, kvd = nkv * hd, qd = nq * hd;
+    const double       scale = double(1.0f / std::sqrt(float(hd)));
+    out->assign(size_t(T) * qd, 0.0);
+    std::vector<double> sc, acc(hd);
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t hq = 0; hq < nq; ++hq) {
+            const uint32_t hk = hq / G, n = pos0 + t - ctx_lo + 1;
+            sc.resize(n);
+            double mx = -INFINITY;
+            for (uint32_t i = 0; i < n; ++i) {
+                const float* kr = kf.data() + size_t((ctx_lo + i) % ring_cap) * kvd + size_t(hk) * hd;
+                const float* qr = q.data() + size_t(t) * qd + size_t(hq) * hd;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < hd; ++d) dot += double(qr[d]) * double(kr[d]);
+                sc[i] = dot * scale;
+                mx = std::max(mx, sc[i]);
+            }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const double e = std::exp(sc[i] - mx);
+                sum += e;
+                const float* vr = vf.data() + size_t((ctx_lo + i) % ring_cap) * kvd + size_t(hk) * hd;
+                for (uint32_t d = 0; d < hd; ++d) acc[d] += e * double(vr[d]);
+            }
+            for (uint32_t d = 0; d < hd; ++d) (*out)[size_t(t) * qd + size_t(hq) * hd + d] = acc[d] / sum;
+        }
+    }
+}
+
+static double df_rel_l2(const std::vector<double>& got, const std::vector<double>& ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < got.size() && i < ref.size(); ++i) {
+        num += (got[i] - ref[i]) * (got[i] - ref[i]);
+        den += ref[i] * ref[i];
+    }
+    return std::sqrt(num / std::max(den, 1e-300));
+}
+
+// Every element within one BF16 ulp (2^-7 relative; a 1-ulp rounding flip) plus an absolute floor.
+static bool df_within_ulp(const std::vector<double>& got, const std::vector<double>& ref, double floor_abs) {
+    for (size_t i = 0; i < got.size() && i < ref.size(); ++i) {
+        if (std::fabs(got[i] - ref[i]) > 0x1p-7 * std::max(std::fabs(got[i]), std::fabs(ref[i])) + floor_abs) return false;
+    }
+    return true;
+}
+
+static std::vector<double> df_to_d(const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); }
+
+void section_df2_p6j_kernels() {
+    Gpu g;
+    if (!open_gpu(&g)) {
+        std::printf("[p] p6j kernels: SKIP (no Metal 4 device / qwen4.metallib)\n");
+        return;
+    }
+    MetalPipeline p_attn, p_split, p_merge, p_merge_rot, p_r2d;
+    CHECK_OK(g.dev->get_pipeline("qw4_df_attn", &p_attn));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_attn_split", &p_split));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_attn_merge", &p_merge));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_attn_merge_rot2048", &p_merge_rot));
+    CHECK_OK(g.dev->get_pipeline("qw4_df_rot2048_2d", &p_r2d));
+    CHECK(p_split.max_threads_per_threadgroup >= 256);
+    constexpr uint32_t hd = 128, kMaxSplits = 16, kMaxT = 16;
+    const auto bar = [](MetalCommandStream& s) { s.stage_barrier(StageBarrier::DispatchToDispatch); };
+    auto mk = [&](uint64_t bytes) {
+        MetalBuffer b;
+        CHECK_OK(g.dev->alloc_shared(std::max<uint64_t>(bytes, 256), 256, &b));
+        if (b.host_ptr != nullptr) std::memset(b.host_ptr, 0, b.size);
+        return b;
+    };
+    uint64_t rng = 0x6A5Aull;
+    int      cases = 0, bad_cases = 0;
+    double   worst_f32 = 0.0, worst_old = 0.0;
+
+    // One data set (shape, kv_len = context keys, T, ctx_lo selector), every split plan in `plans`.
+    struct Plan {
+        uint32_t ns, chunk;  // chunk == 0: auto = max(32, round_up(ceil(span / ns), 32))
+    };
+    auto run_case = [&](uint32_t nq, uint32_t nkv, uint32_t kvl, uint32_t T, uint32_t ctx_sel, bool rot_check,
+                        const std::vector<Plan>& plans) {
+        const uint32_t G = nq / nkv, kvd = nkv * hd, qd = nq * hd;
+        const uint32_t ring_cap = (kvl + T + 64u <= 2112u) ? 2112u : kvl + T + 64u;
+        const uint32_t ctx_lo = ctx_sel == 0 ? 0u : (ctx_sel == 1 ? ring_cap - kvl / 2u : 3u * ring_cap + 7u);
+        const uint32_t pos0 = ctx_lo + kvl, span = pos0 + T - ctx_lo;
+        const int      fails_before = g_fail;
+        // Ring: NaN poison everywhere, live rows [ctx_lo, pos0 + T) get data (masking / wrap bugs show up as NaN).
+        std::vector<uint16_t> kb(size_t(ring_cap) * kvd, 0x7FC0u), vb(size_t(ring_cap) * kvd, 0x7FC0u);
+        const std::vector<uint16_t> kd = fx::df_rand(&rng, size_t(span) * kvd, 1.0f);
+        const std::vector<uint16_t> vd = fx::df_rand(&rng, size_t(span) * kvd, 1.0f);
+        for (uint32_t i = 0; i < span; ++i) {
+            const size_t row = size_t((ctx_lo + i) % ring_cap) * kvd;
+            std::memcpy(&kb[row], &kd[size_t(i) * kvd], size_t(kvd) * 2u);
+            std::memcpy(&vb[row], &vd[size_t(i) * kvd], size_t(kvd) * 2u);
+        }
+        const std::vector<uint16_t> qb = fx::df_rand(&rng, size_t(T) * qd, 3.0f);
+        MetalBuffer bq = mk(qb.size() * 2u), bk = mk(kb.size() * 2u), bv = mk(vb.size() * 2u);
+        std::memcpy(bq.host_ptr, qb.data(), qb.size() * 2u);
+        std::memcpy(bk.host_ptr, kb.data(), kb.size() * 2u);
+        std::memcpy(bv.host_ptr, vb.data(), vb.size() * 2u);
+        const uint64_t part_n = uint64_t(kMaxT) * nq * kMaxSplits;
+        MetalBuffer pm = mk(part_n * 4), pl = mk(part_n * 4), po = mk(part_n * hd * 4);
+        MetalBuffer o_old = mk(size_t(T) * qd * 2u), o_b = mk(size_t(T) * qd * 2u), o_f = mk(size_t(T) * qd * 4u);
+        const std::vector<float> qf = bf_vec(qb.data(), qb.size()), kf = bf_vec(kb.data(), kb.size()),
+                                 vf = bf_vec(vb.data(), vb.size());  // NaN rows are never read by the oracle
+        std::vector<double> ref;
+        df_attn_oracle(qf, kf, vf, T, pos0, nq, nkv, ring_cap, ctx_lo, &ref);
+        const float scale = 1.0f / std::sqrt(float(hd));
+        // The unsplit kernel (the rollback path) once per data set.
+        {
+            DfAttnP ap;
+            ap.T = T; ap.pos0 = pos0; ap.nq = nq; ap.nkv = nkv; ap.ring_cap = ring_cap; ap.ctx_lo = ctx_lo; ap.scale = scale;
+            CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                const BufferView b[4] = {bq.view(), bk.view(), bv.view(), o_old.view()};
+                s.dispatch_threadgroups(p_attn, nq, T, 1, 128, 1, 1, b, 4, &ap, sizeof ap);
+                return Status::Ok();
+            }));
+        }
+        const std::vector<double> old_v = df_to_d(bf_vec(static_cast<const uint16_t*>(o_old.host_ptr), size_t(T) * qd));
+        CHECK(df_within_ulp(old_v, ref, 5e-6));
+        for (const Plan& pl_ : plans) {
+            const uint32_t ns = pl_.ns;
+            const uint32_t chunk = pl_.chunk != 0 ? pl_.chunk : std::max(32u, df_div_up(df_div_up(span, ns), 32u) * 32u);
+            if (uint64_t(ns) * chunk < span) continue;  // plan must cover the span
+            DfSplitP sp;
+            sp.T = T; sp.pos0 = pos0; sp.nq = nq; sp.nkv = nkv; sp.ring_cap = ring_cap; sp.ctx_lo = ctx_lo;
+            sp.n_splits = ns; sp.chunk = chunk; sp.scale = scale;
+            DfSplitP spf = sp;
+            spf.out_f32 = 1;
+            std::memset(pm.host_ptr, 0xFF, size_t(pm.size));  // NaN poison: every (t, hq, split) slot must be written
+            std::memset(pl.host_ptr, 0xFF, size_t(pl.size));
+            std::memset(po.host_ptr, 0xFF, size_t(po.size));
+            auto run_split = [&](MetalCommandStream& s) -> Status {
+                const BufferView b[6] = {bq.view(), bk.view(), bv.view(), pm.view(), pl.view(), po.view()};
+                s.dispatch_threadgroups(p_split, nkv, T, ns, G * 32u, 1, 1, b, 6, &sp, sizeof sp);
+                bar(s);
+                const BufferView m1[4] = {pm.view(), pl.view(), po.view(), o_b.view()};
+                s.dispatch_threadgroups(p_merge, nq, T, 1, 32, 1, 1, m1, 4, &sp, sizeof sp);
+                const BufferView m2[4] = {pm.view(), pl.view(), po.view(), o_f.view()};
+                s.dispatch_threadgroups(p_merge, nq, T, 1, 32, 1, 1, m2, 4, &spf, sizeof spf);
+                return Status::Ok();
+            };
+            CHECK_OK(g.run(run_split));
+            const size_t nout = size_t(T) * qd;
+            const std::vector<uint16_t> ob1(static_cast<const uint16_t*>(o_b.host_ptr),
+                                            static_cast<const uint16_t*>(o_b.host_ptr) + nout);
+            const std::vector<float> of1(static_cast<const float*>(o_f.host_ptr),
+                                         static_cast<const float*>(o_f.host_ptr) + nout);
+            const std::vector<float> pm1(static_cast<const float*>(pm.host_ptr),
+                                         static_cast<const float*>(pm.host_ptr) + size_t(T) * nq * ns);
+            const std::vector<float> po1(static_cast<const float*>(po.host_ptr),
+                                         static_cast<const float*>(po.host_ptr) + size_t(T) * nq * ns * hd);
+            CHECK_OK(g.run(run_split));  // 2nd run, partials NOT re-poisoned: bit-identical (no atomics, fixed trees)
+            const bool rep = std::memcmp(ob1.data(), o_b.host_ptr, nout * 2u) == 0 &&
+                             std::memcmp(of1.data(), o_f.host_ptr, nout * 4u) == 0 &&
+                             std::memcmp(pm1.data(), pm.host_ptr, pm1.size() * 4u) == 0 &&
+                             std::memcmp(po1.data(), po.host_ptr, po1.size() * 4u) == 0;
+            CHECK(rep);
+            bool finite = true, bf_eq = true;
+            for (size_t i = 0; i < nout; ++i) {
+                finite = finite && std::isfinite(of1[i]);
+                bf_eq = bf_eq && ob1[i] == df_ra16(of1[i]);  // plain merge: BF16 out == rA(FP32 out), 0-bit
+            }
+            CHECK(finite && bf_eq);
+            const std::vector<double> got_f = df_to_d(of1), got_b = df_to_d(bf_vec(ob1.data(), nout));
+            const double e_f32 = df_rel_l2(got_f, ref), e_old = df_rel_l2(got_b, old_v);
+            const bool   ulp_ok = df_within_ulp(got_b, ref, 5e-6) && df_within_ulp(got_b, old_v, 5e-6);
+            CHECK(e_f32 <= 1e-4);   // FP32 split+merge vs FP64 oracle
+            CHECK(e_old <= 5e-4);   // BF16 split+merge vs qw4_df_attn (rare 1-ulp flips only)
+            CHECK(ulp_ok);
+            worst_f32 = std::max(worst_f32, e_f32);
+            worst_old = std::max(worst_old, e_old);
+            // merge_rot2048 == plain merge -> qw4_df_rot2048_2d, 0-bit (FP32 and BF16 operand modes, both grid_blk).
+            if (rot_check && qd % 2048u == 0) {
+                const uint32_t nblk = qd / 2048u;
+                MetalBuffer sign = mk(qd / 8u), xr_ref = mk(size_t(kMaxT) * qd * 4u), xr_new = mk(size_t(kMaxT) * qd * 4u),
+                            rs_ref = mk(16 * 4), rs_new = mk(16 * 4);
+                auto* sw = static_cast<uint32_t*>(sign.host_ptr);
+                for (uint32_t i = 0; i < qd / 32u; ++i) sw[i] = uint32_t(fx::df_splitmix(&rng) >> 17);
+                for (uint32_t bf16 : {0u, 1u}) {
+                    for (uint32_t gb : {1u, nblk}) {
+                        if (bf16 != 0u && gb != 1u) continue;  // BF16 mode runs all blocks of a row on one simdgroup
+                        std::memset(xr_ref.host_ptr, 0xA5, size_t(xr_ref.size));
+                        std::memset(xr_new.host_ptr, 0xA5, size_t(xr_new.size));
+                        std::memset(rs_ref.host_ptr, 0, size_t(rs_ref.size));
+                        std::memset(rs_new.host_ptr, 0, size_t(rs_new.size));
+                        DfFuseP fp;
+                        fp.T = T; fp.H = qd; fp.out_stride = qd; fp.x_stride = qd; fp.bf16 = bf16; fp.rs_stride = 16;
+                        fp.slot_stride = kMaxT * qd; fp.nblk = nblk; fp.grid_blk = gb;
+                        DfSplitP mp = sp;
+                        mp.bf16 = bf16; mp.out_stride = qd; mp.nblk = nblk; mp.grid_blk = gb;
+                        CHECK_OK(g.run([&](MetalCommandStream& s) -> Status {
+                            const BufferView b[4] = {o_b.view(), sign.view(), xr_ref.view(), rs_ref.view()};
+                            s.dispatch_threadgroups(p_r2d, gb, T, 1, 32, 1, 1, b, 4, &fp, sizeof fp);
+                            const BufferView r[6] = {pm.view(), pl.view(), po.view(), sign.view(), xr_new.view(), rs_new.view()};
+                            s.dispatch_threadgroups(p_merge_rot, gb, T, 1, 32, 1, 1, r, 6, &mp, sizeof mp);
+                            return Status::Ok();
+                        }));
+                        // Whole buffers (incl. the 0xA5 sentinel past the written rows) and the BF16-mode row sums.
+                        const bool eq = std::memcmp(xr_ref.host_ptr, xr_new.host_ptr, size_t(xr_ref.size)) == 0 &&
+                                        std::memcmp(rs_ref.host_ptr, rs_new.host_ptr, 16 * 4) == 0;
+                        CHECK(eq);
+                    }
+                }
+            }
+        }
+        ++cases;
+        if (g_fail != fails_before) {
+            ++bad_cases;
+            std::fprintf(stderr, "p6j case FAILED: nq=%u nkv=%u kv_len=%u T=%u ctx_sel=%u (ctx_lo=%u ring_cap=%u span=%u)\n",
+                         nq, nkv, kvl, T, ctx_sel, ctx_lo, ring_cap, span);
+        }
+    };
+
+    const std::vector<Plan> plans_all = {{2, 0}, {7, 0}, {16, 0}, {16, 32}};
+    const std::vector<Plan> plans_big = {{2, 0}, {16, 0}};
+    for (uint32_t kvl : {17u, 255u, 256u, 513u, 1024u, 4096u, 16384u}) {
+        for (uint32_t T : {1u, 8u, 16u}) {
+            for (uint32_t sel : {0u, 1u, 2u}) {
+                if (sel == 2u && kvl > 1024u) continue;  // 2 full ring wraps: small spans only (oracle cost)
+                run_case(16, 2, kvl, T, sel, /*rot_check=*/kvl <= 4096u || sel == 0u, kvl >= 4096u ? plans_big : plans_all);
+            }
+        }
+    }
+    // Empty-split boundary: ns = 16, chunk = 32, ctx_lo = 0, pos0 = 477: split 15 starts at key 480 = pos0 + 3, so
+    // rows 0..2 have an EMPTY last split while rows 3..7 do not (kv_len = 477, T = 8, span 485 <= 512).
+    run_case(16, 2, 477, 8, 0, true, {{16, 32}});
+    run_case(16, 2, 477, 8, 1, true, {{16, 32}});
+    // Odd chunk sizes (not multiples of the 32-key tile), tiny spans.
+    run_case(16, 2, 100, 8, 1, true, {{4, 37}, {16, 7}, {2, 100}});
+    // Other GQA shapes: G = 8 with qd = 4096 (two 2048-blocks => grid_blk {1, 2}), G = 4, G = 2, G = 1, nkv = 1.
+    for (uint32_t kvl : {17u, 513u, 4096u}) {
+        run_case(32, 4, kvl, 8, 1, true, plans_big);
+        run_case(16, 4, kvl, 3, 0, true, plans_big);
+        run_case(4, 2, kvl, 8, 1, false, plans_big);
+        run_case(2, 2, kvl, 4, 0, false, plans_big);
+        run_case(8, 1, kvl, 8, 1, true, plans_big);
+    }
+    std::printf("[p] p6j kernels: %d data sets (split plans x {FP64 oracle, vs qw4_df_attn, 2x repeat, merge_rot2048 == "
+                "merge+rot2d x bf16 x grid_blk}), worst FP32 rel-L2 vs oracle %.2e (<= 1e-4), worst BF16 rel-L2 vs "
+                "qw4_df_attn %.2e (<= 5e-4), %d failing data sets\n",
+                cases, worst_f32, worst_old, bad_cases);
+    CHECK(bad_cases == 0);
+
+    // ---- planner (device-free) ----
+    {
+        bool ok = true;
+        uint32_t min_ns = 99, max_ns = 0;
+        for (uint32_t span = 1; span <= 2112 + 16; ++span) {
+            for (uint32_t T : {1u, 2u, 4u, 8u, 16u}) {
+                uint32_t ch = 0;
+                const uint32_t ns = Qwen4DFlash2::p6j_plan_for(span, T, 2, &ch);
+                uint32_t ch2 = 0;
+                ok = ok && ns == Qwen4DFlash2::p6j_plan_for(span, T, 2, &ch2) && (ns == 0 || ch == ch2);
+                if (span < Qwen4DFlash2::kP6jSplitMinSpan) {
+                    ok = ok && ns == 0;
+                } else {
+                    ok = ok && ns >= 2 && ns <= 16 && ch % 32u == 0 && uint64_t(ns) * ch >= span &&
+                         uint64_t(ns - 1) * ch < span;
+                    min_ns = std::min(min_ns, ns);
+                    max_ns = std::max(max_ns, ns);
+                }
+            }
+        }
+        uint32_t ch = 0;
+        const uint32_t n8 = Qwen4DFlash2::p6j_plan_for(2056, 8, 2, &ch);
+        const uint32_t n1 = Qwen4DFlash2::p6j_plan_for(2049, 1, 2, &ch);
+        CHECK(ok && Qwen4DFlash2::p6j_plan_for(255, 8, 2, &ch) == 0 && Qwen4DFlash2::p6j_plan_for(256, 8, 2, &ch) >= 2);
+        std::printf("[p] p6j planner: span < 256 => 0, span >= 256 => n_splits in [%u, %u], chunk %% 32 == 0; "
+                    "T=8 span 2056 => %u splits (%u CTAs), T=1 span 2049 => %u splits\n",
+                    min_ns, max_ns, n8, 2u * 8u * n8, n1);
+    }
+
+    // ---- kernel-level paired ABBA: [qw4_df_attn + rot2d] (rollback) vs [split + merge_rot2048], real shape ----
+    {
+        constexpr uint32_t nq = 16, nkv = 2, T = 8, kLayers = 5, kRounds = 9;
+        const uint32_t kvd = nkv * hd, qd = nq * hd, ring_cap = 2112;
+        std::vector<uint16_t> kb = fx::df_rand(&rng, size_t(ring_cap) * kvd, 1.0f),
+                              vb = fx::df_rand(&rng, size_t(ring_cap) * kvd, 1.0f),
+                              qb = fx::df_rand(&rng, size_t(T) * qd, 3.0f);
+        MetalBuffer bq = mk(qb.size() * 2u), bk = mk(kb.size() * 2u), bv = mk(vb.size() * 2u), att = mk(size_t(T) * qd * 2u);
+        std::memcpy(bq.host_ptr, qb.data(), qb.size() * 2u);
+        std::memcpy(bk.host_ptr, kb.data(), kb.size() * 2u);
+        std::memcpy(bv.host_ptr, vb.data(), vb.size() * 2u);
+        const uint64_t part_n = uint64_t(kMaxT) * nq * kMaxSplits;
+        MetalBuffer pm = mk(part_n * 4), pl = mk(part_n * 4), po = mk(part_n * hd * 4), sign = mk(qd / 8u),
+                    xr = mk(size_t(kMaxT) * qd * 4u), rs = mk(16 * 4);
+        auto* sw = static_cast<uint32_t*>(sign.host_ptr);
+        for (uint32_t i = 0; i < qd / 32u; ++i) sw[i] = uint32_t(fx::df_splitmix(&rng) >> 17);
+        for (uint32_t kv : {128u, 1024u, 4096u, 16384u, 32768u}) {
+            const uint32_t ctx_lo = kv > 2047u ? kv - 2047u : 0u, pos0 = kv, span = pos0 + T - ctx_lo;
+            uint32_t chunk = 0;
+            const uint32_t ns = Qwen4DFlash2::p6j_plan_for(span, T, nkv, &chunk);
+            DfAttnP ap;
+            ap.T = T; ap.pos0 = pos0; ap.nq = nq; ap.nkv = nkv; ap.ring_cap = ring_cap; ap.ctx_lo = ctx_lo;
+            ap.scale = 1.0f / std::sqrt(float(hd));
+            DfSplitP sp;
+            sp.T = T; sp.pos0 = pos0; sp.nq = nq; sp.nkv = nkv; sp.ring_cap = ring_cap; sp.ctx_lo = ctx_lo;
+            sp.n_splits = ns; sp.chunk = chunk; sp.scale = ap.scale; sp.out_stride = qd; sp.nblk = qd / 2048u;
+            sp.grid_blk = sp.nblk;
+            DfFuseP fp;
+            fp.T = T; fp.H = qd; fp.out_stride = qd; fp.x_stride = qd; fp.rs_stride = 16; fp.nblk = qd / 2048u;
+            fp.grid_blk = fp.nblk;
+            auto enc = [&](MetalCommandStream& s, bool on) -> Status {
+                for (uint32_t l = 0; l < kLayers; ++l) {
+                    bar(s);
+                    if (on && ns != 0) {
+                        const BufferView b[6] = {bq.view(), bk.view(), bv.view(), pm.view(), pl.view(), po.view()};
+                        s.dispatch_threadgroups(p_split, nkv, T, ns, (nq / nkv) * 32u, 1, 1, b, 6, &sp, sizeof sp);
+                        bar(s);
+                        const BufferView r[6] = {pm.view(), pl.view(), po.view(), sign.view(), xr.view(), rs.view()};
+                        s.dispatch_threadgroups(p_merge_rot, sp.grid_blk, T, 1, 32, 1, 1, r, 6, &sp, sizeof sp);
+                    } else {
+                        const BufferView b[4] = {bq.view(), bk.view(), bv.view(), att.view()};
+                        s.dispatch_threadgroups(p_attn, nq, T, 1, 128, 1, 1, b, 4, &ap, sizeof ap);
+                        bar(s);
+                        const BufferView r[4] = {att.view(), sign.view(), xr.view(), rs.view()};
+                        s.dispatch_threadgroups(p_r2d, fp.grid_blk, T, 1, 32, 1, 1, r, 4, &fp, sizeof fp);
+                    }
+                }
+                bar(s);
+                return Status::Ok();
+            };
+            std::vector<double> gpu[2];
+            for (uint32_t round = 0; round < kRounds; ++round) {
+                for (uint32_t q = 0; q < 2; ++q) {
+                    const uint32_t ci = (round & 1u) ? 1u - q : q;  // ABBA: 0 = rollback, 1 = split
+                    CHECK_OK(g.run([&](MetalCommandStream& s) { return enc(s, ci == 1u); }));
+                    if (round != 0) gpu[ci].push_back(g.s->last_gpu_duration_us() / kLayers);
+                }
+            }
+            auto med = [](std::vector<double>& v) {
+                std::sort(v.begin(), v.end());
+                return v.empty() ? 0.0 : v[v.size() / 2];
+            };
+            const double a = med(gpu[0]), b = med(gpu[1]);
+            std::printf("[bench p6j kernel] attn+rot (16q/2kv, T=8, 128d) kv_len=%-5u span %4u n_splits %2u chunk %4u: "
+                        "unsplit+rot2d %7.1f us/layer, split+merge_rot2048 %7.1f us/layer => %.2fx\n",
+                        kv, span, ns, chunk, a, b, b > 0 ? a / b : 0.0);
+        }
+    }
+}
+
+// ---- q. Phase J: Qwen4DFlash2 integration on the tiny BF16 drafter (planner, rollback flag, 0-bit / tolerance) ---
+void section_df2_p6j_drafter() {
+    Gpu g;
+    if (!open_gpu(&g)) {
+        std::printf("[q] p6j drafter: SKIP (no Metal 4 device / qwen4.metallib)\n");
+        return;
+    }
+    const std::string sha = format::sha256_hex("tiny-target-p6j", 15);
+    const fx::TinyDrafterSpec spec = tiny_spec(sha);
+    DFlash2Options o;
+    o.path = make_tiny_drafter_dir("p6j_tiny", spec);
+    o.slots = 1;
+    o.target_hidden = spec.hidden;
+    o.target_vocab = spec.vocab;
+    o.expected_target_config_sha256 = sha;
+    ::unsetenv("DYNAMO_NO_P6J_DF_SPLITKV");
+    std::unique_ptr<Qwen4DFlash2> d, roll;
+    CHECK_OK(Qwen4DFlash2::load(*g.dev, o, &d));
+    ::setenv("DYNAMO_NO_P6J_DF_SPLITKV", "1", 1);
+    CHECK_OK(Qwen4DFlash2::load(*g.dev, o, &roll));
+    ::unsetenv("DYNAMO_NO_P6J_DF_SPLITKV");
+    if (!d || !roll) return;
+    CHECK(d->p6j_splitkv());
+    CHECK(!roll->p6j_splitkv());
+    roll->set_p6j_splitkv(true);  // the in-process hook must not override the env rollback
+    CHECK(!roll->p6j_splitkv());
+    {
+        uint32_t ch = 0;
+        CHECK(d->p6j_plan(255, 8, &ch) == 0 && d->p6j_plan(256, 8, &ch) >= 2 && roll->p6j_plan(2056, 8, &ch) == 0);
+        d->set_p6j_splitkv(false);
+        CHECK(d->p6j_plan(2056, 8, &ch) == 0);
+        d->set_p6j_splitkv(true);
+        CHECK(d->p6j_plan(2056, 8, &ch) >= 2);
+    }
+    const DFlash2Config& c = d->config();
+    const uint32_t F = c.fc_in(), H = c.hidden;
+    constexpr uint32_t N1 = 150, N2 = 400, KD = 7;
+    uint64_t rng = 0x6A5A77ull;
+    const std::vector<uint16_t> taps = fx::df_rand(&rng, size_t(N2) * F, 2.0f);
+    const std::vector<uint16_t> x0 = fx::df_rand(&rng, size_t(KD + 1) * H, 1.0f);
+    MetalBuffer tb;
+    CHECK_OK(g.dev->alloc_shared(taps.size() * 2u, 16384, &tb));
+    if (!tb.valid()) return;
+    std::memcpy(tb.host_ptr, taps.data(), taps.size() * 2u);
+    auto ingest = [&](Qwen4DFlash2& dd, uint32_t lo, uint32_t hi) {
+        for (uint32_t pos = lo; pos < hi; pos += 50) {
+            CHECK_OK(g.run([&](MetalCommandStream& s) {
+                return dd.encode_ingest(s, 0, tb.view(uint64_t(pos) * F * 2u, uint64_t(50) * F * 2u), 0, 50, pos);
+            }));
+        }
+    };
+    struct Out {
+        std::vector<uint16_t> h;
+        std::vector<float>    sp;
+    };
+    auto block = [&](Qwen4DFlash2& dd, uint32_t anchor, Out* out) {
+        std::memcpy(dd.x0_scratch().host_ptr, x0.data(), x0.size() * 2u);
+        CHECK_OK(g.run([&](MetalCommandStream& s) { return dd.encode_block(s, 0, anchor, KD); }));
+        const auto* h = static_cast<const uint16_t*>(dd.hfinal().host_ptr);
+        out->h.assign(h, h + size_t(KD + 1) * H);
+        const auto* sp = static_cast<const float*>(dd.selproj().host_ptr);
+        out->sp.assign(sp, sp + size_t(KD + 1) * c.sel_rank);
+    };
+    auto same = [](const Out& a, const Out& b) {
+        return a.h == b.h && a.sp.size() == b.sp.size() &&
+               std::memcmp(a.sp.data(), b.sp.data(), a.sp.size() * 4u) == 0;
+    };
+    ingest(*d, 0, N1);
+    ingest(*roll, 0, N1);
+    {  // span 158 < 256: Split-KV does not engage => 0-bit equal to the rollback (env and in-process)
+        Out on, off, env;
+        block(*d, N1, &on);
+        d->set_p6j_splitkv(false);
+        block(*d, N1, &off);
+        d->set_p6j_splitkv(true);
+        block(*roll, N1, &env);
+        CHECK(same(on, off) && same(on, env));
+        std::printf("[q] p6j span 158 (< 256): split-KV on == DYNAMO_NO_P6J_DF_SPLITKV=1 rollback (env and in-process): %s\n",
+                    (same(on, off) && same(on, env)) ? "0-bit" : "DIFFERS");
+    }
+    ingest(*d, N1, N2);
+    ingest(*roll, N1, N2);
+    {  // span 408 >= 256: split engaged; deterministic; tolerance-equal to the rollback; env rollback == forced off
+        Out on1, on2, off, env;
+        block(*d, N2, &on1);
+        block(*d, N2, &on2);
+        d->set_p6j_splitkv(false);
+        block(*d, N2, &off);
+        d->set_p6j_splitkv(true);
+        block(*roll, N2, &env);
+        const std::vector<float> a = bf_vec(on1.h.data(), on1.h.size()), b = bf_vec(off.h.data(), off.h.size());
+        const double cs = cosine(a, b), cs_sp = cosine(on1.sp, off.sp);
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            num += double(a[i] - b[i]) * double(a[i] - b[i]);
+            den += double(b[i]) * double(b[i]);
+        }
+        const double rl2 = std::sqrt(num / std::max(den, 1e-300));
+        std::printf("[q] p6j span 408 (>= 256): 2x repeat %s, env rollback == forced off %s, hfinal vs rollback: cosine %.7f, "
+                    "rel-L2 %.2e, selproj cosine %.7f\n",
+                    same(on1, on2) ? "0-bit" : "DIFFERS", same(off, env) ? "0-bit" : "DIFFERS", cs, rl2, cs_sp);
+        CHECK(same(on1, on2) && same(off, env));
+        CHECK(cs > 0.9999 && rl2 < 5e-3 && cs_sp > 0.9999);
+    }
+    // Weight-free fallback ABBA on the tiny drafter (the staged FITQ drafter runs its own in section k).
+    p6j_abba_drafter(g, *d, "tiny-BF16");
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gpu") != 0) std::fprintf(stderr, "test_qwen4_dflash: ignoring %s\n", argv[i]);
@@ -2056,6 +2652,8 @@ int main(int argc, char** argv) {
     section_df2_gpu_fitq_asset(argc, argv);
     section_df2_p6h_kernels();
     section_df2_p6h_rollback();
+    section_df2_p6j_kernels();
+    section_df2_p6j_drafter();
     df2_cleanup_fixtures();
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
