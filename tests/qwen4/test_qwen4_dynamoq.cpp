@@ -2860,6 +2860,28 @@ void test_e2e_p6i_batch_nax(const fs::path& fx) {
         CHECK(exact);
         CHECK(tol);
         engaged = engaged || nax_bits != 0;
+        if (B == 16 && o_nax.size() == B) {
+            // Per-step breakdown (teacher-forced identical tokens up to the first divergence): is the cos loss a
+            // per-step BF16-activation effect (already at step 0) or KV drift growing with the step?
+            for (size_t s = 0; s < steps; ++s) {
+                double mc = 1.0, rms_ref = 0.0, rms_err = 0.0;
+                size_t cnt = 0;
+                for (uint32_t b = 0; b < B; ++b) {
+                    if (o_nax[b].gen_logits.size() < (s + 1) * V || solo[b].gen_logits.size() < (s + 1) * V) continue;
+                    const float* r = &solo[b].gen_logits[s * V];
+                    const float* q = &o_nax[b].gen_logits[s * V];
+                    mc = std::min(mc, cosine(q, r, V));
+                    for (uint32_t i = 0; i < V; ++i) {
+                        rms_ref += double(r[i]) * r[i];
+                        rms_err += double(q[i] - r[i]) * double(q[i] - r[i]);
+                    }
+                    cnt += V;
+                }
+                std::printf("    [P6i step] B=16 step %zu: min cos %.6f, ref logit rms %.4f, err rms %.4f (rel %.4f)\n", s,
+                            mc, std::sqrt(rms_ref / std::max<size_t>(cnt, 1)), std::sqrt(rms_err / std::max<size_t>(cnt, 1)),
+                            std::sqrt(rms_err / std::max(rms_ref, 1e-30)));
+            }
+        }
         std::printf("[P6i batch-nax dq] B=%u: strict / NO_P6I_BATCH_NAX 0-bit == B=1: %s; NAX min cos %.6f, top-1 %s, "
                     "logits bits differing from B=1: %zu\n", B, exact ? "yes" : "NO", min_cos, tol ? "ok" : "BAD", nax_bits);
         if (B == 16) CHECK(nax_bits != 0);  // the BM=16 tile demonstrably ran (the GEMV path would be 0-bit)
