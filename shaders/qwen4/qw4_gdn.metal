@@ -1167,3 +1167,299 @@ kernel void qw4_gdn_recurrent_batch_gates(
     qw4_gdn_recurrent_gates_body(sl.qkv, a, b, a_log, dt_bias, sl.state_in, sl.state_out, sl.out, nullptr, p,
                                  tg_k, tg_q, tg_red, tg_part, tg_part_o, tg, tid, sgi, lane);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase I: Fused GDN depthwise conv4 + recurrent + gates (0-bit identical to qw4_gdn_conv +
+// qw4_gdn_recurrent_gates / qw4_gdn_conv_batch + qw4_gdn_recurrent_batch_gates). Eliminates 30 dispatches,
+// 30 DispatchToDispatch barriers, and sc.conv_out DRAM round-trips per forward pass.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4GdnConvRecurrentGatesParams {
+    uint rows;
+    uint hv;
+    uint hk;
+    uint x_stride;       // elements between rows of mixed (default C = 2*hk*128 + hv*128)
+    uint write_out;
+    uint write_tape;
+    uint tape_row_bytes;
+    uint tape_mixed_off; // byte offset of mixed_qkv inside a tape row
+    uint a_stride;
+    uint b_stride;
+    uint a_row_step;     // batch step in elements for `a` (rows * a_stride)
+    uint b_row_step;     // batch step in elements for `b` (rows * b_stride)
+};
+
+struct Qw4GdnConvBatchGatesSlot {
+    device const ushort* mixed;          // BF16 [rows, x_stride] pre-conv
+    device const ushort* conv_state_in;  // BF16 [3, C]
+    device ushort*       conv_state_out; // BF16 [3, C] (must not alias conv_state_in)
+    device const float*  state_in;       // F32 [hv, 128, 128]
+    device float*        state_out;      // F32 [hv, 128, 128] (may alias state_in)
+    device ushort*       out;            // BF16 [rows, hv, 128]
+};
+
+template <bool ALLOW_TAPE>
+static inline void qw4_gdn_conv_recurrent_gates_body(
+    device const ushort*                     mixed,
+    device const ushort*                     conv_state_in,
+    device const ushort*                     conv_w,
+    device ushort*                           conv_state_out,
+    device const ushort*                     a,
+    device const ushort*                     b,
+    device const ushort*                     a_log,
+    device const ushort*                     dt_bias,
+    device const float*                      state_in,
+    device float*                            state_out,
+    device ushort*                           out,
+    device uchar*                            tape,
+    constant Qw4GdnConvRecurrentGatesParams& p,
+    threadgroup float*                       tg_k,
+    threadgroup float*                       tg_q,
+    threadgroup float                        (*tg_red)[4],
+    threadgroup float                        (*tg_part)[32],
+    threadgroup float                        (*tg_part_o)[32],
+    threadgroup ushort*                      tg_v,
+    uint3                                    tg,
+    uint                                     tid,
+    uint                                     sgi,
+    uint                                     lane)
+{
+    const uint R = p.rows;
+    if (R == 0u) {
+        return; // uniform per threadgroup
+    }
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const uint rep   = max(p.hv / p.hk, 1u);
+    const uint hk    = j / rep;
+    const uint v     = slice * 32u + lane;
+    const uint kb    = sgi * 32u;
+    const uint C     = 2u * p.hk * QW4_GDN_DK + p.hv * QW4_GDN_DV;
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV;
+
+    const uint ch_q = hk * QW4_GDN_DK + tid;
+    const uint ch_k = p.hk * QW4_GDN_DK + hk * QW4_GDN_DK + tid;
+    const uint ch_v = 2u * p.hk * QW4_GDN_DK + j * QW4_GDN_DV + v;
+    const bool is_qk_owner = (slice == 0u) && ((j % rep) == 0u);
+
+    // Preload conv_state_in[0..2] and conv_w[0..3] into registers; write conv_state_out once.
+    ushort wq0 = conv_state_in[0u * ulong(C) + ch_q];
+    ushort wq1 = conv_state_in[1u * ulong(C) + ch_q];
+    ushort wq2 = conv_state_in[2u * ulong(C) + ch_q];
+    const float cwq0 = qw4_bf2f(conv_w[ulong(ch_q) * 4u + 0u]);
+    const float cwq1 = qw4_bf2f(conv_w[ulong(ch_q) * 4u + 1u]);
+    const float cwq2 = qw4_bf2f(conv_w[ulong(ch_q) * 4u + 2u]);
+    const float cwq3 = qw4_bf2f(conv_w[ulong(ch_q) * 4u + 3u]);
+
+    ushort wk0 = conv_state_in[0u * ulong(C) + ch_k];
+    ushort wk1 = conv_state_in[1u * ulong(C) + ch_k];
+    ushort wk2 = conv_state_in[2u * ulong(C) + ch_k];
+    const float cwk0 = qw4_bf2f(conv_w[ulong(ch_k) * 4u + 0u]);
+    const float cwk1 = qw4_bf2f(conv_w[ulong(ch_k) * 4u + 1u]);
+    const float cwk2 = qw4_bf2f(conv_w[ulong(ch_k) * 4u + 2u]);
+    const float cwk3 = qw4_bf2f(conv_w[ulong(ch_k) * 4u + 3u]);
+
+    ushort wv0 = 0u, wv1 = 0u, wv2 = 0u;
+    float cwv0 = 0.0f, cwv1 = 0.0f, cwv2 = 0.0f, cwv3 = 0.0f;
+    if (sgi == 0u) {
+        wv0 = conv_state_in[0u * ulong(C) + ch_v];
+        wv1 = conv_state_in[1u * ulong(C) + ch_v];
+        wv2 = conv_state_in[2u * ulong(C) + ch_v];
+        cwv0 = qw4_bf2f(conv_w[ulong(ch_v) * 4u + 0u]);
+        cwv1 = qw4_bf2f(conv_w[ulong(ch_v) * 4u + 1u]);
+        cwv2 = qw4_bf2f(conv_w[ulong(ch_v) * 4u + 2u]);
+        cwv3 = qw4_bf2f(conv_w[ulong(ch_v) * 4u + 3u]);
+
+        const ushort v_arr[3] = {wv0, wv1, wv2};
+        for (uint i = 0u; i < 3u; ++i) {
+            const uint idx = R + i;
+            conv_state_out[ulong(i) * C + ch_v] = (idx < 3u) ? v_arr[idx]
+                                                           : mixed[ulong(idx - 3u) * p.x_stride + ch_v];
+        }
+    }
+    if (is_qk_owner) {
+        const ushort q_arr[3] = {wq0, wq1, wq2};
+        const ushort k_arr[3] = {wk0, wk1, wk2};
+        for (uint i = 0u; i < 3u; ++i) {
+            const uint idx = R + i;
+            conv_state_out[ulong(i) * C + ch_q] = (idx < 3u) ? q_arr[idx]
+                                                           : mixed[ulong(idx - 3u) * p.x_stride + ch_q];
+            conv_state_out[ulong(i) * C + ch_k] = (idx < 3u) ? k_arr[idx]
+                                                           : mixed[ulong(idx - 3u) * p.x_stride + ch_k];
+        }
+    }
+
+    float S[32];
+    for (uint i = 0u; i < 32u; ++i) {
+        S[i] = state_in[sbase + ulong(kb + i) * QW4_GDN_DV + v];
+    }
+
+    const float dtb = qw4_bf2f(dt_bias[j]);
+    const float neg_exp_alog = -precise::exp(qw4_bf2f(a_log[j]));
+    const ulong ab_base_a = ulong(tg.z) * p.a_row_step;
+    const ulong ab_base_b = ulong(tg.z) * p.b_row_step;
+
+    for (uint r = 0u; r < R; ++r) {
+        device const ushort* mrow = mixed + ulong(r) * p.x_stride;
+        const ushort qraw_bits = mrow[ch_q];
+        const ushort kraw_bits = mrow[ch_k];
+
+        float qacc = 0.0f;
+        qacc = fma(cwq0, qw4_bf2f(wq0), qacc);
+        qacc = fma(cwq1, qw4_bf2f(wq1), qacc);
+        qacc = fma(cwq2, qw4_bf2f(wq2), qacc);
+        qacc = fma(cwq3, qw4_bf2f(qraw_bits), qacc);
+        const ushort qbits = qw4_f2bf(qw4_silu(qw4_rA(qacc)));
+        wq0 = wq1; wq1 = wq2; wq2 = qraw_bits;
+
+        float kacc = 0.0f;
+        kacc = fma(cwk0, qw4_bf2f(wk0), kacc);
+        kacc = fma(cwk1, qw4_bf2f(wk1), kacc);
+        kacc = fma(cwk2, qw4_bf2f(wk2), kacc);
+        kacc = fma(cwk3, qw4_bf2f(kraw_bits), kacc);
+        const ushort kbits = qw4_f2bf(qw4_silu(qw4_rA(kacc)));
+        wk0 = wk1; wk1 = wk2; wk2 = kraw_bits;
+
+        ushort vraw_bits = 0u;
+        ushort vbits = 0u;
+        if (sgi == 0u) {
+            vraw_bits = mrow[ch_v];
+            float vacc = 0.0f;
+            vacc = fma(cwv0, qw4_bf2f(wv0), vacc);
+            vacc = fma(cwv1, qw4_bf2f(wv1), vacc);
+            vacc = fma(cwv2, qw4_bf2f(wv2), vacc);
+            vacc = fma(cwv3, qw4_bf2f(vraw_bits), vacc);
+            vbits = qw4_f2bf(qw4_silu(qw4_rA(vacc)));
+            wv0 = wv1; wv1 = wv2; wv2 = vraw_bits;
+            tg_v[lane] = vbits;
+        }
+
+        const float kraw = qw4_bf2f(kbits);
+        const float qraw = qw4_bf2f(qbits);
+        const float ks = qw4_simd_sum(kraw * kraw);
+        const float qs = qw4_simd_sum(qraw * qraw);
+        if (lane == 0u) {
+            tg_red[0][sgi] = ks;
+            tg_red[1][sgi] = qs;
+        }
+        const float bv = qw4_bf2f(b[ab_base_b + ulong(r) * p.b_stride + j]);
+        const float bt = qw4_rA(qw4_sigmoid(bv));
+        const float av = qw4_bf2f(a[ab_base_a + ulong(r) * p.a_stride + j]);
+        const float gt = neg_exp_alog * qw4_softplus(av + dtb);
+        const float decay = precise::exp(gt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float ssk = ((tg_red[0][0] + tg_red[0][1]) + tg_red[0][2]) + tg_red[0][3];
+        const float ssq = ((tg_red[1][0] + tg_red[1][1]) + tg_red[1][2]) + tg_red[1][3];
+        tg_k[tid] = kraw * precise::rsqrt(ssk + kQw4L2Eps);
+        tg_q[tid] = (qraw * precise::rsqrt(ssq + kQw4L2Eps)) * kQw4QScale;
+        const float vf = qw4_bf2f(tg_v[lane]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            S[i] = S[i] * decay;
+            acc = fma(S[i], tg_k[kb + i], acc);
+        }
+        tg_part[sgi][lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float kv = ((tg_part[0][lane] + tg_part[1][lane]) + tg_part[2][lane]) + tg_part[3][lane];
+        const float delta = (vf - kv) * bt;
+        for (uint i = 0u; i < 32u; ++i) {
+            S[i] = fma(tg_k[kb + i], delta, S[i]);
+        }
+
+        if (p.write_out != 0u) {
+            float oacc = 0.0f;
+            for (uint i = 0u; i < 32u; ++i) {
+                oacc = fma(S[i], tg_q[kb + i], oacc);
+            }
+            tg_part_o[sgi][lane] = oacc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                const float o = ((tg_part_o[0][lane] + tg_part_o[1][lane]) + tg_part_o[2][lane]) + tg_part_o[3][lane];
+                out[(ulong(r) * p.hv + j) * QW4_GDN_DV + v] = qw4_f2bf(o);
+            }
+        }
+        if (ALLOW_TAPE && p.write_tape != 0u && r + 1u < R) {
+            device uchar* trow = tape + ulong(r) * p.tape_row_bytes;
+            device ushort* tmix = reinterpret_cast<device ushort*>(trow + p.tape_mixed_off);
+            if (sgi == 0u) {
+                reinterpret_cast<device ushort*>(trow + qw4_tape_v_off(p.hk))[j * QW4_GDN_DV + v] = vbits;
+                tmix[ch_v] = vraw_bits;
+            }
+            if (is_qk_owner) {
+                reinterpret_cast<device ushort*>(trow)[hk * QW4_GDN_DK + tid] = kbits;
+                tmix[ch_q] = qraw_bits;
+                tmix[ch_k] = kraw_bits;
+            }
+            if (slice == 0u && tid == 0u) {
+                reinterpret_cast<device float*>(trow + qw4_tape_g_off(p.hk, p.hv))[j] = gt;
+                reinterpret_cast<device float*>(trow + qw4_tape_b_off(p.hk, p.hv))[j] = bt;
+            }
+        }
+        if (r + 1u < R) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (uint i = 0u; i < 32u; ++i) {
+        state_out[sbase + ulong(kb + i) * QW4_GDN_DV + v] = S[i];
+    }
+}
+
+// Grid (4, Hv, 1) x 128. Buffers: 0..11 (12 buffers), 12 params.
+kernel void qw4_gdn_conv_recurrent_gates(
+    device const ushort*                     mixed          [[buffer(0)]],
+    device const ushort*                     conv_state_in  [[buffer(1)]],
+    device const ushort*                     conv_w         [[buffer(2)]],
+    device ushort*                           conv_state_out [[buffer(3)]],
+    device const ushort*                     a              [[buffer(4)]],
+    device const ushort*                     b              [[buffer(5)]],
+    device const ushort*                     a_log          [[buffer(6)]],
+    device const ushort*                     dt_bias        [[buffer(7)]],
+    device const float*                      state_in       [[buffer(8)]],
+    device float*                            state_out      [[buffer(9)]],
+    device ushort*                           out            [[buffer(10)]],
+    device uchar*                            tape           [[buffer(11)]],
+    constant Qw4GdnConvRecurrentGatesParams& p              [[buffer(12)]],
+    uint3                                    tg             [[threadgroup_position_in_grid]],
+    uint                                     tid            [[thread_index_in_threadgroup]],
+    uint                                     sgi            [[simdgroup_index_in_threadgroup]],
+    uint                                     lane           [[thread_index_in_simdgroup]])
+{
+    threadgroup float  tg_k[QW4_GDN_DK];
+    threadgroup float  tg_q[QW4_GDN_DK];
+    threadgroup float  tg_red[2][4];
+    threadgroup float  tg_part[4][32];
+    threadgroup float  tg_part_o[4][32];
+    threadgroup ushort tg_v[32];
+    qw4_gdn_conv_recurrent_gates_body<true>(mixed, conv_state_in, conv_w, conv_state_out,
+                                            a, b, a_log, dt_bias, state_in, state_out, out, tape, p,
+                                            tg_k, tg_q, tg_red, tg_part, tg_part_o, tg_v, tg, tid, sgi, lane);
+}
+
+// Grid (4, Hv, B) x 128. Buffers: 0..5 (6 buffers), 6 params.
+kernel void qw4_gdn_conv_recurrent_batch_gates(
+    device const Qw4GdnConvBatchGatesSlot*   slots   [[buffer(0)]],
+    device const ushort*                     conv_w  [[buffer(1)]],
+    device const ushort*                     a       [[buffer(2)]],
+    device const ushort*                     b       [[buffer(3)]],
+    device const ushort*                     a_log   [[buffer(4)]],
+    device const ushort*                     dt_bias [[buffer(5)]],
+    constant Qw4GdnConvRecurrentGatesParams& p       [[buffer(6)]],
+    uint3                                    tg      [[threadgroup_position_in_grid]],
+    uint                                     tid     [[thread_index_in_threadgroup]],
+    uint                                     sgi     [[simdgroup_index_in_threadgroup]],
+    uint                                     lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup float  tg_k[QW4_GDN_DK];
+    threadgroup float  tg_q[QW4_GDN_DK];
+    threadgroup float  tg_red[2][4];
+    threadgroup float  tg_part[4][32];
+    threadgroup float  tg_part_o[4][32];
+    threadgroup ushort tg_v[32];
+    device const Qw4GdnConvBatchGatesSlot& sl = slots[tg.z];
+    qw4_gdn_conv_recurrent_gates_body<false>(sl.mixed, sl.conv_state_in, conv_w, sl.conv_state_out,
+                                             a, b, a_log, dt_bias, sl.state_in, sl.state_out, sl.out, nullptr, p,
+                                             tg_k, tg_q, tg_red, tg_part, tg_part_o, tg_v, tg, tid, sgi, lane);
+}
