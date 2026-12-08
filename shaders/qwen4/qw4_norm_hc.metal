@@ -60,6 +60,156 @@ kernel void qw4_rmsnorm(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Phase K / P6k: qw4_rmsnorm_v8 — 16-byte (8 x BF16) aligned fast path of qw4_rmsnorm, 0-bit identical.
+// The row segment is staged into threadgroup memory with uint4 loads, then every thread re-reads its ORIGINAL
+// strided elements c = tid, tid + 256, ... (ascending) for the fma chain, so the per-thread chain and the 256-thread
+// qw4_tg_sum256 tree are unchanged; the elementwise output pass is vectorised (uint4 x / w loads, uint4 y store).
+// Requires: seg_len % 8 == 0, seg_len <= 4096, every x / y / w stride a multiple of 8 and 16-byte aligned views.
+// Buffers / grid: as qw4_rmsnorm.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_rmsnorm_v8(
+    device const ushort*       x    [[buffer(0)]],
+    device const ushort*       w    [[buffer(1)]],
+    device ushort*             y    [[buffer(2)]],
+    constant Qw4RmsNormParams& p    [[buffer(3)]],
+    uint2                      tg   [[threadgroup_position_in_grid]],
+    uint                       tid  [[thread_index_in_threadgroup]],
+    uint                       sg   [[simdgroup_index_in_threadgroup]],
+    uint                       lane [[thread_index_in_simdgroup]])
+{
+    threadgroup uint4 xs4[512];
+    threadgroup float red[8];
+    const uint j = tg.x;
+    const uint r = tg.y;
+    const uint L = p.seg_len;
+    const uint L8 = L >> 3;
+    device const ushort* xin = x + ulong(r) * p.x_row_stride + ulong(j) * p.x_seg_stride;
+    device ushort*       yout = y + ulong(r) * p.y_row_stride + ulong(j) * p.y_seg_stride;
+    device const uint4*  x4 = reinterpret_cast<device const uint4*>(xin);
+    for (uint i = tid; i < L8; i += 256u) {
+        xs4[i] = x4[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const ushort* xs = reinterpret_cast<threadgroup const ushort*>(xs4);
+
+    float ss = 0.0f;
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = qw4_bf2f(xs[c]);
+        ss = fma(v, v, ss);
+    }
+    const float total = qw4_tg_sum256(ss, red, sg, lane);
+    const float mean = precise::divide(total, float(L));
+    const float rs = precise::rsqrt(mean + p.eps);
+    const uint wsegs = max(p.w_len / L, 1u);
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(w + ulong(j % wsegs) * L);
+    device uint4*       y4 = reinterpret_cast<device uint4*>(yout);
+    for (uint i = tid; i < L8; i += 256u) {
+        float xf[8];
+        float wf[8];
+        qw4_unpack8(xs4[i], xf);
+        qw4_unpack8(w4[i], wf);
+        uint o[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < 4u; ++q) {
+            const float g0 = (p.add_one != 0u) ? (1.0f + wf[2u * q]) : wf[2u * q];
+            const float g1 = (p.add_one != 0u) ? (1.0f + wf[2u * q + 1u]) : wf[2u * q + 1u];
+            const uint lo = uint(qw4_f2bf((xf[2u * q] * rs) * g0));
+            const uint hi = uint(qw4_f2bf((xf[2u * q + 1u] * rs) * g1));
+            o[q] = lo | (hi << 16);
+        }
+        y4[i] = uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase K / P6k: qw4_hc_down_inj_gemv — ONE launch for the HcRead W_dn (n_dn = rank rows, hc_act = 1) and W_inj
+// (n_inj = hc_count rows, hc_act = 2) BF16 GEMVs. Per (row, output) arithmetic is line-for-line
+// qw4_bf16_gemv_rf's aligned path (lane chunk chain c = lane, lane + 32, ... ascending, 8-element fma chain,
+// qw4_simd_sum xor tree, rA, qw4_hc_act_bits) => 0-bit identical to the two bf16_gemv launches.
+// Buffers: 0 x BF16 [R, x_stride] | 1 W_dn BF16 [n_dn, K] | 2 W_inj BF16 [n_inj, K] | 3 a BF16 [R, a_stride]
+//          4 inj BF16 [R, inj_stride] | 5 params.   K % 8 == 0, 16-byte aligned x / W_dn / W_inj.
+// Grid: (ceil((n_dn + n_inj) / 4), ceil(rows / RMAX)) x 128 threads (4 simdgroups, one output each).
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4HcDownInjParams {
+    uint rows;
+    uint k;
+    uint n_dn;
+    uint n_inj;
+    uint x_stride;
+    uint a_stride;
+    uint inj_stride;
+    uint hc_count;
+};
+static_assert(sizeof(Qw4HcDownInjParams) == 32, "Qw4HcDownInjParams layout");
+
+template <uint RMAX>
+kernel void qw4_hc_down_inj_gemv(
+    device const ushort*          x     [[buffer(0)]],
+    device const ushort*          w_dn  [[buffer(1)]],
+    device const ushort*          w_inj [[buffer(2)]],
+    device ushort*                a_out [[buffer(3)]],
+    device ushort*                inj_out [[buffer(4)]],
+    constant Qw4HcDownInjParams&  p     [[buffer(5)]],
+    uint2                         tg    [[threadgroup_position_in_grid]],
+    uint                          sg    [[simdgroup_index_in_threadgroup]],
+    uint                          lane  [[thread_index_in_simdgroup]])
+{
+    const uint n    = tg.x * 4u + sg;
+    const uint row0 = tg.y * RMAX;
+    if (n >= p.n_dn + p.n_inj || row0 >= p.rows) {
+        return; // uniform per simdgroup
+    }
+    const bool  is_inj = n >= p.n_dn;
+    const uint  R  = min(p.rows - row0, RMAX);
+    const uint  kv = p.k >> 3;
+    device const ushort* wrow = is_inj ? (w_inj + ulong(n - p.n_dn) * ulong(p.k)) : (w_dn + ulong(n) * ulong(p.k));
+    float acc[RMAX];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < RMAX; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint c = lane; c < kv; c += 32u) {
+        float wf[8];
+        qw4_unpack8(*reinterpret_cast<device const uint4*>(wrow + ulong(c) * 8u), wf);
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < RMAX; ++r) {
+            if (r < R) {
+                float xf[8];
+                qw4_unpack8(*reinterpret_cast<device const uint4*>(x + ulong(row0 + r) * ulong(p.x_stride) +
+                                                                   ulong(c) * 8u), xf);
+                float a = acc[r];
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0u; e < 8u; ++e) {
+                    a = fma(wf[e], xf[e], a);
+                }
+                acc[r] = a;
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < RMAX; ++r) {
+        if (r < R) {
+            const float s = qw4_simd_sum(acc[r]);
+            if (lane == (r & 31u)) {
+                const ushort yb = qw4_hc_act_bits(qw4_f2bf(s), is_inj ? 2u : 1u, p.hc_count);
+                if (is_inj) {
+                    inj_out[ulong(row0 + r) * p.inj_stride + (n - p.n_dn)] = yb;
+                } else {
+                    a_out[ulong(row0 + r) * p.a_stride + n] = yb;
+                }
+            }
+        }
+    }
+}
+
+#define QW4_HC_DOWN_INJ_SIG                                                                                 \
+    device const ushort*, device const ushort*, device const ushort*, device ushort*, device ushort*,      \
+    constant Qw4HcDownInjParams&, uint2, uint, uint
+template [[host_name("qw4_hc_down_inj_gemv_r4")]] kernel void qw4_hc_down_inj_gemv<4u>(QW4_HC_DOWN_INJ_SIG);
+template [[host_name("qw4_hc_down_inj_gemv_r8")]] kernel void qw4_hc_down_inj_gemv<8u>(QW4_HC_DOWN_INJ_SIG);
+#undef QW4_HC_DOWN_INJ_SIG
+
+// ---------------------------------------------------------------------------------------------------------
 // qw4_rmsnorm_gated. Buffers: 0 o BF16 [R, H*dim] | 1 z BF16 | 2 w BF16 [dim] | 3 y BF16 | 4 params.
 // Grid (heads, rows) x 32 (one simdgroup per (row, head)).
 // ---------------------------------------------------------------------------------------------------------

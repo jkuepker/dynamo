@@ -255,6 +255,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6h_dq_nax_opt       = !env_flag("DYNAMO_NO_P6H_DQ_NAX_OPT");
     opts_.p6h_dq_moe_zcg       = env_flag("DYNAMO_P6H_DQ_MOE_ZCG");
     opts_.p6j_dq_moe_prefill   = !env_flag("DYNAMO_NO_P6J_DQ_MOE_PREFILL");
+    opts_.p6k_decode_fuse      = !env_flag("DYNAMO_NO_P6K_DECODE_FUSE");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -828,6 +829,14 @@ Status Qwen4Kernels::rmsnorm(MetalCommandStream& s, const RmsNormArgs& a) const 
     QW4_REQUIRE(has(a.y, span(a.rows, yrs, 0, 2) + span(a.n_seg, yss, a.seg_len, 2)), "rmsnorm: y view too small");
     Qw4RmsNormParams p{a.rows, a.n_seg, a.seg_len, xrs, xss, yrs, yss, wl, a.add_one ? 1u : 0u, a.eps, 0, 0};
     const std::array<BufferView, 3> bufs = {a.x, a.w, a.y};
+    // P6k: uint4 (8 x BF16) threadgroup-staged fast path, 0-bit identical to qw4_rmsnorm (same per-thread fma chain
+    // and 256-thread tree). 1.44x-1.61x at the HcRead geometry (n_seg = 4, L = 2048, R = 1..16).
+    if (opts_.p6k_decode_fuse && a.seg_len >= 1024u && a.seg_len <= 4096u && (a.seg_len % 8u) == 0 &&
+        (xss % 8u) == 0 && (xrs % 8u) == 0 && (yss % 8u) == 0 && (yrs % 8u) == 0 && a16(a.x) && a16(a.w) &&
+        a16(a.y)) {
+        encode(s, pipeline(Kernel::RmsNormV8), a.n_seg, a.rows, 1, 256, bufs, p);
+        return Status::Ok();
+    }
     encode(s, pipeline(Kernel::RmsNorm), a.n_seg, a.rows, 1, 256, bufs, p);
     return Status::Ok();
 }
@@ -913,6 +922,29 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
     n.w_len = W; n.add_one = true; n.eps = a.eps;
     QW4_TRY(rmsnorm(s, n));
     barrier(s);
+
+    // P6k: W_dn (rank rows, hc_act 1) + W_inj (hc_count rows, hc_act 2) in ONE launch, 0-bit identical to the two
+    // GEMVs below. Routed only where the paired ABBA beat the 2-launch baseline >= 1.03x (R = 2: 1.391x, R = 8:
+    // 1.040x); R = 1 / 3..7 measured 0.984x..1.030x (kept 2 launches).
+    if (opts_.p6k_decode_fuse && a.has_inj && (a.rows == 2u || a.rows == 8u) && (W % 8u) == 0 &&
+        a.rank + a.hc_count <= 4096u && a16(a.normed) && a16(a.w_down) && a16(a.w_inj) &&
+        has(a.normed, uint64_t(a.rows) * W * 2u) && has(a.w_down, uint64_t(a.rank) * W * 2u) &&
+        has(a.w_inj, uint64_t(a.hc_count) * W * 2u)) {
+        struct P6kDownInjParams {
+            uint32_t rows, k, n_dn, n_inj, x_stride, a_stride, inj_stride, hc_count;
+        } dp{a.rows, W, a.rank, a.hc_count, W, a.rank, a.hc_count, a.hc_count};
+        static_assert(sizeof(P6kDownInjParams) == 32, "P6kDownInjParams must match Qw4HcDownInjParams (qw4_norm_hc.metal)");
+        const bool r8 = a.rows > 4u;
+        const uint32_t tiles = r8 ? 1u : ceil_div(a.rows, 4u);
+        const std::array<BufferView, 5> db = {a.normed, a.w_down, a.w_inj, a.a, a.inj};
+        encode(s, pipeline(r8 ? Kernel::HcDownInjGemvR8 : Kernel::HcDownInjGemvR4), ceil_div(a.rank + a.hc_count, 4u),
+               tiles, 1, 128, db, dp);
+        barrier(s);
+        HcUpMixArgs m{};
+        m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = a.rows; m.d_model = a.d_model;
+        m.hc_count = a.hc_count; m.rank = a.rank; m.tap = a.tap; m.tap_stride = a.tap_stride;
+        return hc_up_mix(s, m);
+    }
 
     Bf16GemvArgs g{};
     g.x = a.normed; g.w = a.w_down; g.y = a.a; g.rows = a.rows; g.n = a.rank; g.k = W;

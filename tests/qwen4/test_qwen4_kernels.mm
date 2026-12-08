@@ -305,6 +305,7 @@ struct OptsGuard {
 // Every M5 switch off (= all DYNAMO_NO_QW4_M5_*=1): the exact M4 dispatch sequences.
 void clear_m5(Qwen4KernelOpts& o) {
     o.m5_gemv_2d = o.m5_batch_screen = o.m5_q4_draft = o.m5_fuse_norm_rope = o.m5_replay_all = false;
+    o.p6k_decode_fuse = false; // M2 / M3 / M4 baselines never take the Phase K routes
 }
 
 Qwen4KernelOpts m2_opts() {
@@ -7593,6 +7594,203 @@ void test_p6j_bench() {
     }
 }
 
+// =========================================================================================================
+// Phase K / P6k decode fusions (each IEEE-strict, 0-bit identical to the path it replaces; rollback
+// DYNAMO_NO_P6K_DECODE_FUSE=1 -> Qwen4KernelOpts::p6k_decode_fuse = false restores the exact previous dispatches).
+//   SHIPPED : qw4_rmsnorm_v8 (uint4 8-BF16 aligned path inside rmsnorm()), qw4_hc_down_inj_gemv (W_dn + W_inj in ONE
+//             launch inside hc_read_fused(), R = 2 and 8 only).
+//   DROPPED (measured losers, kernels removed; every one passed 0-bit parity): R = 5..8 fused lm_head argmax at
+//             NSG = 2 / 4 (0.896x-0.990x), qw4_hc_up_mix_wht128 RR = 1/2/4 and cooperative 64-TG last-arriver split
+//             (0.218x-0.889x), W_dn + W_inj fusion at R = 1, 3..7 (0.984x-1.030x, range crossing 1.0).
+// =========================================================================================================
+Qwen4KernelOpts p6k_off_opts() {
+    Qwen4KernelOpts o = m5_default_opts();
+    o.p6k_decode_fuse = false;
+    return o;
+}
+
+void test_p6k_norm() {
+    std::printf("\n[test_p6k_norm] rmsnorm(): P6k uint4 qw4_rmsnorm_v8 route == qw4_rmsnorm (0-bit), rollback, paired ABBA\n");
+    {
+        MetalPipeline pv8;
+        REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_rmsnorm_v8", &pv8));
+    }
+    struct Case {
+        uint32_t rows, n_seg, L, w_len, add_one, row_pad, seg_pad, x_off16;
+    };
+    const Case cases[] = {
+        {1, 4, 2048, 8192, 1, 0, 0, 0},  {2, 4, 2048, 8192, 1, 0, 0, 0},  {5, 4, 2048, 8192, 1, 8, 0, 0},
+        {8, 4, 2048, 8192, 1, 0, 8, 0},  {16, 4, 2048, 8192, 1, 0, 0, 0}, {3, 1, 2048, 2048, 0, 0, 0, 0},
+        {2, 4, 2048, 2048, 1, 16, 0, 0}, {2, 2, 4096, 8192, 1, 0, 0, 0},  {3, 6, 1024, 6144, 1, 8, 0, 0},
+        {4, 8, 1024, 4096, 1, 0, 8, 0},  {7, 4, 1024, 4096, 0, 24, 0, 0},
+        // un-routed (fall back to qw4_rmsnorm): short L, ragged L, odd strides, misaligned view, > 4096
+        {1, 32, 128, 128, 0, 0, 0, 0},   {3, 6, 136, 816, 1, 8, 0, 0},   {2, 4, 2048, 8192, 1, 3, 0, 0},
+        {2, 4, 2048, 8192, 1, 0, 0, 3},  {1, 2, 8192, 8192, 1, 0, 0, 0},  {2, 4, 2048, 8192, 1, 0, 0, 8},
+    };
+    const Qwen4KernelOpts on = m5_default_opts(), off = p6k_off_opts();
+    for (const Case& c : cases) {
+        const uint32_t xss = c.L + c.seg_pad, xrs = c.n_seg * xss + c.row_pad;
+        Buf x = make_buf(uint64_t(c.rows) * xrs * 2u + 64u), wv = make_buf(uint64_t(c.w_len) * 2u + 64u);
+        Buf y_ref = make_buf(uint64_t(c.rows) * xrs * 2u + 64u), y_got = make_buf(uint64_t(c.rows) * xrs * 2u + 64u);
+        fast_bf16(x.as<uint16_t>(), size_t(c.rows) * xrs, 3.0f);
+        fast_bf16(wv.as<uint16_t>(), c.w_len, 0.5f);
+        auto enc = [&](MetalCommandStream& s, const Buf& y) {
+            RmsNormArgs n{};
+            n.x = x.from(uint64_t(c.x_off16) * 2u); n.w = wv.view(); n.y = y.view(); n.rows = c.rows; n.n_seg = c.n_seg;
+            n.seg_len = c.L; n.x_row_stride = xrs; n.x_seg_stride = xss; n.y_row_stride = xrs; n.y_seg_stride = xss;
+            n.w_len = c.w_len; n.add_one = c.add_one != 0u;
+            return K().rmsnorm(s, n);
+        };
+        fill_sentinel(y_ref);
+        fill_sentinel(y_got);
+        OptsGuard g(off);
+        const bool ok1 = run_frame([&](MetalCommandStream& s) { return enc(s, y_ref); }).ok();
+        K().set_opts(on);
+        const bool ok2 = run_frame([&](MetalCommandStream& s) { return enc(s, y_got); }).ok();
+        report(ok1 && ok2 && same_bytes(y_ref.as<uint8_t>(), y_got.as<uint8_t>(), size_t(y_ref.bytes())),
+               "rmsnorm P6k on == off rows=%u n_seg=%u L=%u w_len=%u add_one=%u pads=%u/%u off=%u (0-bit)", c.rows,
+               c.n_seg, c.L, c.w_len, c.add_one, c.row_pad, c.seg_pad, c.x_off16);
+    }
+    // Paired ABBA (A = P6k on, B = off): HcRead hc_norm geometry plus the other routed shapes.
+    struct Bench {
+        uint32_t rows, n_seg, L, w_len;
+    };
+    const Bench bench[] = {{1, 4, 2048, 8192}, {2, 4, 2048, 8192}, {4, 4, 2048, 8192}, {8, 4, 2048, 8192},
+                           {16, 4, 2048, 8192}, {1, 1, 2048, 2048}, {4, 1, 2048, 2048}, {1, 2, 4096, 8192},
+                           {2, 8, 1024, 8192}};
+    for (const Bench& b : bench) {
+        const uint32_t xrs = b.n_seg * b.L;
+        Buf x = make_buf(uint64_t(b.rows) * xrs * 2u), wv = make_buf(uint64_t(b.w_len) * 2u),
+            y = make_buf(uint64_t(b.rows) * xrs * 2u);
+        fast_bf16(x.as<uint16_t>(), size_t(b.rows) * xrs, 3.0f);
+        fast_bf16(wv.as<uint16_t>(), b.w_len, 0.5f);
+        char label[96];
+        std::snprintf(label, sizeof label, "P6k rmsnorm_v8 R=%u n_seg=%u L=%u", b.rows, b.n_seg, b.L);
+        abba_opts(label, double(b.rows) * xrs * 4.0, 300, off, on, [&](MetalCommandStream& s) {
+            RmsNormArgs n{};
+            n.x = x.view(); n.w = wv.view(); n.y = y.view(); n.rows = b.rows; n.n_seg = b.n_seg; n.seg_len = b.L;
+            n.w_len = b.w_len; n.add_one = true;
+            return K().rmsnorm(s, n);
+        });
+    }
+}
+
+struct P6kDownInjParams {
+    uint32_t rows, k, n_dn, n_inj, x_stride, a_stride, inj_stride, hc_count;
+};
+static_assert(sizeof(P6kDownInjParams) == 32, "P6kDownInjParams layout");
+
+void test_p6k_hc() {
+    std::printf("\n[test_p6k_hc] HcRead W_dn + W_inj ONE launch (qw4_hc_down_inj_gemv): 0-bit vs 2 launches, rollback, paired ABBA\n");
+    MetalPipeline pv[2];
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r4", &pv[0]));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r8", &pv[1]));
+    const uint32_t D = 2048u, hc = 4u, RANK = 256u, W = hc * D, NW = 40u, tap_stride = D * 2u;
+    const Qwen4KernelOpts on = m5_default_opts(), off = p6k_off_opts();
+    Buf wdn = make_buf(uint64_t(NW) * RANK * W * 2u), winj = make_buf(uint64_t(NW) * hc * W * 2u),
+        wup = make_buf(uint64_t(NW) * W * RANK * 2u);
+    Buf x = make_buf(16u * W * 2u), wnorm = make_buf(W * 2u), normed = make_buf(16u * W * 2u);
+    Buf a = make_buf(16u * RANK * 2u), d = make_buf(16u * RANK * 2u), u = make_buf(16u * W * 2u),
+        inj_raw = make_buf(16u * hc * 2u);
+    Buf xin_ref = make_buf(16u * D * 2u), xin_got = make_buf(16u * D * 2u), inj_ref = make_buf(16u * hc * 2u),
+        inj_got = make_buf(16u * hc * 2u), a_ref = make_buf(16u * RANK * 2u), a_got = make_buf(16u * RANK * 2u),
+        tap_ref = make_buf(16u * tap_stride * 2u), tap_got = make_buf(16u * tap_stride * 2u);
+    fast_bf16(wdn.as<uint16_t>(), size_t(NW) * RANK * W, 0.05f);
+    fast_bf16(winj.as<uint16_t>(), size_t(NW) * hc * W, 0.05f);
+    fast_bf16(wup.as<uint16_t>(), size_t(NW) * W * RANK, 0.3f);
+    fast_bf16(x.as<uint16_t>(), size_t(16) * W, 3.0f);
+    fast_bf16(wnorm.as<uint16_t>(), W, 0.5f);
+
+    auto hc_enc = [&](MetalCommandStream& s, uint32_t R, uint32_t wi, const Buf& xin, const Buf& inj, const Buf& aa,
+                      const Buf* tap) -> Status {
+        HcReadArgs h{};
+        h.x = x.view(); h.w_norm = wnorm.view();
+        h.w_down = wdn.at(uint64_t(wi) * RANK * W * 2u, uint64_t(RANK) * W * 2u);
+        h.w_up = wup.at(uint64_t(wi) * W * RANK * 2u, uint64_t(W) * RANK * 2u);
+        h.w_inj = winj.at(uint64_t(wi) * hc * W * 2u, uint64_t(hc) * W * 2u);
+        h.normed = normed.view(); h.d = d.view(); h.a = aa.view(); h.u = u.view(); h.inj_raw = inj_raw.view();
+        h.x_in = xin.view(); h.inj = inj.view(); h.rows = R; h.d_model = D; h.hc_count = hc; h.rank = RANK;
+        if (tap) { h.tap = tap->view(); h.tap_stride = tap_stride; }
+        return K().hc_read(s, h);
+    };
+    // End-to-end hc_read parity (a, inj, x_in, tap): P6k on == off, every R = 1..8, two weight layers, +/- tap.
+    for (uint32_t R = 1u; R <= 8u; ++R) {
+        for (uint32_t wi : {0u, 7u}) {
+            const bool use_tap = (R & 1u) != 0u;
+            fill_sentinel(xin_ref); fill_sentinel(xin_got); fill_sentinel(inj_ref); fill_sentinel(inj_got);
+            fill_sentinel(a_ref); fill_sentinel(a_got); fill_sentinel(tap_ref); fill_sentinel(tap_got);
+            OptsGuard g(off);
+            const bool ok1 = run_frame([&](MetalCommandStream& s) {
+                return hc_enc(s, R, wi, xin_ref, inj_ref, a_ref, use_tap ? &tap_ref : nullptr);
+            }).ok();
+            K().set_opts(on);
+            const bool ok2 = run_frame([&](MetalCommandStream& s) {
+                return hc_enc(s, R, wi, xin_got, inj_got, a_got, use_tap ? &tap_got : nullptr);
+            }).ok();
+            bool ok_t = true;
+            if (use_tap) {
+                for (uint32_t r = 0; r < R; ++r)
+                    ok_t = ok_t && same_bytes(tap_ref.as<uint16_t>() + size_t(r) * tap_stride,
+                                              tap_got.as<uint16_t>() + size_t(r) * tap_stride, size_t(D) * 2u);
+            }
+            const bool ok_a = same_bytes(a_ref.as<uint8_t>(), a_got.as<uint8_t>(), size_t(R) * RANK * 2u);
+            const bool ok_i = same_bytes(inj_ref.as<uint8_t>(), inj_got.as<uint8_t>(), size_t(R) * hc * 2u);
+            const bool ok_x = same_bytes(xin_ref.as<uint8_t>(), xin_got.as<uint8_t>(), size_t(R) * D * 2u);
+            report(ok1 && ok2 && ok_a && ok_i && ok_x && ok_t,
+                   "hc_read P6k on == off R=%u w=%u tap=%d (a=%d inj=%d x_in=%d tap=%d, 0-bit)", R, wi, int(use_tap),
+                   int(ok_a), int(ok_i), int(ok_x), int(ok_t));
+        }
+    }
+    // Isolated kernel (direct pipelines) vs the two bf16_gemv launches, R = 1..8 (R = 1 / 3..7 are reported, not routed).
+    auto base_enc = [&](MetalCommandStream& s, uint32_t R, uint32_t wi, const Buf& aa, const Buf& inj) -> Status {
+        Bf16GemvArgs g{};
+        g.x = x.view(); g.w = wdn.at(uint64_t(wi) * RANK * W * 2u, uint64_t(RANK) * W * 2u); g.y = aa.view();
+        g.x_stride = W; g.rows = R; g.n = RANK; g.k = W; g.hc_count = hc; g.hc_act = 1u;
+        TRY_ST(K().bf16_gemv(s, g));
+        g.w = winj.at(uint64_t(wi) * hc * W * 2u, uint64_t(hc) * W * 2u); g.y = inj.view(); g.n = hc; g.hc_act = 2u;
+        return K().bf16_gemv(s, g);
+    };
+    auto cand_enc = [&](MetalCommandStream& s, uint32_t R, uint32_t wi, const Buf& aa, const Buf& inj) -> Status {
+        const int v = R <= 4u ? 0 : 1;
+        const uint32_t rmax = v == 0 ? 4u : 8u;
+        P6kDownInjParams p{R, W, RANK, hc, W, RANK, hc, hc};
+        const BufferView bufs[5] = {x.view(), wdn.at(uint64_t(wi) * RANK * W * 2u, uint64_t(RANK) * W * 2u),
+                                    winj.at(uint64_t(wi) * hc * W * 2u, uint64_t(hc) * W * 2u), aa.view(), inj.view()};
+        s.dispatch_threadgroups(pv[v], (RANK + hc) / 4u, (R + rmax - 1u) / rmax, 1u, 128u, 1u, 1u, bufs, 5u, &p,
+                                sizeof(p));
+        return Status::Ok();
+    };
+    OptsGuard g0(m5_default_opts());
+    for (uint32_t R = 1u; R <= 8u; ++R) {
+        fill_sentinel(a_ref); fill_sentinel(a_got); fill_sentinel(inj_ref); fill_sentinel(inj_got);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return base_enc(s, R, 3u, a_ref, inj_ref); }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return cand_enc(s, R, 3u, a_got, inj_got); }));
+        const bool ok_a = count_sentinel_u16(a_got.as<uint16_t>(), size_t(R) * RANK) == 0 &&
+                          same_bytes(a_ref.as<uint8_t>(), a_got.as<uint8_t>(), size_t(R) * RANK * 2u);
+        const bool ok_i = count_sentinel_u16(inj_got.as<uint16_t>(), size_t(R) * hc) == 0 &&
+                          same_bytes(inj_ref.as<uint8_t>(), inj_got.as<uint8_t>(), size_t(R) * hc * 2u);
+        report(ok_a && ok_i, "qw4_hc_down_inj_gemv R=%u == bf16_gemv(a, act1) + bf16_gemv(inj, act2) (a=%d inj=%d, 0-bit)",
+               R, int(ok_a), int(ok_i));
+    }
+    for (uint32_t R = 1u; R <= 8u; ++R) {
+        uint32_t wb = 0u, wc = 0u;
+        char label[96];
+        std::snprintf(label, sizeof label, "P6k hc_down_inj_gemv R=%u (1 launch) vs 2 launches", R);
+        abba_pair(label, double(RANK + hc) * W * 2.0, 100,
+                  [&](MetalCommandStream& s) { return base_enc(s, R, wb++ % NW, a_ref, inj_ref); },
+                  [&](MetalCommandStream& s) { return cand_enc(s, R, wc++ % NW, a_got, inj_got); });
+    }
+    // End-to-end hc_read (norm + gemv + up_mix), A = P6k on, B = off.
+    for (uint32_t R = 1u; R <= 8u; ++R) {
+        uint32_t wi = 0u;
+        char label[96];
+        std::snprintf(label, sizeof label, "P6k hc_read e2e R=%u (rmsnorm_v8 + fused gemv)", R);
+        abba_opts(label, double(RANK * 2 + hc) * W * 2.0, 100, off, on, [&](MetalCommandStream& s) {
+            return hc_enc(s, R, wi++ % NW, xin_ref, inj_ref, a_ref, nullptr);
+        });
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -7695,6 +7893,8 @@ int main(int argc, char** argv) {
             {"p6ibench", test_p6i_bench},
             {"p6j_hc", test_p6j_hc},
             {"p6jbench", test_p6j_bench},
+            {"p6k_norm", test_p6k_norm},
+            {"p6k_hc", test_p6k_hc},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

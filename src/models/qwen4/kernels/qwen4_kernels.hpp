@@ -234,6 +234,10 @@ enum class Kernel : uint32_t {
     // ---- Phase J ----
     HcMixWht128,
     HcMixTapWht128,
+    // ---- Phase K ----
+    RmsNormV8,
+    HcDownInjGemvR4,
+    HcDownInjGemvR8,
     Count
 };
 
@@ -331,6 +335,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     // ---- Phase J ----
     "qw4_hc_mix_wht128",
     "qw4_hc_mix_tap_wht128",
+    // ---- Phase K ----
+    "qw4_rmsnorm_v8",
+    "qw4_hc_down_inj_gemv_r4",
+    "qw4_hc_down_inj_gemv_r8",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -367,8 +375,11 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::GdnConvRecurrentGates, "qw4_gdn_conv_recurrent_gates") &&
                   kernel_name_is(Kernel::HeadQ2ArgmaxStage1C4, "qw4_head_q2_argmax_stage1_c4") &&
                   kernel_name_is(Kernel::HcMixWht128, "qw4_hc_mix_wht128") &&
-                  kernel_name_is(Kernel::HcMixTapWht128, "qw4_hc_mix_tap_wht128"),
-              "M5 / P6 / P6h / P6i / P6j kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::HcMixTapWht128, "qw4_hc_mix_tap_wht128") &&
+                  kernel_name_is(Kernel::RmsNormV8, "qw4_rmsnorm_v8") &&
+                  kernel_name_is(Kernel::HcDownInjGemvR4, "qw4_hc_down_inj_gemv_r4") &&
+                  kernel_name_is(Kernel::HcDownInjGemvR8, "qw4_hc_down_inj_gemv_r8"),
+              "M5 / P6 / P6h / P6i / P6j / P6k kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -432,6 +443,7 @@ struct Qwen4KernelOpts {
     bool     p6h_dq_nax_opt     = true;  // !DYNAMO_NO_P6H_DQ_NAX_OPT
     bool     p6h_dq_moe_zcg     = false; // DYNAMO_P6H_DQ_MOE_ZCG=1 opt-in (16 KiB 2-TG/core wins +25% at 4K)
     bool     p6j_dq_moe_prefill = true;  // !DYNAMO_NO_P6J_DQ_MOE_PREFILL (BM=32xBN=128 MoE down)
+    bool     p6k_decode_fuse    = true;  // !DYNAMO_NO_P6K_DECODE_FUSE (Phase K decode fusions, each 0-bit exact)
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
