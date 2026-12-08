@@ -3075,7 +3075,7 @@ void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
     std::vector<std::vector<int32_t>> batch_prompts;
     for (uint32_t b = 0; b < 8; ++b) batch_prompts.push_back(make_ids(18u + 4u * b, 901u + b, 273, {}));
 
-    auto run_pair = [&](const fs::path& bundle, const char* tag) {
+    auto run_pair = [&](const fs::path& bundle, bool is_dq, const char* tag) {
         auto cfg_for = [&](SpecMode sm, uint32_t nseq) {
             EngineConfig c = make_cfg(bundle, 64, false);
             c.max_num_seqs = nseq;
@@ -3106,9 +3106,12 @@ void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
             if (!hscr) {
                 CHECK(bit_diff(rf.logits, rr.logits) == 0);
                 CHECK(bit_diff(rf.gen_logits, rr.gen_logits) == 0);
+            } else {
+                if (is_dq) CHECK(rf.logits.empty()); // p.screened prevents leaking scratch into rf.logits
+                CHECK(rf.gen_logits.empty());
             }
         }
-        // 2. MTP verify parity (fused vs rollback, and off == mtp 0-bit)
+        // 2. MTP verify parity (full logits + head_screen=true exercising Rv>=2 head_argmax_greedy)
         {
             DebugForwardOptions om;
             om.greedy_tokens = 16;
@@ -3119,6 +3122,16 @@ void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
             CHECK_OK(ef_off->debug_forward(prompt, om, &roff));
             CHECK(rf.gen_tokens == rr.gen_tokens && rf.gen_tokens == roff.gen_tokens);
             CHECK(bit_diff(rf.gen_logits, rr.gen_logits) == 0 && bit_diff(rf.gen_logits, roff.gen_logits) == 0);
+
+            DebugForwardOptions oms = om;
+            oms.head_screen = true;
+            oms.spec_k = 2u; // Rv <= 3 exercises head_argmax_greedy (1..4) with sd.logits == nullptr
+            DebugForwardResult rfs, rrs;
+            CHECK_OK(ef_mtp->debug_forward(prompt, oms, &rfs));
+            CHECK_OK(er_mtp->debug_forward(prompt, oms, &rrs));
+            CHECK(rfs.gen_tokens == rf.gen_tokens && rrs.gen_tokens == rf.gen_tokens);
+            if (is_dq) CHECK(rfs.logits.empty());
+            CHECK(rfs.gen_logits.empty());
         }
         // 3. Batched decode B=1,4,8 with head_screen=false and head_screen=true
         for (uint32_t B : {1u, 4u, 8u}) {
@@ -3138,8 +3151,8 @@ void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
         std::printf("[P6h rollback] %-5s DYNAMO_NO_P6H_DECODE_FUSE=1 vs fused (decode, head_screen, mtp, batch B=1,4,8): 0-bit PASS\n",
                     tag);
     };
-    run_pair(fx / "tiny-dq.dynamo", "dq");
-    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", "fp8");
+    run_pair(fx / "tiny-dq.dynamo", true, "dq");
+    if (have_fp8) run_pair(fx / "tiny-fp8.dynamo", false, "fp8");
 }
 
 // Returns 77 when the fixture could not be produced for environmental reasons.

@@ -312,7 +312,7 @@ kernel void qw4_philox_fill(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Phase H: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..8, 0-bit == dyn_dq_gemv_i8 + qw4_argmax).
+// Phase H: Fused greedy DynamoQ WHT-INT8 lm_head + argmax (R = 1..4, 0-bit == dyn_dq_gemv_i8 + qw4_argmax).
 // Eliminates writing and reading R x vocab FP32 logits + intermediate barrier.
 // Stage 1: qw4_dq_lm_head_argmax_i8 (R = 1..4, NSG = 8 => 256 threads/TG, 32 rows/TG, 0-bit exact).
 //   Buffers: 0 w (I8 [N, K]) | 1 s (F16|BF16 [N, K/G]) | 2 x~ (F32 [R, x_stride])

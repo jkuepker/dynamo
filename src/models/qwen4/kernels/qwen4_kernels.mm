@@ -1451,7 +1451,8 @@ Status Qwen4Kernels::attn_common(MetalCommandStream& s, const AttnArgs& a, Kerne
     QW4_REQUIRE(ready_, "attn: kernels not initialised");
     Qw4AttnParams p{};
     QW4_TRY(attn_check(a, (k == Kernel::AttnDecode || k == Kernel::AttnDecodeWht128) ? QW4_MAX_ROWS : 0xFFFFFFFFu, &p));
-    if (w != nullptr && w->x_rot.valid() && k == Kernel::AttnDecode) {
+    if (w != nullptr && k == Kernel::AttnDecode) {
+        QW4_REQUIRE(w->x_rot.valid(), "attn_decode_wht128: x_rot must be valid");
         const uint32_t rs = or_default(w->rot_stride, a.heads * a.head_dim);
         QW4_REQUIRE((a.head_dim % 128u) == 0 && p.o_head_stride == a.head_dim &&
                         rs >= a.heads * a.head_dim && (rs % 4u) == 0 && w->sign_mode <= 2u &&

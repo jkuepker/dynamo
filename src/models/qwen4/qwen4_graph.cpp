@@ -3273,6 +3273,7 @@ struct Qwen4Engine::Impl {
             barrier();
             const bool pscr = p.head == Head::Last && p.pick == Pick::Argmax && p.screen && !p.collect &&
                               !no_m5_batch_screen && screen_allowed();
+            bool fused_head = false;
             if (pscr) {
                 // M5: prompt-end greedy pick through the exact 1-row HeadScreen (0-bit == lm_head + argmax).
                 Q4_TRY(single_screen(sc.h.view(0, uint64_t(D) * 2u), sc.logits.view(0, uint64_t(V) * 4u),
@@ -3281,7 +3282,7 @@ struct Qwen4Engine::Impl {
             } else if (p.head == Head::Last) {
                 if (p.pick == Pick::Argmax && p.screen && !p.collect && can_dq_lm_head_argmax(1u)) {
                     Q4_TRY(head_argmax_greedy(sc.h.view(), 1u));
-                    if (p.screened != nullptr) *p.screened = true;
+                    fused_head = true;
                 } else {
                     Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), 1));
                     barrier();
@@ -3298,7 +3299,7 @@ struct Qwen4Engine::Impl {
                     }
                 }
             }
-            if (p.screened != nullptr) *p.screened = pscr;
+            if (p.screened != nullptr) *p.screened = pscr || fused_head;
             barrier();
         }
         if (mtp) {
@@ -6022,7 +6023,7 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
                 Impl::SpecOut so;
                 Impl::SpecDebug sd{};
                 std::vector<float> lg;
-                sd.logits = &lg;
+                sd.logits = o.head_screen ? nullptr : &lg;
                 sd.chain_ids = &out->mtp_chain_ids;
                 sd.chain_logits = &out->mtp_chain_logits;
                 sd.drafts = &out->spec_drafts;
@@ -6044,8 +6045,10 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
                 for (size_t i = 0; i < so.toks.size() && out->gen_tokens.size() < want; ++i) {
                     out->gen_tokens.push_back(so.toks[i]);
                     if (cas) cas->ingest(&so.toks[i], 1);
-                    out->gen_logits.insert(out->gen_logits.end(), lg.begin() + std::ptrdiff_t(i * I.V),
-                                           lg.begin() + std::ptrdiff_t((i + 1) * I.V));
+                    if (!o.head_screen) {
+                        out->gen_logits.insert(out->gen_logits.end(), lg.begin() + std::ptrdiff_t(i * I.V),
+                                               lg.begin() + std::ptrdiff_t((i + 1) * I.V));
+                    }
                 }
             } else {
                 Impl::DecSlot ds{kv, st, out->gen_tokens.back(), nullptr, 0, -1};

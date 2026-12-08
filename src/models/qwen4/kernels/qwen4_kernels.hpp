@@ -327,8 +327,14 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::DqMoeDownI2, "qw4_dq_moe_down_i2") &&
                   kernel_name_is(Kernel::DqHeadQuantizeQ4G64I8, "qw4_dq_head_quantize_q4_g64_i8") &&
                   kernel_name_is(Kernel::DqMoeDownCombineR1I8, "qw4_dq_moe_down_combine_r1_i8") &&
-                  kernel_name_is(Kernel::DqHeadGatherI8, "qw4_dq_head_gather_i8"),
-              "M5 / P6 kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::DqHeadGatherI8, "qw4_dq_head_gather_i8") &&
+                  kernel_name_is(Kernel::DqLmHeadArgmaxI8, "qw4_dq_lm_head_argmax_i8") &&
+                  kernel_name_is(Kernel::DqLmHeadArgmaxStage2, "qw4_dq_lm_head_argmax_stage2") &&
+                  kernel_name_is(Kernel::GdnRecurrentGates, "qw4_gdn_recurrent_gates") &&
+                  kernel_name_is(Kernel::GdnRecurrentBatchGates, "qw4_gdn_recurrent_batch_gates") &&
+                  kernel_name_is(Kernel::AttnDecodeWht128, "qw4_attn_decode_wht128") &&
+                  kernel_name_is(Kernel::AttnMergeWht128, "qw4_attn_merge_wht128"),
+              "M5 / P6 / P6h kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
