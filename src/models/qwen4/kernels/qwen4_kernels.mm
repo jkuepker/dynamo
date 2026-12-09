@@ -935,9 +935,9 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
             uint32_t rows, k, n_dn, n_inj, x_stride, a_stride, inj_stride, hc_count;
         } dp{a.rows, W, a.rank, a.hc_count, W, a.rank, a.hc_count, a.hc_count};
         static_assert(sizeof(P6kDownInjParams) == 32, "P6kDownInjParams must match Qw4HcDownInjParams (qw4_norm_hc.metal)");
+        const std::array<BufferView, 5> db = {a.normed, a.w_down, a.w_inj, a.a, a.inj};
         const bool r8 = a.rows > 4u;
         const uint32_t tiles = r8 ? 1u : ceil_div(a.rows, 4u);
-        const std::array<BufferView, 5> db = {a.normed, a.w_down, a.w_inj, a.a, a.inj};
         encode(s, pipeline(r8 ? Kernel::HcDownInjGemvR8 : Kernel::HcDownInjGemvR4), ceil_div(a.rank + a.hc_count, 4u),
                tiles, 1, 128, db, dp);
         barrier(s);
@@ -994,6 +994,8 @@ Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) cons
                                                                                      : Kernel::HcUpMixR16;
             }
         }
+        const uint32_t gx = ceil_div(a.d_model, 8u);
+        const uint32_t tg = 256u;
         Qw4HcUpMixParams p{rr, a.d_model, a.hc_count, a.rank, as, ns, os, tap ? a.tap_stride : 0u};
         const BufferView av = a.a.slice(uint64_t(r0) * as * 2u, span(rr, as, a.rank, 2));
         const BufferView nv = a.normed.slice(uint64_t(r0) * ns * 2u, span(rr, ns, W, 2));
@@ -1001,10 +1003,10 @@ Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) cons
         if (tap) {
             const std::array<BufferView, 5> bufs = {
                 av, a.w_up, nv, xv, a.tap.slice(uint64_t(r0) * a.tap_stride * 2u, span(rr, a.tap_stride, a.d_model, 2))};
-            encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+            encode(s, pipeline(kk), gx, 1, 1, tg, bufs, p);
         } else {
             const std::array<BufferView, 4> bufs = {av, a.w_up, nv, xv};
-            encode(s, pipeline(kk), ceil_div(a.d_model, 8u), 1, 1, 256, bufs, p);
+            encode(s, pipeline(kk), gx, 1, 1, tg, bufs, p);
         }
     }
     return Status::Ok();

@@ -150,6 +150,9 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
         opts_.m5_gather = false;
         opts_.m5_qsa = false;
     }
+    opts_.p6l_qsa_bq32 = !env_flag("DYNAMO_NO_P6L_QSA_BQ32") && !env_flag("DYNAMO_NO_P6L_QSA_OPT");
+    opts_.p6l_qsa_bq2g8 = !env_flag("DYNAMO_NO_P6L_QSA_BQ2G8") && !env_flag("DYNAMO_NO_P6L_QSA_OPT");
+    opts_.p6l_qsa_force_bq32 = env_flag("DYNAMO_P6L_QSA_FORCE_BQ32");
     ready_ = true;
     return Status::Ok();
 }
@@ -487,12 +490,15 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
     uint32_t n_dense = a.rows;
     if (a.sparse) {
         QW4N_REQUIRE(budget_groups > 0, "nax attention: budget_groups must be > 0");
-        QW4N_REQUIRE(a.heads / a.hk <= 16u, "nax attention: sparse path supports H / Hk <= 16");
         const uint64_t t_max_dense = uint64_t(budget_groups) * QW4_QSA_RATIO + 2u;
         n_dense = (uint64_t(a.pos0) > t_max_dense)
                       ? 0u
                       : uint32_t(std::min<uint64_t>(a.rows, t_max_dense - a.pos0 + 1u));
         if (n_dense < a.rows) {
+            const uint32_t gqa = a.heads / a.hk;
+            const bool can_bq2g8 = opts_.p6l_qsa_bq2g8 && gqa <= 8u && !opts_.p6l_qsa_force_bq32;
+            const bool can_bq32  = opts_.p6l_qsa_bq32 && (a.rows - n_dense) >= 16u;
+            QW4N_REQUIRE(can_bq2g8 || can_bq32 || gqa <= 16u, "nax attention: sparse path supports H / Hk <= 16");
             QW4N_REQUIRE(has(a.sel, uint64_t(a.rows) * a.sel_stride * 4u) && has(a.sel_count, uint64_t(a.rows) * 4u),
                          "nax attention: sparse selection views too small");
         }
@@ -520,9 +526,41 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         encode(s, pipeline(NaxKernel::AttnDense), ceil_div(n_dense, QW4_NAX_ATTN_BQ), a.heads, 1, 256, bufs, p);
     }
     if (sp) {
-        p.row_lo = n_dense;
-        p.row_hi = a.rows;
-        encode(s, pipeline(NaxKernel::AttnSparse), a.rows - n_dense, a.hk, 1, 128, bufs, p);
+        // Hybrid QSA sparse dispatch (64-grid invariant: split boundary 4096u is a multiple of 64):
+        //   abs_pos <  4096u : bq32 (+7.1% vs legacy at 4K) when >= 16 rows
+        //   abs_pos >= 4096u : bq2g8 (+2.4% vs legacy at 16K, avoids bq32 sorted-union blowup)
+        constexpr uint32_t kBq32Cutoff = 4096u;
+        const uint32_t gqa = a.heads / a.hk;
+        auto encode_sparse_span = [&](uint32_t r_lo, uint32_t r_hi) {
+            const uint32_t nr = r_hi - r_lo;
+            const uint32_t t_lo = a.pos0 + r_lo;
+            const uint32_t t_hi = a.pos0 + r_hi - 1u;
+            p.row_lo = r_lo;
+            p.row_hi = r_hi;
+            const bool allow_bq2 = opts_.p6l_qsa_bq2g8 && gqa <= 8u && !opts_.p6l_qsa_force_bq32;
+            const bool allow_bq32 = opts_.p6l_qsa_bq32 && nr >= 16u;
+            const bool want_bq32 = allow_bq32 && (opts_.p6l_qsa_force_bq32 || t_hi < kBq32Cutoff || !allow_bq2);
+            const bool want_bq2  = !want_bq32 && allow_bq2;
+            if (want_bq32) {
+                const uint32_t n_tiles = (t_hi / QW4_NAX_ATTN_BQ) - (t_lo / QW4_NAX_ATTN_BQ) + 1u;
+                encode(s, pipeline(NaxKernel::AttnSparseBq32), n_tiles, a.heads, 1, 256, bufs, p);
+            } else if (want_bq2) {
+                const uint32_t n_tiles = (t_hi >> 1) - (t_lo >> 1) + 1u;
+                encode(s, pipeline(NaxKernel::AttnSparseBq2G8), n_tiles, a.hk, 1, 128, bufs, p);
+            } else {
+                encode(s, pipeline(NaxKernel::AttnSparse), nr, a.hk, 1, 128, bufs, p);
+            }
+        };
+        const uint32_t abs_lo = a.pos0 + n_dense;
+        const uint32_t abs_hi = a.pos0 + a.rows;
+        if (abs_lo < kBq32Cutoff && abs_hi > kBq32Cutoff && opts_.p6l_qsa_bq32 && opts_.p6l_qsa_bq2g8 &&
+            !opts_.p6l_qsa_force_bq32) {
+            const uint32_t r_mid = kBq32Cutoff - a.pos0;
+            encode_sparse_span(n_dense, r_mid);
+            encode_sparse_span(r_mid, a.rows);
+        } else {
+            encode_sparse_span(n_dense, a.rows);
+        }
     }
     return Status::Ok();
 }

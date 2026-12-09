@@ -45,6 +45,8 @@ enum class NaxKernel : uint32_t {
     QsaScoreNax32,  // M5 QSA indexer scoring, BM = 32
     QsaScoreM2,     // M2 qw4_qsa_score (IEEE-strict) — rollback / unaligned fallback of qsa_score()
     Dense16x64,     // P6J small-M tile, BM = 16, NSG = 4
+    AttnSparseBq32, // Phase L2: QSA sparse attention BQ=32 sorted-union NAX
+    AttnSparseBq2G8, // Phase L2: QSA sparse attention BQ=2 x G<=8 NAX (128T)
     Count
 };
 
@@ -68,6 +70,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_qsa_score_nax_bm32",
     "qw4_qsa_score",
     "qw4_bf16_dense_prefill_nax_16x64",
+    "qw4_attn_prefill_nax_sparse_bq32",
+    "qw4_attn_prefill_nax_sparse_bq2g8",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -76,8 +80,11 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
 // MoE GEMM inputs / outputs are bit-identical either way; QSA scores differ only in FP32 dot order.
 // (Not adopted: an O(n_assign) chunked-histogram bucketing — stage win, end-to-end paired range crossed 1.0.)
 struct Qwen4NaxOpts {
-    bool m5_gather = true;
-    bool m5_qsa    = true;
+    bool m5_gather         = true;
+    bool m5_qsa            = true;
+    bool p6l_qsa_bq32      = true;  // !DYNAMO_NO_P6L_QSA_BQ32
+    bool p6l_qsa_bq2g8     = true;  // !DYNAMO_NO_P6L_QSA_BQ2G8
+    bool p6l_qsa_force_bq32 = false; // DYNAMO_P6L_QSA_FORCE_BQ32 (A/B compare bq32 vs bq2g8)
 };
 
 // ---------------------------------------------------------------------------------------------------------

@@ -1,11 +1,33 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
-**Last Updated:** 2026-12-08
-**Branch:** `main` (Phase K `qwen4-v1.4.0` Hybrid-Swarm Push COMPLETE & verified; Phase J `qwen4-v1.3.0` COMPLETE; Phase I `qwen4-v1.2.0` COMPLETE; Phase H `qwen4-v1.1.0` COMPLETE; Phase G `qwen4-v1.0.0` COMPLETE; Phase F `qwen4-v0.9.0` COMPLETE; Phase E `qwen4-v0.8.0` COMPLETE; Phase D `NAX-Draft-16` COMPLETE; Phase C `qwen4-v0.6.0` COMPLETE; Phase B `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
+**Last Updated:** 2026-12-09
+**Branch:** `main` (Phase L `qwen4-v1.5.0` Hardware Push COMPLETE & verified; Phase K `qwen4-v1.4.0` + `MTP-1207` COMPLETE; Phase J `qwen4-v1.3.0` COMPLETE; Phase I `qwen4-v1.2.0` COMPLETE; Phase H `qwen4-v1.1.0` COMPLETE; Phase G `qwen4-v1.0.0` COMPLETE; Phase F `qwen4-v0.9.0` COMPLETE; Phase E `qwen4-v0.8.0` COMPLETE; Phase D `NAX-Draft-16` COMPLETE; Phase C `qwen4-v0.6.0` COMPLETE; Phase B `qwen4-v0.5.0`; M5 `qwen4-v0.4.0`; M4 `qwen4-v0.3.0` @ `d019839`; M3 `qwen4-v0.2.0` @ `cfe8764`; M2 `qwen4-v0.1.0` @ `202e6c1`; M1 `v2.0.0-m1` @ `4911c02`)
 
 ## Current Focus
 
-**Phase K (`qwen4-v1.4.0` + `MTP-1207`, Balanced Hybrid-Swarm Push + Updated 2026-12-07 Qwen4 MTP Weights): COMPLETE & VERIFIED.**
+**Phase L (`qwen4-v1.5.0`, Hardware Push: Hybrid NAX QSA `bq32`/`bq2g8`, Batched `T16x64` HC `B >= 12`, Phase L1 MTP Fusions, & Stage Profiler): COMPLETE & VERIFIED.**
+- **Hybrid QSA Sparse Attention (`shaders/qwen4/qw4_attn_prefill_nax.metal`, `qwen4_nax_kernels.{hpp,mm}`, `qwen4_graph.cpp`):**
+  - `qw4_attn_prefill_nax_sparse_bq32` (`BQ=32` sorted-union NAX, `256T`, `abs_pos/32` alignment) below `abs_pos = 4096` + `qw4_attn_prefill_nax_sparse_bq2g8` (`BQ=2 x G<=8`, `128T`, `~29.3 KiB` TG, `abs_pos/2` alignment) at `abs_pos >= 4096`, splitting cleanly on the `4096` (`64 * 64`) grid boundary + dynamic `qsa_row_block <= 256` (`<= 32 MiB` scratch cap). Rollback: `DYNAMO_NO_P6L_QSA_OPT=1` (or `_BQ32=1`, `_BQ2G8=1`).
+  - Live cool 35B `DynamoQ` ABBA (`fleetq #17705, #17706`, `1616–1617 MHz`): **`4K` `+7.04%` sust / `+7.67%` burst (`3,868.1 -> 4,165.0 tok/s`)**, **`16K` `+2.67%` sust (`3,223.7 -> 3,309.8 tok/s`; `3,474 / 3,533 tok/s` at `1617 MHz`)**, `test_qwen4_nax` **852/852 PASS** (`#17704`).
+- **Batched `T16x64` NAX `HcRead` + `rot_attn` (`src/models/qwen4/qwen4_graph.cpp`, `B >= 12`):**
+  - Routes `hc_read` (`hc_read_1/2` and `mixer`) + `rot_attn` on `T16x64` BF16 NAX at `B >= 12` (preserving strict GEMV for `B < 12` where `T16x64` is slower, and keeping `rot_mlp` off for strict `tier=0` MoE). Rollback: `DYNAMO_NO_P6L_HC_BATCH_NAX=1`.
+  - Live cool 35B `c=16` ABBA (`#17705`, matched `1616 MHz`): `c16_agg` **`196.72 -> 202.82 tok/s (+3.10%)`**, `c16_strm` **`16.48 -> 17.22 tok/s (+4.50%)`**; `dec_16` `hc_read_1+2` `12.40 -> 10.71 ms`.
+- **Phase L1 MTP & Copy Fusions (`shaders/qwen4/qw4_norm_hc.metal`, `qwen4_graph.cpp`) + GPU Stage Profiler (`DYNAMO_QW4_PROFILE=0|1|2`):**
+  - Fused `qw4_mtp_embed_norm` + pure-compute `qw4_copy_u4` (`DYNAMO_NO_P6L_MTP_OPT=1`) eliminating blit flushes in MTP frames, plus zero-overhead opt-in `MTL4CommitFeedback` stage profiler (`DYNAMO_QW4_PROFILE=0|1|2`).
+- **Stage 3 Full Gates (`fleetq #17707, #17708, #17709`):**
+  - Build: Release `-DDYNAMO_WERROR=ON` **`0` warnings**; `./scripts/check_kernel_prefixes.sh` OK (`288` decls); `ctest --output-on-failure` **`20/20 PASS`** (`404.11 s`); `pytest tools/tests/` **`171 passed, 65 skipped`** (`9.04 s`).
+  - 35B G1 (`#17708`): `3x` canonical `golden-dump` **bit-identical** on both `DynamoQ` and `FP8` (`short` & `long`).
+  - 35B G2 `KL21` (`#17708`): `DynamoQ` `short = 0.108683` (`87.62%`), `long = 0.058882` (`87.22%`, `0` nonfinite); `FP8` `short = 0.092996` (`90.42%`), `long = 0.023618` (`92.14%`, `0` nonfinite) — zero regression vs Phase K.
+  - 35B G3 (`#17709`): **`10/10` live HTTP `T=0` 0-bit parity** across `DynamoQ` (`off == mtp == suffix+mtp == suffix+dflash2 == nax-draft-16`, 5 runs) and `FP8` (`off == mtp == suffix+dflash2`, 3 runs) + `/metrics`, `/v1/models` (`max_model_len`), `/slots`, `/server_info`, `/health`.
+- **Cool Official `localeval` + `macmon` (`fleetq #17711, #17716`, `1612–1616 MHz` med / `1616–1617 MHz` p90):**
+  - **`DynamoQ --spec off`** (`20261209-114157`, `unanimis bff96d9d-315b-4893-9917-be21686810a7`, `1615/1617 MHz`, `96.3 °C`): `pf` **`1,613 / 3,431 (4,088 marg) / 3,750 (3,863 marg) / 2,781 (2,565 marg)`** (**`+23.9%`** at 4K vs `v1.4.0` `3,027`), `dec` `88.7 / 88.4 / 86.3 / 82.2`, `c=4 145.1`, `c=16 177.6`.
+  - **`DynamoQ --spec mtp`** (`20261209-120120`, `unanimis c3bc45a4-e7b1-4877-97f4-e2fcf1582b53`, `1616/1617 MHz`, `80.5 °C`): `pf 1,486 / 3,174 (3,784 marg) / 3,324 (3,380 marg)`, `dec 110.7 / 112.2 / 113.1` (`181.4` peak), `c=4 158.9`, `c=16 233.8`; `GSM8K-25` (`20261209-114554`, `unanimis 7f241aaa-46f3-4829-ade3-b91f9b004c38`): **`96%`** @ `134.1 tok/s` (`61.2 s`).
+  - **`DynamoQ --spec suffix+mtp`** (`20261209-114758`, `unanimis 2c330636-8580-4d85-a6f9-c0cac03322dc`, `1616/1617 MHz`, `79.0 °C`): `pf 1,538 / 3,243 (3,855 marg) / 3,556 (3,671 marg)`, `dec` **`117.0 / 133.9 / 118.9`** (`247.9` peak, **`282.8`** max), `c=4` **`162.5`**, `c=16` **`240.6 tok/s`** (all-time `c=16` record); `GSM8K-25` (`20261209-114913`, `unanimis 8b5c3ef0-8d35-4c4d-9cdd-d2a656d3c7a8`): **`96%`** @ `136.9 tok/s` (`63.0 s`).
+  - **`DynamoQ + DFlash2 (suffix+dflash2)`** (`20261209-115115`, `unanimis eef7f86f-a04b-401b-af25-c8c1d4fc9291`, `1616/1617 MHz`, `79.8 °C`): `pf` **`1,491 / 3,300 (3,964 marg) / 3,763 (3,943 marg)`** (`+249` tok/s vs `v1.4.0` at 4K), `dec 118.8 / 112.5 / 104.8` (`258.6` peak, **`282.7`** max), `c=4 157.6`, `c=16 231.2`; `GSM8K-25` (`20261209-115231`, `unanimis 9c592db6-c543-49d4-afc0-21ecf4c346df`): **`96%`** @ **`138.0 tok/s`** (`58.5 s`).
+  - **`FP8 --spec off`** (`20261209-115453`, `unanimis 7f396ea5-ff72-4598-94ef-ad38b9bd3aea`, `1615/1617 MHz`, `82.3 °C`): `pf` **`1,228 / 2,929 (3,642 marg) / 3,942 (4,434 marg!) / 3,356 (3,202 marg)`** (all-time `4K` Qwen4 prefill record), `dec 59.9 / 59.7 / 60.4 / 60.5`, `c=4 112.3`, `c=16 146.1`.
+  - **`FP8 --spec mtp`** (`20261209-115823`, `unanimis 7f90af18-5af7-4749-8281-593890ab32e1`, `1612/1616 MHz`, `81.8 °C`): `pf 1,198 / 2,844 (3,534 marg) / 3,438 (3,693 marg)`, `dec` **`81.2 / 77.1 / 74.4`** (`148.7` peak, `225.5` max), `c=4 110.7`, `c=16 141.4`.
+
+**Prior Phase K (`qwen4-v1.4.0` + `MTP-1207`, `de67996`):** COMPLETE & VERIFIED.
 - **`MTP-1207` Weight Update (`update_mtp.py`, `fleetq #17516, #17518, #17519, #17522, #17527`):**
   - Downloaded updated `2026-12-07/08` HF shards (`README.md`, `model-00031..00033-of-00033.safetensors`) from `Qwen/Qwen4-35B-A3B-FP8` (`96ea0a8503` / `aeea6b313e`) and `Qwen/Qwen4-35B-A3B` (`c93e56b887` / `e45bb9529f`); verified `1,647/1,647` non-MTP tensors in shards `31..33` match `fp8.dynamo` bit-for-bit while all `797/797` `MTP_MODULE` tensors updated.
   - Added surgical in-place patcher `tools/packers/qwen4/update_mtp.py` + `tools/tests/test_update_mtp.py` (`3/3 PASS` under `uv` with `xxhash`/`blake3`, `171 passed / 65 skipped` in `TensorFold/.venv`) and patched both `qwen4-35b-a3b-fp8.dynamo` (`797/797` tensors, `768` aux, `max_bf16_abs_diff = 0.2915`, `DYNAMO INFO PASS`) and `qwen4-35b-a3b-dynamoq.dynamo` (`797/797` tensors, `773` aux, `max_bf16_abs_diff = 0.2861`, `DYNAMO INFO PASS`) in `33s` (`#17518`).
@@ -248,3 +270,12 @@ Prior milestones: Phase E (`qwen4-v0.8.0`, `974d04c`); Phase D (`NAX-Draft-16`, 
 - Phase J `FP8_BATCH_NAX` (`DYNAMO_P6J_FP8_BATCH_NAX=1`, `fleetq #17398` live 35B FP8 `c=16` ABBA at matched `1121–1137 MHz`): lost `-4.22%` (`109.45` vs `114.27`) due to cold `T16x64` BF16 weight reads across 40 layers at `B=16`; parked opt-in only.
 - Phase K Stage 1 `p6k-decode-verify-fuse` microbenchmark losers (`fleetq #17471`): `R=5..8` fused `lm_head` argmax `NSG=2/4` (`0.896x–0.990x`); `qw4_hc_up_mix_wht128` `RR=1/2/4` + cooperative (`0.218x–0.889x`); `qw4_hc_down_inj_gemv` at `R=1,3..7` (`0.811x–1.030x`; retained only at `R=2` `1.411x` & `R=8` `1.061x`).
 - Phase K Stage 1 `p6k-dq-nax-prefill` microbenchmark losers (`fleetq #17481`): dense `DQ_A_BF16` NAX `p0`-only (`0.9353x`), `half_tg` alone (`1.0011x`), `p0+half` without scale hoist (`0.9906x`), `swz_log` changes (`<1–2%`); MoE `gather_256` (`0.991x–1.088x`, mostly `0.993x–1.007x`), `gather_vec128` (`0.989x–1.014x`), `gu BM=32x128 half(12K)` (`0.987x–1.019x`), `gu p0(64r)` (`0.967x–0.991x`), `gu p0+half` (`0.968x–1.016x`), `gu half+hoist` (`0.984x–1.019x`), `gu p0+half+hoist` (`0.975x–1.019x`), and `zcg_bm16_p0` (`1.008x–1.190x`, slower than `p1`).
+- Phase L (`qwen4-v1.5.0`) reverted losers:
+  - `qw4_head_q4_argmax_stage1_v4` (`0.524x` vs baseline `v1` Q4 argmax stage 1).
+  - `qw4_dq_moe_nax_down_bm16_bn128` & `qw4_dq_nax_dn_bm32_bn128_p6l_tile` (`0.985x–0.990x` @ 1K–4K MoE down).
+  - `P6L_MOE_GROUP` (`fleetq #17692`: `-6.38%` `c=4`, `-7.59%` `mtp`).
+  - `qw4_dq_sh_gu_nowht_mr` (multi-row shared gate_up; noise / no live 35B win in `#17692`).
+  - `kMaxPassRows=4096` (`fleetq #17693`: `-0.49%` / `-2.01%` @ 16K prefill).
+  - `P6L_GDN_BF16` single-BF16 NAX GDN prefill (`fleetq #17698` micro `1.61x–1.67x`, but `fleetq #17700` live 35B G2 regressed `DynamoQ short KL21` by `+0.028449`, `0.108683 -> 0.137132`).
+  - `P6L_HC_DECODE_OPT` `qw4_hc_down_inj_gemv_s2_r{1,4,8}` + `qw4_hc_up_mix_k256_r{1,4,8}{,_tap}` (`fleetq #17702`, 1617 MHz: `off +0.19%`, `mtp -0.23%`; `s2_r1` `1.004x` `0.861..1.042`).
+  - `swiglu_wht128(tier=1)` prefill flag `no_p6l_prefill_opt` (`fleetq #17705`, 1616 MHz: `4K +0.00%` sust / `+0.27%` burst, `1K -0.39%` sust / `+0.69%` burst, `< +0.5%` threshold).

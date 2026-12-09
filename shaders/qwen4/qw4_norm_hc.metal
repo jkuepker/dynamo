@@ -771,3 +771,115 @@ kernel void qw4_rmsnorm_wht128(
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase L: Fused MTP embedding gather + RMSNorm (`qw4_mtp_embed_norm`, 0-bit identical to
+// qw4_embed_hc_init(hc=1) + qw4_rmsnorm(add_one=1)).
+// Buffers: 0 ids I32 [R] | 1 embed BF16 [V, D] | 2 w BF16 [D] | 3 out BF16 [R, D] | 4 params.
+// Grid (1, rows, 1) x 256 threads.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4MtpEmbedNormParams {
+    uint  rows;
+    uint  d_model;
+    uint  vocab;
+    uint  add_one;
+    float eps;
+    uint  _pad0;
+    uint  _pad1;
+    uint  _pad2;
+};
+static_assert(sizeof(Qw4MtpEmbedNormParams) == 32, "Qw4MtpEmbedNormParams layout");
+
+kernel void qw4_mtp_embed_norm(
+    device const int*              ids   [[buffer(0)]],
+    device const ushort*           embed [[buffer(1)]],
+    device const ushort*           w     [[buffer(2)]],
+    device ushort*                 out   [[buffer(3)]],
+    constant Qw4MtpEmbedNormParams& p    [[buffer(4)]],
+    uint2                          tg    [[threadgroup_position_in_grid]],
+    uint                           tid   [[thread_index_in_threadgroup]],
+    uint                           sg    [[simdgroup_index_in_threadgroup]],
+    uint                           lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup uint4 xs4[512];
+    threadgroup float red[8];
+    const uint r = tg.y;
+    if (r >= p.rows) {
+        return;
+    }
+    const uint L = p.d_model;
+    const int id = ids[r];
+    const bool valid = (id >= 0 && uint(id) < p.vocab);
+    device const ushort* src = valid ? (embed + ulong(id) * L) : embed;
+    device ushort* dst = out + ulong(r) * L;
+
+    if (L <= 4096u && (L & 7u) == 0u) {
+        const uint L8 = L >> 3;
+        device const uint4* e4 = reinterpret_cast<device const uint4*>(src);
+        for (uint i = tid; i < L8; i += 256u) {
+            xs4[i] = valid ? e4[i] : uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup const ushort* xs = reinterpret_cast<threadgroup const ushort*>(xs4);
+        float ss = 0.0f;
+        for (uint c = tid; c < L; c += 256u) {
+            const float v = qw4_bf2f(xs[c]);
+            ss = fma(v, v, ss);
+        }
+        const float total = qw4_tg_sum256(ss, red, sg, lane);
+        const float rs = precise::rsqrt(precise::divide(total, float(L)) + p.eps);
+        device const uint4* w4 = reinterpret_cast<device const uint4*>(w);
+        device uint4* y4 = reinterpret_cast<device uint4*>(dst);
+        for (uint i = tid; i < L8; i += 256u) {
+            float xf[8];
+            float wf[8];
+            qw4_unpack8(xs4[i], xf);
+            qw4_unpack8(w4[i], wf);
+            uint o[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint q = 0u; q < 4u; ++q) {
+                const float g0 = (p.add_one != 0u) ? (1.0f + wf[2u * q]) : wf[2u * q];
+                const float g1 = (p.add_one != 0u) ? (1.0f + wf[2u * q + 1u]) : wf[2u * q + 1u];
+                const uint lo = uint(qw4_f2bf((xf[2u * q] * rs) * g0));
+                const uint hi = uint(qw4_f2bf((xf[2u * q + 1u] * rs) * g1));
+                o[q] = lo | (hi << 16);
+            }
+            y4[i] = uint4(o[0], o[1], o[2], o[3]);
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = valid ? qw4_bf2f(src[c]) : 0.0f;
+        ss = fma(v, v, ss);
+    }
+    const float total = qw4_tg_sum256(ss, red, sg, lane);
+    const float rs = precise::rsqrt(precise::divide(total, float(L)) + p.eps);
+    for (uint c = tid; c < L; c += 256u) {
+        const float v = valid ? qw4_bf2f(src[c]) : 0.0f;
+        const float g = (p.add_one != 0u) ? (1.0f + qw4_bf2f(w[c])) : qw4_bf2f(w[c]);
+        dst[c] = qw4_f2bf((v * rs) * g);
+    }
+}
+
+// Pure-compute 16-byte copy replacing small DispatchToBlit -> copy_buffer -> BlitToDispatch flushes.
+struct Qw4CopyU4Params {
+    uint count_u4;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+static_assert(sizeof(Qw4CopyU4Params) == 16, "Qw4CopyU4Params layout");
+
+kernel void qw4_copy_u4(
+    device const uint4*      src [[buffer(0)]],
+    device uint4*            dst [[buffer(1)]],
+    constant Qw4CopyU4Params& p  [[buffer(2)]],
+    uint                     gid [[thread_position_in_grid]])
+{
+    if (gid < p.count_u4) {
+        dst[gid] = src[gid];
+    }
+}
+

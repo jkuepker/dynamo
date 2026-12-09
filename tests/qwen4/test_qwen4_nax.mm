@@ -1332,8 +1332,14 @@ void test_attention() {
                 }
                 return Status::Ok();
             }));
-            report(same_bytes(o2.as<uint16_t>(), out.as<uint16_t>(), size_t(R) * HD * 2),
-                   "sparse: two 16-row calls == one 32-row call (bitwise; row-local results)");
+            if (N().opts().p6l_qsa_bq32) {
+                check_tol("sparse BQ32: two 16-row calls vs one 32-row call",
+                          bf16_to_d(o2.as<uint16_t>(), ref.size()), bf16_to_d(out.as<uint16_t>(), ref.size()),
+                          Tol{1.5e-2, 6e-3});
+            } else {
+                report(same_bytes(o2.as<uint16_t>(), out.as<uint16_t>(), size_t(R) * HD * 2),
+                       "sparse: two 16-row calls == one 32-row call (bitwise; row-local results)");
+            }
         }
     }
 }
@@ -3539,6 +3545,285 @@ void test_p6i_q2() {
     }
 }
 
+void test_p6l_qsa_bq32() {
+    std::printf("\n== Phase L2: qw4_attn_prefill_nax_sparse_bq32 (union sparse BQ=32, ragged, disjoint/empty-mask, 64-grid, micro-ABBA) ==\n");
+    const uint32_t H = 16, Hk = 2, Dh = 256, HD = H * Dh;
+    // 1. Ragged shapes at pos0=2048 (mixed dense+sparse) and pos0=8192 (sparse-only + disjoint random sel -> empty union tiles).
+    for (uint32_t pos0 : {2048u, 8192u}) {
+        for (uint32_t R : {17u, 32u, 64u, 128u, 256u}) {
+            KvFixture f = make_kv(pos0 + R, 1);
+            kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+            const uint32_t qgs = H * 2 * Dh;
+            auto qg = make_qg(f, R);
+            Buf bqg = make_buf_from(qg), out_bq32 = make_buf(size_t(R) * HD * 2), out_leg = make_buf(size_t(R) * HD * 2);
+            fill_sentinel(out_bq32); fill_sentinel(out_leg);
+            Buf sel, cnt;
+            std::vector<std::vector<uint32_t>> visible;
+            if (pos0 == 8192u && R == 64u) {
+                // Deliberately disjoint small sparse selections across rows to test empty-mask union tiles.
+                sel = make_buf(size_t(R) * kQsaBudgetGroups * 4);
+                cnt = make_buf(size_t(R) * 4);
+                visible.assign(R, {});
+                std::mt19937 rng(0x6C2A3200u + R);
+                for (uint32_t r = 0; r < R; ++r) {
+                    const uint32_t t = pos0 + r, cg = (t + 1) / 4;
+                    int* sr = sel.as<int>() + size_t(r) * kQsaBudgetGroups;
+                    uint32_t scnt = 0;
+                    // Every 4th row selects 0 groups (empty Phase A!), other rows pick 3 sorted groups from disjoint ranges.
+                    if ((r & 3u) != 0u) {
+                        uint32_t base = (r * 17u) % (cg - 16u);
+                        sr[0] = int(base); sr[1] = int(base + 3u); sr[2] = int(base + 9u);
+                        scnt = 3u;
+                        for (uint32_t i = 0; i < scnt; ++i)
+                            for (uint32_t u = 0; u < 4u; ++u) visible[r].push_back(uint32_t(sr[i]) * 4u + u);
+                    }
+                    cnt.as<uint32_t>()[r] = scnt;
+                    for (uint32_t p = cg * 4u; p <= t; ++p) visible[r].push_back(p);
+                }
+            } else {
+                if (!make_selection(pos0, R, sel, cnt, visible)) return;
+            }
+            const Qwen4NaxOpts prev = N().opts();
+            Qwen4NaxOpts on = prev; on.p6l_qsa_bq32 = true; on.p6l_qsa_bq2g8 = false;
+            Qwen4NaxOpts off = prev; off.p6l_qsa_bq32 = false; off.p6l_qsa_bq2g8 = false;
+            N().set_opts(on);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                AttnArgs a = attn_args(f, bqg, out_bq32, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+                a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+                return N().attention(s, a);
+            }));
+            N().set_opts(off);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                AttnArgs a = attn_args(f, bqg, out_leg, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+                a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+                return N().attention(s, a);
+            }));
+            N().set_opts(prev);
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "QSA BQ32 pos0=%u R=%u vs legacy AttnSparse (sentinels %zu)",
+                          pos0, R, count_sentinel_u16(out_bq32.as<uint16_t>(), size_t(R) * HD));
+            check_tol(nm, bf16_to_d(out_bq32.as<uint16_t>(), size_t(R) * HD),
+                      bf16_to_d(out_leg.as<uint16_t>(), size_t(R) * HD), Tol{1.5e-2, 6e-3});
+            if (R <= 64u) {
+                std::vector<double> ref;
+                for (uint32_t r = 0; r < R; ++r)
+                    for (uint32_t h = 0; h < H; ++h)
+                        attn_oracle(f, qg.data() + size_t(r) * qgs, 2 * Dh, visible[r], h, ref);
+                std::snprintf(nm, sizeof nm, "QSA BQ32 pos0=%u R=%u vs FP64 oracle", pos0, R);
+                check_tol(nm, bf16_to_d(out_bq32.as<uint16_t>(), ref.size()), ref, Tol{1.5e-2, 6e-3});
+            }
+        }
+    }
+    // 2. 64-grid chunked parity across dense->sparse transition: [2048,2176) cold == [2048,2112) + [2112,2176).
+    {
+        const uint32_t pos0 = 2048, R = 128;
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t qgs = H * 2 * Dh;
+        auto qg = make_qg(f, R);
+        Buf bqg = make_buf_from(qg), o_cold = make_buf(size_t(R) * HD * 2), o_chunk = make_buf(size_t(R) * HD * 2);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        const Qwen4NaxOpts prev = N().opts();
+        Qwen4NaxOpts on = prev; on.p6l_qsa_bq32 = true; on.p6l_qsa_bq2g8 = false;
+        N().set_opts(on);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            AttnArgs a = attn_args(f, bqg, o_cold, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return N().attention(s, a);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            for (uint32_t c = 0; c < 2u; ++c) {
+                const uint32_t r0 = c * 64u;
+                AttnArgs a = attn_args(f, bqg, o_chunk, pos0 + r0, 64u, f.kpool.view(), f.vpool.view(), f.pt.view());
+                a.q = bqg.from(uint64_t(r0) * qgs * 2u);
+                a.gate = bqg.from(uint64_t(r0) * qgs * 2u + uint64_t(Dh) * 2u);
+                a.out = o_chunk.from(uint64_t(r0) * HD * 2u);
+                a.sparse = true; a.sel = sel.from(uint64_t(r0) * kQsaBudgetGroups * 4u);
+                a.sel_count = cnt.from(uint64_t(r0) * 4u);
+                TRY_ST(N().attention(s, a));
+            }
+            return Status::Ok();
+        }));
+        N().set_opts(prev);
+        report(same_bytes(o_cold.as<uint16_t>(), o_chunk.as<uint16_t>(), size_t(R) * HD * 2u),
+               "QSA BQ32 64-grid parity: cold [2048,2176) == [2048,2112)+[2112,2176) (0-bit diff)");
+    }
+    // 3. Micro-ABBA: AttnSparseBq32 (A) vs legacy AttnSparse (B) at rows=256, pos0=2048 & 8192.
+    for (uint32_t pos0 : {2048u, 8192u}) {
+        const uint32_t R = 256u;
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        auto qg = make_qg(f, R);
+        Buf bqg = make_buf_from(qg), o1 = make_buf(size_t(R) * HD * 2), o2 = make_buf(size_t(R) * HD * 2);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        const Qwen4NaxOpts prev = N().opts();
+        Qwen4NaxOpts on = prev; on.p6l_qsa_bq32 = true; on.p6l_qsa_bq2g8 = false;
+        Qwen4NaxOpts off = prev; off.p6l_qsa_bq32 = false; off.p6l_qsa_bq2g8 = false;
+        auto mk = [&](const Buf& o) {
+            AttnArgs a = attn_args(f, bqg, o, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return a;
+        };
+        auto run_a = [&](MetalCommandStream& s) { N().set_opts(on); return N().attention(s, mk(o1)); };
+        auto run_b = [&](MetalCommandStream& s) { N().set_opts(off); return N().attention(s, mk(o2)); };
+        const AbbaResult r = abba(run_a, run_b, 6, 3);
+        N().set_opts(prev);
+        std::printf("  [ABBA] QSA sparse pos0=%u R=%u (H=%u, Hk=%u): bq32=%.1f us vs legacy=%.1f us -> %.2fx (%.2f..%.2fx)\n",
+                    pos0, R, H, Hk, r.a_us, r.b_us, r.speedup, r.r_min, r.r_max);
+        report(std::isfinite(r.a_us) && r.a_us > 0, "QSA BQ32 ABBA pos0=%u ran", pos0);
+    }
+}
+
+void test_p6l_qsa_bq2g8() {
+    std::printf("\n== Phase L2: qw4_attn_prefill_nax_sparse_bq2g8 (BQ=2 x G<=8, 128T, ragged, empty-mask, 64-grid, micro-ABBA) ==\n");
+    const Qwen4NaxOpts prev = N().opts();
+    Qwen4NaxOpts on_bq2 = prev; on_bq2.p6l_qsa_bq2g8 = true; on_bq2.p6l_qsa_bq32 = false; on_bq2.p6l_qsa_force_bq32 = false;
+    Qwen4NaxOpts on_bq32 = prev; on_bq32.p6l_qsa_bq2g8 = false; on_bq32.p6l_qsa_bq32 = true;
+    Qwen4NaxOpts off_leg = prev; off_leg.p6l_qsa_bq2g8 = false; off_leg.p6l_qsa_bq32 = false;
+
+    struct Case {
+        uint32_t pos0, R, H;
+        bool     disjoint;
+    };
+    std::vector<Case> cases;
+    for (uint32_t pos0 : {2048u, 8192u}) {
+        for (uint32_t R : {1u, 17u, 32u, 64u, 128u, 256u}) {
+            cases.push_back({pos0, R, 16u, (pos0 == 8192u && R == 64u)});
+        }
+    }
+    cases.push_back({2051u, 1u, 16u, false});
+    cases.push_back({8192u, 17u, 8u, false}); // G=4 (H=8, Hk=2)
+
+    for (const Case& c : cases) {
+        KvFixture f = make_kv(c.pos0 + c.R, 1);
+        kv_host_write(f, c.pos0 + c.R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        f.H = c.H;
+        const uint32_t HD = f.H * f.Dh, qgs = f.H * 2 * f.Dh;
+        auto qg = make_qg(f, c.R);
+        Buf bqg = make_buf_from(qg), out_bq2 = make_buf(size_t(c.R) * HD * 2), out_leg = make_buf(size_t(c.R) * HD * 2);
+        fill_sentinel(out_bq2);
+        fill_sentinel(out_leg);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (c.disjoint) {
+            sel = make_buf(size_t(c.R) * kQsaBudgetGroups * 4);
+            cnt = make_buf(size_t(c.R) * 4);
+            visible.assign(c.R, {});
+            for (uint32_t r = 0; r < c.R; ++r) {
+                const uint32_t t = c.pos0 + r, cg = (t + 1) / 4;
+                int* sr = sel.as<int>() + size_t(r) * kQsaBudgetGroups;
+                uint32_t scnt = 0;
+                if ((r & 3u) != 0u) {
+                    const uint32_t base = (r * 17u) % (cg - 16u);
+                    sr[0] = int(base); sr[1] = int(base + 3u); sr[2] = int(base + 9u);
+                    scnt = 3u;
+                    for (uint32_t i = 0; i < scnt; ++i)
+                        for (uint32_t u = 0; u < 4u; ++u) visible[r].push_back(uint32_t(sr[i]) * 4u + u);
+                }
+                cnt.as<uint32_t>()[r] = scnt;
+                for (uint32_t p = cg * 4u; p <= t; ++p) visible[r].push_back(p);
+            }
+        } else {
+            if (!make_selection(c.pos0, c.R, sel, cnt, visible)) return;
+        }
+        N().set_opts(on_bq2);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            AttnArgs a = attn_args(f, bqg, out_bq2, c.pos0, c.R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return N().attention(s, a);
+        }));
+        N().set_opts(off_leg);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            AttnArgs a = attn_args(f, bqg, out_leg, c.pos0, c.R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return N().attention(s, a);
+        }));
+        N().set_opts(prev);
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "QSA BQ2G8 H=%u pos0=%u R=%u vs legacy AttnSparse (sentinels %zu)",
+                      c.H, c.pos0, c.R, count_sentinel_u16(out_bq2.as<uint16_t>(), size_t(c.R) * HD));
+        check_tol(nm, bf16_to_d(out_bq2.as<uint16_t>(), size_t(c.R) * HD),
+                  bf16_to_d(out_leg.as<uint16_t>(), size_t(c.R) * HD), Tol{1.5e-2, 6e-3});
+        if (c.R <= 64u) {
+            std::vector<double> ref;
+            for (uint32_t r = 0; r < c.R; ++r)
+                for (uint32_t h = 0; h < f.H; ++h)
+                    attn_oracle(f, qg.data() + size_t(r) * qgs, 2 * f.Dh, visible[r], h, ref);
+            std::snprintf(nm, sizeof nm, "QSA BQ2G8 H=%u pos0=%u R=%u vs FP64 oracle", c.H, c.pos0, c.R);
+            check_tol(nm, bf16_to_d(out_bq2.as<uint16_t>(), ref.size()), ref, Tol{1.5e-2, 6e-3});
+        }
+    }
+
+    // 64-grid chunked parity across dense->sparse transition: [2048,2176) cold == [2048,2112) + [2112,2176).
+    {
+        const uint32_t pos0 = 2048, R = 128;
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t HD = f.H * f.Dh, qgs = f.H * 2 * f.Dh;
+        auto qg = make_qg(f, R);
+        Buf bqg = make_buf_from(qg), o_cold = make_buf(size_t(R) * HD * 2), o_chunk = make_buf(size_t(R) * HD * 2);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        N().set_opts(on_bq2);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            AttnArgs a = attn_args(f, bqg, o_cold, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return N().attention(s, a);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            for (uint32_t c = 0; c < 2u; ++c) {
+                const uint32_t r0 = c * 64u;
+                AttnArgs a = attn_args(f, bqg, o_chunk, pos0 + r0, 64u, f.kpool.view(), f.vpool.view(), f.pt.view());
+                a.q = bqg.from(uint64_t(r0) * qgs * 2u);
+                a.gate = bqg.from(uint64_t(r0) * qgs * 2u + uint64_t(f.Dh) * 2u);
+                a.out = o_chunk.from(uint64_t(r0) * HD * 2u);
+                a.sparse = true; a.sel = sel.from(uint64_t(r0) * kQsaBudgetGroups * 4u);
+                a.sel_count = cnt.from(uint64_t(r0) * 4u);
+                TRY_ST(N().attention(s, a));
+            }
+            return Status::Ok();
+        }));
+        N().set_opts(prev);
+        report(same_bytes(o_cold.as<uint16_t>(), o_chunk.as<uint16_t>(), size_t(R) * HD * 2u),
+               "QSA BQ2G8 64-grid parity: cold [2048,2176) == [2048,2112)+[2112,2176) (0-bit diff)");
+    }
+
+    // Micro-ABBA at pos0=2048 & 8192, R=256: bq2g8 vs legacy AND vs bq32.
+    for (uint32_t pos0 : {2048u, 8192u}) {
+        const uint32_t R = 256u;
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t HD = f.H * f.Dh;
+        auto qg = make_qg(f, R);
+        Buf bqg = make_buf_from(qg), o1 = make_buf(size_t(R) * HD * 2), o2 = make_buf(size_t(R) * HD * 2);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        auto mk = [&](const Buf& o) {
+            AttnArgs a = attn_args(f, bqg, o, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return a;
+        };
+        auto run_bq2  = [&](MetalCommandStream& s) { N().set_opts(on_bq2); return N().attention(s, mk(o1)); };
+        auto run_leg  = [&](MetalCommandStream& s) { N().set_opts(off_leg); return N().attention(s, mk(o2)); };
+        auto run_bq32 = [&](MetalCommandStream& s) { N().set_opts(on_bq32); return N().attention(s, mk(o2)); };
+        const AbbaResult rl = abba(run_bq2, run_leg, 6, 3);
+        const AbbaResult r3 = abba(run_bq2, run_bq32, 6, 3);
+        N().set_opts(prev);
+        std::printf("  [ABBA] QSA bq2g8 vs legacy pos0=%u R=%u: bq2g8=%.1f us vs legacy=%.1f us -> %.2fx (%.2f..%.2fx)\n",
+                    pos0, R, rl.a_us, rl.b_us, rl.speedup, rl.r_min, rl.r_max);
+        std::printf("  [ABBA] QSA bq2g8 vs bq32   pos0=%u R=%u: bq2g8=%.1f us vs bq32=%.1f us -> %.2fx (%.2f..%.2fx)\n",
+                    pos0, R, r3.a_us, r3.b_us, r3.speedup, r3.r_min, r3.r_max);
+        report(std::isfinite(rl.a_us) && rl.a_us > 0 && std::isfinite(r3.b_us) && r3.b_us > 0,
+               "QSA BQ2G8 ABBA pos0=%u ran", pos0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3616,6 +3901,8 @@ int main(int argc, char** argv) {
             {"p6i_argmax16", test_p6i_argmax16, false}, {"p6i_top16", test_p6i_top16, false},
             {"p6i_q2", test_p6i_q2, false},
             {"dense16", test_dense_16x64, false},
+            {"p6l_qsa_bq32", test_p6l_qsa_bq32, false},
+            {"p6l_qsa_bq2g8", test_p6l_qsa_bq2g8, false},
         };
         int ran = 0;
         for (const T& t : tests) {

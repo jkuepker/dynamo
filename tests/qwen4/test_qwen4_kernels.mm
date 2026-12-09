@@ -7791,6 +7791,69 @@ void test_p6k_hc() {
     }
 }
 
+void test_p6l_mtp() {
+    std::printf("\n[test_p6l_mtp] qw4_mtp_embed_norm (0-bit) and qw4_copy_u4\n");
+    MetalPipeline p_emb_nrm, p_copy_u4;
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_mtp_embed_norm", &p_emb_nrm));
+    REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_copy_u4", &p_copy_u4));
+
+    // 1. qw4_mtp_embed_norm == embed_hc_init(hc=1) + rmsnorm(add_one=1) across R=1..16 (0-bit, D=2048)
+    {
+        constexpr uint32_t V = 64, D = 2048, RMAX = 16;
+        std::mt19937 rng(0x6C3300u);
+        Buf bem = make_buf(size_t(V) * D * 2u), bw = make_buf(size_t(D) * 2u), bids = make_buf(size_t(RMAX) * 4u);
+        Buf bmid = make_buf(size_t(RMAX) * D * 2u), bref = make_buf(size_t(RMAX) * D * 2u), bgot = make_buf(size_t(RMAX) * D * 2u);
+        for (size_t i = 0; i < size_t(V) * D; ++i) bem.as<uint16_t>()[i] = f2bf(float(int(rng() % 200) - 100) * 0.02f);
+        for (size_t i = 0; i < D; ++i) bw.as<uint16_t>()[i] = f2bf(float(int(rng() % 100) - 50) * 0.01f);
+        const int32_t edge_ids[16] = {0, 63, -1, 64, 17, 5, 31, 0, -5, 42, 11, 29, 63, 7, 100, 1};
+        for (uint32_t i = 0; i < RMAX; ++i) bids.as<int32_t>()[i] = edge_ids[i];
+
+        bool ok = true;
+        for (uint32_t R : {1u, 2u, 4u, 7u, 8u, 16u}) {
+            std::memset(bref.as<uint8_t>(), 0xA5, size_t(R) * D * 2u);
+            std::memset(bgot.as<uint8_t>(), 0x5A, size_t(R) * D * 2u);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                EmbedArgs ea{bids.view(), bem.view(), bmid.view(), R, D, 1u, V, D};
+                if (Status st = K().embed_hc_init(s, ea); !st.ok()) return st;
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                RmsNormArgs na{};
+                na.x = bmid.view(); na.w = bw.view(); na.y = bref.view();
+                na.rows = R; na.n_seg = 1u; na.seg_len = D; na.w_len = D; na.add_one = true;
+                if (Status st = K().rmsnorm(s, na); !st.ok()) return st;
+                struct MtpEmbedNormParams {
+                    uint32_t rows, d_model, vocab, add_one;
+                    float eps;
+                    uint32_t p0, p1, p2;
+                } ep{R, D, V, 1u, kRmsEps, 0u, 0u, 0u};
+                const BufferView eb[4] = {bids.view(), bem.view(), bw.view(), bgot.view()};
+                s.dispatch_threadgroups(p_emb_nrm, 1u, R, 1u, 256u, 1u, 1u, eb, 4u, &ep, sizeof ep, 0u);
+                return Status::Ok();
+            }));
+            ok = ok && std::memcmp(bref.as<uint8_t>(), bgot.as<uint8_t>(), size_t(R) * D * 2u) == 0;
+        }
+        report(ok, "qw4_mtp_embed_norm (D=%u) == embed_hc_init + rmsnorm across R=1..16 (0-bit)", D);
+    }
+
+    // 2. qw4_copy_u4: 1024 B & 16384 B bit-exact
+    {
+        bool copy_ok = true;
+        std::mt19937 rng(0x6C4400u);
+        for (uint32_t bytes : {1024u, 16384u}) {
+            Buf src = make_buf(bytes), dst = make_buf(bytes);
+            for (uint32_t i = 0; i < bytes / 4u; ++i) src.as<uint32_t>()[i] = rng();
+            std::memset(dst.as<uint8_t>(), 0x55, bytes);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                struct CopyU4Params { uint32_t count_u4, p0, p1, p2; } cp{bytes / 16u, 0u, 0u, 0u};
+                const BufferView cb[2] = {src.view(), dst.view()};
+                s.dispatch_threadgroups(p_copy_u4, (cp.count_u4 + 63u) / 64u, 1u, 1u, 64u, 1u, 1u, cb, 2u, &cp, sizeof cp, 0u);
+                return Status::Ok();
+            }));
+            copy_ok = copy_ok && std::memcmp(src.as<uint8_t>(), dst.as<uint8_t>(), bytes) == 0;
+        }
+        report(copy_ok, "qw4_copy_u4: 1024B & 16384B bit-exact");
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -7895,6 +7958,7 @@ int main(int argc, char** argv) {
             {"p6jbench", test_p6j_bench},
             {"p6k_norm", test_p6k_norm},
             {"p6k_hc", test_p6k_hc},
+            {"p6l_mtp", test_p6l_mtp},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
