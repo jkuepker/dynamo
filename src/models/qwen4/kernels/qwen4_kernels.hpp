@@ -255,6 +255,22 @@ enum class Kernel : uint32_t {
     DqLmHeadArgmaxI8P6mR8,
     DqMoeDownCombineP6mI8,
     DqMoeDownCombineP6mI4,
+    // ---- Phase N ----
+    HeadQuantizeQ1G64Bf16,
+    DqHeadQuantizeQ1G64,
+    HeadQ1PrepX,
+    HeadQ1Top2Stage1C1,     // top-2 per 128-row block (default draft head)
+    HeadQ1Top2Stage1C2,
+    HeadQ1Top2Stage1C4,
+    HeadQ1Top1Stage1C1,     // top-1 per 256-row block (DYNAMO_P6N_Q1_TOP1=1)
+    HeadQ1Top1Stage1C2,
+    HeadQ1Top1Stage1C4,
+    HeadQ4RerankStage2C1S1,
+    HeadQ4RerankStage2C2S1,
+    HeadQ4RerankStage2C4S1,
+    MtpFcHcWriteR1,
+    MtpFcHcWriteR1N2,
+    RouterGemmBf16P6n,
     Count
 };
 
@@ -373,6 +389,22 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_dq_lm_head_argmax_i8_p6m_r8",
     "qw4_dq_moe_down_combine_p6m_i8",
     "qw4_dq_moe_down_combine_p6m_i4",
+    // ---- Phase N ----
+    "qw4_head_quantize_q1_g64_bf16",
+    "qw4_dq_head_quantize_q1_g64",
+    "qw4_head_q1_prep_x",
+    "qw4_head_q1_top2_stage1_c1_b128",
+    "qw4_head_q1_top2_stage1_c2_b128",
+    "qw4_head_q1_top2_stage1_c4_b128",
+    "qw4_head_q1_topk_stage1_c1_b256",
+    "qw4_head_q1_topk_stage1_c2_b256",
+    "qw4_head_q1_topk_stage1_c4_b256",
+    "qw4_head_q4_rerank_stage2_c1_s1",
+    "qw4_head_q4_rerank_stage2_c2_s1",
+    "qw4_head_q4_rerank_stage2_c4_s1",
+    "qw4_mtp_fc_hc_write_r1",
+    "qw4_mtp_fc_hc_write_r1n2",
+    "qw4_router_gemm_bf16_p6n",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -412,8 +444,16 @@ static_assert(kernel_name_is(Kernel::KvAppendBatch, "qw4_kv_append_batch") &&
                   kernel_name_is(Kernel::HcMixTapWht128, "qw4_hc_mix_tap_wht128") &&
                   kernel_name_is(Kernel::RmsNormV8, "qw4_rmsnorm_v8") &&
                   kernel_name_is(Kernel::HcDownInjGemvR4, "qw4_hc_down_inj_gemv_r4") &&
-                  kernel_name_is(Kernel::HcDownInjGemvR8, "qw4_hc_down_inj_gemv_r8"),
-              "M5 / P6 / P6h / P6i / P6j / P6k kernel enumerators must stay appended in kKernelNames order");
+                  kernel_name_is(Kernel::HcDownInjGemvR8, "qw4_hc_down_inj_gemv_r8") &&
+                  kernel_name_is(Kernel::DqMoeDownCombineP6mI4, "qw4_dq_moe_down_combine_p6m_i4") &&
+                  kernel_name_is(Kernel::HeadQuantizeQ1G64Bf16, "qw4_head_quantize_q1_g64_bf16") &&
+                  kernel_name_is(Kernel::HeadQ1PrepX, "qw4_head_q1_prep_x") &&
+                  kernel_name_is(Kernel::HeadQ1Top2Stage1C4, "qw4_head_q1_top2_stage1_c4_b128") &&
+                  kernel_name_is(Kernel::HeadQ1Top1Stage1C4, "qw4_head_q1_topk_stage1_c4_b256") &&
+                  kernel_name_is(Kernel::HeadQ4RerankStage2C4S1, "qw4_head_q4_rerank_stage2_c4_s1") &&
+                  kernel_name_is(Kernel::MtpFcHcWriteR1N2, "qw4_mtp_fc_hc_write_r1n2") &&
+                  kernel_name_is(Kernel::RouterGemmBf16P6n, "qw4_router_gemm_bf16_p6n"),
+              "M5 / P6 / P6h..P6n kernel enumerators must stay appended in kKernelNames order");
 
 // Every Kernel enumerator has a name (a short initializer list would leave trailing nullptrs).
 constexpr bool kernel_names_complete() {
@@ -1697,6 +1737,85 @@ struct HeadQ2ArgmaxArgs {
     uint32_t   vocab = 0;
     uint32_t   d     = 0; // 512 / 1024 / 2048
 };
+
+// Phase N: coarse-to-fine full-vocabulary MTP draft head. Q1-g64 sign code (bit = sign of w clear, LSB-first) + one
+// F16 mean|w| per 64 columns (79.5 MB + 15.9 MB at 248320 x 2048) screens every row with a popcount dot; the
+// per-block winners are reranked IN PLACE with the exact Q4-g64 row code (head_quantize_q4_g64 table, same basis)
+// and reduced by the unchanged qw4_head_q4_argmax_stage2. Whenever the full-vocab Q4 argmax row survives stage 1 the
+// draft is 0-bit the full Q4 argmax; a draft is only a proposal (the verify frame decides every emitted token).
+inline constexpr uint64_t head_q1_bytes(uint32_t vocab, uint32_t d) { return uint64_t(vocab) * d / 8u; }
+inline constexpr uint32_t kHeadQ1XqWords = 20u;  // per 64-group of x: 16 bit-plane words, s_x, C, bad, 0
+inline constexpr uint64_t head_q1_xq_bytes(uint32_t d) { return uint64_t(d / 64u) * kHeadQ1XqWords * 4u; }
+static_assert(head_q1_bytes(248320, 2048) == 63569920ull && head_q4_scale_bytes(248320, 2048) == 15892480ull,
+              "Q1-g64 lm_head footprint at Qwen4 geometry (63.6 MB codes + 15.9 MB scales)");
+
+enum class HeadQ1Mode : uint32_t {
+    Top2B128 = 0,  // default: top-2 per 128-row block, 2 * ceil(V / 128) candidates (100% planted recall)
+    Top1B256 = 1,  // DYNAMO_P6N_Q1_TOP1=1: top-1 per 256-row block, ceil(V / 256) candidates
+};
+inline constexpr uint32_t head_q1_cands(uint32_t vocab, HeadQ1Mode m) {
+    return m == HeadQ1Mode::Top1B256 ? (vocab + 255u) / 256u : 2u * ((vocab + 127u) / 128u);
+}
+// Scratch bound valid for both modes.
+inline constexpr uint32_t head_q1_max_cands(uint32_t vocab) { return 2u * ((vocab + 127u) / 128u); }
+// Rerank threadgroups (qw4_head_q4_rerank_stage2_c*_s1: 8 candidates per threadgroup) == stage-2 inputs.
+inline constexpr uint32_t head_q1_rerank_blocks(uint32_t n_cand) { return (n_cand + 7u) / 8u; }
+static_assert(head_q1_max_cands(248320) == 3880u && head_q1_rerank_blocks(3880u) <= head_q4_blocks(248320),
+              "Q1 rerank stage-2 blocks fit the Q4 draft-head blk scratch");
+
+struct HeadQ1QuantArgs {
+    BufferView w;              // BF16 [vocab, d] (16-byte aligned)
+    BufferView q1;             // U8 [vocab, d / 8]   (head_q1_bytes, 8-byte aligned)
+    BufferView scales;         // F16 [vocab, d / 64] (head_q4_scale_bytes)
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;      // % 64 == 0
+};
+
+// DynamoQ WHT-INT8 lm_head -> Q1-g64 in the SAME rotated basis (consumers rotate x with σ_lm first).
+struct DqHeadQ1QuantArgs {
+    BufferView q;              // INT8 [vocab, d] (16-byte aligned)
+    BufferView s;              // F16 | BF16 [vocab, d / group_size]
+    BufferView q1;             // U8 [vocab, d / 8]
+    BufferView scales;         // F16 [vocab, d / 64]
+    uint32_t   vocab      = 0;
+    uint32_t   d          = 0; // % 64 == 0 and % group_size == 0
+    uint32_t   group_size = 128; // 64 | 128
+    bool       scale_bf16 = false;
+};
+
+// prep_x | stage 1 (Q1 block winners) | exact Q4 rerank | stage 2 -> ONE row's draft id / approximate logit.
+struct HeadQ1RerankArgs {
+    BufferView x;                  // BF16 [d] (16-byte aligned; rotated for a DynamoQ head)
+    BufferView q1, q1_scales;      // head_quantize_q1_g64 / dq_head_quantize_q1_g64 outputs
+    BufferView q4, q4_scales;      // head_quantize_q4_g64 / dq_head_quantize_q4_g64 outputs (same basis)
+    BufferView xq;                 // U32 [d / 64, kHeadQ1XqWords] scratch (head_q1_xq_bytes)
+    BufferView cand_id, cand_val;  // U32 / F32 [head_q1_cands(vocab, mode)] scratch
+    BufferView blk_val, blk_id;    // F32 / U32 [head_q1_rerank_blocks(n_cand)] scratch
+    BufferView out_id;             // I32 [1]
+    BufferView out_val;            // F32 [1] approximate (Q4) logit
+    uint32_t   vocab = 0;
+    uint32_t   d     = 0;          // 512 / 1024 / 2048
+    HeadQ1Mode mode  = HeadQ1Mode::Top2B128;
+};
+
+// Phase N fused MTP input projection (qw4_mtp_fc_hc_write_r1 / _r1n2, IEEE-strict, 0-bit):
+//   mehat[r] = rA(fc_e . men[r]);  X[r, s] = qw4_hc_write_elem(rA(fc_h . mn[r * hc + s]), mehat[r], inj[r, s])
+// == bf16_gemv(fc_e) + bf16_gemv(fc_h, n * hc rows) + hc_write, in ONE dispatch.
+struct MtpFcHcWriteArgs {
+    BufferView men;            // BF16 [rows, x_stride]       normed embedding rows
+    BufferView mn;             // BF16 [rows * hc, x_stride]  normed hidden streams
+    BufferView fc_e;           // BF16 [d, d] fc_embedding
+    BufferView fc_h;           // BF16 [d, d] fc_hidden
+    BufferView x;              // out BF16 [rows, x_row_stride] HC streams
+    BufferView mehat;          // out BF16 [rows, d] (dense)
+    BufferView inj;            // BF16 [rows, inj_stride]
+    uint32_t   rows         = 1;   // 1..8
+    uint32_t   d_model      = 0;   // % 8 == 0
+    uint32_t   hc_count     = 4;   // 1..4
+    uint32_t   x_stride     = 0;   // 0 => d_model (% 8 == 0)
+    uint32_t   x_row_stride = 0;   // 0 => hc_count * d_model
+    uint32_t   inj_stride   = 0;   // 0 => hc_count
+};
 constexpr uint64_t dq_lm_head_argmax_scratch_bytes(uint32_t rows, uint32_t n) noexcept {
     const uint64_t blks = (n + 31u) / 32u;
     const uint64_t bsz = (uint64_t(rows) * blks * 4u + 255u) & ~255ull;
@@ -1909,6 +2028,18 @@ public:
     Status head_quantize_q2_bf16(MetalCommandStream& s, const HeadQ2QuantArgs& a) const;
     Status dq_head_quantize_q2(MetalCommandStream& s, const DqHeadQ2QuantArgs& a) const;
     Status head_q2_argmax(MetalCommandStream& s, const HeadQ2ArgmaxArgs& a) const;
+    // ---- Phase N ----
+    // Q1-g64 draft-head quantisers (BF16 lm_head / DynamoQ rotated INT8 lm_head) and the full coarse-to-fine pick:
+    // prep_x | barrier | Q1 stage 1 | barrier | Q4 rerank (_s1) | barrier | qw4_head_q4_argmax_stage2.
+    Status head_quantize_q1_g64(MetalCommandStream& s, const HeadQ1QuantArgs& a) const;
+    Status dq_head_quantize_q1_g64(MetalCommandStream& s, const DqHeadQ1QuantArgs& a) const;
+    Status head_q1_rerank_argmax(MetalCommandStream& s, const HeadQ1RerankArgs& a) const;
+    // Fused MTP fc_embedding + fc_hidden + HcWrite (rows == 1: _r1n2, rows 2..8: _r1; both 0-bit).
+    Status mtp_fc_hc_write(MetalCommandStream& s, const MtpFcHcWriteArgs& a) const;
+    // IEEE-strict register-tiled BF16 GEMM (8 x 16 tile / 128-thread threadgroup), 0-bit == bf16_gemv for every
+    // (row, output) and every epilogue (out_f32 / BF16 / hc_fuse / hc_act). Needs K % 8 == 0, x_stride % 8 == 0 and
+    // 16-byte aligned x / w. Any row count >= 1 (ABBA-measured for the M = 16..4096, N = 256 router).
+    Status router_gemm_bf16_p6n(MetalCommandStream& s, const Bf16GemvArgs& a) const;
     // FAST NAX MoE prefill pipelines resolve lazily and OUTSIDE the all-or-nothing Kernel table (a miss only
     // disables this path; the FP8 / FITQ engines never call it).
     Status init_dq_nax(MetalDevice& dev);

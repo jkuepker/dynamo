@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -3581,6 +3582,204 @@ Status Qwen4Kernels::head_q2_argmax(MetalCommandStream& s, const HeadQ2ArgmaxArg
     Qw4HeadQ4Params sp{a.vocab, a.d, a.d / 64u, nb};
     const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
     encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1u, 1u, 1u, 1024u, b2, sp);
+    return Status::Ok();
+}
+
+// =========================================================================================================
+// Phase N: Q1-g64 coarse-to-fine MTP draft head, fused MTP fc_hc_write, tiled BF16 router GEMM
+// =========================================================================================================
+namespace {
+// Host mirrors of the `.metal`-local param structs (field order verified against qw4_head_screen.metal /
+// qw4_norm_hc.metal; tests/qwen4/test_qwen4_kernels.mm `p6n_wrappers` pins each field through the wrappers).
+struct Qw4HeadQ1Params {
+    uint32_t vocab;
+    uint32_t d;         // % 64 == 0 (quantize / prep), 512 / 1024 / 2048 (stage 1)
+    uint32_t groups;    // d / 64
+    uint32_t n_blocks;  // stage-1 threadgroups
+};
+static_assert(sizeof(Qw4HeadQ1Params) == 16 && offsetof(Qw4HeadQ1Params, vocab) == 0 &&
+                  offsetof(Qw4HeadQ1Params, d) == 4 && offsetof(Qw4HeadQ1Params, groups) == 8 &&
+                  offsetof(Qw4HeadQ1Params, n_blocks) == 12,
+              "Qw4HeadQ1Params layout mismatch (qw4_head_screen.metal)");
+struct Qw4MtpFcHcParams {
+    uint32_t rows;          // n tokens
+    uint32_t d;             // D (fc_e / fc_h are [D, D])
+    uint32_t hc_count;      // streams (<= 4)
+    uint32_t x_stride;      // elements between men rows and between mn rows
+    uint32_t x_row_stride;  // elements between X rows
+    uint32_t inj_stride;    // elements between inj rows
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(Qw4MtpFcHcParams) == 32 && offsetof(Qw4MtpFcHcParams, rows) == 0 &&
+                  offsetof(Qw4MtpFcHcParams, d) == 4 && offsetof(Qw4MtpFcHcParams, hc_count) == 8 &&
+                  offsetof(Qw4MtpFcHcParams, x_stride) == 12 && offsetof(Qw4MtpFcHcParams, x_row_stride) == 16 &&
+                  offsetof(Qw4MtpFcHcParams, inj_stride) == 20,
+              "Qw4MtpFcHcParams layout mismatch (qw4_norm_hc.metal)");
+static_assert(sizeof(Qw4HeadQ4ShortlistParams) == 16 && offsetof(Qw4HeadQ4ShortlistParams, shortlist) == 4 &&
+                  offsetof(Qw4HeadQ4ShortlistParams, d) == 8 && offsetof(Qw4HeadQ4ShortlistParams, n_blocks) == 12,
+              "Qw4HeadQ4ShortlistParams (rerank: {vocab, n_cand, d, n_blocks}) layout mismatch");
+static_assert(offsetof(Qw4GemvParams, rows) == 8 && offsetof(Qw4GemvParams, out_f32) == 20 &&
+                  offsetof(Qw4GemvParams, hc_act) == 40,
+              "Qw4GemvParams layout (router GEMM shares the qw4_bf16_gemv ABI)");
+
+inline Kernel head_q1_stage1_kernel(uint32_t d, HeadQ1Mode m) noexcept {
+    const bool t1 = m == HeadQ1Mode::Top1B256;
+    switch (d) {
+    case 512u:  return t1 ? Kernel::HeadQ1Top1Stage1C1 : Kernel::HeadQ1Top2Stage1C1;
+    case 1024u: return t1 ? Kernel::HeadQ1Top1Stage1C2 : Kernel::HeadQ1Top2Stage1C2;
+    case 2048u: return t1 ? Kernel::HeadQ1Top1Stage1C4 : Kernel::HeadQ1Top2Stage1C4;
+    default:    return Kernel::Count;
+    }
+}
+
+inline Kernel head_q4_rerank_kernel(uint32_t d) noexcept {
+    switch (d) {
+    case 512u:  return Kernel::HeadQ4RerankStage2C1S1;
+    case 1024u: return Kernel::HeadQ4RerankStage2C2S1;
+    case 2048u: return Kernel::HeadQ4RerankStage2C4S1;
+    default:    return Kernel::Count;
+    }
+}
+} // namespace
+
+Status Qwen4Kernels::head_quantize_q1_g64(MetalCommandStream& s, const HeadQ1QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "head_quantize_q1_g64: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 64u) == 0, "head_quantize_q1_g64: d must be a multiple of 64");
+    QW4_REQUIRE(a16(a.w) && (a.q1.gpu_addr & 7u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "head_quantize_q1_g64: w must be 16-byte aligned, q1 8-byte, scales 2-byte");
+    QW4_REQUIRE(has(a.w, uint64_t(a.vocab) * a.d * 2u) && has(a.q1, head_q1_bytes(a.vocab, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "head_quantize_q1_g64: view too small");
+    QW4_REQUIRE(!overlaps(a.q1, a.scales) && !overlaps(a.w, a.q1) && !overlaps(a.w, a.scales),
+                "head_quantize_q1_g64: outputs must not alias");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "head_quantize_q1_g64: too many groups for a 1D grid");
+    const Qw4HeadQ1Params p{a.vocab, a.d, a.d / 64u, 0u};
+    const std::array<BufferView, 3> bufs = {a.w, a.q1, a.scales};
+    encode(s, pipeline(Kernel::HeadQuantizeQ1G64Bf16), static_cast<uint32_t>((groups + 255u) / 256u), 1u, 1u, 256u,
+           bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::dq_head_quantize_q1_g64(MetalCommandStream& s, const DqHeadQ1QuantArgs& a) const {
+    QW4_REQUIRE(ready_, "dq_head_quantize_q1_g64: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.d > 0 && (a.d % 64u) == 0 && (a.group_size == 64u || a.group_size == 128u) &&
+                    (a.d % a.group_size) == 0,
+                "dq_head_quantize_q1_g64: d % 64 == 0, group_size in {64, 128} dividing d required");
+    QW4_REQUIRE(a16(a.q) && (a.s.gpu_addr & 1u) == 0 && (a.q1.gpu_addr & 7u) == 0 && (a.scales.gpu_addr & 1u) == 0,
+                "dq_head_quantize_q1_g64: misaligned views");
+    QW4_REQUIRE(has(a.q, uint64_t(a.vocab) * a.d) && has(a.s, uint64_t(a.vocab) * (a.d / a.group_size) * 2u) &&
+                    has(a.q1, head_q1_bytes(a.vocab, a.d)) && has(a.scales, head_q4_scale_bytes(a.vocab, a.d)),
+                "dq_head_quantize_q1_g64: view too small");
+    QW4_REQUIRE(!overlaps(a.q1, a.scales), "dq_head_quantize_q1_g64: outputs must not alias");
+    const uint64_t groups = uint64_t(a.vocab) * (a.d / 64u);
+    QW4_REQUIRE(groups <= 0xFFFFFF00ull, "dq_head_quantize_q1_g64: too many groups for a 1D grid");
+    const Qw4HeadQ2DqParams p{a.vocab, a.d, a.d / 64u, a.group_size, a.scale_bf16 ? 1u : 0u, 0u, 0u, 0u};
+    const std::array<BufferView, 4> bufs = {a.q, a.s, a.q1, a.scales};
+    encode(s, pipeline(Kernel::DqHeadQuantizeQ1G64), static_cast<uint32_t>((groups + 255u) / 256u), 1u, 1u, 256u,
+           bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q1_rerank_argmax(MetalCommandStream& s, const HeadQ1RerankArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q1_rerank_argmax: kernels not initialised");
+    QW4_REQUIRE(a.mode == HeadQ1Mode::Top2B128 || a.mode == HeadQ1Mode::Top1B256, "head_q1_rerank_argmax: bad mode");
+    const Kernel k1 = head_q1_stage1_kernel(a.d, a.mode);
+    const Kernel kr = head_q4_rerank_kernel(a.d);
+    QW4_REQUIRE(a.vocab > 0 && k1 != Kernel::Count && kr != Kernel::Count,
+                "head_q1_rerank_argmax: d must be 512, 1024 or 2048");
+    const uint32_t G = a.d / 64u;
+    const uint32_t nb1 = a.mode == HeadQ1Mode::Top1B256 ? ceil_div(a.vocab, 256u) : ceil_div(a.vocab, 128u);
+    const uint32_t nc = head_q1_cands(a.vocab, a.mode);
+    const uint32_t nb2 = head_q1_rerank_blocks(nc);
+    QW4_REQUIRE(a16(a.x) && (a.q1.gpu_addr & 7u) == 0 && (a.q1_scales.gpu_addr & 1u) == 0 && a16(a.q4) &&
+                    (a.q4_scales.gpu_addr & 1u) == 0 && (a.xq.gpu_addr & 3u) == 0 && (a.cand_id.gpu_addr & 3u) == 0 &&
+                    (a.cand_val.gpu_addr & 3u) == 0 && (a.blk_val.gpu_addr & 3u) == 0 &&
+                    (a.blk_id.gpu_addr & 3u) == 0 && (a.out_id.gpu_addr & 3u) == 0 && (a.out_val.gpu_addr & 3u) == 0,
+                "head_q1_rerank_argmax: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.d) * 2u) && has(a.q1, head_q1_bytes(a.vocab, a.d)) &&
+                    has(a.q1_scales, head_q4_scale_bytes(a.vocab, a.d)) && has(a.q4, head_q4_bytes(a.vocab, a.d)) &&
+                    has(a.q4_scales, head_q4_scale_bytes(a.vocab, a.d)) && has(a.xq, head_q1_xq_bytes(a.d)) &&
+                    has(a.cand_id, uint64_t(nc) * 4u) && has(a.cand_val, uint64_t(nc) * 4u) &&
+                    has(a.blk_val, uint64_t(nb2) * 4u) && has(a.blk_id, uint64_t(nb2) * 4u) && has(a.out_id, 4u) &&
+                    has(a.out_val, 4u),
+                "head_q1_rerank_argmax: view too small");
+    QW4_REQUIRE(!overlaps(a.xq, a.x) && !overlaps(a.cand_id, a.cand_val) && !overlaps(a.blk_val, a.blk_id) &&
+                    !overlaps(a.out_id, a.out_val),
+                "head_q1_rerank_argmax: scratch views must not alias");
+    const Qw4HeadQ1Params p1{a.vocab, a.d, G, nb1};
+    const std::array<BufferView, 2> b0 = {a.x, a.xq};
+    encode(s, pipeline(Kernel::HeadQ1PrepX), G, 1u, 1u, 32u, b0, p1);
+    barrier(s);
+    const std::array<BufferView, 5> b1 = {a.xq, a.q1, a.q1_scales, a.cand_id, a.cand_val};
+    encode(s, pipeline(k1), nb1, 1u, 1u, 256u, b1, p1);
+    barrier(s);
+    const Qw4HeadQ4ShortlistParams pr{a.vocab, nc, a.d, nb2};
+    const std::array<BufferView, 6> b2 = {a.x, a.q4, a.q4_scales, a.cand_id, a.blk_val, a.blk_id};
+    encode(s, pipeline(kr), nb2, 1u, 1u, 256u, b2, pr);
+    barrier(s);
+    const Qw4HeadQ4Params p3{a.vocab, a.d, G, nb2};
+    const std::array<BufferView, 4> b3 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
+    encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1u, 1u, 1u, 1024u, b3, p3);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::mtp_fc_hc_write(MetalCommandStream& s, const MtpFcHcWriteArgs& a) const {
+    QW4_REQUIRE(ready_, "mtp_fc_hc_write: kernels not initialised");
+    const uint32_t D = a.d_model, HC = a.hc_count;
+    const uint32_t xs = or_default(a.x_stride, D);
+    const uint32_t xr = or_default(a.x_row_stride, HC * D);
+    const uint32_t is = or_default(a.inj_stride, HC);
+    QW4_REQUIRE(a.rows >= 1u && a.rows <= QW4_MAX_ROWS, "mtp_fc_hc_write: rows must be 1..8");
+    QW4_REQUIRE(D > 0 && (D % 8u) == 0 && HC >= 1u && HC <= 4u, "mtp_fc_hc_write: d % 8 == 0 and hc_count 1..4");
+    QW4_REQUIRE(xs >= D && (xs % 8u) == 0 && xr >= HC * D && is >= HC, "mtp_fc_hc_write: bad strides");
+    QW4_REQUIRE(a16(a.men) && a16(a.mn) && a16(a.fc_e) && a16(a.fc_h),
+                "mtp_fc_hc_write: men / mn / fc_e / fc_h must be 16-byte aligned");
+    QW4_REQUIRE(has(a.men, span(a.rows, xs, D, 2)) && has(a.mn, span(a.rows * HC, xs, D, 2)) &&
+                    has(a.fc_e, uint64_t(D) * D * 2u) && has(a.fc_h, uint64_t(D) * D * 2u) &&
+                    has(a.x, span(a.rows, xr, HC * D, 2)) && has(a.mehat, uint64_t(a.rows) * D * 2u) &&
+                    has(a.inj, span(a.rows, is, HC, 2)),
+                "mtp_fc_hc_write: view too small");
+    QW4_REQUIRE(!overlaps(a.x, a.men) && !overlaps(a.x, a.mn) && !overlaps(a.x, a.inj) && !overlaps(a.x, a.mehat) &&
+                    !overlaps(a.mehat, a.men) && !overlaps(a.mehat, a.mn) && !overlaps(a.mehat, a.inj),
+                "mtp_fc_hc_write: outputs must not alias inputs");
+    // P6N paired ABBA (fleetq #17973, D = 2048, hc = 4): _r1n2 1.117x..1.123x at n = 1; _r1 wins n >= 2
+    // (n = 2: 1.300x vs _r1n2 1.258x). Both are 0-bit identical.
+    const bool n2 = a.rows == 1u;
+    const uint32_t nr = n2 ? 2u : 1u;
+    const Qw4MtpFcHcParams p{a.rows, D, HC, xs, xr, is, 0u, 0u};
+    const std::array<BufferView, 7> bufs = {a.men, a.mn, a.fc_e, a.fc_h, a.x, a.mehat, a.inj};
+    encode(s, pipeline(n2 ? Kernel::MtpFcHcWriteR1N2 : Kernel::MtpFcHcWriteR1), ceil_div(D, 8u * nr), a.rows, 1u, 256u,
+           bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::router_gemm_bf16_p6n(MetalCommandStream& s, const Bf16GemvArgs& a) const {
+    QW4_REQUIRE(ready_, "router_gemm_bf16_p6n: kernels not initialised");
+    QW4_TRY(check_gemv(a, true));
+    QW4_REQUIRE(a16(a.x) && a16(a.w), "router_gemm_bf16_p6n: x / w must be 16-byte aligned");
+    const uint32_t xs = or_default(a.x_stride, a.k);
+    const uint32_t ys = or_default(a.y_stride, a.n);
+    const uint32_t hs = or_default(a.hc_row_stride, a.hc_count * a.n);
+    const uint32_t is = or_default(a.inj_stride, a.hc_count);
+    QW4_REQUIRE(a.rows <= 0xFFFFFFF0u, "router_gemm_bf16_p6n: too many rows");
+    Qw4GemvParams p{};
+    p.n = a.n;
+    p.k = a.k;
+    p.rows = a.rows;
+    p.x_stride = xs;
+    p.y_stride = ys;
+    p.out_f32 = a.out_f32 ? 1u : 0u;
+    p.hc_fuse = a.hc_fuse ? 1u : 0u;
+    p.hc_count = a.hc_count;
+    p.hc_row_stride = hs;
+    p.inj_stride = is;
+    p.hc_act = a.hc_act;
+    const std::array<BufferView, 5> bufs = {a.x, a.w, a.y, a.hc_fuse ? a.hc_x : BufferView{},
+                                            a.hc_fuse ? a.hc_inj : BufferView{}};
+    // 8 x 16 output tile per 128-thread threadgroup (4 simdgroups of 8 rows x 4 outputs).
+    encode(s, pipeline(Kernel::RouterGemmBf16P6n), ceil_div(a.n, 16u), ceil_div(a.rows, 8u), 1u, 128u, bufs, p);
     return Status::Ok();
 }
 

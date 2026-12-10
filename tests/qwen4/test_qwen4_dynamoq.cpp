@@ -5688,6 +5688,58 @@ void test_e2e_p6k_wiring(const fs::path& fx) {
     std::printf("  [P6k wiring] DQ_NAX (0-bit) + DQ_MOE_ZCG16 (cos>=0.9999) + DECODE_FUSE (0-bit, R=2/8): PASS\n");
 }
 
+// P6n on the DynamoQ engine, where the tiled router GEMM is DEFAULT-ON (encode_moe_dq rows >= 16): prompt + generated
+// logits 0-bit vs DYNAMO_NO_P6N_ROUTER_GEMM=1, and the fused MTP fc_hc_write (T = 0 off == mtp) 0-bit vs
+// DYNAMO_NO_P6N_MTP_FC_FUSE=1. Engagement counters prove each path ran (and stays off under its rollback flag).
+// (tiny-dq has D = 128, so the Q1 draft head cannot engage here; its DynamoQ quantiser is G0-tested in
+// test_qwen4_kernels `p6n_wrappers` and the BF16-head wiring in test_qwen4_forward `test_p6n_wiring_flags`.)
+void test_e2e_p6n_wiring(const fs::path& fx) {
+    std::printf("[TEST] P6n DynamoQ wiring & rollback flags (ROUTER_GEMM default-on / MTP_FC_FUSE)\n");
+    const fs::path bundle = fx / "tiny-dq.dynamo";
+    auto cfg_for = [&](SpecMode sm) {
+        EngineConfig c = make_cfg(bundle, 128, false);
+        c.strict_rows_exact = false;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 4;
+        return c;
+    };
+    std::unique_ptr<Qwen4Engine> e_def, e_no_rg, e_mtp, e_mtp_nofc;
+    CHECK_OK(open_engine(cfg_for(SpecMode::Off), &e_def));
+    CHECK_OK(open_engine(cfg_for(SpecMode::Mtp), &e_mtp));
+    {
+        ScopedEnv se("DYNAMO_NO_P6N_ROUTER_GEMM", "1");
+        CHECK_OK(open_engine(cfg_for(SpecMode::Off), &e_no_rg));
+    }
+    {
+        ScopedEnv se("DYNAMO_NO_P6N_MTP_FC_FUSE", "1");
+        CHECK_OK(open_engine(cfg_for(SpecMode::Mtp), &e_mtp_nofc));
+    }
+    if (!e_def || !e_no_rg || !e_mtp || !e_mtp_nofc) return;
+    const std::vector<int32_t> p = make_ids(100, 7131, e_def->config().eos_id, {});
+    DebugForwardOptions po;
+    po.all_logits = true;
+    po.greedy_tokens = 12;
+    po.spec = true;
+    DebugForwardResult r_def, r_no_rg, r_mtp, r_mtp_nofc;
+    CHECK_OK(e_def->debug_forward(p, po, &r_def));
+    CHECK_OK(e_no_rg->debug_forward(p, po, &r_no_rg));
+    CHECK_OK(e_mtp->debug_forward(p, po, &r_mtp));
+    CHECK_OK(e_mtp_nofc->debug_forward(p, po, &r_mtp_nofc));
+    const size_t rg_bits = bit_diff(r_def.logits, r_no_rg.logits) + bit_diff(r_def.gen_logits, r_no_rg.gen_logits);
+    CHECK(!r_def.logits.empty() && r_def.gen_tokens == r_no_rg.gen_tokens && rg_bits == 0);
+    CHECK(r_mtp.gen_tokens == r_def.gen_tokens && r_mtp_nofc.gen_tokens == r_def.gen_tokens &&
+          bit_diff(r_mtp.gen_logits, r_def.gen_logits) == 0 && bit_diff(r_mtp_nofc.gen_logits, r_def.gen_logits) == 0);
+    const Qwen4Engine::P6nCounters c_def = e_def->debug_p6n_counters(), c_no_rg = e_no_rg->debug_p6n_counters();
+    const Qwen4Engine::P6nCounters c_mtp = e_mtp->debug_p6n_counters(), c_nofc = e_mtp_nofc->debug_p6n_counters();
+    std::printf("  [P6n dq] router_gemm calls default=%llu rollback=%llu (prompt+gen %zu-bit diff) | mtp_fc_fused mtp=%llu "
+                "rollback=%llu (T=0 off==mtp tokens %s)\n", (unsigned long long)c_def.router_gemm,
+                (unsigned long long)c_no_rg.router_gemm, rg_bits, (unsigned long long)c_mtp.mtp_fc_fused,
+                (unsigned long long)c_nofc.mtp_fc_fused, r_mtp.gen_tokens == r_def.gen_tokens ? "==" : "!=");
+    CHECK(c_def.router_gemm > 0 && c_no_rg.router_gemm == 0);
+    CHECK(c_mtp.mtp_fc_fused > 0 && c_nofc.mtp_fc_fused == 0);
+    std::printf("  [P6n dq wiring] ROUTER_GEMM (0-bit, default-on) + MTP_FC_FUSE (0-bit): PASS\n");
+}
+
 void test_e2e_p6h_rollback(const fs::path& fx, bool have_fp8) {
     const std::vector<int32_t> prompt = make_ids(48, 808, 273, {});
     std::vector<std::vector<int32_t>> batch_prompts;
@@ -5817,6 +5869,7 @@ int test_e2e(bool keep) {
     test_e2e_p6h_rollback(tmp.path, have_fp8);
     test_e2e_p6j_wiring(tmp.path);
     test_e2e_p6k_wiring(tmp.path);
+    test_e2e_p6n_wiring(tmp.path);
     if (keep) tmp.path.clear();
     return 0;
 }

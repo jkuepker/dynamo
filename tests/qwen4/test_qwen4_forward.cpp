@@ -4847,6 +4847,149 @@ void test_p6m_wiring_flags(const fs::path& fx) {
     std::printf("  [P6m wiring flags] 0-bit PASS\n");
 }
 
+// P6n (qwen4-v1.7.0) wiring: T = 0 spec off == mtp (tokens + generated logits 0-bit) with every P6N feature ON vs each
+// rollback / variant flag, plus engagement counters (each path ran on its ON engine and never under its rollback).
+//   1. tiny-d512.dynamo (D = 512, V = 640): Q1-g64 coarse-to-fine MTP draft head (top2_b128 default,
+//      DYNAMO_P6N_Q1_TOP1=1 top1_b256, DYNAMO_NO_P6N_Q1_DRAFT=1 full Q4) + fused MTP fc_hc_write
+//      (DYNAMO_NO_P6N_MTP_FC_FUSE=1), debug_forward spec steps AND serving (fused commit-frame picks).
+//   2. tiny.dynamo (D = 128): tiled router GEMM on the BF16 prefill router fallback (DYNAMO_NO_P6M_ROUTER_NAX=1 on both
+//      engines, else the NAX router owns the prompt pass): prompt + generated logits 0-bit vs DYNAMO_NO_P6N_ROUTER_GEMM=1,
+//      and the fused fc_hc_write on the D = 128 MTP layer.
+void test_p6n_wiring_flags(const fs::path& fx) {
+    std::printf("[TEST] P6n wiring flags: Q1_DRAFT / Q1_TOP1 / MTP_FC_FUSE / ROUTER_GEMM (0-bit)\n");
+    using P6nC = Qwen4Engine::P6nCounters;
+    auto print_c = [](const char* tag, const P6nC& c) {
+        std::printf("  [P6n %s] q1_draft_ok=%d q1_drafts=%llu mtp_fc_fused=%llu router_gemm=%llu\n", tag, int(c.q1_draft_ok),
+                    (unsigned long long)c.q1_drafts, (unsigned long long)c.mtp_fc_fused,
+                    (unsigned long long)c.router_gemm);
+    };
+    // 1. tiny-d512.dynamo
+    const fs::path d512 = fx / "tiny-d512.dynamo";
+    CHECK(fs::exists(d512));
+    if (fs::exists(d512)) {
+        auto cfg = [&](SpecMode sm) {
+            EngineConfig c = make_cfg(d512, 64, false);
+            c.max_model_len = 256;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 4;
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> e_off, e_on, e_noq1, e_top1, e_nofc;
+        CHECK_OK(open_any_engine(cfg(SpecMode::Off), &e_off));
+        CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_on));
+        {
+            ScopedEnv se("DYNAMO_NO_P6N_Q1_DRAFT", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_noq1));
+        }
+        {
+            ScopedEnv se("DYNAMO_P6N_Q1_TOP1", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_top1));
+        }
+        {
+            ScopedEnv se("DYNAMO_NO_P6N_MTP_FC_FUSE", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_nofc));
+        }
+        if (e_off && e_on && e_noq1 && e_top1 && e_nofc) {
+            CHECK(e_on->mtp_active() && e_on->q4_draft_available());
+            const std::vector<int32_t> p = make_ids(48, 9917, e_off->config().eos_id, {});
+            DebugForwardOptions o;
+            o.greedy_tokens = 24;
+            o.spec = true;
+            DebugForwardResult r_off, r_on, r_noq1, r_top1, r_nofc;
+            CHECK_OK(e_off->debug_forward(p, o, &r_off));
+            CHECK_OK(e_on->debug_forward(p, o, &r_on));
+            CHECK_OK(e_noq1->debug_forward(p, o, &r_noq1));
+            CHECK_OK(e_top1->debug_forward(p, o, &r_top1));
+            CHECK_OK(e_nofc->debug_forward(p, o, &r_nofc));
+            // gen_tokens = argmax of the last prompt row + greedy_tokens steps.
+            CHECK(r_off.gen_tokens.size() == 25u);
+            for (const DebugForwardResult* r : {&r_on, &r_noq1, &r_top1, &r_nofc}) {
+                CHECK(r->gen_tokens == r_off.gen_tokens && bit_diff(r->gen_logits, r_off.gen_logits) == 0);
+            }
+            // Serving path (fused commit frame drafts through mtp_pick as well): T = 0 tokens == off.
+            SamplingParams sp0;
+            sp0.temperature = 0.0f;
+            sp0.max_tokens = 24;
+            sp0.ignore_eos = true;
+            CHECK_OK(e_off->start());
+            RequestMetrics m_off;
+            const auto served_off = run_submit(*e_off, p, sp0, 1, &m_off);
+            e_off->stop();
+            CHECK(served_off.size() == 24u &&
+                  std::equal(served_off.begin(), served_off.end(), r_off.gen_tokens.begin(),
+                             r_off.gen_tokens.begin() + std::min<size_t>(24u, r_off.gen_tokens.size())));
+            for (Qwen4Engine* e : {e_on.get(), e_top1.get(), e_noq1.get()}) {
+                CHECK_OK(e->start());
+                RequestMetrics m;
+                const auto served = run_submit(*e, p, sp0, 1, &m);
+                CHECK(served == served_off && m.spec_steps > 0);
+                e->stop();
+            }
+            const P6nC c_on = e_on->debug_p6n_counters(), c_noq1 = e_noq1->debug_p6n_counters();
+            const P6nC c_top1 = e_top1->debug_p6n_counters(), c_nofc = e_nofc->debug_p6n_counters();
+            print_c("d512 on", c_on);
+            print_c("d512 NO_Q1_DRAFT", c_noq1);
+            print_c("d512 Q1_TOP1", c_top1);
+            print_c("d512 NO_MTP_FC_FUSE", c_nofc);
+            CHECK(c_on.q1_draft_ok && c_on.q1_drafts > 0 && c_on.mtp_fc_fused > 0);
+            CHECK(!c_noq1.q1_draft_ok && c_noq1.q1_drafts == 0 && c_noq1.mtp_fc_fused > 0);
+            CHECK(c_top1.q1_draft_ok && c_top1.q1_drafts > 0);
+            CHECK(c_nofc.mtp_fc_fused == 0 && c_nofc.q1_drafts > 0);
+            CHECK(e_off->debug_p6n_counters().q1_drafts == 0 && !e_off->debug_p6n_counters().q1_draft_ok);
+        }
+    }
+    // 2. tiny.dynamo: router GEMM on the BF16 prefill router fallback + fc fuse at D = 128.
+    {
+        auto cfg = [&](SpecMode sm) {
+            EngineConfig c = make_cfg(fx / "tiny.dynamo", 128, false);
+            c.max_model_len = 512;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 4;
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> e_rg, e_norg, e_mtp, e_mtp_nofc;
+        {
+            ScopedEnv sn("DYNAMO_NO_P6M_ROUTER_NAX", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Off), &e_rg));
+            CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_mtp));
+            ScopedEnv sr("DYNAMO_NO_P6N_ROUTER_GEMM", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Off), &e_norg));
+            ScopedEnv sf("DYNAMO_NO_P6N_MTP_FC_FUSE", "1");
+            CHECK_OK(open_any_engine(cfg(SpecMode::Mtp), &e_mtp_nofc));
+        }
+        if (e_rg && e_norg && e_mtp && e_mtp_nofc) {
+            const std::vector<int32_t> p = make_ids(100, 9919, e_rg->config().eos_id, {});
+            DebugForwardOptions o;
+            o.all_logits = true;
+            o.greedy_tokens = 16;
+            o.spec = true;
+            DebugForwardResult r_rg, r_norg, r_mtp, r_mtp_nofc;
+            CHECK_OK(e_rg->debug_forward(p, o, &r_rg));
+            CHECK_OK(e_norg->debug_forward(p, o, &r_norg));
+            CHECK_OK(e_mtp->debug_forward(p, o, &r_mtp));
+            CHECK_OK(e_mtp_nofc->debug_forward(p, o, &r_mtp_nofc));
+            const size_t rg_bits = bit_diff(r_rg.logits, r_norg.logits) + bit_diff(r_rg.gen_logits, r_norg.gen_logits);
+            std::printf("  [P6n tiny ROUTER_GEMM] prompt (%zu logits) + generated logits vs NO_P6N_ROUTER_GEMM: %zu-bit diff\n",
+                        r_rg.logits.size(), rg_bits);
+            CHECK(!r_rg.logits.empty() && r_rg.gen_tokens == r_norg.gen_tokens && rg_bits == 0);
+            CHECK(r_mtp.gen_tokens == r_rg.gen_tokens && r_mtp_nofc.gen_tokens == r_rg.gen_tokens &&
+                  bit_diff(r_mtp.gen_logits, r_rg.gen_logits) == 0 && bit_diff(r_mtp_nofc.gen_logits, r_rg.gen_logits) == 0);
+            const P6nC c_rg = e_rg->debug_p6n_counters(), c_norg = e_norg->debug_p6n_counters();
+            const P6nC c_mtp = e_mtp->debug_p6n_counters(), c_mtp_nofc = e_mtp_nofc->debug_p6n_counters();
+            print_c("tiny router_gemm", c_rg);
+            print_c("tiny NO_ROUTER_GEMM", c_norg);
+            print_c("tiny mtp", c_mtp);
+            print_c("tiny mtp NO_MTP_FC_FUSE", c_mtp_nofc);
+            const bool nax = e_rg->nax_available();
+            CHECK(!nax || c_rg.router_gemm > 0);
+            CHECK(c_norg.router_gemm == 0 && c_mtp_nofc.router_gemm == 0);
+            CHECK(c_mtp.mtp_fc_fused > 0 && c_mtp_nofc.mtp_fc_fused == 0);
+            CHECK(!c_mtp.q1_draft_ok);  // D = 128: no Q1 / Q4 draft head kernels
+        }
+    }
+    std::printf("  [P6n wiring flags] 0-bit PASS\n");
+}
+
 // 40. Phase K scheduling: budget-consuming prefill drain (DYNAMO_NO_P6K_PREFILL_DRAIN) and the 128-row minimum
 // snapshot threshold (DYNAMO_NO_P6K_MIN_SNAP). Both default ON and must be 0-bit == their rollback engines.
 void test_p6k_prefill_sched(const fs::path& fx) {
@@ -5054,6 +5197,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6i_wiring_flags(fx);
     test_p6j_wiring_flags(fx);
     test_p6m_wiring_flags(fx);
+    test_p6n_wiring_flags(fx);
 }
 
 } // namespace

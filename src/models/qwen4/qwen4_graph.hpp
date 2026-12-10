@@ -288,6 +288,13 @@ public:
         uint64_t df_ingests = 0, df_ingest_rows = 0, plain_steps = 0;
     };
     P6Counters         debug_p6_counters() const noexcept;
+    // P6n engagement (tests): Q1 coarse-to-fine draft head quantised / picks, fused MTP fc_hc_write dispatches,
+    // tiled router GEMM dispatches (rows >= 16).
+    struct P6nCounters {
+        bool     q1_draft_ok = false;
+        uint64_t q1_drafts = 0, mtp_fc_fused = 0, router_gemm = 0;
+    };
+    P6nCounters        debug_p6n_counters() const noexcept;
     // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
     struct DrafterFacts {
         bool        loaded = false;

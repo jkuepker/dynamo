@@ -10007,6 +10007,369 @@ void test_p6n_mtp_fc() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6N host wrappers (Qwen4Kernels::head_quantize_q1_g64 / dq_head_quantize_q1_g64 / head_q1_rerank_argmax /
+// mtp_fc_hc_write / router_gemm_bf16_p6n): each wrapper is 0-bit vs the raw-pipeline encoders above (or vs bf16_gemv +
+// hc_write), with every same-typed param field carrying a DISTINCT value (vocab != d, groups != n_blocks, padded
+// x / y / inj strides, ragged V / M / N) so a host-struct field-order bug, a wrong grid or a wrong kernel choice
+// diverges; padding outside the logical outputs must stay untouched. Plus argument rejection.
+// ---------------------------------------------------------------------------------------------------------
+void test_p6n_wrappers() {
+    std::printf("\n[test_p6n_wrappers] P6N host-wrapper ABI: Q1 quantisers / Q1 rerank argmax / mtp_fc_hc_write / router "
+                "GEMM == raw pipelines (0-bit)\n");
+    P6nHeadPipes P;
+    REQUIRE_OK(p6n_load_head(&P));
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364E57u);
+    constexpr uint64_t kPad = 64u;  // bytes of sentinel tail after every output
+
+    // (a) head_quantize_q1_g64 (BF16 head) == qw4_head_quantize_q1_g64_bf16 raw dispatch.
+    for (uint32_t D : {512u, 1024u, 2048u}) {
+        const uint32_t V = 1003u, G = D / 64u;
+        Buf w = make_buf(uint64_t(V) * D * 2u);
+        fast_bf16(w.as<uint16_t>(), size_t(V) * D, 0.05f);
+        w.as<uint16_t>()[size_t(7) * D + 3u] = 0x7FC0u;  // NaN group -> scale 0
+        Buf q1r = make_buf(head_q1_bytes(V, D) + kPad), scr = make_buf(head_q4_scale_bytes(V, D) + kPad);
+        Buf q1w = make_buf(head_q1_bytes(V, D) + kPad), scw = make_buf(head_q4_scale_bytes(V, D) + kPad);
+        for (const Buf* b : {&q1r, &scr, &q1w, &scw}) fill_sentinel(*b);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1r.view(), scr.view());
+            HeadQ1QuantArgs a{};
+            a.w = w.view(); a.q1 = q1w.view(); a.scales = scw.view(); a.vocab = V; a.d = D;
+            return K().head_quantize_q1_g64(s, a);
+        }));
+        const bool same = same_bytes(q1r.as<uint8_t>(), q1w.as<uint8_t>(), size_t(q1r.bytes())) &&
+                          same_bytes(scr.as<uint8_t>(), scw.as<uint8_t>(), size_t(scr.bytes()));
+        const bool pad = count_sentinel_u32(q1w.as<uint32_t>() + head_q1_bytes(V, D) / 4u, kPad / 4u) == kPad / 4u;
+        report(same && pad && scw.as<uint16_t>()[size_t(7) * G] == 0u,
+               "K().head_quantize_q1_g64 D=%u V=%u (G=%u) == raw qw4_head_quantize_q1_g64_bf16 (codes + scales + "
+               "padding 0-bit)", D, V, G);
+    }
+
+    // (b) dq_head_quantize_q1_g64 (INT8 + F16 / BF16 scales, group 64 / 128) == raw qw4_dq_head_quantize_q1_g64.
+    for (uint32_t D : {512u, 2048u}) {
+        for (uint32_t GS : {64u, 128u}) {
+            for (uint32_t bf = 0; bf < 2u; ++bf) {
+                const uint32_t V = 777u, KG = D / GS, G = D / 64u;
+                Buf wq = make_buf(uint64_t(V) * D), ws = make_buf(uint64_t(V) * KG * 2u);
+                for (size_t i = 0; i < size_t(V) * D; ++i) wq.as<int8_t>()[i] = int8_t(int(fast_u64() % 255u) - 127);
+                for (size_t i = 0; i < size_t(V) * KG; ++i) {
+                    const float f = 0.001f + float(fast_u64() % 1000u) * 1e-5f;
+                    ws.as<uint16_t>()[i] = bf ? f2bf((i % 7u) == 3u ? -f : f) : p6m_f16_bits((i % 7u) == 3u ? -f : f);
+                }
+                Buf q1r = make_buf(head_q1_bytes(V, D) + kPad), scr = make_buf(head_q4_scale_bytes(V, D) + kPad);
+                Buf q1w = make_buf(head_q1_bytes(V, D) + kPad), scw = make_buf(head_q4_scale_bytes(V, D) + kPad);
+                for (const Buf* b : {&q1r, &scr, &q1w, &scw}) fill_sentinel(*b);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    const Qw4HeadQ2DqParams p{V, D, G, GS, bf, 0u, 0u, 0u};
+                    const BufferView b[4] = {wq.view(), ws.view(), q1r.view(), scr.view()};
+                    s.dispatch_threadgroups(P.q1_dq, uint32_t((uint64_t(V) * G + 255u) / 256u), 1u, 1u, 256u, 1u, 1u, b,
+                                            4u, &p, sizeof p);
+                    DqHeadQ1QuantArgs a{};
+                    a.q = wq.view(); a.s = ws.view(); a.q1 = q1w.view(); a.scales = scw.view();
+                    a.vocab = V; a.d = D; a.group_size = GS; a.scale_bf16 = bf != 0u;
+                    return K().dq_head_quantize_q1_g64(s, a);
+                }));
+                report(same_bytes(q1r.as<uint8_t>(), q1w.as<uint8_t>(), size_t(q1r.bytes())) &&
+                           same_bytes(scr.as<uint8_t>(), scw.as<uint8_t>(), size_t(scr.bytes())),
+                       "K().dq_head_quantize_q1_g64 D=%u group=%u %s scales V=%u == raw qw4_dq_head_quantize_q1_g64 "
+                       "(0-bit incl. padding)", D, GS, bf ? "BF16" : "F16", V);
+            }
+        }
+    }
+
+    // (c) head_q1_rerank_argmax (top2_b128 default + top1_b256) == raw prep | stage 1 | rerank _s1 | stage 2, and on a
+    //     planted winner == the full-vocab K().head_q4_argmax (id + value bits).
+    for (uint32_t D : {512u, 1024u, 2048u}) {
+        const uint32_t V = 4099u, G = D / 64u;  // V % 128 != 0, % 256 != 0
+        Buf w = make_buf(uint64_t(V) * D * 2u), xs = make_buf(uint64_t(4u) * D * 2u);
+        fast_bf16(w.as<uint16_t>(), size_t(V) * D, 0.05f);
+        p6m_fill_bf16(xs.as<uint16_t>(), size_t(4u) * D, rng, -1.0f, 1.0f);
+        // trial 0 random x, trial 1 planted spike (id 2053), trial 2 planted same-block runner-up (2600 / 2601), 3 NaN x.
+        p6n_plant(w.as<uint16_t>(), 2053u, D, xs.as<uint16_t>() + size_t(1) * D, 12.0);
+        p6n_plant(w.as<uint16_t>(), 2600u, D, xs.as<uint16_t>() + size_t(2) * D, 6.0);
+        p6n_plant(w.as<uint16_t>(), 2601u, D, xs.as<uint16_t>() + size_t(2) * D, 5.85);
+        xs.as<uint16_t>()[size_t(3) * D + 5u] = 0x7FC0u;
+        Buf q1 = make_buf(head_q1_bytes(V, D)), sc1 = make_buf(head_q4_scale_bytes(V, D));
+        Buf q4 = make_buf(head_q4_bytes(V, D)), sc4 = make_buf(head_q4_scale_bytes(V, D));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ1QuantArgs a{};
+            a.w = w.view(); a.q1 = q1.view(); a.scales = sc1.view(); a.vocab = V; a.d = D;
+            TRY_ST(K().head_quantize_q1_g64(s, a));
+            HeadQ4QuantArgs a4{w.view(), q4.view(), sc4.view(), V, D};
+            return K().head_quantize_q4_g64(s, a4);
+        }));
+        const uint32_t ncmax = head_q1_max_cands(V);
+        P6nHeadBufs R = p6n_head_bufs(V, D);
+        Buf xq = make_buf(head_q1_xq_bytes(D) + kPad), cid = make_buf(uint64_t(ncmax) * 4u + kPad);
+        Buf cval = make_buf(uint64_t(ncmax) * 4u + kPad), bv = make_buf(uint64_t(head_q1_rerank_blocks(ncmax)) * 4u);
+        Buf bi = make_buf(uint64_t(head_q1_rerank_blocks(ncmax)) * 4u), oid = make_buf(16u), oval = make_buf(16u);
+        const uint32_t nb4 = head_q4_blocks(V);
+        Buf fbv = make_buf(uint64_t(nb4) * 4u), fbi = make_buf(uint64_t(nb4) * 4u), fid = make_buf(16u),
+            fval = make_buf(16u);
+        for (uint32_t mode = 0; mode < 2u; ++mode) {
+            const HeadQ1Mode hm = mode ? HeadQ1Mode::Top1B256 : HeadQ1Mode::Top2B128;
+            const uint32_t blk_i = mode ? 2u : 1u, nc = head_q1_cands(V, hm);
+            uint32_t same = 0, planted = 0;
+            for (uint32_t t = 0; t < 4u; ++t) {
+                const BufferView x = xs.at(uint64_t(t) * D * 2u, uint64_t(D) * 2u);
+                for (const Buf* b : {&xq, &cid, &cval, &oid, &oval, &R.xq, &R.cid, &R.oid, &R.oval}) fill_sentinel(*b);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6n_enc_q1_s1(s, P, blk_i, V, D, x, R.xq.view(), q1.view(), sc1.view(), R.cid.view(), R.cval.view(),
+                                  mode == 0u);
+                    bar(s);
+                    p6n_enc_rr(s, P, 1u, V, D, nc, x, q4.view(), sc4.view(), R.cid.view(), R.bv.view(), R.bi.view(),
+                               R.oid.view(), R.oval.view());
+                    return Status::Ok();
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    HeadQ1RerankArgs a{};
+                    a.x = x; a.q1 = q1.view(); a.q1_scales = sc1.view(); a.q4 = q4.view(); a.q4_scales = sc4.view();
+                    a.xq = xq.view(); a.cand_id = cid.view(); a.cand_val = cval.view(); a.blk_val = bv.view();
+                    a.blk_id = bi.view(); a.out_id = oid.view(); a.out_val = oval.view(); a.vocab = V; a.d = D;
+                    a.mode = hm;
+                    return K().head_q1_rerank_argmax(s, a);
+                }));
+                const bool eq = same_bytes(R.xq.as<uint8_t>(), xq.as<uint8_t>(), size_t(head_q1_xq_bytes(D))) &&
+                                same_bytes(R.cid.as<uint8_t>(), cid.as<uint8_t>(), size_t(nc) * 4u) &&
+                                same_bytes(R.cval.as<uint8_t>(), cval.as<uint8_t>(), size_t(nc) * 4u) &&
+                                same_bytes(R.oid.as<uint8_t>(), oid.as<uint8_t>(), 4u) &&
+                                same_bytes(R.oval.as<uint8_t>(), oval.as<uint8_t>(), 4u) &&
+                                count_sentinel_u32(cid.as<uint32_t>() + nc, kPad / 4u) == kPad / 4u &&
+                                count_sentinel_u32(xq.as<uint32_t>() + size_t(G) * kHeadQ1XqWords, kPad / 4u) == kPad / 4u;
+                same += eq ? 1u : 0u;
+                if (t == 1u || t == 2u) {
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        HeadQ4ArgmaxArgs ha{x, q4.view(), sc4.view(), fbv.view(), fbi.view(), fid.view(), fval.view(), V, D};
+                        return K().head_q4_argmax(s, ha);
+                    }));
+                    const int32_t want = t == 1u ? 2053 : 2600;
+                    planted += (oid.as<int32_t>()[0] == want && fid.as<int32_t>()[0] == want &&
+                                same_bytes(oval.as<uint8_t>(), fval.as<uint8_t>(), 4u))
+                                   ? 1u
+                                   : 0u;
+                }
+            }
+            // top1_b256 may legitimately drop the same-block runner-up case only when the runner-up out-scores the winner
+            // in Q1; the planted spike (trial 1) must always survive.
+            const uint32_t need_planted = mode == 0u ? 2u : 1u;
+            report(same == 4u && planted >= need_planted,
+                   "K().head_q1_rerank_argmax %s D=%u V=%u (stage-1 blocks %u, %u cands, rerank blocks %u) == raw "
+                   "prep|stage1|rerank_s1|stage2 (%u/4 trials 0-bit incl. NaN x); planted winners == full Q4 argmax "
+                   "(id + value bits) %u/2", mode ? "top1_b256" : "top2_b128", D, V,
+                   mode ? (V + 255u) / 256u : (V + 127u) / 128u, nc, head_q1_rerank_blocks(nc), same, planted);
+        }
+        // Rejection: d not in {512, 1024, 2048}, undersized candidate scratch, misaligned x.
+        HeadQ1RerankArgs a{};
+        a.x = xs.at(0, uint64_t(D) * 2u); a.q1 = q1.view(); a.q1_scales = sc1.view(); a.q4 = q4.view();
+        a.q4_scales = sc4.view(); a.xq = xq.view(); a.cand_id = cid.view(); a.cand_val = cval.view();
+        a.blk_val = bv.view(); a.blk_id = bi.view(); a.out_id = oid.view(); a.out_val = oval.view(); a.vocab = V; a.d = D;
+        bool rej = true;
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ1RerankArgs b = a;
+            b.d = 256u;
+            rej = rej && !K().head_q1_rerank_argmax(s, b).ok();
+            b = a;
+            b.cand_id = cid.at(0, 16u);
+            rej = rej && !K().head_q1_rerank_argmax(s, b).ok();
+            b = a;
+            b.x = xs.at(8u, uint64_t(D) * 2u);
+            rej = rej && !K().head_q1_rerank_argmax(s, b).ok();
+            return Status::Ok();
+        }));
+        report(rej, "head_q1_rerank_argmax D=%u rejects d=256 / undersized cand_id / misaligned x", D);
+    }
+
+    // (d) mtp_fc_hc_write (_r1n2 at rows = 1, _r1 at rows 2..8) == bf16_gemv(fc_e) + per-row bf16_gemv(fc_h) + hc_write
+    //     with padded x_stride (D + 8), x_row_stride (hc * D + 24) and inj_stride (hc + 3).
+    {
+        uint32_t ok = 0, tot = 0;
+        for (uint32_t D : {512u, 1024u, 2048u}) {
+            const uint32_t HC = 4u, NMAX = 8u, XS = D + 8u, XR = HC * D + 24u, IS = HC + 3u;
+            Buf we = make_buf(uint64_t(D) * D * 2u), wh = make_buf(uint64_t(D) * D * 2u);
+            Buf men = make_buf(uint64_t(NMAX) * XS * 2u), mn = make_buf(uint64_t(NMAX) * HC * XS * 2u);
+            Buf inj = make_buf(uint64_t(NMAX) * IS * 2u);
+            Buf Xr = make_buf(uint64_t(NMAX) * XR * 2u), Xw = make_buf(uint64_t(NMAX) * XR * 2u);
+            Buf er = make_buf(uint64_t(NMAX) * D * 2u + kPad), ew = make_buf(uint64_t(NMAX) * D * 2u + kPad);
+            p6m_fill_bf16(we.as<uint16_t>(), size_t(D) * D, rng, -0.06f, 0.06f);
+            p6m_fill_bf16(wh.as<uint16_t>(), size_t(D) * D, rng, -0.06f, 0.06f);
+            p6m_fill_bf16(men.as<uint16_t>(), size_t(NMAX) * XS, rng, -2.0f, 2.0f);
+            p6m_fill_bf16(mn.as<uint16_t>(), size_t(NMAX) * HC * XS, rng, -2.0f, 2.0f);
+            p6m_plant_edges(mn.as<uint16_t>(), size_t(NMAX) * HC * XS, 89, rng);
+            for (uint32_t i = 0; i < NMAX * IS; ++i) inj.as<uint16_t>()[i] = f2bf(0.25f + float(rng() % 1000u) * 1.5e-3f);
+            for (uint32_t n = 1; n <= NMAX; ++n) {
+                for (const Buf* b : {&Xr, &Xw, &er, &ew}) fill_sentinel(*b);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Bf16GemvArgs g{};
+                    g.x = men.view(); g.w = we.view(); g.y = er.view(); g.rows = n; g.n = D; g.k = D; g.x_stride = XS;
+                    TRY_ST(K().bf16_gemv(s, g));
+                    for (uint32_t r = 0; r < n; ++r) {
+                        Bf16GemvArgs h{};
+                        h.x = mn.from(uint64_t(r) * HC * XS * 2u); h.w = wh.view(); h.y = Xr.from(uint64_t(r) * XR * 2u);
+                        h.rows = HC; h.n = D; h.k = D; h.x_stride = XS; h.y_stride = D;
+                        TRY_ST(K().bf16_gemv(s, h));
+                    }
+                    bar(s);
+                    HcWriteArgs hw{};
+                    hw.x = Xr.view(); hw.y = er.view(); hw.inj = inj.view(); hw.rows = n; hw.d_model = D; hw.hc_count = HC;
+                    hw.x_row_stride = XR; hw.inj_stride = IS;
+                    return K().hc_write(s, hw);
+                }));
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    MtpFcHcWriteArgs a{};
+                    a.men = men.view(); a.mn = mn.view(); a.fc_e = we.view(); a.fc_h = wh.view(); a.x = Xw.view();
+                    a.mehat = ew.view(); a.inj = inj.view(); a.rows = n; a.d_model = D; a.hc_count = HC;
+                    a.x_stride = XS; a.x_row_stride = XR; a.inj_stride = IS;
+                    return K().mtp_fc_hc_write(s, a);
+                }));
+                ++tot;
+                const bool same = same_bytes(Xr.as<uint8_t>(), Xw.as<uint8_t>(), size_t(Xr.bytes())) &&
+                                  same_bytes(er.as<uint8_t>(), ew.as<uint8_t>(), size_t(er.bytes()));
+                if (same) ++ok;
+                else std::printf("    mismatch mtp_fc_hc_write D=%u n=%u\n", D, n);
+            }
+            bool rej = true;
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                MtpFcHcWriteArgs a{};
+                a.men = men.view(); a.mn = mn.view(); a.fc_e = we.view(); a.fc_h = wh.view(); a.x = Xw.view();
+                a.mehat = ew.view(); a.inj = inj.view(); a.d_model = D; a.hc_count = HC; a.x_stride = XS;
+                a.x_row_stride = XR; a.inj_stride = IS;
+                MtpFcHcWriteArgs b = a;
+                b.rows = 0u;
+                rej = rej && !K().mtp_fc_hc_write(s, b).ok();
+                b.rows = 9u;
+                rej = rej && !K().mtp_fc_hc_write(s, b).ok();
+                b = a;
+                b.rows = 1u;
+                b.hc_count = 5u;
+                rej = rej && !K().mtp_fc_hc_write(s, b).ok();
+                b = a;
+                b.rows = 1u;
+                b.men = men.from(8u);
+                rej = rej && !K().mtp_fc_hc_write(s, b).ok();
+                b = a;
+                b.rows = 1u;
+                b.x = mn.view();  // output aliasing an input
+                rej = rej && !K().mtp_fc_hc_write(s, b).ok();
+                return Status::Ok();
+            }));
+            report(rej, "mtp_fc_hc_write D=%u rejects rows 0 / 9, hc_count 5, misaligned men, X aliasing mn", D);
+        }
+        report(ok == tot, "K().mtp_fc_hc_write == bf16_gemv(fc_e) + bf16_gemv(fc_h) + hc_write (X incl. row padding + "
+                          "mehat, 0-bit; D = 512 / 1024 / 2048, rows 1..8, padded x / X / inj strides): %u / %u", ok, tot);
+    }
+
+    // (e) router_gemm_bf16_p6n == bf16_gemv (BF16 + F32 out, padded x_stride / y_stride, ragged M / N, hc_fuse / hc_act).
+    {
+        uint32_t ok = 0, tot = 0;
+        struct Shape {
+            uint32_t n, k;
+        };
+        for (const Shape sh : {Shape{256u, 2048u}, Shape{40u, 136u}}) {
+            const uint32_t MMAX = 1024u, N = sh.n, KK = sh.k, XS = KK + 8u, YS = N + 3u;
+            Buf x = make_buf(uint64_t(MMAX) * XS * 2u), wr = make_buf(uint64_t(N) * KK * 2u);
+            p6m_fill_bf16(x.as<uint16_t>(), size_t(MMAX) * XS, rng, -2.0f, 2.0f);
+            p6m_fill_bf16(wr.as<uint16_t>(), size_t(N) * KK, rng, -0.05f, 0.05f);
+            p6m_plant_edges(x.as<uint16_t>(), size_t(MMAX) * XS, 1009, rng);
+            Buf ya = make_buf(uint64_t(MMAX) * YS * 4u), yb = make_buf(uint64_t(MMAX) * YS * 4u);
+            for (uint32_t M : {16u, 65u, 257u, 1024u}) {
+                for (uint32_t f32 = 0; f32 < 2u; ++f32) {
+                    fill_sentinel(ya);
+                    fill_sentinel(yb);
+                    Bf16GemvArgs g{};
+                    g.x = x.view(); g.w = wr.view(); g.rows = M; g.n = N; g.k = KK; g.x_stride = XS; g.y_stride = YS;
+                    g.out_f32 = f32 != 0u;
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        Bf16GemvArgs a = g;
+                        a.y = ya.view();
+                        TRY_ST(K().bf16_gemv(s, a));
+                        Bf16GemvArgs b = g;
+                        b.y = yb.view();
+                        return K().router_gemm_bf16_p6n(s, b);
+                    }));
+                    ++tot;
+                    if (same_bytes(ya.as<uint8_t>(), yb.as<uint8_t>(), size_t(ya.bytes()))) ++ok;
+                    else std::printf("    mismatch router_gemm M=%u N=%u K=%u %s\n", M, N, KK, f32 ? "F32" : "BF16");
+                }
+            }
+        }
+        // Fused epilogues (the router never uses them, but the wrapper forwards every Qw4GemvParams field).
+        {
+            const uint32_t M = 65u, N = 256u, KK = 2048u, HC = 4u, HS = HC * N + 8u, IS = HC + 1u;
+            Buf x = make_buf(uint64_t(M) * KK * 2u), wr = make_buf(uint64_t(N) * KK * 2u);
+            p6m_fill_bf16(x.as<uint16_t>(), size_t(M) * KK, rng, -2.0f, 2.0f);
+            p6m_fill_bf16(wr.as<uint16_t>(), size_t(N) * KK, rng, -0.05f, 0.05f);
+            Buf inj = make_buf(uint64_t(M) * IS * 2u);
+            for (uint32_t i = 0; i < M * IS; ++i) inj.as<uint16_t>()[i] = f2bf(0.5f + float(rng() % 100u) * 1e-2f);
+            Buf hxa = make_buf(uint64_t(M) * HS * 2u), hxb = make_buf(uint64_t(M) * HS * 2u);
+            p6m_fill_bf16(hxa.as<uint16_t>(), size_t(M) * HS, rng, -1.0f, 1.0f);
+            std::memcpy(hxb.as<uint8_t>(), hxa.as<uint8_t>(), size_t(hxa.bytes()));
+            Buf ya = make_buf(uint64_t(M) * N * 2u), yb = make_buf(uint64_t(M) * N * 2u);
+            for (uint32_t mode = 0; mode < 3u; ++mode) {  // 0 hc_fuse | 1 hc_act 1 | 2 hc_act 2
+                fill_sentinel(ya);
+                fill_sentinel(yb);
+                Bf16GemvArgs g{};
+                g.x = x.view(); g.w = wr.view(); g.rows = M; g.n = N; g.k = KK;
+                if (mode == 0u) {
+                    g.hc_fuse = true; g.hc_count = HC; g.hc_row_stride = HS; g.inj_stride = IS; g.hc_inj = inj.view();
+                } else {
+                    g.hc_act = mode; g.hc_count = HC;
+                }
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    Bf16GemvArgs a = g;
+                    a.y = ya.view(); a.hc_x = hxa.view();
+                    TRY_ST(K().bf16_gemv(s, a));
+                    Bf16GemvArgs b = g;
+                    b.y = yb.view(); b.hc_x = hxb.view();
+                    return K().router_gemm_bf16_p6n(s, b);
+                }));
+                ++tot;
+                if (same_bytes(ya.as<uint8_t>(), yb.as<uint8_t>(), size_t(ya.bytes())) &&
+                    same_bytes(hxa.as<uint8_t>(), hxb.as<uint8_t>(), size_t(hxa.bytes())))
+                    ++ok;
+                else std::printf("    mismatch router_gemm epilogue mode %u\n", mode);
+            }
+        }
+        report(ok == tot, "K().router_gemm_bf16_p6n == K().bf16_gemv (rows 16 / 65 / 257 / 1024, [256 x 2048] + ragged "
+                          "[40 x 136], BF16 + F32 out, padded x / y strides incl. padding, hc_fuse / hc_act 1 / 2): %u / %u",
+               ok, tot);
+        Buf x = make_buf(uint64_t(32u) * 2056u * 2u), wr = make_buf(uint64_t(256u) * 2056u * 2u),
+            y = make_buf(uint64_t(32u) * 256u * 4u);
+        bool rej = true;
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            Bf16GemvArgs g{};
+            g.x = x.view(); g.w = wr.view(); g.y = y.view(); g.rows = 32u; g.n = 256u; g.k = 2052u;  // K % 8 != 0
+            rej = rej && !K().router_gemm_bf16_p6n(s, g).ok();
+            g.k = 2048u;
+            g.x = x.from(8u);  // misaligned x
+            rej = rej && !K().router_gemm_bf16_p6n(s, g).ok();
+            g.x = x.view();
+            g.rows = 0u;
+            rej = rej && !K().router_gemm_bf16_p6n(s, g).ok();
+            return Status::Ok();
+        }));
+        report(rej, "router_gemm_bf16_p6n rejects K %% 8 != 0, misaligned x, rows = 0");
+    }
+
+    // Paired ABBA at the router shape (N = 256, K = 2048): M = 16 (the wiring threshold, not in the P6N kernel ABBA)
+    // and M = 64 vs the production rows-exact GEMV.
+    {
+        const uint32_t N = 256u, KK = 2048u;
+        Buf x = make_buf(uint64_t(64u) * KK * 2u), wr = make_buf(uint64_t(N) * KK * 2u), y = make_buf(uint64_t(64u) * N * 2u);
+        fast_bf16(x.as<uint16_t>(), size_t(64u) * KK, 1.0f);
+        fast_bf16(wr.as<uint16_t>(), size_t(N) * KK, 0.05f);
+        for (uint32_t M : {16u, 64u}) {
+            Bf16GemvArgs g{};
+            g.x = x.view(); g.w = wr.view(); g.y = y.view(); g.rows = M; g.n = N; g.k = KK;
+            char label[96];
+            std::snprintf(label, sizeof label, "P6N router_gemm M=%u [256x2048] vs bf16_gemv", M);
+            abba_pair(label, double(N) * KK * 2.0 + double(M) * KK * 2.0, 40,
+                      [&](MetalCommandStream& s) { return K().bf16_gemv(s, g); },
+                      [&](MetalCommandStream& s) { return K().router_gemm_bf16_p6n(s, g); });
+        }
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -10120,6 +10483,7 @@ int main(int argc, char** argv) {
             {"p6n_head_recall", test_p6n_head_recall},
             {"p6n_head_bench", test_p6n_head_bench},
             {"p6n_mtp_fc", test_p6n_mtp_fc},
+            {"p6n_wrappers", test_p6n_wrappers},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
