@@ -1289,3 +1289,142 @@ kernel void qw4_copy_u4(
     }
 }
 
+
+// =========================================================================================================
+// P6N: fused MTP input projection qw4_mtp_fc_hc_write (IEEE-strict). Replaces
+//   proj(men, fc_embedding -> mehat, n rows) | proj(mn, fc_hidden -> X, n * hc rows) | barrier | qw4_hc_write(X, mehat, inj)
+// with ONE dispatch: simdgroup (output feature c, row tile) streams fc_embedding row c AND fc_hidden row c once and dots
+// them with the tile's n_t men rows and n_t * hc mn rows. Per (row, output) the arithmetic is exactly qw4_bf16_gemv_rf's
+// (lane l owns 8-element chunks l, l + 32, ..., fma chain chunks / elements ascending, qw4_simd_sum xor tree), so
+//   mehat[r, c] = rA(fc_e[c] . men[r])                                  (== the fc_embedding GEMV output)
+//   X[r, s, c]  = qw4_hc_write_elem(rA(fc_h[c] . mn[r * hc + s]), mehat[r, c], inj[r, s])   (== GEMV + qw4_hc_write)
+// 0-bit. Buffers: 0 men BF16 [n, x_stride] | 1 mn BF16 [n * hc, x_stride] | 2 fc_e BF16 [D, D] | 3 fc_h BF16 [D, D]
+//          4 X BF16 [n, x_row_stride] (out) | 5 mehat BF16 [n, D] (out) | 6 inj BF16 [n, inj_stride] | 7 params.
+// Grid (ceil(D / (8 NR)), ceil(n / RT)) x 256 (8 simdgroups x NR output features). D % 8 == 0, 16-B aligned rows, hc <= 4.
+// Paired ABBA (fleetq #17973, D = 2048, hc = 4, weights cycled over 40 copies) vs 2 x bf16_gemv + qw4_hc_write:
+//   _r1: n = 1 1.123x | 2 1.300x | 4 1.416x | 5 1.510x | 8 1.273x (use _r1, grid y = n, for every n = 1..8);
+//   _r2 1.265x..1.455x (n >= 4), _r1n2 1.123x / 1.258x (n = 1 / 2); _r4 / _r8 tiles LOSE (0.552x..0.950x, registers).
+// =========================================================================================================
+struct Qw4MtpFcHcParams {
+    uint rows;          // n tokens (R = 1..8 decode / verify)
+    uint d;             // D (fc_e / fc_h are [D, D])
+    uint hc_count;      // streams (<= 4)
+    uint x_stride;      // elements between men rows and between mn rows
+    uint x_row_stride;  // elements between X rows ([n, hc, D] -> hc * D)
+    uint inj_stride;    // elements between inj rows
+    uint _pad0;
+    uint _pad1;
+};
+
+template <uint RT, uint NR>
+kernel void qw4_mtp_fc_hc_write(
+    device const ushort*       men   [[buffer(0)]],
+    device const ushort*       mn    [[buffer(1)]],
+    device const ushort*       we    [[buffer(2)]],
+    device const ushort*       wh    [[buffer(3)]],
+    device ushort*             hx    [[buffer(4)]],
+    device ushort*             mehat [[buffer(5)]],
+    device const ushort*       inj   [[buffer(6)]],
+    constant Qw4MtpFcHcParams& p     [[buffer(7)]],
+    uint2                      tg    [[threadgroup_position_in_grid]],
+    uint                       sg    [[simdgroup_index_in_threadgroup]],
+    uint                       lane  [[thread_index_in_simdgroup]])
+{
+    constexpr uint HCM = 4u;
+    const uint D = p.d;
+    const uint c0 = (tg.x * 8u + sg) * NR;
+    const uint r0 = tg.y * RT;
+    if (c0 >= D || r0 >= p.rows) {
+        return;  // uniform per simdgroup
+    }
+    const uint R = min(p.rows - r0, RT);
+    const uint HC = min(p.hc_count, HCM);
+    const uint kv = D >> 3;
+    ulong wb[NR];
+    for (uint j = 0u; j < NR; ++j) {
+        wb[j] = ulong(min(c0 + j, D - 1u)) * ulong(D);  // clamped features are computed, never stored
+    }
+    float ae[NR][RT];
+    float ah[NR][RT * HCM];
+    for (uint j = 0u; j < NR; ++j) {
+        for (uint r = 0u; r < RT; ++r) {
+            ae[j][r] = 0.0f;
+            for (uint s = 0u; s < HCM; ++s) {
+                ah[j][r * HCM + s] = 0.0f;
+            }
+        }
+    }
+    for (uint c = lane; c < kv; c += 32u) {
+        float fe[NR][8];
+        float fh[NR][8];
+        for (uint j = 0u; j < NR; ++j) {
+            qw4_unpack8(*reinterpret_cast<device const uint4*>(we + wb[j] + ulong(c) * 8ul), fe[j]);
+            qw4_unpack8(*reinterpret_cast<device const uint4*>(wh + wb[j] + ulong(c) * 8ul), fh[j]);
+        }
+        for (uint r = 0u; r < RT; ++r) {
+            if (r < R) {
+                const ulong row = ulong(r0 + r);
+                float xf[8];
+                qw4_unpack8(*reinterpret_cast<device const uint4*>(men + row * ulong(p.x_stride) + ulong(c) * 8ul), xf);
+                for (uint j = 0u; j < NR; ++j) {
+                    float a = ae[j][r];
+                    for (uint e = 0u; e < 8u; ++e) {
+                        a = fma(fe[j][e], xf[e], a);
+                    }
+                    ae[j][r] = a;
+                }
+                for (uint s = 0u; s < HCM; ++s) {
+                    if (s < HC) {
+                        float hf[8];
+                        qw4_unpack8(*reinterpret_cast<device const uint4*>(
+                                        mn + (row * ulong(HC) + ulong(s)) * ulong(p.x_stride) + ulong(c) * 8ul),
+                                    hf);
+                        for (uint j = 0u; j < NR; ++j) {
+                            float a = ah[j][r * HCM + s];
+                            for (uint e = 0u; e < 8u; ++e) {
+                                a = fma(fh[j][e], hf[e], a);
+                            }
+                            ah[j][r * HCM + s] = a;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (uint j = 0u; j < NR; ++j) {
+        const uint n = c0 + j;
+        if (n >= D) {
+            break;  // uniform
+        }
+        for (uint r = 0u; r < RT; ++r) {
+            if (r < R) {
+                const uint row = r0 + r;
+                const ushort eb = qw4_f2bf(qw4_simd_sum(ae[j][r]));
+                const float ev = qw4_bf2f(eb);
+                if (lane == ((j * RT + r) & 31u)) {
+                    mehat[ulong(row) * ulong(D) + n] = eb;
+                }
+                for (uint s = 0u; s < HCM; ++s) {
+                    if (s < HC) {
+                        const ushort hb = qw4_f2bf(qw4_simd_sum(ah[j][r * HCM + s]));
+                        if (lane == ((j * RT * HCM + r * HCM + s + 7u) & 31u)) {
+                            const ulong xi = ulong(row) * ulong(p.x_row_stride) + ulong(s) * ulong(D) + n;
+                            hx[xi] = qw4_hc_write_elem(hb, ev, qw4_bf2f(inj[ulong(row) * p.inj_stride + s]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define QW4_MTP_FC_SIG                                                                                      \
+    device const ushort*, device const ushort*, device const ushort*, device const ushort*, device ushort*, \
+    device ushort*, device const ushort*, constant Qw4MtpFcHcParams&, uint2, uint, uint
+template [[host_name("qw4_mtp_fc_hc_write_r1")]] kernel void qw4_mtp_fc_hc_write<1u, 1u>(QW4_MTP_FC_SIG);
+template [[host_name("qw4_mtp_fc_hc_write_r2")]] kernel void qw4_mtp_fc_hc_write<2u, 1u>(QW4_MTP_FC_SIG);
+template [[host_name("qw4_mtp_fc_hc_write_r4")]] kernel void qw4_mtp_fc_hc_write<4u, 1u>(QW4_MTP_FC_SIG);
+template [[host_name("qw4_mtp_fc_hc_write_r8")]] kernel void qw4_mtp_fc_hc_write<8u, 1u>(QW4_MTP_FC_SIG);
+template [[host_name("qw4_mtp_fc_hc_write_r1n2")]] kernel void qw4_mtp_fc_hc_write<1u, 2u>(QW4_MTP_FC_SIG);
+template [[host_name("qw4_mtp_fc_hc_write_r2n2")]] kernel void qw4_mtp_fc_hc_write<2u, 2u>(QW4_MTP_FC_SIG);
+#undef QW4_MTP_FC_SIG

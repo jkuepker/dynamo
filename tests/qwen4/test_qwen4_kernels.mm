@@ -8955,6 +8955,1058 @@ void test_p6m_bench() {
     }
 }
 
+// =========================================================================================================
+// P6N: FULL-vocabulary coarse-to-fine MTP draft heads (-ffast-math qw4_head_screen.metal; approximate draft only).
+//   Variant A: qw4_head_q2_topk_stage1_c*_b{64,128,256} (Q2-g64) -> qw4_head_q4_rerank_stage2_c*{,_s1} -> stage 2.
+//   Variant B: qw4_head_q1_prep_x + qw4_head_q1_topk_stage1_c*_b* (Q1-g64 sign + F16 mean|w|) -> rerank -> stage 2.
+// G0: quantizer / prep CPU twins, stage-1 block-winner property, 0-bit rerank vs Q4 GEMV over the candidates (NaN /
+// tie / zero / out-of-range edges), planted-distribution agreement vs the full-vocab Q4 argmax, paired ABBA.
+// =========================================================================================================
+struct P6nQ1Params {
+    uint32_t vocab, d, groups, n_blocks;
+};
+static_assert(sizeof(P6nQ1Params) == 16, "P6nQ1Params layout (Qw4HeadQ1Params)");
+static_assert(sizeof(Qw4HeadQ2Params) == 16, "Qw4HeadQ2Params layout");
+static_assert(sizeof(Qw4HeadQ2DqParams) == 32, "Qw4HeadQ2DqParams layout");
+
+constexpr uint32_t kP6nBlk[3] = {64u, 128u, 256u};
+constexpr uint32_t kP6nXqWords = 20u;  // per 64-group of x: 16 plane words, s_x, C, bad, 0
+
+struct P6nHeadPipes {
+    MetalPipeline q2tk[3][3], q1tk[3][3], q1t2[3][3], rr[3][2];  // [c1 | c2 | c4][b64 | b128 | b256]; rr [c][s8 | s1]
+    MetalPipeline q2s1[3], q1_bf16, q1_dq, prep, st2;
+    MetalPipeline q1def[3], q2def[3];  // qw4_head_q1_topk_stage1_c* (== top2 b128), qw4_head_q2_topk_stage1_c* (== b64)
+};
+
+Status p6n_load_head(P6nHeadPipes* P) {
+    char nm[96];
+    for (uint32_t c = 0; c < 3u; ++c) {
+        const uint32_t cpl = 1u << c;
+        for (uint32_t b = 0; b < 3u; ++b) {
+            std::snprintf(nm, sizeof nm, "qw4_head_q2_topk_stage1_c%u_b%u", cpl, kP6nBlk[b]);
+            TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q2tk[c][b]));
+            std::snprintf(nm, sizeof nm, "qw4_head_q1_topk_stage1_c%u_b%u", cpl, kP6nBlk[b]);
+            TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q1tk[c][b]));
+            std::snprintf(nm, sizeof nm, "qw4_head_q1_top2_stage1_c%u_b%u", cpl, kP6nBlk[b]);
+            TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q1t2[c][b]));
+        }
+        std::snprintf(nm, sizeof nm, "qw4_head_q4_rerank_stage2_c%u", cpl);
+        TRY_ST(g_gpu->dev->get_pipeline(nm, &P->rr[c][0]));
+        std::snprintf(nm, sizeof nm, "qw4_head_q4_rerank_stage2_c%u_s1", cpl);
+        TRY_ST(g_gpu->dev->get_pipeline(nm, &P->rr[c][1]));
+        std::snprintf(nm, sizeof nm, "qw4_head_q2_argmax_stage1_c%u", cpl);
+        TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q2s1[c]));
+    }
+    for (uint32_t c = 0; c < 3u; ++c) {  // spec-named defaults: Q1 top-2 / 128 rows, Q2 top-1 / 64 rows
+        std::snprintf(nm, sizeof nm, "qw4_head_q1_topk_stage1_c%u", 1u << c);
+        TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q1def[c]));
+        std::snprintf(nm, sizeof nm, "qw4_head_q2_topk_stage1_c%u", 1u << c);
+        TRY_ST(g_gpu->dev->get_pipeline(nm, &P->q2def[c]));
+    }
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_quantize_q1_g64_bf16", &P->q1_bf16));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_dq_head_quantize_q1_g64", &P->q1_dq));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q1_prep_x", &P->prep));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_argmax_stage2", &P->st2));
+    return Status::Ok();
+}
+
+inline uint32_t p6n_ci(uint32_t D) { return D == 512u ? 0u : D == 1024u ? 1u : 2u; }
+inline uint32_t p6n_ncand(uint32_t V, uint32_t bi) { return (V + kP6nBlk[bi] - 1u) / kP6nBlk[bi]; }
+// Variants: 0 = A (Q2 top-1 / block) | 1 = B (Q1 top-1 / block) | 2 = B2 (Q1 top-2 / block).
+inline uint32_t p6n_var_cands(uint32_t var, uint32_t V, uint32_t bi) { return (var == 2u ? 2u : 1u) * p6n_ncand(V, bi); }
+const char* const kP6nVarName[3] = {"A Q2 top1", "B Q1 top1", "B2 Q1 top2"};
+inline uint64_t p6n_q1_bytes(uint32_t V, uint32_t D) { return uint64_t(V) * D / 8u; }
+inline uint32_t p6n_rr_per_tg(uint32_t ri) { return ri == 0u ? 64u : 8u; }
+
+float p6n_h2f(uint16_t h) {
+    _Float16 v;
+    std::memcpy(&v, &h, 2);
+    return float(v);
+}
+
+void p6n_enc_q1_quant(MetalCommandStream& s, const P6nHeadPipes& P, uint32_t V, uint32_t D, const BufferView& w,
+                      const BufferView& q1, const BufferView& sc) {
+    const P6nQ1Params p{V, D, D / 64u, 0u};
+    const uint64_t ng = uint64_t(V) * (D / 64u);
+    const BufferView b[3] = {w, q1, sc};
+    s.dispatch_threadgroups(P.q1_bf16, uint32_t((ng + 255u) / 256u), 1u, 1u, 256u, 1u, 1u, b, 3u, &p, sizeof p);
+}
+
+// Stage 1 of Variant A (grid ceil(V / B) x 256, Qw4HeadQ2Params at buffer 5).
+void p6n_enc_q2_s1(MetalCommandStream& s, const P6nHeadPipes& P, uint32_t bi, uint32_t V, uint32_t D,
+                   const BufferView& x, const BufferView& q2, const BufferView& sc, const BufferView& cid,
+                   const BufferView& cval) {
+    const uint32_t nb = p6n_ncand(V, bi);
+    const Qw4HeadQ2Params p{V, D, D / 64u, nb};
+    const BufferView b[5] = {x, q2, sc, cid, cval};
+    s.dispatch_threadgroups(P.q2tk[p6n_ci(D)][bi], nb, 1u, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof p);
+}
+
+// Stage 1 of Variant B: qw4_head_q1_prep_x (grid G x 32) | barrier | qw4_head_q1_topk_stage1 (grid ceil(V / B) x 256).
+void p6n_enc_q1_s1(MetalCommandStream& s, const P6nHeadPipes& P, uint32_t bi, uint32_t V, uint32_t D,
+                   const BufferView& x, const BufferView& xq, const BufferView& q1, const BufferView& sc,
+                   const BufferView& cid, const BufferView& cval, bool top2 = false) {
+    const uint32_t nb = p6n_ncand(V, bi), G = D / 64u;
+    const P6nQ1Params p{V, D, G, nb};
+    const BufferView b0[2] = {x, xq};
+    s.dispatch_threadgroups(P.prep, G, 1u, 1u, 32u, 1u, 1u, b0, 2u, &p, sizeof p);
+    bar(s);
+    const BufferView b[5] = {xq, q1, sc, cid, cval};
+    s.dispatch_threadgroups(top2 ? P.q1t2[p6n_ci(D)][bi] : P.q1tk[p6n_ci(D)][bi], nb, 1u, 1u, 256u, 1u, 1u, b, 5u, &p,
+                            sizeof p);
+}
+
+// Exact Q4 rerank over cid[0 .. ncand) | barrier | qw4_head_q4_argmax_stage2 -> (oid, oval).
+void p6n_enc_rr(MetalCommandStream& s, const P6nHeadPipes& P, uint32_t ri, uint32_t V, uint32_t D, uint32_t ncand,
+                const BufferView& x, const BufferView& q4, const BufferView& sc, const BufferView& cid,
+                const BufferView& bv, const BufferView& bi, const BufferView& oid, const BufferView& oval) {
+    const uint32_t nb = (ncand + p6n_rr_per_tg(ri) - 1u) / p6n_rr_per_tg(ri);
+    const P6mShortlistParams p{V, ncand, D, nb};
+    const BufferView b[6] = {x, q4, sc, cid, bv, bi};
+    s.dispatch_threadgroups(P.rr[p6n_ci(D)][ri], nb, 1u, 1u, 256u, 1u, 1u, b, 6u, &p, sizeof p);
+    bar(s);
+    const Qw4HeadQ4Params p2{V, D, D / 64u, nb};
+    const BufferView b2[4] = {bv, bi, oid, oval};
+    s.dispatch_threadgroups(P.st2, 1u, 1u, 1u, 1024u, 1u, 1u, b2, 4u, &p2, sizeof p2);
+}
+
+struct P6nHeadBufs {
+    Buf xq, cid, cval, bv, bi, oid, oval;
+};
+
+P6nHeadBufs p6n_head_bufs(uint32_t V, uint32_t D) {
+    P6nHeadBufs h;
+    const uint64_t nc = 2u * ((V + 63u) / 64u);
+    h.xq = make_buf(uint64_t(D / 64u) * kP6nXqWords * 4u);
+    h.cid = make_buf(nc * 4u);
+    h.cval = make_buf(nc * 4u);
+    h.bv = make_buf((nc / 8u + 1u) * 4u);
+    h.bi = make_buf((nc / 8u + 1u) * 4u);
+    h.oid = make_buf(16u);
+    h.oval = make_buf(16u);
+    return h;
+}
+
+// Full coarse-to-fine pipeline (variant 0 = A Q2, 1 = B Q1 top-1, 2 = B2 Q1 top-2): stage 1 | barrier | rerank |
+// barrier | stage 2.
+void p6n_enc_pipe(MetalCommandStream& s, const P6nHeadPipes& P, uint32_t var, uint32_t bi, uint32_t ri, uint32_t V,
+                  uint32_t D, const BufferView& x, const BufferView& qc, const BufferView& scc, const BufferView& q4,
+                  const BufferView& sc4, const P6nHeadBufs& B) {
+    if (var == 0u) p6n_enc_q2_s1(s, P, bi, V, D, x, qc, scc, B.cid.view(), B.cval.view());
+    else p6n_enc_q1_s1(s, P, bi, V, D, x, B.xq.view(), qc, scc, B.cid.view(), B.cval.view(), var == 2u);
+    bar(s);
+    p6n_enc_rr(s, P, ri, V, D, p6n_var_cands(var, V, bi), x, q4, sc4, B.cid.view(), B.bv.view(), B.bi.view(), B.oid.view(),
+               B.oval.view());
+}
+
+// ---- CPU twins ----
+// One 64-group of BF16 weights -> (bits lo, hi), F16 scale (sequential ascending |w| sum, as the kernel).
+void p6n_q1_twin_bf16(const uint16_t* w, uint32_t* bits, uint16_t* sc) {
+    bool bad = false;
+    float s = 0.0f;
+    bits[0] = bits[1] = 0u;
+    for (uint32_t e = 0; e < 64u; ++e) {
+        bad = bad || (w[e] & 0x7FFFu) >= 0x7F80u;
+        s += bf2f(uint16_t(w[e] & 0x7FFFu));
+        bits[e >> 5] |= uint32_t(((w[e] >> 15) & 1u) ^ 1u) << (e & 31u);
+    }
+    const uint16_t sh = p6m_f16_bits(s * (1.0f / 64.0f));
+    const float sf = p6n_h2f(sh);
+    const bool ok = !bad && std::isfinite(sf) && sf > 0.0f;
+    *sc = ok ? sh : uint16_t(0);
+    if (!ok) bits[0] = bits[1] = 0u;
+}
+
+void p6n_q1_twin_dq(const int8_t* q, float scale, uint32_t* bits, uint16_t* sc) {
+    const uint32_t sneg = std::signbit(scale) ? 1u : 0u;
+    uint32_t sumq = 0u;
+    bits[0] = bits[1] = 0u;
+    for (uint32_t e = 0; e < 64u; ++e) {
+        const int v = q[e];
+        const uint32_t neg = v == 0 ? sneg : ((v < 0 ? 1u : 0u) ^ sneg);
+        sumq += uint32_t(v < 0 ? -v : v);
+        bits[e >> 5] |= (neg ^ 1u) << (e & 31u);
+    }
+    const float amean = (float(sumq) * std::fabs(scale)) * (1.0f / 64.0f);
+    const uint16_t sh = p6m_f16_bits(amean);
+    const float sf = p6n_h2f(sh);
+    const bool ok = std::isfinite(scale) && sumq != 0u && std::isfinite(sf) && sf > 0.0f;
+    *sc = ok ? sh : uint16_t(0);
+    if (!ok) bits[0] = bits[1] = 0u;
+}
+
+// qw4_head_q1_prep_x twin for one 64-group of x -> 20 words.
+void p6n_prep_twin(const uint16_t* x, uint32_t* o) {
+    uint32_t amax_b = 0u, bad = 0u;
+    for (uint32_t k = 0; k < 64u; ++k) {
+        const uint32_t m = x[k] & 0x7FFFu;
+        bad |= m >= 0x7F80u ? 1u : 0u;
+        amax_b = std::max(amax_b, m);
+    }
+    const float amax = bf2f(uint16_t(amax_b));
+    const bool ok = bad == 0u && amax_b != 0u;
+    const float inv = ok ? 127.0f / amax : 0.0f;
+    const float sx = ok ? amax / 127.0f : 0.0f;
+    uint32_t u[64], usum = 0u;
+    for (uint32_t k = 0; k < 64u; ++k) {
+        u[k] = uint32_t(int(std::clamp(std::rint(bf2f(x[k]) * inv), -127.0f, 127.0f)) + 128);
+        usum += u[k];
+    }
+    for (uint32_t j = 0; j < 8u; ++j) {
+        uint32_t lo = 0u, hi = 0u;
+        for (uint32_t l = 0; l < 32u; ++l) {
+            lo |= ((u[l] >> j) & 1u) << l;
+            hi |= ((u[l + 32u] >> j) & 1u) << l;
+        }
+        o[2u * j] = lo;
+        o[2u * j + 1u] = hi;
+    }
+    std::memcpy(&o[16], &sx, 4);
+    const int32_t C = int32_t(8192) - int32_t(usum);
+    std::memcpy(&o[17], &C, 4);
+    o[18] = bad;
+    o[19] = 0u;
+}
+
+// Exact integer dot of a group's sign bits with the prepped x group (direct form, not the popcount identity).
+int32_t p6n_q1_dot(const uint32_t* bits, const uint32_t* xq) {
+    int32_t d = 0;
+    for (uint32_t k = 0; k < 64u; ++k) {
+        uint32_t u = 0u;
+        for (uint32_t j = 0; j < 8u; ++j) u |= ((xq[2u * j + (k >> 5)] >> (k & 31u)) & 1u) << j;
+        const int32_t q = int32_t(u) - 128;
+        d += ((bits[k >> 5] >> (k & 31u)) & 1u) ? q : -q;
+    }
+    return d;
+}
+
+// Coarse Q1 score (FP64) of row n: sum_g dot_g * s_x(g) * s_w(n, g).
+double p6n_q1_score(const uint8_t* q1, const uint16_t* sc, const uint32_t* xq, uint32_t n, uint32_t D) {
+    const uint32_t G = D / 64u;
+    double s = 0.0;
+    for (uint32_t g = 0; g < G; ++g) {
+        uint32_t bits[2];
+        std::memcpy(bits, q1 + (size_t(n) * G + g) * 8u, 8);
+        float sx;
+        std::memcpy(&sx, &xq[g * kP6nXqWords + 16u], 4);
+        s += double(p6n_q1_dot(bits, xq + g * kP6nXqWords)) * double(sx) * double(p6n_h2f(sc[size_t(n) * G + g]));
+    }
+    return s;
+}
+
+// Row := bulk row + beta x with beta = (target - <row, x>) / ||x||^2 so the BF16 logit is ~target and the row keeps a
+// realistic bulk component (its quantization noise matches the other rows).
+void p6n_plant(uint16_t* w, uint32_t row, uint32_t D, const uint16_t* x, double target) {
+    double n2 = 0.0, dot = 0.0;
+    uint16_t* r = w + size_t(row) * D;
+    for (uint32_t k = 0; k < D; ++k) {
+        n2 += double(bf2f(x[k])) * bf2f(x[k]);
+        dot += double(bf2f(r[k])) * bf2f(x[k]);
+    }
+    const double beta = (target - dot) / n2;
+    for (uint32_t k = 0; k < D; ++k) r[k] = f2bf(float(double(bf2f(r[k])) + beta * bf2f(x[k])));
+}
+
+void test_p6n_coarse_head() {
+    std::printf("\n[test_p6n_coarse_head] P6N full-vocab coarse-to-fine MTP draft heads (Q2 / Q1 stage 1 -> exact Q4 "
+                "rerank)\n");
+    P6nHeadPipes P;
+    REQUIRE_OK(p6n_load_head(&P));
+    {
+        bool ok = P.prep.max_threads_per_threadgroup >= 32u && P.st2.max_threads_per_threadgroup >= 1024u &&
+                  P.q1_bf16.max_threads_per_threadgroup >= 256u && P.q1_dq.max_threads_per_threadgroup >= 256u;
+        for (uint32_t c = 0; c < 3u; ++c) {
+            for (uint32_t b = 0; b < 3u; ++b)
+                ok = ok && P.q2tk[c][b].max_threads_per_threadgroup >= 256u &&
+                     P.q1tk[c][b].max_threads_per_threadgroup >= 256u && P.q1t2[c][b].max_threads_per_threadgroup >= 256u;
+            ok = ok && P.rr[c][0].max_threads_per_threadgroup >= 256u && P.rr[c][1].max_threads_per_threadgroup >= 256u;
+        }
+        report(ok, "P6N head pipelines resolve (q2/q1 topk c{1,2,4} x b{64,128,256}, rerank c{1,2,4}{,_s1}, q1 "
+                   "quantizers, prep) and admit their thread counts");
+    }
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364E48u);
+
+    // (a) qw4_head_quantize_q1_g64_bf16 vs CPU twin (sign bits exact, scale <= 1 half-ULP), edge groups.
+    for (uint32_t D : {512u, 2048u}) {
+        const uint32_t V = 4099u, G = D / 64u;
+        Buf w = make_buf(uint64_t(V) * D * 2u), q1 = make_buf(p6n_q1_bytes(V, D)), sc = make_buf(uint64_t(V) * G * 2u);
+        uint16_t* wp = w.as<uint16_t>();
+        fast_bf16(wp, size_t(V) * D, 0.05f);
+        for (uint32_t k = 0; k < 64u; ++k) {
+            wp[size_t(5) * D + 2u * 64u + k] = 0u;                                      // all +0 group
+            wp[size_t(6) * D + k] = 0x8000u;                                            // all -0 group
+            wp[size_t(7) * D + 3u * 64u + k] = f2bf(k % 2u ? 2.0e6f : -3.0e6f);         // mean > 65504 -> scale 0
+            wp[size_t(8) * D + 64u + k] = (k % 3u == 0u) ? 0x8000u : (k % 3u == 1u ? 0u : f2bf(0.01f));  // +-0 mix
+        }
+        wp[size_t(3) * D + 5u] = 0x7FC0u;   // NaN group (3, 0)
+        wp[size_t(4) * D + 70u] = 0xFF80u;  // -Inf group (4, 1)
+        fill_sentinel(q1);
+        fill_sentinel(sc);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1.view(), sc.view());
+            return Status::Ok();
+        }));
+        size_t bad_bits = 0, ulp1 = 0, bad_sc = 0;
+        for (size_t gi = 0; gi < size_t(V) * G; ++gi) {
+            uint32_t tb[2];
+            uint16_t ts;
+            p6n_q1_twin_bf16(wp + gi * 64u, tb, &ts);
+            bad_bits += std::memcmp(tb, q1.as<uint8_t>() + gi * 8u, 8) != 0;
+            const uint16_t gs = sc.as<uint16_t>()[gi];
+            if (gs != ts) {
+                if (std::abs(int(gs) - int(ts)) == 1 && ts != 0u && gs != 0u) ++ulp1;
+                else ++bad_sc;
+            }
+        }
+        const bool edges = sc.as<uint16_t>()[size_t(3) * G] == 0u && sc.as<uint16_t>()[size_t(4) * G + 1u] == 0u &&
+                           sc.as<uint16_t>()[size_t(5) * G + 2u] == 0u && sc.as<uint16_t>()[size_t(6) * G] == 0u &&
+                           sc.as<uint16_t>()[size_t(7) * G + 3u] == 0u && sc.as<uint16_t>()[size_t(8) * G + 1u] != 0u;
+        report(bad_bits == 0 && bad_sc == 0 && edges,
+               "q1_g64_bf16 D=%u V=%u: %zu groups, sign bits == twin (%zu bad), scales == twin (%zu off by 1 half-ULP, "
+               "%zu worse), NaN / Inf / zero / overflow groups -> scale 0 (%d)", D, V, size_t(V) * G, bad_bits, ulp1,
+               bad_sc, int(edges));
+    }
+
+    // (b) qw4_dq_head_quantize_q1_g64 (INT8 + F16 / BF16 group scales, group 64 / 128) vs CPU twin.
+    for (uint32_t gs_i = 0; gs_i < 2u; ++gs_i) {
+        for (uint32_t bf = 0; bf < 2u; ++bf) {
+            const uint32_t V = 1999u, D = 512u, GS = gs_i ? 128u : 64u, KG = D / GS, G = D / 64u;
+            Buf wq = make_buf(uint64_t(V) * D), ws = make_buf(uint64_t(V) * KG * 2u), q1 = make_buf(p6n_q1_bytes(V, D)),
+                sc = make_buf(uint64_t(V) * G * 2u);
+            int8_t* qp = wq.as<int8_t>();
+            for (size_t i = 0; i < size_t(V) * D; ++i) qp[i] = int8_t(int(fast_u64() % 255u) - 127);
+            for (size_t i = 0; i < size_t(V) * D; i += 11u) qp[i] = 0;
+            for (uint32_t k = 0; k < 64u; ++k) qp[size_t(9) * D + k] = 0;  // all-zero group -> scale 0
+            uint16_t* sp = ws.as<uint16_t>();
+            for (size_t i = 0; i < size_t(V) * KG; ++i) {
+                const float f = 0.001f + float(fast_u64() % 1000u) * 1e-5f;
+                sp[i] = bf ? f2bf(f) : p6m_f16_bits(f);
+            }
+            sp[size_t(11) * KG] = bf ? f2bf(-0.02f) : p6m_f16_bits(-0.02f);     // negative scale flips signs
+            sp[size_t(12) * KG] = bf ? uint16_t(0x7FC0u) : uint16_t(0x7E00u);   // NaN scale -> 0
+            fill_sentinel(q1);
+            fill_sentinel(sc);
+            const Qw4HeadQ2DqParams p{V, D, G, GS, bf, 0u, 0u, 0u};
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                const BufferView b[4] = {wq.view(), ws.view(), q1.view(), sc.view()};
+                const uint64_t ng = uint64_t(V) * G;
+                s.dispatch_threadgroups(P.q1_dq, uint32_t((ng + 255u) / 256u), 1u, 1u, 256u, 1u, 1u, b, 4u, &p,
+                                        sizeof p);
+                return Status::Ok();
+            }));
+            size_t bad_bits = 0, ulp1 = 0, bad_sc = 0;
+            for (uint32_t n = 0; n < V; ++n) {
+                for (uint32_t g = 0; g < G; ++g) {
+                    const uint16_t raw = sp[size_t(n) * KG + (g * 64u) / GS];
+                    const float scale = bf ? bf2f(raw) : p6n_h2f(raw);
+                    uint32_t tb[2];
+                    uint16_t ts;
+                    p6n_q1_twin_dq(qp + size_t(n) * D + g * 64u, scale, tb, &ts);
+                    const size_t gi = size_t(n) * G + g;
+                    bad_bits += std::memcmp(tb, q1.as<uint8_t>() + gi * 8u, 8) != 0;
+                    const uint16_t gsc = sc.as<uint16_t>()[gi];
+                    if (gsc != ts) {
+                        if (std::abs(int(gsc) - int(ts)) == 1 && ts != 0u && gsc != 0u) ++ulp1;
+                        else ++bad_sc;
+                    }
+                }
+            }
+            report(bad_bits == 0 && bad_sc == 0 && sc.as<uint16_t>()[size_t(9) * G] == 0u &&
+                       sc.as<uint16_t>()[size_t(12) * G] == 0u,
+                   "dq_head_quantize_q1_g64 group=%u %s scales: bits == twin (%zu bad), scales (%zu off by 1 ULP, %zu "
+                   "worse), zero group / NaN scale -> 0, negative scale flips signs", GS, bf ? "BF16" : "FP16", bad_bits,
+                   ulp1, bad_sc);
+        }
+    }
+
+    // (c) qw4_head_q1_prep_x == twin (20 words per group, exact), D = 512 / 1024 / 2048, edge groups.
+    for (uint32_t D : {512u, 1024u, 2048u}) {
+        const uint32_t G = D / 64u;
+        Buf x = make_buf(uint64_t(D) * 2u), xq = make_buf(uint64_t(G) * kP6nXqWords * 4u);
+        p6m_fill_bf16(x.as<uint16_t>(), D, rng, -3.0f, 3.0f);
+        for (uint32_t k = 0; k < 64u; ++k) x.as<uint16_t>()[64u + k] = (k & 1u) ? 0x8000u : 0u;  // zero group
+        x.as<uint16_t>()[130] = f2bf(250.0f);                                                   // outlier
+        fill_sentinel(xq);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            const P6nQ1Params p{0u, D, G, 0u};
+            const BufferView b[2] = {x.view(), xq.view()};
+            s.dispatch_threadgroups(P.prep, G, 1u, 1u, 32u, 1u, 1u, b, 2u, &p, sizeof p);
+            return Status::Ok();
+        }));
+        size_t bad = 0;
+        for (uint32_t g = 0; g < G; ++g) {
+            uint32_t t[kP6nXqWords];
+            p6n_prep_twin(x.as<uint16_t>() + g * 64u, t);
+            bad += std::memcmp(t, xq.as<uint32_t>() + g * kP6nXqWords, sizeof t) != 0;
+        }
+        report(bad == 0, "q1_prep_x D=%u: %u groups == twin (planes, s_x, C, bad flag; zero group + outlier) (%zu bad)",
+               D, G, bad);
+    }
+
+    // (d) Q1 / Q2 stage 1 block winners (V = 5003, D = 512 / 1024 / 2048, B = 64 / 128 / 256).
+    for (uint32_t D : {512u, 1024u, 2048u}) {
+        const uint32_t V = 5003u, G = D / 64u;
+        Buf w = make_buf(uint64_t(V) * D * 2u), q1 = make_buf(p6n_q1_bytes(V, D)), sc1 = make_buf(uint64_t(V) * G * 2u);
+        Buf q2 = make_buf(head_q2_bytes(V, D)), sc2 = make_buf(head_q4_scale_bytes(V, D));
+        fast_bf16(w.as<uint16_t>(), size_t(V) * D, 0.05f);
+        Buf x = make_buf(uint64_t(D) * 2u);
+        p6m_fill_bf16(x.as<uint16_t>(), D, rng, -1.0f, 1.0f);
+        P6nHeadBufs B = p6n_head_bufs(V, D);
+        const uint32_t nc64 = p6n_ncand(V, 0u);
+        Buf ref_id = make_buf(uint64_t(nc64) * 4u), ref_val = make_buf(uint64_t(nc64) * 4u);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1.view(), sc1.view());
+            HeadQ2QuantArgs qa{};
+            qa.w = w.view(); qa.q2 = q2.view(); qa.scales = sc2.view(); qa.vocab = V; qa.d = D;
+            return K().head_quantize_q2_bf16(s, qa);
+        }));
+        // Q2: b64 == qw4_head_q2_argmax_stage1 (blk_id / blk_val bits); b128 / b256 == merge of the b64 winners.
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            const Qw4HeadQ2Params p{V, D, G, nc64};
+            const BufferView b[5] = {x.view(), q2.view(), sc2.view(), ref_val.view(), ref_id.view()};
+            s.dispatch_threadgroups(P.q2s1[p6n_ci(D)], nc64, 1u, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof p);
+            return Status::Ok();
+        }));
+        for (uint32_t bi = 0; bi < 3u; ++bi) {
+            const uint32_t nc = p6n_ncand(V, bi), m = kP6nBlk[bi] / 64u;
+            fill_sentinel(B.cid);
+            fill_sentinel(B.cval);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6n_enc_q2_s1(s, P, bi, V, D, x.view(), q2.view(), sc2.view(), B.cid.view(), B.cval.view());
+                return Status::Ok();
+            }));
+            size_t bad = 0;
+            for (uint32_t t = 0; t < nc; ++t) {
+                float wv = std::nanf("");
+                uint32_t wi = 0xFFFFFFFFu;
+                for (uint32_t j = 0; j < m && t * m + j < nc64; ++j) {
+                    const float v = ref_val.as<float>()[t * m + j];
+                    const uint32_t i = ref_id.as<uint32_t>()[t * m + j];
+                    if (p6m_better(v, i, wv, wi)) {
+                        wv = v;
+                        wi = i;
+                    }
+                }
+                bad += B.cid.as<uint32_t>()[t] != wi || std::memcmp(B.cval.as<float>() + t, &wv, 4) != 0;
+            }
+            if (bi == 0u) {  // spec-named default qw4_head_q2_topk_stage1_c* == b64
+                Buf c2 = make_buf(uint64_t(nc) * 4u), v2 = make_buf(uint64_t(nc) * 4u);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    const Qw4HeadQ2Params p{V, D, G, nc};
+                    const BufferView b[5] = {x.view(), q2.view(), sc2.view(), c2.view(), v2.view()};
+                    s.dispatch_threadgroups(P.q2def[p6n_ci(D)], nc, 1u, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof p);
+                    return Status::Ok();
+                }));
+                bad += !same_bytes(c2.as<uint8_t>(), B.cid.as<uint8_t>(), size_t(nc) * 4u) ||
+                       !same_bytes(v2.as<uint8_t>(), B.cval.as<uint8_t>(), size_t(nc) * 4u);
+            }
+            report(bad == 0, "q2_topk_stage1_c%u_b%u D=%u V=%u: %u candidates == %s (id + coarse value, 0-bit; %zu bad)",
+                   1u << p6n_ci(D), kP6nBlk[bi], D, V, nc, bi == 0u ? "qw4_head_q2_argmax_stage1 blk winners"
+                                                                    : "merged b64 winners", bad);
+        }
+        // Q1: GPU winner of each block is a valid row of the block whose FP64 twin score is the block max (1e-5 rel).
+        for (uint32_t pass = 0; pass < 2u; ++pass) {  // 1 = non-finite x (NaN): every block emits its first row
+            if (pass == 1u) x.as<uint16_t>()[D / 3u] = 0x7FC0u;
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                const uint32_t nc = p6n_ncand(V, bi), Bk = kP6nBlk[bi];
+                fill_sentinel(B.cid);
+                fill_sentinel(B.cval);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6n_enc_q1_s1(s, P, bi, V, D, x.view(), B.xq.view(), q1.view(), sc1.view(), B.cid.view(),
+                                  B.cval.view());
+                    return Status::Ok();
+                }));
+                size_t bad = 0;
+                double max_rel = 0.0;
+                for (uint32_t t = 0; t < nc; ++t) {
+                    const uint32_t id = B.cid.as<uint32_t>()[t], r0 = t * Bk, r1 = std::min(V, r0 + Bk);
+                    if (pass == 1u) {
+                        bad += id != r0 || B.cval.as<float>()[t] != 0.0f;
+                        continue;
+                    }
+                    if (id < r0 || id >= r1) {
+                        ++bad;
+                        continue;
+                    }
+                    double best = -1e300;
+                    for (uint32_t n = r0; n < r1; ++n)
+                        best = std::max(best, p6n_q1_score(q1.as<uint8_t>(), sc1.as<uint16_t>(), B.xq.as<uint32_t>(),
+                                                           n, D));
+                    const double si = p6n_q1_score(q1.as<uint8_t>(), sc1.as<uint16_t>(), B.xq.as<uint32_t>(), id, D);
+                    const double tol = 1e-5 * std::max(1.0, std::fabs(best));
+                    bad += si < best - tol;
+                    max_rel = std::max(max_rel, std::fabs(double(B.cval.as<float>()[t]) - si) /
+                                                    std::max(1.0, std::fabs(si)));
+                }
+                bad += max_rel > 1e-5;
+                report(bad == 0, "q1_topk_stage1_c%u_b%u D=%u V=%u %s: %u block winners %s (max coarse-value rel err "
+                                 "%.2e; %zu bad)", 1u << p6n_ci(D), Bk, D, V, pass ? "NaN x" : "random x", nc,
+                       pass ? "== first row of each block, value 0" : "== FP64 twin block max (1e-5)", max_rel, bad);
+            }
+        }
+    }
+
+    // (d2) Q1 top-2 per block (V = 5003, D = 512 / 2048): {best, second} of each block == FP64 twin top-2 (1e-5).
+    for (uint32_t D : {512u, 2048u}) {
+        const uint32_t V = 5003u, G = D / 64u;
+        Buf w = make_buf(uint64_t(V) * D * 2u), q1 = make_buf(p6n_q1_bytes(V, D)), sc1 = make_buf(uint64_t(V) * G * 2u);
+        fast_bf16(w.as<uint16_t>(), size_t(V) * D, 0.05f);
+        Buf x = make_buf(uint64_t(D) * 2u);
+        p6m_fill_bf16(x.as<uint16_t>(), D, rng, -1.0f, 1.0f);
+        P6nHeadBufs B = p6n_head_bufs(V, D);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1.view(), sc1.view());
+            return Status::Ok();
+        }));
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            if (pass == 1u) x.as<uint16_t>()[D / 5u] = 0x7FC0u;
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                const uint32_t nc = p6n_ncand(V, bi), Bk = kP6nBlk[bi];
+                fill_sentinel(B.cid);
+                fill_sentinel(B.cval);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6n_enc_q1_s1(s, P, bi, V, D, x.view(), B.xq.view(), q1.view(), sc1.view(), B.cid.view(),
+                                  B.cval.view(), true);
+                    return Status::Ok();
+                }));
+                size_t bad = 0;
+                for (uint32_t t = 0; t < nc; ++t) {
+                    const uint32_t i0 = B.cid.as<uint32_t>()[2u * t], i1 = B.cid.as<uint32_t>()[2u * t + 1u];
+                    const uint32_t r0 = t * Bk, r1 = std::min(V, r0 + Bk);
+                    if (pass == 1u) {  // NaN x: first two rows of the block (or the single row + 0xFFFFFFFF)
+                        bad += i0 != r0 || i1 != (r1 - r0 >= 2u ? r0 + 1u : 0xFFFFFFFFu);
+                        continue;
+                    }
+                    if (i0 < r0 || i0 >= r1 || (r1 - r0 >= 2u && (i1 < r0 || i1 >= r1 || i1 == i0))) {
+                        ++bad;
+                        continue;
+                    }
+                    double b1 = -1e300, b2 = -1e300;
+                    for (uint32_t n = r0; n < r1; ++n) {
+                        const double v = p6n_q1_score(q1.as<uint8_t>(), sc1.as<uint16_t>(), B.xq.as<uint32_t>(), n, D);
+                        if (v > b1) { b2 = b1; b1 = v; } else if (v > b2) { b2 = v; }
+                    }
+                    const double s0 = p6n_q1_score(q1.as<uint8_t>(), sc1.as<uint16_t>(), B.xq.as<uint32_t>(), i0, D);
+                    const double s1 = p6n_q1_score(q1.as<uint8_t>(), sc1.as<uint16_t>(), B.xq.as<uint32_t>(), i1, D);
+                    const double tol = 1e-5 * std::max(1.0, std::fabs(b1));
+                    bad += s0 < b1 - tol || s1 < b2 - tol || s1 > s0 + tol;
+                }
+                report(bad == 0, "q1_top2_stage1_c%u_b%u D=%u V=%u %s: %u blocks, {best, second} %s (%zu bad)",
+                       1u << p6n_ci(D), Bk, D, V, pass ? "NaN x" : "random x", nc,
+                       pass ? "== first two rows" : "== FP64 twin top-2 (1e-5)", bad);
+                if (bi == 1u) {  // spec-named default qw4_head_q1_topk_stage1_c* == top2 b128 (byte-identical)
+                    const std::vector<uint32_t> ref_c = download<uint32_t>(B.cid, 2u * nc);
+                    const std::vector<uint32_t> ref_v = download<uint32_t>(B.cval, 2u * nc);
+                    fill_sentinel(B.cid);
+                    fill_sentinel(B.cval);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        const P6nQ1Params p{V, D, G, nc};
+                        const BufferView b0[2] = {x.view(), B.xq.view()};
+                        s.dispatch_threadgroups(P.prep, G, 1u, 1u, 32u, 1u, 1u, b0, 2u, &p, sizeof p);
+                        bar(s);
+                        const BufferView b[5] = {B.xq.view(), q1.view(), sc1.view(), B.cid.view(), B.cval.view()};
+                        s.dispatch_threadgroups(P.q1def[p6n_ci(D)], nc, 1u, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof p);
+                        return Status::Ok();
+                    }));
+                    report(same_bytes(ref_c.data(), B.cid.as<uint32_t>(), size_t(2u) * nc * 4u) &&
+                               same_bytes(ref_v.data(), B.cval.as<uint32_t>(), size_t(2u) * nc * 4u),
+                           "default qw4_head_q1_topk_stage1_c%u == q1_top2_stage1_c%u_b128 (D=%u, %s, byte-identical)",
+                           1u << p6n_ci(D), 1u << p6n_ci(D), D, pass ? "NaN x" : "random x");
+                }
+            }
+        }
+    }
+
+    // (e) Rerank 0-bit: qw4_head_q4_rerank_stage2_c*{,_s1} + stage 2 == greedy pick of head_q4_gemv over the candidates.
+    uint32_t rr_trials = 0, rr_pass = 0;
+    for (uint32_t D : {512u, 1024u, 2048u}) {
+        const uint32_t V = 40000u, G = D / 64u, RB = D / 2u;
+        Buf q4 = make_buf(head_q4_bytes(V, D)), sc = make_buf(head_q4_scale_bytes(V, D));
+        p6m_fill_q4(q4.as<uint8_t>(), size_t(head_q4_bytes(V, D)), sc.as<uint16_t>(), size_t(V) * G);
+        Buf x = make_buf(uint64_t(D) * 2u), logits = make_buf(uint64_t(V) * 4u), cid = make_buf(4096u * 4u);
+        Buf bv = make_buf(4096u), bi = make_buf(4096u), oid = make_buf(16u), oval = make_buf(16u);
+        uint32_t* ip = cid.as<uint32_t>();
+        auto ref_logits = [&]() {
+            return run_frame([&](MetalCommandStream& s) {
+                HeadQ4GemvArgs ga{x.view(), q4.view(), sc.view(), logits.view(), 1u, V, D};
+                return K().head_q4_gemv(s, ga);
+            }).ok();
+        };
+        auto run_rr = [&](uint32_t n, uint32_t ri) {
+            fill_sentinel(oid); fill_sentinel(oval); fill_sentinel(bi);
+            return run_frame([&](MetalCommandStream& s) {
+                p6n_enc_rr(s, P, ri, V, D, n, x.view(), q4.view(), sc.view(), cid.view(), bv.view(), bi.view(),
+                           oid.view(), oval.view());
+                return Status::Ok();
+            }).ok();
+        };
+        auto matches = [&](uint32_t n, bool bits) {
+            const P6mPick ref = p6m_ref_pick(logits.as<float>(), ip, n, V);
+            const int32_t gid = oid.as<int32_t>()[0];
+            const float gv = oval.as<float>()[0];
+            const bool vok = (std::isnan(ref.val) && std::isnan(gv)) ||
+                             (bits ? std::memcmp(&ref.val, &gv, 4) == 0 : ref.val == gv);
+            if (gid != ref.id || !vok)
+                std::printf("    rerank mismatch D=%u n=%u: gpu (%d, %.9g) vs ref (%d, %.9g)\n", D, n, gid, double(gv),
+                            ref.id, double(ref.val));
+            return gid == ref.id && vok;
+        };
+        p6m_fill_bf16(x.as<uint16_t>(), D, rng, -1.0f, 1.0f);
+        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::MetalError, "head_q4_gemv reference failed"));
+        for (uint32_t n : {1u, 7u, 64u, 65u, 970u, 3880u, 4096u}) {
+            for (uint32_t i = 0; i < n; ++i) ip[i] = (rng() % 31u == 0u) ? V + uint32_t(rng() % 100u) : uint32_t(rng() % V);
+            if (n > 10u) ip[n - 1u] = ip[0];  // duplicate candidate
+            for (uint32_t ri = 0; ri < 2u; ++ri) {
+                ++rr_trials;
+                if (run_rr(n, ri) && matches(n, true)) ++rr_pass;
+            }
+        }
+        if (D == 2048u) {
+            p6m_fill_bf16(x.as<uint16_t>(), D, rng, -1.0f, 1.0f);
+            const uint16_t* xp = x.as<uint16_t>();
+            auto plant = [&](uint32_t gid, int sign, uint16_t scale_bits) {
+                uint8_t* qr = q4.as<uint8_t>() + size_t(gid) * RB;
+                for (uint32_t i = 0; i < RB; ++i) {
+                    uint8_t byte = 0;
+                    for (uint32_t h = 0; h < 2u; ++h) {
+                        const bool pos = (bf2f(xp[2u * i + h]) >= 0.0f) == (sign > 0);
+                        byte |= uint8_t((pos ? 0x7u : 0x9u) << (4u * h));
+                    }
+                    qr[i] = byte;
+                }
+                for (uint32_t g = 0; g < G; ++g) sc.as<uint16_t>()[size_t(gid) * G + g] = scale_bits;
+            };
+            // Identical maximal rows 30000 / 1234 / 20000 listed in that order -> lowest GLOBAL id 1234.
+            for (uint32_t i = 0; i < 500u; ++i) ip[i] = 2000u + i * 7u;
+            ip[10] = 30000u; ip[200] = 1234u; ip[499] = 20000u;
+            for (uint32_t g : {30000u, 1234u, 20000u}) plant(g, +1, 0x3800u);
+            bool ok = ref_logits();
+            for (uint32_t ri = 0; ri < 2u; ++ri) {
+                const bool r = ok && run_rr(500u, ri) && matches(500u, true) && oid.as<int32_t>()[0] == 1234;
+                report(r, "rerank%s tie-break: identical rows 30000 / 1234 / 20000 -> %d (lowest global id)",
+                       ri ? "_s1" : "", oid.as<int32_t>()[0]);
+            }
+            sc.as<uint16_t>()[size_t(1234) * G] = 0x7E00u;  // NaN scale: must lose
+            ok = ref_logits();
+            for (uint32_t ri = 0; ri < 2u; ++ri) {
+                const bool r = ok && run_rr(500u, ri) && matches(500u, true) && oid.as<int32_t>()[0] == 20000;
+                report(r, "rerank%s NaN scale on 1234 -> %d (want 20000)", ri ? "_s1" : "", oid.as<int32_t>()[0]);
+            }
+            {  // all-NaN candidates -> (lowest id, NaN)
+                uint32_t mn = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < 37u; ++i) {
+                    ip[i] = 5000u + i * 13u;
+                    mn = std::min(mn, ip[i]);
+                    sc.as<uint16_t>()[size_t(ip[i]) * G + 3u] = 0x7E00u;
+                }
+                ok = ref_logits();
+                for (uint32_t ri = 0; ri < 2u; ++ri) {
+                    const bool r = ok && run_rr(37u, ri) && matches(37u, true) && oid.as<int32_t>()[0] == int32_t(mn) &&
+                                   std::isnan(oval.as<float>()[0]);
+                    report(r, "rerank%s all-NaN candidates -> (%d, NaN) == (lowest id %u, NaN)", ri ? "_s1" : "",
+                           oid.as<int32_t>()[0], mn);
+                }
+            }
+            {  // zero ties: 20 zero-scale rows + 20 strongly negative rows -> lowest zero-row id, value 0
+                uint32_t mn = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < 40u; ++i) {
+                    ip[i] = 9000u + ((i * 37u) % 40u) * 11u;
+                    if (i < 20u) {
+                        for (uint32_t g = 0; g < G; ++g) sc.as<uint16_t>()[size_t(ip[i]) * G + g] = 0u;
+                        mn = std::min(mn, ip[i]);
+                    } else {
+                        plant(ip[i], -1, 0x3800u);
+                    }
+                }
+                ok = ref_logits();
+                for (uint32_t ri = 0; ri < 2u; ++ri) {
+                    const bool r = ok && run_rr(40u, ri) && matches(40u, false) && oid.as<int32_t>()[0] == int32_t(mn) &&
+                                   oval.as<float>()[0] == 0.0f;
+                    report(r, "rerank%s zero ties -> %d == lowest zero-row id %u, value 0", ri ? "_s1" : "",
+                           oid.as<int32_t>()[0], mn);
+                }
+            }
+            {  // only out-of-range candidates -> (-1, NaN)
+                for (uint32_t i = 0; i < 9u; ++i) ip[i] = V + i;
+                for (uint32_t ri = 0; ri < 2u; ++ri) {
+                    const bool r = run_rr(9u, ri) && oid.as<int32_t>()[0] == -1 && std::isnan(oval.as<float>()[0]);
+                    report(r, "rerank%s only out-of-range ids -> (%d, NaN) (want -1)", ri ? "_s1" : "",
+                           oid.as<int32_t>()[0]);
+                }
+            }
+        }
+    }
+    report(rr_pass == rr_trials, "rerank_stage2_c{1,2,4}{,_s1} + stage 2 == greedy pick of qw4_head_q4_gemv over the "
+                                 "candidates (random / duplicate / out-of-range ids, n_cand 1..4096): %u / %u 0-bit",
+           rr_pass, rr_trials);
+}
+
+// Planted-distribution agreement of both variants with the full-vocabulary Q4 argmax at Qwen4-35B geometry.
+void test_p6n_head_recall() {
+    std::printf("\n[test_p6n_head_recall] P6N coarse-to-fine draft heads vs full-vocab qw4_head_q4_argmax (V = 248320, "
+                "D = 2048, tables quantized from ONE BF16 W)\n");
+    P6nHeadPipes P;
+    REQUIRE_OK(p6n_load_head(&P));
+    OptsGuard og(m5_default_opts());
+    const uint32_t V = 248320u, D = 2048u, G = D / 64u, NCLS = 5u, NPC = 40u, NT = NCLS * NPC;
+    Buf q4 = make_buf(head_q4_bytes(V, D)), sc4 = make_buf(head_q4_scale_bytes(V, D));
+    Buf q2 = make_buf(head_q2_bytes(V, D)), sc2 = make_buf(head_q4_scale_bytes(V, D));
+    Buf q1 = make_buf(p6n_q1_bytes(V, D)), sc1 = make_buf(uint64_t(V) * G * 2u);
+    Buf xs = make_buf(uint64_t(NT) * D * 2u);
+    std::mt19937 rng(0x50364E52u);
+    p6m_fill_bf16(xs.as<uint16_t>(), size_t(NT) * D, rng, -1.0f, 1.0f);
+    // Trial t (class t / NPC) owns ids [1240 t, 1240 t + 1240): top id A = 1240 t + 17; class tops (bulk sigma ~0.75,
+    // bulk max ~3.4): 0 spike 12 | 1 realistic 8 / 7 / 6.6 / 6.3 / 6.0 (A + 256 k: distinct 256-blocks) | 2 close
+    // 6.0 / 5.85 / 5.7 (distinct blocks) | 3 same-block 6.0 at A, 5.85 at A + 1 (SAME 64-block), 5.7 at A + 512 | 4 bulk.
+    {
+        Buf w = make_buf(uint64_t(V) * D * 2u);
+        uint16_t* wp = w.as<uint16_t>();
+        fast_bf16(wp, size_t(V) * D, 0.05f);
+        for (uint32_t t = 0; t < NT; ++t) {
+            const uint32_t cls = t / NPC, A = 1240u * t + 17u;
+            const uint16_t* x = xs.as<uint16_t>() + size_t(t) * D;
+            if (cls == 0u) {
+                p6n_plant(wp, A, D, x, 12.0);
+            } else if (cls == 1u) {
+                const double tops[5] = {8.0, 7.0, 6.6, 6.3, 6.0};
+                for (uint32_t k = 0; k < 5u; ++k) p6n_plant(wp, A + 256u * k, D, x, tops[k]);
+            } else if (cls == 2u) {
+                p6n_plant(wp, A, D, x, 6.0);
+                p6n_plant(wp, A + 256u, D, x, 5.85);
+                p6n_plant(wp, A + 512u, D, x, 5.7);
+            } else if (cls == 3u) {
+                p6n_plant(wp, A, D, x, 6.0);
+                p6n_plant(wp, A + 1u, D, x, 5.85);
+                p6n_plant(wp, A + 512u, D, x, 5.7);
+            }
+        }
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ4QuantArgs a4{w.view(), q4.view(), sc4.view(), V, D};
+            TRY_ST(K().head_quantize_q4_g64(s, a4));
+            HeadQ2QuantArgs a2{};
+            a2.w = w.view(); a2.q2 = q2.view(); a2.scales = sc2.view(); a2.vocab = V; a2.d = D;
+            TRY_ST(K().head_quantize_q2_bf16(s, a2));
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1.view(), sc1.view());
+            return Status::Ok();
+        }));
+    }
+    report(head_q2_total_bytes(V, D) == uint64_t(V) * D / 4u + uint64_t(V) * D / 32u &&
+               p6n_q1_bytes(V, D) + uint64_t(V) * G * 2u == uint64_t(V) * D / 8u + uint64_t(V) * D / 32u,
+           "table sizes: Q4 %.1f MB | Q2 %.1f MB (Variant A, +resident) | Q1 %.1f MB (Variant B, +resident)",
+           head_q4_total_bytes(V, D) / 1e6, head_q2_total_bytes(V, D) / 1e6,
+           (p6n_q1_bytes(V, D) + uint64_t(V) * G * 2u) / 1e6);
+    const uint32_t nb = head_q4_blocks(V);
+    Buf fbv = make_buf(uint64_t(nb) * 4u), fbi = make_buf(uint64_t(nb) * 4u), fid = make_buf(16u), fval = make_buf(16u);
+    P6nHeadBufs B = p6n_head_bufs(V, D);
+    uint32_t agree[3][3][NCLS] = {}, incand[3][3][NCLS] = {};
+    uint32_t inv_ok = 0, inv_tot = 0, s1_same = 0, s1_tot = 0;
+    int32_t s8_id = 0;
+    float s8_val = 0.0f;
+    for (uint32_t t = 0; t < NT; ++t) {
+        const uint32_t cls = t / NPC;
+        const BufferView x = xs.at(uint64_t(t) * D * 2u, uint64_t(D) * 2u);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ4ArgmaxArgs ha{x, q4.view(), sc4.view(), fbv.view(), fbi.view(), fid.view(), fval.view(), V, D};
+            return K().head_q4_argmax(s, ha);
+        }));
+        const int32_t ref_id = fid.as<int32_t>()[0];
+        const float ref_val = fval.as<float>()[0];
+        for (uint32_t var = 0; var < 3u; ++var) {
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                for (uint32_t ri = 0; ri < (bi == 0u ? 2u : 1u); ++ri) {
+                    fill_sentinel(B.oid);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        p6n_enc_pipe(s, P, var, bi, ri, V, D, x, var ? q1.view() : q2.view(),
+                                     var ? sc1.view() : sc2.view(), q4.view(), sc4.view(), B);
+                        return Status::Ok();
+                    }));
+                    const bool same = B.oid.as<int32_t>()[0] == ref_id && std::memcmp(B.oval.as<float>(), &ref_val, 4) == 0;
+                    if (ri == 1u) {  // _s1 rerank must equal the s8 rerank result exactly (id + value bits)
+                        ++s1_tot;
+                        s1_same += B.oid.as<int32_t>()[0] == s8_id && std::memcmp(B.oval.as<float>(), &s8_val, 4) == 0;
+                        continue;
+                    }
+                    s8_id = B.oid.as<int32_t>()[0];
+                    s8_val = B.oval.as<float>()[0];
+                    bool in = false;
+                    const uint32_t nc = p6n_var_cands(var, V, bi);
+                    for (uint32_t i = 0; i < nc && !in; ++i) in = int32_t(B.cid.as<uint32_t>()[i]) == ref_id;
+                    agree[var][bi][cls] += same;
+                    incand[var][bi][cls] += in;
+                    ++inv_tot;
+                    inv_ok += !in || same;  // whenever the Q4 argmax is a candidate, the output is 0-bit the full head
+                }
+            }
+        }
+    }
+    report(inv_ok == inv_tot, "invariant: Q4 argmax row among candidates => output == full-vocab Q4 argmax (id + value "
+                              "bits): %u / %u", inv_ok, inv_tot);
+    report(s1_same == s1_tot, "rerank _s1 (8 cands / TG) agrees with the s8 path's outcome: %u / %u", s1_same, s1_tot);
+    const char* cls_name[NCLS] = {"spike(+12)", "realistic top-5", "close top-3 (0.15 gaps)", "same-64-block close",
+                                  "bulk (no plant)"};
+    for (uint32_t var = 0; var < 3u; ++var) {
+        for (uint32_t bi = 0; bi < 3u; ++bi) {
+            std::printf("  [RECALL] %-10s -> Q4 rerank B=%3u (%4u cands):", kP6nVarName[var], kP6nBlk[bi],
+                        p6n_var_cands(var, V, bi));
+            uint32_t tot = 0;
+            for (uint32_t c = 0; c < NCLS; ++c) {
+                std::printf(" %s %u/%u", cls_name[c], agree[var][bi][c], NPC);
+                if (c < 4u) tot += agree[var][bi][c];
+            }
+            std::printf(" | planted %u/%u = %.1f%%\n", tot, 4u * NPC, 100.0 * tot / (4.0 * NPC));
+            report(agree[var][bi][0] == NPC && agree[var][bi][1] == NPC,
+                   "%s B=%u: spike + realistic top-5 classes 100%% agreement with full Q4 argmax (%u/%u, %u/%u)",
+                   kP6nVarName[var], kP6nBlk[bi], agree[var][bi][0], NPC, agree[var][bi][1], NPC);
+        }
+    }
+    // Edge: all-NaN x and all-zero x -> both variants == full Q4 argmax (0, NaN) / (0, 0).
+    for (uint32_t edge = 0; edge < 2u; ++edge) {
+        Buf xe = make_buf(uint64_t(D) * 2u);
+        for (uint32_t k = 0; k < D; ++k) xe.as<uint16_t>()[k] = edge == 0u ? 0x7FC0u : 0u;
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ4ArgmaxArgs ha{xe.view(), q4.view(), sc4.view(), fbv.view(), fbi.view(), fid.view(), fval.view(), V, D};
+            return K().head_q4_argmax(s, ha);
+        }));
+        bool ok = true;
+        for (uint32_t var = 0; var < 3u; ++var) {
+            for (uint32_t bi = 0; bi < 3u; ++bi) {
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6n_enc_pipe(s, P, var, bi, 0u, V, D, xe.view(), var ? q1.view() : q2.view(),
+                                 var ? sc1.view() : sc2.view(), q4.view(), sc4.view(), B);
+                    return Status::Ok();
+                }));
+                ok = ok && B.oid.as<int32_t>()[0] == fid.as<int32_t>()[0] &&
+                     std::memcmp(B.oval.as<float>(), fval.as<float>(), 4) == 0;
+            }
+        }
+        report(ok && fid.as<int32_t>()[0] == 0, "%s x: all 3 variants x B={64,128,256} == full Q4 argmax (%d, %g)",
+               edge == 0u ? "all-NaN" : "all-zero", fid.as<int32_t>()[0], double(fval.as<float>()[0]));
+    }
+}
+
+// Paired ABBA at Qwen4-35B draft-head geometry. Every arm rotates 8 x vectors; Variant B alternates 2 Q1 table copies
+// (2 x 79.5 MB) so neither coarse table can sit in the SLC across reps.
+void test_p6n_head_bench() {
+    std::printf("\n[p6n_head_bench] P6N MTP draft head paired ABBA (A = coarse-to-fine, B = full Q4 argmax c4 + stage 2; "
+                "V = 248320, D = 2048)\n");
+    P6nHeadPipes P;
+    REQUIRE_OK(p6n_load_head(&P));
+    OptsGuard og(m5_default_opts());
+    const uint32_t V = 248320u, D = 2048u, G = D / 64u, NX = 8u;
+    Buf q4 = make_buf(head_q4_bytes(V, D)), sc4 = make_buf(head_q4_scale_bytes(V, D));
+    Buf q2 = make_buf(head_q2_bytes(V, D)), sc2 = make_buf(head_q4_scale_bytes(V, D));
+    Buf q1[2] = {make_buf(p6n_q1_bytes(V, D)), make_buf(p6n_q1_bytes(V, D))};
+    Buf sc1[2] = {make_buf(uint64_t(V) * G * 2u), make_buf(uint64_t(V) * G * 2u)};
+    Buf xs = make_buf(uint64_t(NX) * D * 2u);
+    fast_bf16(xs.as<uint16_t>(), size_t(NX) * D, 1.0f);
+    {
+        Buf w = make_buf(uint64_t(V) * D * 2u);
+        fast_bf16(w.as<uint16_t>(), size_t(V) * D, 0.05f);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            HeadQ4QuantArgs a4{w.view(), q4.view(), sc4.view(), V, D};
+            TRY_ST(K().head_quantize_q4_g64(s, a4));
+            HeadQ2QuantArgs a2{};
+            a2.w = w.view(); a2.q2 = q2.view(); a2.scales = sc2.view(); a2.vocab = V; a2.d = D;
+            TRY_ST(K().head_quantize_q2_bf16(s, a2));
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1[0].view(), sc1[0].view());
+            p6n_enc_q1_quant(s, P, V, D, w.view(), q1[1].view(), sc1[1].view());
+            return Status::Ok();
+        }));
+    }
+    const uint32_t nb = head_q4_blocks(V);
+    Buf fbv = make_buf(uint64_t(nb) * 4u), fbi = make_buf(uint64_t(nb) * 4u), fid = make_buf(16u), fval = make_buf(16u);
+    P6nHeadBufs B = p6n_head_bufs(V, D);
+    auto xv = [&](uint32_t i) { return xs.at(uint64_t(i % NX) * D * 2u, uint64_t(D) * 2u); };
+    uint32_t cb = 0;
+    auto full = [&](MetalCommandStream& s) {
+        HeadQ4ArgmaxArgs ha{xv(cb++), q4.view(), sc4.view(), fbv.view(), fbi.view(), fid.view(), fval.view(), V, D};
+        return K().head_q4_argmax(s, ha);
+    };
+    const double q4b = double(head_q4_total_bytes(V, D));
+    for (uint32_t var = 0; var < 3u; ++var) {
+        for (uint32_t bi = 0; bi < 3u; ++bi) {
+            for (uint32_t ri = 0; ri < 2u; ++ri) {
+                uint32_t cc = 0;
+                char label[112];
+                std::snprintf(label, sizeof label, "P6N draft %s b%u rr%s vs full Q4", kP6nVarName[var], kP6nBlk[bi],
+                              ri ? "_s1" : "_s8");
+                abba_pair(label, q4b, 12, full, [&](MetalCommandStream& s) {
+                    const uint32_t i = cc++;
+                    p6n_enc_pipe(s, P, var, bi, ri, V, D, xv(i), var ? q1[i & 1u].view() : q2.view(),
+                                 var ? sc1[i & 1u].view() : sc2.view(), q4.view(), sc4.view(), B);
+                    return Status::Ok();
+                });
+            }
+        }
+    }
+    // Stage-1-only cost (coarse stream without the rerank) for the best block size, to split the budget.
+    for (uint32_t var = 0; var < 2u; ++var) {
+        uint32_t cc = 0;
+        char label[112];
+        std::snprintf(label, sizeof label, "P6N stage-1 only %c %s b256 vs full Q4", var ? 'B' : 'A', var ? "Q1" : "Q2");
+        abba_pair(label, q4b, 12, full, [&](MetalCommandStream& s) {
+            const uint32_t i = cc++;
+            if (var == 0u) p6n_enc_q2_s1(s, P, 2u, V, D, xv(i), q2.view(), sc2.view(), B.cid.view(), B.cval.view());
+            else p6n_enc_q1_s1(s, P, 2u, V, D, xv(i), B.xq.view(), q1[i & 1u].view(), sc1[i & 1u].view(), B.cid.view(),
+                               B.cval.view());
+            return Status::Ok();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P6N fused MTP input projection qw4_mtp_fc_hc_write_r{1,2,4,8}{,n2} (IEEE-strict): 0-bit == 2 x bf16_gemv (fc_embedding
+// n rows, fc_hidden n * hc rows) + barrier + qw4_hc_write (X and mehat), rows-exact, paired ABBA (keep only if >= 1.05x).
+// ---------------------------------------------------------------------------------------------------------
+struct P6nFcParams {
+    uint32_t rows, d, hc_count, x_stride, x_row_stride, inj_stride, pad0, pad1;
+};
+static_assert(sizeof(P6nFcParams) == 32, "P6nFcParams layout (Qw4MtpFcHcParams)");
+
+struct P6nFcVariant {
+    const char* name;
+    uint32_t    rt, nr;
+};
+const P6nFcVariant kP6nFc[] = {{"qw4_mtp_fc_hc_write_r1", 1u, 1u}, {"qw4_mtp_fc_hc_write_r2", 2u, 1u},
+                               {"qw4_mtp_fc_hc_write_r4", 4u, 1u}, {"qw4_mtp_fc_hc_write_r8", 8u, 1u},
+                               {"qw4_mtp_fc_hc_write_r1n2", 1u, 2u}, {"qw4_mtp_fc_hc_write_r2n2", 2u, 2u}};
+constexpr uint32_t kP6nNumFc = sizeof(kP6nFc) / sizeof(kP6nFc[0]);
+
+void p6n_fc_enc(MetalCommandStream& s, const MetalPipeline& k, const P6nFcVariant& v, const P6nFcParams& p,
+                const BufferView& men, const BufferView& mn, const BufferView& we, const BufferView& wh,
+                const BufferView& X, const BufferView& mehat, const BufferView& inj) {
+    const BufferView b[7] = {men, mn, we, wh, X, mehat, inj};
+    s.dispatch_threadgroups(k, (p.d + 8u * v.nr - 1u) / (8u * v.nr), (p.rows + v.rt - 1u) / v.rt, 1u, 256u, 1u, 1u, b,
+                            7u, &p, sizeof p);
+}
+
+// Production MTP emb_fc on the IEEE GEMV path (qwen4_graph encode_mtp, decode / verify rows).
+Status p6n_fc_base(MetalCommandStream& s, uint32_t n, uint32_t D, uint32_t HC, const BufferView& men,
+                   const BufferView& mn, const BufferView& we, const BufferView& wh, const BufferView& X,
+                   const BufferView& mehat, const BufferView& inj) {
+    Bf16GemvArgs g{};
+    g.x = men; g.w = we; g.y = mehat; g.rows = n; g.n = D; g.k = D;
+    TRY_ST(K().bf16_gemv(s, g));
+    Bf16GemvArgs h{};
+    h.x = mn; h.w = wh; h.y = X; h.rows = n * HC; h.n = D; h.k = D;
+    TRY_ST(K().bf16_gemv(s, h));
+    bar(s);
+    HcWriteArgs hw{};
+    hw.x = X; hw.y = mehat; hw.inj = inj; hw.rows = n; hw.d_model = D; hw.hc_count = HC;
+    return K().hc_write(s, hw);
+}
+
+void test_p6n_mtp_fc() {
+    std::printf("\n[test_p6n_mtp_fc] fused qw4_mtp_fc_hc_write == 2 x bf16_gemv + qw4_hc_write (0-bit), rows-exact, ABBA\n");
+    MetalPipeline pk[kP6nNumFc];
+    for (uint32_t i = 0; i < kP6nNumFc; ++i) REQUIRE_OK(g_gpu->dev->get_pipeline(kP6nFc[i].name, &pk[i]));
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364E46u);
+    const uint32_t HC = 4u, NMAX = 8u;
+    uint32_t ok = 0, tot = 0;
+    for (uint32_t D : {256u, 2048u}) {
+        Buf we = make_buf(uint64_t(D) * D * 2u), wh = make_buf(uint64_t(D) * D * 2u);
+        Buf men = make_buf(uint64_t(NMAX) * D * 2u), mn = make_buf(uint64_t(NMAX) * HC * D * 2u);
+        Buf inj = make_buf(uint64_t(NMAX) * HC * 2u), X0 = make_buf(uint64_t(NMAX) * HC * D * 2u);
+        Buf Xr = make_buf(uint64_t(NMAX) * HC * D * 2u), Xc = make_buf(uint64_t(NMAX) * HC * D * 2u);
+        Buf er = make_buf(uint64_t(NMAX) * D * 2u), ec = make_buf(uint64_t(NMAX) * D * 2u);
+        p6m_fill_bf16(we.as<uint16_t>(), size_t(D) * D, rng, -0.06f, 0.06f);
+        p6m_fill_bf16(wh.as<uint16_t>(), size_t(D) * D, rng, -0.06f, 0.06f);
+        p6m_fill_bf16(men.as<uint16_t>(), size_t(NMAX) * D, rng, -2.0f, 2.0f);
+        p6m_fill_bf16(mn.as<uint16_t>(), size_t(NMAX) * HC * D, rng, -2.0f, 2.0f);
+        p6m_plant_edges(men.as<uint16_t>(), size_t(NMAX) * D, 97, rng);
+        p6m_plant_edges(mn.as<uint16_t>(), size_t(NMAX) * HC * D, 89, rng);
+        p6m_plant_edges(we.as<uint16_t>(), size_t(D) * D, 1013, rng);
+        p6m_fill_bf16(X0.as<uint16_t>(), size_t(NMAX) * HC * D, rng, -1.0f, 1.0f);  // X is overwritten by fc_hidden
+        for (uint32_t pass = 0; pass < 2u; ++pass) {  // 0: inj = 1 (production sc.ones) | 1: random inj
+            for (uint32_t i = 0; i < NMAX * HC; ++i)
+                inj.as<uint16_t>()[i] = pass == 0u ? f2bf(1.0f) : f2bf(0.25f + float(rng() % 1000u) * 1.5e-3f);
+            for (uint32_t n = 1; n <= NMAX; ++n) {
+                fill_sentinel(Xr); fill_sentinel(er);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    return p6n_fc_base(s, n, D, HC, men.view(), mn.view(), we.view(), wh.view(), Xr.view(), er.view(),
+                                       inj.view());
+                }));
+                for (uint32_t v = 0; v < kP6nNumFc; ++v) {
+                    fill_sentinel(Xc); fill_sentinel(ec);
+                    const P6nFcParams p{n, D, HC, D, HC * D, HC, 0u, 0u};
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        p6n_fc_enc(s, pk[v], kP6nFc[v], p, men.view(), mn.view(), we.view(), wh.view(), Xc.view(),
+                                   ec.view(), inj.view());
+                        return Status::Ok();
+                    }));
+                    ++tot;
+                    const bool same = same_bytes(Xr.as<uint8_t>(), Xc.as<uint8_t>(), size_t(n) * HC * D * 2u) &&
+                                      same_bytes(er.as<uint8_t>(), ec.as<uint8_t>(), size_t(n) * D * 2u);
+                    if (same) ++ok;
+                    else std::printf("    mismatch %s D=%u n=%u inj=%s\n", kP6nFc[v].name, D, n, pass ? "rand" : "1");
+                }
+            }
+        }
+        // rows-exact: row r of the n = 8 call (r8 and r4 tiles) == the n = 1 call on row r (r1).
+        bool ex = true;
+        for (uint32_t v : {2u, 3u}) {
+            const P6nFcParams p8{8u, D, HC, D, HC * D, HC, 0u, 0u};
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6n_fc_enc(s, pk[v], kP6nFc[v], p8, men.view(), mn.view(), we.view(), wh.view(), Xc.view(), ec.view(),
+                           inj.view());
+                return Status::Ok();
+            }));
+            for (uint32_t r = 0; r < 8u; ++r) {
+                const P6nFcParams p1{1u, D, HC, D, HC * D, HC, 0u, 0u};
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6n_fc_enc(s, pk[0], kP6nFc[0], p1, men.from(uint64_t(r) * D * 2u),
+                               mn.from(uint64_t(r) * HC * D * 2u), we.view(), wh.view(), Xr.view(), er.view(),
+                               inj.from(uint64_t(r) * HC * 2u));
+                    return Status::Ok();
+                }));
+                ex = ex && same_bytes(Xr.as<uint8_t>(), Xc.as<uint8_t>() + size_t(r) * HC * D * 2u, size_t(HC) * D * 2u) &&
+                     same_bytes(er.as<uint8_t>(), ec.as<uint8_t>() + size_t(r) * D * 2u, size_t(D) * 2u);
+            }
+        }
+        report(ex, "mtp_fc_hc_write D=%u rows-exact: row r of n = 8 (r4 / r8 tiles) == n = 1 call on row r (0-bit)", D);
+    }
+    report(ok == tot, "mtp_fc_hc_write_r{1,2,4,8}{,n2} == bf16_gemv(fc_e) + bf16_gemv(fc_h) + hc_write (X + mehat, 0-bit; "
+                      "D = 256 / 2048, n = 1..8, inj = 1 / random, edge BF16): %u / %u", ok, tot);
+
+    // Paired ABBA at Qwen4-35B geometry (D = 2048, hc = 4); weights cycled over NW = 40 copies (16 MB each pair).
+    const uint32_t D = 2048u, NW = 40u;
+    Buf we = make_buf(uint64_t(NW) * D * D * 2u), wh = make_buf(uint64_t(NW) * D * D * 2u);
+    fast_bf16(we.as<uint16_t>(), size_t(NW) * D * D, 0.05f);
+    fast_bf16(wh.as<uint16_t>(), size_t(NW) * D * D, 0.05f);
+    Buf men = make_buf(uint64_t(NMAX) * D * 2u), mn = make_buf(uint64_t(NMAX) * HC * D * 2u);
+    Buf inj = make_buf(uint64_t(NMAX) * HC * 2u), X = make_buf(uint64_t(NMAX) * HC * D * 2u), e = make_buf(uint64_t(NMAX) * D * 2u);
+    fast_bf16(men.as<uint16_t>(), size_t(NMAX) * D, 2.0f);
+    fast_bf16(mn.as<uint16_t>(), size_t(NMAX) * HC * D, 2.0f);
+    for (uint32_t i = 0; i < NMAX * HC; ++i) inj.as<uint16_t>()[i] = f2bf(1.0f);
+    auto wslice = [&](const Buf& b, uint32_t i) { return b.at(uint64_t(i % NW) * D * D * 2u, uint64_t(D) * D * 2u); };
+    const double bytes = 2.0 * D * D * 2.0;
+    for (uint32_t n : {1u, 2u, 4u, 5u, 8u}) {
+        for (uint32_t v = 0; v < kP6nNumFc; ++v) {
+            if (kP6nFc[v].nr == 2u && n > 2u) continue;
+            if (kP6nFc[v].rt > 1u && kP6nFc[v].rt / 2u >= n && !(n == 5u && kP6nFc[v].rt == 8u)) continue;
+            uint32_t wb = 0u, wc = 0u;
+            char label[112];
+            std::snprintf(label, sizeof label, "P6N mtp_fc n=%u %s vs 2x gemv+hc_write", n,
+                          kP6nFc[v].name + std::strlen("qw4_mtp_fc_hc_write_"));
+            const P6nFcParams p{n, D, HC, D, HC * D, HC, 0u, 0u};
+            abba_pair(label, bytes, 40,
+                      [&](MetalCommandStream& s) {
+                          const uint32_t i = wb++;
+                          return p6n_fc_base(s, n, D, HC, men.view(), mn.view(), wslice(we, i), wslice(wh, i), X.view(),
+                                             e.view(), inj.view());
+                      },
+                      [&](MetalCommandStream& s) {
+                          const uint32_t i = wc++;
+                          p6n_fc_enc(s, pk[v], kP6nFc[v], p, men.view(), mn.view(), wslice(we, i), wslice(wh, i),
+                                     X.view(), e.view(), inj.view());
+                          return Status::Ok();
+                      });
+        }
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -9064,6 +10116,10 @@ int main(int argc, char** argv) {
             {"p6m_shortlist", test_p6m_shortlist},
             {"p6m_lm_head", test_p6m_lm_head},
             {"p6m_bench", test_p6m_bench},
+            {"p6n_head", test_p6n_coarse_head},
+            {"p6n_head_recall", test_p6n_head_recall},
+            {"p6n_head_bench", test_p6n_head_bench},
+            {"p6n_mtp_fc", test_p6n_mtp_fc},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

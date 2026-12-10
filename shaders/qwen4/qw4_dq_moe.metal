@@ -1747,3 +1747,443 @@ QW4_DQ_DC_P6M_KERNEL(i8_br4_t32, 8u, 8u, 1u, 4u)
 QW4_DQ_DC_P6M_KERNEL(i4_br4_t32, 4u, 4u, 1u, 4u)
 QW4_DQ_DC_P6M_KERNEL(i4_sh8_br4_t32, 4u, 8u, 1u, 4u)
 #undef QW4_DQ_DC_P6M_KERNEL
+
+// =========================================================================================================
+// Phase N (P6N): IEEE-strict expert-COALESCED verify MoE for R = 2..8 token rows x top_k <= 8 (P = R * top_k <= 64).
+//   qw4_dq_moe_dedup_r8        : ONE threadgroup of 32 threads. ids [R, K] -> the U unique VALID experts (0 <= e < E) in
+//                                ascending id order, per unique expert its 64-bit PAIR mask (bit p of pair p = row * K +
+//                                slot; a duplicate expert inside one row is simply a second bit), its row mask (bit t =
+//                                row t routes to it), the first slot of each row (slot_idx [u * 8 + t], 0xFF = none), U and
+//                                indirect threadgroup-grid args {grid_x, max(U, 1), 1}. Expert ids >= E / < 0 are skipped.
+//   qw4_dq_moe_gu_p6n_coal_*   : threadgroup (x, u) fetches unique expert u's gate / up rows ONCE per 16-B chunk and dots
+//                                them with the x~ rows of ALL of u's pairs (pair sub-batches of NP <= 2 | <= 4 in registers)
+//                                via qw4_dq_p6m_gu_rows, i.e. per pair EXACTLY the qw4_dq_row_nr2 chain of
+//                                qw4_dq_moe_gu_nowht_q1_* (chunks ascending per lane, fixed element order, same LG, same
+//                                xor tree) -> BF16 h [P, I] 0-bit identical to gu_nowht_q1 (then the unchanged
+//                                qw4_dq_moe_wht128). Experts whose bits_gu != BITS are skipped (== q1).
+//   qw4_dq_moe_dn_p6n_coal_*   : threadgroup (x, u) fetches unique expert u's down rows ONCE and writes the raw FP32 dot
+//                                y[p, n] = W_d[n] . h~_p for all of u's pairs (qw4_dq_p6m_rows: per pair == qw4_dq_row_n).
+//   qw4_dq_moe_comb_p6n_*      : per (output row, token row) the stable (expert, slot) order of qw4_dq_dc_impl over the
+//                                precomputed y: comb += rA(rA(y) * w) (rA'd under HF_BITWISE) + shared-expert down / gate
+//                                + HcWrite exactly as qw4_dq_moe_down_combine_p6m_* (BR = 1, same LG) -> 0-bit identical.
+// Rows-exact: per-pair arithmetic never depends on R, U, the overlap or the threadgroup => row t of an R-row call == the
+// R = 1 decode kernels (gu_nowht_q1 / down_combine) on row t.
+// Paired ABBA (fleetq #17973, E = 256, K = 8, D = 2048, I = 512, q4+sh8, exact overlap 1 - U / P, 32 routings / frame):
+//   gate_up coal vs q1 + wht: 0.926x..1.016x at R = 5 / 8 even with a FREE (prebuilt) dedup (duplicate expert lines
+//     already come from the SLC; 1.08x..1.14x only at R = 2 / 40 %) -> LOSER, do not wire.
+//   down coal + comb vs down_combine_p6m: 1.084x..1.150x at 40 % overlap, 0.880x..0.974x at 0 %.
+//   FULL verify MoE, q1 gate_up + dedup overlapped with sh_gu + coal down: 1.017x..1.025x at 40 %, 0.947x..0.958x at 0 %
+//     (marginal; only worth it if the live verify overlap is reliably >= 40 %).
+// =========================================================================================================
+#define QW4_DQ_P6N_MAX_PAIRS 64u
+#define QW4_DQ_P6N_DD_COUNT  0u     // u32 U
+#define QW4_DQ_P6N_DD_IND    16u    // u32 [3] indirect threadgroup grid {grid_x, max(U, 1), 1}
+#define QW4_DQ_P6N_DD_UNIQ   32u    // u32 [64] expert id of unique u (ascending)
+#define QW4_DQ_P6N_DD_ROWM   288u   // u32 [64] row mask of unique u
+#define QW4_DQ_P6N_DD_PAIRM  544u   // uint2 [64] pair mask of unique u (x: pairs 0..31, y: pairs 32..63)
+#define QW4_DQ_P6N_DD_SLOT   1056u  // u8 [64 * 8] first slot of row t routed to unique u (0xFF: none)
+#define QW4_DQ_P6N_DD_BYTES  1568u
+
+struct Qw4DqP6nDedupParams {
+    uint rows;       // R <= 8
+    uint top_k;      // K <= 8
+    uint n_experts;  // E <= 1024
+    uint grid_x;     // x extent written into the indirect args
+};
+
+static inline uint qw4_dq_p6n_ballot(bool c) {
+    return uint(static_cast<simd_vote::vote_t>(simd_ballot(c)));
+}
+
+// Buffers: 0 ids int [R * K] | 1 dd (QW4_DQ_P6N_DD_* layout, QW4_DQ_P6N_DD_BYTES) | 2 Qw4DqP6nDedupParams.
+// Grid 1 x 32. R * K > 64, K > 8, R > 8 or E > 1024 -> U = 0 (host contract violation; no work downstream).
+kernel void qw4_dq_moe_dedup_r8(device const int*                  ids  [[buffer(0)]],
+                                device uchar*                      dd   [[buffer(1)]],
+                                constant Qw4DqP6nDedupParams&      p    [[buffer(2)]],
+                                uint                               lane [[thread_index_in_simdgroup]]) {
+    const uint K = p.top_k;
+    const uint P = p.rows * K;
+    const uint E = p.n_experts;
+    const bool fits = P <= QW4_DQ_P6N_MAX_PAIRS && K <= 8u && p.rows <= 8u && E <= 1024u;
+    const int  e_lo = (fits && lane < P) ? ids[lane] : -1;
+    const int  e_hi = (fits && lane + 32u < P) ? ids[lane + 32u] : -1;
+    const bool v_lo = e_lo >= 0 && uint(e_lo) < E;
+    const bool v_hi = e_hi >= 0 && uint(e_hi) < E;
+    const uint W = (E + 31u) / 32u;  // <= 32 presence-bitmap words; lane w keeps word w
+    uint word = 0u;
+    for (uint w = 0u; w < W; ++w) {
+        const uint b = ((v_lo && (uint(e_lo) >> 5) == w) ? (1u << (uint(e_lo) & 31u)) : 0u) |
+                       ((v_hi && (uint(e_hi) >> 5) == w) ? (1u << (uint(e_hi) & 31u)) : 0u);
+        const uint o = simd_or(b);
+        word = (lane == w) ? o : word;
+    }
+    const uint pc = popcount(word);
+    const uint excl = simd_prefix_exclusive_sum(pc);
+    const uint U = fits ? simd_sum(pc) : 0u;
+    // Unique index (ascending expert order) of each lane's two pairs.
+    const uint wl = v_lo ? (uint(e_lo) >> 5) : 0u;
+    const uint wh = v_hi ? (uint(e_hi) >> 5) : 0u;
+    const uint wd_l = simd_shuffle(word, ushort(wl));
+    const uint ex_l = simd_shuffle(excl, ushort(wl));
+    const uint wd_h = simd_shuffle(word, ushort(wh));
+    const uint ex_h = simd_shuffle(excl, ushort(wh));
+    const uint u_lo = v_lo ? ex_l + popcount(wd_l & ((1u << (uint(e_lo) & 31u)) - 1u)) : 0xFFFFFFFFu;
+    const uint u_hi = v_hi ? ex_h + popcount(wd_h & ((1u << (uint(e_hi) & 31u)) - 1u)) : 0xFFFFFFFFu;
+    device uint*  uniq = reinterpret_cast<device uint*>(dd + QW4_DQ_P6N_DD_UNIQ);
+    device uint*  rowm = reinterpret_cast<device uint*>(dd + QW4_DQ_P6N_DD_ROWM);
+    device uint2* pairm = reinterpret_cast<device uint2*>(dd + QW4_DQ_P6N_DD_PAIRM);
+    device uchar* slot = dd + QW4_DQ_P6N_DD_SLOT;
+    const uint kmask = (K >= 32u) ? 0xFFFFFFFFu : ((1u << K) - 1u);
+    for (uint u = 0u; u < U; ++u) {  // uniform; O(1) per unique expert (lane t < 8 owns row t's slot)
+        const uint mlo = qw4_dq_p6n_ballot(u_lo == u);
+        const uint mhi = qw4_dq_p6n_ballot(u_hi == u);
+        const uint p0 = mlo != 0u ? ctz(mlo) : 32u + ctz(mhi);
+        const int  eu = simd_shuffle(p0 < 32u ? e_lo : e_hi, ushort(p0 & 31u));
+        const ulong pm = (ulong(mhi) << 32) | ulong(mlo);
+        const uint t = lane;
+        const uint bits = (t < p.rows) ? (uint(pm >> (t * K)) & kmask) : 0u;  // pairs [t K, t K + K) of row t
+        const uint rm = qw4_dq_p6n_ballot(t < 8u && bits != 0u);
+        if (t < 8u) {
+            slot[u * 8u + t] = uchar(bits != 0u ? ctz(bits) : 0xFFu);
+        }
+        if (lane == 0u) {
+            uniq[u] = uint(eu);
+            rowm[u] = rm;
+            pairm[u] = uint2(mlo, mhi);
+        }
+    }
+    if (lane == 0u) {
+        device uint* hdr = reinterpret_cast<device uint*>(dd);
+        hdr[QW4_DQ_P6N_DD_COUNT / 4u] = U;
+        hdr[QW4_DQ_P6N_DD_IND / 4u + 0u] = p.grid_x;
+        hdr[QW4_DQ_P6N_DD_IND / 4u + 1u] = max(U, 1u);
+        hdr[QW4_DQ_P6N_DD_IND / 4u + 2u] = 1u;
+    }
+}
+
+// Pop the lowest set pair of (lo, hi) (non-empty).
+static inline uint qw4_dq_p6n_pop(thread uint& lo, thread uint& hi) {
+    if (lo != 0u) {
+        const uint b = ctz(lo);
+        lo &= lo - 1u;
+        return b;
+    }
+    const uint b = 32u + ctz(hi);
+    hi &= hi - 1u;
+    return b;
+}
+
+// Unique expert u of the dedup table (threadgroup-uniform): false when u >= U or the id is out of range.
+static inline bool qw4_dq_p6n_unique(device const uchar* dd, uint u, uint n_experts, thread uint& e, thread uint& lo,
+                                     thread uint& hi) {
+    const uint U = reinterpret_cast<device const uint*>(dd + QW4_DQ_P6N_DD_COUNT)[0];
+    if (u >= min(U, QW4_DQ_P6N_MAX_PAIRS)) {
+        return false;
+    }
+    e = reinterpret_cast<device const uint*>(dd + QW4_DQ_P6N_DD_UNIQ)[u];
+    const uint2 m = reinterpret_cast<device const uint2*>(dd + QW4_DQ_P6N_DD_PAIRM)[u];
+    lo = m.x;
+    hi = m.y;
+    return e < n_experts;
+}
+
+template <uint BITS, uint NP>
+static inline void qw4_dq_p6n_gu_step(device const Qw4DqExpertRef& ref, device const float* xt, device ushort* h,
+                                      constant Qw4DqMoeParams& p, thread uint& lo, thread uint& hi, uint n, bool ok,
+                                      uint li, uint LG, uint CPR, bool bf) {
+    const uint D = p.d_model;
+    const uint I = p.d_ff;
+    const uint G = ref.group_gu;
+    const uint KG = D / G;
+    const uint RB = D * BITS / 8u;
+    uint pr[NP];
+    ulong xoff[NP];
+    _Pragma("clang loop unroll(full)")
+    for (uint u = 0u; u < NP; ++u) {
+        pr[u] = qw4_dq_p6n_pop(lo, hi);
+        xoff[u] = ulong(pr[u] / p.top_k) * ulong(p.x_stride);
+    }
+    float gv[NP];
+    float uv[NP];
+    qw4_dq_p6m_gu_rows<BITS, NP>(ref.gate_q + ulong(n) * ulong(RB), ref.gate_s + ulong(n) * ulong(KG),
+                                 ref.up_q + ulong(n) * ulong(RB), ref.up_s + ulong(n) * ulong(KG), ok, xt, xoff, li,
+                                 LG, CPR, G, bf, gv, uv);
+    if (ok && li == 0u) {  // == qw4_swiglu: h = rA(rA(silu(g)) * u)
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < NP; ++u) {
+            h[ulong(pr[u]) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv[u]))) * qw4_rA(uv[u])));
+        }
+    }
+}
+
+// Grid (ceil(I / rows_tg), Y, 1) x (32 * nsg) threads, rows_tg = nsg * (32 / LG) (production: 64 threads, == q1), Y >= U
+// (64, or the dedup's indirect args). Buffers: 0 refs | 1 x~ FP32 [R, x_stride] | 2 dd (qw4_dq_moe_dedup_r8) | 3 h BF16
+// [P, I] | 4 Qw4DqMoeParams (rows, top_k, d_model, d_ff, x_stride, n_experts).
+template <uint BITS, uint NPM>
+static inline void qw4_dq_gu_coal_impl(device const Qw4DqExpertRef* refs, device const float* xt,
+                                       device const uchar* dd, device ushort* h, constant Qw4DqMoeParams& p,
+                                       uint2 tg, uint sg, uint nsg, uint lane) {
+    uint e = 0u, lo = 0u, hi = 0u;
+    if (!qw4_dq_p6n_unique(dd, tg.y, p.n_experts, e, lo, hi)) {
+        return;  // threadgroup-uniform
+    }
+    device const Qw4DqExpertRef& ref = refs[e];
+    if (ref.bits_gu != BITS) {
+        return;
+    }
+    const uint CPR = (p.d_model * BITS / 8u) / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n_raw = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
+    const bool ok = n_raw < p.d_ff;
+    const uint n = ok ? n_raw : 0u;
+    const bool bf = (ref.scale_flags & QW4_DQ_SCALE_GU_BF16) != 0u;
+    while ((lo | hi) != 0u) {  // threadgroup-uniform; popcount <= 64
+        const uint left = popcount(lo) + popcount(hi);
+        if (NPM >= 4u && left >= 4u) {
+            qw4_dq_p6n_gu_step<BITS, (NPM >= 4u ? 4u : 1u)>(ref, xt, h, p, lo, hi, n, ok, li, LG, CPR, bf);
+        } else if (left >= 2u) {
+            qw4_dq_p6n_gu_step<BITS, 2u>(ref, xt, h, p, lo, hi, n, ok, li, LG, CPR, bf);
+        } else {
+            qw4_dq_p6n_gu_step<BITS, 1u>(ref, xt, h, p, lo, hi, n, ok, li, LG, CPR, bf);
+        }
+    }
+}
+
+#define QW4_DQ_MOE_GU_P6N(SUF, BITS, NPM)                                                                           \
+    kernel void qw4_dq_moe_gu_p6n_coal_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                       \
+                                             device const float* xt [[buffer(1)]],                                  \
+                                             device const uchar* dd [[buffer(2)]],                                  \
+                                             device ushort* h [[buffer(3)]],                                        \
+                                             constant Qw4DqMoeParams& p [[buffer(4)]],                              \
+                                             uint2 tg [[threadgroup_position_in_grid]],                             \
+                                             uint sg [[simdgroup_index_in_threadgroup]],                            \
+                                             uint nsg [[simdgroups_per_threadgroup]],                               \
+                                             uint lane [[thread_index_in_simdgroup]]) {                             \
+        qw4_dq_gu_coal_impl<BITS, NPM>(refs, xt, dd, h, p, tg, sg, nsg, lane);                                      \
+    }
+
+QW4_DQ_MOE_GU_P6N(i8, 8u, 2u)
+QW4_DQ_MOE_GU_P6N(i4, 4u, 2u)
+QW4_DQ_MOE_GU_P6N(i8_np4, 8u, 4u)
+QW4_DQ_MOE_GU_P6N(i4_np4, 4u, 4u)
+#undef QW4_DQ_MOE_GU_P6N
+
+// Coalesced routed down: grid (ceil(D / rows_tg), Y, 1) x (32 * nsg), rows_tg = nsg * (32 / LG(I, BITS)).
+// Buffers: 0 refs | 1 h~ FP32 [P, I] | 2 dd | 3 y FP32 [P, D] (raw dots) | 4 Qw4DqMoeParams.
+template <uint BITS, uint NPM>
+static inline void qw4_dq_dn_coal_impl(device const Qw4DqExpertRef* refs, device const float* ht,
+                                       device const uchar* dd, device float* y, constant Qw4DqMoeParams& p,
+                                       uint2 tg, uint sg, uint nsg, uint lane) {
+    uint e = 0u, lo = 0u, hi = 0u;
+    if (!qw4_dq_p6n_unique(dd, tg.y, p.n_experts, e, lo, hi)) {
+        return;
+    }
+    device const Qw4DqExpertRef& ref = refs[e];
+    if (ref.bits_dn != BITS) {
+        return;
+    }
+    const uint D = p.d_model;
+    const uint I = p.d_ff;
+    const uint CPR = (I * BITS / 8u) / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n = tg.x * (nsg * SLOTS) + sg * SLOTS + slot;
+    if (n >= D) {
+        return;  // LG-slot uniform; no barriers
+    }
+    const uint G = ref.group_dn;
+    const uint KG = I / G;
+    const uint RB = I * BITS / 8u;
+    const bool bf = (ref.scale_flags & QW4_DQ_SCALE_DN_BF16) != 0u;
+    device const uchar* wrow = ref.down_q + ulong(n) * ulong(RB);
+    device const ushort* srow = ref.down_s + ulong(n) * ulong(KG);
+    while ((lo | hi) != 0u) {  // threadgroup-uniform
+        const uint left = popcount(lo) + popcount(hi);
+        if (NPM >= 4u && left >= 4u) {
+            constexpr uint NP = NPM >= 4u ? 4u : 1u;
+            uint pr[NP];
+            ulong xoff[NP];
+            _Pragma("clang loop unroll(full)")
+            for (uint u = 0u; u < NP; ++u) {
+                pr[u] = qw4_dq_p6n_pop(lo, hi);
+                xoff[u] = ulong(pr[u]) * ulong(I);
+            }
+            float yv[NP];
+            qw4_dq_p6m_rows<BITS, NP>(wrow, srow, ht, xoff, li, LG, CPR, G, bf, yv);
+            if (li == 0u) {
+                _Pragma("clang loop unroll(full)")
+                for (uint u = 0u; u < NP; ++u) {
+                    y[ulong(pr[u]) * ulong(D) + n] = yv[u];
+                }
+            }
+        } else if (left >= 2u) {
+            uint pr[2];
+            ulong xoff[2];
+            _Pragma("clang loop unroll(full)")
+            for (uint u = 0u; u < 2u; ++u) {
+                pr[u] = qw4_dq_p6n_pop(lo, hi);
+                xoff[u] = ulong(pr[u]) * ulong(I);
+            }
+            float yv[2];
+            qw4_dq_p6m_rows<BITS, 2u>(wrow, srow, ht, xoff, li, LG, CPR, G, bf, yv);
+            if (li == 0u) {
+                y[ulong(pr[0]) * ulong(D) + n] = yv[0];
+                y[ulong(pr[1]) * ulong(D) + n] = yv[1];
+            }
+        } else {
+            const uint pr = qw4_dq_p6n_pop(lo, hi);
+            const ulong xoff[1] = {ulong(pr) * ulong(I)};
+            float yv[1];
+            qw4_dq_p6m_rows<BITS, 1u>(wrow, srow, ht, xoff, li, LG, CPR, G, bf, yv);
+            if (li == 0u) {
+                y[ulong(pr) * ulong(D) + n] = yv[0];
+            }
+        }
+    }
+}
+
+#define QW4_DQ_MOE_DN_P6N(SUF, BITS, NPM)                                                                           \
+    kernel void qw4_dq_moe_dn_p6n_coal_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                       \
+                                             device const float* ht [[buffer(1)]],                                  \
+                                             device const uchar* dd [[buffer(2)]],                                  \
+                                             device float* y [[buffer(3)]],                                         \
+                                             constant Qw4DqMoeParams& p [[buffer(4)]],                              \
+                                             uint2 tg [[threadgroup_position_in_grid]],                             \
+                                             uint sg [[simdgroup_index_in_threadgroup]],                            \
+                                             uint nsg [[simdgroups_per_threadgroup]],                               \
+                                             uint lane [[thread_index_in_simdgroup]]) {                             \
+        qw4_dq_dn_coal_impl<BITS, NPM>(refs, ht, dd, y, p, tg, sg, nsg, lane);                                      \
+    }
+
+QW4_DQ_MOE_DN_P6N(i8, 8u, 2u)
+QW4_DQ_MOE_DN_P6N(i4, 4u, 2u)
+QW4_DQ_MOE_DN_P6N(i8_np4, 8u, 4u)
+QW4_DQ_MOE_DN_P6N(i4_np4, 4u, 4u)
+#undef QW4_DQ_MOE_DN_P6N
+
+// Exact-order combine over the precomputed raw routed dots y [P, D] (+ shared expert + HcWrite): per row r, the stable
+// insertion order of the valid (expert, slot) keys (== qw4_dq_dc_impl / qw4_dq_dc_mw_impl), comb += rA(rA(y) * w); the
+// shared-expert down uses the ROUTED LG (BITS) exactly like qw4_dq_dc_mw_impl. Grid (ceil(D / rows_tg), R, 1) x (32 SG),
+// rows_tg = SG * (32 / LG), y-inner swizzled as down_combine_p6m. Buffers: IDENTICAL to qw4_dq_moe_down_combine_p6m_*
+// except slot 1 = y FP32 [P, D] (instead of h~): 0 refs | 1 y | 2 ids | 3 w | 4 sh_buf_or_q | 5 sh_s | 6 sh_ht | 7 sh_gate
+// | 8 out | 9 hc_x | 10 hc_inj | 11 Qw4DqMoeDownCombineParams.
+template <uint BITS, uint SH_BITS, uint SG>
+static inline void qw4_dq_comb_p6n_impl(device const float*                 y,
+                                        device const int*                   ids,
+                                        device const ushort*                wts,
+                                        device const uchar*                 sh_buf_or_q,
+                                        device const ushort*                sh_s,
+                                        device const float*                 sh_ht,
+                                        device const ushort*                sh_gate,
+                                        device ushort*                      out,
+                                        device ushort*                      hc_x,
+                                        device const ushort*                hc_inj,
+                                        constant Qw4DqMoeDownCombineParams& p,
+                                        uint2                               tg,
+                                        uint2                               ntg,
+                                        uint                                sg,
+                                        uint                                lane,
+                                        threadgroup uint*                   tg_key,
+                                        threadgroup uint*                   tg_cnt) {
+    const uint ny = max(ntg.y, 1u);
+    const uint lin = tg.y * ntg.x + tg.x;
+    const uint bx = lin / ny;
+    const uint r = lin - bx * ny;
+    if (r >= p.rows) {
+        return;  // threadgroup-uniform (before the only barrier)
+    }
+    const uint K = min(p.top_k, QW4_DQ_DC_P6M_KMAX);
+    if (sg == 0u && lane == 0u) {
+        uint cnt = 0u;
+        for (uint s = 0u; s < K; ++s) {
+            const int e = ids[ulong(r) * K + s];
+            if (e < 0 || uint(e) >= p.n_experts) {
+                continue;
+            }
+            const uint kv = (uint(e) << 4) | s;
+            uint j = cnt;
+            while (j > 0u && tg_key[j - 1u] > kv) {
+                tg_key[j] = tg_key[j - 1u];
+                --j;
+            }
+            tg_key[j] = kv;
+            ++cnt;
+        }
+        tg_cnt[0] = cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint D = p.d_model;
+    const uint CPR = (p.d_ff * BITS / 8u) / 16u;
+    const uint LG = qw4_dq_lg(CPR);
+    const uint SLOTS = 32u / LG;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint n = bx * (SG * SLOTS) + sg * SLOTS + slot;
+    if (n >= D) {
+        return;  // LG-slot uniform; no barriers below
+    }
+    const bool hf_bw = (p.flags & QW4_DQ_DC_HF_BITWISE) != 0u;
+    float comb = 0.0f;
+    const uint cnt = tg_cnt[0];
+    for (uint i = 0u; i < cnt; ++i) {
+        const uint pr = r * K + (tg_key[i] & 15u);
+        const float ye = qw4_rA(qw4_rA(y[ulong(pr) * ulong(D) + n]) * qw4_bf2f(wts[pr]));
+        comb = hf_bw ? qw4_rA(comb + ye) : (comb + ye);
+    }
+    float shv = 0.0f;
+    if ((p.flags & QW4_DQ_DC_HAS_SHARED_DQ) != 0u) {
+        const uint sh_I = p.sh_d_ff;
+        const uint sh_G = p.sh_group;
+        const uint sh_KG = sh_I / sh_G;
+        const uint sh_RB = sh_I * SH_BITS / 8u;
+        const uint sh_CPR = sh_RB / 16u;
+        const bool sh_bf = (p.flags & QW4_DQ_DC_SH_BF16) != 0u;
+        const ulong xoff[1] = {ulong(r) * ulong(sh_I)};
+        float sy[1];
+        qw4_dq_p6m_rows<SH_BITS, 1u>(sh_buf_or_q + ulong(n) * ulong(sh_RB), sh_s + ulong(n) * ulong(sh_KG), sh_ht,
+                                     xoff, li, LG, sh_CPR, sh_G, sh_bf, sy);
+        shv = qw4_dq_p6m_shv(sh_gate, p, r, sy[0]);
+    } else if ((p.flags & QW4_DQ_DC_HAS_SHARED_BUF) != 0u) {
+        device const ushort* sb = reinterpret_cast<device const ushort*>(sh_buf_or_q);
+        const float sig = qw4_rA(qw4_sigmoid(qw4_bf2f(sh_gate[ulong(r) * p.gate_stride])));
+        shv = qw4_rA(sig * qw4_bf2f(sb[ulong(r) * p.shared_stride + n]));
+    }
+    if (li == 0u) {
+        qw4_dq_p6m_dc_store(out, hc_x, hc_inj, p, r, n, comb, shv);
+    }
+}
+
+#define QW4_DQ_COMB_P6N_KERNEL(SUF, BITS, SH_BITS, SG)                                                              \
+    [[max_total_threads_per_threadgroup(SG * 32u)]]                                                                 \
+    kernel void qw4_dq_moe_comb_p6n_##SUF(device const Qw4DqExpertRef* refs [[buffer(0)]],                          \
+                                          device const float* y [[buffer(1)]],                                      \
+                                          device const int* ids [[buffer(2)]],                                      \
+                                          device const ushort* wts [[buffer(3)]],                                   \
+                                          device const uchar* sh_buf_or_q [[buffer(4)]],                            \
+                                          device const ushort* sh_s [[buffer(5)]],                                  \
+                                          device const float* sh_ht [[buffer(6)]],                                  \
+                                          device const ushort* sh_gate [[buffer(7)]],                               \
+                                          device ushort* out [[buffer(8)]],                                         \
+                                          device ushort* hc_x [[buffer(9)]],                                        \
+                                          device const ushort* hc_inj [[buffer(10)]],                               \
+                                          constant Qw4DqMoeDownCombineParams& p [[buffer(11)]],                     \
+                                          uint2 tg [[threadgroup_position_in_grid]],                                \
+                                          uint2 ntg [[threadgroups_per_grid]],                                      \
+                                          uint sg [[simdgroup_index_in_threadgroup]],                               \
+                                          uint lane [[thread_index_in_simdgroup]]) {                                \
+        (void)refs;                                                                                                 \
+        threadgroup uint tg_key[QW4_DQ_DC_P6M_KMAX];                                                                \
+        threadgroup uint tg_cnt[1];                                                                                 \
+        qw4_dq_comb_p6n_impl<BITS, SH_BITS, SG>(y, ids, wts, sh_buf_or_q, sh_s, sh_ht, sh_gate, out, hc_x, hc_inj, p,  \
+                                                tg, ntg, sg, lane, tg_key, tg_cnt);                                 \
+    }
+
+QW4_DQ_COMB_P6N_KERNEL(i8, 8u, 8u, 2u)
+QW4_DQ_COMB_P6N_KERNEL(i4, 4u, 4u, 2u)
+QW4_DQ_COMB_P6N_KERNEL(i4_sh8, 4u, 8u, 2u)
+#undef QW4_DQ_COMB_P6N_KERNEL

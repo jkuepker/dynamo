@@ -1951,3 +1951,518 @@ template [[host_name("qw4_head_q2_argmax_stage1_c1")]] kernel void qw4_head_q2_a
 template [[host_name("qw4_head_q2_argmax_stage1_c2")]] kernel void qw4_head_q2_argmax_stage1<2u>(QW4_Q2S1_SIG);
 template [[host_name("qw4_head_q2_argmax_stage1_c4")]] kernel void qw4_head_q2_argmax_stage1<4u>(QW4_Q2S1_SIG);
 #undef QW4_Q2S1_SIG
+
+// =========================================================================================================
+// P6N: FULL-VOCABULARY coarse-to-fine MTP draft heads (APPROXIMATE draft proposals: every drafted token is still
+// verified by the exact target lm_head, so greedy output is unchanged — T = 0 spec off == on).
+//   Stage 1 (coarse; streams EVERY vocabulary row, no id shortlist): per-row score from a 2-bit (Variant A, Q2-g64,
+//     143 MB at 248320 x 2048) or 1-bit (Variant B, Q1-g64 sign + F16 mean|w| scale, 79.5 MB) table; ONE winner per
+//     block of B = 8 * RPS consecutive rows (B = 64 / 128 / 256, qw4_q4_better order: NaN loses, ties -> lowest id)
+//     -> cand_id U32 [ceil(V / B)] (+ cand_val F32, the coarse score; diagnostics only).
+//   Stage 2 (qw4_head_q4_rerank_stage2_*): EXACT Q4-g64 score of only the candidate rows with the per-row arithmetic
+//     of qw4_head_q4_argmax_stage1 (same lane chunking, fma chain and simd_sum) -> per-threadgroup winners, then the
+//     UNCHANGED qw4_head_q4_argmax_stage2 picks (out_id, out_val). Whenever the full-vocabulary Q4 argmax row is a
+//     candidate, the result is 0-bit the full-vocabulary qw4_head_q4_argmax (identical row values, identical order).
+// Host pipeline: stage 1 (grid ceil(V / B) x 256) | barrier | rerank (grid ceil(n_cand / (8 * RPS2)) x 256) |
+//   barrier | qw4_head_q4_argmax_stage2 (Qw4HeadQ4Params{V, D, D / 64, rerank blocks}, grid 1 x 1024).
+// =========================================================================================================
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_head_q2_topk_stage1<CPL, RPS>_b{8 * RPS}: qw4_head_q2_argmax_stage1 (identical per-row Q2 arithmetic) with RPS
+// rows per simdgroup -> one candidate per 8 * RPS rows. _b64 (RPS = 8) == qw4_head_q2_argmax_stage1 blk_id / blk_val.
+// Buffers: 0 x BF16 [D] | 1 q2 U8 [V, D / 4] | 2 scales F16 [V, D / 64] | 3 cand_id U32 [n_blocks]
+//          4 cand_val F32 [n_blocks] | 5 Qw4HeadQ2Params{vocab, d, d / 64, n_blocks}. Grid ceil(V / (8 RPS)) x 256.
+// ---------------------------------------------------------------------------------------------------------
+template <uint CPL, uint RPS, uint TAG = 0u>  // TAG: distinct specialization for the spec-named default alias
+kernel void qw4_head_q2_topk_stage1(
+    device const ushort*      x        [[buffer(0)]],
+    device const uchar*       q2       [[buffer(1)]],
+    device const half*        sc       [[buffer(2)]],
+    device uint*              cand_id  [[buffer(3)]],
+    device float*             cand_val [[buffer(4)]],
+    constant Qw4HeadQ2Params& p        [[buffer(5)]],
+    uint                      tg       [[threadgroup_position_in_grid]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[8];
+    threadgroup uint  ti[8];
+    float xf[CPL][16];
+    for (uint i = 0u; i < CPL; ++i) {
+        device const uint4* x4 = reinterpret_cast<device const uint4*>(x + (lane + 32u * i) * 16u);
+        qw4_unpack8(x4[0], xf[i]);
+        qw4_unpack8(x4[1], xf[i] + 8);
+    }
+    const ulong rb = ulong(p.d) / 4ul;   // bytes per q2 row
+    float bv = as_type<float>(0x7FC00000u);
+    uint  bi = 0xFFFFFFFFu;
+    const uint n0 = (tg * 8u + sg) * RPS;
+    for (uint j = 0u; j < RPS; ++j) {
+        const uint n = n0 + j;
+        if (n < p.vocab) { // uniform per simdgroup
+            device const uint* qr = reinterpret_cast<device const uint*>(q2 + ulong(n) * rb);
+            device const half* sr = sc + ulong(n) * p.groups;
+            float acc = 0.0f;
+            for (uint i = 0u; i < CPL; ++i) {
+                const uint c = lane + 32u * i;
+                const uint v = qr[c];
+                float f[16];
+                qw4_q2_unpack16(v, f);
+                float d = 0.0f;
+                for (uint e = 0u; e < 16u; ++e) {
+                    d = fma(f[e], xf[i][e], d);
+                }
+                acc = fma(d, float(sr[c >> 2]), acc);
+            }
+            const float s = simd_sum(acc);
+            if (qw4_q4_better(s, n, bv, bi)) {
+                bv = s;
+                bi = n;
+            }
+        }
+    }
+    if (lane == 0u) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float wv = tv[0];
+        uint  wi = ti[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (qw4_q4_better(tv[s], ti[s], wv, wi)) {
+                wv = tv[s];
+                wi = ti[s];
+            }
+        }
+        cand_id[tg] = wi;
+        cand_val[tg] = wv;
+    }
+}
+
+#define QW4_Q2TK_SIG                                                                                        \
+    device const ushort*, device const uchar*, device const half*, device uint*, device float*,            \
+    constant Qw4HeadQ2Params&, uint, uint, uint
+#define QW4_Q2TK_INST(C, R, B)                                                                              \
+    template [[host_name("qw4_head_q2_topk_stage1_c" #C "_b" #B)]]                                          \
+    kernel void qw4_head_q2_topk_stage1<C##u, R##u>(QW4_Q2TK_SIG);
+QW4_Q2TK_INST(1, 8, 64)
+QW4_Q2TK_INST(2, 8, 64)
+QW4_Q2TK_INST(4, 8, 64)
+QW4_Q2TK_INST(1, 16, 128)
+QW4_Q2TK_INST(2, 16, 128)
+QW4_Q2TK_INST(4, 16, 128)
+QW4_Q2TK_INST(1, 32, 256)
+QW4_Q2TK_INST(2, 32, 256)
+QW4_Q2TK_INST(4, 32, 256)
+// Default Variant A (top-1 per 64-row block == qw4_head_q2_argmax_stage1 winners; 1.53x vs full Q4 in fleetq #17964,
+// compute-bound on the 2-bit unpack, dominated by Variant B).
+template [[host_name("qw4_head_q2_topk_stage1_c1")]] kernel void qw4_head_q2_topk_stage1<1u, 8u, 1u>(QW4_Q2TK_SIG);
+template [[host_name("qw4_head_q2_topk_stage1_c2")]] kernel void qw4_head_q2_topk_stage1<2u, 8u, 1u>(QW4_Q2TK_SIG);
+template [[host_name("qw4_head_q2_topk_stage1_c4")]] kernel void qw4_head_q2_topk_stage1<4u, 8u, 1u>(QW4_Q2TK_SIG);
+#undef QW4_Q2TK_INST
+#undef QW4_Q2TK_SIG
+
+// ---------------------------------------------------------------------------------------------------------
+// Q1-g64 sign head (Variant B). Group = 64 columns: bit k of the group = 1 iff the IEEE sign bit of w_k is CLEAR
+// (w >= +0 -> +s, w <= -0 -> -s), LSB-first (element 8 b + i = bit i of byte b), scale s = half(mean_k |w_k|) (the
+// L2-optimal scale of a sign code; 0 for an all-zero, non-finite or half-overflowing group, whose bits are then 0).
+// Storage: q1 U8 [V, D / 8] (V * D / 8 B) + scales F16 [V, D / 64] (same layout as the Q4 / Q2 scales).
+// Every non-finite / sign test is an integer bit test (fast-math TU); the |w| sum runs in ascending element order.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4HeadQ1Params {
+    uint vocab;
+    uint d;         // % 64 == 0 (quantize / prep), 512 / 1024 / 2048 (stage 1)
+    uint groups;    // d / 64
+    uint n_blocks;  // stage-1 threadgroups (== candidates)
+};
+static_assert(sizeof(Qw4HeadQ1Params) == 16, "Qw4HeadQ1Params layout");
+
+// qw4_head_quantize_q1_g64_bf16. Buffers: 0 W BF16 [V, D] | 1 q1 U8 [V, D / 8] | 2 scales F16 [V, D / 64] | 3 params.
+// Grid ceil(V * D / 64 / 256) x 256 (one 64-group per thread -> one uint2 of sign bits).
+kernel void qw4_head_quantize_q1_g64_bf16(
+    device const ushort*      w   [[buffer(0)]],
+    device uint2*             q1  [[buffer(1)]],
+    device half*              sc  [[buffer(2)]],
+    constant Qw4HeadQ1Params& p   [[buffer(3)]],
+    uint                      gid [[thread_position_in_grid]])
+{
+    const ulong ngroups = ulong(p.vocab) * ulong(p.groups);
+    if (ulong(gid) >= ngroups) {
+        return;
+    }
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(w + ulong(gid) * 64ul);
+    uint  bits[2] = {0u, 0u};
+    uint  bad = 0u;
+    float s = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint4 v = w4[i];
+        const uint wv[4] = {v.x, v.y, v.z, v.w};
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint e = i * 8u + k * 2u;           // element of the low half; e + 1 for the high half
+            const uint b0 = wv[k] & 0xFFFFu;
+            const uint b1 = wv[k] >> 16;
+            bad |= ((b0 & 0x7FFFu) >= 0x7F80u || (b1 & 0x7FFFu) >= 0x7F80u) ? 1u : 0u;
+            s += as_type<float>((b0 & 0x7FFFu) << 16);
+            s += as_type<float>((b1 & 0x7FFFu) << 16);
+            bits[e >> 5] |= (((b0 >> 15) ^ 1u) << (e & 31u)) | (((b1 >> 15) ^ 1u) << ((e + 1u) & 31u));
+        }
+    }
+    const half  sh = half(s * (1.0f / 64.0f));
+    const float sf = float(sh);
+    const bool  ok = bad == 0u && qw4_bits_isfinite(sf) && sf > 0.0f;
+    sc[gid] = ok ? sh : half(0.0f);
+    q1[gid] = ok ? uint2(bits[0], bits[1]) : uint2(0u);
+}
+
+// qw4_dq_head_quantize_q1_g64: DynamoQ WHT-INT8 lm_head -> Q1-g64 (same rotated basis, same layout). value(n, k) =
+// float(q[n, k]) * s[n, k / group]; bit = sign bit of that product clear (q == 0 -> + unless s < 0); per 64-group
+// sh = half((float(sum |q|) * |s|) / 64) (one scale per 64-group since group_size in {64, 128}).
+// Grid ceil(V * D / 64 / 256) x 256. Buffers: 0 q INT8 [V, D] | 1 scales F16|BF16 [V, D / group] | 2 q1 U8 [V, D / 8]
+// | 3 sc F16 [V, D / 64] | 4 Qw4HeadQ2DqParams.
+kernel void qw4_dq_head_quantize_q1_g64(
+    device const uchar*          wq  [[buffer(0)]],
+    device const ushort*         ws  [[buffer(1)]],
+    device uint2*                q1  [[buffer(2)]],
+    device half*                 sc  [[buffer(3)]],
+    constant Qw4HeadQ2DqParams&  p   [[buffer(4)]],
+    uint                         gid [[thread_position_in_grid]])
+{
+    const ulong ngroups = ulong(p.vocab) * ulong(p.groups);
+    if (ulong(gid) >= ngroups) {
+        return;
+    }
+    const ulong n = ulong(gid) / ulong(p.groups);
+    const ulong g = ulong(gid) % ulong(p.groups);
+    const uint kg = p.d / p.group_size;
+    const ulong sidx = n * ulong(kg) + (g * 64ul) / ulong(p.group_size);
+    const float scale = dq_scale(ws[sidx], p.scale_bf16 != 0u);
+    const bool  sr_ok = qw4_bits_isfinite(scale);
+    const uint  sneg = as_type<uint>(scale) >> 31;
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(wq + n * ulong(p.d) + g * 64ul);
+    uint bits[2] = {0u, 0u};
+    uint sumq = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint4 v = w4[i];
+        const uint wv[4] = {v.x, v.y, v.z, v.w};
+        for (uint k = 0u; k < 4u; ++k) {
+            const char4 c = as_type<char4>(wv[k]);
+            for (uint b = 0u; b < 4u; ++b) {
+                const int  q = int(c[b]);
+                const uint e = i * 16u + k * 4u + b;
+                const uint neg = q == 0 ? sneg : ((q < 0 ? 1u : 0u) ^ sneg);
+                sumq += uint(q < 0 ? -q : q);
+                bits[e >> 5] |= (neg ^ 1u) << (e & 31u);
+            }
+        }
+    }
+    const float amean = (float(sumq) * fabs(scale)) * (1.0f / 64.0f);
+    const half  sh = half(amean);
+    const float sf = float(sh);
+    const bool  ok = sr_ok && sumq != 0u && qw4_bits_isfinite(sf) && sf > 0.0f;
+    sc[gid] = ok ? sh : half(0.0f);
+    q1[gid] = ok ? uint2(bits[0], bits[1]) : uint2(0u);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_head_q1_prep_x: per 64-group g of x (BF16 [D]): s_x = amax / 127 (0 when amax == 0), u_k = clamp(rint(x_k * 127 /
+// amax), -127, 127) + 128 in [1, 255], 8 bit planes A_j (64-bit, bit k = bit j of u_k), C = 8192 - sum_k u_k, and a
+// non-finite flag. For a group's sign bits b (b_k = 1 <-> +1) the integer dot is then exactly
+//   sum_k (2 b_k - 1)(u_k - 128) = 2 sum_j 2^j popcount(b & A_j) - 256 popcount(b) + C        (|.| <= 8128).
+// Output xq U32 [G, 20]: {A_0.lo, A_0.hi, ..., A_7.lo, A_7.hi, s_x bits, C, bad, 0}. Grid G x 32 (one simdgroup per
+// group; lane l owns elements l and l + 32). Buffers: 0 x BF16 [D] | 1 xq | 2 Qw4HeadQ1Params (d, groups).
+// ---------------------------------------------------------------------------------------------------------
+static inline uint qw4_q1_ballot(bool c) {
+    return uint(static_cast<simd_vote::vote_t>(simd_ballot(c)));
+}
+
+kernel void qw4_head_q1_prep_x(
+    device const ushort*      x    [[buffer(0)]],
+    device uint*              xq   [[buffer(1)]],
+    constant Qw4HeadQ1Params& p    [[buffer(2)]],
+    uint                      g    [[threadgroup_position_in_grid]],
+    uint                      lane [[thread_index_in_simdgroup]])
+{
+    if (g >= p.groups) {
+        return;
+    }
+    const ushort a = x[g * 64u + lane];
+    const ushort b = x[g * 64u + 32u + lane];
+    const uint ma = uint(a) & 0x7FFFu;
+    const uint mb = uint(b) & 0x7FFFu;
+    const uint bad = simd_or((ma >= 0x7F80u || mb >= 0x7F80u) ? 1u : 0u);
+    const uint amax_b = simd_max(max(ma, mb));
+    const float amax = as_type<float>(amax_b << 16);
+    const bool  ok = bad == 0u && amax_b != 0u;
+    const float inv = ok ? precise::divide(127.0f, amax) : 0.0f;
+    const float sx = ok ? precise::divide(amax, 127.0f) : 0.0f;
+    const float fa = as_type<float>(uint(a) << 16);
+    const float fb = as_type<float>(uint(b) << 16);
+    const uint ua = uint(int(clamp(rint(fa * inv), -127.0f, 127.0f)) + 128);
+    const uint ub = uint(int(clamp(rint(fb * inv), -127.0f, 127.0f)) + 128);
+    uint planes[16];
+    for (uint j = 0u; j < 8u; ++j) {
+        planes[2u * j + 0u] = qw4_q1_ballot(((ua >> j) & 1u) != 0u);
+        planes[2u * j + 1u] = qw4_q1_ballot(((ub >> j) & 1u) != 0u);
+    }
+    const uint usum = simd_sum(ua + ub);
+    if (lane == 0u) {
+        device uint* o = xq + g * 20u;
+        for (uint i = 0u; i < 16u; ++i) {
+            o[i] = planes[i];
+        }
+        o[16] = as_type<uint>(sx);
+        o[17] = as_type<uint>(int(8192u) - int(usum));
+        o[18] = bad;
+        o[19] = 0u;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_head_q1_{topk,top2}_stage1<CPL, RPS, TOPK>_b{8 * RPS}: Q1-g64 coarse score of every vocabulary row, the best
+// TOPK (1 | 2) rows of each block of 8 * RPS rows. Lane l owns 64-group g = l % (8 CPL) of row (l / (8 CPL)) of each pass (32 / (8 CPL) rows per pass;
+// D = 2048: one row per simdgroup pass), score = xor-tree sum over the row's lanes of float(int dot) * (s_x * s_w).
+// A non-finite x scores every row 0 -> each block emits its first row (lowest id), so an all-NaN step reproduces the
+// full Q4 argmax (0, NaN) after the rerank.
+// Buffers: 0 xq U32 [G, 20] (qw4_head_q1_prep_x) | 1 q1 U8 [V, D / 8] | 2 scales F16 [V, D / 64]
+//          3 cand_id U32 [TOPK n_blocks] | 4 cand_val F32 [TOPK n_blocks] | 5 Qw4HeadQ1Params.
+// Grid n_blocks = ceil(V / (8 RPS)) x 256.
+// ---------------------------------------------------------------------------------------------------------
+// (v, n) into the running top-TOPK (TOPK = 1 | 2) list (qw4_q4_better order; slot 0 best).
+template <uint TOPK>
+static inline void qw4_q1_insert(thread float* bv, thread uint* bi, float v, uint n) {
+    if (qw4_q4_better(v, n, bv[0], bi[0])) {
+        if (TOPK == 2u) {
+            bv[TOPK - 1u] = bv[0];
+            bi[TOPK - 1u] = bi[0];
+        }
+        bv[0] = v;
+        bi[0] = n;
+    } else if (TOPK == 2u && qw4_q4_better(v, n, bv[TOPK - 1u], bi[TOPK - 1u])) {
+        bv[TOPK - 1u] = v;
+        bi[TOPK - 1u] = n;
+    }
+}
+
+template <uint CPL, uint RPS, uint TOPK, uint TAG = 0u>  // TAG: distinct specialization for the default alias
+kernel void qw4_head_q1_topk_stage1(
+    device const uint*        xq       [[buffer(0)]],
+    device const uchar*       q1       [[buffer(1)]],
+    device const half*        sc       [[buffer(2)]],
+    device uint*              cand_id  [[buffer(3)]],
+    device float*             cand_val [[buffer(4)]],
+    constant Qw4HeadQ1Params& p        [[buffer(5)]],
+    uint                      tg       [[threadgroup_position_in_grid]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]])
+{
+    constexpr uint GPR = 8u * CPL;      // 64-groups per row (D / 64)
+    constexpr uint RPP = 32u / GPR;     // rows per simdgroup pass
+    static_assert(RPS % RPP == 0u, "rows per simdgroup must be a multiple of rows per pass");
+    static_assert(TOPK == 1u || TOPK == 2u, "top-1 or top-2 per block");
+    constexpr uint NPASS = RPS / RPP;
+    threadgroup float tv[8 * TOPK];
+    threadgroup uint  ti[8 * TOPK];
+    const uint g = lane % GPR;
+    const uint rr = lane / GPR;
+    device const uint* xg = xq + g * 20u;
+    uint A[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        A[i] = xg[i];
+    }
+    const float sx = as_type<float>(xg[16]);
+    const int   C = as_type<int>(xg[17]);
+    const bool  xbad = simd_or(xg[18]) != 0u;
+    const ulong rb = ulong(GPR) * 8ul;  // bytes per q1 row
+    float bv[TOPK];
+    uint  bi[TOPK];
+    for (uint k = 0u; k < TOPK; ++k) {
+        bv[k] = as_type<float>(0x7FC00000u);
+        bi[k] = 0xFFFFFFFFu;
+    }
+    const uint n0 = (tg * 8u + sg) * RPS;
+    for (uint ps = 0u; ps < NPASS; ++ps) {
+        const uint n = n0 + ps * RPP + rr;
+        const bool ok = n < p.vocab;
+        const ulong nc = ulong(ok ? n : 0u);  // clamped rows are computed (all lanes shuffle), never picked
+        const uint2 b = *reinterpret_cast<device const uint2*>(q1 + nc * rb + ulong(g) * 8ul);
+        const float sw = float(sc[nc * GPR + g]);
+        int t = 0;
+        for (uint j = 0u; j < 8u; ++j) {
+            t += int(popcount(b.x & A[2u * j]) + popcount(b.y & A[2u * j + 1u])) << j;
+        }
+        const int dot = 2 * t - 256 * int(popcount(b.x) + popcount(b.y)) + C;
+        float v = float(dot) * (sx * sw);
+        for (uint o = 1u; o < GPR; o <<= 1) {
+            v += simd_shuffle_xor(v, ushort(o));
+        }
+        v = xbad ? 0.0f : v;
+        if (ok) {
+            qw4_q1_insert<TOPK>(bv, bi, v, n);
+        }
+    }
+    for (uint o = GPR; o < 32u; o <<= 1) {  // merge the row groups' (disjoint-row) lists
+        float ov[TOPK];
+        uint  oi[TOPK];
+        for (uint k = 0u; k < TOPK; ++k) {
+            ov[k] = simd_shuffle_xor(bv[k], ushort(o));
+            oi[k] = simd_shuffle_xor(bi[k], ushort(o));
+        }
+        for (uint k = 0u; k < TOPK; ++k) {
+            qw4_q1_insert<TOPK>(bv, bi, ov[k], oi[k]);
+        }
+    }
+    if (lane == 0u) {
+        for (uint k = 0u; k < TOPK; ++k) {
+            tv[sg * TOPK + k] = bv[k];
+            ti[sg * TOPK + k] = bi[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float wv[TOPK];
+        uint  wi[TOPK];
+        for (uint k = 0u; k < TOPK; ++k) {
+            wv[k] = tv[k];
+            wi[k] = ti[k];
+        }
+        for (uint s = 1u; s < 8u; ++s) {
+            for (uint k = 0u; k < TOPK; ++k) {
+                qw4_q1_insert<TOPK>(wv, wi, tv[s * TOPK + k], ti[s * TOPK + k]);
+            }
+        }
+        for (uint k = 0u; k < TOPK; ++k) {
+            cand_id[tg * TOPK + k] = wi[k];
+            cand_val[tg * TOPK + k] = wv[k];
+        }
+    }
+}
+
+#define QW4_Q1TK_SIG                                                                                        \
+    device const uint*, device const uchar*, device const half*, device uint*, device float*,              \
+    constant Qw4HeadQ1Params&, uint, uint, uint
+#define QW4_Q1TK_INST(NAME, C, R, K, B)                                                                     \
+    template [[host_name("qw4_head_q1_" #NAME "_stage1_c" #C "_b" #B)]]                                     \
+    kernel void qw4_head_q1_topk_stage1<C##u, R##u, K##u>(QW4_Q1TK_SIG);
+// Top-1 per block (n_cand = ceil(V / B)).
+QW4_Q1TK_INST(topk, 1, 8, 1, 64)
+QW4_Q1TK_INST(topk, 2, 8, 1, 64)
+QW4_Q1TK_INST(topk, 4, 8, 1, 64)
+QW4_Q1TK_INST(topk, 1, 16, 1, 128)
+QW4_Q1TK_INST(topk, 2, 16, 1, 128)
+QW4_Q1TK_INST(topk, 4, 16, 1, 128)
+QW4_Q1TK_INST(topk, 1, 32, 1, 256)
+QW4_Q1TK_INST(topk, 2, 32, 1, 256)
+QW4_Q1TK_INST(topk, 4, 32, 1, 256)
+// Top-2 per block (n_cand = 2 * ceil(V / B); cand_id[2 tg + {0, 1}] = {best, second}, 0xFFFFFFFF if the block has a
+// single row): keeps a same-block runner-up whose coarse score beats the true Q4 winner.
+QW4_Q1TK_INST(top2, 1, 8, 2, 64)
+QW4_Q1TK_INST(top2, 2, 8, 2, 64)
+QW4_Q1TK_INST(top2, 4, 8, 2, 64)
+QW4_Q1TK_INST(top2, 1, 16, 2, 128)
+QW4_Q1TK_INST(top2, 2, 16, 2, 128)
+QW4_Q1TK_INST(top2, 4, 16, 2, 128)
+QW4_Q1TK_INST(top2, 1, 32, 2, 256)
+QW4_Q1TK_INST(top2, 2, 32, 2, 256)
+QW4_Q1TK_INST(top2, 4, 32, 2, 256)
+// Default Variant B (paired ABBA fleetq #17964, V = 248320, D = 2048: 172.6 vs 484.2 us = 2.81x; 100% planted-recall
+// incl. same-block runner-ups): top-2 per 128-row block (n_cand = 2 ceil(V / 128)) -> qw4_head_q4_rerank_stage2_c*_s1.
+template [[host_name("qw4_head_q1_topk_stage1_c1")]] kernel void qw4_head_q1_topk_stage1<1u, 16u, 2u, 1u>(QW4_Q1TK_SIG);
+template [[host_name("qw4_head_q1_topk_stage1_c2")]] kernel void qw4_head_q1_topk_stage1<2u, 16u, 2u, 1u>(QW4_Q1TK_SIG);
+template [[host_name("qw4_head_q1_topk_stage1_c4")]] kernel void qw4_head_q1_topk_stage1<4u, 16u, 2u, 1u>(QW4_Q1TK_SIG);
+#undef QW4_Q1TK_INST
+#undef QW4_Q1TK_SIG
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_head_q4_rerank_stage2<CPL, RPS>: exact Q4-g64 score of candidate rows cand_id[0 .. n_cand) read IN PLACE from the
+// full [V, D / 2] table (no gather / shortlist build), per-row code identical to qw4_head_q4_argmax_stage1 (x in
+// registers, lane chunks c = lane + 32 i, fma chain, simd_sum); ids >= vocab are skipped. RPS candidates per simdgroup
+// (RPS = 8: 64 per threadgroup | _s1: 8 per threadgroup). The per-threadgroup winners (GLOBAL ids) feed the unchanged
+// qw4_head_q4_argmax_stage2 (Qw4HeadQ4Params{vocab, d, d / 64, n_blocks}).
+// Buffers: 0 x BF16 [D] | 1 q4 U8 [V, D / 2] | 2 scales F16 [V, D / 64] | 3 cand_id U32 [n_cand]
+//          4 blk_val F32 [n_blocks] | 5 blk_id U32 [n_blocks] | 6 Qw4HeadQ4ShortlistParams{vocab, n_cand, d, n_blocks}.
+// Grid n_blocks = ceil(n_cand / (8 RPS)) x 256.
+// ---------------------------------------------------------------------------------------------------------
+template <uint CPL, uint RPS>
+kernel void qw4_head_q4_rerank_stage2(
+    device const ushort*               x       [[buffer(0)]],
+    device const uchar*                q4      [[buffer(1)]],
+    device const half*                 sc      [[buffer(2)]],
+    device const uint*                 ids     [[buffer(3)]],
+    device float*                      blk_val [[buffer(4)]],
+    device uint*                       blk_id  [[buffer(5)]],
+    constant Qw4HeadQ4ShortlistParams& p       [[buffer(6)]],
+    uint                               tg      [[threadgroup_position_in_grid]],
+    uint                               sg      [[simdgroup_index_in_threadgroup]],
+    uint                               lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[8];
+    threadgroup uint  ti[8];
+    float xf[CPL][16];
+    for (uint i = 0u; i < CPL; ++i) {
+        device const uint4* x4 = reinterpret_cast<device const uint4*>(x + (lane + 32u * i) * 16u);
+        qw4_unpack8(x4[0], xf[i]);
+        qw4_unpack8(x4[1], xf[i] + 8);
+    }
+    const ulong rb = ulong(p.d) / 2ul;   // bytes per q4 row
+    const uint groups = p.d >> 6;
+    float bv = as_type<float>(0x7FC00000u);
+    uint  bi = 0xFFFFFFFFu;
+    const uint n0 = (tg * 8u + sg) * RPS;
+    for (uint j = 0u; j < RPS; ++j) {
+        const uint idx = n0 + j;
+        if (idx < p.shortlist) { // uniform per simdgroup
+            const uint gid = ids[idx];
+            if (gid < p.vocab) {
+                device const uint2* qr = reinterpret_cast<device const uint2*>(q4 + ulong(gid) * rb);
+                device const half*  sr = sc + ulong(gid) * groups;
+                float acc = 0.0f;
+                for (uint i = 0u; i < CPL; ++i) {
+                    const uint c = lane + 32u * i;
+                    const uint2 v = qr[c];
+                    float f[16];
+                    qw4_q4_unpack8(v.x, f);
+                    qw4_q4_unpack8(v.y, f + 8);
+                    float d = 0.0f;
+                    for (uint e = 0u; e < 16u; ++e) {
+                        d = fma(f[e], xf[i][e], d);
+                    }
+                    acc = fma(d, float(sr[c >> 2]), acc);
+                }
+                const float s = simd_sum(acc);
+                if (qw4_q4_better(s, gid, bv, bi)) {
+                    bv = s;
+                    bi = gid;
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float wv = tv[0];
+        uint  wi = ti[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (qw4_q4_better(tv[s], ti[s], wv, wi)) {
+                wv = tv[s];
+                wi = ti[s];
+            }
+        }
+        blk_val[tg] = wv;
+        blk_id[tg] = wi;
+    }
+}
+
+#define QW4_Q4RR_SIG                                                                                        \
+    device const ushort*, device const uchar*, device const half*, device const uint*, device float*,      \
+    device uint*, constant Qw4HeadQ4ShortlistParams&, uint, uint, uint
+template [[host_name("qw4_head_q4_rerank_stage2_c1")]] kernel void qw4_head_q4_rerank_stage2<1u, 8u>(QW4_Q4RR_SIG);
+template [[host_name("qw4_head_q4_rerank_stage2_c2")]] kernel void qw4_head_q4_rerank_stage2<2u, 8u>(QW4_Q4RR_SIG);
+template [[host_name("qw4_head_q4_rerank_stage2_c4")]] kernel void qw4_head_q4_rerank_stage2<4u, 8u>(QW4_Q4RR_SIG);
+template [[host_name("qw4_head_q4_rerank_stage2_c1_s1")]] kernel void qw4_head_q4_rerank_stage2<1u, 1u>(QW4_Q4RR_SIG);
+template [[host_name("qw4_head_q4_rerank_stage2_c2_s1")]] kernel void qw4_head_q4_rerank_stage2<2u, 1u>(QW4_Q4RR_SIG);
+template [[host_name("qw4_head_q4_rerank_stage2_c4_s1")]] kernel void qw4_head_q4_rerank_stage2<4u, 1u>(QW4_Q4RR_SIG);
+#undef QW4_Q4RR_SIG
