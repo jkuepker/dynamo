@@ -39,6 +39,14 @@
 //   * Q2-g64 draft head: qw4_head_quantize_q2_{bf16,dq_i8} bit-exact vs a CPU quantizer, qw4_head_q2_argmax_stage1_c*
 //     (+ the existing qw4_head_q4_argmax_stage2) vs a CPU FP64 oracle over the dequantized codes.
 //
+// P6M (tests `p6m_qsa_bq4g8`, `p6m_gdn_prep`; kernels resolved straight from qwen4.metallib, each ends with ABBA):
+//   * qw4_attn_prefill_nax_sparse_bq4g8 vs FP64 oracle {4e-3, 4e-3} and no worse than bq2g8 (run alongside as the
+//     control; bq2g8 itself measures rel_l2 ~2.6e-3, so 2e-3 sits below the BF16 floor), G = 8/4/2/1,
+//     aligned / unaligned pos0, ragged R, custom unions (empty / overlapping / disjoint / newest groups), padded
+//     strides, 0-bit 64-grid and 4-grid chunk parity; ABBA vs bq2g8 and bq32 at pos0 = 2048 / 4096 / 8192 / 16384;
+//   * qw4_gdn_prefill_nax_prep_p6m (norm -> prep_p6m -> scan) vs FP64 recurrent oracle (out {2e-2, 8e-3}, state
+//     {2e-3, 5e-4}) and vs the full split prep, aliasing, 0-bit resume; ABBA prep alone and full chain, Hv = 32.
+//
 // Usage: test_qwen4_nax [path/qwen4.metallib] [--bench] [test-name]
 //   Exit code: 0 = pass, 1 = failure (or no checks ran), 77 = no Metal 4 device.
 
@@ -3824,6 +3832,513 @@ void test_p6l_qsa_bq2g8() {
     }
 }
 
+// =========================================================================================================
+// P6M: qw4_attn_prefill_nax_sparse_bq4g8 (BQ = 4 x G <= 8, 256 threads) and qw4_gdn_prefill_nax_prep_p6m.
+// Both kernels are resolved directly from qwen4.metallib and dispatched here (the production dispatcher in
+// qwen4_nax_kernels.mm is not wired to them yet).
+// =========================================================================================================
+enum class P6mSparse { Bq4g8, Bq2g8, Bq32 };
+
+const char* p6m_sparse_name(P6mSparse k) {
+    switch (k) {
+    case P6mSparse::Bq4g8: return "bq4g8";
+    case P6mSparse::Bq2g8: return "bq2g8";
+    case P6mSparse::Bq32: return "bq32";
+    }
+    return "?";
+}
+
+struct P6mPipes {
+    bool resolved = false, ok = false;
+    MetalPipeline bq4g8, prep_p6m;
+};
+
+P6mPipes& p6m_pipes() {
+    static P6mPipes P;
+    if (!P.resolved) {
+        P.resolved = true;
+        P.ok = p6i_pipeline("qw4_attn_prefill_nax_sparse_bq4g8", &P.bq4g8) &&
+               p6i_pipeline("qw4_gdn_prefill_nax_prep_p6m", &P.prep_p6m);
+    }
+    return P;
+}
+
+// Mirrors Qwen4NaxKernels::attention's parameter defaults; dense-regime rows (t <= 4 * budget + 2) go to
+// qw4_attn_prefill_nax_dense, the sparse rows to ONE explicitly chosen sparse kernel over the whole span.
+Status p6m_attn_encode(MetalCommandStream& s, const AttnArgs& a, P6mSparse which) {
+    const uint32_t D = a.head_dim;
+    auto od = [](uint32_t v, uint32_t d) { return v != 0u ? v : d; };
+    Qw4NaxAttnParams p{};
+    p.rows = a.rows;
+    p.pos0 = a.pos0;
+    p.heads = a.heads;
+    p.hk = a.hk;
+    p.page_tokens = a.page_tokens;
+    p.q_head_stride = od(a.q_head_stride, D);
+    p.g_head_stride = od(a.g_head_stride, D);
+    p.o_head_stride = od(a.o_head_stride, D);
+    p.q_row_stride = od(a.q_row_stride, a.heads * p.q_head_stride);
+    p.g_row_stride = od(a.g_row_stride, a.heads * p.g_head_stride);
+    p.o_row_stride = od(a.o_row_stride, a.heads * p.o_head_stride);
+    p.sel_stride = a.sel_stride;
+    p.scale = a.scale > 0.0f ? a.scale : 1.0f / std::sqrt(float(D));
+    const uint64_t t_max_dense = uint64_t(kQsaBudgetGroups) * QW4_QSA_RATIO + 2u;
+    const uint32_t n_dense = uint64_t(a.pos0) > t_max_dense
+                                 ? 0u
+                                 : uint32_t(std::min<uint64_t>(a.rows, t_max_dense - a.pos0 + 1u));
+    const std::array<BufferView, 8> bufs = {a.q, a.gate, a.k_pool, a.v_pool, a.page_table, a.sel, a.sel_count, a.out};
+    if (n_dense > 0) {
+        p.row_lo = 0;
+        p.row_hi = n_dense;
+        p6i_dispatch(s, N().pipeline(NaxKernel::AttnDense), (n_dense + 31u) / 32u, a.heads, 256u, bufs, p);
+    }
+    if (n_dense < a.rows) {
+        p.row_lo = n_dense;
+        p.row_hi = a.rows;
+        const uint32_t t_lo = a.pos0 + n_dense, t_hi = a.pos0 + a.rows - 1u;
+        switch (which) {
+        case P6mSparse::Bq4g8:
+            if (!p6m_pipes().ok) return Status::Err(ErrorCode::MetalError, "bq4g8 pipeline unavailable");
+            p6i_dispatch(s, p6m_pipes().bq4g8, (t_hi >> 2) - (t_lo >> 2) + 1u, a.hk, 256u, bufs, p);
+            break;
+        case P6mSparse::Bq2g8:
+            p6i_dispatch(s, N().pipeline(NaxKernel::AttnSparseBq2G8), (t_hi >> 1) - (t_lo >> 1) + 1u, a.hk, 128u, bufs, p);
+            break;
+        case P6mSparse::Bq32:
+            p6i_dispatch(s, N().pipeline(NaxKernel::AttnSparseBq32), t_hi / 32u - t_lo / 32u + 1u, a.heads, 256u, bufs, p);
+            break;
+        }
+    }
+    return Status::Ok();
+}
+
+// Host-built QSA selections exercising the union / mask edge cases: empty Phase A rows, 1..3 groups shared with
+// neighbours, exactly one BK = 16 batch (4 groups) from disjoint ranges, ragged 5..13 group counts, the newest
+// complete groups (last key == t for t % 4 == 3), and a few hundred random groups. Sorted, distinct, g < cg(t);
+// a row never ends up with an empty visible set (t % 4 == 3 has an empty tail, so it gets >= 1 group).
+void p6m_custom_selection(uint32_t pos0, uint32_t R, uint32_t seed, Buf& sel, Buf& cnt,
+                          std::vector<std::vector<uint32_t>>& visible) {
+    sel = make_buf(size_t(R) * kQsaBudgetGroups * 4);
+    cnt = make_buf(size_t(R) * 4);
+    visible.assign(R, {});
+    std::mt19937 rng(seed);
+    for (uint32_t r = 0; r < R; ++r) {
+        const uint32_t t = pos0 + r, cg = (t + 1) / 4;
+        std::vector<uint32_t> gs;
+        auto pick = [&](uint32_t n, uint32_t lo, uint32_t hi) {
+            std::uniform_int_distribution<uint32_t> d(lo, hi - 1u);
+            while (gs.size() < n) {
+                const uint32_t g = d(rng);
+                if (std::find(gs.begin(), gs.end(), g) == gs.end()) gs.push_back(g);
+            }
+        };
+        switch (r % 6u) {
+        case 0: break;                                                            // empty Phase A
+        case 1: pick(1u + r % 3u, 0u, 16u); break;                                // overlapping small sets
+        case 2: { const uint32_t b = (r * 97u) % (cg - 64u); pick(4u, b, b + 8u); } break; // one full BK batch
+        case 3: pick(5u + (r * 7u) % 9u, 0u, cg); break;                          // ragged last batch
+        case 4: for (uint32_t g = cg - 7u; g < cg; ++g) gs.push_back(g); break;   // newest complete groups
+        default: pick(std::min<uint32_t>(kQsaBudgetGroups, 300u), 0u, cg); break; // large random set
+        }
+        if (gs.empty() && (t % 4u) == 3u) gs.push_back(cg - 1u);
+        std::sort(gs.begin(), gs.end());
+        int* sr = sel.as<int>() + size_t(r) * kQsaBudgetGroups;
+        for (size_t i = 0; i < gs.size(); ++i) sr[i] = int(gs[i]);
+        cnt.as<uint32_t>()[r] = uint32_t(gs.size());
+        for (uint32_t g : gs)
+            for (uint32_t o = 0; o < 4u; ++o) visible[r].push_back(4u * g + o);
+        for (uint32_t p = 4u * cg; p <= t; ++p) visible[r].push_back(p);
+    }
+}
+
+void test_p6m_qsa_bq4g8() {
+    std::printf("\n== P6M: qw4_attn_prefill_nax_sparse_bq4g8 (BQ=4 x G<=8, BK=16, 256T, 29.41 KiB TG): FP64 oracle, "
+                "ragged / unaligned tiles, G = 8/4/2/1, strided q/gate/out, custom unions, 64-grid parity, micro-ABBA ==\n");
+    if (!p6m_pipes().ok) return;
+    {
+        const MetalPipeline& pl = p6m_pipes().bq4g8;
+        report(pl.max_threads_per_threadgroup >= 256u,
+               "bq4g8 pipeline max_threads_per_threadgroup = %u >= 256 (8 simdgroups launchable)",
+               pl.max_threads_per_threadgroup);
+    }
+    // max_abs 4e-3 as briefed. rel_l2 4e-3: the production bq2g8 kernel measures rel_l2 2.4e-3 .. 3.0e-3 against
+    // the same oracle on these real top-512 selections (BF16 P and the rA(o) / rA(o * rA(sigmoid)) output
+    // roundings dominate); 2e-3 is below that floor. The bq2g8 comparison check below gates "no worse than prod".
+    const Tol tol_oracle{4e-3, 4e-3};
+    const Tol tol_pair{1.5e-2, 6e-3};
+    const uint32_t Dh = 256;
+
+    // Runs bq4g8 and the bq2g8 control on the same inputs, checks sentinels and both against the oracle.
+    struct Strides {
+        uint32_t q_pad = 0, o_row_pad = 0, o_head_gap = 0; // extra elements per q/gate row, per out row / head
+    };
+    auto run_case = [&](KvFixture& f, uint32_t pos0, uint32_t R, const std::vector<uint16_t>& qg_rows, uint32_t qgs,
+                        Buf& sel, Buf& cnt, const std::vector<std::vector<uint32_t>>& visible, bool oracle,
+                        Strides st, const char* tag) {
+        const uint32_t ohs = Dh + st.o_head_gap, ors = f.H * ohs + st.o_row_pad;
+        const uint32_t qrs = qgs + st.q_pad;
+        std::vector<uint16_t> qg(size_t(R) * qrs, f2bf(0.0f));
+        for (uint32_t r = 0; r < R; ++r) std::memcpy(&qg[size_t(r) * qrs], &qg_rows[size_t(r) * qgs], size_t(qgs) * 2);
+        Buf bqg = make_buf_from(qg);
+        Buf o4 = make_buf(size_t(R) * ors * 2), o2 = make_buf(size_t(R) * ors * 2);
+        fill_sentinel(o4);
+        fill_sentinel(o2);
+        auto mk = [&](const Buf& o) {
+            AttnArgs a = attn_args(f, bqg, o, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.q_row_stride = qrs; a.g_row_stride = qrs; a.o_row_stride = ors; a.o_head_stride = ohs;
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return a;
+        };
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            TRY_ST(p6m_attn_encode(s, mk(o4), P6mSparse::Bq4g8));
+            return p6m_attn_encode(s, mk(o2), P6mSparse::Bq2g8);
+        }));
+        // Gather the logical [R, H, Dh] outputs; everything in the stride gaps must still be the sentinel.
+        const size_t n = size_t(R) * f.H * Dh;
+        std::vector<uint16_t> g4(n), g2(n);
+        size_t gap_written = 0;
+        for (uint32_t r = 0; r < R; ++r)
+            for (uint32_t h = 0; h < f.H; ++h) {
+                const size_t src = size_t(r) * ors + size_t(h) * ohs;
+                std::memcpy(&g4[(size_t(r) * f.H + h) * Dh], o4.as<uint16_t>() + src, size_t(Dh) * 2);
+                std::memcpy(&g2[(size_t(r) * f.H + h) * Dh], o2.as<uint16_t>() + src, size_t(Dh) * 2);
+                for (uint32_t e = Dh; e < ohs; ++e) gap_written += o4.as<uint16_t>()[src + e] != 0xFFFFu;
+            }
+        const size_t sent = count_sentinel_u16(g4.data(), n);
+        report(sent == 0 && gap_written == 0, "%s: 0 surviving sentinels (%zu), 0 writes into stride gaps (%zu)", tag,
+               sent, gap_written);
+        char nm[200];
+        std::snprintf(nm, sizeof nm, "%s: bq4g8 vs bq2g8", tag);
+        check_tol(nm, bf16_to_d(g4.data(), n), bf16_to_d(g2.data(), n), tol_pair);
+        parity_info(tag, g4.data(), g2.data(), n, "bq4g8", "bq2g8");
+        if (oracle) {
+            std::vector<double> ref;
+            for (uint32_t r = 0; r < R; ++r)
+                for (uint32_t h = 0; h < f.H; ++h) attn_oracle(f, qg_rows.data() + size_t(r) * qgs, 2 * Dh, visible[r], h, ref);
+            std::snprintf(nm, sizeof nm, "%s: bq4g8 vs FP64 oracle", tag);
+            const TolResult c4 = measure_tol(bf16_to_d(g4.data(), n), ref, tol_oracle);
+            check_tol(nm, bf16_to_d(g4.data(), n), ref, tol_oracle);
+            const TolResult c2 = measure_tol(bf16_to_d(g2.data(), n), ref, tol_oracle);
+            report(c4.max_err <= c2.max_err + 2.5e-4 && c4.rel <= 1.1 * c2.rel + 1e-4,
+                   "%s: bq4g8 no less accurate than production bq2g8 (max_abs %.3e vs %.3e, rel_l2 %.3e vs %.3e)", tag,
+                   c4.max_err, c2.max_err, c4.rel, c2.rel);
+        }
+    };
+
+    // 1. Real QSA selections (M2 indexer top-512), H = 16 / Hk = 2 (G = 8): aligned and unaligned pos0, ragged R
+    //    (nq = 1..4 on the first / last tiles, t_a > tblk and t_b < tblk + 4 edges, Phase B t % 4 = 0..3).
+    for (uint32_t pos0 : {2048u, 2051u, 4096u, 4097u, 4098u, 4099u, 8192u, 16384u}) {
+        const uint32_t Rmax = 64;
+        KvFixture f = make_kv(pos0 + Rmax, 1);
+        kv_host_write(f, pos0 + Rmax, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t qgs = f.H * 2 * Dh;
+        const auto qg = make_qg(f, Rmax);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, Rmax, sel, cnt, visible)) return;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 7u, 17u, 32u, 64u}) {
+            char tag[96];
+            std::snprintf(tag, sizeof tag, "G=8 pos0=%u R=%u", pos0, R);
+            run_case(f, pos0, R, qg, qgs, sel, cnt, visible, R <= 32u, Strides{}, tag);
+        }
+    }
+
+    // 2. GQA ratios G = 4 / 2 / 1 (H = 8 / 4 / 2, Hk = 2) at unaligned pos0 with ragged R.
+    for (uint32_t H : {8u, 4u, 2u}) {
+        for (uint32_t pos0 : {2051u, 4097u}) {
+            const uint32_t Rmax = 32;
+            KvFixture f = make_kv(pos0 + Rmax, 1);
+            kv_host_write(f, pos0 + Rmax, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+            f.H = H;
+            const uint32_t qgs = f.H * 2 * Dh;
+            const auto qg = make_qg(f, Rmax);
+            Buf sel, cnt;
+            std::vector<std::vector<uint32_t>> visible;
+            if (!make_selection(pos0, Rmax, sel, cnt, visible)) return;
+            for (uint32_t R : {1u, 3u, 7u, 32u}) {
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "G=%u pos0=%u R=%u", H / 2u, pos0, R);
+                run_case(f, pos0, R, qg, qgs, sel, cnt, visible, true, Strides{}, tag);
+            }
+        }
+    }
+
+    // 3. Custom unions (empty / overlapping / disjoint / ragged / newest groups / large) + padded strides.
+    for (uint32_t H : {16u, 8u, 2u}) {
+        for (uint32_t pos0 : {8192u, 8193u, 16386u}) {
+            const uint32_t R = 37;
+            KvFixture f = make_kv(pos0 + R, 1);
+            kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+            f.H = H;
+            const uint32_t qgs = f.H * 2 * Dh;
+            const auto qg = make_qg(f, R);
+            Buf sel, cnt;
+            std::vector<std::vector<uint32_t>> visible;
+            p6m_custom_selection(pos0, R, 0x9640u + pos0 + H, sel, cnt, visible);
+            char tag[96];
+            std::snprintf(tag, sizeof tag, "custom unions G=%u pos0=%u R=%u", H / 2u, pos0, R);
+            run_case(f, pos0, R, qg, qgs, sel, cnt, visible, true, Strides{}, tag);
+            std::snprintf(tag, sizeof tag, "custom unions G=%u pos0=%u R=%u padded q/gate/out strides", H / 2u, pos0, R);
+            run_case(f, pos0, R, qg, qgs, sel, cnt, visible, true, Strides{64u, 136u, 24u}, tag);
+        }
+    }
+
+    // 4. 64-grid / 4-grid chunked parity (0-bit): one call vs the same rows split into several calls.
+    auto chunk_parity = [&](uint32_t pos0, uint32_t R, const std::vector<uint32_t>& cuts, const char* what) {
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t HD = f.H * Dh, qgs = f.H * 2 * Dh;
+        Buf bqg = make_buf_from(make_qg(f, R)), o_cold = make_buf(size_t(R) * HD * 2), o_chunk = make_buf(size_t(R) * HD * 2);
+        fill_sentinel(o_cold);
+        fill_sentinel(o_chunk);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            AttnArgs a = attn_args(f, bqg, o_cold, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return p6m_attn_encode(s, a, P6mSparse::Bq4g8);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            uint32_t r0 = 0;
+            for (size_t i = 0; i <= cuts.size(); ++i) {
+                const uint32_t r1 = i < cuts.size() ? cuts[i] : R;
+                AttnArgs a = attn_args(f, bqg, o_chunk, pos0 + r0, r1 - r0, f.kpool.view(), f.vpool.view(), f.pt.view());
+                a.q = bqg.from(uint64_t(r0) * qgs * 2u);
+                a.gate = bqg.from(uint64_t(r0) * qgs * 2u + uint64_t(Dh) * 2u);
+                a.out = o_chunk.from(uint64_t(r0) * HD * 2u);
+                a.sparse = true; a.sel = sel.from(uint64_t(r0) * kQsaBudgetGroups * 4u);
+                a.sel_count = cnt.from(uint64_t(r0) * 4u);
+                TRY_ST(p6m_attn_encode(s, a, P6mSparse::Bq4g8));
+                r0 = r1;
+            }
+            return Status::Ok();
+        }));
+        size_t diff = 0;
+        for (size_t i = 0; i < size_t(R) * HD; ++i) diff += o_cold.as<uint16_t>()[i] != o_chunk.as<uint16_t>()[i];
+        report(diff == 0 && count_sentinel_u16(o_cold.as<uint16_t>(), size_t(R) * HD) == 0,
+               "bq4g8 %s (0-bit diff: %zu BF16 words differ)", what, diff);
+    };
+    chunk_parity(2048u, 128u, {64u}, "64-grid parity: cold [2048,2176) == [2048,2112) + [2112,2176) (dense->sparse)");
+    chunk_parity(4096u, 128u, {64u}, "64-grid parity: cold [4096,4224) == [4096,4160) + [4160,4224) (pure sparse)");
+    chunk_parity(4096u, 8u, {4u}, "4-grid parity: cold [4096,4104) == [4096,4100) + [4100,4104)");
+    chunk_parity(16384u, 192u, {64u, 128u}, "64-grid parity: cold [16384,16576) == 3 x 64-row calls");
+
+    // 5. Paired micro-ABBA (H = 16, Hk = 2), real top-512 selections: bq4g8 (A) vs bq2g8 (B) and vs bq32 (B).
+    std::printf("\n  -- paired micro-ABBA, H=16 Hk=2 D=256, cycle 0 dropped, 6 measured cycles x 3 reps, ratio B / A --\n");
+    for (uint32_t pos0 : {2048u, 4096u, 8192u, 16384u}) {
+        const uint32_t R = g_bench_full ? 512u : 256u;
+        KvFixture f = make_kv(pos0 + R, 1);
+        kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+        const uint32_t HD = f.H * Dh;
+        Buf bqg = make_buf_from(make_qg(f, R)), oa = make_buf(size_t(R) * HD * 2), ob = make_buf(size_t(R) * HD * 2);
+        Buf sel, cnt;
+        std::vector<std::vector<uint32_t>> visible;
+        if (!make_selection(pos0, R, sel, cnt, visible)) return;
+        auto mk = [&](const Buf& o) {
+            AttnArgs a = attn_args(f, bqg, o, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+            a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+            return a;
+        };
+        for (P6mSparse b : {P6mSparse::Bq2g8, P6mSparse::Bq32}) {
+            auto run_a = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(oa), P6mSparse::Bq4g8); };
+            auto run_b = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(ob), b); };
+            const AbbaResult r = abba(run_a, run_b, 6, 3);
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "QSA sparse pos0=%u R=%u bq4g8 vs %s", pos0, R, p6m_sparse_name(b));
+            print_abba(nm, "bq4g8", p6m_sparse_name(b), r);
+            report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "ABBA %s ran", nm);
+        }
+    }
+}
+
+// norm -> prep_p6m -> scan with exactly Qwen4NaxKernels::gdn_chunk's geometry, workspace and parameters.
+Status nax_gdn_p6m_encode(MetalCommandStream& s, const BufferView& qkv, const BufferView& beta, const BufferView& g,
+                          const BufferView& ws, const BufferView& sin, const BufferView& sout, const BufferView& out,
+                          uint32_t T, uint32_t hv, uint32_t hk) {
+    if (!p6m_pipes().ok) return Status::Err(ErrorCode::MetalError, "prep_p6m pipeline unavailable");
+    const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u, width = 2u * hk * kDk + hv * kDk;
+    if (ws.size < nax_gdn_workspace_bytes(T, hv, hk)) return Status::Err(ErrorCode::InvalidArgument, "p6m gdn: workspace");
+    const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
+    p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                 std::array<BufferView, 2>{qkv, ws}, p);
+    bar(s);
+    p6i_dispatch(s, p6m_pipes().prep_p6m, nch, hv, QW4_NAX_GDN_PREP_THREADS, std::array<BufferView, 3>{beta, g, ws}, p);
+    bar(s);
+    p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                 std::array<BufferView, 4>{ws, sin, sout, out}, p);
+    return Status::Ok();
+}
+
+void test_p6m_gdn_prep() {
+    std::printf("\n== P6M: qw4_gdn_prefill_nax_prep_p6m (hi-only KK / QK / U / W, split Q' / K' / A / W planes, FP32 T): "
+                "FP64 oracle, parity vs full split prep, aliasing, chunk-grid resume, micro-ABBA ==\n");
+    if (!p6m_pipes().ok) return;
+    const Tol tol_out{2e-2, 8e-3}, tol_state{2e-3, 5e-4}, tol_state_m2{5e-4, 1e-4};
+
+    struct Case {
+        uint32_t T, hv, hk;
+    };
+    std::vector<Case> cases;
+    for (uint32_t T : {1u, 19u, 63u, 64u, 65u, 100u, 128u, 256u, 512u, 1024u, 2048u}) cases.push_back({T, 4u, 2u});
+    cases.push_back({128u, 32u, 16u});
+    cases.push_back({256u, 32u, 16u});
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, Hv = c.hv, Hk = c.hk, Wd = 2 * Hk * kDk + Hv * kDk;
+        const size_t SN = size_t(Hv) * kDk * kDk, ON = size_t(T) * Hv * kDk;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, T >= 64);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), so = make_buf(SN * 4), bo = make_buf(ON * 2);
+        Buf ws2 = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), so2 = make_buf(SN * 4), bo2 = make_buf(ON * 2);
+        fill_sentinel(ws);
+        fill_sentinel(so);
+        fill_sentinel(bo);
+        fill_sentinel(so2);
+        fill_sentinel(bo2);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            TRY_ST(nax_gdn_p6m_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), so.view(), bo.view(), T, Hv, Hk));
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws2.view(), bs.view(), so2.view(), bo2.view(), T, Hv, Hk);
+        }));
+        std::vector<double> S(S0.begin(), S0.end()), out;
+        out.reserve(ON);
+        gdn_oracle(in.qkv.data(), Wd, in.beta.data(), in.g.data(), T, Hv, Hk, S, &out);
+        char nm[200];
+        report(count_sentinel_u16(bo.as<uint16_t>(), ON) == 0 && count_sentinel_u32(so.as<uint32_t>(), SN) == 0,
+               "T=%u Hv=%u Hk=%u: 0 surviving sentinels (out, state)", T, Hv, Hk);
+        const std::vector<double> got_o = bf16_to_d(bo.as<uint16_t>(), ON), got_s = f32_to_d(so.as<float>(), SN);
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6m out vs FP64 recurrent oracle", T, Hv);
+        check_tol(nm, got_o, out, tol_out);
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6m FP32 state vs FP64 recurrent oracle", T, Hv);
+        check_tol(nm, got_s, S, tol_state);
+        const TolResult m2 = measure_tol(got_s, S, tol_state_m2);
+        const TolResult ro = measure_tol(bf16_to_d(bo2.as<uint16_t>(), ON), out, tol_out);
+        const TolResult rs = measure_tol(f32_to_d(so2.as<float>(), SN), S, tol_state_m2);
+        info("T=%u Hv=%u state vs oracle: p6m max_abs=%.3e rel_l2=%.3e (%s the split-prep G0 {5e-4, 1e-4}) | full split "
+             "prep: out max_abs=%.3e rel_l2=%.3e, state max_abs=%.3e rel_l2=%.3e",
+             T, Hv, m2.max_err, m2.rel, m2.ok ? "within" : "OUTSIDE", ro.max_err, ro.rel, rs.max_err, rs.rel);
+        parity_info("GDN out", bo.as<uint16_t>(), bo2.as<uint16_t>(), ON, "prep_p6m", "prep");
+        {
+            double md = 0;
+            size_t nd = 0;
+            for (size_t i = 0; i < SN; ++i) {
+                const double d = std::fabs(double(so.as<float>()[i]) - double(so2.as<float>()[i]));
+                md = std::max(md, d);
+                nd += so.as<uint32_t>()[i] != so2.as<uint32_t>()[i];
+            }
+            info("GDN FP32 state prep_p6m vs prep: %zu/%zu words differ, max |diff| %.3e", nd, SN, md);
+        }
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6m out vs full split prep (as reference)", T, Hv);
+        check_tol(nm, got_o, bf16_to_d(bo2.as<uint16_t>(), ON), tol_out);
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6m FP32 state vs full split prep (as reference)", T, Hv);
+        check_tol(nm, got_s, f32_to_d(so2.as<float>(), SN), tol_state);
+    }
+
+    const uint32_t Hv = 4, Hk = 2, Wd = 2 * Hk * kDk + Hv * kDk;
+    const size_t SN = size_t(Hv) * kDk * kDk;
+    // State aliasing (state_out == state_in) == separate buffers, bitwise.
+    {
+        const uint32_t T = 100;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g);
+        Buf sa = make_buf_from(S0), sb = make_buf_from(S0), so = make_buf(SN * 4);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk));
+        Buf o1 = make_buf(size_t(T) * Hv * kDk * 2), o2 = make_buf(size_t(T) * Hv * kDk * 2);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_p6m_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), sa.view(), so.view(), o1.view(), T, Hv, Hk);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_p6m_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), sb.view(), sb.view(), o2.view(), T, Hv, Hk);
+        }));
+        report(same_bytes(so.as<float>(), sb.as<float>(), SN * 4) &&
+                   same_bytes(o1.as<uint16_t>(), o2.as<uint16_t>(), size_t(T) * Hv * kDk * 2),
+               "p6m: state_out aliasing state_in == separate buffers (bitwise)");
+    }
+
+    // 64-grid chunked resume (0-bit): cold [0,128) / [0,192) / [0,100) == [0,64) + resumed rest.
+    {
+        const uint32_t T = 192;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs0 = make_buf_from(S0);
+        const size_t ob = size_t(Hv) * kDk * 2;
+        auto run_seg = [&](uint32_t t0, uint32_t n, const BufferView& sin, Buf& sout, Buf& out) -> Status {
+            Buf ws = make_buf(nax_gdn_workspace_bytes(n, Hv, Hk));
+            return run_frame([&](MetalCommandStream& s) {
+                return nax_gdn_p6m_encode(s, bq.at(uint64_t(t0) * Wd * 2, uint64_t(n) * Wd * 2),
+                                          bb.at(uint64_t(t0) * Hv * 4, uint64_t(n) * Hv * 4),
+                                          bg.at(uint64_t(t0) * Hv * 4, uint64_t(n) * Hv * 4), ws.view(), sin, sout.view(),
+                                          out.view(), n, Hv, Hk);
+            });
+        };
+        Buf s1 = make_buf(SN * 4), o1 = make_buf(64 * ob);
+        REQUIRE_OK(run_seg(0, 64, bs0.view(), s1, o1));
+        struct Resume {
+            uint32_t total;
+        };
+        for (const Resume rc : {Resume{128u}, Resume{192u}, Resume{100u}}) {
+            Buf sc = make_buf(SN * 4), oc = make_buf(rc.total * ob);
+            REQUIRE_OK(run_seg(0, rc.total, bs0.view(), sc, oc));
+            Buf s2 = make_buf(SN * 4), o2 = make_buf((rc.total - 64u) * ob);
+            REQUIRE_OK(run_seg(64, rc.total - 64u, s1.view(), s2, o2));
+            size_t od = 0, sd = 0;
+            for (size_t i = 0; i < 64 * ob / 2; ++i) od += oc.as<uint16_t>()[i] != o1.as<uint16_t>()[i];
+            for (size_t i = 0; i < (rc.total - 64u) * ob / 2; ++i) od += oc.as<uint16_t>()[64 * ob / 2 + i] != o2.as<uint16_t>()[i];
+            for (size_t i = 0; i < SN; ++i) sd += sc.as<uint32_t>()[i] != s2.as<uint32_t>()[i];
+            report(od == 0 && sd == 0,
+                   "p6m resume_grid_bitwise: cold [0,%u) == [0,64) + resumed [64,%u) (%zu out / %zu state words differ)",
+                   rc.total, rc.total, od, sd);
+        }
+    }
+
+    // Paired micro-ABBA, full Qwen4 geometry Hv = 32, Hk = 16.
+    std::printf("\n  -- paired micro-ABBA, Hv=32 Hk=16, cycle 0 dropped, 6 measured cycles x 3 reps, ratio B / A --\n");
+    for (uint32_t T : {128u, 512u, 1024u, 2048u}) {
+        const uint32_t hv = 32, hk = 16;
+        const size_t sn = size_t(hv) * kDk * kDk;
+        GdnInputs in = make_gdn_inputs(T, hv, hk, true);
+        std::vector<float> S0(sn);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk)), s1 = make_buf(sn * 4), o1 = make_buf(size_t(T) * hv * kDk * 2);
+        const uint32_t nch = (T + 63u) / 64u;
+        const Qw4NaxGdnParams p{T, nch, hv, hk, 2u * hk * kDk + hv * kDk, nch * 64u, 0, 0};
+        // Populate the planes once (norm), then time the prep kernels alone on the same workspace.
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        }));
+        const std::array<BufferView, 3> pb = {bb.view(), bg.view(), ws.view()};
+        auto prep_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, p6m_pipes().prep_p6m, nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto prep_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto chain_a = [&](MetalCommandStream& s) {
+            return nax_gdn_p6m_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        };
+        auto chain_b = [&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        };
+        const AbbaResult rp = abba(prep_a, prep_b, 6, 3);
+        const AbbaResult rc = abba(chain_a, chain_b, 6, 3);
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "GDN prep kernel T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "prep_p6m", "prep", rp);
+        std::snprintf(nm, sizeof nm, "GDN norm+prep+scan T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "p6m", "split", rc);
+        report(std::isfinite(rp.a_us) && rp.a_us > 0 && std::isfinite(rc.a_us) && rc.a_us > 0 &&
+                   std::isfinite(rp.b_us) && std::isfinite(rc.b_us),
+               "GDN p6m ABBA T=%u ran", T);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3903,6 +4418,8 @@ int main(int argc, char** argv) {
             {"dense16", test_dense_16x64, false},
             {"p6l_qsa_bq32", test_p6l_qsa_bq32, false},
             {"p6l_qsa_bq2g8", test_p6l_qsa_bq2g8, false},
+            {"p6m_qsa_bq4g8", test_p6m_qsa_bq4g8, false},
+            {"p6m_gdn_prep", test_p6m_gdn_prep, false},
         };
         int ran = 0;
         for (const T& t : tests) {

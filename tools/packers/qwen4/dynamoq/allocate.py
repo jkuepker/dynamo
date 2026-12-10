@@ -3,7 +3,8 @@
 Single source of truth (imported by `capture_hessians.py` and `pack_dynamoq.py`) for:
 
   * `classify(name)`            tensor name -> `TensorRole` (role, layer, expert, activation-rotation group)
-  * `default_format(role)`      the spec §3.3 reference allocation + hard precision floor
+  * `default_format(role)`      the spec §3.3 reference allocation + hard precision floor (`profile="v1"`), or the
+                                `DynamoQ-Q4` preset (`profile="q4"`); `lm_head_bits` 8 | 4 in both
   * `reference_allocation(tc)`  the §3.3 byte table (sums to 20,397,042,202 B for the 35B text trunk)
   * `solve_allocation(...)`     multiple-choice knapsack over {BF16, WHT-INT8, WHT-INT4, WHT-INT2}:
                                 exact ILP via `scipy.optimize.milp` (<= 10^4 groups) else convex-hull greedy by
@@ -169,10 +170,37 @@ def classify(name: str) -> TensorRole:
     return TensorRole(name, "floor", li, mtp)
 
 
-def default_format(role: TensorRole, *, routed_bits: int = 4) -> Fmt:
-    """Reference allocation for one tensor (spec §3.3).  `ple_table` -> `DynamoQ_Row_Int4`, floor -> BF16."""
+# Packer presets.  `v1`: the spec §3.3 reference allocation (routed experts `routed_bits`, every other quantizable
+# linear WHT-INT8).  `q4` ("DynamoQ-Q4"): every quantizable linear except lm_head is WHT-INT4-g128 (routed experts,
+# shared expert, GDN qkv/z/out, attention q/o; trunk and `mtp.layers.*` alike).  In both profiles lm_head is
+# WHT-INT8 (`lm_head_bits = 8`, default) or WHT-INT4 (`lm_head_bits = 4`), `ple_table` is `DynamoQ_Row_Int4` and the
+# §3.3 hard precision floor stays BF16.  `q4` pins routed experts to 4 bits: any other `routed_bits` is a ValueError.
+PROFILES = ("v1", "q4")
+LM_HEAD_BITS = (8, 4)
+_Q4_ROLES = frozenset(("routed_gate", "routed_up", "routed_down", "shared_gate", "shared_up", "shared_down",
+                       "gdn_qkv", "gdn_z", "gdn_out", "attn_q", "attn_o"))
+
+
+def check_profile(profile: str = "v1", lm_head_bits: int = 8, routed_bits: int = 4) -> None:
+    """Raise `ValueError` for an unknown profile / lm_head width, or a `routed_bits` that contradicts `q4`."""
+    if profile not in PROFILES:
+        raise ValueError(f"unknown DynamoQ profile {profile!r} (expected one of {PROFILES})")
+    if lm_head_bits not in LM_HEAD_BITS:
+        raise ValueError(f"lm_head_bits must be one of {LM_HEAD_BITS}, got {lm_head_bits!r}")
+    if profile == "q4" and routed_bits != 4:
+        raise ValueError(f"profile 'q4' pins routed experts to WHT-INT4-g128; routed_bits={routed_bits} conflicts")
+
+
+def default_format(role: TensorRole, *, routed_bits: int = 4, profile: str = "v1", lm_head_bits: int = 8) -> Fmt:
+    """Reference allocation for one tensor (spec §3.3, or the `q4` preset).  `ple_table` -> `DynamoQ_Row_Int4`,
+    floor -> BF16, lm_head -> WHT-INT`lm_head_bits`."""
+    check_profile(profile, lm_head_bits, routed_bits)
     if role.role == "ple_table":
         return FMT_ROW_INT4
+    if role.role == "lm_head":
+        return {8: FMT_INT8, 4: FMT_INT4}[lm_head_bits]
+    if profile == "q4" and role.role in _Q4_ROLES:
+        return FMT_INT4
     if role.role in ("routed_gate", "routed_up", "routed_down"):
         return {8: FMT_INT8, 4: FMT_INT4, 2: FMT_INT2}[routed_bits]
     ent = _ROLE_TABLE.get(role.role)
@@ -180,12 +208,16 @@ def default_format(role: TensorRole, *, routed_bits: int = 4) -> Fmt:
 
 
 def plan_formats(shapes: Mapping[str, Sequence[int]], *, routed_bits: int = 4,
-                 overrides: Mapping[str, Fmt] | None = None) -> dict[str, Fmt]:
-    """Default per-tensor formats.  A tensor whose `K % 128 != 0` (cannot carry a WHT-128) falls back to BF16."""
+                 overrides: Mapping[str, Fmt] | None = None, profile: str = "v1",
+                 lm_head_bits: int = 8) -> dict[str, Fmt]:
+    """Default per-tensor formats.  A tensor whose `K % 128 != 0` (cannot carry a WHT-128) falls back to BF16.
+    Explicit `overrides` win over the profile preset."""
+    check_profile(profile, lm_head_bits, routed_bits)
     out: dict[str, Fmt] = {}
     for name, shp in shapes.items():
         r = classify(name)
-        f = (overrides or {}).get(name) or default_format(r, routed_bits=routed_bits)
+        f = (overrides or {}).get(name) or default_format(r, routed_bits=routed_bits, profile=profile,
+                                                          lm_head_bits=lm_head_bits)
         if f.rotated and (len(shp) != 2 or int(shp[-1]) % WHT_BLOCK):
             f = FMT_BF16
         out[name] = f
