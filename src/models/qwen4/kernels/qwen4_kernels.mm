@@ -928,7 +928,7 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
     QW4_TRY(rmsnorm(s, n));
     barrier(s);
 
-    if (opts_.p6m_hc_opt && a.has_inj && a.rows >= 1u && a.rows <= 8u && (W % 8u) == 0 &&
+    if (opts_.p6m_hc_opt && a.has_inj && a.rows >= 2u && a.rows <= 8u && (W % 8u) == 0 &&
         a.rank + a.hc_count <= 4096u && a16(a.normed) && a16(a.w_down) && a16(a.w_inj) &&
         has(a.normed, uint64_t(a.rows) * W * 2u) && has(a.w_down, uint64_t(a.rank) * W * 2u) &&
         has(a.w_inj, uint64_t(a.hc_count) * W * 2u)) {
@@ -2231,7 +2231,7 @@ Status Qwen4Kernels::head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArg
 
 namespace {
 struct Qw4HeadQ4ShortlistParams {
-    uint32_t vocab, d, shortlist, n_blocks;
+    uint32_t vocab, shortlist, d, n_blocks;
 };
 static_assert(sizeof(Qw4HeadQ4ShortlistParams) == 16, "Qw4HeadQ4ShortlistParams layout mismatch");
 } // namespace
@@ -2247,7 +2247,7 @@ Status Qwen4Kernels::head_q4_shortlist_build(MetalCommandStream& s, const HeadQ4
                     has(a.ids, uint64_t(a.shortlist) * 4u) && has(a.q4_dst, head_q4_bytes(a.shortlist, a.d)) &&
                     has(a.sc_dst, head_q4_scale_bytes(a.shortlist, a.d)),
                 "head_q4_shortlist_build: view too small");
-    Qw4HeadQ4ShortlistParams p{a.vocab, a.d, a.shortlist, 0u};
+    Qw4HeadQ4ShortlistParams p{a.vocab, a.shortlist, a.d, 0u};
     const std::array<BufferView, 5> bufs = {a.q4_src, a.sc_src, a.ids, a.q4_dst, a.sc_dst};
     encode(s, pipeline(Kernel::HeadQ4ShortlistBuild), ceil_div(a.shortlist, 8u), 1, 1, 256, bufs, p);
     return Status::Ok();
@@ -2269,7 +2269,7 @@ Status Qwen4Kernels::head_q4_shortlist_argmax(MetalCommandStream& s, const HeadQ
                     has(a.blk_val, uint64_t(nb) * 4u) && has(a.blk_id, uint64_t(nb) * 4u) && has(a.out_id, 4u) &&
                     has(a.out_val, 4u),
                 "head_q4_shortlist_argmax: view too small");
-    Qw4HeadQ4ShortlistParams p1{a.vocab, a.d, a.shortlist, nb};
+    Qw4HeadQ4ShortlistParams p1{a.vocab, a.shortlist, a.d, nb};
     const std::array<BufferView, 6> b1 = {a.x, a.q4, a.scales, a.ids, a.blk_val, a.blk_id};
     encode(s, pipeline(k1), nb, 1, 1, 256, b1, p1);
     barrier(s);
@@ -2853,7 +2853,7 @@ Status Qwen4Kernels::dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownC
     const BufferView b9 = a.hc_fuse ? a.hc_x : ph;
     const BufferView b10 = a.hc_fuse ? a.hc_inj : ph;
     const std::array<BufferView, 11> bufs = {a.refs, a.ht, a.ids, a.weights, b4, b5, b6, b7, a.out, b9, b10};
-    const bool use_p6m = opts_.p6m_moe_verify_opt;
+    const bool use_p6m = opts_.p6m_moe_verify_opt && (a.rows >= 2u);
     const bool use_r1 = !use_p6m && (a.rows == 1u) && opts_.p6f_moe_dc_r1;
     const uint32_t sg = (use_p6m || use_r1) ? 2u : 4u;
     const uint32_t nr = (use_p6m || use_r1) ? 1u : 2u;

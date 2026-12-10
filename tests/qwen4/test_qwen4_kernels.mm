@@ -8498,6 +8498,37 @@ void test_p6m_shortlist() {
                        "shortlist with only out-of-range ids -> (%d, NaN=%d) (want -1, NaN)", oid.as<int32_t>()[0],
                        int(std::isnan(oval.as<float>()[0])));
             }
+            // Host-wrapper ABI property test (head_q4_shortlist_build / _argmax): shortlist != D (both < D and > D).
+            {
+                p6m_fill_q4(q4.as<uint8_t>(), size_t(head_q4_bytes(V, D)), sc.as<uint16_t>(), size_t(V) * G);
+                const uint32_t cases[] = {17u, D - 64u, D + 129u, 4096u, 32768u};
+                uint32_t hw_pass = 0u, hw_tot = 0u;
+                for (uint32_t vs_case : cases) {
+                    ++hw_tot;
+                    std::shuffle(perm.begin(), perm.end(), rng);
+                    for (uint32_t i = 0; i < vs_case; ++i) ip[i] = perm[i];
+                    set_x(-1.0f, 1.0f);
+                    fill_sentinel(oid);
+                    fill_sentinel(oval);
+                    fill_sentinel(bi);
+                    const bool ran = ref_logits() &&
+                        run_frame([&](MetalCommandStream& s) {
+                            HeadQ4ShortlistBuildArgs sb{
+                                q4.view(), sc.view(), ids.view(), q4s.view(), scs.view(), V, D, vs_case};
+                            TRY_ST(K().head_q4_shortlist_build(s, sb));
+                            bar(s);
+                            HeadQ4ShortlistArgmaxArgs qa{
+                                x.view(), q4s.view(), scs.view(), ids.view(), bv.view(), bi.view(),
+                                oid.view(), oval.view(), V, D, vs_case};
+                            return K().head_q4_shortlist_argmax(s, qa);
+                        }).ok();
+                    P6mPick ref{};
+                    if (ran && matches(vs_case, true, &ref)) ++hw_pass;
+                }
+                report(hw_pass == hw_tot,
+                       "shortlist host-wrapper ABI property (D=%u, shortlist != D): %u / %u 0-bit",
+                       D, hw_pass, hw_tot);
+            }
         }
     }
     report(prop_pass == prop_trials, "shortlist property trials (random V_s <= 6000, unsorted ids, invalid ids, D = "

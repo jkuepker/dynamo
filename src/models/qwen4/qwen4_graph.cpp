@@ -479,9 +479,10 @@ struct Qwen4Engine::Impl {
     bool no_p6l_hc_batch_nax = false;
     // ---- P6m rollback flags (qwen4-v1.6.0) ------------------------------------------------------------------
     bool no_p6m_mtp_shortlist = false;
-    uint32_t p6m_mtp_shortlist_v = 32768u;
+    uint32_t p6m_mtp_shortlist_v = 0u; // opt-in (DYNAMO_P6M_MTP_SHORTLIST_V); default 0 (32K/64K lost -12.1%/-2.84% on 35B)
     bool no_p6m_sh_gu_mixed_scale = false;
     bool no_p6m_router_nax = false;
+    bool p6m_router_nax_dq = false;
     bool no_p6m_moe_verify_opt = false;
     bool no_p6m_lm_argmax_r8 = false;
     bool q4_shortlist_ok = false;
@@ -2252,7 +2253,7 @@ struct Qwen4Engine::Impl {
         fs.batch_nax = f.batch_nax && p6j_sh_batch_nax && rows >= 8u && Mw.dq_sh_gate.valid() &&
                        Mw.dq_sh_up.valid() && Mw.dq_sh_down.valid();
         if (!keep_xin_rot) fq_reset();
-        if (f.nax && rows >= kNaxMinRows && nax_ready && !no_p6m_router_nax && !no_m4_nax_all &&
+        if (f.nax && rows >= kNaxMinRows && nax_ready && p6m_router_nax_dq && !no_m4_nax_all &&
             a16(sc.x_in.view()) && a16(Mw.router) && a16(sc.m_logits.view()) && (D % 8u) == 0) {
             Q4_TRY(proj(f, sc.x_in.view(), Mw.router, sc.m_logits.view(), rows, E, D));
         } else {
@@ -2470,7 +2471,7 @@ struct Qwen4Engine::Impl {
                             X.refs, a.ht, a.ids, a.weights, Mw.dq_sh_down.w.q, Mw.dq_sh_down.w.scales, sh_ht,
                             dc.shared_gate, dc.out, dc.hc_x, dc.hc_inj};
                         const uint32_t lg = dq_gemv_lanes_per_row((Iff * dn_bits / 8u) / 16u);
-                        const bool use_p6m_dc = !no_p6m_moe_verify_opt && k.opts().p6m_moe_verify_opt;
+                        const bool use_p6m_dc = (n >= 2u) && !no_p6m_moe_verify_opt && k.opts().p6m_moe_verify_opt;
                         const uint32_t sg = (use_p6m_dc || n == 1u) ? 2u : 4u;
                         const uint32_t nr = (use_p6m_dc || n == 1u) ? 1u : 2u;
                         const uint32_t rows_tg = sg * (32u / lg) * nr;
@@ -6116,6 +6117,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     }
     I.no_p6m_sh_gu_mixed_scale = env_flag("DYNAMO_NO_P6M_SH_GU_MIXED_SCALE");
     I.no_p6m_router_nax = env_flag("DYNAMO_NO_P6M_ROUTER_NAX");
+    I.p6m_router_nax_dq = env_flag("DYNAMO_P6M_ROUTER_NAX");
     I.no_p6m_moe_verify_opt = env_flag("DYNAMO_NO_P6M_MOE_VERIFY_OPT");
     I.no_p6m_lm_argmax_r8 = env_flag("DYNAMO_NO_P6M_LM_ARGMAX_R8");
     if (const char* ev = std::getenv("DYNAMO_QW4_PROFILE"); ev != nullptr && ev[0] != '\0') {
