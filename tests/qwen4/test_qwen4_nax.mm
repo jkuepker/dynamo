@@ -4669,6 +4669,303 @@ void test_p6n_gdn_profile() {
     }
 }
 
+// ---- P6N GDN: 16 KiB prep / scan variants (0-bit == default chain) ----
+struct P6nGdnPipes {
+    bool resolved = false, ok = false;
+    MetalPipeline prep, scan;
+};
+
+P6nGdnPipes& p6n_gdn_pipes() {
+    static P6nGdnPipes P;
+    if (!P.resolved) {
+        P.resolved = true;
+        P.ok = p6i_pipeline("qw4_gdn_prefill_nax_prep_p6n", &P.prep) &&
+               p6i_pipeline("qw4_gdn_prefill_nax_scan_p6n", &P.scan);
+    }
+    return P;
+}
+
+// norm -> prep{,_p6n} -> scan{,_p6n} with exactly Qwen4NaxKernels::gdn_chunk's geometry, workspace and parameters.
+Status nax_gdn_p6n_encode(MetalCommandStream& s, const BufferView& qkv, const BufferView& beta, const BufferView& g,
+                          const BufferView& ws, const BufferView& sin, const BufferView& sout, const BufferView& out,
+                          uint32_t T, uint32_t hv, uint32_t hk, bool p6n_prep, bool p6n_scan) {
+    if (!p6n_gdn_pipes().ok) return Status::Err(ErrorCode::MetalError, "p6n gdn pipelines unavailable");
+    const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u, width = 2u * hk * kDk + hv * kDk;
+    if (ws.size < nax_gdn_workspace_bytes(T, hv, hk)) return Status::Err(ErrorCode::InvalidArgument, "p6n gdn: workspace");
+    const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
+    p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                 std::array<BufferView, 2>{qkv, ws}, p);
+    bar(s);
+    p6i_dispatch(s, p6n_prep ? p6n_gdn_pipes().prep : N().pipeline(NaxKernel::GdnPrep), nch, hv,
+                 QW4_NAX_GDN_PREP_THREADS, std::array<BufferView, 3>{beta, g, ws}, p);
+    bar(s);
+    p6i_dispatch(s, p6n_scan ? p6n_gdn_pipes().scan : N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv,
+                 QW4_NAX_GDN_SCAN_THREADS, std::array<BufferView, 4>{ws, sin, sout, out}, p);
+    return Status::Ok();
+}
+
+void test_p6n_gdn() {
+    std::printf("\n== P6N: qw4_gdn_prefill_nax_prep_p6n / _scan_p6n (16 KiB threadgroup memory): 0-bit vs default chain, "
+                "FP64 oracle (state {5e-4, 1e-4} hard), aliasing, chunk-grid resume, paired ABBA ==\n");
+    if (!p6n_gdn_pipes().ok) return;
+    const Tol tol_out{2e-2, 8e-3}, tol_state{5e-4, 1e-4};
+    struct Case {
+        uint32_t T, hv, hk;
+    };
+    std::vector<Case> cases;
+    for (uint32_t T : {1u, 19u, 63u, 64u, 65u, 100u, 128u, 256u, 1024u, 2048u}) cases.push_back({T, 4u, 2u});
+    cases.push_back({65u, 32u, 16u});
+    cases.push_back({1024u, 32u, 16u});
+    size_t bit_pass = 0, bit_total = 0;
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, Hv = c.hv, Hk = c.hk, Wd = 2 * Hk * kDk + Hv * kDk;
+        const size_t SN = size_t(Hv) * kDk * kDk, ON = size_t(T) * Hv * kDk;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, T >= 64);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf wsr = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), sr = make_buf(SN * 4), orf = make_buf(ON * 2);
+        fill_sentinel(sr);
+        fill_sentinel(orf);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), wsr.view(), bs.view(), sr.view(), orf.view(), T, Hv, Hk);
+        }));
+        const char* vn[3] = {"prep_p6n", "scan_p6n", "prep_p6n+scan_p6n"};
+        Buf sv = make_buf(SN * 4), ov = make_buf(ON * 2);
+        for (int v = 0; v < 3; ++v) {
+            Buf ws = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk));
+            fill_sentinel(ws);
+            fill_sentinel(sv);
+            fill_sentinel(ov);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), sv.view(), ov.view(), T,
+                                          Hv, Hk, v != 1, v != 0);
+            }));
+            const bool ok = same_bytes(sv.as<float>(), sr.as<float>(), SN * 4) &&
+                            same_bytes(ov.as<uint16_t>(), orf.as<uint16_t>(), ON * 2) &&
+                            count_sentinel_u16(ov.as<uint16_t>(), ON) == 0 && count_sentinel_u32(sv.as<uint32_t>(), SN) == 0;
+            ++bit_total;
+            bit_pass += ok;
+            report(ok, "T=%u Hv=%u Hk=%u %s: out AND FP32 state 0-bit == default norm+prep+scan, 0 sentinels", T, Hv, Hk,
+                   vn[v]);
+        }
+        // sv / ov now hold the full p6n chain (v = 2: prep_p6n + scan_p6n).
+        std::vector<double> S(S0.begin(), S0.end()), out;
+        out.reserve(ON);
+        gdn_oracle(in.qkv.data(), Wd, in.beta.data(), in.g.data(), T, Hv, Hk, S, &out);
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6n out vs FP64 recurrent oracle", T, Hv);
+        check_tol(nm, bf16_to_d(ov.as<uint16_t>(), ON), out, tol_out);
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6n FP32 state vs FP64 recurrent oracle (G0 {5e-4, 1e-4})", T, Hv);
+        check_tol(nm, f32_to_d(sv.as<float>(), SN), S, tol_state);
+    }
+    info("GDN p6n G0: %zu/%zu 0-bit (case x variant) checks vs the default chain", bit_pass, bit_total);
+
+    const uint32_t Hv = 4, Hk = 2, Wd = 2 * Hk * kDk + Hv * kDk;
+    const size_t SN = size_t(Hv) * kDk * kDk;
+    // State aliasing (state_out == state_in) == separate buffers, bitwise.
+    {
+        const uint32_t T = 100;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g);
+        Buf sa = make_buf_from(S0), sb = make_buf_from(S0), so = make_buf(SN * 4);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk));
+        Buf o1 = make_buf(size_t(T) * Hv * kDk * 2), o2 = make_buf(size_t(T) * Hv * kDk * 2);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), sa.view(), so.view(), o1.view(), T, Hv,
+                                      Hk, true, true);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), sb.view(), sb.view(), o2.view(), T, Hv,
+                                      Hk, true, true);
+        }));
+        report(same_bytes(so.as<float>(), sb.as<float>(), SN * 4) &&
+                   same_bytes(o1.as<uint16_t>(), o2.as<uint16_t>(), size_t(T) * Hv * kDk * 2),
+               "p6n: state_out aliasing state_in == separate buffers (bitwise)");
+    }
+    // 64-grid chunked resume (0-bit): cold [0,128) / [0,192) / [0,100) == [0,64) + resumed rest.
+    {
+        const uint32_t T = 192;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs0 = make_buf_from(S0);
+        const size_t ob = size_t(Hv) * kDk * 2;
+        auto run_seg = [&](uint32_t t0, uint32_t n, const BufferView& sin, Buf& sout, Buf& out) -> Status {
+            Buf ws = make_buf(nax_gdn_workspace_bytes(n, Hv, Hk));
+            return run_frame([&](MetalCommandStream& s) {
+                return nax_gdn_p6n_encode(s, bq.at(uint64_t(t0) * Wd * 2, uint64_t(n) * Wd * 2),
+                                          bb.at(uint64_t(t0) * Hv * 4, uint64_t(n) * Hv * 4),
+                                          bg.at(uint64_t(t0) * Hv * 4, uint64_t(n) * Hv * 4), ws.view(), sin, sout.view(),
+                                          out.view(), n, Hv, Hk, true, true);
+            });
+        };
+        Buf s1 = make_buf(SN * 4), o1 = make_buf(64 * ob);
+        REQUIRE_OK(run_seg(0, 64, bs0.view(), s1, o1));
+        for (const uint32_t total : {128u, 192u, 100u}) {
+            Buf sc = make_buf(SN * 4), oc = make_buf(total * ob);
+            REQUIRE_OK(run_seg(0, total, bs0.view(), sc, oc));
+            Buf s2 = make_buf(SN * 4), o2 = make_buf((total - 64u) * ob);
+            REQUIRE_OK(run_seg(64, total - 64u, s1.view(), s2, o2));
+            size_t od = 0, sd = 0;
+            for (size_t i = 0; i < 64 * ob / 2; ++i) od += oc.as<uint16_t>()[i] != o1.as<uint16_t>()[i];
+            for (size_t i = 0; i < (total - 64u) * ob / 2; ++i) od += oc.as<uint16_t>()[64 * ob / 2 + i] != o2.as<uint16_t>()[i];
+            for (size_t i = 0; i < SN; ++i) sd += sc.as<uint32_t>()[i] != s2.as<uint32_t>()[i];
+            report(od == 0 && sd == 0,
+                   "p6n resume_grid_bitwise: cold [0,%u) == [0,64) + resumed [64,%u) (%zu out / %zu state words differ)",
+                   total, total, od, sd);
+        }
+    }
+
+    // Occupancy probe (default scan, one TG per (slice, head)): Hv = Hk = 10 (40 TGs) vs 11 (44 TGs), T = 2048.
+    {
+        double t_hv[2] = {0, 0};
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t T = 2048, hv = 10u + uint32_t(i), hk = hv;
+            const size_t sn = size_t(hv) * kDk * kDk;
+            GdnInputs in = make_gdn_inputs(T, hv, hk, true);
+            std::vector<float> S0(sn, 0.01f);
+            Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+            Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk)), s1 = make_buf(sn * 4), o1 = make_buf(size_t(T) * hv * kDk * 2);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+            }));
+            const Qw4NaxGdnParams p{T, 32u, hv, hk, 2u * hk * kDk + hv * kDk, 2048u, 0, 0};
+            auto scan = [&](MetalCommandStream& s) {
+                p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                             std::array<BufferView, 4>{ws.view(), bs.view(), s1.view(), o1.view()}, p);
+                return Status::Ok();
+            };
+            t_hv[i] = p6n_time_us(scan, 3, 5);
+        }
+        info("occupancy probe: default scan T=2048 Hv=10 (40 TGs) %.1f us | Hv=11 (44 TGs) %.1f us -> ratio %.2f "
+             "(~1.1 smooth, ~2 = 1 TG/core wave quantization)", t_hv[0], t_hv[1], t_hv[1] / t_hv[0]);
+    }
+
+    // Paired micro-ABBA, full Qwen4 geometry Hv = 32, Hk = 16.
+    std::printf("\n  -- paired micro-ABBA, Hv=32 Hk=16, cycle 0 dropped, ratio B / A (B = default kernel / chain) --\n");
+    for (uint32_t T : {1024u, 2048u, 4096u}) {
+        const uint32_t hv = 32, hk = 16;
+        const size_t sn = size_t(hv) * kDk * kDk;
+        GdnInputs in = make_gdn_inputs(T, hv, hk, true);
+        std::vector<float> S0(sn);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk)), s1 = make_buf(sn * 4), o1 = make_buf(size_t(T) * hv * kDk * 2);
+        const uint32_t nch = (T + 63u) / 64u;
+        const Qw4NaxGdnParams p{T, nch, hv, hk, 2u * hk * kDk + hv * kDk, nch * 64u, 0, 0};
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        }));
+        const std::array<BufferView, 3> pb = {bb.view(), bg.view(), ws.view()};
+        const std::array<BufferView, 4> sb = {ws.view(), bs.view(), s1.view(), o1.view()};
+        auto prep_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, p6n_gdn_pipes().prep, nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto prep_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto scan_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, p6n_gdn_pipes().scan, QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS, sb, p);
+            return Status::Ok();
+        };
+        auto scan_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS, sb, p);
+            return Status::Ok();
+        };
+        auto chain_a = [&](MetalCommandStream& s) {
+            return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk,
+                                      true, true);
+        };
+        auto chain_b = [&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        };
+        const AbbaResult rp = abba(prep_a, prep_b, 6, 3);
+        const AbbaResult rs = abba(scan_a, scan_b, 6, 3);
+        const AbbaResult rc = abba(chain_a, chain_b, 6, 3);
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "GDN prep T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "prep_p6n", "prep", rp);
+        std::snprintf(nm, sizeof nm, "GDN scan T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "scan_p6n", "scan", rs);
+        std::snprintf(nm, sizeof nm, "GDN norm+prep_p6n+scan_p6n T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "p6n", "default", rc);
+        report(std::isfinite(rc.a_us) && rc.a_us > 0 && std::isfinite(rc.b_us) && rc.b_us > 0, "GDN p6n ABBA T=%u ran", T);
+    }
+}
+
+// ---- P6N prefill audit (on demand: `test_qwen4_nax p6n_audit`): QSA sparse kernels and production DQ MoE ----
+void test_p6n_audit() {
+    std::printf("\n== P6N audit: qw4_attn_prefill_nax_sparse_bq4g8 vs bq32 / bq2g8 (H=16 Hk=2 D=256, real top-512 "
+                "selections) and production DynamoQ NAX MoE timing ==\n");
+    if (p6m_pipes().ok) {
+        std::printf("  -- paired ABBA, cycle 0 dropped, 4 measured cycles x 1 rep, ratio B / A (A = bq4g8) --\n");
+        for (uint32_t pos0 : {2048u, 4096u, 6144u, 8192u}) {
+            for (uint32_t R : {512u, 1024u, 2048u, 4096u}) {
+                if ((pos0 == 4096u || pos0 == 6144u) && R == 4096u) continue;
+                KvFixture f = make_kv(pos0 + R, 1);
+                kv_host_write(f, pos0 + R, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+                const uint32_t HD = f.H * f.Dh;
+                Buf bqg = make_buf_from(make_qg(f, R)), oa = make_buf(size_t(R) * HD * 2), ob = make_buf(size_t(R) * HD * 2);
+                Buf sel, cnt;
+                std::vector<std::vector<uint32_t>> visible;
+                if (!make_selection(pos0, R, sel, cnt, visible)) return;
+                const uint64_t t_max_dense = uint64_t(kQsaBudgetGroups) * QW4_QSA_RATIO + 2u;
+                const uint32_t n_dense = pos0 > t_max_dense ? 0u : uint32_t(std::min<uint64_t>(R, t_max_dense - pos0 + 1u));
+                auto mk = [&](const Buf& o) {
+                    AttnArgs a = attn_args(f, bqg, o, pos0, R, f.kpool.view(), f.vpool.view(), f.pt.view());
+                    a.sparse = true; a.sel = sel.view(); a.sel_count = cnt.view();
+                    return a;
+                };
+                for (P6mSparse b : {P6mSparse::Bq32, P6mSparse::Bq2g8}) {
+                    auto run_a = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(oa), P6mSparse::Bq4g8); };
+                    auto run_b = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(ob), b); };
+                    const AbbaResult r = abba(run_a, run_b, 4, 1);
+                    char nm[128];
+                    std::snprintf(nm, sizeof nm, "abs [%u,%u) sparse rows %u: bq4g8 vs %s", pos0, pos0 + R, R - n_dense,
+                                  p6m_sparse_name(b));
+                    print_abba(nm, "bq4g8", p6m_sparse_name(b), r);
+                    report(n_dense < R && std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0,
+                           "audit %s ran (sparse rows dispatched)", nm);
+                }
+                {
+                    auto run_a = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(oa), P6mSparse::Bq32); };
+                    auto run_b = [&](MetalCommandStream& s) { return p6m_attn_encode(s, mk(ob), P6mSparse::Bq2g8); };
+                    const AbbaResult r = abba(run_a, run_b, 4, 1);
+                    char nm[128];
+                    std::snprintf(nm, sizeof nm, "abs [%u,%u) sparse rows %u: bq32 vs bq2g8", pos0, pos0 + R, R - n_dense);
+                    print_abba(nm, "bq32", "bq2g8", r);
+                    report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "audit %s ran", nm);
+                }
+            }
+        }
+    }
+    if (K().init_dq_nax(*g_gpu->dev).ok()) {
+        const uint32_t E = 256, D = 2048, I = 512;
+        DqMoeSet S;
+        make_dq_moe(&S, E, D, I, 4, 4, 8, 8, false);
+        for (uint32_t T : {1024u, 2048u, 4096u}) {
+            const DqMoeRoute r = make_dq_route(T, E, D, D, false, false);
+            DqMoeRun R;
+            setup_dq_run(&R, S, r, 2);
+            auto prod = [&](MetalCommandStream& s) {
+                BufferView ys, inv;
+                return K().dq_moe_nax(s, R.a, &ys, &inv);
+            };
+            const double us = p6n_time_us(prod, 2, 5);
+            info("production K().dq_moe_nax (scan + bucket + gate_up_gather + down, gu=i4 dn=i8) T=%u E=%u D=%u I=%u: "
+                 "%.1f us -> x40 MoE layers %.2f ms", T, E, D, I, us, us * 40e-3);
+            report(std::isfinite(us) && us > 0, "dq_moe_nax timing T=%u ran", T);
+        }
+    } else {
+        skip("dq_moe_nax pipelines unavailable");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4752,6 +5049,8 @@ int main(int argc, char** argv) {
             {"p6m_gdn_prep", test_p6m_gdn_prep, false},
             {"p6n_router", test_p6n_router, false},
             {"p6n_gdn_profile", test_p6n_gdn_profile, false},
+            {"p6n_gdn", test_p6n_gdn, false},
+            {"p6n_audit", test_p6n_audit, true},
         };
         int ran = 0;
         for (const T& t : tests) {
