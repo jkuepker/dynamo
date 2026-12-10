@@ -16,7 +16,11 @@
 //   facts / server_info "dynamoq" / PLE Row_Int4 rows; P1a off == suffix == mtp == dflash2 == suffix+dflash2 (T = 0,
 //   0-bit); P2b B = 1..16 == B = 1 and R = 1..8 rows; P4a 64-grid resume (RAM) + SSD `.idt`; P4b build_fp matrix
 //   (salted only for DynamoQ, FP8 unchanged); P5a residency (unwired PLE never wired, <= 20 + <= 4 shards).
-// Flags: --gpu (accepted), --no-bench, --no-e2e, --e2e-only, --keep-fixture. GPU-less hosts exit 77.
+//   m. P6M: adaptive-BM NAX prefill (scan_p6m tiers, single-XT gate_up BM 16/32/64, down BM 32/64; tile lists vs a CPU
+//      model, tolerance vs P6K + FP64 oracle, bit-diff ladder, strict chunk-grid sub-pass invariance) and the strict
+//      expert-grouped verify MoE (gu_nowht_plan, down_combine_p6m: 0-bit vs P6G kernels, rows-exact, FP64 oracle).
+// Flags: --gpu (accepted), --no-bench, --no-e2e, --e2e-only, --keep-fixture, --p6g/--p6j/--p6k/--p6m-bench (G0 + paired
+// ABBA of that phase only). GPU-less hosts exit 77.
 
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
@@ -2802,6 +2806,1527 @@ void bench_dq_moe_p6g(Gpu& g) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// m. Phase M (P6M): adaptive-BM NAX prefill MoE (qw4_dq_moe_nax_scan_p6m tiers + single-XT gate_up BM 16 / 32 / 64
+//    + down BM 32 / 64 x BN 128) and expert-grouped STRICT verify MoE (qw4_dq_moe_gu_nowht_plan_* +
+//    qw4_dq_moe_down_combine_p6m_*).
+// ---------------------------------------------------------------------------------------------------------
+// Mirrors of the QW4_DQ_P6M_MODE_* constants of qw4_dq_moe_prefill_nax.metal (the shader is the source of truth):
+// Qw4DqMoeNaxParams::bucket bits [11:9] select the scan_p6m tiering mode.
+constexpr uint32_t kP6mModeShift = 9u;
+constexpr uint32_t kP6mAdaptive = 0u, kP6mSplit = 1u, kP6mForce16 = 2u, kP6mForce32 = 3u, kP6mForce64 = 4u,
+                   kP6mNo64 = 5u, kP6mGreedy = 6u, kP6mGu16Dn64 = 7u, kP6mModes = 8u;
+constexpr uint32_t kP6mGreedyMin64 = 40u;  // == QW4_DQ_P6M_GREEDY_MIN64
+
+const char* p6m_mode_name(uint32_t m) {
+    static const char* const names[kP6mModes] = {"adaptive", "split", "force16", "force32", "force64", "no64",
+                                                  "greedy40", "gu16_dn64"};
+    return m < kP6mModes ? names[m] : "?";
+}
+
+struct P6mTile {
+    uint32_t e = 0, row0 = 0, nrows = 0, bm = 0;
+};
+
+// CPU twin of qw4_dq_p6m_emit (one expert, one bucket): appends to tiers[tier] (gate_up tiers 16/32/64, down 32/64).
+void p6m_emit_cpu(std::vector<P6mTile>* tiers, uint32_t e, uint32_t base, uint32_t ce, uint32_t mode, bool gu) {
+    if (mode == kP6mGreedy) {
+        const uint32_t top = gu ? 2u : 1u, bm0 = gu ? 16u : 32u;
+        for (uint32_t m0 = 0; m0 < ce;) {
+            const uint32_t rem = ce - m0;
+            uint32_t tier = 0, len = rem;
+            if (rem >= kP6mGreedyMin64) {
+                tier = top;
+                len = std::min(64u, rem);
+            } else if (!gu || rem > 16u) {
+                tier = gu ? 1u : 0u;
+                len = std::min(32u, rem);
+            }
+            tiers[tier].push_back({e, base + m0, len, bm0 << tier});
+            m0 += len;
+        }
+        return;
+    }
+    uint32_t lead = 0;
+    bool split = false;
+    if (gu) {
+        if (mode == kP6mForce16 || mode == kP6mGu16Dn64) lead = 0;
+        else if (mode == kP6mForce32) lead = 1;
+        else if (mode == kP6mForce64) lead = 2;
+        else if (mode == kP6mNo64) lead = ce <= 16u ? 0u : 1u;
+        else if (mode == kP6mSplit) { lead = 2; split = true; }
+        else lead = ce <= 16u ? 0u : (ce <= 32u ? 1u : 2u);
+    } else {
+        if (mode == kP6mForce64) lead = 1;
+        else if (mode == kP6mSplit) { lead = 1; split = true; }
+        else if (mode == kP6mForce16 || mode == kP6mForce32 || mode == kP6mNo64) lead = 0;
+        else lead = ce <= 32u ? 0u : 1u;
+    }
+    const uint32_t bm0 = gu ? 16u : 32u, lbm = bm0 << lead;
+    uint32_t m0 = 0;
+    if (split) {
+        for (; ce - m0 > lbm; m0 += lbm) tiers[lead].push_back({e, base + m0, lbm, lbm});
+        const uint32_t rem = ce - m0;
+        const uint32_t tier = gu ? (rem <= 16u ? 0u : (rem <= 32u ? 1u : 2u)) : (rem <= 32u ? 0u : 1u);
+        tiers[tier].push_back({e, base + m0, rem, bm0 << tier});
+    } else {
+        for (; m0 < ce; m0 += lbm) tiers[lead].push_back({e, base + m0, std::min(lbm, ce - m0), lbm});
+    }
+}
+
+// CPU model of scan_p6m + bucket for ids[0, na): tile lists per (bucket, tier) and each assignment's tier.
+struct P6mModel {
+    std::vector<P6mTile> gu[2][3], dn[2][2];
+    std::vector<int32_t> gu_tier_a, dn_tier_a;  // per assignment, -1 = unrouted
+};
+
+P6mModel p6m_model(const int32_t* ids, uint32_t na, const ExpertSet& es, uint32_t mode) {
+    const uint32_t E = es.E;
+    P6mModel m;
+    std::vector<uint32_t> cnt(E, 0u), off(E + 1u, 0u), run(E, 0u), pos(na, UINT32_MAX);
+    auto valid = [&](uint32_t a) { return ids[a] >= 0 && uint32_t(ids[a]) < E; };
+    for (uint32_t a = 0; a < na; ++a) if (valid(a)) ++cnt[uint32_t(ids[a])];
+    for (uint32_t e = 0; e < E; ++e) off[e + 1] = off[e] + cnt[e];
+    for (uint32_t a = 0; a < na; ++a) {
+        if (valid(a)) {
+            const uint32_t e = uint32_t(ids[a]);
+            pos[a] = off[e] + run[e]++;
+        }
+    }
+    for (uint32_t b = 0; b < 2u; ++b) {
+        const uint32_t bits = b == 0u ? 8u : 4u;
+        for (uint32_t e = 0; e < E; ++e) {
+            if (cnt[e] == 0u || es.host[e].bits != bits) continue;
+            p6m_emit_cpu(m.gu[b], e, off[e], cnt[e], mode, true);
+            p6m_emit_cpu(m.dn[b], e, off[e], cnt[e], mode, false);
+        }
+    }
+    std::vector<int32_t> gpos(off[E], -1), dpos(off[E], -1);
+    for (uint32_t b = 0; b < 2u; ++b) {
+        for (uint32_t t = 0; t < 3u; ++t)
+            for (const P6mTile& tl : m.gu[b][t])
+                for (uint32_t s = tl.row0; s < tl.row0 + tl.nrows; ++s) gpos[s] = int32_t(t);
+        for (uint32_t t = 0; t < 2u; ++t)
+            for (const P6mTile& tl : m.dn[b][t])
+                for (uint32_t s = tl.row0; s < tl.row0 + tl.nrows; ++s) dpos[s] = int32_t(t);
+    }
+    m.gu_tier_a.assign(na, -1);
+    m.dn_tier_a.assign(na, -1);
+    for (uint32_t a = 0; a < na; ++a) {
+        if (pos[a] != UINT32_MAX) {
+            m.gu_tier_a[a] = gpos[pos[a]];
+            m.dn_tier_a[a] = dpos[pos[a]];
+        }
+    }
+    return m;
+}
+
+// Per-expert target counts cycling through the adaptive-BM boundaries (0, 1..16, 17..32, 33..64, 65..80, 81..96,
+// 97..128, > 128), clipped to T, keeping the total <= T * K; shuffled over the experts (mixes INT8 / INT4 buckets).
+std::vector<uint32_t> p6m_counts(std::mt19937_64& rng, uint32_t E, uint32_t T, uint32_t K) {
+    static const uint32_t pal[] = {1, 16, 17, 32, 33, 64, 65, 80, 81, 96, 97, 128, 129, 0, 7, 24, 48, 2, 15, 40};
+    constexpr uint32_t npal = uint32_t(sizeof pal / sizeof pal[0]);
+    std::vector<uint32_t> c(E, 0u);
+    uint64_t sum = 0;
+    const uint64_t cap = uint64_t(T) * K;
+    for (uint32_t e = 0; e < E; ++e) {
+        const uint32_t v = std::min(pal[e % npal], T);
+        if (sum + v <= cap) {
+            c[e] = v;
+            sum += v;
+        }
+    }
+    std::shuffle(c.begin(), c.end(), rng);
+    return c;
+}
+
+// Routing with prescribed per-expert counts (sum <= T * K, each <= T, E >= K): tokens in random order take the K
+// experts with the largest remaining counts (distinct per token; exact by the largest-first argument), slots shuffled,
+// leftover slots -1 (unrouted). BF16 routing weights, x~ uniform [-1, 1].
+void fill_routing_counts(std::mt19937_64& rng, const std::vector<uint32_t>& target, uint32_t T, uint32_t K,
+                         uint32_t D, std::vector<int32_t>* ids, std::vector<uint16_t>* wts, std::vector<float>* xt) {
+    const uint32_t E = uint32_t(target.size());
+    std::vector<uint32_t> rem(target), order(T), cand(E);
+    ids->assign(size_t(T) * K, -1);
+    wts->assign(size_t(T) * K, 0u);
+    xt->resize(size_t(T) * D);
+    std::uniform_real_distribution<float> ux(-1.0f, 1.0f), uw(0.05f, 0.3f);
+    std::iota(order.begin(), order.end(), 0u);
+    std::shuffle(order.begin(), order.end(), rng);
+    for (uint32_t i = 0; i < T; ++i) {
+        std::iota(cand.begin(), cand.end(), 0u);
+        std::shuffle(cand.begin(), cand.end(), rng);
+        std::stable_sort(cand.begin(), cand.end(), [&](uint32_t a, uint32_t b) { return rem[a] > rem[b]; });
+        int32_t* row = ids->data() + size_t(order[i]) * K;
+        for (uint32_t j = 0; j < K && j < E && rem[cand[j]] > 0u; ++j) {
+            row[j] = int32_t(cand[j]);
+            --rem[cand[j]];
+        }
+        std::shuffle(row, row + K, rng);
+    }
+    bool exact = true;
+    for (uint32_t e = 0; e < E; ++e) exact = exact && rem[e] == 0u;
+    CHECK(exact);
+    for (size_t s = 0; s < ids->size(); ++s) {
+        if ((*ids)[s] >= 0) (*wts)[s] = f2bf(uw(rng));
+    }
+    for (float& v : *xt) v = ux(rng);
+}
+
+// Decode/verify routing where draft rows share hot experts: each slot draws from a `pool`-expert hot set with
+// probability p_hot (else uniform over E), distinct per row.
+void fill_routing_corr(std::mt19937_64& rng, uint32_t E, uint32_t K, uint32_t D, uint32_t rows, uint32_t pool,
+                       double p_hot, std::vector<int32_t>* ids, std::vector<uint16_t>* wts, std::vector<float>* xt) {
+    ids->assign(size_t(rows) * K, -1);
+    wts->resize(size_t(rows) * K);
+    xt->resize(size_t(rows) * D);
+    std::uniform_real_distribution<float> ux(-1.0f, 1.0f), uw(0.05f, 0.3f);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::vector<int32_t> hot(E);
+    std::iota(hot.begin(), hot.end(), 0);
+    std::shuffle(hot.begin(), hot.end(), rng);
+    for (uint32_t r = 0; r < rows; ++r) {
+        int32_t* row = ids->data() + size_t(r) * K;
+        for (uint32_t j = 0; j < K; ++j) {
+            int32_t pick = -1;
+            bool dup = true;
+            while (dup) {
+                pick = (u01(rng) < p_hot) ? hot[rng() % pool] : int32_t(rng() % E);
+                dup = std::find(row, row + j, pick) != row + j;
+            }
+            row[j] = pick;
+            (*wts)[size_t(r) * K + j] = f2bf(uw(rng));
+        }
+        for (uint32_t k = 0; k < D; ++k) (*xt)[size_t(r) * D + k] = ux(rng);
+    }
+}
+
+// Per-mode tile storage: [ind_gu 256 B][ind_dn 256 B][tiles_gu 6 * mt uint4][tiles_dn 4 * mt uint4] (tier layout of
+// qw4_dq_moe_nax_scan_p6m; the legacy scans write their 2 * mt lists into tier 0 of the same layout).
+struct P6mTiles {
+    MetalBuffer buf;
+    uint32_t mt = 0;
+    uint64_t gu_off(uint32_t t, uint32_t b) const { return 512u + (uint64_t(t) * 2u + b) * mt * 16u; }
+    uint64_t dn_off(uint32_t t, uint32_t b) const { return 512u + 6ull * mt * 16u + (uint64_t(t) * 2u + b) * mt * 16u; }
+    BufferView tgu(uint32_t t, uint32_t b) const { return buf.view(gu_off(t, b), uint64_t(mt) * 16u); }
+    BufferView tdn(uint32_t t, uint32_t b) const { return buf.view(dn_off(t, b), uint64_t(mt) * 16u); }
+    uint64_t ind_gu(uint32_t t, uint32_t b) const { return buf.gpu_addr + (uint64_t(t) * 2u + b) * 12u; }
+    uint64_t ind_dn(uint32_t t, uint32_t b) const { return buf.gpu_addr + 256u + (uint64_t(t) * 2u + b) * 12u; }
+};
+
+bool p6m_tiles(Gpu& g, P6mTiles* t, uint32_t mt) {
+    t->mt = mt;
+    t->buf = alloc(g, 512u + 10ull * mt * 16u);
+    return t->buf.valid();
+}
+
+// Scan tiles / indirect grids == CPU model (every mode, both buckets, every tier).
+bool p6m_check_tiles(const P6mTiles& tl, const P6mModel& m, uint32_t D, uint32_t I) {
+    const auto* base = static_cast<const uint8_t*>(tl.buf.host_ptr);
+    const auto* ig = reinterpret_cast<const uint32_t*>(base);
+    const auto* id = reinterpret_cast<const uint32_t*>(base + 256);
+    bool ok = true;
+    auto cmp = [&](const uint32_t* ind, uint64_t off, const std::vector<P6mTile>& v, uint32_t ny) {
+        if (ind[0] != uint32_t(v.size()) || ind[1] != ny || ind[2] != 1u) {
+            ok = false;
+            return;
+        }
+        const auto* tp = reinterpret_cast<const uint32_t*>(base + off);
+        for (size_t k = 0; k < v.size(); ++k) {
+            if (tp[4 * k] != v[k].e || tp[4 * k + 1] != v[k].row0 || tp[4 * k + 2] != v[k].nrows ||
+                tp[4 * k + 3] != v[k].bm) {
+                ok = false;
+            }
+        }
+    };
+    for (uint32_t b = 0; b < 2u; ++b) {
+        for (uint32_t t = 0; t < 3u; ++t) cmp(ig + (t * 2u + b) * 3u, tl.gu_off(t, b), m.gu[b][t], I / 128u);
+        for (uint32_t t = 0; t < 2u; ++t) cmp(id + (t * 2u + b) * 3u, tl.dn_off(t, b), m.dn[b][t], D / 128u);
+    }
+    return ok;
+}
+
+// One routed-MoE prefill call over a workspace laid out by dq_moe_nax_layout().
+struct P6mCall {
+    const ExpertSet*   es = nullptr;
+    const MetalBuffer* ws = nullptr;
+    DqMoeNaxLayout     L{};
+    BufferView         ids, wts, xt;  // [tok * K] I32, [tok * K] BF16, [tok, D] BF16 x~
+    uint32_t           tok = 0, K = 8;
+    uint64_t           seed = 0x55AA1234CAFEBEEFull;
+    uint32_t na() const { return tok * K; }
+    BufferView v(uint64_t off, uint64_t bytes) const { return ws->view(off, bytes); }
+    Qw4DqMoeNaxParams params(uint32_t mt, uint32_t bucket) const {
+        Qw4DqMoeNaxParams p{};
+        p.n_assign = na(); p.top_k = K; p.d_model = es->D; p.d_ff = es->I; p.tokens = tok;
+        p.n_experts = es->E; p.max_tiles = mt; p.x_stride = es->D;
+        p.sign_mode = 2u; p.seed_lo = uint32_t(seed); p.seed_hi = uint32_t(seed >> 32);
+        p.bucket = bucket;
+        return p;
+    }
+};
+
+struct P6mPipes {
+    MetalPipeline scan_p6m, scan_p6k, scan_p6j, bucket;
+    MetalPipeline old16[2], old32[2], gu[3][2], old_dn[2], dn[2][2];
+};
+
+bool p6m_pipes(Gpu& g, P6mPipes* P) {
+    struct Item {
+        const char*    name;
+        MetalPipeline* p;
+    };
+    const Item items[] = {
+        {"qw4_dq_moe_nax_scan_p6m", &P->scan_p6m},
+        {"qw4_dq_moe_nax_scan_p6k", &P->scan_p6k},
+        {"qw4_dq_moe_nax_scan_p6j", &P->scan_p6j},
+        {"qw4_dq_moe_nax_bucket", &P->bucket},
+        {"qw4_dq_moe_nax_gate_up_gather_bm16_i8", &P->old16[0]},
+        {"qw4_dq_moe_nax_gate_up_gather_bm16_i4", &P->old16[1]},
+        {"qw4_dq_moe_nax_gate_up_gather_i8", &P->old32[0]},
+        {"qw4_dq_moe_nax_gate_up_gather_i4", &P->old32[1]},
+        {"qw4_dq_moe_nax_gate_up_gather_p6m_bm16_i8", &P->gu[0][0]},
+        {"qw4_dq_moe_nax_gate_up_gather_p6m_bm16_i4", &P->gu[0][1]},
+        {"qw4_dq_moe_nax_gate_up_gather_bm32_i8", &P->gu[1][0]},
+        {"qw4_dq_moe_nax_gate_up_gather_bm32_i4", &P->gu[1][1]},
+        {"qw4_dq_moe_nax_gate_up_gather_bm64_i8", &P->gu[2][0]},
+        {"qw4_dq_moe_nax_gate_up_gather_bm64_i4", &P->gu[2][1]},
+        {"qw4_dq_moe_nax_down_bm32_bn128_i8", &P->old_dn[0]},
+        {"qw4_dq_moe_nax_down_bm32_bn128_i4", &P->old_dn[1]},
+        {"qw4_dq_moe_nax_down_p6m_bm32_bn128_i8", &P->dn[0][0]},
+        {"qw4_dq_moe_nax_down_p6m_bm32_bn128_i4", &P->dn[0][1]},
+        {"qw4_dq_moe_nax_down_bm64_bn128_i8", &P->dn[1][0]},
+        {"qw4_dq_moe_nax_down_bm64_bn128_i4", &P->dn[1][1]},
+    };
+    bool ok = true;
+    for (const Item& it : items) {
+        ++g_checks;
+        const Status st = g.dev->get_pipeline(it.name, it.p);
+        if (!st.ok()) {
+            ++g_fail;
+            ok = false;
+            std::fprintf(stderr, "FAIL get_pipeline(%s): %s\n", it.name, st.message.c_str());
+        }
+    }
+    return ok;
+}
+
+// Kernel set of one pipeline variant: scan + per-(tier, bucket) gate_up / down pipelines (nullptr = not dispatched).
+struct P6mKs {
+    const MetalPipeline* scan = nullptr;
+    uint32_t             mode = 0;
+    const MetalPipeline* gu[3][2] = {};
+    uint32_t             gu_th[3] = {128u, 128u, 128u};  // every tier 128 threads (BM 64 = two 32-row halves)
+    const MetalPipeline* dn[2][2] = {};
+    uint32_t             dn_th[2] = {128u, 128u};
+};
+
+// P6M scan + tier kernels; old16 / old_dn swap tier 0 for the legacy P6K bm16 / P6J down_bm32_bn128 kernels.
+P6mKs p6m_ks(const P6mPipes& P, uint32_t mode, bool old16 = false, bool old_dn = false) {
+    P6mKs k;
+    k.scan = &P.scan_p6m;
+    k.mode = mode;
+    for (uint32_t b = 0; b < 2u; ++b) {
+        k.gu[0][b] = old16 ? &P.old16[b] : &P.gu[0][b];
+        k.gu[1][b] = &P.gu[1][b];
+        k.gu[2][b] = &P.gu[2][b];
+        k.dn[0][b] = old_dn ? &P.old_dn[b] : &P.dn[0][b];
+        k.dn[1][b] = &P.dn[1][b];
+    }
+    return k;
+}
+
+// Legacy pipelines: P6K (scan_p6k + zero-copy bm16 gate_up) | P6J tiling + P6H dual-pass BM32 gather; down BM32x128.
+P6mKs p6m_ks_legacy(const P6mPipes& P, bool p6j) {
+    P6mKs k;
+    k.scan = p6j ? &P.scan_p6j : &P.scan_p6k;
+    for (uint32_t b = 0; b < 2u; ++b) {
+        k.gu[0][b] = p6j ? &P.old32[b] : &P.old16[b];
+        k.dn[0][b] = &P.old_dn[b];
+    }
+    return k;
+}
+
+// Keep only the buckets a layer actually has (the host knows its bucket masks; tiers are always all dispatched).
+P6mKs p6m_ks_buckets(P6mKs k, uint32_t gu_b, uint32_t dn_b) {
+    for (uint32_t b = 0; b < 2u; ++b) {
+        if (b != gu_b) for (uint32_t t = 0; t < 3u; ++t) k.gu[t][b] = nullptr;
+        if (b != dn_b) for (uint32_t t = 0; t < 2u; ++t) k.dn[t][b] = nullptr;
+    }
+    return k;
+}
+
+void p6m_enc_scan(Gpu& g, const P6mCall& c, const P6mTiles& tl, const P6mKs& ks, const MetalPipeline& bucket) {
+    const uint32_t E = c.es->E, na = c.na();
+    const Qw4DqMoeNaxParams p = c.params(tl.mt, ks.mode << kP6mModeShift);
+    const BufferView offsets = c.v(c.L.offsets, (uint64_t(E) + 1u) * 4u);
+    const BufferView counts = c.v(c.L.counts, uint64_t(E) * 4u);
+    const BufferView sorted = c.v(c.L.sorted, uint64_t(na) * 4u);
+    const BufferView invv = c.v(c.L.inv, uint64_t(na) * 4u);
+    const BufferView bsc[9] = {c.ids, c.es->refs.view(), offsets, counts,
+                               tl.buf.view(tl.gu_off(0, 0), 6ull * tl.mt * 16u),
+                               tl.buf.view(tl.dn_off(0, 0), 4ull * tl.mt * 16u), tl.buf.view(0, 72u),
+                               tl.buf.view(256u, 48u), invv};
+    g.s->dispatch_threadgroups(*ks.scan, 1u, 1u, 1u, 1024u, 1u, 1u, bsc, 9u, &p, sizeof p);
+    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+    const BufferView bbk[5] = {c.ids, offsets, counts, sorted, invv};
+    g.s->dispatch_threadgroups(bucket, E, 1u, 1u, 256u, 1u, 1u, bbk, 5u, &p, sizeof p);
+    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+}
+
+// All gate_up tiers / buckets back to back (disjoint hs rows: no barrier between them).
+void p6m_enc_gu(Gpu& g, const P6mCall& c, const P6mTiles& tl, const P6mKs& ks) {
+    const uint32_t na = c.na();
+    const BufferView sorted = c.v(c.L.sorted, uint64_t(na) * 4u);
+    const BufferView hs = c.v(c.L.hs, uint64_t(na) * c.es->I * 2u);
+    for (uint32_t t = 0; t < 3u; ++t) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (ks.gu[t][b] == nullptr) continue;
+            const Qw4DqMoeNaxParams p = c.params(tl.mt, b | (ks.mode << kP6mModeShift));
+            const BufferView bufs[6] = {c.es->refs.view(), c.xt, tl.tgu(t, b), sorted, hs, c.es->refs.view()};
+            g.s->dispatch_threadgroups_indirect(*ks.gu[t][b], tl.ind_gu(t, b), ks.gu_th[t], 1u, 1u, bufs, 6u, &p,
+                                                sizeof p, 0u);
+        }
+    }
+}
+
+void p6m_enc_dn(Gpu& g, const P6mCall& c, const P6mTiles& tl, const P6mKs& ks) {
+    const uint32_t na = c.na();
+    const BufferView sorted = c.v(c.L.sorted, uint64_t(na) * 4u);
+    const BufferView hs = c.v(c.L.hs, uint64_t(na) * c.es->I * 2u);
+    const BufferView ys = c.v(c.L.ys, uint64_t(na) * c.es->D * 2u);
+    for (uint32_t t = 0; t < 2u; ++t) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (ks.dn[t][b] == nullptr) continue;
+            const Qw4DqMoeNaxParams p = c.params(tl.mt, b | (ks.mode << kP6mModeShift));
+            const BufferView bufs[6] = {c.es->refs.view(), hs, tl.tdn(t, b), sorted, c.wts, ys};
+            g.s->dispatch_threadgroups_indirect(*ks.dn[t][b], tl.ind_dn(t, b), ks.dn_th[t], 1u, 1u, bufs, 6u, &p,
+                                                sizeof p, 0u);
+        }
+    }
+}
+
+struct P6mOut {
+    std::vector<uint16_t> hs;     // sorted order [nv, I]
+    std::vector<uint16_t> ys;     // assignment order [na, D]
+    std::vector<uint8_t>  valid;  // per assignment
+    uint32_t              nv = 0;
+};
+
+void p6m_read(const P6mCall& c, const int32_t* ids, P6mOut* o) {
+    const uint32_t na = c.na(), D = c.es->D, I = c.es->I, E = c.es->E;
+    const auto* off = static_cast<const uint32_t*>(c.v(c.L.offsets, (uint64_t(E) + 1u) * 4u).host_ptr);
+    o->nv = std::min(off[E], na);
+    const auto* hp = static_cast<const uint16_t*>(c.v(c.L.hs, uint64_t(na) * I * 2u).host_ptr);
+    o->hs.assign(hp, hp + size_t(o->nv) * I);
+    const auto* yp = static_cast<const uint16_t*>(c.v(c.L.ys, uint64_t(na) * D * 2u).host_ptr);
+    const auto* ip = static_cast<const uint32_t*>(c.v(c.L.inv, uint64_t(na) * 4u).host_ptr);
+    o->ys.assign(size_t(na) * D, 0u);
+    o->valid.assign(na, 0u);
+    for (uint32_t s = 0; s < na; ++s) {
+        if (ids[s] < 0 || uint32_t(ids[s]) >= E) {
+            CHECK(ip[s] == 0xFFFFFFFFu);
+            continue;
+        }
+        CHECK(ip[s] < na);
+        if (ip[s] < na) {
+            o->valid[s] = 1u;
+            std::memcpy(o->ys.data() + size_t(s) * D, yp + size_t(ip[s]) * D, size_t(D) * 2u);
+        }
+    }
+}
+
+size_t p6m_bitdiff(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    if (a.size() != b.size()) return std::max(a.size(), b.size());
+    size_t n = 0;
+    for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i] ? 1u : 0u;
+    return n;
+}
+
+// max |a - ref| / max |ref| over the valid assignment rows of ys; counts non-finite outputs.
+double p6m_rel(const P6mOut& a, const P6mOut& ref, uint32_t D, size_t* nonfin, double* maxref) {
+    double md = 0.0, mr = 0.0;
+    *nonfin = 0;
+    for (size_t s = 0; s < ref.valid.size(); ++s) {
+        if (!ref.valid[s] || s >= a.valid.size() || !a.valid[s]) continue;
+        for (uint32_t c = 0; c < D; ++c) {
+            const double x = bf2f(a.ys[s * D + c]), r = bf2f(ref.ys[s * D + c]);
+            if (!std::isfinite(x) || !std::isfinite(r)) ++*nonfin;
+            md = std::max(md, std::fabs(x - r));
+            mr = std::max(mr, std::fabs(r));
+        }
+    }
+    *maxref = mr;
+    return md / std::max(mr, 1e-30);
+}
+
+// G0 for the P6M NAX prefill: scan tiles == CPU model (6 modes), every mode within tolerance of the P6K pipeline and of
+// the FP64 oracle, a bit-diff ladder (a: same tiles, new vs legacy kernel; b: forced BM 16 vs 32 vs 64 through the
+// shared single-XT template), and (c) the STRICT chunk-grid sub-pass invariance of the adaptive mode (0 bits) with a
+// CPU proof that the sub-pass really moves rows to another tier.
+void test_dq_moe_nax_p6m(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok()) {
+        std::printf("[dq_moe_nax_p6m] no Metal 4 NAX pipelines -> skipped\n");
+        return;
+    }
+    P6mPipes P;
+    if (!p6m_pipes(g, &P)) return;
+    struct Shape {
+        uint32_t D, I, E, T;
+        bool     neg1;
+        uint32_t oracle_stride;  // 0 = no FP64 oracle
+        bool     all_tiers;      // adaptive must populate every tier + the sub-pass must change some row's tier
+    };
+    const Shape shapes[] = {
+        {256u, 256u, 32u, 200u, false, 3u, true},
+        {384u, 256u, 24u, 101u, true, 3u, false},   // odd T, KG = 3, -1 unrouted ids
+        {2176u, 256u, 16u, 60u, false, 5u, false},  // gate_up K / 128 = 17 > 16: FP32 per-K-group scale fallback
+        {256u, 2176u, 16u, 60u, false, 5u, false},  // down    K / 128 = 17 > 16: FP32 per-K-group scale fallback
+        {2048u, 512u, 32u, 200u, false, 0u, true},  // 35B geometry
+    };
+    constexpr uint32_t K = 8;
+    for (const Shape& sh : shapes) {
+        const uint32_t D = sh.D, I = sh.I, E = sh.E, T = sh.T, n = T * K;
+        ExpertSet es;
+        if (!make_experts(g, &es, E, D, I, 0x6D00ull + D * 3u + I + T,
+                          [](uint32_t e) { return (e % 2u == 0u) ? 8u : 4u; }, [](uint32_t) { return 128u; },
+                          sh.oracle_stride != 0u)) {
+            CHECK(false);
+            return;
+        }
+        std::mt19937_64 rng(0x506D6E61ull + D + I + T);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing_counts(rng, p6m_counts(rng, E, T, K), T, K, D, &ids, &wts, &xt);
+        if (sh.neg1) {
+            for (uint32_t s = 5u; s < n; s += 13u) {
+                ids[s] = -1;
+                wts[s] = 0u;
+            }
+        }
+        std::vector<uint16_t> xb(xt.size());
+        for (size_t i = 0; i < xt.size(); ++i) {
+            xb[i] = f2bf(xt[i]);
+            xt[i] = bf2f(xb[i]);
+        }
+        const DqMoeNaxLayout L = dq_moe_nax_layout(T, K, E, D, I);
+        MetalBuffer bids = alloc(g, uint64_t(n) * 4), bw = alloc(g, uint64_t(n) * 2), bx = alloc(g, uint64_t(T) * D * 2),
+                    ws = alloc(g, L.total);
+        P6mTiles tl;
+        if (!bids.valid() || !bw.valid() || !bx.valid() || !ws.valid() || !p6m_tiles(g, &tl, L.max_tiles)) {
+            CHECK(false);
+            return;
+        }
+        std::memcpy(bids.host_ptr, ids.data(), size_t(n) * 4);
+        std::memcpy(bw.host_ptr, wts.data(), size_t(n) * 2);
+        std::memcpy(bx.host_ptr, xb.data(), xb.size() * 2);
+        P6mCall base;
+        base.es = &es;
+        base.ws = &ws;
+        base.L = L;
+        base.K = K;
+        auto run = [&](const P6mKs& ks, uint32_t tok_off, uint32_t tok, P6mOut* out) {
+            P6mCall c = base;
+            c.tok = tok;
+            c.ids = bids.view(uint64_t(tok_off) * K * 4u, uint64_t(tok) * K * 4u);
+            c.wts = bw.view(uint64_t(tok_off) * K * 2u, uint64_t(tok) * K * 2u);
+            c.xt = bx.view(uint64_t(tok_off) * D * 2u, uint64_t(tok) * D * 2u);
+            std::memset(ws.host_ptr, 0xFF, ws.size);
+            std::memset(tl.buf.host_ptr, 0xFF, tl.buf.size);
+            CHECK_OK(run_frame(g, [&]() -> Status {
+                p6m_enc_scan(g, c, tl, ks, P.bucket);
+                p6m_enc_gu(g, c, tl, ks);
+                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                p6m_enc_dn(g, c, tl, ks);
+                return Status::Ok();
+            }));
+            p6m_read(c, ids.data() + size_t(tok_off) * K, out);
+        };
+
+        P6mOut o_p6k, o_p6j, o_mode[kP6mModes], o_f16_old, o_f16_olddn, o_sub;
+        run(p6m_ks_legacy(P, false), 0u, T, &o_p6k);
+        run(p6m_ks_legacy(P, true), 0u, T, &o_p6j);
+        bool tiles_ok = true;
+        std::printf("  [p6m] D=%u I=%u E=%u T=%u%s tiles gu{16,32,64} dn{32,64}:", D, I, E, T,
+                    sh.neg1 ? " -1ids" : "");
+        P6mModel m_full;
+        for (uint32_t m = 0; m < kP6mModes; ++m) {
+            run(p6m_ks(P, m), 0u, T, &o_mode[m]);
+            const P6mModel mm = p6m_model(ids.data(), n, es, m);
+            tiles_ok = p6m_check_tiles(tl, mm, D, I) && tiles_ok;
+            size_t ng[3] = {0, 0, 0}, nd[2] = {0, 0};
+            for (uint32_t b = 0; b < 2u; ++b) {
+                for (uint32_t t = 0; t < 3u; ++t) ng[t] += mm.gu[b][t].size();
+                for (uint32_t t = 0; t < 2u; ++t) nd[t] += mm.dn[b][t].size();
+            }
+            std::printf(" %s={%zu,%zu,%zu|%zu,%zu}", p6m_mode_name(m), ng[0], ng[1], ng[2], nd[0], nd[1]);
+            if (m == kP6mAdaptive) {
+                m_full = mm;
+                if (sh.all_tiers) CHECK(ng[0] > 0u && ng[1] > 0u && ng[2] > 0u && nd[0] > 0u && nd[1] > 0u);
+            }
+        }
+        std::printf("\n");
+        CHECK(tiles_ok);
+        run(p6m_ks(P, kP6mForce16, true, true), 0u, T, &o_f16_old);
+        run(p6m_ks(P, kP6mForce16, false, true), 0u, T, &o_f16_olddn);
+
+        // Tolerance: every pipeline vs the P6K pipeline (FAST tier, different NAX K-order per descriptor).
+        for (uint32_t m = 0; m <= kP6mModes; ++m) {
+            const P6mOut& o = (m == kP6mModes) ? o_p6j : o_mode[m];
+            size_t nonfin = 0;
+            double mr = 0.0;
+            const double rel = p6m_rel(o, o_p6k, D, &nonfin, &mr);
+            CHECK(o.valid == o_p6k.valid);
+            CHECK(nonfin == 0u && mr > 1e-3 && rel <= 3e-3);
+            if (rel > 3e-3 || nonfin != 0u) {
+                std::printf("  [p6m] %s vs P6K: rel=%.3e nonfin=%zu (lim 3.0e-03)\n",
+                            m == kP6mModes ? "p6j" : p6m_mode_name(m), rel, nonfin);
+            }
+        }
+        // Ladder (a): same tiles, new single-XT kernel vs legacy kernel (codegen / single-vs-dual pass).
+        const size_t a_gu16 = p6m_bitdiff(o_mode[kP6mForce16].hs, o_f16_old.hs);
+        const size_t a_gu32 = p6m_bitdiff(o_mode[kP6mForce32].hs, o_p6j.hs);
+        const size_t a_dn32 = p6m_bitdiff(o_mode[kP6mForce16].ys, o_f16_olddn.ys);
+        // Ladder (b): forced tiers through the shared templates (NAX tier invariance).
+        const size_t b_gu16_32 = p6m_bitdiff(o_mode[kP6mForce16].hs, o_mode[kP6mForce32].hs);
+        const size_t b_gu16_64 = p6m_bitdiff(o_mode[kP6mForce16].hs, o_mode[kP6mForce64].hs);
+        const size_t b_gu32_64 = p6m_bitdiff(o_mode[kP6mForce32].hs, o_mode[kP6mForce64].hs);
+        const size_t b_ys16_32 = p6m_bitdiff(o_mode[kP6mForce16].ys, o_mode[kP6mForce32].ys);
+        const size_t b_ys32_64 = p6m_bitdiff(o_mode[kP6mForce32].ys, o_mode[kP6mForce64].ys);
+        const size_t b_ad_p6k = p6m_bitdiff(o_mode[kP6mAdaptive].ys, o_p6k.ys);
+        std::printf("  [p6m] ladder (a) same tiles new-vs-legacy: gu16 %zu, gu32(single-XT vs P6H dual) %zu, dn32 %zu "
+                    "| (b) tiers: hs 16v32 %zu, 16v64 %zu, 32v64 %zu; ys 16v32 %zu, 32v64 %zu; adaptive vs P6K ys %zu "
+                    "(of %zu hs / %zu ys)\n",
+                    a_gu16, a_gu32, a_dn32, b_gu16_32, b_gu16_64, b_gu32_64, b_ys16_32, b_ys32_64, b_ad_p6k,
+                    o_p6k.hs.size(), o_p6k.ys.size());
+        // BM 64 = two 32-row halves on the BM 32 descriptor at the same in-op row offsets (64-row tiles start on the
+        // 32-row grid of the BM 32 tiling of each expert) and the same per-element chain => strict 0 bits.
+        CHECK(b_gu32_64 == 0u);
+        CHECK(b_ys32_64 == 0u);
+
+        // (c) chunk-grid sub-pass invariance of the adaptive and greedy tilings (strict 0 bits) + non-vacuity.
+        for (uint32_t mode : {kP6mAdaptive, kP6mGreedy}) {
+            const uint32_t sub_off = (T >= 104u) ? 64u : 0u, sub_len = 40u;
+            run(p6m_ks(P, mode), sub_off, sub_len, &o_sub);
+            const P6mModel m_sub = p6m_model(ids.data() + size_t(sub_off) * K, sub_len * K, es, mode);
+            const P6mModel m_ref = (mode == kP6mAdaptive) ? m_full : p6m_model(ids.data(), n, es, mode);
+            CHECK(p6m_check_tiles(tl, m_sub, D, I));
+            size_t sub_bits = 0, moved_gu = 0, moved_dn = 0;
+            for (uint32_t s = 0; s < sub_len * K; ++s) {
+                const uint32_t a = sub_off * K + s;
+                CHECK(o_sub.valid[s] == o_mode[mode].valid[a]);
+                if (!o_sub.valid[s]) continue;
+                for (uint32_t c = 0; c < D; ++c) {
+                    if (o_sub.ys[size_t(s) * D + c] != o_mode[mode].ys[size_t(a) * D + c]) ++sub_bits;
+                }
+                moved_gu += m_sub.gu_tier_a[s] != m_ref.gu_tier_a[a] ? 1u : 0u;
+                moved_dn += m_sub.dn_tier_a[s] != m_ref.dn_tier_a[a] ? 1u : 0u;
+            }
+            std::printf("  [p6m] %s [%u,%u) sub-pass vs T=%u full pass: %zu differing BF16 outputs "
+                        "(rows that changed tier: gate_up %zu, down %zu)\n",
+                        p6m_mode_name(mode), sub_off, sub_off + sub_len, T, sub_bits, moved_gu, moved_dn);
+            CHECK(sub_bits == 0u);
+            if (sh.all_tiers && mode == kP6mAdaptive) CHECK(moved_gu > 0u && moved_dn > 0u);
+        }
+
+        // FP64 oracle (sampled assignments).
+        if (sh.oracle_stride != 0u) {
+            for (uint32_t m : {kP6mAdaptive, kP6mForce64, kP6mGreedy}) {
+                double max_err = 0.0, max_ref = 0.0;
+                std::vector<double> ht_ref;
+                std::vector<float> ye_ref;
+                uint32_t cnt = 0;
+                for (uint32_t s = 0; s < n; ++s) {
+                    if (ids[s] < 0) continue;
+                    if ((cnt++ % sh.oracle_stride) != 0u) continue;
+                    oracle_pair(es, uint32_t(ids[s]), &xt[size_t(s / K) * D], bf2f(wts[s]), base.seed, &ht_ref,
+                                &ye_ref);
+                    for (uint32_t c = 0; c < D; ++c) {
+                        const double gv = bf2f(o_mode[m].ys[size_t(s) * D + c]);
+                        max_err = std::max(max_err, std::fabs(gv - double(ye_ref[c])));
+                        max_ref = std::max(max_ref, std::fabs(double(ye_ref[c])));
+                    }
+                }
+                const double rel = max_err / std::max(max_ref, 1e-30);
+                std::printf("  [p6m] %s vs FP64 oracle (D=%u I=%u T=%u): rel=%.3e\n", p6m_mode_name(m), D, I, T, rel);
+                CHECK(max_ref > 1e-3 && rel < 1.0 / 32.0);
+            }
+        }
+    }
+}
+
+// Paired micro-ABBA of the P6M NAX prefill at 35B geometry (E=256 K=8 D=2048 I=512): gate_up alone, down alone and the
+// full routed MoE (scan + bucket + gate_up + down), dq-dn8 (INT4 gu / INT8 dn) and q4 (INT4 gu / INT4 dn).
+void bench_dq_moe_nax_p6m(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok()) {
+        std::printf("[dq_moe_nax_p6m_bench] no Metal 4 NAX pipelines -> skipped\n");
+        return;
+    }
+    P6mPipes P;
+    if (!p6m_pipes(g, &P)) return;
+    constexpr uint32_t E = 256, K = 8, D = 2048, I = 512, TMAX = 2048, ITERS = 4;
+    ExpertSet es4, es8, es_dn8;
+    if (!make_experts(g, &es4, E, D, I, 0x6E04ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false) ||
+        !make_experts(g, &es8, E, D, I, 0x6E08ull, [](uint32_t) { return 8u; }, [](uint32_t) { return 128u; }, false) ||
+        !make_experts(g, &es_dn8, E, D, I, 0x6ED8ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false)) {
+        CHECK(false);
+        return;
+    }
+    {
+        auto* r8 = static_cast<const Qw4DqExpertRef*>(es8.refs.host_ptr);
+        auto* rm = static_cast<Qw4DqExpertRef*>(es_dn8.refs.host_ptr);
+        for (uint32_t e = 0; e < E; ++e) {
+            rm[e].down_q = r8[e].down_q;
+            rm[e].down_s = r8[e].down_s;
+            rm[e].bits_dn = 8u;
+            rm[e].scale_flags = (rm[e].scale_flags & QW4_DQ_SCALE_GU_BF16) | (r8[e].scale_flags & QW4_DQ_SCALE_DN_BF16);
+        }
+    }
+    const DqMoeNaxLayout LMAX = dq_moe_nax_layout(TMAX, K, E, D, I);
+    MetalBuffer bids = alloc(g, uint64_t(TMAX) * K * 4), bw = alloc(g, uint64_t(TMAX) * K * 2),
+                bx = alloc(g, uint64_t(TMAX) * D * 2), ws = alloc(g, LMAX.total);
+    // Tile sets: [0] P6K, [1] P6J, [2 + m] P6M mode m (all share the ONE workspace: identical offsets / sorted / inv).
+    constexpr uint32_t kSets = 2u + kP6mModes;
+    P6mTiles tls[kSets];
+    bool ok = bids.valid() && bw.valid() && bx.valid() && ws.valid();
+    for (uint32_t i = 0; i < kSets; ++i) ok = p6m_tiles(g, &tls[i], LMAX.max_tiles) && ok;
+    if (!ok) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t kBenchShard = 5;
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es4.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es4.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es8.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es_dn8.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es_dn8.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, ws));
+    for (uint32_t i = 0; i < kSets; ++i) CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, tls[i].buf));
+    CHECK_OK(g.dev->commit_residency_shards());
+    CHECK_OK(g.dev->warmup_wire_buffer(es4.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(es8.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(es_dn8.blob.view()));
+
+    std::printf("\n== Phase M DynamoQ MoE NAX adaptive-BM paired ABBA (E=%u K=%u D=%u I=%u, %u iters; base = P6K) ==\n",
+                E, K, D, I, ITERS);
+    for (uint32_t T : {128u, 512u, 1024u, 2048u}) {
+        const uint32_t n = T * K;
+        std::mt19937_64 rng(0x6DB000ull + T);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing(rng, E, K, D, &ids, &wts, &xt, T);
+        auto* xbp = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < xt.size(); ++i) xbp[i] = f2bf(xt[i]);
+        std::memcpy(bids.host_ptr, ids.data(), ids.size() * 4);
+        std::memcpy(bw.host_ptr, wts.data(), wts.size() * 2);
+        const DqMoeNaxLayout L = dq_moe_nax_layout(T, K, E, D, I);
+        for (bool dn8 : {true, false}) {
+            const ExpertSet& es = dn8 ? es_dn8 : es4;
+            const uint32_t dn_b = dn8 ? 0u : 1u, dn_bits = dn8 ? 8u : 4u;
+            P6mCall c;
+            c.es = &es;
+            c.ws = &ws;
+            c.L = L;
+            c.tok = T;
+            c.K = K;
+            c.ids = bids.view(0, uint64_t(n) * 4u);
+            c.wts = bw.view(0, uint64_t(n) * 2u);
+            c.xt = bx.view(0, uint64_t(T) * D * 2u);
+            P6mKs ks[kSets];
+            ks[0] = p6m_ks_buckets(p6m_ks_legacy(P, false), 1u, dn_b);
+            ks[1] = p6m_ks_buckets(p6m_ks_legacy(P, true), 1u, dn_b);
+            for (uint32_t m = 0; m < kP6mModes; ++m) ks[2u + m] = p6m_ks_buckets(p6m_ks(P, m), 1u, dn_b);
+            // Prep: every scan (identical offsets / counts) each followed by the bucket pass -> all tile sets valid.
+            CHECK_OK(run_frame(g, [&]() -> Status {
+                for (uint32_t i = 0; i < kSets; ++i) p6m_enc_scan(g, c, tls[i], ks[i], P.bucket);
+                return Status::Ok();
+            }));
+            auto gu_only = [&](uint32_t i) {
+                return [&, i]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_gu(g, c, tls[i], ks[i]);
+                    }
+                    return Status::Ok();
+                };
+            };
+            auto dn_only = [&](uint32_t i) {
+                return [&, i]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_dn(g, c, tls[i], ks[i]);
+                    }
+                    return Status::Ok();
+                };
+            };
+            auto full = [&](uint32_t i) {
+                return [&, i]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_scan(g, c, tls[i], ks[i], P.bucket);
+                        p6m_enc_gu(g, c, tls[i], ks[i]);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_dn(g, c, tls[i], ks[i]);
+                    }
+                    return Status::Ok();
+                };
+            };
+            const char* prof = dn8 ? "dq-dn8" : "q4";
+            const double gu_bytes = double(E) * 2.0 * I * D * 0.5 + double(n) * (D + I) * 2.0;
+            const double dn_bytes = double(E) * D * I * dn_bits / 8.0 + double(n) * (I + D) * 2.0;
+            const double full_bytes =
+                double(E) * (2.0 * I * D * 0.5 + D * I * dn_bits / 8.0) + double(n) * (D * 2.0 + I * 2.0) * 2.0;
+            char lbl[112];
+            if (dn8) {  // gate_up is INT4 in both profiles: measure it once
+                std::snprintf(lbl, sizeof lbl, "T=%u gu P6J dual-pass BM32", T);
+                dq_abba_pair(g, lbl, gu_bytes, ITERS, gu_only(0u), gu_only(1u));
+                for (uint32_t m : {kP6mForce16, kP6mForce32, kP6mForce64, kP6mAdaptive, kP6mSplit, kP6mNo64,
+                                   kP6mGreedy}) {
+                    std::snprintf(lbl, sizeof lbl, "T=%u gu P6M %s (single-XT)", T, p6m_mode_name(m));
+                    dq_abba_pair(g, lbl, gu_bytes, ITERS, gu_only(0u), gu_only(2u + m));
+                }
+            }
+            // down base = P6K = the P6J BM32 kernel on BM32 tiles, so "force32" is the same-tiles kernel comparison.
+            for (uint32_t m : {kP6mForce32, kP6mForce64, kP6mAdaptive, kP6mSplit, kP6mGreedy}) {
+                std::snprintf(lbl, sizeof lbl, "T=%u %s down P6M %s", T, prof, p6m_mode_name(m));
+                dq_abba_pair(g, lbl, dn_bytes, ITERS, dn_only(0u), dn_only(2u + m));
+            }
+            for (uint32_t m : {kP6mAdaptive, kP6mSplit, kP6mNo64, kP6mForce64, kP6mGreedy, kP6mGu16Dn64}) {
+                std::snprintf(lbl, sizeof lbl, "T=%u %s FULL MoE P6M %s", T, prof, p6m_mode_name(m));
+                dq_abba_pair(g, lbl, full_bytes, ITERS, full(0u), full(2u + m));
+            }
+            // Hybrid combo: single scan_p6m(gu16_dn64) + P6K dual-pass BM16 gate_up + P6M adaptive BM32/BM64 down.
+            {
+                P6mKs kh = p6m_ks_buckets(p6m_ks(P, kP6mGu16Dn64, /*old16=*/true, /*old_dn=*/false), 1u, dn_b);
+                P6mKs kf16_dn = p6m_ks_buckets(p6m_ks(P, kP6mForce16, /*old16=*/true, /*old_dn=*/false), 1u, dn_b);
+                auto full_hyb = [&]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_scan(g, c, tls[2u + kP6mGu16Dn64], kh, P.bucket);
+                        p6m_enc_gu(g, c, tls[2u + kP6mGu16Dn64], kh);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_dn(g, c, tls[2u + kP6mGu16Dn64], kh);
+                    }
+                    return Status::Ok();
+                };
+                auto full_f16_dnp6m = [&]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_scan(g, c, tls[2u + kP6mForce16], kf16_dn, P.bucket);
+                        p6m_enc_gu(g, c, tls[2u + kP6mForce16], kf16_dn);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_dn(g, c, tls[2u + kP6mForce16], kf16_dn);
+                    }
+                    return Status::Ok();
+                };
+                std::snprintf(lbl, sizeof lbl, "T=%u %s FULL MoE gu_p6k16+dn_p6m_bm32", T, prof);
+                dq_abba_pair(g, lbl, full_bytes, ITERS, full(0u), full_f16_dnp6m);
+                std::snprintf(lbl, sizeof lbl, "T=%u %s FULL MoE gu_p6k16+dn_p6m_adapt", T, prof);
+                dq_abba_pair(g, lbl, full_bytes, ITERS, full(0u), full_hyb);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P6M STRICT verify / batched-decode MoE (qw4_dq_moe.metal, -fno-fast-math)
+// ---------------------------------------------------------------------------------------------------------
+// P6M merge-walk down_combine variants: [0] BR 1 / 64 t (default) | [1] BR 2 / 64 t | [2] BR 4 / 64 t | [3] BR 4 / 32 t.
+constexpr uint32_t kP6mDcVariants = 4u;
+constexpr uint32_t kP6mDcBr[kP6mDcVariants] = {1u, 2u, 4u, 4u};
+constexpr uint32_t kP6mDcSg[kP6mDcVariants] = {2u, 2u, 2u, 1u};
+const char* const kP6mDcSuf[kP6mDcVariants] = {"", "_br2", "_br4", "_br4_t32"};
+
+struct P6mDecPipes {
+    MetalPipeline plan, plan_p6m, wht, sh_gu8, sh_wht;
+    MetalPipeline q1[3], gpl[3];                               // [i8, i4, i2]
+    MetalPipeline dc_r1[3], dc_n2[3], dc[kP6mDcVariants][3];   // [i8, i4, i4_sh8]; dc[merge-walk variant][kind]
+};
+
+bool p6m_dec_pipes(Gpu& g, P6mDecPipes* P) {
+    std::vector<std::pair<std::string, MetalPipeline*>> items = {
+        {"qw4_dq_moe_plan", &P->plan},
+        {"qw4_dq_moe_plan_p6m", &P->plan_p6m},
+        {"qw4_dq_moe_wht128", &P->wht},
+        {"qw4_dq_sh_gu_nowht_i8", &P->sh_gu8},
+        {"qw4_dq_sh_wht128", &P->sh_wht},
+    };
+    const char* bsuf[3] = {"i8", "i4", "i2"};
+    const char* dsuf[3] = {"i8", "i4", "i4_sh8"};
+    const char* const* vsuf = kP6mDcSuf;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        items.push_back({std::string("qw4_dq_moe_gu_nowht_q1_") + bsuf[i], &P->q1[i]});
+        items.push_back({std::string("qw4_dq_moe_gu_nowht_plan_") + bsuf[i], &P->gpl[i]});
+        items.push_back({std::string("qw4_dq_moe_down_combine_r1_") + dsuf[i], &P->dc_r1[i]});
+        items.push_back({std::string("qw4_dq_moe_down_combine_") + dsuf[i], &P->dc_n2[i]});
+        for (uint32_t v = 0; v < kP6mDcVariants; ++v) {
+            items.push_back({std::string("qw4_dq_moe_down_combine_p6m_") + dsuf[i] + vsuf[v], &P->dc[v][i]});
+        }
+    }
+    bool ok = true;
+    for (const auto& it : items) {
+        ++g_checks;
+        const Status st = g.dev->get_pipeline(it.first, it.second);
+        if (!st.ok()) {
+            ++g_fail;
+            ok = false;
+            std::fprintf(stderr, "FAIL get_pipeline(%s): %s\n", it.first.c_str(), st.message.c_str());
+        }
+    }
+    return ok;
+}
+
+Qw4DqMoeParams p6m_moe_params(uint32_t R, uint32_t K, uint32_t D, uint32_t I, uint32_t E, uint64_t seed,
+                              uint32_t flags) {
+    Qw4DqMoeParams p{};
+    p.rows = R; p.top_k = K; p.d_model = D; p.d_ff = I; p.x_stride = D; p.n_pairs = R * K;
+    p.sign_mode = 2u; p.seed_lo = uint32_t(seed); p.seed_hi = uint32_t(seed >> 32); p.n_experts = E; p.flags = flags;
+    return p;
+}
+
+// fast = qw4_dq_moe_plan_p6m (128 threads, parallel rank sort) | legacy qw4_dq_moe_plan (32 threads, thread 0 works).
+void p6m_enc_plan(Gpu& g, const P6mDecPipes& P, const BufferView& ids, const BufferView& refs,
+                  const BufferView& plan, const Qw4DqMoeParams& p, bool fast = false) {
+    const BufferView b[3] = {ids, refs, plan};
+    g.s->dispatch_threadgroups(fast ? P.plan_p6m : P.plan, 1u, 1u, 1u, fast ? 128u : 32u, 1u, 1u, b, 3u, &p,
+                               sizeof p);
+}
+
+// rows per threadgroup of the one-row-per-LG-slot kernels at `th` threads (LG = lanes per weight row of K x bits).
+uint32_t p6m_rows_tg(uint32_t th, uint32_t k, uint32_t bits) {
+    return (th / 32u) * (32u / dq_gemv_lanes_per_row((k * bits / 8u) / 16u));
+}
+
+void p6m_enc_gu_q1(Gpu& g, const MetalPipeline& k, const DqMoeArgs& a, const BufferView& h, const Qw4DqMoeParams& p,
+                   uint32_t bits, uint32_t th) {
+    const uint32_t rt = p6m_rows_tg(th, p.d_model, bits);
+    const BufferView b[4] = {a.refs, a.xt, a.ids, h};
+    g.s->dispatch_threadgroups(k, (p.d_ff + rt - 1u) / rt, p.n_pairs, 1u, th, 1u, 1u, b, 4u, &p, sizeof p);
+}
+
+void p6m_enc_gu_plan(Gpu& g, const MetalPipeline& k, const DqMoeArgs& a, const BufferView& h,
+                     const Qw4DqMoeParams& p, uint32_t bits, uint32_t th) {
+    const uint32_t rt = p6m_rows_tg(th, p.d_model, bits);
+    const BufferView b[5] = {a.refs, a.xt, a.plan, a.ids, h};
+    g.s->dispatch_threadgroups(k, (p.d_ff + rt - 1u) / rt, p.n_pairs, 1u, th, 1u, 1u, b, 5u, &p, sizeof p);
+}
+
+void p6m_enc_wht(Gpu& g, const P6mDecPipes& P, const DqMoeArgs& a, const BufferView& h, const Qw4DqMoeParams& p) {
+    const BufferView b[4] = {h, a.ids, a.refs, a.ht};
+    g.s->dispatch_threadgroups(P.wht, p.d_ff / 128u, p.n_pairs, 1u, 32u, 1u, 1u, b, 4u, &p, sizeof p);
+}
+
+// down_combine variants: 0 = legacy r1 (64 t, NR 1) | 1 = legacy n2 (128 t, NR 2) | 2 + v = P6M merge-walk v
+// (kP6mDcBr / kP6mDcSg; grid (ceil(D / rows_tg), ceil(R / BR))). Every variant takes ids at slot 2 (no plan).
+void p6m_enc_dc(Gpu& g, const P6mDecPipes& P, uint32_t variant, uint32_t kind, const BufferView (&b)[11],
+                const Qw4DqMoeDownCombineParams& dp, uint32_t bits) {
+    const uint32_t lg_rows = 32u / dq_gemv_lanes_per_row((dp.d_ff * bits / 8u) / 16u);  // slots per simdgroup
+    if (variant == 0u) {
+        const uint32_t rt = 2u * lg_rows;
+        g.s->dispatch_threadgroups(P.dc_r1[kind], (dp.d_model + rt - 1u) / rt, dp.rows, 1u, 64u, 1u, 1u, b, 11u, &dp,
+                                   sizeof dp);
+    } else if (variant == 1u) {
+        const uint32_t rt = 4u * lg_rows * 2u;
+        g.s->dispatch_threadgroups(P.dc_n2[kind], (dp.d_model + rt - 1u) / rt, dp.rows, 1u, 128u, 1u, 1u, b, 11u,
+                                   &dp, sizeof dp);
+    } else {
+        const uint32_t v = variant - 2u;
+        const uint32_t sg = kP6mDcSg[v], br = kP6mDcBr[v];
+        const uint32_t rt = sg * lg_rows;
+        g.s->dispatch_threadgroups(P.dc[v][kind], (dp.d_model + rt - 1u) / rt, (dp.rows + br - 1u) / br, 1u, sg * 32u,
+                                   1u, 1u, b, 11u, &dp, sizeof dp);
+    }
+}
+
+bool p6m_same_valid(const float* a, const float* b, const std::vector<int32_t>& ids, uint32_t R, uint32_t K,
+                    uint32_t E, uint32_t I) {
+    for (uint32_t pr = 0; pr < R * K; ++pr) {
+        const int32_t e = ids[pr];
+        if (e < 0 || uint32_t(e) >= E) continue;
+        if (std::memcmp(a + size_t(pr) * I, b + size_t(pr) * I, size_t(I) * 4u) != 0) return false;
+    }
+    return true;
+}
+
+// G0 for the P6M strict verify MoE:
+//  (A) plan + qw4_dq_moe_gu_nowht_plan_* + wht128 == gu_nowht_q1_* + wht128 == dq_moe_gate_up (0 bits) for INT8 / INT4 /
+//      INT2 / mixed experts, G 64 / 128, FP16 / BF16 scales, duplicate experts within and across rows (groups > 8
+//      split), -1 / >= E ids, NO_WHT, USE_PLAN and direct mode, 32 / 64 / 128 threads; rows-exact R = 1..16; FP64 oracle.
+//  (B) qw4_dq_moe_down_combine_p6m_{i8,i4,i4_sh8}{,_t32,_t128} == qw4_dq_moe_down_combine_{r1_,}* (0 bits) for
+//      R = 1..16, {no shared, SHARED_BUF, SHARED_DQ} x HC_FUSE x HF_BITWISE; rows-exact; FP64 oracle.
+void test_dq_moe_p6m_decode(Gpu& g) {
+    P6mDecPipes P;
+    if (!p6m_dec_pipes(g, &P)) return;
+    constexpr uint32_t K = 8, D = 256, I = 256, E = 12, RMAX = 16, HC = 4;
+    const uint64_t seed_dn = 0x6D6D1234ull;
+    const uint32_t bits_tab[3] = {8u, 4u, 2u};
+    uint32_t gu_ok = 0, gu_tot = 0, dc_ok = 0, dc_tot = 0;
+
+    // (A) gate_up
+    for (uint32_t cfg : {8u, 4u, 2u, 0u}) {  // 0 = mixed INT8 / INT4 / INT2 experts
+        ExpertSet es;
+        if (!make_experts(g, &es, E, D, I, 0x6D6100ull + cfg,
+                          [&](uint32_t e) { return cfg != 0u ? cfg : bits_tab[e % 3u]; },
+                          [](uint32_t e) { return (e / 2u) % 2u == 0u ? 128u : 64u; })) {
+            CHECK(false);
+            return;
+        }
+        MoeIo io;
+        CHECK(make_io(g, &io, es, RMAX, K));
+        std::mt19937_64 rng(0x6D6200ull + cfg);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing(rng, E, K, D, &ids, &wts, &xt, RMAX);
+        ids[0] = 3; ids[1] = 3; ids[2] = -1;                            // duplicate within row 0, unrouted slot
+        ids[K] = 3; ids[K + 1] = static_cast<int32_t>(E + 1);           // cross-row duplicate, id >= E
+        ids[2 * K] = 7; ids[2 * K + 1] = 7; ids[2 * K + 2] = 7;         // triple within row 2
+        std::vector<uint32_t> present;
+        for (uint32_t bi = 0; bi < 3u; ++bi) {
+            if (es.bucket_mask & (bi == 0u ? kDqBucketMaskI8 : (bi == 1u ? kDqBucketMaskI4 : kDqBucketMaskI2)))
+                present.push_back(bi);
+        }
+        // mode: 0 = q1 reference, 1 = plan + gu_plan (USE_PLAN), 2 = gu_plan direct (no plan),
+        //       3 = plan_p6m (parallel) + gu_plan (USE_PLAN)
+        auto run = [&](uint32_t row0, uint32_t R, uint32_t mode, uint32_t th, uint32_t flags) {
+            upload(io, ids, wts, xt, row0, R, D);
+            std::memset(io.ht.host_ptr, 0xA5, io.ht.size);
+            std::memset(io.plan.host_ptr, 0xFF, io.plan.size);
+            const DqMoeArgs a = moe_args(es, io, R, seed_dn);
+            const bool use_plan = mode == 1u || mode == 3u;
+            const Qw4DqMoeParams p = p6m_moe_params(R, K, D, I, E, seed_dn,
+                                                    flags | (use_plan ? QW4_DQ_MOE_FLAG_USE_PLAN : 0u));
+            CHECK_OK(run_frame(g, [&]() -> Status {
+                if (use_plan) {
+                    p6m_enc_plan(g, P, a.ids, a.refs, a.plan, p, mode == 3u);
+                    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                for (uint32_t bi : present) {
+                    if (mode == 0u) p6m_enc_gu_q1(g, P.q1[bi], a, io.ye, p, bits_tab[bi], th);
+                    else p6m_enc_gu_plan(g, P.gpl[bi], a, io.ye, p, bits_tab[bi], th);
+                }
+                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                p6m_enc_wht(g, P, a, io.ye, p);
+                return Status::Ok();
+            }));
+            const auto* hp = static_cast<const float*>(io.ht.host_ptr);
+            return std::vector<float>(hp, hp + size_t(R) * K * I);
+        };
+        bool par = true, par_gate = true, exact = true, nowht = true;
+        std::vector<float> h16;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 16u}) {
+            const std::vector<float> ref = run(0u, R, 0u, 64u, 0u);
+            const std::vector<float> a = run(0u, R, 1u, 64u, 0u);
+            const std::vector<float> b = run(0u, R, 2u, 128u, 0u);
+            const std::vector<float> c = run(0u, R, 1u, 32u, 0u);
+            const std::vector<float> d = run(0u, R, 1u, 128u, 0u);
+            const std::vector<float> f = run(0u, R, 3u, 64u, 0u);
+            par = par && p6m_same_valid(a.data(), ref.data(), ids, R, K, E, I) &&
+                  p6m_same_valid(b.data(), ref.data(), ids, R, K, E, I) &&
+                  p6m_same_valid(c.data(), ref.data(), ids, R, K, E, I) &&
+                  p6m_same_valid(d.data(), ref.data(), ids, R, K, E, I) &&
+                  p6m_same_valid(f.data(), ref.data(), ids, R, K, E, I);
+            upload(io, ids, wts, xt, 0u, R, D);
+            std::memset(io.ht.host_ptr, 0xA5, io.ht.size);
+            CHECK_OK(run_frame(g, [&] {
+                return g.k.dq_moe_gate_up(*g.s, moe_args(es, io, R, seed_dn, QW4_DQ_MOE_FLAG_FORCE_DIRECT));
+            }));
+            par_gate = par_gate && p6m_same_valid(static_cast<const float*>(io.ht.host_ptr), a.data(), ids, R, K, E, I);
+            if (R == 8u) {
+                const std::vector<float> rn = run(0u, R, 0u, 64u, QW4_DQ_MOE_FLAG_NO_WHT);
+                const std::vector<float> an = run(0u, R, 1u, 64u, QW4_DQ_MOE_FLAG_NO_WHT);
+                nowht = p6m_same_valid(an.data(), rn.data(), ids, R, K, E, I);
+            }
+            if (R == 16u) h16 = a;
+        }
+        for (uint32_t r = 0; r < RMAX; ++r) {  // rows-exact: R = 16 row r == the 1-row plan call of row r
+            const std::vector<float> one = run(r, 1u, 1u, 64u, 0u);
+            const std::vector<int32_t> rid(ids.begin() + r * K, ids.begin() + (r + 1) * K);
+            exact = exact && p6m_same_valid(one.data(), h16.data() + size_t(r) * K * I, rid, 1u, K, E, I);
+        }
+        // FP64 oracle on rows 0..1.
+        double me = 0.0, mr = 0.0;
+        {
+            std::vector<double> ht_ref;
+            std::vector<float> ye_ref;
+            for (uint32_t pr = 0; pr < 2u * K; ++pr) {
+                if (ids[pr] < 0 || uint32_t(ids[pr]) >= E) continue;
+                oracle_pair(es, uint32_t(ids[pr]), &xt[size_t(pr / K) * D], 1.0f, seed_dn, &ht_ref, &ye_ref);
+                for (uint32_t c = 0; c < I; ++c) {
+                    me = std::max(me, std::fabs(double(h16[size_t(pr) * I + c]) - ht_ref[c]));
+                    mr = std::max(mr, std::fabs(ht_ref[c]));
+                }
+            }
+        }
+        const double rel = me / std::max(mr, 1e-30);
+        const bool all = par && par_gate && exact && nowht && mr > 1e-3 && rel < 1.0 / 64.0;
+        CHECK(par);
+        CHECK(par_gate);
+        CHECK(exact);
+        CHECK(nowht);
+        CHECK(mr > 1e-3 && rel < 1.0 / 64.0);
+        ++gu_tot;
+        if (all) ++gu_ok;
+        if (!all) {
+            std::printf("  [p6m gu_plan] cfg=%u: parity(q1) %d parity(gate_up) %d rows-exact %d no_wht %d oracle rel %.3e\n",
+                        cfg, int(par), int(par_gate), int(exact), int(nowht), rel);
+        }
+    }
+
+    // (B) down_combine
+    for (uint32_t kind = 0; kind < 3u; ++kind) {  // 0: i8 (sh 8) | 1: i4 (sh 4) | 2: i4_sh8
+        const uint32_t bits = kind == 0u ? 8u : 4u, sh_bits = kind == 1u ? 4u : 8u, Is = 512u;
+        const bool sh_bf = kind != 0u;
+        ExpertSet es;
+        if (!make_experts(g, &es, E, D, I, 0x6DC000ull + kind, [&](uint32_t) { return bits; },
+                          [](uint32_t e) { return e % 2u == 0u ? 128u : 64u; })) {
+            CHECK(false);
+            return;
+        }
+        MoeIo io;
+        CHECK(make_io(g, &io, es, RMAX, K));
+        std::mt19937_64 rng(0x6DC100ull + kind);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing(rng, E, K, D, &ids, &wts, &xt, RMAX);
+        ids[0] = 5; ids[1] = 5; ids[2] = -1;                            // duplicate within row 0, unrouted slot
+        ids[K] = 5; ids[K + 1] = static_cast<int32_t>(E + 3);           // cross-row duplicate, id >= E
+        ids[3 * K] = 9; ids[3 * K + 4] = 9; ids[3 * K + 7] = 9;         // triple within row 3
+        upload(io, ids, wts, xt, 0, RMAX, D);
+        CHECK_OK(run_frame(g, [&] {
+            return g.k.dq_moe_gate_up(*g.s, moe_args(es, io, RMAX, seed_dn, QW4_DQ_MOE_FLAG_FORCE_DIRECT));
+        }));
+        const uint32_t kg = Is / 128u;
+        MetalBuffer b_sh = alloc(g, uint64_t(RMAX) * D * 2), b_shg = alloc(g, uint64_t(RMAX) * 2),
+                    b_shq = alloc(g, uint64_t(D) * Is * sh_bits / 8u), b_shs = alloc(g, uint64_t(D) * kg * 2u),
+                    b_sht = alloc(g, uint64_t(RMAX) * Is * 4u), b_inj = alloc(g, uint64_t(RMAX) * HC * 2),
+                    b_hc0 = alloc(g, uint64_t(RMAX) * HC * D * 2), b_hc_r = alloc(g, uint64_t(RMAX) * HC * D * 2),
+                    b_hc_c = alloc(g, uint64_t(RMAX) * HC * D * 2), b_out_r = alloc(g, uint64_t(RMAX) * D * 2),
+                    b_out_c = alloc(g, uint64_t(RMAX) * D * 2), b_hc1 = alloc(g, uint64_t(HC) * D * 2),
+                    b_out1 = alloc(g, uint64_t(D) * 2);
+        std::uniform_real_distribution<float> ud(-1.5f, 1.5f);
+        for (uint32_t i = 0; i < RMAX * D; ++i) static_cast<uint16_t*>(b_sh.host_ptr)[i] = f2bf(ud(rng));
+        for (uint32_t i = 0; i < RMAX; ++i) static_cast<uint16_t*>(b_shg.host_ptr)[i] = f2bf(ud(rng));
+        for (uint32_t i = 0; i < RMAX * HC * D; ++i) static_cast<uint16_t*>(b_hc0.host_ptr)[i] = f2bf(ud(rng));
+        for (uint32_t i = 0; i < RMAX * HC; ++i) static_cast<uint16_t*>(b_inj.host_ptr)[i] = f2bf(0.5f + 0.5f * ud(rng));
+        for (uint32_t i = 0; i < RMAX * Is; ++i) static_cast<float*>(b_sht.host_ptr)[i] = ud(rng);
+        for (uint64_t i = 0; i < b_shq.size; ++i) static_cast<uint8_t*>(b_shq.host_ptr)[i] = static_cast<uint8_t>(rng());
+        for (uint32_t i = 0; i < D * kg; ++i) static_cast<uint16_t*>(b_shs.host_ptr)[i] = make_scale(rng, 0.02f, sh_bf);
+
+        auto make_dp = [&](uint32_t R, uint32_t shk, bool hc, bool hf) {
+            Qw4DqMoeDownCombineParams dp{};
+            dp.rows = R; dp.top_k = K; dp.d_model = D; dp.d_ff = I; dp.n_experts = E;
+            dp.out_stride = D; dp.shared_stride = D; dp.gate_stride = 1u;
+            dp.hc_count = HC; dp.hc_row_stride = HC * D; dp.inj_stride = HC;
+            dp.flags = (shk == 1u ? QW4_DQ_DC_HAS_SHARED_BUF : 0u) |
+                       (shk == 2u ? QW4_DQ_DC_HAS_SHARED_DQ | (sh_bf ? QW4_DQ_DC_SH_BF16 : 0u) : 0u) |
+                       (hc ? QW4_DQ_DC_HC_FUSE : 0u) | (hf ? QW4_DQ_DC_HF_BITWISE : 0u);
+            dp.sh_d_ff = Is; dp.sh_group = 128u;
+            return dp;
+        };
+        bool same = true, exact = true;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 8u, 16u}) {
+            upload(io, ids, wts, xt, 0, R, D);
+            for (uint32_t fl = 0; fl < 12u; ++fl) {
+                const uint32_t shk = fl % 3u;
+                const bool hc = ((fl / 3u) % 2u) != 0u, hf = (fl / 6u) != 0u;
+                const Qw4DqMoeDownCombineParams dp = make_dp(R, shk, hc, hf);
+                auto run_dc = [&](uint32_t variant, const MetalBuffer& out, const MetalBuffer& hcb) {
+                    std::memcpy(hcb.host_ptr, b_hc0.host_ptr, size_t(R) * HC * D * 2u);
+                    std::memset(out.host_ptr, 0xEE, out.size);
+                    const BufferView b[11] = {es.refs.view(), io.ht, io.ids, io.wts,
+                                              shk == 2u ? b_shq.view() : b_sh.view(), b_shs.view(), b_sht.view(),
+                                              b_shg.view(), out.view(), hcb.view(), b_inj.view()};
+                    CHECK_OK(run_frame(g, [&]() -> Status {
+                        p6m_enc_dc(g, P, variant, kind, b, dp, bits);
+                        return Status::Ok();
+                    }));
+                };
+                auto equal = [&]() {
+                    return std::memcmp(b_out_r.host_ptr, b_out_c.host_ptr, size_t(R) * D * 2u) == 0 &&
+                           (!hc || std::memcmp(b_hc_r.host_ptr, b_hc_c.host_ptr, size_t(R) * HC * D * 2u) == 0);
+                };
+                run_dc(0u, b_out_r, b_hc_r);
+                for (uint32_t variant = 1u; variant < 2u + kP6mDcVariants; ++variant) {
+                    run_dc(variant, b_out_c, b_hc_c);
+                    ++dc_tot;
+                    if (equal()) {
+                        ++dc_ok;
+                    } else {
+                        same = false;
+                        std::printf("  [p6m dc] kind=%u R=%u flags=0x%x variant=%u differs from r1\n", kind, R,
+                                    dp.flags, variant);
+                    }
+                }
+                // rows-exact (every merge-walk variant): every row t of the R-row call == the 1-row call at row t.
+                if ((R == 8u || R == 5u) && fl == 11u) {
+                    const Qw4DqMoeDownCombineParams d1 = make_dp(1u, shk, hc, hf);
+                    for (uint32_t variant = 2u; variant < 2u + kP6mDcVariants; ++variant) {
+                        run_dc(variant, b_out_c, b_hc_c);
+                        for (uint32_t t = 0; t < R; ++t) {
+                            std::memcpy(b_hc1.host_ptr,
+                                        static_cast<const uint16_t*>(b_hc0.host_ptr) + size_t(t) * HC * D,
+                                        size_t(HC) * D * 2u);
+                            const BufferView b[11] = {
+                                es.refs.view(), io.ht.slice(uint64_t(t) * K * I * 4u, uint64_t(K) * I * 4u),
+                                io.ids.slice(uint64_t(t) * K * 4u, uint64_t(K) * 4u),
+                                io.wts.slice(uint64_t(t) * K * 2u, uint64_t(K) * 2u),
+                                shk == 2u ? b_shq.view() : b_sh.view(uint64_t(t) * D * 2u, uint64_t(D) * 2u),
+                                b_shs.view(), b_sht.view(uint64_t(t) * Is * 4u, uint64_t(Is) * 4u),
+                                b_shg.view(uint64_t(t) * 2u, 2u), b_out1.view(), b_hc1.view(),
+                                b_inj.view(uint64_t(t) * HC * 2u, uint64_t(HC) * 2u)};
+                            CHECK_OK(run_frame(g, [&]() -> Status {
+                                p6m_enc_dc(g, P, variant, kind, b, d1, bits);
+                                return Status::Ok();
+                            }));
+                            exact = exact &&
+                                    std::memcmp(b_out1.host_ptr,
+                                                static_cast<const uint16_t*>(b_out_c.host_ptr) + size_t(t) * D,
+                                                size_t(D) * 2u) == 0 &&
+                                    std::memcmp(b_hc1.host_ptr,
+                                                static_cast<const uint16_t*>(b_hc_c.host_ptr) + size_t(t) * HC * D,
+                                                size_t(HC) * D * 2u) == 0;
+                        }
+                    }
+                }
+                // FP64 oracle (R = 4, SHARED_DQ, plain combine).
+                if (R == 4u && fl == 2u) {
+                    run_dc(2u, b_out_c, b_hc_c);
+                    const auto* ht = static_cast<const float*>(io.ht.host_ptr);
+                    const auto* shq = static_cast<const uint8_t*>(b_shq.host_ptr);
+                    const auto* shs = static_cast<const uint16_t*>(b_shs.host_ptr);
+                    const auto* sht = static_cast<const float*>(b_sht.host_ptr);
+                    const auto* shg = static_cast<const uint16_t*>(b_shg.host_ptr);
+                    const auto* got = static_cast<const uint16_t*>(b_out_c.host_ptr);
+                    auto sc = [](uint16_t v, bool bf) { return double(bf ? bf2f(v) : h2f(v)); };
+                    double me = 0.0, mr = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        std::vector<std::pair<int32_t, uint32_t>> ord;
+                        for (uint32_t s = 0; s < K; ++s) {
+                            const int32_t e = ids[r * K + s];
+                            if (e >= 0 && uint32_t(e) < E) ord.push_back({e, s});
+                        }
+                        std::sort(ord.begin(), ord.end());
+                        for (uint32_t n = 0; n < D; ++n) {
+                            float comb = 0.0f;
+                            for (const auto& es_ : ord) {
+                                const ExpertHost& h = es.host[uint32_t(es_.first)];
+                                const uint32_t pr = r * K + es_.second, rb = I * h.bits / 8u;
+                                double y = 0.0;
+                                for (uint32_t k = 0; k < I; ++k) {
+                                    y += double(dq_at(&h.dq[size_t(n) * rb], k, h.bits)) *
+                                         sc(h.ds[size_t(n) * (I / h.g_dn) + k / h.g_dn], h.bf_dn) *
+                                         double(ht[size_t(pr) * I + k]);
+                                }
+                                comb += rA(rA(float(y)) * bf2f(wts[pr]));
+                            }
+                            double sy = 0.0;
+                            for (uint32_t k = 0; k < Is; ++k) {
+                                sy += double(dq_at(shq + size_t(n) * Is * sh_bits / 8u, k, sh_bits)) *
+                                      sc(shs[size_t(n) * kg + k / 128u], sh_bf) * double(sht[size_t(r) * Is + k]);
+                            }
+                            const float sig = rA(float(1.0 / (1.0 + std::exp(-double(bf2f(shg[r]))))));
+                            const float ref = bf2f(f2bf(comb + rA(sig * rA(float(sy)))));
+                            me = std::max(me, std::fabs(double(bf2f(got[size_t(r) * D + n])) - double(ref)));
+                            mr = std::max(mr, std::fabs(double(ref)));
+                        }
+                    }
+                    const double rel = me / std::max(mr, 1e-30);
+                    std::printf("  [p6m dc] kind=%u FP64 oracle R=4 SHARED_DQ: rel %.3e (max|ref| %.3f)\n", kind, rel,
+                                mr);
+                    CHECK(mr > 1e-3 && rel < 1e-2);
+                }
+            }
+        }
+        CHECK(same);
+        CHECK(exact);
+    }
+
+    // (C) qw4_dq_moe_plan_p6m == qw4_dq_moe_plan, byte for byte over the whole plan buffer (both pre-filled 0xFF):
+    //     P = 0 .. 136 (> 128 clamps), random ids incl. -1 / >= E, heavy duplicates (groups > 8 split), all-invalid,
+    //     bits_gu != bits_dn per expert incl. a bit-width with no bucket.
+    uint32_t pl_ok = 0, pl_tot = 0;
+    {
+        constexpr uint32_t PE = 10u, PMAX = 136u;
+        MetalBuffer b_refs = alloc(g, uint64_t(PE) * sizeof(Qw4DqExpertRef)), b_ids = alloc(g, uint64_t(PMAX) * 4u),
+                    b_pl = alloc(g, QW4_DQ_PLAN_BYTES), b_pf = alloc(g, QW4_DQ_PLAN_BYTES);
+        if (!b_refs.valid() || !b_ids.valid() || !b_pl.valid() || !b_pf.valid()) {
+            CHECK(false);
+            return;
+        }
+        auto* rf = static_cast<Qw4DqExpertRef*>(b_refs.host_ptr);
+        std::memset(static_cast<void*>(rf), 0, size_t(PE) * sizeof(Qw4DqExpertRef));
+        const uint32_t bits_of[4] = {8u, 4u, 2u, 3u};  // 3: no bucket (never grouped)
+        for (uint32_t e = 0; e < PE; ++e) {
+            rf[e].bits_gu = bits_of[e % 4u];
+            rf[e].bits_dn = bits_of[(e / 2u + 1u) % 4u];
+        }
+        std::mt19937_64 rp(0x6D9100ull);
+        for (uint32_t np : {0u, 1u, 5u, 8u, 24u, 37u, 64u, 100u, 127u, 128u, 136u}) {
+            for (uint32_t pat = 0; pat < 3u; ++pat) {
+                auto* ip = static_cast<int32_t*>(b_ids.host_ptr);
+                for (uint32_t i = 0; i < PMAX; ++i) {
+                    if (pat == 0u) {
+                        ip[i] = int32_t(rp() % (PE + 3u)) - 1;  // -1, 0 .. E + 1
+                    } else if (pat == 1u) {
+                        ip[i] = (i % 11u == 3u) ? -1 : int32_t(rp() % 3u);  // 3 hot experts: runs > 8 pairs
+                    } else {
+                        ip[i] = -1;  // nvalid = 0
+                    }
+                }
+                Qw4DqMoeParams pp = p6m_moe_params(1u, 8u, 2048u, 512u, PE, 0u, 0u);
+                pp.n_pairs = np;
+                std::memset(b_pl.host_ptr, 0xFF, b_pl.size);
+                std::memset(b_pf.host_ptr, 0xFF, b_pf.size);
+                CHECK_OK(run_frame(g, [&]() -> Status {
+                    p6m_enc_plan(g, P, b_ids.view(), b_refs.view(), b_pl.view(), pp, false);
+                    p6m_enc_plan(g, P, b_ids.view(), b_refs.view(), b_pf.view(), pp, true);
+                    return Status::Ok();
+                }));
+                ++pl_tot;
+                if (std::memcmp(b_pl.host_ptr, b_pf.host_ptr, QW4_DQ_PLAN_BYTES) == 0) {
+                    ++pl_ok;
+                } else {
+                    std::printf("  [p6m plan] P=%u pattern=%u: plan_p6m != plan\n", np, pat);
+                }
+            }
+        }
+        CHECK(pl_ok == pl_tot);
+    }
+    std::printf("[p6m_dq_moe_decode] gu_nowht_plan %u/%u configs (0-bit vs q1 / gate_up, rows-exact, oracle), "
+                "down_combine_p6m %u/%u (0-bit vs r1), plan_p6m %u/%u (byte-identical to plan)\n",
+                gu_ok, gu_tot, dc_ok, dc_tot, pl_ok, pl_tot);
+}
+
+// Paired micro-ABBA of the P6M strict verify MoE at 35B geometry (E=256 K=8 D=2048 I=512, fresh routing per iteration)
+// for R = 1, 4, 5, 8 with correlated (draft rows share hot experts) and uniform routing, dq-dn8 (INT4 gu / INT8 dn /
+// INT8 shared) and q4 (INT4 gu / INT4 dn / INT8 shared): gate_up, down_combine and the full verify MoE vs P6G.
+void bench_dq_moe_decode_p6m(Gpu& g) {
+    P6mDecPipes P;
+    if (!p6m_dec_pipes(g, &P)) return;
+    constexpr uint32_t E = 256, K = 8, D = 2048, I = 512, ITERS = 32, RB = 8, HC = 4;
+    ExpertSet es4, es8, es_dn8;
+    if (!make_experts(g, &es4, E, D, I, 0x6F04ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false) ||
+        !make_experts(g, &es8, E, D, I, 0x6F08ull, [](uint32_t) { return 8u; }, [](uint32_t) { return 128u; }, false) ||
+        !make_experts(g, &es_dn8, E, D, I, 0x6FD8ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; }, false)) {
+        CHECK(false);
+        return;
+    }
+    {
+        auto* r8 = static_cast<const Qw4DqExpertRef*>(es8.refs.host_ptr);
+        auto* rm = static_cast<Qw4DqExpertRef*>(es_dn8.refs.host_ptr);
+        for (uint32_t e = 0; e < E; ++e) {
+            rm[e].down_q = r8[e].down_q;
+            rm[e].down_s = r8[e].down_s;
+            rm[e].bits_dn = 8u;
+            rm[e].scale_flags = (rm[e].scale_flags & QW4_DQ_SCALE_GU_BF16) | (r8[e].scale_flags & QW4_DQ_SCALE_DN_BF16);
+        }
+        es_dn8.bucket_mask = kDqBucketMaskI4 | kDqBucketMaskI8;
+    }
+    const uint64_t io_stride = io_bytes(es4, RB, K);
+    MetalBuffer slab = alloc(g, io_stride * ITERS);
+    MetalBuffer bg_q = alloc(g, uint64_t(I) * D), bg_s = alloc(g, uint64_t(I) * (D / 128u) * 2u),
+                bu_q = alloc(g, uint64_t(I) * D), bu_s = alloc(g, uint64_t(I) * (D / 128u) * 2u),
+                bsh_q = alloc(g, uint64_t(D) * I), bsh_s = alloc(g, uint64_t(D) * (I / 128u) * 2u),
+                bsh_h = alloc(g, uint64_t(RB) * I * 2u), bsh_ht = alloc(g, uint64_t(RB) * I * 4u),
+                bshg = alloc(g, uint64_t(RB) * 2u), bhc0 = alloc(g, uint64_t(RB) * HC * D * 2u),
+                bhcx = alloc(g, uint64_t(RB) * HC * D * 2u), binj = alloc(g, uint64_t(RB) * HC * 2u),
+                bout = alloc(g, uint64_t(RB) * D * 2u), bout_b = alloc(g, uint64_t(RB) * D * 2u),
+                bhc_b = alloc(g, uint64_t(RB) * HC * D * 2u);
+    {
+        std::mt19937_64 rs(0x6F11);
+        for (MetalBuffer* b : {&bg_q, &bu_q, &bsh_q})
+            for (uint64_t i = 0; i < b->size; ++i) static_cast<uint8_t*>(b->host_ptr)[i] = uint8_t(rs());
+        for (MetalBuffer* b : {&bg_s, &bu_s, &bsh_s})
+            for (uint64_t i = 0; i < b->size / 2; ++i) static_cast<uint16_t*>(b->host_ptr)[i] = make_scale(rs, 0.05f, true);
+        for (uint64_t i = 0; i < bshg.size / 2; ++i) static_cast<uint16_t*>(bshg.host_ptr)[i] = f2bf(0.5f);
+        for (uint64_t i = 0; i < binj.size / 2; ++i) static_cast<uint16_t*>(binj.host_ptr)[i] = f2bf(0.25f);
+        for (uint64_t i = 0; i < bhc0.size / 2; ++i)
+            static_cast<uint16_t*>(bhc0.host_ptr)[i] = f2bf(float(int(rs() % 60) - 30) * 0.02f);
+    }
+    constexpr uint32_t kBenchShard = 6;
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es4.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es4.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es8.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es_dn8.blob));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es_dn8.refs));
+    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, slab));
+    CHECK_OK(g.dev->commit_residency_shards());
+    CHECK_OK(g.dev->warmup_wire_buffer(es4.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(es8.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(es_dn8.blob.view()));
+    CHECK_OK(g.dev->warmup_wire_buffer(slab.view()));
+
+    std::printf("\n== Phase M DynamoQ verify MoE paired ABBA (E=%u K=%u D=%u I=%u, %u iters, fresh routing) ==\n", E, K,
+                D, I, ITERS);
+    for (bool dn8 : {true, false}) {
+        const ExpertSet& es = dn8 ? es_dn8 : es4;
+        const uint32_t kind = dn8 ? 0u : 2u, dn_bits = dn8 ? 8u : 4u;  // dc kernels: i8 | i4_sh8
+        const char* prof = dn8 ? "dq-dn8" : "q4+sh8";
+        for (bool corr : {true, false}) {
+            for (uint32_t R : {1u, 4u, 5u, 8u}) {
+                std::vector<MoeIo> io(ITERS);
+                std::mt19937_64 rng(0x6F7000ull + R * 2u + (corr ? 1u : 0u) + (dn8 ? 64u : 0u));
+                uint64_t uniq = 0;
+                for (uint32_t it = 0; it < ITERS; ++it) {
+                    carve_io(&io[it], slab, uint64_t(it) * io_stride, es, R, K);
+                    std::vector<int32_t> ids;
+                    std::vector<uint16_t> wts;
+                    std::vector<float> xt;
+                    if (corr) fill_routing_corr(rng, E, K, D, R, 16u, 0.7, &ids, &wts, &xt);
+                    else fill_routing(rng, E, K, D, &ids, &wts, &xt, R);
+                    upload(io[it], ids, wts, xt, 0, R, D);
+                    std::sort(ids.begin(), ids.end());
+                    uniq += uint64_t(std::unique(ids.begin(), ids.end()) - ids.begin());
+                }
+                const double avg_uniq = double(uniq) / ITERS;
+                const double gu_b = avg_uniq * (2.0 * I * D * 0.5 + 2.0 * I * (D / 128.0) * 2.0);
+                const double dn_b = avg_uniq * (double(D) * I * dn_bits / 8.0 + D * (I / 128.0) * 2.0) + double(D) * I;
+                const double sh_b = 2.0 * I * D + 2.0 * I * (D / 128.0) * 2.0;
+                const Qw4DqMoeParams p = p6m_moe_params(R, K, D, I, E, 0x77u, 0u);
+                const Qw4DqMoeParams pu = p6m_moe_params(R, K, D, I, E, 0x77u, QW4_DQ_MOE_FLAG_USE_PLAN);
+                Qw4DqMoeDownCombineParams dp{};
+                dp.rows = R; dp.top_k = K; dp.d_model = D; dp.d_ff = I; dp.n_experts = E;
+                dp.out_stride = D; dp.shared_stride = D; dp.gate_stride = 1u;
+                dp.hc_count = HC; dp.hc_row_stride = HC * D; dp.inj_stride = HC;
+                dp.flags = QW4_DQ_DC_HAS_SHARED_DQ | QW4_DQ_DC_SH_BF16 | QW4_DQ_DC_HC_FUSE;
+                dp.sh_d_ff = I; dp.sh_group = 128u;
+                Qw4DqMoeParams sp{};
+                sp.rows = R; sp.d_model = D; sp.d_ff = I; sp.x_stride = D; sp.n_experts = 128u;
+                sp.sign_mode = 2u; sp.seed_lo = 0x99u; sp.seed_hi = 0u; sp.flags = 1u;
+                const uint32_t sh_th = (R == 1u) ? 32u : 64u, sh_rt = p6m_rows_tg(sh_th, D, 8u);
+                auto dc_bufs = [&](uint32_t it, const BufferView& out, const BufferView& hc, BufferView (&b)[11]) {
+                    const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                    const BufferView v[11] = {a.refs, a.ht, a.ids, a.weights, bsh_q.view(), bsh_s.view(),
+                                              bsh_ht.view(), bshg.view(), out, hc, binj.view()};
+                    for (uint32_t i = 0; i < 11u; ++i) b[i] = v[i];
+                };
+                // Prep: plans + h~ for every iteration (down_combine-only runs read them).
+                CHECK_OK(run_frame(g, [&]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                        p6m_enc_plan(g, P, a.ids, a.refs, a.plan, p, true);
+                        p6m_enc_gu_q1(g, P.q1[1], a, a.ye, p, 4u, 64u);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_wht(g, P, a, a.ye, p);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                    return Status::Ok();
+                }));
+                auto gu_base = [&]() -> Status {
+                    for (uint32_t it = 0; it < ITERS; ++it) {
+                        if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                        p6m_enc_gu_q1(g, P.q1[1], a, a.ye, p, 4u, 64u);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                        p6m_enc_wht(g, P, a, a.ye, p);
+                    }
+                    return Status::Ok();
+                };
+                auto gu_cand = [&](bool with_plan) {
+                    return [&, with_plan]() -> Status {
+                        for (uint32_t it = 0; it < ITERS; ++it) {
+                            if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                            if (with_plan) {
+                                p6m_enc_plan(g, P, a.ids, a.refs, a.plan, p, true);
+                                g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            p6m_enc_gu_plan(g, P.gpl[1], a, a.ye, pu, 4u, 64u);
+                            g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            p6m_enc_wht(g, P, a, a.ye, pu);
+                        }
+                        return Status::Ok();
+                    };
+                };
+                auto dc_run = [&](uint32_t variant) {
+                    return [&, variant]() -> Status {
+                        for (uint32_t it = 0; it < ITERS; ++it) {
+                            if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            BufferView b[11];
+                            dc_bufs(it, bout.view(), bhcx.view(), b);
+                            p6m_enc_dc(g, P, variant, kind, b, dp, dn_bits);
+                        }
+                        return Status::Ok();
+                    };
+                };
+                // Default P6M down_combine (variant 2, BR=1 / 64 t, y-inner swizzled, TG-sorted keys) wins across
+                // R=1..8. Compare both: (a) q1 + dc_p6m (zero plan dispatch), and (b) plan_p6m + gu_plan + dc_p6m.
+                auto full = [&](uint32_t fmode, uint32_t it, const BufferView& out, const BufferView& hc) {
+                    const DqMoeArgs a = moe_args(es, io[it], R, 0x77);
+                    const bool gpl = (fmode == 2u) && (R > 1u);
+                    const bool p6m_dc = (fmode >= 1u);
+                    if (gpl) p6m_enc_plan(g, P, a.ids, a.refs, a.plan, p, true);
+                    const BufferView bs1[6] = {bg_q.view(), bg_s.view(), bu_q.view(), bu_s.view(), a.xt, bsh_h.view()};
+                    g.s->dispatch_threadgroups(P.sh_gu8, (I + sh_rt - 1u) / sh_rt, R, 1u, sh_th, 1u, 1u, bs1, 6u, &sp,
+                                               sizeof sp);
+                    if (!gpl) p6m_enc_gu_q1(g, P.q1[1], a, a.ye, p, 4u, 64u);
+                    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                    const BufferView bs2[3] = {bsh_h.view(), bsh_h.view(), bsh_ht.view()};
+                    g.s->dispatch_threadgroups(P.sh_wht, I / 128u, R, 1u, 32u, 1u, 1u, bs2, 3u, &sp, sizeof sp);
+                    if (gpl) {
+                        p6m_enc_gu_plan(g, P.gpl[1], a, a.ye, pu, 4u, 64u);
+                        g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                    p6m_enc_wht(g, P, a, a.ye, p);
+                    g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                    BufferView b[11];
+                    dc_bufs(it, out, hc, b);
+                    p6m_enc_dc(g, P, p6m_dc ? 2u : (R == 1u ? 0u : 1u), kind, b, dp, dn_bits);
+                };
+                auto full_run = [&](uint32_t fmode) {
+                    return [&, fmode]() -> Status {
+                        for (uint32_t it = 0; it < ITERS; ++it) {
+                            if (it) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            full(fmode, it, bout.view(), bhcx.view());
+                        }
+                        return Status::Ok();
+                    };
+                };
+                char lbl[112];
+                std::snprintf(lbl, sizeof lbl, "R=%u %s %s gu plan_p6m+gu_plan vs q1", R, prof, corr ? "corr" : "unif");
+                dq_abba_pair(g, lbl, gu_b, ITERS, gu_base, gu_cand(true));
+                std::snprintf(lbl, sizeof lbl, "R=%u %s %s gu gu_plan(prebuilt) vs q1", R, prof, corr ? "corr" : "unif");
+                dq_abba_pair(g, lbl, gu_b, ITERS, gu_base, gu_cand(false));
+                const uint32_t dc_base = (R == 1u) ? 0u : 1u;
+                for (uint32_t v = 0; v < kP6mDcVariants; ++v) {
+                    std::snprintf(lbl, sizeof lbl, "R=%u %s %s dc p6m%s vs %s", R, prof, corr ? "corr" : "unif",
+                                  kP6mDcSuf[v], R == 1u ? "r1" : "n2");
+                    dq_abba_pair(g, lbl, dn_b, ITERS, dc_run(dc_base), dc_run(2u + v));
+                }
+                std::snprintf(lbl, sizeof lbl, "R=%u %s %s FULL P6M(q1+dc_p6m) vs P6G", R, prof, corr ? "corr" : "unif");
+                dq_abba_pair(g, lbl, gu_b + dn_b + sh_b, ITERS, full_run(0u), full_run(1u));
+                if (R > 1u) {
+                    std::snprintf(lbl, sizeof lbl, "R=%u %s %s FULL P6M(plan+dc_p6m) vs P6G", R, prof, corr ? "corr" : "unif");
+                    dq_abba_pair(g, lbl, gu_b + dn_b + sh_b, ITERS, full_run(0u), full_run(2u));
+                }
+
+                // 0-bit check at 35B geometry: P6M full verify MoE == P6G (out + HcWrite) on iteration 0.
+                std::memcpy(bhcx.host_ptr, bhc0.host_ptr, size_t(R) * HC * D * 2u);
+                std::memcpy(bhc_b.host_ptr, bhc0.host_ptr, size_t(R) * HC * D * 2u);
+                CHECK_OK(run_frame(g, [&]() -> Status {
+                    full(0u, 0u, bout_b.view(), bhc_b.view());
+                    return Status::Ok();
+                }));
+                for (uint32_t fm : {1u, 2u}) {
+                    std::memcpy(bhcx.host_ptr, bhc0.host_ptr, size_t(R) * HC * D * 2u);
+                    CHECK_OK(run_frame(g, [&]() -> Status {
+                        full(fm, 0u, bout.view(), bhcx.view());
+                        return Status::Ok();
+                    }));
+                    const bool same = std::memcmp(bout.host_ptr, bout_b.host_ptr, size_t(R) * D * 2u) == 0 &&
+                                      std::memcmp(bhcx.host_ptr, bhc_b.host_ptr, size_t(R) * HC * D * 2u) == 0;
+                    CHECK(same);
+                    if (!same) std::printf("  [p6m] R=%u %s FULL P6M(fm=%u) != P6G (0-bit check FAILED)\n", R, prof, fm);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // g. Exact Q4-g64 HeadScreen for DynamoQ WHT-INT8 lm_head (0-bit greedy parity + edge cases + bench)
 // ---------------------------------------------------------------------------------------------------------
 struct DqHeadScreenBufs {
@@ -4299,7 +5824,8 @@ int test_e2e(bool keep) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = true, e2e = true, kernels = true, keep = false, p6g_bench = false, p6j_bench = false, p6k_bench = false;
+    bool bench = true, e2e = true, kernels = true, keep = false, p6g_bench = false, p6j_bench = false, p6k_bench = false,
+         p6m_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
         else if (std::strcmp(argv[i], "--no-e2e") == 0) e2e = false;
@@ -4308,6 +5834,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--p6g-bench") == 0) { p6g_bench = true; kernels = bench = e2e = false; }
         else if (std::strcmp(argv[i], "--p6j-bench") == 0) { p6j_bench = true; kernels = bench = e2e = false; }
         else if (std::strcmp(argv[i], "--p6k-bench") == 0) { p6k_bench = true; kernels = bench = e2e = false; }
+        else if (std::strcmp(argv[i], "--p6m-bench") == 0) { p6m_bench = true; kernels = bench = e2e = false; }
         else if (std::strcmp(argv[i], "--gpu") != 0) std::fprintf(stderr, "test_qwen4_dynamoq: ignoring %s\n", argv[i]);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -4329,6 +5856,12 @@ int main(int argc, char** argv) {
             test_dq_moe_nax_p6k(g);
             bench_dq_moe_nax_p6k(g);
         }
+        if (p6m_bench) {
+            test_dq_moe_nax_p6m(g);
+            test_dq_moe_p6m_decode(g);
+            bench_dq_moe_nax_p6m(g);
+            bench_dq_moe_decode_p6m(g);
+        }
         if (kernels) {
             test_dq_moe(g, 256, 256, 12);
             test_dq_moe(g, 128, 256, 12);
@@ -4336,6 +5869,8 @@ int main(int argc, char** argv) {
             test_dq_moe_nax(g);
             test_dq_moe_nax_p6j(g);
             test_dq_moe_nax_p6k(g);
+            test_dq_moe_nax_p6m(g);
+            test_dq_moe_p6m_decode(g);
             test_dq_fused_wht(g);
             test_dq_moe_down_combine(g);
             test_dq_head_q4(g);
