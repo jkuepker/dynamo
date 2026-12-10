@@ -7854,6 +7854,1076 @@ void test_p6l_mtp() {
     }
 }
 
+// =========================================================================================================
+// P6m decode / HC / MTP draft / sampler kernels (resolved directly by name; no host wrapper routes them yet):
+//   qw4_hc_up_mix_p6m_r{1,2,4}{,_tap}      IEEE-strict, 0-bit == qw4_bf16_gemv + qw4_hc_mix == qw4_hc_up_mix
+//   qw4_hc_down_inj_gemv_p6m_*             IEEE-strict, 0-bit == 2 x qw4_bf16_gemv + qw4_hc_lowrank_act
+//   qw4_head_q4_shortlist_build / _argmax  -ffast-math draft head, 0-bit == full-vocab Q4 GEMV restricted to ids
+//   qw4_dq_lm_head_argmax_i8_r8            IEEE-strict, 0-bit == qw4_dq_lm_head_argmax_i8 == dyn_dq_gemv_i8 + argmax
+// =========================================================================================================
+struct P6mShortlistParams {
+    uint32_t vocab, shortlist, d, n_blocks;
+};
+static_assert(sizeof(P6mShortlistParams) == 16, "P6mShortlistParams layout (Qw4HeadQ4ShortlistParams)");
+
+struct P6mDqHeadArgmaxParams {
+    uint32_t N, K, G, R, x_stride, n_blocks, mode, pad0;
+};
+static_assert(sizeof(P6mDqHeadArgmaxParams) == 32, "P6mDqHeadArgmaxParams layout (Qw4DqHeadArgmaxParams)");
+static_assert(sizeof(Qw4HcUpMixParams) == 32, "Qw4HcUpMixParams layout");
+static_assert(sizeof(Qw4HeadQ4Params) == 16, "Qw4HeadQ4Params layout");
+
+constexpr uint32_t kP6mNumUp = 4u;
+constexpr uint32_t kP6mUpRt[kP6mNumUp] = {1u, 2u, 4u, 8u};
+const char* const kP6mUpNames[kP6mNumUp] = {"qw4_hc_up_mix_p6m_r1", "qw4_hc_up_mix_p6m_r2", "qw4_hc_up_mix_p6m_r4",
+                                            "qw4_hc_up_mix_p6m_r8"};
+const char* const kP6mUpTapNames[kP6mNumUp] = {"qw4_hc_up_mix_p6m_r1_tap", "qw4_hc_up_mix_p6m_r2_tap",
+                                               "qw4_hc_up_mix_p6m_r4_tap", "qw4_hc_up_mix_p6m_r8_tap"};
+
+struct P6mDownVariant {
+    const char* name;
+    uint32_t    rt, sg; // row tile, simdgroups per threadgroup (tgx: 8)
+};
+const P6mDownVariant kP6mDown[] = {
+    {"qw4_hc_down_inj_gemv_p6m_r1_s1", 1u, 1u},  {"qw4_hc_down_inj_gemv_p6m_r1_s2", 1u, 2u},
+    {"qw4_hc_down_inj_gemv_p6m_r1_s4", 1u, 4u},  {"qw4_hc_down_inj_gemv_p6m_r2_s2", 2u, 2u},
+    {"qw4_hc_down_inj_gemv_p6m_r2_s4", 2u, 4u},  {"qw4_hc_down_inj_gemv_p6m_r4_s2", 4u, 2u},
+    {"qw4_hc_down_inj_gemv_p6m_tgx_r4", 4u, 8u}, {"qw4_hc_down_inj_gemv_p6m_tgx_r8", 8u, 8u},
+};
+constexpr size_t kP6mNumDown = sizeof(kP6mDown) / sizeof(kP6mDown[0]);
+
+struct P6mHcPipes {
+    MetalPipeline up[kP6mNumUp], up_tap[kP6mNumUp];
+    MetalPipeline down[kP6mNumDown];
+    MetalPipeline down_r4, down_r8; // existing P6k fused kernels (bench comparators)
+};
+
+Status p6m_load_hc(P6mHcPipes* pp) {
+    for (uint32_t i = 0; i < kP6mNumUp; ++i) {
+        TRY_ST(g_gpu->dev->get_pipeline(kP6mUpNames[i], &pp->up[i]));
+        TRY_ST(g_gpu->dev->get_pipeline(kP6mUpTapNames[i], &pp->up_tap[i]));
+    }
+    for (size_t i = 0; i < kP6mNumDown; ++i) TRY_ST(g_gpu->dev->get_pipeline(kP6mDown[i].name, &pp->down[i]));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r4", &pp->down_r4));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r8", &pp->down_r8));
+    return Status::Ok();
+}
+
+// qw4_hc_up_mix_p6m_r{rt}{,_tap}: grid (ceil(D / 8), ceil(rows / rt)) x 256; params at buffer 4 (plain) / 5 (tap).
+void p6m_up_enc(MetalCommandStream& s, const MetalPipeline& pipe, uint32_t rt, bool tap, const Qw4HcUpMixParams& p,
+                const BufferView& a, const BufferView& w, const BufferView& nrm, const BufferView& out,
+                const BufferView& tp) {
+    const uint32_t gx = (p.d_model + 7u) / 8u, gy = (p.rows + rt - 1u) / rt;
+    if (tap) {
+        const BufferView b[5] = {a, w, nrm, out, tp};
+        s.dispatch_threadgroups(pipe, gx, gy, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof(p));
+    } else {
+        const BufferView b[4] = {a, w, nrm, out};
+        s.dispatch_threadgroups(pipe, gx, gy, 1u, 256u, 1u, 1u, b, 4u, &p, sizeof(p));
+    }
+}
+
+// qw4_hc_down_inj_gemv(_p6m)*: grid (ceil(N / sg), ceil(rows / rt)) x (32 * sg); params at buffer 5.
+void p6m_down_enc(MetalCommandStream& s, const MetalPipeline& pipe, uint32_t rt, uint32_t sg,
+                  const P6kDownInjParams& p, const BufferView& x, const BufferView& wdn, const BufferView& winj,
+                  const BufferView& a, const BufferView& inj) {
+    const BufferView b[5] = {x, wdn, winj, a, inj};
+    s.dispatch_threadgroups(pipe, (p.n_dn + p.n_inj + sg - 1u) / sg, (p.rows + rt - 1u) / rt, 1u, 32u * sg, 1u, 1u, b,
+                            5u, &p, sizeof(p));
+}
+
+void p6m_fill_bf16(uint16_t* p, size_t n, std::mt19937& rng, float lo, float hi) {
+    std::uniform_real_distribution<float> d(lo, hi);
+    for (size_t i = 0; i < n; ++i) p[i] = f2bf(d(rng));
+}
+
+// Edge BF16 values (-0, +0, subnormals, large magnitudes, 1.0) planted every ~`step` elements.
+void p6m_plant_edges(uint16_t* p, size_t n, size_t step, std::mt19937& rng) {
+    static const uint16_t kEdges[] = {0x8000u, 0x0000u, 0x0001u, 0x8003u, 0x007Fu, 0x4700u, 0xC6FAu, 0x3F80u};
+    constexpr size_t kNe = sizeof(kEdges) / sizeof(kEdges[0]);
+    for (size_t i = size_t(rng()) % step; i < n; i += step) p[i] = kEdges[size_t(rng()) % kNe];
+}
+
+inline uint16_t p6m_f16_bits(float f) {
+    const _Float16 h = static_cast<_Float16>(f);
+    uint16_t b;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+
+// Random Q4 nibbles (full signed 4-bit range) and positive F16 scales in [0.002, 0.022).
+void p6m_fill_q4(uint8_t* q, size_t nq, uint16_t* sc, size_t ns) {
+    for (size_t i = 0; i < nq; i += 8) {
+        const uint64_t v = fast_u64();
+        std::memcpy(q + i, &v, std::min<size_t>(8, nq - i));
+    }
+    for (size_t i = 0; i < ns; ++i) sc[i] = p6m_f16_bits(0.002f + float(fast_u64() & 0xFFFFu) * (0.02f / 65536.0f));
+}
+
+// qw4_q4_better / qw4_better on the CPU: NaN loses, larger wins, ties (incl. NaN vs NaN) -> lowest id.
+inline bool p6m_better(float va, uint32_t ia, float vb, uint32_t ib) {
+    const bool na = std::isnan(va), nb = std::isnan(vb);
+    if (na != nb) return !na;
+    if (!na && va != vb) return va > vb;
+    return ia < ib;
+}
+
+struct P6mPick {
+    int32_t id;
+    float   val;
+};
+
+// Greedy pick over logits[ids[0 .. vs - 1]] (ids >= V skipped), global-id tie-break.
+P6mPick p6m_ref_pick(const float* logits, const uint32_t* ids, uint32_t vs, uint32_t V) {
+    float bv = std::nanf("");
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < vs; ++i) {
+        const uint32_t g = ids[i];
+        if (g >= V) continue;
+        if (p6m_better(logits[g], g, bv, bi)) {
+            bv = logits[g];
+            bi = g;
+        }
+    }
+    return P6mPick{int32_t(bi), bv};
+}
+
+struct P6mSlPipes {
+    MetalPipeline build, s1[3], s2;
+};
+
+// qw4_head_q4_shortlist_build: grid ceil(V_s / 8) x 256, params at buffer 5.
+void p6m_sl_build_enc(MetalCommandStream& s, const P6mSlPipes& sp, uint32_t V, uint32_t D, uint32_t vs,
+                      const BufferView& q4, const BufferView& sc, const BufferView& ids, const BufferView& q4s,
+                      const BufferView& scs) {
+    const P6mShortlistParams p{V, vs, D, (vs + 63u) / 64u};
+    const BufferView b[5] = {q4, sc, ids, q4s, scs};
+    s.dispatch_threadgroups(sp.build, (vs + 7u) / 8u, 1u, 1u, 256u, 1u, 1u, b, 5u, &p, sizeof(p));
+}
+
+// qw4_head_q4_shortlist_argmax_stage1_c{1,2,4} (grid ceil(V_s / 64) x 256, params at 6) + qw4_head_q4_argmax_stage2
+// (grid 1 x 1024, Qw4HeadQ4Params at 4).
+void p6m_sl_argmax_enc(MetalCommandStream& s, const P6mSlPipes& sp, uint32_t V, uint32_t D, uint32_t vs,
+                       const BufferView& x, const BufferView& q4s, const BufferView& scs, const BufferView& ids,
+                       const BufferView& bv, const BufferView& bi, const BufferView& oid, const BufferView& oval) {
+    const uint32_t nb = (vs + 63u) / 64u;
+    const uint32_t ci = D == 512u ? 0u : D == 1024u ? 1u : 2u;
+    const P6mShortlistParams p{V, vs, D, nb};
+    const BufferView b1[6] = {x, q4s, scs, ids, bv, bi};
+    s.dispatch_threadgroups(sp.s1[ci], nb, 1u, 1u, 256u, 1u, 1u, b1, 6u, &p, sizeof(p));
+    bar(s);
+    const Qw4HeadQ4Params p2{V, D, D / 64u, nb};
+    const BufferView b2[4] = {bv, bi, oid, oval};
+    s.dispatch_threadgroups(sp.s2, 1u, 1u, 1u, 1024u, 1u, 1u, b2, 4u, &p2, sizeof(p2));
+}
+
+Status p6m_load_sl(P6mSlPipes* sp) {
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_shortlist_build", &sp->build));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_shortlist_argmax_stage1_c1", &sp->s1[0]));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_shortlist_argmax_stage1_c2", &sp->s1[1]));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_shortlist_argmax_stage1_c4", &sp->s1[2]));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_head_q4_argmax_stage2", &sp->s2));
+    return Status::Ok();
+}
+
+// Host n_blocks rule of dq_lm_head_argmax: LG lanes per vocab row, `slot_rows` (= NSG * NR) x 32 / LG rows per
+// threadgroup. 8 for qw4_dq_lm_head_argmax_i8 / _i8_r8 / _i8_p6m_r* (NSG = 4, NR = 2); 4 for _i8_p6m_n1_r*.
+uint32_t p6m_dq_nblocks(uint32_t N, uint32_t Kd, uint32_t slot_rows = 8u) {
+    const uint32_t cpt = Kd / 16u;
+    uint32_t lg = 8u;
+    while (lg > cpt && lg > 1u) lg >>= 1;
+    const uint32_t rows_tg = slot_rows * (32u / lg);
+    return (N + rows_tg - 1u) / rows_tg;
+}
+
+constexpr uint32_t kP6mLmRmax[5] = {1u, 2u, 4u, 6u, 8u};
+// Host routing of the single-pass family: R = 1 -> r1, 2 -> r2, 3..4 -> r4, 5..6 -> r6, >= 7 -> r8 (index into
+// kP6mLmRmax); R > RMAX runs ceil(R / RMAX) row waves on tg.y.
+inline uint32_t p6m_lm_route(uint32_t R) { return R <= 1u ? 0u : R == 2u ? 1u : R <= 4u ? 2u : R <= 6u ? 3u : 4u; }
+
+struct P6mLmPipes {
+    MetalPipeline r8, i8, st2;
+    MetalPipeline p6m[2][5]; // [0] NR = 2 (qw4_dq_lm_head_argmax_i8_p6m_r*), [1] NR = 1 (_p6m_n1_r*); by kP6mLmRmax
+};
+
+Status p6m_load_lm(P6mLmPipes* lp) {
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_dq_lm_head_argmax_i8_r8", &lp->r8));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_dq_lm_head_argmax_i8", &lp->i8));
+    TRY_ST(g_gpu->dev->get_pipeline("qw4_dq_lm_head_argmax_stage2", &lp->st2));
+    for (uint32_t i = 0; i < 5u; ++i) {
+        char name[64];
+        std::snprintf(name, sizeof name, "qw4_dq_lm_head_argmax_i8_p6m_r%u", kP6mLmRmax[i]);
+        TRY_ST(g_gpu->dev->get_pipeline(name, &lp->p6m[0][i]));
+        std::snprintf(name, sizeof name, "qw4_dq_lm_head_argmax_i8_p6m_n1_r%u", kP6mLmRmax[i]);
+        TRY_ST(g_gpu->dev->get_pipeline(name, &lp->p6m[1][i]));
+    }
+    return Status::Ok();
+}
+
+// Stage 1 (`k1`, grid (n_blocks, gy) x `threads`, params at 5) + qw4_dq_lm_head_argmax_stage2 (grid R x 1024,
+// params at 4).
+void p6m_lm_enc(MetalCommandStream& s, const MetalPipeline& k1, uint32_t gy, const MetalPipeline& st2,
+                const P6mDqHeadArgmaxParams& p, const BufferView& w, const BufferView& sc, const BufferView& xt,
+                const BufferView& bv, const BufferView& bi, const BufferView& oid, const BufferView& oval,
+                uint32_t threads = 256u) {
+    const BufferView b1[5] = {w, sc, xt, bv, bi};
+    s.dispatch_threadgroups(k1, p.n_blocks, gy, 1u, threads, 1u, 1u, b1, 5u, &p, sizeof(p));
+    bar(s);
+    const BufferView b2[4] = {bv, bi, oid, oval};
+    s.dispatch_threadgroups(st2, p.R, 1u, 1u, 1024u, 1u, 1u, b2, 4u, &p, sizeof(p));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// test_p6m_hc: qw4_hc_up_mix_p6m_* and qw4_hc_down_inj_gemv_p6m_* G0 0-bit parity, property shapes, rows-exact.
+// ---------------------------------------------------------------------------------------------------------
+void test_p6m_hc() {
+    std::printf("\n[test_p6m_hc] P6m qw4_hc_up_mix_p6m_r{1,2,4,8}{,_tap} & qw4_hc_down_inj_gemv_p6m_*: G0 0-bit parity\n");
+    P6mHcPipes pp;
+    REQUIRE_OK(p6m_load_hc(&pp));
+    {
+        bool ok = true;
+        for (uint32_t i = 0; i < kP6mNumUp; ++i)
+            ok = ok && pp.up[i].max_threads_per_threadgroup >= 256u && pp.up_tap[i].max_threads_per_threadgroup >= 256u;
+        for (size_t i = 0; i < kP6mNumDown; ++i) ok = ok && pp.down[i].max_threads_per_threadgroup >= 32u * kP6mDown[i].sg;
+        report(ok, "P6m HC pipelines admit their threadgroup widths (hc_up_mix_p6m 256, down_inj_p6m 32 * SG)");
+    }
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364D48u);
+
+    // ---- 1. qw4_hc_up_mix_p6m_r{1,2,4,8}{,_tap} ----
+    // Paths: rank 256 + a_stride % 8 == 0 -> fast path; rank / 8 <= MAX_KV (64; 32 for r8) -> staged; else direct.
+    struct UpCase {
+        const char* name;
+        uint32_t    D, hc, rank, as, ns, os, ts;
+        bool        tap_default; // p._pad0 = 0 (tap stride = D; requires ts == D)
+    };
+    const UpCase cases[] = {
+        {"qwen4-35b (fast)", 2048u, 4u, 256u, 256u, 8192u, 2048u, 2048u, true},
+        {"35b-strided (fast)", 2048u, 4u, 256u, 264u, 8192u + 64u, 2048u + 32u, 3u * 2048u, false},
+        {"D200-hc3-r64 (staged)", 200u, 3u, 64u, 64u, 600u, 200u, 600u, false},
+        {"D40-r128 (staged)", 40u, 4u, 128u, 136u, 160u, 40u, 40u, true},
+        {"D256-r512 (r8 direct)", 256u, 4u, 512u, 520u, 1032u, 264u, 256u, true},
+        {"D136-r520 (direct)", 136u, 2u, 520u, 528u, 272u, 136u, 408u, false},
+        {"D96-r2048 (direct)", 96u, 4u, 2048u, 2048u, 384u, 96u, 96u, true},
+        {"D64-hc5 odd a_stride", 64u, 5u, 256u, 259u, 320u, 64u, 192u, false},
+        {"D72-r1040 odd a_stride", 72u, 2u, 1040u, 1043u, 150u, 80u, 72u, true},
+    };
+    constexpr uint32_t RM = 16u;
+    for (const UpCase& c : cases) {
+        const uint32_t W = c.hc * c.D;
+        const bool gemv_ref = (c.as % 8u) == 0u; // bf16_gemv needs x_stride % 8 == 0
+        Buf a = make_buf(uint64_t(RM) * c.as * 2u + 64u), w = make_buf(uint64_t(W) * c.rank * 2u);
+        Buf nrm = make_buf(uint64_t(RM) * c.ns * 2u), u = make_buf(uint64_t(RM) * W * 2u);
+        Buf o_ref = make_buf(uint64_t(RM) * c.os * 2u), o_up = make_buf(uint64_t(RM) * c.os * 2u),
+            o_got = make_buf(uint64_t(RM) * c.os * 2u);
+        Buf t_ref = make_buf(uint64_t(RM) * c.ts * 2u), t_up = make_buf(uint64_t(RM) * c.ts * 2u),
+            t_got = make_buf(uint64_t(RM) * c.ts * 2u);
+        p6m_fill_bf16(a.as<uint16_t>(), size_t(RM) * c.as, rng, -1.5f, 3.0f);
+        p6m_fill_bf16(w.as<uint16_t>(), size_t(W) * c.rank, rng, -0.08f, 0.08f);
+        p6m_fill_bf16(nrm.as<uint16_t>(), size_t(RM) * c.ns, rng, -3.0f, 3.0f);
+        p6m_plant_edges(a.as<uint16_t>(), size_t(RM) * c.as, 29u, rng);
+        p6m_plant_edges(nrm.as<uint16_t>(), size_t(RM) * c.ns, 41u, rng);
+
+        auto ref_unfused = [&](MetalCommandStream& s, uint32_t R, bool tap) -> Status {
+            Bf16GemvArgs g{};
+            g.x = a.view(); g.w = w.view(); g.y = u.view();
+            g.rows = R; g.n = W; g.k = c.rank; g.x_stride = c.as; g.y_stride = W;
+            TRY_ST(K().bf16_gemv(s, g));
+            bar(s);
+            HcMixArgs mx{};
+            mx.normed = nrm.view(); mx.u = u.view(); mx.x_in = o_ref.view();
+            mx.rows = R; mx.d_model = c.D; mx.hc_count = c.hc;
+            mx.n_row_stride = c.ns; mx.u_row_stride = W; mx.out_stride = c.os;
+            if (tap) { mx.tap = t_ref.view(); mx.tap_stride = c.ts; }
+            return K().hc_mix(s, mx);
+        };
+        auto ref_fused = [&](MetalCommandStream& s, uint32_t R, bool tap) -> Status {
+            HcUpMixArgs m{};
+            m.a = a.view(); m.w_up = w.view(); m.normed = nrm.view(); m.x_in = o_up.view();
+            m.rows = R; m.d_model = c.D; m.hc_count = c.hc; m.rank = c.rank;
+            m.a_stride = c.as; m.n_row_stride = c.ns; m.out_stride = c.os;
+            if (tap) { m.tap = t_up.view(); m.tap_stride = c.ts; }
+            return K().hc_up_mix(s, m);
+        };
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+            for (int ti = 0; ti < 2; ++ti) {
+                const bool tap = ti != 0;
+                fill_sentinel(o_ref); fill_sentinel(o_up); fill_sentinel(t_ref); fill_sentinel(t_up);
+                const bool ok_r1 = !gemv_ref || run_frame([&](MetalCommandStream& s) { return ref_unfused(s, R, tap); }).ok();
+                const bool ok_r2 = run_frame([&](MetalCommandStream& s) { return ref_fused(s, R, tap); }).ok();
+                uint32_t mask = 0;
+                for (uint32_t v = 0; v < kP6mNumUp; ++v) {
+                    fill_sentinel(o_got); fill_sentinel(t_got);
+                    const Qw4HcUpMixParams p{R, c.D, c.hc, c.rank, c.as, c.ns, c.os,
+                                             tap ? (c.tap_default ? 0u : c.ts) : 0u};
+                    bool ok = ok_r1 && ok_r2 && run_frame([&](MetalCommandStream& s) {
+                        p6m_up_enc(s, tap ? pp.up_tap[v] : pp.up[v], kP6mUpRt[v], tap, p, a.view(), w.view(), nrm.view(),
+                                   o_got.view(), t_got.view());
+                        return Status::Ok();
+                    }).ok();
+                    for (uint32_t r = 0; r < R && ok; ++r) {
+                        const uint16_t* g = o_got.as<uint16_t>() + size_t(r) * c.os;
+                        ok = count_sentinel_u16(g, c.D) == 0 &&
+                             same_bytes(g, o_up.as<uint16_t>() + size_t(r) * c.os, size_t(c.D) * 2u) &&
+                             (!gemv_ref || same_bytes(g, o_ref.as<uint16_t>() + size_t(r) * c.os, size_t(c.D) * 2u));
+                        if (tap) {
+                            const uint16_t* tg = t_got.as<uint16_t>() + size_t(r) * c.ts;
+                            ok = ok && count_sentinel_u16(tg, c.D) == 0 &&
+                                 same_bytes(tg, t_up.as<uint16_t>() + size_t(r) * c.ts, size_t(c.D) * 2u) &&
+                                 (!gemv_ref || same_bytes(tg, t_ref.as<uint16_t>() + size_t(r) * c.ts, size_t(c.D) * 2u));
+                        }
+                    }
+                    // Nothing written past row R - 1.
+                    const size_t tail = size_t(RM - R) * c.os;
+                    ok = ok && count_sentinel_u16(o_got.as<uint16_t>() + size_t(R) * c.os, tail) == tail;
+                    if (ok) mask |= 1u << v;
+                }
+                report(mask == 15u, "hc_up_mix_p6m %-24s R=%2u tap=%d: r1/r2/r4/r8 == %s (pass mask %u/15, 0-bit)", c.name, R,
+                       int(tap), gemv_ref ? "bf16_gemv+hc_mix AND hc_up_mix" : "hc_up_mix (ua)", mask);
+            }
+        }
+        // Bitwise rows-exact (real geometry): row r of an 8-row launch == a 1-row launch on row r.
+        if (&c == &cases[0]) {
+            for (uint32_t v = 0; v < kP6mNumUp; ++v) {
+                fill_sentinel(o_got); fill_sentinel(o_up);
+                const Qw4HcUpMixParams p8{8u, c.D, c.hc, c.rank, c.as, c.ns, c.os, 0u};
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    p6m_up_enc(s, pp.up[v], kP6mUpRt[v], false, p8, a.view(), w.view(), nrm.view(), o_got.view(),
+                               o_got.view());
+                    return Status::Ok();
+                }));
+                const Qw4HcUpMixParams p1{1u, c.D, c.hc, c.rank, c.as, c.ns, c.os, 0u};
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    for (uint32_t r = 0; r < 8u; ++r) {
+                        p6m_up_enc(s, pp.up[v], kP6mUpRt[v], false, p1, a.from(uint64_t(r) * c.as * 2u), w.view(),
+                                   nrm.from(uint64_t(r) * c.ns * 2u), o_up.from(uint64_t(r) * c.os * 2u),
+                                   o_up.from(uint64_t(r) * c.os * 2u));
+                    }
+                    return Status::Ok();
+                }));
+                bool ok = true;
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    const uint16_t* g8 = o_got.as<uint16_t>() + size_t(r) * c.os;
+                    ok = ok && count_sentinel_u16(g8, c.D) == 0 &&
+                         same_bytes(g8, o_up.as<uint16_t>() + size_t(r) * c.os, size_t(c.D) * 2u);
+                }
+                report(ok, "hc_up_mix_p6m_r%u rows-exact: row r of R=8 == 1-row launch on row r (0-bit, r = 0..7)",
+                       kP6mUpRt[v]);
+            }
+        }
+    }
+
+    // ---- 2. qw4_hc_down_inj_gemv_p6m_* vs qw4_bf16_gemv (W_dn) + qw4_bf16_gemv (W_inj) + qw4_hc_lowrank_act ----
+    struct DnCase {
+        const char* name;
+        uint32_t    k, n_dn, n_inj, xs, as, is; // hc_count = n_inj
+    };
+    const DnCase dcases[] = {
+        {"qwen4-35b", 8192u, 256u, 4u, 8192u, 256u, 4u},
+        {"K2048-N253 strided", 2048u, 250u, 3u, 2088u, 264u, 7u},
+        {"K1000-N42", 1000u, 37u, 5u, 1008u, 40u, 5u},
+        {"K4104-N131 strided", 4104u, 129u, 2u, 4112u, 130u, 3u},
+    };
+    for (const DnCase& c : dcases) {
+        Buf x = make_buf(uint64_t(RM) * c.xs * 2u), wdn = make_buf(uint64_t(c.n_dn) * c.k * 2u),
+            winj = make_buf(uint64_t(c.n_inj) * c.k * 2u);
+        Buf dd = make_buf(uint64_t(RM) * c.n_dn * 2u), raw = make_buf(uint64_t(RM) * c.n_inj * 2u);
+        Buf a_ref = make_buf(uint64_t(RM) * c.as * 2u), a_got = make_buf(uint64_t(RM) * c.as * 2u),
+            i_ref = make_buf(uint64_t(RM) * c.is * 2u), i_got = make_buf(uint64_t(RM) * c.is * 2u);
+        p6m_fill_bf16(x.as<uint16_t>(), size_t(RM) * c.xs, rng, -3.0f, 3.0f);
+        p6m_fill_bf16(wdn.as<uint16_t>(), size_t(c.n_dn) * c.k, rng, -0.05f, 0.05f);
+        p6m_fill_bf16(winj.as<uint16_t>(), size_t(c.n_inj) * c.k, rng, -0.05f, 0.05f);
+        p6m_plant_edges(x.as<uint16_t>(), size_t(RM) * c.xs, 53u, rng);
+        p6m_plant_edges(wdn.as<uint16_t>(), size_t(c.n_dn) * c.k, 997u, rng);
+
+        auto ref_enc = [&](MetalCommandStream& s, uint32_t R) -> Status {
+            Bf16GemvArgs g{};
+            g.x = x.view(); g.w = wdn.view(); g.y = dd.view();
+            g.rows = R; g.n = c.n_dn; g.k = c.k; g.x_stride = c.xs; g.y_stride = c.n_dn;
+            TRY_ST(K().bf16_gemv(s, g));
+            g.w = winj.view(); g.y = raw.view(); g.n = c.n_inj; g.y_stride = c.n_inj;
+            TRY_ST(K().bf16_gemv(s, g));
+            bar(s);
+            HcLowrankActArgs h{};
+            h.d = dd.view(); h.a = a_ref.view(); h.inj_raw = raw.view(); h.inj = i_ref.view();
+            h.rows = R; h.rank = c.n_dn; h.hc_count = c.n_inj; h.d_stride = c.n_dn; h.a_stride = c.as;
+            h.inj_in_stride = c.n_inj; h.inj_out_stride = c.is; h.has_inj = true;
+            return K().hc_lowrank_act(s, h);
+        };
+        auto rows_equal = [&](uint32_t R, const Buf& ga, const Buf& ra, const Buf& gi, const Buf& ri) {
+            bool ok = true;
+            for (uint32_t r = 0; r < R && ok; ++r) {
+                const uint16_t* pa = ga.as<uint16_t>() + size_t(r) * c.as;
+                const uint16_t* pi = gi.as<uint16_t>() + size_t(r) * c.is;
+                ok = count_sentinel_u16(pa, c.n_dn) == 0 && count_sentinel_u16(pi, c.n_inj) == 0 &&
+                     same_bytes(pa, ra.as<uint16_t>() + size_t(r) * c.as, size_t(c.n_dn) * 2u) &&
+                     same_bytes(pi, ri.as<uint16_t>() + size_t(r) * c.is, size_t(c.n_inj) * 2u);
+            }
+            return ok;
+        };
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+            fill_sentinel(a_ref); fill_sentinel(i_ref);
+            const bool ok_ref = run_frame([&](MetalCommandStream& s) { return ref_enc(s, R); }).ok();
+            uint32_t mask = 0;
+            for (size_t v = 0; v < kP6mNumDown; ++v) {
+                fill_sentinel(a_got); fill_sentinel(i_got);
+                const P6kDownInjParams p{R, c.k, c.n_dn, c.n_inj, c.xs, c.as, c.is, c.n_inj};
+                const bool ran = run_frame([&](MetalCommandStream& s) {
+                    p6m_down_enc(s, pp.down[v], kP6mDown[v].rt, kP6mDown[v].sg, p, x.view(), wdn.view(), winj.view(),
+                                 a_got.view(), i_got.view());
+                    return Status::Ok();
+                }).ok();
+                if (ok_ref && ran && rows_equal(R, a_got, a_ref, i_got, i_ref)) mask |= 1u << v;
+            }
+            const uint32_t all = (1u << kP6mNumDown) - 1u;
+            report(mask == all,
+                   "hc_down_inj_gemv_p6m %-18s R=%2u: r1_s1/r1_s2/r1_s4/r2_s2/r2_s4/r4_s2/tgx_r4/tgx_r8 == 2 x bf16_gemv "
+                   "+ hc_lowrank_act (pass mask 0x%02X/0x%02X, 0-bit)", c.name, R, mask, all);
+        }
+        // Bitwise rows-exact (real geometry): row r of an 8-row launch == a 1-row launch on row r, every variant.
+        if (&c == &dcases[0]) {
+            uint32_t mask = 0;
+            for (size_t v = 0; v < kP6mNumDown; ++v) {
+                fill_sentinel(a_got); fill_sentinel(i_got); fill_sentinel(a_ref); fill_sentinel(i_ref);
+                const P6kDownInjParams p8{8u, c.k, c.n_dn, c.n_inj, c.xs, c.as, c.is, c.n_inj};
+                const P6kDownInjParams p1{1u, c.k, c.n_dn, c.n_inj, c.xs, c.as, c.is, c.n_inj};
+                const bool ran = run_frame([&](MetalCommandStream& s) {
+                    p6m_down_enc(s, pp.down[v], kP6mDown[v].rt, kP6mDown[v].sg, p8, x.view(), wdn.view(), winj.view(),
+                                 a_got.view(), i_got.view());
+                    for (uint32_t r = 0; r < 8u; ++r) {
+                        p6m_down_enc(s, pp.down[v], kP6mDown[v].rt, kP6mDown[v].sg, p1,
+                                     x.from(uint64_t(r) * c.xs * 2u), wdn.view(), winj.view(),
+                                     a_ref.from(uint64_t(r) * c.as * 2u), i_ref.from(uint64_t(r) * c.is * 2u));
+                    }
+                    return Status::Ok();
+                }).ok();
+                if (ran && rows_equal(8u, a_got, a_ref, i_got, i_ref)) mask |= 1u << v;
+            }
+            report(mask == (1u << kP6mNumDown) - 1u,
+                   "hc_down_inj_gemv_p6m rows-exact: row r of R=8 == 1-row launch on row r, all %zu variants (mask 0x%02X, "
+                   "0-bit)", kP6mNumDown, mask);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// test_p6m_shortlist: qw4_head_q4_shortlist_build + qw4_head_q4_shortlist_argmax_stage1_c{1,2,4} + stage 2.
+// Reference: full-vocab qw4_head_q4_gemv (rows = 1) logits, CPU greedy pick over the shortlisted GLOBAL ids.
+// ---------------------------------------------------------------------------------------------------------
+void test_p6m_shortlist() {
+    std::printf("\n[test_p6m_shortlist] P6m contiguous-shortlist Q4-g64 MTP draft argmax (0-bit == full Q4 GEMV over ids)\n");
+    P6mSlPipes sp;
+    REQUIRE_OK(p6m_load_sl(&sp));
+    report(sp.build.max_threads_per_threadgroup >= 256u && sp.s1[0].max_threads_per_threadgroup >= 256u &&
+               sp.s1[1].max_threads_per_threadgroup >= 256u && sp.s1[2].max_threads_per_threadgroup >= 256u &&
+               sp.s2.max_threads_per_threadgroup >= 1024u,
+           "shortlist pipelines admit 256 (build / stage 1) and 1024 (stage 2) threads");
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364D53u);
+    const uint32_t V = 248320u, VSMAX = 65536u;
+    uint32_t prop_trials = 0, prop_pass = 0;
+    for (uint32_t ci = 0; ci < 3u; ++ci) {
+        const uint32_t D = 512u << ci, G = D / 64u, RB = D / 2u;
+        Buf q4 = make_buf(head_q4_bytes(V, D)), sc = make_buf(head_q4_scale_bytes(V, D));
+        p6m_fill_q4(q4.as<uint8_t>(), size_t(head_q4_bytes(V, D)), sc.as<uint16_t>(), size_t(V) * G);
+        Buf q4s = make_buf(head_q4_bytes(VSMAX, D)), scs = make_buf(head_q4_scale_bytes(VSMAX, D));
+        Buf ids = make_buf(uint64_t(VSMAX) * 4u), x = make_buf(uint64_t(D) * 2u), logits = make_buf(uint64_t(V) * 4u);
+        Buf bv = make_buf(uint64_t(VSMAX / 64u) * 4u), bi = make_buf(uint64_t(VSMAX / 64u) * 4u), oid = make_buf(16u),
+            oval = make_buf(16u);
+        std::vector<uint32_t> perm(V);
+        std::iota(perm.begin(), perm.end(), 0u);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        uint32_t* ip = ids.as<uint32_t>();
+
+        auto set_x = [&](float lo, float hi) { p6m_fill_bf16(x.as<uint16_t>(), D, rng, lo, hi); };
+        auto ref_logits = [&]() {
+            return run_frame([&](MetalCommandStream& s) {
+                HeadQ4GemvArgs ga{x.view(), q4.view(), sc.view(), logits.view(), 1u, V, D};
+                return K().head_q4_gemv(s, ga);
+            }).ok();
+        };
+        auto run_sl = [&](uint32_t vs) {
+            fill_sentinel(oid); fill_sentinel(oval); fill_sentinel(bi);
+            return run_frame([&](MetalCommandStream& s) {
+                p6m_sl_build_enc(s, sp, V, D, vs, q4.view(), sc.view(), ids.view(), q4s.view(), scs.view());
+                bar(s);
+                p6m_sl_argmax_enc(s, sp, V, D, vs, x.view(), q4s.view(), scs.view(), ids.view(), bv.view(), bi.view(),
+                                  oid.view(), oval.view());
+                return Status::Ok();
+            }).ok();
+        };
+        // bits: compare the winning logit bit-exactly (NaN == NaN); else by value (zero-tie cases).
+        auto matches = [&](uint32_t vs, bool bits, P6mPick* out_ref) {
+            const P6mPick ref = p6m_ref_pick(logits.as<float>(), ip, vs, V);
+            const int32_t gid = oid.as<int32_t>()[0];
+            const float gv = oval.as<float>()[0];
+            const bool vok = (std::isnan(ref.val) && std::isnan(gv)) ||
+                             (bits ? std::memcmp(&ref.val, &gv, 4) == 0 : ref.val == gv);
+            if (out_ref) *out_ref = ref;
+            if (gid != ref.id || !vok)
+                std::printf("    mismatch D=%u V_s=%u: gpu (%d, %.9g) vs ref (%d, %.9g)\n", D, vs, gid, double(gv),
+                            ref.id, double(ref.val));
+            return gid == ref.id && vok;
+        };
+
+        // (a) Build bit-exactness: unsorted ids, out-of-range ids -> zero rows.
+        for (uint32_t vs : {1u, 63u, 64u, 65u, 1023u, 32768u, 65536u}) {
+            for (uint32_t i = 0; i < vs; ++i) ip[i] = perm[i];
+            if (vs >= 64u) {
+                ip[3] = V + 5u;
+                ip[vs - 1u] = 0xFFFFFFFFu;
+            }
+            fill_sentinel(q4s); fill_sentinel(scs);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6m_sl_build_enc(s, sp, V, D, vs, q4.view(), sc.view(), ids.view(), q4s.view(), scs.view());
+                return Status::Ok();
+            }));
+            size_t bad = 0, zero_rows = 0;
+            const std::vector<uint8_t> zq(RB, 0u);
+            const std::vector<uint16_t> zs(G, 0u);
+            for (uint32_t i = 0; i < vs; ++i) {
+                const uint8_t* gq = q4s.as<uint8_t>() + size_t(i) * RB;
+                const uint16_t* gs = scs.as<uint16_t>() + size_t(i) * G;
+                if (ip[i] < V) {
+                    bad += !same_bytes(gq, q4.as<uint8_t>() + size_t(ip[i]) * RB, RB) ||
+                           !same_bytes(gs, sc.as<uint16_t>() + size_t(ip[i]) * G, size_t(G) * 2u);
+                } else {
+                    ++zero_rows;
+                    bad += !same_bytes(gq, zq.data(), RB) || !same_bytes(gs, zs.data(), size_t(G) * 2u);
+                }
+            }
+            report(bad == 0, "shortlist_build D=%u V_s=%u (unsorted ids, %zu out-of-range -> zero rows): %zu bad rows "
+                             "(bit-exact gather)", D, vs, zero_rows, bad);
+        }
+
+        // (b) Argmax parity on unsorted perm prefixes (V_s % 64 != 0 included; one out-of-range id when V_s >= 64).
+        set_x(-1.0f, 1.0f);
+        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::MetalError, "head_q4_gemv reference failed"));
+        for (uint32_t vs : {1u, 37u, 64u, 65u, 500u, 4099u, 32768u, 65536u}) {
+            for (uint32_t i = 0; i < vs; ++i) ip[i] = perm[(i * 7u + ci) % V];
+            if (vs >= 64u) ip[3] = V + 5u;
+            const bool ran = run_sl(vs);
+            report(ran && matches(vs, true, nullptr),
+                   "shortlist_argmax_stage1_c%u + stage2 D=%u V=%u V_s=%u == full Q4 GEMV over shortlisted ids "
+                   "(id + logit, 0-bit)", 1u << ci, D, V, vs);
+        }
+
+        // (c) Randomised property trials: random V_s, unsorted ids, ~3% invalid ids, signed / one-signed activations.
+        for (uint32_t t = 0; t < 17u; ++t) {
+            const uint32_t vs = 1u + uint32_t(rng() % 6000u);
+            const uint32_t start = uint32_t(rng() % (V - vs));
+            for (uint32_t i = 0; i < vs; ++i) ip[i] = (rng() % 33u == 0u) ? V + uint32_t(rng() % 1000u) : perm[start + i];
+            const uint32_t mode = t % 3u;
+            const float amp = 0.25f + float(rng() % 8u);
+            set_x(mode == 1u ? 0.0f : -amp, mode == 2u ? 0.0f : amp);
+            ++prop_trials;
+            if (ref_logits() && run_sl(vs) && matches(vs, true, nullptr)) ++prop_pass;
+        }
+
+        // (d) Edge cases (D = 2048): global-id tie-break, NaN scales, all-NaN, zero ties, all-invalid shortlist.
+        if (D == 2048u) {
+            const uint32_t plant_gid[3] = {90000u, 1234u, 45000u}, plant_pos[3] = {5u, 199u, 777u};
+            std::vector<uint32_t> pool;
+            pool.reserve(V);
+            for (uint32_t g : perm)
+                if (g != plant_gid[0] && g != plant_gid[1] && g != plant_gid[2]) pool.push_back(g);
+            set_x(-1.0f, 1.0f);
+            const uint16_t* xp = x.as<uint16_t>();
+            // Row gid := sign * 7 * sign(x) nibbles, every group scale = `scale_bits`.
+            auto plant_row = [&](uint32_t gid, int sign, uint16_t scale_bits) {
+                uint8_t* qr = q4.as<uint8_t>() + size_t(gid) * RB;
+                for (uint32_t i = 0; i < RB; ++i) {
+                    uint8_t byte = 0;
+                    for (uint32_t h = 0; h < 2u; ++h) {
+                        const bool pos = (bf2f(xp[2u * i + h]) >= 0.0f) == (sign > 0);
+                        byte |= uint8_t((pos ? 0x7u : 0x9u) << (4u * h)); // +7 | -7
+                    }
+                    qr[i] = byte;
+                }
+                for (uint32_t g = 0; g < G; ++g) sc.as<uint16_t>()[size_t(gid) * G + g] = scale_bits;
+            };
+            const uint32_t vs = 1024u;
+            for (uint32_t i = 0; i < vs; ++i) ip[i] = pool[i];
+            for (int k = 0; k < 3; ++k) {
+                ip[plant_pos[k]] = plant_gid[k];
+                plant_row(plant_gid[k], +1, 0x3800u); // scale 0.5: identical rows, far above the random bulk
+            }
+            P6mPick ref{};
+            bool ok = ref_logits() && run_sl(vs) && matches(vs, true, &ref);
+            report(ok && oid.as<int32_t>()[0] == 1234,
+                   "shortlist tie-break: identical rows gid 90000 / 1234 / 45000 at shortlist pos 5 / 199 / 777 -> "
+                   "winner %d (want 1234 = lowest GLOBAL id, not lowest shortlist index)", oid.as<int32_t>()[0]);
+            // NaN scale on the would-be winner: it must lose to every finite score.
+            sc.as<uint16_t>()[size_t(1234) * G] = 0x7E00u;
+            ok = ref_logits() && run_sl(vs) && matches(vs, true, &ref);
+            report(ok && oid.as<int32_t>()[0] == 45000,
+                   "shortlist NaN scale: gid 1234 NaN -> winner %d (want 45000), == reference", oid.as<int32_t>()[0]);
+            // All-NaN shortlist: NaN vs NaN breaks by lowest id -> (min gid, NaN).
+            {
+                const uint32_t n = 37u;
+                uint32_t mn = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < n; ++i) {
+                    ip[i] = pool[2000u + i];
+                    mn = std::min(mn, ip[i]);
+                    sc.as<uint16_t>()[size_t(ip[i]) * G] = 0x7E00u;
+                }
+                ok = ref_logits() && run_sl(n) && matches(n, true, &ref);
+                report(ok && oid.as<int32_t>()[0] == int32_t(mn) && std::isnan(oval.as<float>()[0]),
+                       "shortlist all-NaN (V_s=37): (%d, NaN=%d) == (lowest gid %u, NaN)", oid.as<int32_t>()[0],
+                       int(std::isnan(oval.as<float>()[0])), mn);
+            }
+            // Zero ties: 25 rows with zero scales (logit exactly 0) + 25 strongly negative rows -> lowest zero gid.
+            {
+                const uint32_t n = 50u;
+                uint32_t mn = 0xFFFFFFFFu;
+                for (uint32_t i = 0; i < n; ++i) {
+                    ip[i] = pool[3000u + i];
+                    if (i < 25u) {
+                        for (uint32_t g = 0; g < G; ++g) sc.as<uint16_t>()[size_t(ip[i]) * G + g] = 0u;
+                        mn = std::min(mn, ip[i]);
+                    } else {
+                        plant_row(ip[i], -1, 0x3800u);
+                    }
+                }
+                ok = ref_logits() && run_sl(n) && matches(n, false, &ref);
+                report(ok && oid.as<int32_t>()[0] == int32_t(mn) && oval.as<float>()[0] == 0.0f,
+                       "shortlist zero ties (25 x logit 0, 25 negative): winner %d == lowest zero-row gid %u, value 0",
+                       oid.as<int32_t>()[0], mn);
+            }
+            // Every shortlisted id out of range: no candidate -> (-1, NaN).
+            {
+                for (uint32_t i = 0; i < 10u; ++i) ip[i] = V + i * 3u;
+                ok = run_sl(10u);
+                report(ok && oid.as<int32_t>()[0] == -1 && std::isnan(oval.as<float>()[0]),
+                       "shortlist with only out-of-range ids -> (%d, NaN=%d) (want -1, NaN)", oid.as<int32_t>()[0],
+                       int(std::isnan(oval.as<float>()[0])));
+            }
+        }
+    }
+    report(prop_pass == prop_trials, "shortlist property trials (random V_s <= 6000, unsorted ids, invalid ids, D = "
+                                     "512 / 1024 / 2048): %u / %u 0-bit", prop_pass, prop_trials);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// test_p6m_lm_head: qw4_dq_lm_head_argmax_i8_r8 + stage 2 vs (A) qw4_dq_lm_head_argmax_i8 + stage 2 (always) and
+// (B) dyn_dq_gemv_i8 + qw4_argmax (0-bit claim where the production GEMV runs split_k = sg_split = 1).
+// ---------------------------------------------------------------------------------------------------------
+void test_p6m_lm_head() {
+    std::printf("\n[test_p6m_lm_head] P6m qw4_dq_lm_head_argmax_i8_r8 (2D, R_TILE = 2) & single-pass i8_p6m{,_n1}_r* "
+                "(0-bit == fused i8 == gemv + argmax)\n");
+    P6mLmPipes lp;
+    REQUIRE_OK(p6m_load_lm(&lp));
+    {
+        bool ok = lp.r8.max_threads_per_threadgroup >= 256u && lp.st2.max_threads_per_threadgroup >= 1024u;
+        for (uint32_t nri = 0; nri < 2u; ++nri)
+            for (uint32_t i = 0; i < 5u; ++i) ok = ok && lp.p6m[nri][i].max_threads_per_threadgroup >= 128u;
+        report(ok, "qw4_dq_lm_head_argmax_i8_r8 admits 256 threads, i8_p6m{,_n1}_r{1,2,4,6,8} 128, stage 2 1024");
+    }
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    OptsGuard og(m5_default_opts());
+    std::mt19937 rng(0x50364D4Cu);
+    constexpr uint32_t RM = 16u;
+
+    struct Shape {
+        uint32_t N, k, G, xs;
+    };
+    // Fill weights / scales / x~; plant rows {17, 19, 137, N - 3} identical and maximal for row 0, a NaN scale on
+    // row 5 and (R >= 3) an all-zero x~ row 2 (every logit +0 -> lowest id 0 must win; NaN row 5 must lose).
+    auto fill = [&](const Shape& sh, bool bf, const Buf& w, const Buf& sc, const Buf& xt, bool refill_w) {
+        const uint32_t KG = sh.k / sh.G;
+        float* xp = xt.as<float>();
+        if (refill_w) {
+            std::uniform_real_distribution<float> fx(-1.5f, 1.5f);
+            for (size_t i = 0; i < size_t(RM) * sh.xs; ++i) xp[i] = fx(rng);
+            for (uint32_t k = 0; k < sh.xs; ++k) xp[size_t(2) * sh.xs + k] = 0.0f;
+            int8_t* wp = w.as<int8_t>();
+            for (size_t i = 0; i < size_t(sh.N) * sh.k; i += 8) {
+                const uint64_t v = fast_u64();
+                std::memcpy(wp + i, &v, std::min<size_t>(8, size_t(sh.N) * sh.k - i));
+            }
+            for (uint32_t t : {17u, 19u, 137u, sh.N - 3u})
+                for (uint32_t k = 0; k < sh.k; ++k) wp[size_t(t) * sh.k + k] = int8_t(xp[k] >= 0.0f ? 100 : -100);
+        }
+        uint16_t* sp = sc.as<uint16_t>();
+        std::uniform_real_distribution<float> fs(0.005f, 0.05f);
+        for (size_t i = 0; i < size_t(sh.N) * KG; ++i) sp[i] = bf ? f2bf(fs(rng)) : p6m_f16_bits(fs(rng));
+        for (uint32_t t : {17u, 19u, 137u, sh.N - 3u})
+            for (uint32_t g = 0; g < KG; ++g) sp[size_t(t) * KG + g] = bf ? f2bf(0.25f) : uint16_t(0x3400u);
+        sp[size_t(5) * KG] = bf ? uint16_t(0x7FC0u) : uint16_t(0x7E00u);
+    };
+
+    auto run_case = [&](const char* tag, const Shape& sh, bool bf, uint32_t R, const Buf& w, const Buf& sc,
+                        const Buf& xt) {
+        const uint32_t nb = p6m_dq_nblocks(sh.N, sh.k);
+        const P6mDqHeadArgmaxParams p{sh.N, sh.k, sh.G, R, sh.xs, nb, bf ? 4u : 0u, 0u};
+        Buf bv = make_buf(uint64_t(R) * nb * 4u), bi = make_buf(uint64_t(R) * nb * 4u);
+        Buf id_a = make_buf(uint64_t(R) * 4u), val_a = make_buf(uint64_t(R) * 4u), id_b = make_buf(uint64_t(R) * 4u),
+            val_b = make_buf(uint64_t(R) * 4u), id_c = make_buf(uint64_t(R) * 4u), val_c = make_buf(uint64_t(R) * 4u);
+        fill_sentinel(bi); fill_sentinel(id_a); fill_sentinel(val_a);
+        const bool ok_a = run_frame([&](MetalCommandStream& s) {
+            p6m_lm_enc(s, lp.r8, (R + 1u) / 2u, lp.st2, p, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                       id_a.view(), val_a.view());
+            return Status::Ok();
+        }).ok();
+        const bool blk_ok = count_sentinel_u32(bi.as<uint32_t>(), size_t(R) * nb) == 0;
+        fill_sentinel(id_b); fill_sentinel(val_b);
+        const bool ok_b = run_frame([&](MetalCommandStream& s) {
+            p6m_lm_enc(s, lp.i8, R > 8u ? 2u : 1u, lp.st2, p, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                       id_b.view(), val_b.view());
+            return Status::Ok();
+        }).ok();
+        const bool ab = ok_a && ok_b && blk_ok && same_bytes(id_a.as<uint8_t>(), id_b.as<uint8_t>(), size_t(R) * 4u) &&
+                        same_bytes(val_a.as<uint8_t>(), val_b.as<uint8_t>(), size_t(R) * 4u);
+        // (P) single-pass 128-thread family vs the fused i8 reference: NR = 2 / NR = 1, the routed RMAX plus r4 / r8
+        // (R > RMAX exercises the tg.y row waves and the non-FULL_R tail body).
+        uint32_t pm_runs = 0, pm_pass = 0;
+        for (uint32_t nri = 0; nri < 2u; ++nri) {
+            const uint32_t nbv = p6m_dq_nblocks(sh.N, sh.k, nri == 0u ? 8u : 4u);
+            const P6mDqHeadArgmaxParams pv{sh.N, sh.k, sh.G, R, sh.xs, nbv, bf ? 4u : 0u, 0u};
+            Buf bvp = make_buf(uint64_t(R) * nbv * 4u), bip = make_buf(uint64_t(R) * nbv * 4u),
+                idp = make_buf(uint64_t(R) * 4u), valp = make_buf(uint64_t(R) * 4u);
+            const uint32_t cand_idx[3] = {p6m_lm_route(R), 2u, 4u};
+            for (uint32_t j = 0; j < 3u; ++j) {
+                const uint32_t idx = cand_idx[j];
+                if ((j >= 1u && idx == cand_idx[0]) || (j == 2u && idx == cand_idx[1])) continue;
+                const uint32_t rmax = kP6mLmRmax[idx];
+                fill_sentinel(bip); fill_sentinel(idp); fill_sentinel(valp);
+                const bool ran = run_frame([&](MetalCommandStream& s) {
+                    p6m_lm_enc(s, lp.p6m[nri][idx], (R + rmax - 1u) / rmax, lp.st2, pv, w.view(), sc.view(), xt.view(),
+                               bvp.view(), bip.view(), idp.view(), valp.view(), 128u);
+                    return Status::Ok();
+                }).ok();
+                ++pm_runs;
+                if (ran && count_sentinel_u32(bip.as<uint32_t>(), size_t(R) * nbv) == 0 &&
+                    same_bytes(idp.as<uint8_t>(), id_b.as<uint8_t>(), size_t(R) * 4u) &&
+                    same_bytes(valp.as<uint8_t>(), val_b.as<uint8_t>(), size_t(R) * 4u)) {
+                    ++pm_pass;
+                } else {
+                    std::printf("    mismatch: qw4_dq_lm_head_argmax_i8_p6m%s_r%u R=%u vs fused i8\n",
+                                nri == 0u ? "" : "_n1", rmax, R);
+                }
+            }
+        }
+        const bool pm = ok_b && pm_runs == pm_pass;
+        report(pm, "i8_p6m{,_n1}_r* %s N=%u K=%u G=%u xs=%u R=%2u %s: %u / %u (variant, RMAX) runs == fused i8 (0-bit)",
+               tag, sh.N, sh.k, sh.G, sh.xs, R, bf ? "BF16" : "FP16", pm_pass, pm_runs);
+        // (B) dyn_dq_gemv_i8 (<= 8-row waves) + qw4_argmax.
+        const bool prod1 = dq_gemv_split_k(sh.N, sh.k, 8u) == 1u && dq_gemv_sg_split(sh.N, sh.k, 8u, 1u) == 1u;
+        Buf logits = make_buf(uint64_t(R) * sh.N * 4u), part = make_buf(prod1 ? 16u : uint64_t(64) * sh.N * 4u);
+        fill_sentinel(id_c); fill_sentinel(val_c);
+        const Status st_c = run_frame([&](MetalCommandStream& s) {
+            DqWeight dw{};
+            dw.q = w.view(); dw.scales = sc.view(); dw.n = sh.N; dw.k = sh.k; dw.bits = 8; dw.group_size = sh.G;
+            dw.scale_bf16 = bf;
+            for (uint32_t r0 = 0; r0 < R; r0 += 8u) {
+                const uint32_t rr = std::min<uint32_t>(8u, R - r0);
+                DqGemvArgs ga{};
+                ga.w = dw;
+                ga.xt = xt.view().slice(uint64_t(r0) * sh.xs * 4u, uint64_t(rr) * sh.xs * 4u);
+                ga.y = logits.view().slice(uint64_t(r0) * sh.N * 4u, uint64_t(rr) * sh.N * 4u);
+                ga.part = part.view();
+                ga.rows = rr; ga.x_stride = sh.xs; ga.y_stride = sh.N; ga.out_f32 = true;
+                TRY_ST(dq.gemv(s, ga));
+            }
+            bar(s);
+            ArgmaxArgs am{};
+            am.logits = logits.view(); am.ids = id_c.view(); am.vals = val_c.view(); am.rows = R; am.vocab = sh.N;
+            return K().argmax(s, am);
+        });
+        const bool ac = st_c.ok() && same_bytes(id_a.as<uint8_t>(), id_c.as<uint8_t>(), size_t(R) * 4u) &&
+                        same_bytes(val_a.as<uint8_t>(), val_c.as<uint8_t>(), size_t(R) * 4u);
+        // Planted expectations: row 0 -> 17 (identical rows 17 / 19 / 137 / N - 3, lowest id), row 2 (zero x~) -> 0.
+        const int32_t* ia = id_a.as<int32_t>();
+        const bool plant_ok = ia[0] == 17 && (R < 3u || (ia[2] == 0 && val_a.as<float>()[2] == 0.0f));
+        if (prod1 && st_c.ok()) {
+            report(ab && ac && plant_ok,
+                   "i8_r8 %s N=%u K=%u G=%u xs=%u R=%2u %s: == fused i8 (%d) == gemv+argmax (%d), planted ties/NaN/zero "
+                   "(%d) (0-bit)", tag, sh.N, sh.k, sh.G, sh.xs, R, bf ? "BF16" : "FP16", int(ab), int(ac),
+                   int(plant_ok));
+        } else {
+            report(ab && plant_ok,
+                   "i8_r8 %s N=%u K=%u G=%u xs=%u R=%2u %s: == fused i8 (%d), planted ties/NaN/zero (%d) (0-bit)", tag,
+                   sh.N, sh.k, sh.G, sh.xs, R, bf ? "BF16" : "FP16", int(ab), int(plant_ok));
+            std::printf("    [INFO] gemv+argmax reference (production split_k=%u sg_split=%u; not gated): %s\n",
+                        dq_gemv_split_k(sh.N, sh.k, 8u), dq_gemv_sg_split(sh.N, sh.k, 8u, 1u),
+                        !st_c.ok() ? st_c.message.c_str() : ac ? "identical" : "differs");
+        }
+    };
+
+    // Real Qwen4-35B lm_head shape, FP16 and BF16 scales, R = 1..8 plus 2-wave-equivalent 12 / 16.
+    {
+        const Shape sh{248320u, 2048u, 128u, 2048u};
+        Buf w = make_buf(uint64_t(sh.N) * sh.k), sc = make_buf(uint64_t(sh.N) * (sh.k / sh.G) * 2u),
+            xt = make_buf(uint64_t(RM) * sh.xs * 4u);
+        for (int bfi = 0; bfi < 2; ++bfi) {
+            const bool bf = bfi != 0;
+            fill(sh, bf, w, sc, xt, bfi == 0);
+            for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 12u, 16u}) run_case("qwen4-35b", sh, bf, R, w, sc, xt);
+        }
+        // Bitwise rows-exact: row r of an R = 8 launch == an R = 1 launch on row r (id + value).
+        {
+            const uint32_t nb = p6m_dq_nblocks(sh.N, sh.k);
+            Buf bv = make_buf(uint64_t(8) * nb * 4u), bi = make_buf(uint64_t(8) * nb * 4u);
+            Buf id8 = make_buf(32u), val8 = make_buf(32u), id1 = make_buf(32u), val1 = make_buf(32u);
+            fill_sentinel(id8); fill_sentinel(val8); fill_sentinel(id1); fill_sentinel(val1);
+            const P6mDqHeadArgmaxParams p8{sh.N, sh.k, sh.G, 8u, sh.xs, nb, 4u, 0u};
+            const P6mDqHeadArgmaxParams p1{sh.N, sh.k, sh.G, 1u, sh.xs, nb, 4u, 0u};
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.r8, 4u, lp.st2, p8, w.view(), sc.view(), xt.view(), bv.view(), bi.view(), id8.view(),
+                           val8.view());
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    bar(s);
+                    p6m_lm_enc(s, lp.r8, 1u, lp.st2, p1, w.view(), sc.view(), xt.from(uint64_t(r) * sh.xs * 4u),
+                               bv.view(), bi.view(), id1.from(uint64_t(r) * 4u), val1.from(uint64_t(r) * 4u));
+                }
+                return Status::Ok();
+            }));
+            report(count_sentinel_u32(id8.as<uint32_t>(), 8u) == 0 && same_bytes(id8.as<uint8_t>(), id1.as<uint8_t>(), 32u) &&
+                       same_bytes(val8.as<uint8_t>(), val1.as<uint8_t>(), 32u),
+                   "i8_r8 rows-exact (qwen4-35b, BF16 scales): row r of R=8 == R=1 launch on row r (id + value, 0-bit)");
+        }
+        // Rows-exact for the single-pass family: row r of an R = 8 _r8 launch == an R = 1 _r1 launch on row r.
+        for (uint32_t nri = 0; nri < 2u; ++nri) {
+            const uint32_t nb = p6m_dq_nblocks(sh.N, sh.k, nri == 0u ? 8u : 4u);
+            Buf bv = make_buf(uint64_t(8) * nb * 4u), bi = make_buf(uint64_t(8) * nb * 4u);
+            Buf id8 = make_buf(32u), val8 = make_buf(32u), id1 = make_buf(32u), val1 = make_buf(32u);
+            fill_sentinel(id8); fill_sentinel(val8); fill_sentinel(id1); fill_sentinel(val1);
+            const P6mDqHeadArgmaxParams p8{sh.N, sh.k, sh.G, 8u, sh.xs, nb, 4u, 0u};
+            const P6mDqHeadArgmaxParams p1{sh.N, sh.k, sh.G, 1u, sh.xs, nb, 4u, 0u};
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.p6m[nri][4], 1u, lp.st2, p8, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                           id8.view(), val8.view(), 128u);
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    bar(s);
+                    p6m_lm_enc(s, lp.p6m[nri][0], 1u, lp.st2, p1, w.view(), sc.view(), xt.from(uint64_t(r) * sh.xs * 4u),
+                               bv.view(), bi.view(), id1.from(uint64_t(r) * 4u), val1.from(uint64_t(r) * 4u), 128u);
+                }
+                return Status::Ok();
+            }));
+            report(count_sentinel_u32(id8.as<uint32_t>(), 8u) == 0 && same_bytes(id8.as<uint8_t>(), id1.as<uint8_t>(), 32u) &&
+                       same_bytes(val8.as<uint8_t>(), val1.as<uint8_t>(), 32u),
+                   "i8_p6m%s rows-exact (qwen4-35b, BF16 scales): row r of R=8 (_r8) == R=1 (_r1) on row r (0-bit)",
+                   nri == 0u ? "" : "_n1");
+        }
+    }
+    // Property shapes: non-multiple-of-32 N, CPT < 8 (K = 64 -> LG = 4), G = 64 / 128, strided x~, FP16 / BF16.
+    const Shape shapes[] = {
+        {4099u, 512u, 128u, 512u}, {4099u, 512u, 64u, 524u}, {257u, 256u, 64u, 256u}, {1999u, 2048u, 128u, 2060u},
+        {2560u, 256u, 64u, 260u},  {4099u, 64u, 64u, 64u},   {1999u, 64u, 64u, 72u},  {1999u, 2048u, 64u, 2048u},
+    };
+    for (const Shape& sh : shapes) {
+        Buf w = make_buf(uint64_t(sh.N) * sh.k), sc = make_buf(uint64_t(sh.N) * (sh.k / sh.G) * 2u),
+            xt = make_buf(uint64_t(RM) * sh.xs * 4u);
+        for (int bfi = 0; bfi < 2; ++bfi) {
+            const bool bf = bfi != 0;
+            fill(sh, bf, w, sc, xt, bfi == 0);
+            for (uint32_t R : {1u, 3u, 6u, 8u, 16u}) run_case("prop", sh, bf, R, w, sc, xt);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// test_p6m_bench: paired ABBA (A = P6m candidate, B = baseline) at Qwen4-35B geometry.
+// ---------------------------------------------------------------------------------------------------------
+void test_p6m_bench() {
+    std::printf("\n[p6m_bench] P6m paired ABBA (A = candidate, B = baseline; Qwen4-35B geometry)\n");
+    OptsGuard og(m5_default_opts());
+    P6mHcPipes pp;
+    REQUIRE_OK(p6m_load_hc(&pp));
+    // 1. hc_up_mix (D = 2048, hc = 4, rank = 256), W_up cycled over NW = 40 layer slices (4 MiB each).
+    {
+        const uint32_t D = 2048u, hc = 4u, RANK = 256u, W = hc * D, NW = 40u;
+        Buf wup = make_buf(uint64_t(NW) * W * RANK * 2u);
+        Buf a = make_buf(8u * RANK * 2u), nrm = make_buf(uint64_t(8) * W * 2u), out = make_buf(8u * D * 2u);
+        fast_bf16(wup.as<uint16_t>(), size_t(NW) * W * RANK, 0.3f);
+        fast_bf16(a.as<uint16_t>(), size_t(8) * RANK, 2.0f);
+        fast_bf16(nrm.as<uint16_t>(), size_t(8) * W, 3.0f);
+        auto wslice = [&](uint32_t i) { return wup.at(uint64_t(i % NW) * W * RANK * 2u, uint64_t(W) * RANK * 2u); };
+        for (uint32_t R : {1u, 2u, 4u, 5u, 8u}) {
+            for (uint32_t v = 0; v < kP6mNumUp; ++v) {
+                uint32_t wb = 0u, wc = 0u;
+                char label[96];
+                std::snprintf(label, sizeof label, "P6m hc_up_mix R=%u p6m_r%u vs hc_up_mix_r%u", R, kP6mUpRt[v],
+                              R == 1u ? 1u : R <= 4u ? 4u : 8u);
+                abba_pair(label, double(W) * RANK * 2.0, 100,
+                          [&](MetalCommandStream& s) {
+                              HcUpMixArgs m{};
+                              m.a = a.view(); m.w_up = wslice(wb++); m.normed = nrm.view(); m.x_in = out.view();
+                              m.rows = R; m.d_model = D; m.hc_count = hc; m.rank = RANK;
+                              return K().hc_up_mix(s, m);
+                          },
+                          [&](MetalCommandStream& s) {
+                              const Qw4HcUpMixParams p{R, D, hc, RANK, RANK, W, D, 0u};
+                              p6m_up_enc(s, pp.up[v], kP6mUpRt[v], false, p, a.view(), wslice(wc++), nrm.view(),
+                                         out.view(), out.view());
+                              return Status::Ok();
+                          });
+            }
+        }
+    }
+    // 2. W_dn + W_inj (K = 8192, n_dn = 256, n_inj = 4), cycled over NW = 40 layers: baseline = 2 x bf16_gemv (hc_act).
+    {
+        const uint32_t Kd = 8192u, NDN = 256u, NINJ = 4u, NW = 40u;
+        Buf wdn = make_buf(uint64_t(NW) * NDN * Kd * 2u), winj = make_buf(uint64_t(NW) * NINJ * Kd * 2u);
+        Buf x = make_buf(uint64_t(8) * Kd * 2u), a = make_buf(8u * NDN * 2u), inj = make_buf(8u * NINJ * 2u);
+        fast_bf16(wdn.as<uint16_t>(), size_t(NW) * NDN * Kd, 0.05f);
+        fast_bf16(winj.as<uint16_t>(), size_t(NW) * NINJ * Kd, 0.05f);
+        fast_bf16(x.as<uint16_t>(), size_t(8) * Kd, 3.0f);
+        auto wdn_at = [&](uint32_t i) { return wdn.at(uint64_t(i % NW) * NDN * Kd * 2u, uint64_t(NDN) * Kd * 2u); };
+        auto winj_at = [&](uint32_t i) { return winj.at(uint64_t(i % NW) * NINJ * Kd * 2u, uint64_t(NINJ) * Kd * 2u); };
+        auto base = [&](MetalCommandStream& s, uint32_t R, uint32_t wi) -> Status {
+            Bf16GemvArgs g{};
+            g.x = x.view(); g.w = wdn_at(wi); g.y = a.view();
+            g.x_stride = Kd; g.rows = R; g.n = NDN; g.k = Kd; g.hc_count = NINJ; g.hc_act = 1u;
+            TRY_ST(K().bf16_gemv(s, g));
+            g.w = winj_at(wi); g.y = inj.view(); g.n = NINJ; g.hc_act = 2u;
+            return K().bf16_gemv(s, g);
+        };
+        const double bytes = double(NDN + NINJ) * Kd * 2.0;
+        for (uint32_t R : {1u, 2u, 4u, 5u, 8u}) {
+            const P6kDownInjParams p{R, Kd, NDN, NINJ, Kd, NDN, NINJ, NINJ};
+            {
+                uint32_t wb = 0u, wc = 0u;
+                const bool r4 = R <= 4u;
+                char label[96];
+                std::snprintf(label, sizeof label, "P6m down_inj R=%u existing r%u vs 2x bf16_gemv", R, r4 ? 4u : 8u);
+                abba_pair(label, bytes, 100, [&](MetalCommandStream& s) { return base(s, R, wb++); },
+                          [&](MetalCommandStream& s) {
+                              p6m_down_enc(s, r4 ? pp.down_r4 : pp.down_r8, r4 ? 4u : 8u, 4u, p, x.view(), wdn_at(wc),
+                                           winj_at(wc), a.view(), inj.view());
+                              ++wc;
+                              return Status::Ok();
+                          });
+            }
+            for (size_t v = 0; v < kP6mNumDown; ++v) {
+                uint32_t wb = 0u, wc = 0u;
+                char label[96];
+                std::snprintf(label, sizeof label, "P6m down_inj R=%u %s vs 2x bf16_gemv", R,
+                              kP6mDown[v].name + std::strlen("qw4_hc_down_inj_gemv_"));
+                abba_pair(label, bytes, 100, [&](MetalCommandStream& s) { return base(s, R, wb++); },
+                          [&](MetalCommandStream& s) {
+                              p6m_down_enc(s, pp.down[v], kP6mDown[v].rt, kP6mDown[v].sg, p, x.view(), wdn_at(wc),
+                                           winj_at(wc), a.view(), inj.view());
+                              ++wc;
+                              return Status::Ok();
+                          });
+            }
+        }
+    }
+    // 3. MTP draft: full-vocab Q4 argmax (V = 248320, D = 2048) vs shortlist stage 1 + stage 2; build latency.
+    {
+        P6mSlPipes sp;
+        REQUIRE_OK(p6m_load_sl(&sp));
+        const uint32_t V = 248320u, D = 2048u;
+        Buf q4 = make_buf(head_q4_bytes(V, D)), sc = make_buf(head_q4_scale_bytes(V, D));
+        p6m_fill_q4(q4.as<uint8_t>(), size_t(head_q4_bytes(V, D)), sc.as<uint16_t>(), size_t(V) * (D / 64u));
+        Buf x = make_buf(uint64_t(D) * 2u);
+        fast_bf16(x.as<uint16_t>(), D, 1.0f);
+        std::vector<uint32_t> perm(V);
+        std::iota(perm.begin(), perm.end(), 0u);
+        std::mt19937 rng(0x50364D42u);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        Buf ids = make_buf_from(perm);
+        const uint32_t nb = head_q4_blocks(V);
+        Buf bv = make_buf(uint64_t(nb) * 4u), bi = make_buf(uint64_t(nb) * 4u), oid = make_buf(16u), oval = make_buf(16u);
+        auto full = [&](MetalCommandStream& s) {
+            HeadQ4ArgmaxArgs ha{x.view(), q4.view(), sc.view(), bv.view(), bi.view(), oid.view(), oval.view(), V, D};
+            return K().head_q4_argmax(s, ha);
+        };
+        for (uint32_t vs : {32768u, 65536u}) {
+            Buf q4s = make_buf(head_q4_bytes(vs, D)), scs = make_buf(head_q4_scale_bytes(vs, D));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6m_sl_build_enc(s, sp, V, D, vs, q4.view(), sc.view(), ids.view(), q4s.view(), scs.view());
+                return Status::Ok();
+            }));
+            char label[96];
+            std::snprintf(label, sizeof label, "P6m MTP draft shortlist V_s=%u vs full Q4 argmax", vs);
+            abba_pair(label, double(head_q4_total_bytes(vs, D)), 20, full, [&](MetalCommandStream& s) {
+                p6m_sl_argmax_enc(s, sp, V, D, vs, x.view(), q4s.view(), scs.view(), ids.view(), bv.view(), bi.view(),
+                                  oid.view(), oval.view());
+                return Status::Ok();
+            });
+            std::snprintf(label, sizeof label, "P6m shortlist build V_s=%u (cand) | full Q4 argmax", vs);
+            abba_pair(label, 2.0 * double(head_q4_total_bytes(vs, D)), 20, full, [&](MetalCommandStream& s) {
+                p6m_sl_build_enc(s, sp, V, D, vs, q4.view(), sc.view(), ids.view(), q4s.view(), scs.view());
+                return Status::Ok();
+            });
+        }
+    }
+    // 4. Greedy DynamoQ INT8 lm_head (N = 248320, K = 2048, G = 128): r8 vs gemv + argmax and vs the 1D fused i8.
+    {
+        P6mLmPipes lp;
+        REQUIRE_OK(p6m_load_lm(&lp));
+        DqKernels dq;
+        REQUIRE_OK(dq.init(*g_gpu->dev));
+        const uint32_t N = 248320u, Kd = 2048u, G = 128u;
+        Buf w = make_buf(uint64_t(N) * Kd), sc = make_buf(uint64_t(N) * (Kd / G) * 2u), xt = make_buf(8u * Kd * 4u);
+        Buf logits = make_buf(uint64_t(8) * N * 4u), part = make_buf(uint64_t(8) * N * 4u);
+        for (size_t i = 0; i < size_t(N) * Kd; i += 8) {
+            const uint64_t v = fast_u64();
+            std::memcpy(w.as<uint8_t>() + i, &v, 8);
+        }
+        for (size_t i = 0; i < size_t(N) * (Kd / G); ++i) sc.as<uint16_t>()[i] = 0x2000u + uint16_t(fast_u64() & 0x3FFu);
+        for (size_t i = 0; i < size_t(8) * Kd; ++i) xt.as<float>()[i] = 0.01f * float(int(i % 31u) - 15);
+        const uint32_t nb = p6m_dq_nblocks(N, Kd);         // i8 / i8_r8 / i8_p6m (NR = 2): 32 rows / TG
+        const uint32_t nb1 = p6m_dq_nblocks(N, Kd, 4u);    // i8_p6m_n1: 16 rows / TG
+        Buf bv = make_buf(uint64_t(8) * nb1 * 4u), bi = make_buf(uint64_t(8) * nb1 * 4u), oid = make_buf(32u),
+            oval = make_buf(32u);
+        DqWeight dw{};
+        dw.q = w.view(); dw.scales = sc.view(); dw.n = N; dw.k = Kd; dw.bits = 8; dw.group_size = G; dw.scale_bf16 = false;
+        const double bytes = double(N) * Kd + double(N) * (Kd / G) * 2.0;
+        for (uint32_t R : {1u, 2u, 4u, 5u, 8u}) {
+            const P6mDqHeadArgmaxParams p{N, Kd, G, R, Kd, nb, 0u, 0u};
+            const P6mDqHeadArgmaxParams p_n1{N, Kd, G, R, Kd, nb1, 0u, 0u};
+            const uint32_t ri = p6m_lm_route(R), rmax = kP6mLmRmax[ri];
+            auto gemv_base = [&](MetalCommandStream& s) {
+                DqGemvArgs ga{};
+                ga.w = dw; ga.xt = xt.view(); ga.y = logits.view(); ga.part = part.view();
+                ga.rows = R; ga.x_stride = Kd; ga.y_stride = N; ga.out_f32 = true;
+                TRY_ST(dq.gemv(s, ga));
+                bar(s);
+                ArgmaxArgs am{};
+                am.logits = logits.view(); am.ids = oid.view(); am.vals = oval.view(); am.rows = R; am.vocab = N;
+                return K().argmax(s, am);
+            };
+            auto i8_base = [&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.i8, 1u, lp.st2, p, w.view(), sc.view(), xt.view(), bv.view(), bi.view(), oid.view(),
+                           oval.view());
+                return Status::Ok();
+            };
+            auto cand_r8 = [&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.r8, (R + 1u) / 2u, lp.st2, p, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                           oid.view(), oval.view());
+                return Status::Ok();
+            };
+            auto cand_p6m = [&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.p6m[0][ri], 1u, lp.st2, p, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                           oid.view(), oval.view(), 128u);
+                return Status::Ok();
+            };
+            auto cand_n1 = [&](MetalCommandStream& s) {
+                p6m_lm_enc(s, lp.p6m[1][ri], 1u, lp.st2, p_n1, w.view(), sc.view(), xt.view(), bv.view(), bi.view(),
+                           oid.view(), oval.view(), 128u);
+                return Status::Ok();
+            };
+            char label[96];
+            std::snprintf(label, sizeof label, "P6m lm_head i8_r8 R=%u vs dq_gemv+argmax", R);
+            abba_pair(label, bytes, 8, gemv_base, cand_r8);
+            std::snprintf(label, sizeof label, "P6m lm_head i8_r8 R=%u vs fused i8 (1D)", R);
+            abba_pair(label, bytes, 8, i8_base, cand_r8);
+            std::snprintf(label, sizeof label, "P6m lm_head i8_p6m_r%u R=%u vs dq_gemv+argmax", rmax, R);
+            abba_pair(label, bytes, 8, gemv_base, cand_p6m);
+            std::snprintf(label, sizeof label, "P6m lm_head i8_p6m_r%u R=%u vs fused i8 (1D)", rmax, R);
+            abba_pair(label, bytes, 8, i8_base, cand_p6m);
+            std::snprintf(label, sizeof label, "P6m lm_head i8_p6m_n1_r%u R=%u vs dq_gemv+argmax", rmax, R);
+            abba_pair(label, bytes, 8, gemv_base, cand_n1);
+            std::snprintf(label, sizeof label, "P6m lm_head i8_p6m_n1_r%u R=%u vs fused i8 (1D)", rmax, R);
+            abba_pair(label, bytes, 8, i8_base, cand_n1);
+        }
+    }
+}
+
 } // namespace
 
 // =========================================================================================================
@@ -7959,6 +9029,10 @@ int main(int argc, char** argv) {
             {"p6k_norm", test_p6k_norm},
             {"p6k_hc", test_p6k_hc},
             {"p6l_mtp", test_p6l_mtp},
+            {"p6m_hc", test_p6m_hc},
+            {"p6m_shortlist", test_p6m_shortlist},
+            {"p6m_lm_head", test_p6m_lm_head},
+            {"p6m_bench", test_p6m_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

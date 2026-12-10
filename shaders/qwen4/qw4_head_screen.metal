@@ -923,6 +923,155 @@ kernel void qw4_head_q4_argmax_stage2(
     }
 }
 
+// =========================================================================================================
+// P6m: contiguous vocabulary-shortlist Q4-g64 MTP draft argmax (APPROXIMATE draft head, like the full-vocab one).
+// The draft pick is restricted to V_s shortlisted token ids (e.g. the V_s most frequent tokens): their Q4 rows are
+// gathered once into a contiguous [V_s, D / 2] + [V_s, D / 64] table, so a draft step streams V_s instead of V rows.
+// The winner is reported as its GLOBAL token id, and exact ties break toward the lowest GLOBAL id (shortlist order
+// is irrelevant), i.e. the result is 0-bit the full-vocab Q4 argmax restricted to the shortlisted set.
+// =========================================================================================================
+struct Qw4HeadQ4ShortlistParams {
+    uint vocab;     // full vocabulary V (shortlist id bounds guard)
+    uint shortlist; // V_s shortlisted rows (<= vocab)
+    uint d;         // hidden size D (% 64 == 0 for the build; 512 / 1024 / 2048 for stage1_c1 / c2 / c4)
+    uint n_blocks;  // ceil(V_s / 64) stage-1 threadgroups (unused by the build)
+};
+static_assert(sizeof(Qw4HeadQ4ShortlistParams) == 16, "Qw4HeadQ4ShortlistParams layout");
+
+// qw4_head_q4_shortlist_build: q4_dst[i] = q4_src[ids[i]], sc_dst[i] = sc_src[ids[i]] (raw bits, uint4 / 2-byte
+// copies); ids[i] >= vocab writes an all-zero row (zero nibbles, +0 scales) and never reads the source.
+// Buffers: 0 q4_src U8 [V, D / 2] | 1 sc_src F16 [V, D / 64] | 2 ids U32 [V_s] | 3 q4_dst U8 [V_s, D / 2]
+//          4 sc_dst F16 [V_s, D / 64] | 5 params.  16-byte aligned q4 views. Grid ceil(V_s / 8) x 256 (one row per
+// simdgroup).
+kernel void qw4_head_q4_shortlist_build(
+    device const uchar*              q4_src [[buffer(0)]],
+    device const ushort*             sc_src [[buffer(1)]],
+    device const uint*               ids    [[buffer(2)]],
+    device uchar*                    q4_dst [[buffer(3)]],
+    device ushort*                   sc_dst [[buffer(4)]],
+    constant Qw4HeadQ4ShortlistParams& p    [[buffer(5)]],
+    uint                             tg     [[threadgroup_position_in_grid]],
+    uint                             sg     [[simdgroup_index_in_threadgroup]],
+    uint                             lane   [[thread_index_in_simdgroup]])
+{
+    const uint idx = tg * 8u + sg;
+    if (idx >= p.shortlist) {
+        return; // uniform per simdgroup (no barriers)
+    }
+    const uint gid = ids[idx];
+    const uint nq = p.d >> 5;     // uint4 per q4 row (D / 2 bytes)
+    const uint groups = p.d >> 6; // scales per row
+    device uint4*  q4_row = reinterpret_cast<device uint4*>(q4_dst + ulong(idx) * ulong(p.d >> 1));
+    device ushort* sc_row = sc_dst + ulong(idx) * ulong(groups);
+    if (gid < p.vocab) {
+        device const uint4*  q4_in = reinterpret_cast<device const uint4*>(q4_src + ulong(gid) * ulong(p.d >> 1));
+        device const ushort* sc_in = sc_src + ulong(gid) * ulong(groups);
+        for (uint i = lane; i < nq; i += 32u) {
+            q4_row[i] = q4_in[i];
+        }
+        for (uint g = lane; g < groups; g += 32u) {
+            sc_row[g] = sc_in[g];
+        }
+    } else {
+        for (uint i = lane; i < nq; i += 32u) {
+            q4_row[i] = uint4(0u);
+        }
+        for (uint g = lane; g < groups; g += 32u) {
+            sc_row[g] = ushort(0);
+        }
+    }
+}
+
+// qw4_head_q4_shortlist_argmax_stage1<CPL>: qw4_head_q4_argmax_stage1 over the contiguous shortlist table (identical
+// x registers, per-row Q4 dot, simd_sum and 64-rows-per-threadgroup layout); shortlist row idx competes as global id
+// ids[idx] (rows with ids[idx] >= vocab are skipped). Output block winners carry GLOBAL ids, so the unchanged
+// qw4_head_q4_argmax_stage2 (Qw4HeadQ4Params{vocab, d, d / 64, n_blocks}) finishes the pick.
+// Buffers: 0 x BF16 [D] | 1 q4 U8 [V_s, D / 2] | 2 scales F16 [V_s, D / 64] | 3 ids U32 [V_s]
+//          4 blk_val F32 [n_blocks] | 5 blk_id U32 [n_blocks] | 6 params. Grid n_blocks = ceil(V_s / 64) x 256.
+template <uint CPL>
+kernel void qw4_head_q4_shortlist_argmax_stage1(
+    device const ushort*             x       [[buffer(0)]],
+    device const uchar*              q4      [[buffer(1)]],
+    device const half*               sc      [[buffer(2)]],
+    device const uint*               ids     [[buffer(3)]],
+    device float*                    blk_val [[buffer(4)]],
+    device uint*                     blk_id  [[buffer(5)]],
+    constant Qw4HeadQ4ShortlistParams& p     [[buffer(6)]],
+    uint                             tg      [[threadgroup_position_in_grid]],
+    uint                             sg      [[simdgroup_index_in_threadgroup]],
+    uint                             lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[8];
+    threadgroup uint  ti[8];
+    float xf[CPL][16];
+    for (uint i = 0u; i < CPL; ++i) {
+        device const uint4* x4 = reinterpret_cast<device const uint4*>(x + (lane + 32u * i) * 16u);
+        qw4_unpack8(x4[0], xf[i]);
+        qw4_unpack8(x4[1], xf[i] + 8);
+    }
+    const ulong rb = ulong(p.d) / 2ul;   // bytes per q4 row
+    const uint groups = p.d >> 6;
+    float bv = as_type<float>(0x7FC00000u);
+    uint  bi = 0xFFFFFFFFu;
+    const uint n0 = (tg * 8u + sg) * kQw4Q4RowsPerSg;
+    for (uint j = 0u; j < kQw4Q4RowsPerSg; ++j) {
+        const uint idx = n0 + j;
+        if (idx < p.shortlist) { // uniform per simdgroup
+            const uint gid = ids[idx];
+            if (gid < p.vocab) {
+                device const uint2* qr = reinterpret_cast<device const uint2*>(q4 + ulong(idx) * rb);
+                device const half*  sr = sc + ulong(idx) * groups;
+                float acc = 0.0f;
+                for (uint i = 0u; i < CPL; ++i) {
+                    const uint c = lane + 32u * i;
+                    const uint2 v = qr[c];
+                    float f[16];
+                    qw4_q4_unpack8(v.x, f);
+                    qw4_q4_unpack8(v.y, f + 8);
+                    float d = 0.0f;
+                    for (uint e = 0u; e < 16u; ++e) {
+                        d = fma(f[e], xf[i][e], d);
+                    }
+                    acc = fma(d, float(sr[c >> 2]), acc);
+                }
+                const float s = simd_sum(acc);
+                if (qw4_q4_better(s, gid, bv, bi)) {
+                    bv = s;
+                    bi = gid;
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        tv[sg] = bv;
+        ti[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float wv = tv[0];
+        uint  wi = ti[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (qw4_q4_better(tv[s], ti[s], wv, wi)) {
+                wv = tv[s];
+                wi = ti[s];
+            }
+        }
+        blk_val[tg] = wv;
+        blk_id[tg] = wi;
+    }
+}
+
+#define QW4_Q4SL1_SIG                                                                                       \
+    device const ushort*, device const uchar*, device const half*, device const uint*, device float*,      \
+    device uint*, constant Qw4HeadQ4ShortlistParams&, uint, uint, uint
+template [[host_name("qw4_head_q4_shortlist_argmax_stage1_c1")]]
+kernel void qw4_head_q4_shortlist_argmax_stage1<1u>(QW4_Q4SL1_SIG);
+template [[host_name("qw4_head_q4_shortlist_argmax_stage1_c2")]]
+kernel void qw4_head_q4_shortlist_argmax_stage1<2u>(QW4_Q4SL1_SIG);
+template [[host_name("qw4_head_q4_shortlist_argmax_stage1_c4")]]
+kernel void qw4_head_q4_shortlist_argmax_stage1<4u>(QW4_Q4SL1_SIG);
+#undef QW4_Q4SL1_SIG
+
 // Integer-keyed exact total ordering matching qw4_q4_better across all IEEE-754 floats (NaN loses, ties -> lowest id).
 static inline bool qw4_top16_better(float va, uint ia, float vb, uint ib) {
     const bool na = qw4_bits_isnan(va);
