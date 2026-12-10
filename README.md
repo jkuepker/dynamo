@@ -12,9 +12,9 @@ Zero Python, zero MLX, and zero garbage collection in the serving hot path — c
 
 ## Benchmarks (Apple M5 Max · 128 GB Unified Memory · macOS)
 
-All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeval) over streamed OpenAI HTTP (`/v1/completions` and `/v1/chat/completions`) using nonce-prefixed cold prompts (3 reps + 1 warmup) and pinned `GSM8K-25` (`T = 0`), with GPU clocks and chassis temperatures logged via `macmon pipe -i 250` (P6K `qwen4-v1.4.0`: `1591–1616 MHz` med; P6L `qwen4-v1.5.0`: `1612–1616 MHz` med / `1616–1617 MHz` p90 / `79.0–96.3 °C` med; **P6M `qwen4-v1.6.0`: `1574–1613 MHz` med / `1613–1617 MHz` p90 / `78.7–87.2 °C` med**).
+All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeval) over streamed OpenAI HTTP (`/v1/completions` and `/v1/chat/completions`) using nonce-prefixed cold prompts (3 reps + 1 warmup) and pinned `GSM8K-25` (`T = 0`), with GPU clocks and chassis temperatures logged via `macmon pipe -i 250` (P6K `qwen4-v1.4.0`: `1591–1616 MHz` med; P6L `qwen4-v1.5.0`: `1612–1616 MHz` med / `1616–1617 MHz` p90 / `79.0–96.3 °C` med; P6M `qwen4-v1.6.0`: `1574–1613 MHz` med / `1613–1617 MHz` p90; **P6N `qwen4-v1.7.0`: cool runs `1608–1612 MHz` med / `1617 MHz` p90 / `80.0–89.2 °C` med, with `#17998` `suffix+mtp`/`FP8` runs at `1358–1497 MHz` med**).
 
-### 1. `Qwen/Qwen4-35B-A3B` (`qwen4-v1.6.0` · `DynamoQ`, `DynamoQ-Q4`, `FITQ-5.00bpw`, & `FP8-Block128` + `NAX-Draft-16` / `DFlash2` / `MTP` / `Suffix` · BF16 KV)
+### 1. `Qwen/Qwen4-35B-A3B` (`qwen4-v1.7.0` · `DynamoQ`, `DynamoQ-Q4`, `FITQ-5.00bpw`, & `FP8-Block128` + `NAX-Draft-16` / `DFlash2` / `MTP` / `Suffix` · BF16 KV)
 
 - **FP8 bundle (`.dynamo` v2):** `36.119 GiB` wired (`35.270 GiB` trunk + `0.849 GiB` `mtp.layers.0`) + `19.074 GiB` unwired demand-paged N-gram PLE (`0 B` in `MTLResidencySet`) + unwired demand-paged KV (`23,232 B/tok`, `22.69 GiB` at `1M`).
 - **DynamoQ bundle (`.dynamo` v2, `-32.3%` wired RAM, balanced default):** `24.456 GiB` (`26.260 GB`) wired (40L `gate/up` LDLQ `WHT-INT4-g128` + 40L `down_proj` & non-routed `WHT-INT8-g128` + BF16 `mtp.layers.0`, `24.88 GiB` with `0.424 GiB` DFlash2-6.00bpw drafter) + `19.372 GiB` (`20.800 GB`) unwired demand-paged `Fitq_Int8Row` PLE (`short KL21 = 0.1087`, `GSM8K-25 = 96%`).
@@ -89,6 +89,13 @@ All numbers were measured with [`localeval`](https://github.com/jkuepker/deepeva
 | **P6M DynamoQ-Q4 `--spec mtp`** *(`v1.6.0` · `1611 MHz`)* | **`1,522 / 3,502 / 3,937 / 3,374 / —`** *(**`— / 4,272 / 4,099 / 3,224`**)* | `112.2 / 105.1 / 110.0 / 99.0 / —` *(`160.9 / 146.3 / 140.9 / 158.4`, `223.8` max)* | — | **`96%`** *(`127.2 tok/s` · `31.6 s`)* |
 | **P6M DynamoQ-Q4 `--spec suffix+mtp`** *(`v1.6.0` · `1612 MHz`)* | **`1,541 / 3,508 / 3,934 / 3,378 / —`** *(**`— / 4,278 / 4,095 / 3,229`**)* | `103.4 / 106.5 / 110.9 / 106.9 / —` *(`147.9 / 146.6 / 156.2 / 136.3`)* | — | — |
 | **P6M DynamoQ-Q4 + DFlash2 (`suffix+dflash2`)** *(`v1.6.0` · `1613 MHz`)* | **`1,572 / 3,494 / 3,968 / 3,384 / —`** *(**`— / 4,215 / 4,149 / 3,229`**)* | `110.4 / 103.1 / 91.3 / 96.7 / —` *(`172.8 / 156.7 / 159.4 / 132.3`, `189.3` max)* | — | — |
+| **P6N DynamoQ `--spec off`** *(`v1.7.0` · `Q1->Q4` MTP Draft + `Fused MTP FC` + `IEEE Router GEMM` · `1610 MHz`)* | **`1,501 / 3,388 / 3,962 / 3,338 / —`** *(**`— / 4,132 / 4,191 / 3,175`**)* | `82.6 / 85.6 / 83.7 / 83.4 / —` *(`86.1 / 89.9 / 88.1 / 86.9`)* | — | — |
+| **P6N DynamoQ `--spec mtp`** *(`v1.7.0` · `1608 MHz`)* | **`1,509 / 3,357 / 3,840 / 3,309 / —`** *(**`— / 4,074 / 4,029 / 3,165`**)* | **`126.0 / 127.1 / 130.2 / 118.8 / —`** *(**`171.7 / 153.8 / 165.0 / 139.1`**, `227.8` max)* | — | **`96%`** |
+| **P6N DynamoQ `--spec suffix+mtp`** *(`v1.7.0` · `1481/1611 MHz`)* | `1,426 / 3,374 / 3,640 / 3,108 / —` *(`— / 4,223 / 3,736 / 2,967`)* | **`128.7 / 120.2 / 126.8 / 130.3 / —`** *(**`193.7 / 228.4 / 171.7 / 201.2`**, **`307.1`** max)* | — | — |
+| **P6N DynamoQ-Q4 `--spec off`** *(`v1.7.0` · `30.75 GB` · `1612 MHz`)* | **`1,574 / 3,596 / 4,116 / 3,613 / —`** *(**`— / 4,417 / 4,313 / 3,475`**)* | **`86.4 / 88.2 / 89.7 / 85.9 / —`** *(`88.6 / 94.0 / 94.5 / 88.9`)* | — | — |
+| **P6N DynamoQ-Q4 `--spec mtp`** *(`v1.7.0` · `1611 MHz`)* | **`1,549 / 3,607 / 4,153 / 3,398 / —`** *(**`— / 4,458 / 4,361 / 3,208`**)* | **`113.4 / 110.2 / 112.8 / 109.2 / —`** *(**`188.9 / 166.6 / 159.3 / 145.8`**, `192.4` max)* | — | **`96%`** |
+| **P6N FP8 `--spec off`** *(`v1.7.0` · `1497/1615 MHz`)* | `1,274 / 3,107 / 3,262 / 3,061 / —` *(`— / 3,915 / 3,312 / 3,001`)* | `60.6 / 59.7 / 60.0 / 61.1 / —` *(`63.3 / 62.2 / 64.5 / 63.6`)* | — | — |
+| **P6N FP8 `--spec mtp`** *(`v1.7.0` · `1358/1524 MHz`)* | `1,248 / 2,902 / 3,311 / 3,001 / —` *(`— / 3,576 / 3,470 / 2,912`)* | `85.3 / 78.3 / 79.7 / 82.3 / —` *(`151.2 / 94.4 / 102.0 / 95.2`, `200.6` max)* | — | — |
 
 #### Phase D: `NAX-Draft-16` Hardware-Aligned Drafter (Apple M5 Max, 35B Geometry)
 
