@@ -4749,6 +4749,104 @@ void test_p6j_wiring_flags(const fs::path& fx) {
     std::printf("  [P6j wiring flags] FP8_BATCH_NAX (opt-in, B=12,16) / DF_SPLITKV (span>=256): 0-bit PASS\n");
 }
 
+void test_p6m_wiring_flags(const fs::path& fx) {
+    std::printf("[TEST] P6m wiring flags: HC_OPT / LM_ARGMAX_R8 / MOE_VERIFY_OPT / MTP_SHORTLIST / GDN_SPLIT / ROUTER_NAX / QSA_BQ4G8\n");
+    // 1. tiny.dynamo (FP8): decode 0-bit invariance + prefill tolerance across P6M flags
+    {
+        auto cfg_fp8 = [&](SpecMode sm, uint32_t kmax = 4u) {
+            EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+            c.max_model_len = 512;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = kmax;
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> e_off, e_on, e_no_hc, e_no_gdn, e_no_rt, e_bq4;
+        CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Off), &e_off));
+        CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Mtp, 7u), &e_on));
+        {
+            ScopedEnv s1("DYNAMO_NO_P6M_HC_OPT", "1");
+            ScopedEnv s2("DYNAMO_NO_P6M_MOE_VERIFY_OPT", "1");
+            CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Mtp, 7u), &e_no_hc));
+        }
+        {
+            ScopedEnv s("DYNAMO_P6M_GDN_SPLIT", "1");
+            CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Off), &e_no_gdn));
+        }
+        {
+            ScopedEnv s("DYNAMO_NO_P6M_ROUTER_NAX", "1");
+            CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Off), &e_no_rt));
+        }
+        {
+            ScopedEnv s1("DYNAMO_P6M_QSA_BQ4G8", "1");
+            ScopedEnv s2("DYNAMO_P6M_QSA_CUTOFF", "64");
+            CHECK_OK(open_any_engine(cfg_fp8(SpecMode::Off), &e_bq4));
+        }
+        if (e_off && e_on && e_no_hc && e_no_gdn && e_no_rt && e_bq4) {
+            const std::vector<int32_t> p = make_ids(128, 811, e_off->config().eos_id, {});
+            DebugForwardOptions o;
+            o.greedy_tokens = 16;
+            o.spec = true;
+            DebugForwardResult r_off, r_on, r_nhc, r_ngdn, r_nrt, r_bq4;
+            CHECK_OK(e_off->debug_forward(p, o, &r_off));
+            CHECK_OK(e_on->debug_forward(p, o, &r_on));
+            CHECK_OK(e_no_hc->debug_forward(p, o, &r_nhc));
+            CHECK_OK(e_no_gdn->debug_forward(p, o, &r_ngdn));
+            CHECK_OK(e_no_rt->debug_forward(p, o, &r_nrt));
+            CHECK_OK(e_bq4->debug_forward(p, o, &r_bq4));
+            CHECK(r_on.gen_tokens == r_off.gen_tokens && r_on.gen_tokens == r_nhc.gen_tokens &&
+                  bit_diff(r_on.gen_logits, r_off.gen_logits) == 0 &&
+                  bit_diff(r_on.gen_logits, r_nhc.gen_logits) == 0);
+            auto max_l2_ok = [&](const DebugForwardResult& r) {
+                if (r.gen_tokens.size() != r_off.gen_tokens.size() || r.logits.size() != r_off.logits.size()) return false;
+                double d2 = 0.0, n2 = 0.0;
+                for (size_t i = 0; i < r_off.logits.size(); ++i) {
+                    const double a = r_off.logits[i], b = r.logits[i];
+                    if (!std::isfinite(b)) return false;
+                    d2 += (a - b) * (a - b);
+                    n2 += a * a;
+                }
+                const double rel = n2 > 0.0 ? std::sqrt(d2 / n2) : 0.0;
+                return rel <= 5e-2;
+            };
+            CHECK(max_l2_ok(r_ngdn) && max_l2_ok(r_nrt) && max_l2_ok(r_bq4));
+        }
+    }
+    // 2. tiny512.dynamo (D=512, mtp=True): exercise P6M_MTP_SHORTLIST (V_s=128 < V=273) vs full Q4 vs Off (0-bit)
+    if (fs::exists(fx / "tiny512.dynamo")) {
+        auto cfg512 = [&](SpecMode sm) {
+            EngineConfig c = make_cfg(fx / "tiny512.dynamo", 64, false);
+            c.max_model_len = 256;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 4;
+            return c;
+        };
+        std::unique_ptr<Qwen4Engine> d_off, d_sl, d_nosl;
+        CHECK_OK(open_any_engine(cfg512(SpecMode::Off), &d_off));
+        {
+            ScopedEnv sv("DYNAMO_P6M_MTP_SHORTLIST_V", "128");
+            CHECK_OK(open_any_engine(cfg512(SpecMode::Mtp), &d_sl));
+        }
+        {
+            ScopedEnv sno("DYNAMO_NO_P6M_MTP_SHORTLIST", "1");
+            CHECK_OK(open_any_engine(cfg512(SpecMode::Mtp), &d_nosl));
+        }
+        if (d_off && d_sl && d_nosl) {
+            const std::vector<int32_t> p = make_ids(48, 917, d_off->config().eos_id, {});
+            DebugForwardOptions o;
+            o.greedy_tokens = 24;
+            o.spec = true;
+            DebugForwardResult r_off, r_sl, r_nosl;
+            CHECK_OK(d_off->debug_forward(p, o, &r_off));
+            CHECK_OK(d_sl->debug_forward(p, o, &r_sl));
+            CHECK_OK(d_nosl->debug_forward(p, o, &r_nosl));
+            CHECK(r_sl.gen_tokens == r_off.gen_tokens && r_sl.gen_tokens == r_nosl.gen_tokens &&
+                  bit_diff(r_sl.gen_logits, r_off.gen_logits) == 0 &&
+                  bit_diff(r_sl.gen_logits, r_nosl.gen_logits) == 0);
+        }
+    }
+    std::printf("  [P6m wiring flags] 0-bit PASS\n");
+}
+
 // 40. Phase K scheduling: budget-consuming prefill drain (DYNAMO_NO_P6K_PREFILL_DRAIN) and the 128-row minimum
 // snapshot threshold (DYNAMO_NO_P6K_MIN_SNAP). Both default ON and must be 0-bit == their rollback engines.
 void test_p6k_prefill_sched(const fs::path& fx) {
@@ -4955,6 +5053,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6i_df_fuse(fx);
     test_p6i_wiring_flags(fx);
     test_p6j_wiring_flags(fx);
+    test_p6m_wiring_flags(fx);
 }
 
 } // namespace

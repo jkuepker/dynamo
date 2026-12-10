@@ -153,6 +153,12 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6l_qsa_bq32 = !env_flag("DYNAMO_NO_P6L_QSA_BQ32") && !env_flag("DYNAMO_NO_P6L_QSA_OPT");
     opts_.p6l_qsa_bq2g8 = !env_flag("DYNAMO_NO_P6L_QSA_BQ2G8") && !env_flag("DYNAMO_NO_P6L_QSA_OPT");
     opts_.p6l_qsa_force_bq32 = env_flag("DYNAMO_P6L_QSA_FORCE_BQ32");
+    opts_.p6m_gdn_split = env_flag("DYNAMO_P6M_GDN_SPLIT");
+    opts_.p6m_qsa_bq4g8 = env_flag("DYNAMO_P6M_QSA_BQ4G8");
+    if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
+        const int v = std::atoi(ev);
+        if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
+    }
     ready_ = true;
     return Status::Ok();
 }
@@ -452,7 +458,8 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     barrier(s);
     {
         const std::array<BufferView, 3> b = {a.beta, a.g, a.workspace};
-        encode(s, pipeline(NaxKernel::GdnPrep), w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
+        encode(s, pipeline(opts_.p6m_gdn_split ? NaxKernel::GdnPrepP6m : NaxKernel::GdnPrep),
+               w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
     }
     barrier(s);
     {
@@ -526,10 +533,8 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         encode(s, pipeline(NaxKernel::AttnDense), ceil_div(n_dense, QW4_NAX_ATTN_BQ), a.heads, 1, 256, bufs, p);
     }
     if (sp) {
-        // Hybrid QSA sparse dispatch (64-grid invariant: split boundary 4096u is a multiple of 64):
-        //   abs_pos <  4096u : bq32 (+7.1% vs legacy at 4K) when >= 16 rows
-        //   abs_pos >= 4096u : bq2g8 (+2.4% vs legacy at 16K, avoids bq32 sorted-union blowup)
-        constexpr uint32_t kBq32Cutoff = 4096u;
+        // Hybrid QSA sparse dispatch (64-grid invariant: split boundaries are multiples of 64).
+        const uint32_t bq32_cutoff = opts_.p6m_qsa_bq32_cutoff;
         const uint32_t gqa = a.heads / a.hk;
         auto encode_sparse_span = [&](uint32_t r_lo, uint32_t r_hi) {
             const uint32_t nr = r_hi - r_lo;
@@ -537,13 +542,18 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
             const uint32_t t_hi = a.pos0 + r_hi - 1u;
             p.row_lo = r_lo;
             p.row_hi = r_hi;
+            const bool allow_bq4 = opts_.p6m_qsa_bq4g8 && gqa <= 8u && !opts_.p6l_qsa_force_bq32;
             const bool allow_bq2 = opts_.p6l_qsa_bq2g8 && gqa <= 8u && !opts_.p6l_qsa_force_bq32;
             const bool allow_bq32 = opts_.p6l_qsa_bq32 && nr >= 16u;
-            const bool want_bq32 = allow_bq32 && (opts_.p6l_qsa_force_bq32 || t_hi < kBq32Cutoff || !allow_bq2);
-            const bool want_bq2  = !want_bq32 && allow_bq2;
+            const bool want_bq32 = allow_bq32 && (opts_.p6l_qsa_force_bq32 || t_hi < bq32_cutoff || (!allow_bq2 && !allow_bq4));
+            const bool want_bq4  = !want_bq32 && allow_bq4 && (t_hi < 6144u || !allow_bq2);
+            const bool want_bq2  = !want_bq32 && !want_bq4 && allow_bq2;
             if (want_bq32) {
                 const uint32_t n_tiles = (t_hi / QW4_NAX_ATTN_BQ) - (t_lo / QW4_NAX_ATTN_BQ) + 1u;
                 encode(s, pipeline(NaxKernel::AttnSparseBq32), n_tiles, a.heads, 1, 256, bufs, p);
+            } else if (want_bq4) {
+                const uint32_t n_tiles = (t_hi >> 2) - (t_lo >> 2) + 1u;
+                encode(s, pipeline(NaxKernel::AttnSparseBq4G8), n_tiles, a.hk, 1, 256, bufs, p);
             } else if (want_bq2) {
                 const uint32_t n_tiles = (t_hi >> 1) - (t_lo >> 1) + 1u;
                 encode(s, pipeline(NaxKernel::AttnSparseBq2G8), n_tiles, a.hk, 1, 128, bufs, p);
@@ -553,14 +563,22 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         };
         const uint32_t abs_lo = a.pos0 + n_dense;
         const uint32_t abs_hi = a.pos0 + a.rows;
-        if (abs_lo < kBq32Cutoff && abs_hi > kBq32Cutoff && opts_.p6l_qsa_bq32 && opts_.p6l_qsa_bq2g8 &&
-            !opts_.p6l_qsa_force_bq32) {
-            const uint32_t r_mid = kBq32Cutoff - a.pos0;
-            encode_sparse_span(n_dense, r_mid);
-            encode_sparse_span(r_mid, a.rows);
-        } else {
-            encode_sparse_span(n_dense, a.rows);
+        uint32_t cur = n_dense;
+        if (abs_lo < bq32_cutoff && abs_hi > bq32_cutoff && opts_.p6l_qsa_bq32 &&
+            (opts_.p6l_qsa_bq2g8 || opts_.p6m_qsa_bq4g8) && !opts_.p6l_qsa_force_bq32) {
+            const uint32_t r_mid = bq32_cutoff - a.pos0;
+            encode_sparse_span(cur, r_mid);
+            cur = r_mid;
         }
+        constexpr uint32_t kBq4Cutoff = 6144u;
+        const uint32_t cur_abs = a.pos0 + cur;
+        if (cur_abs < kBq4Cutoff && abs_hi > kBq4Cutoff && opts_.p6m_qsa_bq4g8 && opts_.p6l_qsa_bq2g8 &&
+            !opts_.p6l_qsa_force_bq32) {
+            const uint32_t r_mid = kBq4Cutoff - a.pos0;
+            encode_sparse_span(cur, r_mid);
+            cur = r_mid;
+        }
+        encode_sparse_span(cur, a.rows);
     }
     return Status::Ok();
 }

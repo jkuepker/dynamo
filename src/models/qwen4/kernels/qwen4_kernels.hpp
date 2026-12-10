@@ -238,6 +238,23 @@ enum class Kernel : uint32_t {
     RmsNormV8,
     HcDownInjGemvR4,
     HcDownInjGemvR8,
+    // ---- Phase M ----
+    HcDownInjGemvP6mR1S1,
+    HcDownInjGemvP6mR1S4,
+    HcDownInjGemvP6mR2S4,
+    HcUpMixP6mR8,
+    HcUpMixP6mR8Tap,
+    HeadQ4ShortlistBuild,
+    HeadQ4ShortlistArgmaxStage1C1,
+    HeadQ4ShortlistArgmaxStage1C2,
+    HeadQ4ShortlistArgmaxStage1C4,
+    DqLmHeadArgmaxI8P6mR1,
+    DqLmHeadArgmaxI8P6mR2,
+    DqLmHeadArgmaxI8P6mR4,
+    DqLmHeadArgmaxI8P6mR6,
+    DqLmHeadArgmaxI8P6mR8,
+    DqMoeDownCombineP6mI8,
+    DqMoeDownCombineP6mI4,
     Count
 };
 
@@ -339,6 +356,23 @@ inline constexpr std::array<const char*, static_cast<size_t>(Kernel::Count)> kKe
     "qw4_rmsnorm_v8",
     "qw4_hc_down_inj_gemv_r4",
     "qw4_hc_down_inj_gemv_r8",
+    // ---- Phase M ----
+    "qw4_hc_down_inj_gemv_p6m_r1_s1",
+    "qw4_hc_down_inj_gemv_p6m_r1_s4",
+    "qw4_hc_down_inj_gemv_p6m_r2_s4",
+    "qw4_hc_up_mix_p6m_r8",
+    "qw4_hc_up_mix_p6m_r8_tap",
+    "qw4_head_q4_shortlist_build",
+    "qw4_head_q4_shortlist_argmax_stage1_c1",
+    "qw4_head_q4_shortlist_argmax_stage1_c2",
+    "qw4_head_q4_shortlist_argmax_stage1_c4",
+    "qw4_dq_lm_head_argmax_i8_p6m_r1",
+    "qw4_dq_lm_head_argmax_i8_p6m_r2",
+    "qw4_dq_lm_head_argmax_i8_p6m_r4",
+    "qw4_dq_lm_head_argmax_i8_p6m_r6",
+    "qw4_dq_lm_head_argmax_i8_p6m_r8",
+    "qw4_dq_moe_down_combine_p6m_i8",
+    "qw4_dq_moe_down_combine_p6m_i4",
 };
 constexpr bool kernel_name_is(Kernel k, const char* s) {
     const char* n = kKernelNames[static_cast<size_t>(k)];
@@ -445,6 +479,10 @@ struct Qwen4KernelOpts {
     bool     p6j_dq_moe_prefill = true;  // !DYNAMO_NO_P6J_DQ_MOE_PREFILL (BM=32xBN=128 MoE down)
     bool     p6k_decode_fuse    = true;  // !DYNAMO_NO_P6K_DECODE_FUSE (Phase K decode fusions, each 0-bit exact)
     bool     p6k_dq_moe_zcg16   = true;  // !DYNAMO_NO_P6K_DQ_MOE_ZCG16 (BM=16xBN=128 zero-copy gather gate_up)
+    bool     p6m_hc_opt         = true;  // !DYNAMO_NO_P6M_HC_OPT (p6m down_inj + R=5..8 TG-cached up_mix)
+    bool     p6m_lm_argmax_r8   = true;  // !DYNAMO_NO_P6M_LM_ARGMAX_R8 (single-pass 128T argmax R=1..8)
+    bool     p6m_moe_verify_opt = true;  // !DYNAMO_NO_P6M_MOE_VERIFY_OPT (plan-free 68B TG down_combine_p6m)
+    bool     p6m_moe_nax_down   = true;  // !DYNAMO_NO_P6M_MOE_NAX_DOWN (float4-hoisted bm32_bn128 down)
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1345,6 +1383,23 @@ struct HeadQ4ArgmaxArgs {
     uint32_t   d     = 0;      // 512 / 1024 / 2048
 };
 
+struct HeadQ4ShortlistBuildArgs {
+    BufferView q4_src, sc_src, ids, q4_dst, sc_dst;
+    uint32_t   vocab     = 0;
+    uint32_t   d         = 0;
+    uint32_t   shortlist = 0;
+};
+
+struct HeadQ4ShortlistArgmaxArgs {
+    BufferView x;                      // BF16 [d]
+    BufferView q4, scales, ids;        // contiguous [shortlist, d/2], [shortlist, d/64], U32 [shortlist]
+    BufferView blk_val, blk_id;        // >= head_q4_blocks(shortlist)
+    BufferView out_id, out_val;        // I32 [1], F32 [1]
+    uint32_t   vocab     = 0;
+    uint32_t   d         = 0;          // 512 / 1024 / 2048
+    uint32_t   shortlist = 0;
+};
+
 // Approximate Q4-g64 draft head from FITQ plain8 (u8 - 128) * unit * f16(s_row[n]).
 struct HeadQ4Plain8QuantArgs {
     BufferView w_u8;     // U8 [vocab, d]
@@ -1495,13 +1550,14 @@ struct DqMoeArgs {
 // DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal, metal4.0). INT8 / INT4 experts only (G = 128);
 // a layer with any INT2 expert must take the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32
 // [n_assign] (views into `workspace`) for Qwen4NaxKernels::moe_combine_inv.
-inline constexpr uint32_t kDqMoeNaxKernelCount = 15;
+inline constexpr uint32_t kDqMoeNaxKernelCount = 17;
 inline constexpr std::array<const char*, kDqMoeNaxKernelCount> kDqMoeNaxKernelNames = {
     "qw4_dq_moe_nax_scan",           "qw4_dq_moe_nax_bucket",         "qw4_dq_moe_nax_gather",
     "qw4_dq_moe_nax_gate_up_i8",     "qw4_dq_moe_nax_gate_up_i4",     "qw4_dq_moe_nax_down_i8",
     "qw4_dq_moe_nax_down_i4",        "qw4_dq_moe_nax_gate_up_gather_i8", "qw4_dq_moe_nax_gate_up_gather_i4",
     "qw4_dq_moe_nax_scan_p6j",       "qw4_dq_moe_nax_down_bm32_bn128_i8", "qw4_dq_moe_nax_down_bm32_bn128_i4",
     "qw4_dq_moe_nax_scan_p6k",       "qw4_dq_moe_nax_gate_up_gather_bm16_i8", "qw4_dq_moe_nax_gate_up_gather_bm16_i4",
+    "qw4_dq_moe_nax_down_p6m_bm32_bn128_i8", "qw4_dq_moe_nax_down_p6m_bm32_bn128_i4",
 };
 
 struct DqMoeNaxArgs {
@@ -1812,6 +1868,8 @@ public:
     // Approximate Q4-g64 MTP draft head (engine gate: opts().m5_q4_draft).
     Status head_quantize_q4_g64(MetalCommandStream& s, const HeadQ4QuantArgs& a) const;
     Status head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArgs& a) const;
+    Status head_q4_shortlist_build(MetalCommandStream& s, const HeadQ4ShortlistBuildArgs& a) const;
+    Status head_q4_shortlist_argmax(MetalCommandStream& s, const HeadQ4ShortlistArgmaxArgs& a) const;
     // P6b DFlash2 fast draft head + GPU top-16.
     Status head_quantize_q4_g64_plain8(MetalCommandStream& s, const HeadQ4Plain8QuantArgs& a) const;
     Status head_q4_gemv(MetalCommandStream& s, const HeadQ4GemvArgs& a) const;

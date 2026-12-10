@@ -257,6 +257,10 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6j_dq_moe_prefill   = !env_flag("DYNAMO_NO_P6J_DQ_MOE_PREFILL");
     opts_.p6k_decode_fuse      = !env_flag("DYNAMO_NO_P6K_DECODE_FUSE");
     opts_.p6k_dq_moe_zcg16     = !env_flag("DYNAMO_NO_P6K_DQ_MOE_ZCG16");
+    opts_.p6m_hc_opt           = !env_flag("DYNAMO_NO_P6M_HC_OPT");
+    opts_.p6m_lm_argmax_r8     = !env_flag("DYNAMO_NO_P6M_LM_ARGMAX_R8");
+    opts_.p6m_moe_verify_opt   = !env_flag("DYNAMO_NO_P6M_MOE_VERIFY_OPT");
+    opts_.p6m_moe_nax_down     = !env_flag("DYNAMO_NO_P6M_MOE_NAX_DOWN");
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -924,6 +928,29 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
     QW4_TRY(rmsnorm(s, n));
     barrier(s);
 
+    if (opts_.p6m_hc_opt && a.has_inj && a.rows >= 1u && a.rows <= 8u && (W % 8u) == 0 &&
+        a.rank + a.hc_count <= 4096u && a16(a.normed) && a16(a.w_down) && a16(a.w_inj) &&
+        has(a.normed, uint64_t(a.rows) * W * 2u) && has(a.w_down, uint64_t(a.rank) * W * 2u) &&
+        has(a.w_inj, uint64_t(a.hc_count) * W * 2u)) {
+        struct P6mDownInjParams {
+            uint32_t rows, k, n_dn, n_inj, x_stride, a_stride, inj_stride, hc_count;
+        } dp{a.rows, W, a.rank, a.hc_count, W, a.rank, a.hc_count, a.hc_count};
+        const std::array<BufferView, 5> db = {a.normed, a.w_down, a.w_inj, a.a, a.inj};
+        Kernel dk = Kernel::HcDownInjGemvP6mR1S4;
+        uint32_t rt = 1u, sg = 4u;
+        if (a.rows == 2u) {
+            dk = Kernel::HcDownInjGemvP6mR1S1; rt = 1u; sg = 1u;
+        } else if (a.rows >= 5u) {
+            dk = Kernel::HcDownInjGemvP6mR2S4; rt = 2u; sg = 4u;
+        }
+        encode(s, pipeline(dk), ceil_div(a.rank + a.hc_count, sg), ceil_div(a.rows, rt), 1, sg * 32u, db, dp);
+        barrier(s);
+        HcUpMixArgs m{};
+        m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = a.rows; m.d_model = a.d_model;
+        m.hc_count = a.hc_count; m.rank = a.rank; m.tap = a.tap; m.tap_stride = a.tap_stride;
+        return hc_up_mix(s, m);
+    }
+
     // P6k: W_dn (rank rows, hc_act 1) + W_inj (hc_count rows, hc_act 2) in ONE launch, 0-bit identical to the two
     // GEMVs below. Routed only where the paired ABBA beat the 2-launch baseline >= 1.03x (R = 2: 1.391x, R = 8:
     // 1.040x); R = 1 / 3..7 measured 0.984x..1.030x (kept 2 launches).
@@ -984,8 +1011,11 @@ Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) cons
     const bool aligned = (as % 8u) == 0 && a16(a.a) && a16(a.w_up);
     for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
         const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
+        const bool use_p6m_r8 = opts_.p6m_hc_opt && aligned && rr >= 5u && rr <= 8u && a.rank <= 256u;
         Kernel kk = tap ? Kernel::HcUpMixUaTap : Kernel::HcUpMixUa;
-        if (aligned) {
+        if (use_p6m_r8) {
+            kk = tap ? Kernel::HcUpMixP6mR8Tap : Kernel::HcUpMixP6mR8;
+        } else if (aligned) {
             if (tap) {
                 kk = rr == 1 ? Kernel::HcUpMixR1Tap : rr <= 4 ? Kernel::HcUpMixR4Tap
                                                     : rr <= 8 ? Kernel::HcUpMixR8Tap : Kernel::HcUpMixR16Tap;
@@ -1817,7 +1847,8 @@ static_assert(sizeof(Qw4DqHeadArgmaxParams) == 32, "Qw4DqHeadArgmaxParams layout
 
 Status Qwen4Kernels::dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgmaxArgs& a) const {
     QW4_REQUIRE(ready_, "dq_lm_head_argmax: kernels not initialised");
-    QW4_REQUIRE(a.rows >= 1u && a.rows <= 4u && a.n > 0 && a.k >= 16u && (a.k % 16u) == 0 &&
+    const uint32_t max_r = opts_.p6m_lm_argmax_r8 ? 8u : 4u;
+    QW4_REQUIRE(a.rows >= 1u && a.rows <= max_r && a.n > 0 && a.k >= 16u && (a.k % 16u) == 0 &&
                     (a.group_size == 64u || a.group_size == 128u) && (a.k % a.group_size) == 0,
                 "dq_lm_head_argmax: bad shape");
     const uint32_t xs = or_default(a.x_stride, a.k);
@@ -1833,15 +1864,25 @@ Status Qwen4Kernels::dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgm
     const uint32_t cpt = a.k / 16u;
     uint32_t lg = 8u;
     while (lg > cpt && lg > 1u) lg >>= 1;
-    constexpr uint32_t kNsg = 8u;
-    const uint32_t rows_tg = kNsg * (32u / lg);
+    const bool use_p6m = opts_.p6m_lm_argmax_r8 && opts_.p6h_decode_fuse;
+    const uint32_t nsg = use_p6m ? 4u : 8u;
+    const uint32_t nr = use_p6m ? 2u : 1u;
+    const uint32_t rows_tg = nsg * (32u / lg) * nr;
     const uint32_t n_blocks = ceil_div(a.n, rows_tg);
     const uint64_t bsz = (uint64_t(a.rows) * n_blocks * 4u + 255ull) & ~255ull;
     const BufferView bv = a.scratch.slice(0, bsz);
     const BufferView bi = a.scratch.slice(bsz, bsz);
     Qw4DqHeadArgmaxParams p{a.n, a.k, a.group_size, a.rows, xs, n_blocks, a.scale_bf16 ? 4u : 0u, 0u};
     const std::array<BufferView, 5> b1 = {a.w, a.scales, a.xt, bv, bi};
-    encode(s, pipeline(Kernel::DqLmHeadArgmaxI8), n_blocks, 1, 1, kNsg * 32u, b1, p);
+    Kernel kk = Kernel::DqLmHeadArgmaxI8;
+    if (use_p6m) {
+        if (a.rows == 1u) kk = Kernel::DqLmHeadArgmaxI8P6mR1;
+        else if (a.rows == 2u) kk = Kernel::DqLmHeadArgmaxI8P6mR2;
+        else if (a.rows <= 4u) kk = Kernel::DqLmHeadArgmaxI8P6mR4;
+        else if (a.rows <= 6u) kk = Kernel::DqLmHeadArgmaxI8P6mR6;
+        else kk = Kernel::DqLmHeadArgmaxI8P6mR8;
+    }
+    encode(s, pipeline(kk), n_blocks, 1, 1, nsg * 32u, b1, p);
     barrier(s);
     const std::array<BufferView, 4> b2 = {bv, bi, a.out_id, a.out_val};
     encode(s, pipeline(Kernel::DqLmHeadArgmaxStage2), a.rows, 1, 1, 1024, b2, p);
@@ -2185,6 +2226,56 @@ Status Qwen4Kernels::head_q4_argmax(MetalCommandStream& s, const HeadQ4ArgmaxArg
     barrier(s);
     const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
     encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1, 1, 1, 1024, b2, p);
+    return Status::Ok();
+}
+
+namespace {
+struct Qw4HeadQ4ShortlistParams {
+    uint32_t vocab, d, shortlist, n_blocks;
+};
+static_assert(sizeof(Qw4HeadQ4ShortlistParams) == 16, "Qw4HeadQ4ShortlistParams layout mismatch");
+} // namespace
+
+Status Qwen4Kernels::head_q4_shortlist_build(MetalCommandStream& s, const HeadQ4ShortlistBuildArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q4_shortlist_build: kernels not initialised");
+    QW4_REQUIRE(a.vocab > 0 && a.shortlist > 0 && a.shortlist <= a.vocab && (a.d % 64u) == 0,
+                "head_q4_shortlist_build: bad geometry");
+    QW4_REQUIRE(a16(a.q4_src) && a16(a.q4_dst) && (a.sc_src.gpu_addr & 1u) == 0 && (a.sc_dst.gpu_addr & 1u) == 0 &&
+                    (a.ids.gpu_addr & 3u) == 0,
+                "head_q4_shortlist_build: misaligned views");
+    QW4_REQUIRE(has(a.q4_src, head_q4_bytes(a.vocab, a.d)) && has(a.sc_src, head_q4_scale_bytes(a.vocab, a.d)) &&
+                    has(a.ids, uint64_t(a.shortlist) * 4u) && has(a.q4_dst, head_q4_bytes(a.shortlist, a.d)) &&
+                    has(a.sc_dst, head_q4_scale_bytes(a.shortlist, a.d)),
+                "head_q4_shortlist_build: view too small");
+    Qw4HeadQ4ShortlistParams p{a.vocab, a.d, a.shortlist, 0u};
+    const std::array<BufferView, 5> bufs = {a.q4_src, a.sc_src, a.ids, a.q4_dst, a.sc_dst};
+    encode(s, pipeline(Kernel::HeadQ4ShortlistBuild), ceil_div(a.shortlist, 8u), 1, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q4_shortlist_argmax(MetalCommandStream& s, const HeadQ4ShortlistArgmaxArgs& a) const {
+    QW4_REQUIRE(ready_, "head_q4_shortlist_argmax: kernels not initialised");
+    Kernel k1 = Kernel::Count;
+    if (a.d == 512u) k1 = Kernel::HeadQ4ShortlistArgmaxStage1C1;
+    else if (a.d == 1024u) k1 = Kernel::HeadQ4ShortlistArgmaxStage1C2;
+    else if (a.d == 2048u) k1 = Kernel::HeadQ4ShortlistArgmaxStage1C4;
+    QW4_REQUIRE(a.vocab > 0 && a.shortlist > 0 && a.shortlist <= a.vocab && k1 != Kernel::Count,
+                "head_q4_shortlist_argmax: bad d / shortlist");
+    const uint32_t nb = head_q4_blocks(a.shortlist);
+    QW4_REQUIRE(a16(a.x) && a16(a.q4) && (a.scales.gpu_addr & 1u) == 0 && (a.ids.gpu_addr & 3u) == 0,
+                "head_q4_shortlist_argmax: misaligned views");
+    QW4_REQUIRE(has(a.x, uint64_t(a.d) * 2u) && has(a.q4, head_q4_bytes(a.shortlist, a.d)) &&
+                    has(a.scales, head_q4_scale_bytes(a.shortlist, a.d)) && has(a.ids, uint64_t(a.shortlist) * 4u) &&
+                    has(a.blk_val, uint64_t(nb) * 4u) && has(a.blk_id, uint64_t(nb) * 4u) && has(a.out_id, 4u) &&
+                    has(a.out_val, 4u),
+                "head_q4_shortlist_argmax: view too small");
+    Qw4HeadQ4ShortlistParams p1{a.vocab, a.d, a.shortlist, nb};
+    const std::array<BufferView, 6> b1 = {a.x, a.q4, a.scales, a.ids, a.blk_val, a.blk_id};
+    encode(s, pipeline(k1), nb, 1, 1, 256, b1, p1);
+    barrier(s);
+    Qw4HeadQ4Params p2{a.vocab, a.d, a.d / 64u, nb};
+    const std::array<BufferView, 4> b2 = {a.blk_val, a.blk_id, a.out_id, a.out_val};
+    encode(s, pipeline(Kernel::HeadQ4ArgmaxStage2), 1, 1, 1, 1024, b2, p2);
     return Status::Ok();
 }
 
@@ -2762,12 +2853,16 @@ Status Qwen4Kernels::dq_moe_down_combine(MetalCommandStream& s, const DqMoeDownC
     const BufferView b9 = a.hc_fuse ? a.hc_x : ph;
     const BufferView b10 = a.hc_fuse ? a.hc_inj : ph;
     const std::array<BufferView, 11> bufs = {a.refs, a.ht, a.ids, a.weights, b4, b5, b6, b7, a.out, b9, b10};
-    const bool use_r1 = (a.rows == 1u) && opts_.p6f_moe_dc_r1;
-    const uint32_t sg = use_r1 ? 2u : 4u;
-    const uint32_t nr = use_r1 ? 1u : 2u;
+    const bool use_p6m = opts_.p6m_moe_verify_opt;
+    const bool use_r1 = !use_p6m && (a.rows == 1u) && opts_.p6f_moe_dc_r1;
+    const uint32_t sg = (use_p6m || use_r1) ? 2u : 4u;
+    const uint32_t nr = (use_p6m || use_r1) ? 1u : 2u;
     const uint32_t rpt = sg * (32u / lg) * nr;
-    const Kernel kk = use_r1 ? ((a.bits == 8u) ? Kernel::DqMoeDownCombineR1I8 : Kernel::DqMoeDownCombineR1I4)
-                             : ((a.bits == 8u) ? Kernel::DqMoeDownCombineI8 : Kernel::DqMoeDownCombineI4);
+    const Kernel kk = use_p6m
+                          ? ((a.bits == 8u) ? Kernel::DqMoeDownCombineP6mI8 : Kernel::DqMoeDownCombineP6mI4)
+                          : (use_r1
+                                 ? ((a.bits == 8u) ? Kernel::DqMoeDownCombineR1I8 : Kernel::DqMoeDownCombineR1I4)
+                                 : ((a.bits == 8u) ? Kernel::DqMoeDownCombineI8 : Kernel::DqMoeDownCombineI4));
     encode(s, pipeline(kk), ceil_div(a.d_model, rpt), a.rows, 1u, sg * 32u, bufs, p);
     return Status::Ok();
 }
@@ -2945,7 +3040,8 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         const std::array<BufferView, 6> bufs = {
             a.refs, hs, tiles_dn.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
             sorted, a.weights, ys};
-        s.dispatch_threadgroups_indirect(dq_nax_pipes_[(use_p6j_down ? 10u : 5u) + b],
+        const uint32_t dn_base = (use_p6j_down && opts_.p6m_moe_nax_down) ? 15u : (use_p6j_down ? 10u : 5u);
+        s.dispatch_threadgroups_indirect(dq_nax_pipes_[dn_base + b],
                                          ind_dn.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
                                          bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
     }

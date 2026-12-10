@@ -360,10 +360,10 @@ static inline float qw4_dq_row(device const uchar* wrow, device const ushort* sr
 // Single-pass paired dot sharing ONE xr load across two weight rows (gate/up at the same output row, or
 // two consecutive output rows of down/sh_down). Exact same per-row fma chain + xor tree => 0-bit identical.
 template <uint BITS>
-static inline void qw4_dq_row_nr2(device const uchar* wrow0, device const ushort* srow0, bool ok0,
-                                  device const uchar* wrow1, device const ushort* srow1, bool ok1,
-                                  device const float* xr, uint li, uint LG, uint CPR, uint G, bool bf,
-                                  thread float* out0, thread float* out1) {
+static inline void qw4_dq_row_nr2_bf(device const uchar* wrow0, device const ushort* srow0, bool ok0,
+                                     device const uchar* wrow1, device const ushort* srow1, bool ok1,
+                                     device const float* xr, uint li, uint LG, uint CPR, uint G, bool bf0, bool bf1,
+                                     thread float* out0, thread float* out1) {
     constexpr uint EPC = 128u / BITS;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
@@ -372,8 +372,8 @@ static inline void qw4_dq_row_nr2(device const uchar* wrow0, device const ushort
         const uint sidx = k0 / G;
         const uint4 w0 = ok0 ? *reinterpret_cast<device const uint4*>(wrow0 + ulong(c) * 16ul) : uint4(0u);
         const uint4 w1 = ok1 ? *reinterpret_cast<device const uint4*>(wrow1 + ulong(c) * 16ul) : uint4(0u);
-        const float sc0 = ok0 ? dq_scale(srow0[sidx], bf) : 0.0f;
-        const float sc1 = ok1 ? dq_scale(srow1[sidx], bf) : 0.0f;
+        const float sc0 = ok0 ? dq_scale(srow0[sidx], bf0) : 0.0f;
+        const float sc1 = ok1 ? dq_scale(srow1[sidx], bf1) : 0.0f;
         const uint4 w[2] = {w0, w1};
         float d[2];
         qw4_dq_dot<BITS, 2u>(w, reinterpret_cast<device const float4*>(xr + k0), d);
@@ -386,6 +386,14 @@ static inline void qw4_dq_row_nr2(device const uchar* wrow0, device const ushort
     }
     *out0 = acc0;
     *out1 = acc1;
+}
+
+template <uint BITS>
+static inline void qw4_dq_row_nr2(device const uchar* wrow0, device const ushort* srow0, bool ok0,
+                                  device const uchar* wrow1, device const ushort* srow1, bool ok1,
+                                  device const float* xr, uint li, uint LG, uint CPR, uint G, bool bf,
+                                  thread float* out0, thread float* out1) {
+    qw4_dq_row_nr2_bf<BITS>(wrow0, srow0, ok0, wrow1, srow1, ok1, xr, li, LG, CPR, G, bf, bf, out0, out1);
 }
 
 // Multi-row weight dot sharing ONE xr load across NR consecutive rows n0 .. n0+NR-1: exact same per-row fma chain
@@ -591,11 +599,11 @@ QW4_DQ_MOE_KERNELS(i2, 2u)
 
 // Shared paired gate+up row dot + SwiGLU BF16 store (Q = 1, 0 TG mem, 0 barriers).
 template <uint BITS>
-static inline void qw4_dq_gu_pair_swiglu(device const uchar* wqg, device const ushort* wsg,
-                                         device const uchar* wqu, device const ushort* wsu,
-                                         device const float* xr, device ushort* hout,
-                                         uint D, uint I, uint G, bool bf, uint out_row,
-                                         uint2 tg, uint sg, uint nsg, uint lane) {
+static inline void qw4_dq_gu_pair_swiglu_bf(device const uchar* wqg, device const ushort* wsg,
+                                            device const uchar* wqu, device const ushort* wsu,
+                                            device const float* xr, device ushort* hout,
+                                            uint D, uint I, uint G, bool bf_g, bool bf_u, uint out_row,
+                                            uint2 tg, uint sg, uint nsg, uint lane) {
     const uint KG = D / G;
     const uint RB = D * BITS / 8u;
     const uint CPR = RB / 16u;
@@ -608,12 +616,21 @@ static inline void qw4_dq_gu_pair_swiglu(device const uchar* wqg, device const u
     const ulong n = ulong(ok ? n_raw : 0u);
 
     float gv = 0.0f, uv = 0.0f;
-    qw4_dq_row_nr2<BITS>(wqg + n * ulong(RB), wsg + n * ulong(KG), ok,
-                         wqu + n * ulong(RB), wsu + n * ulong(KG), ok,
-                         xr, li, LG, CPR, G, bf, &gv, &uv);
+    qw4_dq_row_nr2_bf<BITS>(wqg + n * ulong(RB), wsg + n * ulong(KG), ok,
+                            wqu + n * ulong(RB), wsu + n * ulong(KG), ok,
+                            xr, li, LG, CPR, G, bf_g, bf_u, &gv, &uv);
     if (ok && li == 0u) {
         hout[ulong(out_row) * ulong(I) + n] = qw4_f2bf(qw4_rA(qw4_rA(qw4_silu(qw4_rA(gv))) * qw4_rA(uv)));
     }
+}
+
+template <uint BITS>
+static inline void qw4_dq_gu_pair_swiglu(device const uchar* wqg, device const ushort* wsg,
+                                         device const uchar* wqu, device const ushort* wsu,
+                                         device const float* xr, device ushort* hout,
+                                         uint D, uint I, uint G, bool bf, uint out_row,
+                                         uint2 tg, uint sg, uint nsg, uint lane) {
+    qw4_dq_gu_pair_swiglu_bf<BITS>(wqg, wsg, wqu, wsu, xr, hout, D, I, G, bf, bf, out_row, tg, sg, nsg, lane);
 }
 
 // Shared BF16[4] -> optional σ_dn sign flip + unnormalized WHT-128 -> FP32[4] store.
@@ -720,8 +737,10 @@ QW4_DQ_MOE_GU_P6G(i2, 2u)
         if (r >= p.rows) {                                                                                          \
             return;                                                                                                 \
         }                                                                                                           \
-        qw4_dq_gu_pair_swiglu<BITS>(wg, sgs, wu, sus, xt + ulong(r) * ulong(p.x_stride), h, p.d_model, p.d_ff,      \
-                                    p.n_experts, (p.flags & 1u) != 0u, r, tg, sg, nsg, lane);                       \
+        const bool bf_g = (p.flags & 1u) != 0u;                                                                    \
+        const bool bf_u = ((p.flags & 2u) != 0u) ? ((p.flags & 4u) != 0u) : bf_g;                                   \
+        qw4_dq_gu_pair_swiglu_bf<BITS>(wg, sgs, wu, sus, xt + ulong(r) * ulong(p.x_stride), h, p.d_model, p.d_ff,   \
+                                       p.n_experts, bf_g, bf_u, r, tg, sg, nsg, lane);                              \
     }
 
 QW4_DQ_SH_GU_P6G(i8, 8u)

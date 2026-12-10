@@ -47,6 +47,8 @@ enum class NaxKernel : uint32_t {
     Dense16x64,     // P6J small-M tile, BM = 16, NSG = 4
     AttnSparseBq32, // Phase L2: QSA sparse attention BQ=32 sorted-union NAX
     AttnSparseBq2G8, // Phase L2: QSA sparse attention BQ=2 x G<=8 NAX (128T)
+    AttnSparseBq4G8, // Phase M: QSA sparse attention BQ=4 x G<=8 NAX (256T)
+    GdnPrepP6m,      // Phase M: Split-precision GdnPrep (hi-only NAX, full FP32 T & GdnScan)
     Count
 };
 
@@ -72,6 +74,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_bf16_dense_prefill_nax_16x64",
     "qw4_attn_prefill_nax_sparse_bq32",
     "qw4_attn_prefill_nax_sparse_bq2g8",
+    "qw4_attn_prefill_nax_sparse_bq4g8",
+    "qw4_gdn_prefill_nax_prep_p6m",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -80,11 +84,14 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
 // MoE GEMM inputs / outputs are bit-identical either way; QSA scores differ only in FP32 dot order.
 // (Not adopted: an O(n_assign) chunked-histogram bucketing — stage win, end-to-end paired range crossed 1.0.)
 struct Qwen4NaxOpts {
-    bool m5_gather         = true;
-    bool m5_qsa            = true;
-    bool p6l_qsa_bq32      = true;  // !DYNAMO_NO_P6L_QSA_BQ32
-    bool p6l_qsa_bq2g8     = true;  // !DYNAMO_NO_P6L_QSA_BQ2G8
-    bool p6l_qsa_force_bq32 = false; // DYNAMO_P6L_QSA_FORCE_BQ32 (A/B compare bq32 vs bq2g8)
+    bool     m5_gather          = true;
+    bool     m5_qsa             = true;
+    bool     p6l_qsa_bq32       = true;  // !DYNAMO_NO_P6L_QSA_BQ32
+    bool     p6l_qsa_bq2g8      = true;  // !DYNAMO_NO_P6L_QSA_BQ2G8
+    bool     p6l_qsa_force_bq32 = false; // DYNAMO_P6L_QSA_FORCE_BQ32 (A/B compare bq32 vs bq2g8)
+    bool     p6m_gdn_split      = false; // DYNAMO_P6M_GDN_SPLIT=1 (opt-in ABBA; state rel_l2 ~2.5e-4 > 1e-4 G0)
+    bool     p6m_qsa_bq4g8      = false; // DYNAMO_P6M_QSA_BQ4G8=1 (opt-in ABBA)
+    uint32_t p6m_qsa_bq32_cutoff = 4096u; // DYNAMO_P6M_QSA_CUTOFF
 };
 
 // ---------------------------------------------------------------------------------------------------------
