@@ -558,3 +558,199 @@ kernel void qw4_head_argmax_batch(
         out_info[2u * r + 1u] = h[2];
     }
 }
+
+// =========================================================================================================
+// P6N IEEE-strict tiled BF16 router GEMM (prefill M = 16..4096, small N <= 512, K % 8 == 0), 0-bit identical
+// to qw4_bf16_gemv / qw4_bf16_gemv_rf* for every (row, output).
+//
+// The qw4_bf16_gemv result for output (m, n) is fixed by two things only:
+//   (1) partial p_l = the fma chain over the 8-element chunks c = l, l + 32, l + 64, ... (chunks ascending,
+//       elements ascending, `a = fma(w, x, a)` from a = +0), l = 0..31;
+//   (2) the qw4_simd_sum xor tree over the 32 partials (offsets 16, 8, 4, 2, 1).
+// It does NOT fix which thread computes which partial. Here one simdgroup owns a TM x TN (= 32) output tile and
+// lane l computes partial p_l of ALL 32 outputs (register blocking: per chunk TM activation + TN weight 16-byte
+// loads feed TM * TN * 8 fma, instead of 1 + R loads per 8 * R fma in the GEMV). The 32 partial vectors are then
+// reduced by a TRANSPOSING butterfly: at offset o (16, 8, 4, 2, 1) lane l keeps the half of its outputs selected by
+// bit o of l and adds the partner's (lane l ^ o) partial of the same outputs. Every add is exactly the xor-tree add
+// s_l + s_{l ^ o} of qw4_simd_sum (float + is commutative), so after 5 steps lane l holds output l = m * TN + n,
+// bit-identical to the GEMV, with 31 shuffles instead of 32 x 5.
+// Tail chunks (c >= kv) are skipped, never multiplied by 0 (keeps the -0 / +0 sign of an all-zero chain).
+//
+// STAGE = true stages each 32-chunk K-block of the BM x 256 activation and BN x 256 weight tile in threadgroup
+// memory ((BM + BN) x 512 B); lane l reads chunk l of every staged row (the same chunk it would load from device).
+// Ragged M / N: rows / outputs are clamped for the loads and skipped at the store (no early return before barriers).
+// Buffers: identical to qw4_bf16_gemv (0 x | 1 W | 2 y | 3 hc_x | 4 hc_inj | 5 Qw4GemvParams; p.rows = M). The
+// epilogue is qw4_gemv_rf_store (out_f32 / BF16 / M4 hc_act / fused HcWrite), each G0-tested 0-bit vs bf16_gemv.
+// Grid: (ceil(N / (TN * SGN)), ceil(M / (TM * SGM))) threadgroups x (32 * SGM * SGN) threads.
+// =========================================================================================================
+template <uint E>
+static inline float qw4_rg_elem(uint4 q) {
+    const uint w = (E < 2u) ? q.x : ((E < 4u) ? q.y : ((E < 6u) ? q.z : q.w));
+    return as_type<float>((E & 1u) ? (w & 0xFFFF0000u) : (w << 16));
+}
+
+template <uint TM, uint TN, uint E>
+static inline void qw4_rg_fma8(thread float (&acc)[TM * TN], thread const uint4 (&xq)[TM], thread const uint4 (&wq)[TN]) {
+    float wf[TN];
+    for (uint j = 0u; j < TN; ++j) {
+        wf[j] = qw4_rg_elem<E>(wq[j]);
+    }
+    for (uint m = 0u; m < TM; ++m) {
+        const float xf = qw4_rg_elem<E>(xq[m]);
+        for (uint j = 0u; j < TN; ++j) {
+            acc[m * TN + j] = fma(wf[j], xf, acc[m * TN + j]);
+        }
+    }
+}
+
+template <uint TM, uint TN>
+static inline void qw4_rg_chunk(thread float (&acc)[TM * TN], thread const uint4 (&xq)[TM], thread const uint4 (&wq)[TN]) {
+    qw4_rg_fma8<TM, TN, 0u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 1u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 2u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 3u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 4u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 5u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 6u>(acc, xq, wq);
+    qw4_rg_fma8<TM, TN, 7u>(acc, xq, wq);
+}
+
+// One transposing butterfly step: 2H values -> H values (keep half by lane bit `O`).
+template <uint H, uint O>
+static inline void qw4_rg_bfly(thread float* v, uint lane) {
+    const bool up = (lane & O) != 0u;
+    for (uint k = 0u; k < H; ++k) {
+        const float keep = up ? v[k + H] : v[k];
+        const float send = up ? v[k] : v[k + H];
+        v[k] = keep + simd_shuffle_xor(send, ushort(O));
+    }
+}
+
+// ID only distinguishes the production instantiation from the identical measured candidate.
+template <uint TM, uint TN, uint SGM, uint SGN, bool STAGE, uint ID>
+kernel void qw4_router_gemm_bf16_p6n_t(
+    device const ushort*        x      [[buffer(0)]],
+    device const ushort*        w      [[buffer(1)]],
+    device void*                y      [[buffer(2)]],
+    device ushort*              hc_x   [[buffer(3)]],
+    device const ushort*        hc_inj [[buffer(4)]],
+    constant Qw4GemvParams&     p      [[buffer(5)]],
+    uint2                       tg     [[threadgroup_position_in_grid]],
+    uint                        tid    [[thread_index_in_threadgroup]],
+    uint                        sg     [[simdgroup_index_in_threadgroup]],
+    uint                        lane   [[thread_index_in_simdgroup]])
+{
+    static_assert(TM * TN == 32u, "one output per lane after the transposing butterfly");
+    constexpr uint BM = TM * SGM;
+    constexpr uint BN = TN * SGN;
+    constexpr uint NT = 32u * SGM * SGN;
+    threadgroup uint4 xs[STAGE ? BM : 1u][32];
+    threadgroup uint4 ws[STAGE ? BN : 1u][32];
+
+    const uint sgm = sg / SGN;
+    const uint sgn = sg % SGN;
+    const uint m0  = tg.y * BM + sgm * TM;
+    const uint n0  = tg.x * BN + sgn * TN;
+    const uint kv  = p.k >> 3;
+
+    float acc[TM * TN];
+    for (uint i = 0u; i < TM * TN; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    if (STAGE) {
+        const uint tm0 = tg.y * BM;
+        const uint tn0 = tg.x * BN;
+        const uint nblk = (kv + 31u) >> 5;
+        for (uint b = 0u; b < nblk; ++b) {
+            for (uint i = tid; i < (BM + BN) * 32u; i += NT) {
+                const uint r  = i >> 5;
+                const uint cc = i & 31u;
+                const uint c  = min(b * 32u + cc, kv - 1u); // clamped chunks are staged, never consumed
+                if (r < BM) {
+                    const uint row = min(tm0 + r, p.rows - 1u);
+                    xs[r][cc] = *reinterpret_cast<device const uint4*>(x + ulong(row) * ulong(p.x_stride) + ulong(c) * 8u);
+                } else {
+                    const uint n = min(tn0 + (r - BM), p.n - 1u);
+                    ws[r - BM][cc] = *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(p.k) + ulong(c) * 8u);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (b * 32u + lane < kv) {
+                uint4 xq[TM];
+                uint4 wq[TN];
+                for (uint m = 0u; m < TM; ++m) {
+                    xq[m] = xs[sgm * TM + m][lane];
+                }
+                for (uint j = 0u; j < TN; ++j) {
+                    wq[j] = ws[sgn * TN + j][lane];
+                }
+                qw4_rg_chunk<TM, TN>(acc, xq, wq);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        if (m0 >= p.rows || n0 >= p.n) {
+            return; // uniform per simdgroup; no barriers on this path
+        }
+        device const ushort* xr[TM];
+        device const ushort* wr[TN];
+        for (uint m = 0u; m < TM; ++m) {
+            xr[m] = x + ulong(min(m0 + m, p.rows - 1u)) * ulong(p.x_stride);
+        }
+        for (uint j = 0u; j < TN; ++j) {
+            wr[j] = w + ulong(min(n0 + j, p.n - 1u)) * ulong(p.k);
+        }
+        for (uint c = lane; c < kv; c += 32u) {
+            uint4 xq[TM];
+            uint4 wq[TN];
+            for (uint m = 0u; m < TM; ++m) {
+                xq[m] = *reinterpret_cast<device const uint4*>(xr[m] + ulong(c) * 8u);
+            }
+            for (uint j = 0u; j < TN; ++j) {
+                wq[j] = *reinterpret_cast<device const uint4*>(wr[j] + ulong(c) * 8u);
+            }
+            qw4_rg_chunk<TM, TN>(acc, xq, wq);
+        }
+    }
+
+    // Transposing butterfly == qw4_simd_sum per output; lane l ends with output l = m * TN + n.
+    qw4_rg_bfly<16u, 16u>(acc, lane);
+    qw4_rg_bfly<8u, 8u>(acc, lane);
+    qw4_rg_bfly<4u, 4u>(acc, lane);
+    qw4_rg_bfly<2u, 2u>(acc, lane);
+    qw4_rg_bfly<1u, 1u>(acc, lane);
+    const uint row = m0 + lane / TN;
+    const uint n   = n0 + lane % TN;
+    if (row < p.rows && n < p.n) {
+        qw4_gemv_rf_store(y, hc_x, hc_inj, p, row, n, acc[0]);
+    }
+}
+
+#define QW4_ROUTER_GEMM_SIG                                                                                 \
+    device const ushort*, device const ushort*, device void*, device ushort*, device const ushort*,       \
+    constant Qw4GemvParams&, uint2, uint, uint, uint
+// Production name == t8x4_s1x4 (8 rows x 4 outputs per simdgroup, 4 simdgroups along N: 8 x 16 tile, 128 threads).
+// P6N paired ABBA vs the production rows > 16 GEMV (qw4_bf16_gemv_rf_r16_tgx 2D grid), [M, 2048] x [256, 2048]^T BF16
+// (test_qwen4_nax `p6n_router`, fleetq #17955): t8x4_s1x4 2.96x (M = 64), 3.11x (512), 3.15x (2048: 233.6 vs 736.1 us),
+// 3.27x (4096), every paired range > 1. The other non-staged tiles are within noise of it (2.80x..3.31x).
+// LOSERS (kept only as measured comparators): threadgroup-staged _tg variants 1.84x..2.23x vs rf, i.e. ~0.65x of the
+// non-staged tile (2 barriers per 32-chunk K-block for 256 fma per lane; L1 already serves the shared rows).
+template [[host_name("qw4_router_gemm_bf16_p6n")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 1u, 4u, false, 1u>(QW4_ROUTER_GEMM_SIG);
+// Measured candidates (tile TM x TN, SGM x SGN simdgroups, s = threadgroup staged).
+template [[host_name("qw4_router_gemm_bf16_p6n_t8x4_s1x4")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 1u, 4u, false, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t8x4_s2x4")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 2u, 4u, false, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t8x4_s4x2")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 4u, 2u, false, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t4x8_s1x4")]]
+kernel void qw4_router_gemm_bf16_p6n_t<4u, 8u, 1u, 4u, false, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t4x8_s4x1")]]
+kernel void qw4_router_gemm_bf16_p6n_t<4u, 8u, 4u, 1u, false, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t8x4_s2x4_tg")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 2u, 4u, true, 0u>(QW4_ROUTER_GEMM_SIG);
+template [[host_name("qw4_router_gemm_bf16_p6n_t8x4_s1x2_tg")]]
+kernel void qw4_router_gemm_bf16_p6n_t<8u, 4u, 1u, 2u, true, 0u>(QW4_ROUTER_GEMM_SIG);
+#undef QW4_ROUTER_GEMM_SIG

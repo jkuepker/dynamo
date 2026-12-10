@@ -4339,6 +4339,336 @@ void test_p6m_gdn_prep() {
     }
 }
 
+
+// =========================================================================================================
+// P6N (tests `p6n_router`, `p6n_gdn_profile`; kernels resolved straight from qwen4.metallib)
+// =========================================================================================================
+// Median GPU time (us) per invocation: `runs` measured frames (one warm-up frame dropped) of `reps` invocations.
+template <typename F> double p6n_time_us(F&& enc, uint32_t reps, uint32_t runs) {
+    std::vector<double> v;
+    for (uint32_t r = 0; r < runs + 1u; ++r) {
+        const Status st = run_frame([&](MetalCommandStream& s) {
+            for (uint32_t i = 0; i < reps; ++i) {
+                TRY_ST(enc(s));
+                bar(s);
+            }
+            return Status::Ok();
+        });
+        if (!st.ok()) {
+            report(false, "p6n_time_us: %s", st.message.c_str());
+            return NAN;
+        }
+        if (r > 0) v.push_back(g_gpu->stream->last_gpu_duration_us() / double(reps));
+    }
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+// ---- qw4_router_gemm_bf16_p6n: IEEE-strict tiled BF16 GEMM, 0-bit == qw4_bf16_gemv ----
+struct P6nRouterVar {
+    const char* name;
+    uint32_t bm, bn, threads;
+};
+const P6nRouterVar kP6nRouterVars[] = {
+    {"qw4_router_gemm_bf16_p6n", 8, 16, 128},
+    {"qw4_router_gemm_bf16_p6n_t8x4_s1x4", 8, 16, 128},
+    {"qw4_router_gemm_bf16_p6n_t8x4_s2x4", 16, 16, 256},
+    {"qw4_router_gemm_bf16_p6n_t8x4_s4x2", 32, 8, 256},
+    {"qw4_router_gemm_bf16_p6n_t4x8_s1x4", 4, 32, 128},
+    {"qw4_router_gemm_bf16_p6n_t4x8_s4x1", 16, 8, 128},
+    {"qw4_router_gemm_bf16_p6n_t8x4_s2x4_tg", 16, 16, 256},
+    {"qw4_router_gemm_bf16_p6n_t8x4_s1x2_tg", 8, 8, 64},
+};
+constexpr size_t kP6nRouterNV = sizeof(kP6nRouterVars) / sizeof(kP6nRouterVars[0]);
+
+struct P6nRouterPipes {
+    bool resolved = false, ok = false;
+    MetalPipeline v[kP6nRouterNV];
+    MetalPipeline m2; // qw4_bf16_gemv (M2 reference kernel)
+};
+
+P6nRouterPipes& p6n_router_pipes() {
+    static P6nRouterPipes P;
+    if (!P.resolved) {
+        P.resolved = true;
+        P.ok = p6i_pipeline("qw4_bf16_gemv", &P.m2);
+        for (size_t i = 0; i < kP6nRouterNV; ++i) P.ok = p6i_pipeline(kP6nRouterVars[i].name, &P.v[i]) && P.ok;
+    }
+    return P;
+}
+
+Qw4GemvParams p6n_gemv_params(uint32_t M, uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool f32) {
+    Qw4GemvParams p{};
+    p.n = N;
+    p.k = K;
+    p.rows = M;
+    p.x_stride = xs;
+    p.y_stride = ys;
+    p.out_f32 = f32 ? 1u : 0u;
+    p.hc_count = 4;
+    p.hc_row_stride = 4u * N;
+    p.inj_stride = 4;
+    return p;
+}
+
+void p6n_router_encode(MetalCommandStream& s, size_t vi, const BufferView& x, const BufferView& w, const BufferView& y,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t xs, uint32_t ys, bool f32) {
+    const P6nRouterVar& v = kP6nRouterVars[vi];
+    const Qw4GemvParams p = p6n_gemv_params(M, N, K, xs, ys, f32);
+    p6i_dispatch(s, p6n_router_pipes().v[vi], (N + v.bn - 1u) / v.bn, (M + v.bm - 1u) / v.bm, v.threads,
+                 std::array<BufferView, 5>{x, w, y, BufferView{}, BufferView{}}, p);
+}
+
+// Production Qwen4Kernels::bf16_gemv (rows > 16: one 2D grid of qw4_bf16_gemv_rf_r16_tgx tiles).
+Status p6n_gemv_prod(MetalCommandStream& s, const BufferView& x, const BufferView& w, const BufferView& y, uint32_t M,
+                     uint32_t Nn, uint32_t Kd, uint32_t xs, uint32_t ys, bool f32) {
+    Bf16GemvArgs g{};
+    g.x = x; g.w = w; g.y = y; g.rows = M; g.n = Nn; g.k = Kd; g.x_stride = xs; g.y_stride = ys; g.out_f32 = f32;
+    return K().bf16_gemv(s, g);
+}
+
+// M2 qw4_bf16_gemv in <= 8-row dispatches.
+void p6n_gemv_m2(MetalCommandStream& s, const Buf& x, const Buf& w, const Buf& y, uint32_t M, uint32_t N, uint32_t K,
+                 uint32_t xs, uint32_t ys, bool f32) {
+    const uint32_t yb = f32 ? 4u : 2u;
+    for (uint32_t r0 = 0; r0 < M; r0 += 8u) {
+        const uint32_t rr = std::min<uint32_t>(8u, M - r0);
+        const Qw4GemvParams p = p6n_gemv_params(rr, N, K, xs, ys, f32);
+        p6i_dispatch(s, p6n_router_pipes().m2, (N + 7u) / 8u, 1u, 256u,
+                     std::array<BufferView, 5>{x.from(uint64_t(r0) * xs * 2u), w.view(),
+                                               y.from(uint64_t(r0) * ys * yb), BufferView{}, BufferView{}},
+                     p);
+    }
+}
+
+// Bitwise compare of the valid [M, N] region (NaN == NaN for the Inf / NaN probe rows) + padding untouched.
+struct P6nCmp {
+    size_t diff = 0, pad_touched = 0, nan_both = 0;
+};
+P6nCmp p6n_cmp(const Buf& a, const Buf& b, uint32_t M, uint32_t N, uint32_t ys, bool f32) {
+    P6nCmp c;
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t n = 0; n < ys; ++n) {
+            const size_t i = size_t(m) * ys + n;
+            if (f32) {
+                const uint32_t ua = a.as<uint32_t>()[i], ub = b.as<uint32_t>()[i];
+                if (n >= N) {
+                    c.pad_touched += ua != 0xFFFFFFFFu;
+                    continue;
+                }
+                const bool na = (ua & 0x7FFFFFFFu) > 0x7F800000u, nb = (ub & 0x7FFFFFFFu) > 0x7F800000u;
+                if (na && nb) {
+                    ++c.nan_both;
+                } else {
+                    c.diff += ua != ub;
+                }
+            } else {
+                const uint16_t ua = a.as<uint16_t>()[i], ub = b.as<uint16_t>()[i];
+                if (n >= N) {
+                    c.pad_touched += ua != 0xFFFFu;
+                    continue;
+                }
+                const bool na = (ua & 0x7FFFu) > 0x7F80u, nb = (ub & 0x7FFFu) > 0x7F80u;
+                if (na && nb) {
+                    ++c.nan_both;
+                } else {
+                    c.diff += ua != ub;
+                }
+            }
+        }
+    }
+    return c;
+}
+
+void test_p6n_router() {
+    std::printf("\n== P6N: qw4_router_gemm_bf16_p6n (IEEE-strict tiled BF16 GEMM, transposing-butterfly reduction): 0-bit vs "
+                "qw4_bf16_gemv (M2) and Qwen4Kernels::bf16_gemv (rf), FP64 oracle, paired ABBA ==\n");
+    if (!p6n_router_pipes().ok) return;
+    struct Case {
+        uint32_t M, N, K, xs, ys;
+        bool f32, special;
+    };
+    const Case cases[] = {
+        {64, 256, 2048, 2048, 256, false, false},  {64, 256, 2048, 2048, 256, true, false},
+        {17, 256, 2048, 2048, 256, false, false},  {1, 256, 2048, 2048, 256, false, false},
+        {100, 100, 2048, 2056, 104, false, false}, {100, 100, 2048, 2056, 104, true, false},
+        {33, 512, 1032, 1040, 520, false, false},  {5, 33, 136, 144, 40, true, false},
+        {7, 3, 8, 8, 4, false, false},             {300, 256, 2048, 2048, 256, false, true},
+        {300, 256, 2048, 2048, 264, true, true},   {513, 256, 2048, 2048, 256, true, false},
+    };
+    size_t g0_pass = 0, g0_total = 0;
+    for (const Case& c : cases) {
+        const uint32_t yb = c.f32 ? 4u : 2u;
+        std::vector<uint16_t> X = rand_bf16(size_t(c.M) * c.xs, -1.0f, 1.0f);
+        const std::vector<uint16_t> W = rand_bf16(size_t(c.N) * c.K, -0.25f, 0.25f);
+        if (c.special) {
+            X[size_t(3) * c.xs + 5] = 0x7F80u;                                 // +Inf
+            X[size_t(4) * c.xs + 9] = 0x7FC1u;                                 // NaN
+            X[size_t(5) * c.xs + 1] = 0xFF80u;                                 // -Inf
+            for (uint32_t k = 0; k < c.K; ++k) X[size_t(6) * c.xs + k] = 0x8000u; // all -0 row (+0 sums)
+            X[size_t(7) * c.xs + 2] = 0x7F7Fu;                                 // BF16 max (FP32 overflow probes)
+            X[size_t(7) * c.xs + 3] = 0x7F7Fu;
+        }
+        Buf bx = make_buf_from(X), bw = make_buf_from(W);
+        const size_t ybytes = size_t(c.M) * c.ys * yb;
+        Buf yr = make_buf(ybytes), ym = make_buf(ybytes);
+        fill_sentinel(yr);
+        fill_sentinel(ym);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            TRY_ST(p6n_gemv_prod(s, bx.view(), bw.view(), yr.view(), c.M, c.N, c.K, c.xs, c.ys, c.f32));
+            p6n_gemv_m2(s, bx, bw, ym, c.M, c.N, c.K, c.xs, c.ys, c.f32);
+            return Status::Ok();
+        }));
+        {
+            const P6nCmp rm = p6n_cmp(yr, ym, c.M, c.N, c.ys, c.f32);
+            report(rm.diff == 0, "router ref: rf == M2 qw4_bf16_gemv M=%u N=%u K=%u (%zu diff)", c.M, c.N, c.K, rm.diff);
+        }
+        for (size_t vi = 0; vi < kP6nRouterNV; ++vi) {
+            Buf yv = make_buf(ybytes);
+            fill_sentinel(yv);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                p6n_router_encode(s, vi, bx.view(), bw.view(), yv.view(), c.M, c.N, c.K, c.xs, c.ys, c.f32);
+                return Status::Ok();
+            }));
+            const P6nCmp r1 = p6n_cmp(yv, yr, c.M, c.N, c.ys, c.f32);
+            const P6nCmp r2 = p6n_cmp(yv, ym, c.M, c.N, c.ys, c.f32);
+            const bool ok = r1.diff == 0 && r2.diff == 0 && r1.pad_touched == 0;
+            ++g0_total;
+            g0_pass += ok;
+            report(ok, "%s M=%u N=%u K=%u xs=%u ys=%u %s%s: 0-bit vs rf (%zu diff) and M2 (%zu diff), %zu NaN==NaN, "
+                       "padding untouched (%zu)", kP6nRouterVars[vi].name, c.M, c.N, c.K, c.xs, c.ys,
+                   c.f32 ? "F32" : "BF16", c.special ? " Inf/NaN/-0 probes" : "", r1.diff, r2.diff, r1.nan_both,
+                   r1.pad_touched);
+            if (vi == 0 && c.f32 && !c.special) {
+                std::vector<double> got(size_t(c.M) * c.N);
+                for (uint32_t m = 0; m < c.M; ++m)
+                    for (uint32_t n = 0; n < c.N; ++n) got[size_t(m) * c.N + n] = yv.as<float>()[size_t(m) * c.ys + n];
+                char nm[128];
+                std::snprintf(nm, sizeof nm, "router p6n F32 M=%u N=%u K=%u vs FP64 oracle", c.M, c.N, c.K);
+                check_tol(nm, got, dense_ref(X, c.xs, W, c.M, c.N, c.K), Tol{1e-5, 1e-5});
+            }
+        }
+    }
+    // Epilogues: M4 hc_act (1 hc_down, 2 hc_inj) and fused HcWrite (y AND X_s updated in place) == bf16_gemv.
+    {
+        const uint32_t M = 37, Nn = 256, Kd = 2048, HCn = 4;
+        Buf bx = make_buf_from(rand_bf16(size_t(M) * Kd, -1.0f, 1.0f));
+        Buf bw = make_buf_from(rand_bf16(size_t(Nn) * Kd, -0.25f, 0.25f));
+        const std::vector<uint16_t> X0 = rand_bf16(size_t(M) * HCn * Nn, -2.0f, 2.0f);
+        Buf binj = make_buf_from(rand_bf16(size_t(M) * HCn, 0.0f, 1.5f));
+        for (uint32_t mode = 0; mode < 3; ++mode) {
+            const bool fuse = mode == 0;
+            const uint32_t act = fuse ? 0u : mode;
+            Buf yr = make_buf(size_t(M) * Nn * 2), yv = make_buf(size_t(M) * Nn * 2);
+            Buf xr = make_buf_from(X0), xv = make_buf_from(X0);
+            fill_sentinel(yr);
+            fill_sentinel(yv);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                Bf16GemvArgs g{};
+                g.x = bx.view(); g.w = bw.view(); g.y = yr.view(); g.rows = M; g.n = Nn; g.k = Kd;
+                g.hc_fuse = fuse; g.hc_x = fuse ? xr.view() : BufferView{}; g.hc_inj = fuse ? binj.view() : BufferView{};
+                g.hc_count = HCn; g.hc_act = act;
+                TRY_ST(K().bf16_gemv(s, g));
+                Qw4GemvParams p = p6n_gemv_params(M, Nn, Kd, Kd, Nn, false);
+                p.hc_fuse = fuse ? 1u : 0u;
+                p.hc_act = act;
+                p.hc_count = HCn;
+                p.hc_row_stride = HCn * Nn;
+                p.inj_stride = HCn;
+                p6i_dispatch(s, p6n_router_pipes().v[0], (Nn + 15u) / 16u, (M + 7u) / 8u, 128u,
+                             std::array<BufferView, 5>{bx.view(), bw.view(), yv.view(), fuse ? xv.view() : BufferView{},
+                                                       fuse ? binj.view() : BufferView{}},
+                             p);
+                return Status::Ok();
+            }));
+            const bool ok = same_bytes(yr.as<uint16_t>(), yv.as<uint16_t>(), size_t(M) * Nn * 2) &&
+                            same_bytes(xr.as<uint16_t>(), xv.as<uint16_t>(), X0.size() * 2);
+            ++g0_total;
+            g0_pass += ok;
+            report(ok, "qw4_router_gemm_bf16_p6n epilogue %s M=%u N=%u: y%s 0-bit == Qwen4Kernels::bf16_gemv",
+                   fuse ? "hc_fuse (HcWrite)" : (act == 1u ? "hc_act=1 (hc_down)" : "hc_act=2 (hc_inj)"), M, Nn,
+                   fuse ? " and X_s" : "");
+        }
+    }
+    info("router G0: %zu/%zu (variant x case) 0-bit checks passed", g0_pass, g0_total);
+
+    // Paired ABBA vs the production rows > 16 GEMV (qw4_bf16_gemv_rf_r16_tgx 2D grid), router geometry.
+    std::printf("\n  -- paired ABBA, [M, 2048] x [256, 2048]^T BF16 out, cycle 0 dropped, ratio B / A (B = rf_r16_tgx "
+                "production GEMV) --\n");
+    const uint32_t N = 256, Kd = 2048;
+    const std::vector<uint16_t> W = rand_bf16(size_t(N) * Kd, -0.25f, 0.25f);
+    Buf bw = make_buf_from(W);
+    for (uint32_t M : {64u, 512u, 2048u, 4096u}) {
+        Buf bx = make_buf_from(rand_bf16(size_t(M) * Kd, -1.0f, 1.0f));
+        Buf ya = make_buf(size_t(M) * N * 2), yb = make_buf(size_t(M) * N * 2);
+        auto prod = [&](MetalCommandStream& s) { return p6n_gemv_prod(s, bx.view(), bw.view(), yb.view(), M, N, Kd, Kd, N, false); };
+        const uint32_t reps = M <= 512u ? 20u : 5u;
+        for (size_t vi = 0; vi < kP6nRouterNV; ++vi) {
+            auto cand = [&](MetalCommandStream& s) {
+                p6n_router_encode(s, vi, bx.view(), bw.view(), ya.view(), M, N, Kd, Kd, N, false);
+                return Status::Ok();
+            };
+            const AbbaResult r = abba(cand, prod, 6, reps);
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "M=%u %s", M, kP6nRouterVars[vi].name + 24);
+            print_abba(nm, "p6n", "rf", r);
+            report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "router ABBA %s ran", nm);
+        }
+        if (M == 2048u) {
+            const double us = p6n_time_us(prod, reps, 5);
+            info("router baseline (rf_r16_tgx) M=2048: %.1f us/call -> x40 MoE layers = %.2f ms per pf_2048", us, us * 40e-3);
+        }
+    }
+}
+
+// ---- GDN sub-kernel profile (norm / prep / prep_p6m / scan alone, Hv = 32, Hk = 16) ----
+void test_p6n_gdn_profile() {
+    std::printf("\n== P6N: GDN prefill sub-kernel profile (Hv=32 Hk=16; norm / prep / scan timed alone on a populated "
+                "workspace; median of 5 frames) ==\n");
+    if (!p6m_pipes().ok) return;
+    for (uint32_t T : {1024u, 2048u, 4096u}) {
+        const uint32_t hv = 32, hk = 16;
+        const size_t sn = size_t(hv) * kDk * kDk;
+        GdnInputs in = make_gdn_inputs(T, hv, hk, true);
+        std::vector<float> S0(sn);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk)), s1 = make_buf(sn * 4), o1 = make_buf(size_t(T) * hv * kDk * 2);
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u;
+        const Qw4NaxGdnParams p{T, nch, hv, hk, 2u * hk * kDk + hv * kDk, tp, 0, 0};
+        auto chain = [&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+        };
+        REQUIRE_OK(run_frame(chain));
+        auto norm = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{bq.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        auto prep = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{bb.view(), bg.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        auto prep6 = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, p6m_pipes().prep_p6m, nch, hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{bb.view(), bg.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        auto scan = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                         std::array<BufferView, 4>{ws.view(), bs.view(), s1.view(), o1.view()}, p);
+            return Status::Ok();
+        };
+        const double tn = p6n_time_us(norm, 3, 5), tpp = p6n_time_us(prep, 3, 5), tp6 = p6n_time_us(prep6, 3, 5);
+        const double ts = p6n_time_us(scan, 3, 5), tc = p6n_time_us(chain, 3, 5);
+        info("GDN T=%u: norm %.1f us | prep %.1f us (prep_p6m %.1f) | scan %.1f us | chain %.1f us (sum %.1f) -> x30 GDN "
+             "layers: chain %.2f ms (norm %.2f / prep %.2f / scan %.2f)",
+             T, tn, tpp, tp6, ts, tc, tn + tpp + ts, tc * 30e-3, tn * 30e-3, tpp * 30e-3, ts * 30e-3);
+        report(std::isfinite(tc) && tc > 0, "GDN profile T=%u ran", T);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4420,6 +4750,8 @@ int main(int argc, char** argv) {
             {"p6l_qsa_bq2g8", test_p6l_qsa_bq2g8, false},
             {"p6m_qsa_bq4g8", test_p6m_qsa_bq4g8, false},
             {"p6m_gdn_prep", test_p6m_gdn_prep, false},
+            {"p6n_router", test_p6n_router, false},
+            {"p6n_gdn_profile", test_p6n_gdn_profile, false},
         };
         int ran = 0;
         for (const T& t : tests) {
