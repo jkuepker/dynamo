@@ -295,6 +295,21 @@ public:
         uint64_t q1_drafts = 0, mtp_fc_fused = 0, router_gemm = 0;
     };
     P6nCounters        debug_p6n_counters() const noexcept;
+    // P6o engagement (tests): every counter stays 0 under its rollback / when its opt-in is off.
+    //   hc_read_nax        : fused NAX HcRead calls (Qwen4NaxKernels::hc_read_nax)           DYNAMO_NO_P6O_HC_NAX
+    //   moe_scan_p6o       : DynamoQ NAX MoE calls on the parallel scan / bucket            DYNAMO_NO_P6O_MOE_SCAN
+    //   lm_head_argmax_p6o : exact-R R = 5..8 greedy DynamoQ lm_head argmax dispatches      DYNAMO_NO_P6O_LM_HEAD_ARGMAX
+    //   moe_gu_wht_p6o     : INT8 R = 1 fused routed gate_up + WHT-128 dispatches           DYNAMO_NO_P6O_MOE_GU_WHT
+    //   batch_moe_nax      : decode_batch DynamoQ MoE layers on the grouped NAX MoE (opt-in DYNAMO_P6O_BATCH_MOE_NAX=1)
+    //   dq_gemv_p6o        : STRICT DynamoQ GEMV dispatches routed to a P6O exact-R kernel   DYNAMO_NO_P6O_DQ_GEMV_TGX
+    //   hc_batch_min       : decode_batch rows threshold of the NAX HcRead (DYNAMO_P6O_HC_BATCH_MIN; 12 when rolled back)
+    struct P6oCounters {
+        uint64_t hc_read_nax = 0, moe_scan_p6o = 0, lm_head_argmax_p6o = 0, moe_gu_wht_p6o = 0;
+        uint64_t batch_moe_nax = 0, dq_gemv_p6o = 0;
+        uint32_t hc_batch_min = 0;
+    };
+    P6oCounters        debug_p6o_counters() const noexcept;
+    void               debug_reset_p6o_counters() noexcept;
     // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
     struct DrafterFacts {
         bool        loaded = false;

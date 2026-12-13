@@ -523,6 +523,16 @@ struct Qwen4KernelOpts {
     bool     p6m_lm_argmax_r8   = true;  // !DYNAMO_NO_P6M_LM_ARGMAX_R8 (single-pass 128T argmax R=1..8)
     bool     p6m_moe_verify_opt = true;  // !DYNAMO_NO_P6M_MOE_VERIFY_OPT (plan-free 68B TG down_combine_p6m)
     bool     p6m_moe_nax_down   = true;  // !DYNAMO_NO_P6M_MOE_NAX_DOWN (float4-hoisted bm32_bn128 down)
+    // P6o (each 0-bit identical to the path it replaces; the P6O pipelines resolve OPTIONALLY: a miss keeps the old path).
+    //   p6o_moe_scan       : !DYNAMO_NO_P6O_MOE_SCAN         -> dq_moe_nax: parallel qw4_dq_moe_nax_{scan,bucket}_p6o
+    //                        (P6K gate_up route only, n_experts <= 1024) instead of the 1-thread scan_p6k + bucket
+    //   p6o_lm_head_argmax : !DYNAMO_NO_P6O_LM_HEAD_ARGMAX   -> dq_lm_head_argmax R = 5..8: exact-R p6o_r{5,6,7,8}
+    //                        (alias DYNAMO_NO_P6O_LM_ARGMAX)    instead of the predicated p6m_r6 / p6m_r8 bodies
+    //   p6o_moe_gu_wht     : !DYNAMO_NO_P6O_MOE_GU_WHT       -> INT8 R = 1 routed gate_up: ONE qw4_dq_moe_gu_wht128_p6o_i8
+    //                        dispatch instead of gu_nowht_q1_i8 | barrier | moe_wht128 (engine-dispatched)
+    bool     p6o_moe_scan       = true;
+    bool     p6o_lm_head_argmax = true;
+    bool     p6o_moe_gu_wht     = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -2047,6 +2057,17 @@ public:
     // scan | barrier | bucket | barrier | gather | barrier | gate_up (per bucket, indirect) | barrier | down.
     // The caller barriers, then runs Qwen4NaxKernels::moe_combine_inv(y_sorted, inv, ...).
     Status dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted, BufferView* inv) const;
+    // ---- P6o routing queries (engine engagement counters / tests; each mirrors the dispatcher's decision) ----
+    // dq_moe_nax runs qw4_dq_moe_nax_{scan,bucket}_p6o for this expert count (0-bit == scan_p6k + bucket).
+    bool dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept;
+    // dq_lm_head_argmax(rows) runs the exact-R qw4_dq_lm_head_argmax_i8_p6o_r<rows> body (rows 5..8).
+    bool dq_lm_head_argmax_uses_p6o(uint32_t rows) const noexcept;
+    // qw4_dq_moe_gu_wht128_p6o_i8 (INT8 only; i4 / R >= 2 measured losers are never exposed): == qw4_dq_moe_gu_nowht_q1_i8
+    // | barrier | qw4_dq_moe_wht128 in ONE dispatch, grid (d_ff / 128, P, 1) x dq_moe_gu_wht_p6o_threads(), buffers
+    // 0 refs | 1 x~ F32 | 2 ids | 3 σ_dn SIGN_BITS (sign_mode 1) | 4 h~ F32 [P, d_ff] | 5 Qw4DqMoeParams. nullptr when
+    // opts().p6o_moe_gu_wht is off or the pipeline is unavailable / below 512 threads.
+    const MetalPipeline* dq_moe_gu_wht_p6o_i8() const noexcept;
+    uint32_t             dq_moe_gu_wht_p6o_threads() const noexcept { return p6o_gu_wht_threads_; }
 
     // ---- P6 Phase D: R <= 16 tree verify GDN / PLE / Ring helpers ----
     static constexpr uint32_t kTree16KernelCount = 11;
@@ -2143,6 +2164,13 @@ private:
     bool ready_ = false;
     std::array<MetalPipeline, kDqMoeNaxKernelCount> dq_nax_pipes_{};
     bool dq_nax_ready_ = false;
+    // P6o optional pipelines (outside the all-or-nothing tables: a miss only disables that P6O route).
+    MetalPipeline dq_nax_p6o_scan_{}, dq_nax_p6o_bucket_{};   // init_dq_nax
+    bool          dq_nax_p6o_ready_ = false;
+    std::array<MetalPipeline, 4> p6o_lm_pipes_{};            // qw4_dq_lm_head_argmax_i8_p6o_r{5,6,7,8} (init)
+    std::array<bool, 4>          p6o_lm_ok_{};
+    MetalPipeline p6o_gu_wht_i8_{};                          // qw4_dq_moe_gu_wht128_p6o_i8 (init)
+    uint32_t      p6o_gu_wht_threads_ = 0;                   // 1024 | 512 | 0 (unavailable)
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
     Qwen4KernelOpts opts_{};

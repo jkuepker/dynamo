@@ -496,6 +496,18 @@ struct Qwen4Engine::Impl {
     bool q1_draft_ok = false;      // P6n: Q1-g64 coarse screen + in-place Q4 rerank MTP draft head (init_head_screen)
     bool q1_rotated  = false;      // P6n: Q1 (and its Q4 rerank table) in the DynamoQ σ_lm rotated basis
     std::atomic<uint64_t> c_q1_drafts{0}, c_mtp_fc_fused{0}, c_router_gemm{0};
+    // ---- P6o (qwen4-v1.8.0 wiring) ----------------------------------------------------------------------------------
+    //   no_p6o_hc_nax     : DYNAMO_NO_P6O_HC_NAX=1     -> 6-dispatch NAX HcRead chain (also Qwen4NaxOpts::p6o_hc_nax)
+    //   p6o_hc_batch_min  : DYNAMO_P6O_HC_BATCH_MIN    -> decode_batch NAX HcRead from B >= this (1..64, default 12;
+    //                                                   the P6L 12 whenever the fused HcRead is rolled back)
+    //   p6o_batch_moe_nax : DYNAMO_P6O_BATCH_MOE_NAX=1 -> opt-in: decode_batch B >= 12 DynamoQ MoE on the grouped NAX
+    //                                                   MoE (tolerance-equal; never under strict_rows_exact)
+    // MOE_SCAN / LM_HEAD_ARGMAX / MOE_GU_WHT live in Qwen4KernelOpts, DQ_GEMV_TGX in DqOpts, HC_SPLITK in Qwen4NaxOpts.
+    bool no_p6o_hc_nax = false, p6o_batch_moe_nax = false;
+    uint32_t p6o_hc_batch_min = 12u;
+    static constexpr uint32_t kP6oBatchMoeNaxMinRows = 12u;
+    std::atomic<uint64_t> c_p6o_hc_nax{0}, c_p6o_moe_scan{0}, c_p6o_lm_argmax{0}, c_p6o_gu_wht{0};
+    std::atomic<uint64_t> c_p6o_batch_moe_nax{0}, c_p6o_dq_gemv{0};
     uint32_t qsa_row_block = kQsaRowBlock;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
@@ -1268,6 +1280,9 @@ struct Qwen4Engine::Impl {
                 ws = std::max(ws, dq_moe_nax_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter));
             }
             if (mc.num_gdn() > 0) ws = std::max(ws, nax_gdn_workspace_bytes(RX, mc.lin_v_heads, mc.lin_k_heads));
+            // P6o: T16x64 split-K partials of the fused HcRead (decode_batch / FP8 batch passes, <= kMaxDecodeBatch rows;
+            // T64x64 prompt passes need none). Without them hc_read_nax runs the single-pass 16x64 down (0-bit).
+            ws = std::max(ws, nax_hc_read_workspace_bytes(kMaxDecodeBatch, mc.hc_lowrank, NaxDenseTile::T16x64));
             Q4_TRY(alloc_rt(ws, &sc.nax_ws));
         }
         if (fitq) {
@@ -1610,6 +1625,14 @@ struct Qwen4Engine::Impl {
         return stream->wait_event(v);
     }
 
+    // P6o: the fused NAX HcRead is live (engine flag AND the NAX kernels' own DYNAMO_NO_P6O_HC_NAX switch).
+    bool p6o_hc_fused() const noexcept { return nax_ready && !no_p6o_hc_nax && nax.opts().p6o_hc_nax; }
+    // decode_batch rows from which HcRead runs on the T16x64 NAX tiles (P6L: 12; P6o tunable while fused).
+    uint32_t hc_batch_min() const noexcept { return p6o_hc_fused() ? p6o_hc_batch_min : 12u; }
+    bool hc_batch_nax_on(bool batch_nax, uint32_t rows) const noexcept {
+        return batch_nax && rows >= hc_batch_min() && nax_ready && !no_p6l_hc_batch_nax && !no_m4_nax_all;
+    }
+
     // HcRead (contract §3.2) / final mixer. `use_nax` (M4, prompt passes >= 16 rows): the two low-rank projections
     // run on the NAX dense GEMM (tile pinned to 64x64 so a row never depends on the pass size: cold == resumed on
     // the 64 grid); the HC injection projection [W -> hc] stays on the IEEE GEMV. Otherwise the rows-exact path.
@@ -1624,6 +1647,42 @@ struct Qwen4Engine::Impl {
             const BufferView xv = sc.X.view(row0 * W * 2);
             if (a16(xv) && a16(sc.normed.view()) && a16(hw.down) && a16(sc.hd.view()) && a16(sc.ha.view()) &&
                 a16(hw.up) && a16(sc.hu.view())) {
+                const bool can_wht = row0 == 0 && rot_for != nullptr && rot_for->valid() && rot_for->rot == 128u &&
+                                     rot_for->w.k == D && D <= dq_kmax && rows <= RX && !no_p6j_hc_mix_wht &&
+                                     !no_dq_shared_rot && !dq.opts().a8_prefill && (D % 128u) == 0 &&
+                                     (tap == nullptr || (tap_stride >= D && (tap_stride % 4u) == 0));
+                // P6o fused HcRead (rmsnorm | down_act + inj_act | up_mix (+ tap, + WHT-128 xt)): 0-bit == the chain below
+                // at T64x64 (and at T16x64 with DYNAMO_NO_P6O_HC_SPLITK=1). Every precondition hc_read_nax would reject
+                // is checked here first so an unsupported shape keeps the chain instead of failing the pass.
+                if (p6o_hc_fused() && (D % 128u) == 0 && HC >= 1u && HC <= 8u && (!inj || a16(hw.inject)) &&
+                    (x_in.gpu_addr & 7u) == 0 &&
+                    (tap == nullptr || ((tap->gpu_addr & 7u) == 0 && tap_stride >= D))) {
+                    NaxHcReadArgs na{};
+                    na.x = xv; na.w_norm = hw.norm; na.w_down = hw.down; na.w_up = hw.up; na.w_inj = hw.inject;
+                    na.normed = sc.normed.view(); na.a = sc.ha.view(); na.x_in = x_in; na.inj = sc.inj.view();
+                    na.d = sc.hd.view(); na.u = sc.hu.view(); na.inj_raw = sc.inj_raw.view();
+                    na.rows = rows; na.d_model = D; na.hc_count = HC; na.rank = rank; na.out_stride = D;
+                    na.has_inj = inj;
+                    na.tile = dense_tile;  // PINNED by the caller (T64x64 prompt / T16x64 batch), never from `rows`
+                    if (tap != nullptr) {
+                        na.tap = *tap;
+                        na.tap_stride = tap_stride;
+                    }
+                    const uint64_t wsb = nax_hc_read_workspace_bytes(rows, rank, dense_tile);
+                    if (wsb != 0u && sc.nax_ws.valid() && sc.nax_ws.size >= wsb) na.ws = sc.nax_ws.view(0, wsb);
+                    if (can_wht) {
+                        fq_reset();
+                        na.wht = true; na.sign_bits = rot_for->signs().bits; na.xt = dq_xt_view(0u, 1u, rows, D);
+                        na.xt_bf16 = true; na.sign_mode = rot_for->sign_mode; na.seed = rot_for->sign_seed;
+                    }
+                    Q4_TRY(nax.hc_read_nax(*stream, k, na));
+                    c_p6o_hc_nax.fetch_add(1, std::memory_order_relaxed);
+                    if (can_wht) {
+                        dq_seed_rot_cache(0u, x_in, *rot_for, rows, 1u);
+                        if (rot_seeded != nullptr) *rot_seeded = true;
+                    }
+                    return Status::Ok();
+                }
                 RmsNormArgs n{};
                 n.x = xv; n.w = hw.norm; n.y = sc.normed.view(); n.rows = rows; n.n_seg = HC; n.seg_len = D;
                 n.w_len = W; n.add_one = true;
@@ -1645,10 +1704,6 @@ struct Qwen4Engine::Impl {
                 u.tile = dense_tile;
                 Q4_TRY(nax.dense_gemm(*stream, u));
                 barrier();
-                const bool can_wht = row0 == 0 && rot_for != nullptr && rot_for->valid() && rot_for->rot == 128u &&
-                                     rot_for->w.k == D && D <= dq_kmax && rows <= RX && !no_p6j_hc_mix_wht &&
-                                     !no_dq_shared_rot && !dq.opts().a8_prefill && (D % 128u) == 0 &&
-                                     (tap == nullptr || (tap_stride >= D && (tap_stride % 4u) == 0));
                 if (can_wht) {
                     fq_reset();
                     HcMixWhtArgs wa{};
@@ -1981,6 +2036,10 @@ struct Qwen4Engine::Impl {
                     g.hc_count = HC; g.hc_row_stride = W; g.inj_stride = HC;
                 }
                 Q4_TRY(dq.gemv(*stream, g));
+                // P6o exact-R R = 3..8 kernels (routing is inside DqKernels::gemv; same query, same inputs).
+                if (dq.gemv_p6o(d.w.bits, Rr, N, K) != kDqGemvP6oBase) {
+                    c_p6o_dq_gemv.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
         if (hc_fuse && !fused_hc) {
@@ -2070,6 +2129,7 @@ struct Qwen4Engine::Impl {
         a.x_stride = D;
         a.scale_bf16 = w->dq_lm_head.w.scale_bf16;
         const Status s = k.dq_lm_head_argmax(*stream, a);
+        if (s.ok() && k.dq_lm_head_argmax_uses_p6o(rows)) c_p6o_lm_argmax.fetch_add(1, std::memory_order_relaxed);
         fq_reset();
         return s;
     }
@@ -2272,7 +2332,6 @@ struct Qwen4Engine::Impl {
     }
 
     Status encode_moe_dq_nax(const Fwd& f, const LayerWeights& L) {
-        (void)f;
         const DqMoeWeights& X = L.moe.dq_experts;
         const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Iff = mc.moe_inter;
         BufferView xt;
@@ -2288,6 +2347,8 @@ struct Qwen4Engine::Impl {
         BufferView y_sorted, inv;
         Q4_TRY(k.dq_moe_nax(*stream, a, &y_sorted, &inv));
         c_dq_moe_nax.fetch_add(1, std::memory_order_relaxed);
+        if (k.dq_moe_nax_uses_p6o_scan(E)) c_p6o_moe_scan.fetch_add(1, std::memory_order_relaxed);
+        if (!f.nax) c_p6o_batch_moe_nax.fetch_add(1, std::memory_order_relaxed);  // P6o opt-in decode_batch entry
         barrier();
         Q4_TRY(prof_split("moe_nax_routed"));
         NaxMoeCombineInvArgs ca{};
@@ -2320,7 +2381,14 @@ struct Qwen4Engine::Impl {
         Q4_TRY(gemv(sc.x_in.view(), Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
         const bool overlap_moe = !no_p6e_schedule && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                  Mw.dq_sh_gate.valid() && Mw.dq_sh_gate.rot == 128u;
-        const bool use_nax_moe = f.nax && dq_moe_nax_ok(X, rows);
+        // P6o opt-in (DYNAMO_P6O_BATCH_MOE_NAX=1): decode_batch frames of B >= 12 slots (f.batch_nax => !strict_rows_exact)
+        // run the routed experts on the grouped NAX MoE prefill kernels (tolerance-equal, not rows-exact). The shared
+        // expert stays on its STRICT / BM=16 route (m_shg / m_shu / m_sho / m_shgate are sized max(RX, 16) rows) and
+        // the combine is moe_combine_inv (shared + HcWrite), exactly as on prompt passes.
+        const bool batch_moe_nax = p6o_batch_moe_nax && f.mode == Mode::Batch && f.batch_nax && !f.nax &&
+                                   rows >= kP6oBatchMoeNaxMinRows && !dq.opts().strict_rows_exact &&
+                                   dq_moe_nax_ok(X, rows);
+        const bool use_nax_moe = (f.nax && dq_moe_nax_ok(X, rows)) || batch_moe_nax;
         const bool fuse_shdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                    Mw.dq_sh_down.valid() && Mw.dq_sh_down.rot == 128u && (Is % 128u) == 0 &&
                                    Mw.dq_sh_down.w.k == Is && Mw.dq_sh_down.sign_mode != 1u &&
@@ -2486,13 +2554,27 @@ struct Qwen4Engine::Impl {
                         p.rows = n; p.top_k = K; p.d_model = D; p.d_ff = Iff; p.x_stride = D; p.n_pairs = n * K;
                         p.sign_mode = X.sign_mode_dn; p.seed_lo = uint32_t(X.sign_seed_dn);
                         p.seed_hi = uint32_t(X.sign_seed_dn >> 32); p.n_experts = E;
-                        const BufferView b1[4] = {X.refs, a.xt, a.ids, sc.m_h.view()};
-                        stream->dispatch_threadgroups(p_dq_gu_q1[gu_idx], (Iff + rows_tg - 1u) / rows_tg, n * K, 1u,
-                                                      64u, 1u, 1u, b1, 4u, &p, sizeof p);
-                        barrier();
-                        const BufferView b2[4] = {sc.m_h.view(), a.ids, X.refs, a.ht};
-                        stream->dispatch_threadgroups(p_dq_wht128, Iff / 128u, n * K, 1u, 32u, 1u, 1u, b2, 4u, &p,
-                                                      sizeof p);
+                        // P6o: INT8 R = 1 => ONE qw4_dq_moe_gu_wht128_p6o_i8 dispatch (== gu_nowht_q1_i8 | barrier |
+                        // moe_wht128, 0-bit h~; same params, same skips on a uniform-INT8 gate_up layer, σ_dn sign_mode
+                        // 0 | 2 as p6g_routed_gu requires). i4 and R >= 2 measured losers: never fused.
+                        const MetalPipeline* gw = (mgu == kDqBucketMaskI8 && n == 1u && (Iff % 128u) == 0 &&
+                                                   X.sign_mode_dn != 1u && n * K <= QW4_DQ_MOE_MAX_PAIRS)
+                                                      ? k.dq_moe_gu_wht_p6o_i8()
+                                                      : nullptr;
+                        if (gw != nullptr) {
+                            const BufferView bf[5] = {X.refs, a.xt, a.ids, X.refs, a.ht};
+                            stream->dispatch_threadgroups(*gw, Iff / 128u, n * K, 1u, k.dq_moe_gu_wht_p6o_threads(), 1u,
+                                                          1u, bf, 5u, &p, sizeof p);
+                            c_p6o_gu_wht.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            const BufferView b1[4] = {X.refs, a.xt, a.ids, sc.m_h.view()};
+                            stream->dispatch_threadgroups(p_dq_gu_q1[gu_idx], (Iff + rows_tg - 1u) / rows_tg, n * K,
+                                                          1u, 64u, 1u, 1u, b1, 4u, &p, sizeof p);
+                            barrier();
+                            const BufferView b2[4] = {sc.m_h.view(), a.ids, X.refs, a.ht};
+                            stream->dispatch_threadgroups(p_dq_wht128, Iff / 128u, n * K, 1u, 32u, 1u, 1u, b2, 4u, &p,
+                                                          sizeof p);
+                        }
                         sh_wht_pending = false;
                         c_dq_moe_strict.fetch_add(1, std::memory_order_relaxed);
                         barrier();
@@ -3368,7 +3450,7 @@ struct Qwen4Engine::Impl {
     }
 
     Status encode_layer(const Fwd& f, const LayerWeights& L, uint32_t l) {
-        const bool hc_batch_nax = f.batch_nax && f.rows >= 12u && nax_ready && !no_p6l_hc_batch_nax && !no_m4_nax_all;
+        const bool hc_batch_nax = hc_batch_nax_on(f.batch_nax, f.rows);  // P6L B >= 12 / P6o B >= p6o_hc_batch_min
         const bool hn = (f.nax || f.fp8_batch_nax || hc_batch_nax) && !no_m4_nax_all; // M4/P6j/P6l: NAX HcRead
         const NaxDenseTile dt = (f.fp8_batch_nax || hc_batch_nax) ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
         const DqLin* rot_attn = nullptr;
@@ -4143,12 +4225,10 @@ struct Qwen4Engine::Impl {
             for (uint32_t b = 0; b < B; ++b) Q4_TRY(p6_ingest(bs[b].st, b, 1, bs[b].pos));
             barrier();
         }
-        const bool mixer_hc_nax =
-            (f.fp8_batch_nax || (f.batch_nax && B >= 12u && nax_ready && !no_p6l_hc_batch_nax)) && !no_m4_nax_all;
-        const NaxDenseTile mixer_dt =
-            (f.fp8_batch_nax || (f.batch_nax && B >= 12u && nax_ready && !no_p6l_hc_batch_nax))
-                ? NaxDenseTile::T16x64
-                : NaxDenseTile::T64x64;
+        const bool mixer_batch_nax = f.fp8_batch_nax || (f.batch_nax && B >= hc_batch_min() && nax_ready &&
+                                                         !no_p6l_hc_batch_nax);
+        const bool mixer_hc_nax = mixer_batch_nax && !no_m4_nax_all;
+        const NaxDenseTile mixer_dt = mixer_batch_nax ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
         Q4_TRY(hc_read(w->mixer, 0, B, false, sc.h.view(), mixer_hc_nax, nullptr, 0, mixer_dt));
         barrier();
         Q4_TRY(prof_split("mixer"));
@@ -6218,6 +6298,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.p6n_q1_top1 = env_flag("DYNAMO_P6N_Q1_TOP1");
     I.no_p6n_mtp_fc_fuse = env_flag("DYNAMO_NO_P6N_MTP_FC_FUSE");
     I.no_p6n_router_gemm = env_flag("DYNAMO_NO_P6N_ROUTER_GEMM");
+    I.no_p6o_hc_nax = env_flag("DYNAMO_NO_P6O_HC_NAX");
+    I.p6o_batch_moe_nax = env_flag("DYNAMO_P6O_BATCH_MOE_NAX");
+    if (const char* ev = std::getenv("DYNAMO_P6O_HC_BATCH_MIN"); ev != nullptr && ev[0] != '\0') {
+        const long v = std::atol(ev);
+        I.p6o_hc_batch_min = static_cast<uint32_t>(std::clamp<long>(v, 1L, 64L));
+    }
     if (const char* ev = std::getenv("DYNAMO_QW4_PROFILE"); ev != nullptr && ev[0] != '\0') {
         I.prof_mode = std::atoi(ev);
     }
@@ -7071,6 +7157,29 @@ Qwen4Engine::P6nCounters Qwen4Engine::debug_p6n_counters() const noexcept {
     c.mtp_fc_fused = I.c_mtp_fc_fused.load();
     c.router_gemm = I.c_router_gemm.load();
     return c;
+}
+
+Qwen4Engine::P6oCounters Qwen4Engine::debug_p6o_counters() const noexcept {
+    const Impl& I = *impl_;
+    P6oCounters c;
+    c.hc_read_nax = I.c_p6o_hc_nax.load();
+    c.moe_scan_p6o = I.c_p6o_moe_scan.load();
+    c.lm_head_argmax_p6o = I.c_p6o_lm_argmax.load();
+    c.moe_gu_wht_p6o = I.c_p6o_gu_wht.load();
+    c.batch_moe_nax = I.c_p6o_batch_moe_nax.load();
+    c.dq_gemv_p6o = I.c_p6o_dq_gemv.load();
+    c.hc_batch_min = I.hc_batch_min();
+    return c;
+}
+
+void Qwen4Engine::debug_reset_p6o_counters() noexcept {
+    Impl& I = *impl_;
+    I.c_p6o_hc_nax = 0;
+    I.c_p6o_moe_scan = 0;
+    I.c_p6o_lm_argmax = 0;
+    I.c_p6o_gu_wht = 0;
+    I.c_p6o_batch_moe_nax = 0;
+    I.c_p6o_dq_gemv = 0;
 }
 
 Qwen4Engine::DrafterFacts Qwen4Engine::debug_drafter_facts(uint32_t slot) const {

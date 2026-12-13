@@ -262,6 +262,25 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6m_lm_argmax_r8     = !env_flag("DYNAMO_NO_P6M_LM_ARGMAX_R8");
     opts_.p6m_moe_verify_opt   = !env_flag("DYNAMO_NO_P6M_MOE_VERIFY_OPT");
     opts_.p6m_moe_nax_down     = !env_flag("DYNAMO_NO_P6M_MOE_NAX_DOWN");
+    opts_.p6o_moe_scan         = !env_flag("DYNAMO_NO_P6O_MOE_SCAN");
+    opts_.p6o_lm_head_argmax   = !env_flag("DYNAMO_NO_P6O_LM_HEAD_ARGMAX") && !env_flag("DYNAMO_NO_P6O_LM_ARGMAX");
+    opts_.p6o_moe_gu_wht       = !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
+    // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
+    // disables that route; the old dispatch is the exact fallback).
+    {
+        static constexpr std::array<const char*, 4> kLmP6o = {
+            "qw4_dq_lm_head_argmax_i8_p6o_r5", "qw4_dq_lm_head_argmax_i8_p6o_r6",
+            "qw4_dq_lm_head_argmax_i8_p6o_r7", "qw4_dq_lm_head_argmax_i8_p6o_r8"};
+        for (size_t i = 0; i < kLmP6o.size(); ++i) {
+            p6o_lm_ok_[i] = dev.get_pipeline(kLmP6o[i], &p6o_lm_pipes_[i]).ok() && p6o_lm_pipes_[i].valid() &&
+                            p6o_lm_pipes_[i].max_threads_per_threadgroup >= 128u;
+        }
+        p6o_gu_wht_threads_ = 0;
+        if (dev.get_pipeline("qw4_dq_moe_gu_wht128_p6o_i8", &p6o_gu_wht_i8_).ok() && p6o_gu_wht_i8_.valid()) {
+            const uint32_t mt = p6o_gu_wht_i8_.max_threads_per_threadgroup;
+            p6o_gu_wht_threads_ = mt >= 1024u ? 1024u : (mt >= 512u ? 512u : 0u);
+        }
+    }
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
         QW4_TRY(dev.alloc_shared(kQsaCandBytes, 16384, &qsa_cand_[i]));
@@ -1846,6 +1865,15 @@ struct Qw4DqHeadArgmaxParams {
 static_assert(sizeof(Qw4DqHeadArgmaxParams) == 32, "Qw4DqHeadArgmaxParams layout mismatch");
 } // namespace
 
+bool Qwen4Kernels::dq_lm_head_argmax_uses_p6o(uint32_t rows) const noexcept {
+    return opts_.p6o_lm_head_argmax && opts_.p6m_lm_argmax_r8 && opts_.p6h_decode_fuse && rows >= 5u && rows <= 8u &&
+           p6o_lm_ok_[rows - 5u];
+}
+
+const MetalPipeline* Qwen4Kernels::dq_moe_gu_wht_p6o_i8() const noexcept {
+    return (opts_.p6o_moe_gu_wht && p6o_gu_wht_threads_ != 0u) ? &p6o_gu_wht_i8_ : nullptr;
+}
+
 Status Qwen4Kernels::dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgmaxArgs& a) const {
     QW4_REQUIRE(ready_, "dq_lm_head_argmax: kernels not initialised");
     const uint32_t max_r = opts_.p6m_lm_argmax_r8 ? 8u : 4u;
@@ -1883,7 +1911,10 @@ Status Qwen4Kernels::dq_lm_head_argmax(MetalCommandStream& s, const DqLmHeadArgm
         else if (a.rows <= 6u) kk = Kernel::DqLmHeadArgmaxI8P6mR6;
         else kk = Kernel::DqLmHeadArgmaxI8P6mR8;
     }
-    encode(s, pipeline(kk), n_blocks, 1, 1, nsg * 32u, b1, p);
+    // P6o: R = 5..8 exact-R bodies (drop-in for p6m_r6 / r8: same NSG = 4 / NR = 2 geometry, n_blocks, 6-slot ABI and
+    // scratch layout => the unchanged stage 2; 0-bit). Only inside use_p6m (n_blocks above assumes NSG 4 / NR 2).
+    const MetalPipeline& p1 = dq_lm_head_argmax_uses_p6o(a.rows) ? p6o_lm_pipes_[a.rows - 5u] : pipeline(kk);
+    encode(s, p1, n_blocks, 1, 1, nsg * 32u, b1, p);
     barrier(s);
     const std::array<BufferView, 4> b2 = {bv, bi, a.out_id, a.out_val};
     encode(s, pipeline(Kernel::DqLmHeadArgmaxStage2), a.rows, 1, 1, 1024, b2, p);
@@ -2925,8 +2956,27 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
     for (size_t i = 13u; i < kDqMoeNaxKernelCount; ++i) {
         QW4_REQUIRE(dq_nax_pipes_[i].max_threads_per_threadgroup >= 128u, "init_dq_nax: p6k bm16 pipeline < 128 threads");
     }
+    // P6o parallel scan / bucket: optional (a miss or an undersized pipeline keeps scan_p6k + bucket).
+    dq_nax_p6o_ready_ = dev.get_pipeline("qw4_dq_moe_nax_scan_p6o", &dq_nax_p6o_scan_).ok() &&
+                        dev.get_pipeline("qw4_dq_moe_nax_bucket_p6o", &dq_nax_p6o_bucket_).ok() &&
+                        dq_nax_p6o_scan_.valid() && dq_nax_p6o_bucket_.valid() &&
+                        dq_nax_p6o_scan_.max_threads_per_threadgroup >= 1024u &&
+                        dq_nax_p6o_bucket_.max_threads_per_threadgroup >= 256u;
     dq_nax_ready_ = true;
     return Status::Ok();
+}
+
+namespace {
+// dq_moe_nax gate_up route: P6K BM=16 zero-copy gather (needs the P6J down + P6K scan tile lists).
+inline bool dq_moe_nax_p6k_gu(const Qwen4KernelOpts& o) noexcept {
+    return o.p6k_dq_moe_zcg16 && o.p6j_dq_moe_prefill && !(o.p6h_dq_nax_opt && o.p6h_dq_moe_zcg);
+}
+} // namespace
+
+bool Qwen4Kernels::dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept {
+    // scan_p6o reproduces scan_p6k's outputs (tile lists + default ind grids), so it only replaces that scan.
+    return dq_nax_ready_ && dq_nax_p6o_ready_ && opts_.p6o_moe_scan && dq_moe_nax_p6k_gu(opts_) && n_experts >= 1u &&
+           n_experts <= 1024u;
 }
 
 Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted,
@@ -2985,17 +3035,19 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     p.bucket = 0;
 
     const bool use_p6j_down = opts_.p6j_dq_moe_prefill;
-    const bool use_p6k_gu =
-        opts_.p6k_dq_moe_zcg16 && use_p6j_down && !(opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg);
+    const bool use_p6k_gu = dq_moe_nax_p6k_gu(opts_);
     const uint32_t scan_idx = use_p6k_gu ? 12u : (use_p6j_down ? 9u : 0u);
+    // P6o: one-thread-per-expert scan + TG prefix sums and the 8-ids/thread bucket (same ABIs; p.bucket == 0 => no
+    // GRID_GROUPED / GU_DENSE32 flags => scan_p6k's ind grids; sorted / inv / tiles 0-bit).
+    const bool use_p6o_scan = use_p6k_gu && dq_moe_nax_uses_p6o_scan(a.n_experts);
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
-        encode(s, dq_nax_pipes_[scan_idx], 1, 1, 1, 1024, bufs, p);
+        encode(s, use_p6o_scan ? dq_nax_p6o_scan_ : dq_nax_pipes_[scan_idx], 1, 1, 1, 1024, bufs, p);
     }
     barrier(s);
     {
         const std::array<BufferView, 5> bufs = {a.ids, offsets, counts, sorted, invv};
-        encode(s, dq_nax_pipes_[1], a.n_experts, 1, 1, 256, bufs, p);
+        encode(s, use_p6o_scan ? dq_nax_p6o_bucket_ : dq_nax_pipes_[1], a.n_experts, 1, 1, 256, bufs, p);
     }
     barrier(s);
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
