@@ -91,6 +91,7 @@
 #include <mutex>
 #include <atomic>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -5743,6 +5744,557 @@ void test_e2e_p6o_wiring(const fs::path& fx) {
     std::printf("  [P6o e2e] done\n");
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6o MTP draft head kernels at the 35B head geometry (D = 2048): the fused Q1 stage 1 + in-threadgroup exact Q4
+// rerank (qw4_head_q1_rr_p6o_c4_b{128,256}_k{2,4}_s{64,128,0}) vs the P6N wrapper (Qwen4Kernels::head_q1_rerank_argmax)
+// and the full-vocabulary Q4 argmax. (a) b128 / top-2 / per-64 scales is 0-bit the P6N pick (id + value) on every
+// vector; (b) agreement with the full Q4 argmax on planted heads >= 99% for every top-4 config (random-logit vectors
+// reported); (c) DYNAMO_QWEN4_P6O_BENCH=1: in-process paired ABBA (A B B A per cycle, cycle 0 dropped) of one 6-pick
+// MTP draft frame per arm at V = 248320 (prep + pick; the σ_lm rotation is common to every arm).
+// ---------------------------------------------------------------------------------------------------------
+struct P6oQ1Gpu {
+    std::unique_ptr<MetalDevice> dev;
+    std::unique_ptr<MetalCommandStream> s;
+    Qwen4Kernels k;
+    MetalPipeline prep, s2, s128, srow;
+    std::map<std::string, MetalPipeline> rr;  // fused combos, resolved on first use
+    uint32_t d = 0;
+    bool ok = false;
+    const MetalPipeline* fused(uint32_t block, uint32_t topk, uint32_t sg) {
+        const std::string n = "qw4_head_q1_rr_p6o_c" + std::to_string(d / 512u) + "_b" + std::to_string(block) + "_k" +
+                              std::to_string(topk) + "_s" + std::to_string(sg);
+        auto it = rr.find(n);
+        if (it == rr.end()) {
+            MetalPipeline p;
+            if (!dev->get_pipeline(n, &p).ok()) return nullptr;
+            it = rr.emplace(n, p).first;
+        }
+        return &it->second;
+    }
+};
+
+struct P6oQ1Variant {
+    uint32_t block = 128u, topk = 2u, sg = 64u;
+    bool     p6n = false;  // the P6N wrapper (head_q1_rerank_argmax, Top2B128)
+    std::string name() const {
+        if (p6n) return "p6n_wrapper";
+        return "fused_b" + std::to_string(block) + "k" + std::to_string(topk) +
+               (sg == 0u ? std::string("srow") : "s" + std::to_string(sg));
+    }
+};
+
+bool p6o_q1_gpu_init(P6oQ1Gpu* g, uint32_t d) {
+    if (!MetalDevice::create(&g->dev).ok()) return false;
+    if (!load_qwen4_metallib(*g->dev, EngineConfig{}).ok()) return false;
+    if (!g->k.init(*g->dev).ok()) return false;
+    if (!MetalCommandStream::create(*g->dev, kMaxArgTableSlots, &g->s).ok()) return false;
+    const std::string c = "_c" + std::to_string(d / 512u);
+    bool ok = g->dev->get_pipeline("qw4_head_q1_prep_x", &g->prep).ok() &&
+              g->dev->get_pipeline("qw4_head_q4_argmax_stage2", &g->s2).ok() &&
+              g->dev->get_pipeline("qw4_head_q1_scale128_p6o", &g->s128).ok() &&
+              g->dev->get_pipeline("qw4_head_q1_scale_row_p6o", &g->srow).ok();
+    g->d = d;
+    g->ok = ok;
+    return ok;
+}
+
+struct P6oQ1Tables {
+    MetalBuffer q4, q4s, q1, q1s, q1s128, q1srow, xq, cand, cand_val, bval, bid, out;
+    uint32_t V = 0, D = 0;
+};
+
+bool p6o_q1_alloc(P6oQ1Gpu& g, uint32_t V, uint32_t D, P6oQ1Tables* t) {
+    t->V = V;
+    t->D = D;
+    auto a = [&](uint64_t bytes, MetalBuffer* b) { return g.dev->alloc_shared(std::max<uint64_t>(bytes, 256), 16384, b).ok(); };
+    return a(head_q4_bytes(V, D), &t->q4) && a(head_q4_scale_bytes(V, D), &t->q4s) && a(head_q1_bytes(V, D), &t->q1) &&
+           a(head_q4_scale_bytes(V, D), &t->q1s) && a(uint64_t(V) * (D / 128u) * 2u, &t->q1s128) &&
+           a(uint64_t(V) * 2u, &t->q1srow) && a(head_q1_xq_bytes(D), &t->xq) &&
+           a(uint64_t(4u * ((V + 127u) / 128u)) * 4u, &t->cand) && a(uint64_t(4u * ((V + 127u) / 128u)) * 4u, &t->cand_val) &&
+           a(uint64_t(head_q4_blocks(V)) * 4u, &t->bval) && a(uint64_t(head_q4_blocks(V)) * 4u, &t->bid) &&
+           a(4096u, &t->out);
+}
+
+// Per-128 / per-row Q1 scales from the per-64 table (same kernels as the engine's init_p6o_q1).
+void p6o_q1_derive(P6oQ1Gpu& g, const P6oQ1Tables& t) {
+    const uint32_t n = t.V * (t.D / 128u);
+    const std::array<BufferView, 2> b1 = {t.q1s.view(), t.q1s128.view()};
+    g.s->dispatch_threadgroups(g.s128, (n + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, b1.data(), 2u, &n, sizeof n, 0u);
+    const uint32_t vg[2] = {t.V, t.D / 64u};
+    const std::array<BufferView, 2> b2 = {t.q1s.view(), t.q1srow.view()};
+    g.s->dispatch_threadgroups(g.srow, (t.V + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, b2.data(), 2u, vg, sizeof vg, 0u);
+}
+
+// One pick of x (BF16 [D]) -> out[slot] (id) / out[slot + 512] (value bits).
+Status p6o_q1_encode(P6oQ1Gpu& g, const P6oQ1Tables& t, const P6oQ1Variant& v, const BufferView& x, uint32_t slot) {
+    const uint32_t V = t.V, D = t.D, G = D / 64u;
+    const BufferView oid = t.out.view(uint64_t(slot) * 4u, 4u), oval = t.out.view(uint64_t(512u + slot) * 4u, 4u);
+    if (v.p6n) {
+        HeadQ1RerankArgs qa{};
+        qa.x = x; qa.q1 = t.q1.view(); qa.q1_scales = t.q1s.view(); qa.q4 = t.q4.view(); qa.q4_scales = t.q4s.view();
+        qa.xq = t.xq.view(); qa.cand_id = t.cand.view(); qa.cand_val = t.cand_val.view(); qa.blk_val = t.bval.view();
+        qa.blk_id = t.bid.view(); qa.out_id = oid; qa.out_val = oval; qa.vocab = V; qa.d = D; qa.mode = HeadQ1Mode::Top2B128;
+        return g.k.head_q1_rerank_argmax(*g.s, qa);
+    }
+    struct { uint32_t vocab, d, groups, n_blocks; } p1{V, D, G, 0u};
+    const std::array<BufferView, 2> b0 = {x, t.xq.view()};
+    g.s->dispatch_threadgroups(g.prep, G, 1u, 1u, 32u, 1u, 1u, b0.data(), 2u, &p1, sizeof p1, 0u);
+    g.s->stage_barrier();
+    const uint32_t nb = (V + v.block - 1u) / v.block;
+    p1.n_blocks = nb;
+    const BufferView s1 = v.sg == 128u ? t.q1s128.view() : (v.sg == 0u ? t.q1srow.view() : t.q1s.view());
+    const std::array<BufferView, 8> b1 = {t.xq.view(), t.q1.view(), s1, x, t.q4.view(), t.q4s.view(), t.bval.view(),
+                                          t.bid.view()};
+    const MetalPipeline* pipe = g.fused(v.block, v.topk, v.sg);
+    if (pipe == nullptr) return Status::Err(ErrorCode::InvalidArgument, "P6o Q1 combo not instantiated: " + v.name());
+    g.s->dispatch_threadgroups(*pipe, nb, 1u, 1u, 256u, 1u, 1u, b1.data(), 8u, &p1, sizeof p1, 0u);
+    g.s->stage_barrier();
+    const Qw4HeadQ4Params p2{V, D, G, nb};
+    const std::array<BufferView, 4> b2 = {t.bval.view(), t.bid.view(), oid, oval};
+    g.s->dispatch_threadgroups(g.s2, 1u, 1u, 1u, 1024u, 1u, 1u, b2.data(), 4u, &p2, sizeof p2, 0u);
+    return Status::Ok();
+}
+
+Status p6o_q1_commit(P6oQ1Gpu& g) {
+    uint64_t v = 0;
+    const Status st = g.s->commit(&v);
+    if (!st.ok()) return st;
+    return g.s->wait_event(v);
+}
+
+uint16_t p6o_f2bf(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+void test_p6o_q1_kernels() {
+    std::printf("[TEST] P6o Q1 -> Q4 MTP draft head kernels (D = 2048): fused rerank 0-bit vs P6N, agreement vs full Q4\n");
+    P6oQ1Gpu g;
+    if (!p6o_q1_gpu_init(&g, 2048u)) {
+        std::printf("  [P6o Q1] pipelines unavailable\n");
+        CHECK(false);
+        return;
+    }
+    const std::vector<P6oQ1Variant> vars = {
+        {128u, 2u, 64u, true},  {128u, 2u, 64u, false}, {128u, 4u, 64u, false},  {128u, 4u, 0u, false},
+        {256u, 4u, 64u, false}, {256u, 4u, 0u, false},  {256u, 8u, 0u, false},   {256u, 8u, 64u, false},
+        {512u, 4u, 0u, false},  {512u, 8u, 0u, false},  {512u, 8u, 64u, false},  {512u, 8u, 128u, false},
+    };
+    // (a) + (b): planted synthetic head, V = 65536 (+ a ragged tail: V % 256 != 0), D = 2048.
+    {
+        const uint32_t V = 65536u + 77u, D = 2048u;
+        P6oQ1Tables t;
+        MetalBuffer w, xs;
+        const uint32_t NP = 256u, NX = NP + 64u;  // planted + random-logit vectors
+        CHECK(p6o_q1_alloc(g, V, D, &t) && g.dev->alloc_shared(uint64_t(V) * D * 2u, 16384, &w).ok() &&
+              g.dev->alloc_shared(uint64_t(NX) * D * 2u, 16384, &xs).ok());
+        if (!w.valid() || !xs.valid() || !t.out.valid()) return;
+        std::mt19937_64 rng(0x50364F51ull);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> wf(uint64_t(V) * D);
+        auto* wb = static_cast<uint16_t*>(w.host_ptr);
+        for (uint32_t n = 0; n < V; ++n) {
+            const float rs = 0.02f * (0.6f + 0.8f * float(n % 13u) / 12.0f);  // row-norm spread
+            for (uint32_t c = 0; c < D; ++c) {
+                const float colw = (c % 128u) < 8u ? 2.5f : 1.0f;            // outlier input channels
+                const float v = nd(rng) * rs * colw;
+                wb[uint64_t(n) * D + c] = p6o_f2bf(v);
+                wf[uint64_t(n) * D + c] = v;
+            }
+        }
+        auto* xb = static_cast<uint16_t*>(xs.host_ptr);
+        for (uint32_t i = 0; i < NX; ++i) {
+            std::vector<float> x(D);
+            for (uint32_t c = 0; c < D; ++c) x[c] = nd(rng);
+            if (i < NP) {
+                // Planted: x = noise + a * (w_t + 0.8 w_u): a clear winner t with a strong runner-up u (LM-like margins).
+                const uint32_t tt = uint32_t(rng() % V), uu = uint32_t(rng() % V);
+                const float a = 5.0f + 0.5f * float(i % 8u);  // winner ~5..8.5 sigma of the background logits
+                float nrm = 0.0f;
+                for (uint32_t c = 0; c < D; ++c) nrm += wf[uint64_t(tt) * D + c] * wf[uint64_t(tt) * D + c];
+                const float sc = a / std::sqrt(std::max(nrm, 1e-12f));
+                for (uint32_t c = 0; c < D; ++c) {
+                    x[c] += sc * (wf[uint64_t(tt) * D + c] + 0.8f * wf[uint64_t(uu) * D + c]);
+                }
+            }
+            for (uint32_t c = 0; c < D; ++c) xb[uint64_t(i) * D + c] = p6o_f2bf(x[c]);
+        }
+        CHECK_OK(g.s->begin_frame());
+        HeadQ4QuantArgs q4a{w.view(), t.q4.view(), t.q4s.view(), V, D};
+        CHECK_OK(g.k.head_quantize_q4_g64(*g.s, q4a));
+        HeadQ1QuantArgs q1a{w.view(), t.q1.view(), t.q1s.view(), V, D};
+        CHECK_OK(g.k.head_quantize_q1_g64(*g.s, q1a));
+        g.s->stage_barrier();
+        p6o_q1_derive(g, t);
+        CHECK_OK(p6o_q1_commit(g));
+        std::vector<uint32_t> agree(vars.size(), 0u), agree_rand(vars.size(), 0u);
+        uint32_t p6n_bits = 0;
+        MetalBuffer bv, bi;
+        CHECK(g.dev->alloc_shared(uint64_t(head_q4_blocks(V)) * 4u, 16384, &bv).ok() &&
+              g.dev->alloc_shared(uint64_t(head_q4_blocks(V)) * 4u, 16384, &bi).ok());
+        for (uint32_t i = 0; i < NX; ++i) {
+            const BufferView x = xs.view(uint64_t(i) * D * 2u, uint64_t(D) * 2u);
+            CHECK_OK(g.s->begin_frame());
+            HeadQ4ArgmaxArgs ra{};
+            ra.x = x; ra.q4 = t.q4.view(); ra.scales = t.q4s.view(); ra.blk_val = bv.view(); ra.blk_id = bi.view();
+            ra.out_id = t.out.view(400u * 4u, 4u); ra.out_val = t.out.view(912u * 4u, 4u); ra.vocab = V; ra.d = D;
+            CHECK_OK(g.k.head_q4_argmax(*g.s, ra));
+            g.s->stage_barrier();
+            for (uint32_t v = 0; v < vars.size(); ++v) {
+                CHECK_OK(p6o_q1_encode(g, t, vars[v], x, v));
+                g.s->stage_barrier();
+            }
+            CHECK_OK(p6o_q1_commit(g));
+            const auto* o = static_cast<const int32_t*>(t.out.host_ptr);
+            const auto* ou = static_cast<const uint32_t*>(t.out.host_ptr);
+            const int32_t ref = o[400];
+            for (uint32_t v = 0; v < vars.size(); ++v) {
+                (i < NP ? agree : agree_rand)[v] += o[v] == ref ? 1u : 0u;
+            }
+            // (a) fused b128 k2 s64 == P6N wrapper, id + value bits.
+            p6n_bits += (o[1] != o[0] || ou[512u + 1u] != ou[512u + 0u]) ? 1u : 0u;
+        }
+        std::printf("  [P6o Q1 synthetic V=%u] fused_b128k2s64 vs P6N wrapper: %u / %u vectors differ (id or value bits)\n",
+                    V, p6n_bits, NX);
+        CHECK(p6n_bits == 0u);
+        for (uint32_t v = 0; v < vars.size(); ++v) {
+            const double pa = 100.0 * agree[v] / double(NP), pr = 100.0 * agree_rand[v] / double(NX - NP);
+            std::printf("  [P6o Q1 synthetic] %-18s agreement with full Q4: planted %u/%u = %.2f%% | random logits %u/%u = %.2f%%\n",
+                        vars[v].name().c_str(), agree[v], NP, pa, agree_rand[v], NX - NP, pr);
+            // The shipped default (128-row blocks, top-4, per-row scale) and its per-64 twin: >= 99% on the planted set
+            // (35B real draft steps: 99.69% / 99.76%, P6N 98.96%); every other combo is reported only.
+            if (!vars[v].p6n && vars[v].block == 128u && vars[v].topk == 4u) CHECK(pa >= 99.0);
+        }
+    }
+    // (c) Paired in-process ABBA microbenchmark at V = 248320 (random tables: timing only).
+    const char* be = std::getenv("DYNAMO_QWEN4_P6O_BENCH");
+    if (be == nullptr || be[0] != '1') return;
+    {
+        const uint32_t V = 248320u, D = 2048u, picks = 6u, cycles = 9u;
+        P6oQ1Tables t;
+        MetalBuffer xs;
+        CHECK(p6o_q1_alloc(g, V, D, &t) && g.dev->alloc_shared(uint64_t(picks) * D * 2u, 16384, &xs).ok());
+        if (!xs.valid() || !t.out.valid()) return;
+        std::mt19937_64 rng(0xB3A0ull);
+        auto fill = [&](const MetalBuffer& b) {
+            auto* p = static_cast<uint64_t*>(b.host_ptr);
+            for (uint64_t i = 0; i < b.size / 8u; ++i) p[i] = rng();
+        };
+        fill(t.q4);
+        fill(t.q1);
+        for (const MetalBuffer* b : {&t.q4s, &t.q1s}) {
+            auto* h = static_cast<uint16_t*>(b->host_ptr);
+            for (uint64_t i = 0; i < b->size / 2u; ++i) h[i] = uint16_t(0x2000u + (rng() % 0x0800u));  // ~[0.008, 0.016)
+        }
+        auto* xb = static_cast<uint16_t*>(xs.host_ptr);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (uint64_t i = 0; i < uint64_t(picks) * D; ++i) xb[i] = p6o_f2bf(nd(rng));
+        CHECK_OK(g.s->begin_frame());
+        p6o_q1_derive(g, t);
+        CHECK_OK(p6o_q1_commit(g));
+        auto frame = [&](const P6oQ1Variant& v) -> double {
+            if (!g.s->begin_frame().ok()) return 0.0;
+            for (uint32_t j = 0; j < picks; ++j) {
+                (void)p6o_q1_encode(g, t, v, xs.view(uint64_t(j) * D * 2u, uint64_t(D) * 2u), j);
+                g.s->stage_barrier();
+            }
+            if (!p6o_q1_commit(g).ok()) return 0.0;
+            return g.s->last_gpu_duration_us() / double(picks);
+        };
+        const P6oQ1Variant base = vars[0];
+        std::printf("  [P6o Q1 bench V=%u D=%u] paired ABBA, %u cycles (cycle 0 dropped), %u picks / frame, us / pick:\n", V,
+                    D, cycles, picks);
+        for (uint32_t vi = 1; vi < vars.size(); ++vi) {
+            double sa = 0.0, sb = 0.0;
+            uint32_t n = 0;
+            for (uint32_t c = 0; c < cycles; ++c) {
+                const double a1 = frame(base), b1 = frame(vars[vi]), b2 = frame(vars[vi]), a2 = frame(base);
+                if (c == 0) continue;
+                sa += a1 + a2;
+                sb += b1 + b2;
+                n += 2u;
+            }
+            std::printf("    A p6n_wrapper %7.1f | B %-18s %7.1f | B/A speedup %.3fx\n", sa / n, vars[vi].name().c_str(),
+                        sb / n, sa / sb);
+        }
+    }
+}
+
+// P6o MTP draft head wiring on tiny-d512.dynamo (D = 512: Q1 / Q4 heads from the BF16 lm_head):
+//   * default engine: P6O pick engaged with its documented default (128-row blocks, top-4, per-row scale), T = 0
+//     greedy (debug + serving) == spec off;
+//   * DYNAMO_NO_P6O_MTP_QUANT=1: the P6N chain (q1_drafts > 0, mtp_q1_p6o == 0), overrides every DYNAMO_P6O_Q1_* knob;
+//   * BLOCK_ROWS=128 TOPK=2 SCALE=64 (fused == the P6N candidate set): every MTP draft id == the rollback engine's;
+//   * DYNAMO_P6O_Q1_TOP_BLOCKS mapping / clamping, explicit overrides, unfused chain, shadow audit counters.
+void test_p6o_mtp_q1_wiring(const fs::path& fx) {
+    std::printf("[TEST] P6o MTP Q1 -> Q4 draft head wiring (tiny-d512): defaults, rollback, overrides, T=0 parity\n");
+    const fs::path d512 = fx / "tiny-d512.dynamo";
+    CHECK(fs::exists(d512));
+    if (!fs::exists(d512)) return;
+    auto cfg = [&](SpecMode sm) {
+        EngineConfig c = make_cfg(d512, 64, false);
+        c.max_model_len = 256;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 4;
+        return c;
+    };
+    auto e_off = open_p6o(cfg(SpecMode::Off), {});
+    auto e_def = open_p6o(cfg(SpecMode::Mtp), {});
+    auto e_rb = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_NO_P6O_MTP_QUANT", "1"}});
+    auto e_rb_knobs = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_NO_P6O_MTP_QUANT", "1"}, {"DYNAMO_P6O_Q1_BLOCK_ROWS", "256"},
+                                                    {"DYNAMO_P6O_Q1_TOP_BLOCKS", "8"}});
+    auto e_p6n = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_BLOCK_ROWS", "128"}, {"DYNAMO_P6O_Q1_TOPK", "2"},
+                                               {"DYNAMO_P6O_Q1_SCALE", "64"}});
+    auto e_unf = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_FUSED", "0"}, {"DYNAMO_P6O_Q1_BLOCK_ROWS", "256"}});
+    auto e_b512 = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_BLOCK_ROWS", "999"}, {"DYNAMO_P6O_Q1_TOPK", "8"},
+                                                {"DYNAMO_P6O_Q1_SCALE", "128"}});
+    auto e_tb8 = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_TOP_BLOCKS", "0"}});    // clamped to 8
+    auto e_tb96 = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_TOP_BLOCKS", "96"}});  // clamped to 64
+    auto e_tbo = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_TOP_BLOCKS", "8"}, {"DYNAMO_P6O_Q1_BLOCK_ROWS", "128"}});
+    auto e_sh = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_Q1_SHADOW", "1"}});
+    if (!(e_off && e_def && e_rb && e_rb_knobs && e_p6n && e_unf && e_b512 && e_tb8 && e_tb96 && e_tbo && e_sh)) return;
+    const uint32_t V = e_def->config().vocab;
+    auto tb_block = [&](uint32_t n) {  // documented TOP_BLOCKS mapping
+        for (const uint32_t b : {128u, 256u}) {
+            if (uint64_t(4u) * ((V + b - 1u) / b) <= uint64_t(n) * 128u) return b;
+        }
+        return 512u;
+    };
+    const std::vector<int32_t> p = make_ids(48, 9921, e_off->config().eos_id, {});
+    DebugForwardOptions o;
+    o.greedy_tokens = 24;
+    o.spec = true;
+    DebugForwardResult r_off;
+    CHECK_OK(e_off->debug_forward(p, o, &r_off));
+    CHECK(r_off.gen_tokens.size() == 25u);
+    struct Arm {
+        const char* tag;
+        Qwen4Engine* e;
+        uint32_t block, topk, sg;
+        bool fused, p6o;
+        DebugForwardResult r;
+    };
+    std::vector<Arm> arms = {
+        {"default", e_def.get(), 128u, 4u, 0u, true, true, {}},
+        {"NO_P6O_MTP_QUANT", e_rb.get(), 0u, 0u, 0u, false, false, {}},
+        {"NO_P6O_MTP_QUANT+knobs", e_rb_knobs.get(), 0u, 0u, 0u, false, false, {}},
+        {"b128k2s64", e_p6n.get(), 128u, 2u, 64u, true, true, {}},
+        {"unfused b256", e_unf.get(), 256u, 2u, 64u, false, true, {}},
+        {"b512k8s128 (999 clamped)", e_b512.get(), 512u, 8u, 128u, true, true, {}},
+        {"TOP_BLOCKS=0->8", e_tb8.get(), tb_block(8u), 4u, 0u, true, true, {}},
+        {"TOP_BLOCKS=96->64", e_tb96.get(), tb_block(64u), 4u, 0u, true, true, {}},
+        {"TOP_BLOCKS=8+BLOCK_ROWS=128", e_tbo.get(), 128u, 4u, 0u, true, true, {}},
+        {"shadow", e_sh.get(), 128u, 4u, 0u, true, true, {}},
+    };
+    for (Arm& a : arms) {
+        CHECK_OK(a.e->debug_forward(p, o, &a.r));
+        const P6oC c = a.e->debug_p6o_counters();
+        const auto n = a.e->debug_p6n_counters();
+        std::printf("  [P6o MTP Q1 %s] mtp_q1_p6o=%llu q1_drafts=%llu cfg b%u k%u s%u fused=%d | tokens %s off, logits %zu-bit\n",
+                    a.tag, (unsigned long long)c.mtp_q1_p6o, (unsigned long long)n.q1_drafts, c.q1_block_rows, c.q1_topk,
+                    c.q1_scale_group, int(c.q1_fused), a.r.gen_tokens == r_off.gen_tokens ? "==" : "!=",
+                    bit_diff(a.r.gen_logits, r_off.gen_logits));
+        CHECK(a.r.gen_tokens == r_off.gen_tokens && bit_diff(a.r.gen_logits, r_off.gen_logits) == 0);
+        CHECK(a.r.spec_steps > 0 && n.q1_draft_ok && n.q1_drafts > 0);
+        if (a.p6o) {
+            CHECK(c.mtp_q1_p6o > 0 && c.mtp_q1_p6o == n.q1_drafts);
+            CHECK(c.q1_block_rows == a.block && c.q1_topk == a.topk && c.q1_scale_group == a.sg && c.q1_fused == a.fused);
+        } else {
+            CHECK(c.mtp_q1_p6o == 0 && c.q1_block_rows == 0 && c.q1_topk == 0);
+        }
+    }
+    // Fused b128 / top-2 / per-64 == the P6N candidate set, order and per-row Q4 values: identical draft ids.
+    const Arm& rb = arms[1];
+    const Arm& eq = arms[3];
+    std::printf("  [P6o MTP Q1] b128k2s64 drafts vs NO_P6O_MTP_QUANT: %zu / %zu ids, %s\n", eq.r.spec_drafts.size(),
+                rb.r.spec_drafts.size(), eq.r.spec_drafts == rb.r.spec_drafts ? "identical" : "DIFF");
+    CHECK(!rb.r.spec_drafts.empty() && eq.r.spec_drafts == rb.r.spec_drafts);
+    // Shadow audit: every P6O pick audited; the live default agrees with the full Q4 head on most picks.
+    const P6oC cs = e_sh->debug_p6o_counters();
+    std::printf("  [P6o MTP Q1 shadow] %llu / %llu live picks == full Q4 argmax\n", (unsigned long long)cs.q1_shadow_agree,
+                (unsigned long long)cs.q1_shadow_picks);
+    CHECK(cs.q1_shadow_picks == cs.mtp_q1_p6o && cs.q1_shadow_picks > 0 && cs.q1_shadow_agree <= cs.q1_shadow_picks);
+    CHECK(e_def->debug_p6o_counters().q1_shadow_picks == 0);
+    // Serving path (fused commit frames draft through mtp_pick as well): T = 0 tokens == off for default + rollback.
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 24;
+    sp0.ignore_eos = true;
+    CHECK_OK(e_off->start());
+    const auto served_off = run_submit(*e_off, p, sp0, 1);
+    e_off->stop();
+    for (Qwen4Engine* e : {e_def.get(), e_rb.get(), e_b512.get()}) {
+        CHECK_OK(e->start());
+        RequestMetrics m;
+        const auto served = run_submit(*e, p, sp0, 2, &m);
+        CHECK(served == served_off && m.spec_steps > 0);
+        e->stop();
+    }
+    std::printf("  [P6o MTP Q1 wiring] done\n");
+}
+
+// P6o startup MTP-layer weight compression (DynamoQ): DYNAMO_P6O_MTP_FC=2 (fc_embedding / fc_hidden BF16 -> WHT-INT8)
+// and DYNAMO_P6O_MTP_ATTN=1 (q_proj / o_proj WHT-INT8 -> WHT-INT4), default OFF (35B paired ABBA: no end-to-end win).
+//   * applied mask / bytes / engagement counters; DYNAMO_NO_P6O_MTP_QUANT=1 overrides both (mask 0, build fp == default);
+//   * draft quality: MTP logits of every prompt row (STRICT passes: NAX off, so fc + q / o run the converted GEMVs) vs
+//     the unconverted engine: per-row cosine >= 0.99 and top-1 agreement >= 96%;
+//   * T = 0 spec greedy == spec off (0-bit tokens + logits), serving included; fused-commit fast drafts == M3 drafts
+//     (DYNAMO_NO_M4_FAST_MTP=1) under the conversion (rows-exact converted GEMVs);
+//   * build fingerprint salted ("P6OQ" + mask) only when applied; FP8 bundles are never converted.
+void test_p6o_mtp_quant(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6o MTP-layer startup weight compression (tiny-dq): quality, T=0 parity, rollback, fingerprint\n");
+    const fs::path dq4 = fx / "tiny-dq.dynamo";
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    if (!fs::exists(dq4)) return;
+    auto cfg = [&](SpecMode sm) {
+        EngineConfig c = make_cfg(dq4, 64, false);
+        c.max_model_len = 512;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 4;
+        return c;
+    };
+    const EnvList kFc = {{"DYNAMO_P6O_MTP_FC", "2"}}, kAttn = {{"DYNAMO_P6O_MTP_ATTN", "1"}};
+    const EnvList kBoth = {{"DYNAMO_P6O_MTP_FC", "2"}, {"DYNAMO_P6O_MTP_ATTN", "1"}};
+    const EnvList kRb = {{"DYNAMO_P6O_MTP_FC", "2"}, {"DYNAMO_P6O_MTP_ATTN", "1"}, {"DYNAMO_NO_P6O_MTP_QUANT", "1"}};
+    auto e_off = open_p6o(cfg(SpecMode::Off), {});
+    auto e_base = open_p6o(cfg(SpecMode::Mtp), {});
+    auto e_fc = open_p6o(cfg(SpecMode::Mtp), kFc);
+    auto e_attn = open_p6o(cfg(SpecMode::Mtp), kAttn);
+    auto e_both = open_p6o(cfg(SpecMode::Mtp), kBoth);
+    auto e_rb = open_p6o(cfg(SpecMode::Mtp), kRb);
+    auto e_auto = open_p6o(cfg(SpecMode::Mtp), {{"DYNAMO_P6O_MTP_FC", "1"}});  // auto: D = 128 < 1024 -> not applied
+    if (!(e_off && e_base && e_fc && e_attn && e_both && e_rb && e_auto)) return;
+    const P6oC cb = e_base->debug_p6o_counters(), cf = e_fc->debug_p6o_counters(), ca = e_attn->debug_p6o_counters();
+    const P6oC cbo = e_both->debug_p6o_counters(), cr = e_rb->debug_p6o_counters();
+    const uint32_t attn_bit = ca.mtp_quant_mask & 2u;  // eligibility: the fixture's MTP q / o are WHT-INT8
+    std::printf("  [P6o MTP quant] mask base=%u fc=%u attn=%u both=%u rollback=%u auto(D=128)=%u | bytes fc=%llu attn=%llu\n",
+                cb.mtp_quant_mask, cf.mtp_quant_mask, ca.mtp_quant_mask, cbo.mtp_quant_mask, cr.mtp_quant_mask,
+                e_auto->debug_p6o_counters().mtp_quant_mask, (unsigned long long)cf.mtp_quant_bytes,
+                (unsigned long long)ca.mtp_quant_bytes);
+    CHECK(cb.mtp_quant_mask == 0u && cf.mtp_quant_mask == 1u && cr.mtp_quant_mask == 0u);
+    CHECK(cbo.mtp_quant_mask == (1u | attn_bit) && e_auto->debug_p6o_counters().mtp_quant_mask == 0u);
+    CHECK(attn_bit != 0u);  // tiny-dq packs the MTP q / o as WHT-INT8
+    CHECK(cf.mtp_quant_bytes > 0 && cb.mtp_quant_bytes == 0 && cr.mtp_quant_bytes == 0);
+    // Build fingerprint: salted only when applied.
+    CHECK(e_rb->debug_build_fp() == e_base->debug_build_fp() && e_auto->debug_build_fp() == e_base->debug_build_fp());
+    CHECK(e_fc->debug_build_fp() != e_base->debug_build_fp() && e_both->debug_build_fp() != e_fc->debug_build_fp());
+
+    // Draft quality: MTP logits of every prompt row on STRICT passes (converted fc + q / o GEMVs).
+    const std::vector<int32_t> p = make_ids(150, 7411u, e_off->config().eos_id, {});
+    const uint32_t V = e_base->config().vocab;
+    DebugForwardOptions oc;
+    oc.collect_mtp = true;
+    DebugForwardResult m_base;
+    e_base->debug_set_nax_enabled(false);
+    CHECK_OK(e_base->debug_forward(p, oc, &m_base));
+    struct Q {
+        const char* tag;
+        Qwen4Engine* e;
+    };
+    for (const Q& q : {Q{"fc", e_fc.get()}, Q{"attn", e_attn.get()}, Q{"fc+attn", e_both.get()}, Q{"rollback", e_rb.get()}}) {
+        q.e->debug_set_nax_enabled(false);
+        DebugForwardResult m;
+        CHECK_OK(q.e->debug_forward(p, oc, &m));
+        const size_t rows = m_base.mtp_logits.size() / V;
+        CHECK(rows > 0 && m.mtp_logits.size() == m_base.mtp_logits.size());
+        if (rows == 0 || m.mtp_logits.size() != m_base.mtp_logits.size()) continue;
+        double min_cos = 1.0, sum_cos = 0.0;
+        uint32_t top1 = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            const float* a = m_base.mtp_logits.data() + r * V;
+            const float* b = m.mtp_logits.data() + r * V;
+            double ab = 0, aa = 0, bb = 0;
+            uint32_t ia = 0, ib = 0;
+            for (uint32_t v = 0; v < V; ++v) {
+                ab += double(a[v]) * b[v];
+                aa += double(a[v]) * a[v];
+                bb += double(b[v]) * b[v];
+                if (a[v] > a[ia]) ia = v;
+                if (b[v] > b[ib]) ib = v;
+            }
+            const double cs = ab / std::sqrt(std::max(aa * bb, 1e-300));
+            min_cos = std::min(min_cos, cs);
+            sum_cos += cs;
+            top1 += ia == ib ? 1u : 0u;
+        }
+        const double t1 = 100.0 * top1 / double(rows);
+        std::printf("  [P6o MTP quant %s] MTP logits vs unconverted over %zu prompt rows: mean cos %.6f, min cos %.6f, "
+                    "top-1 %u/%zu = %.2f%%, fc_q8 passes %llu, layer passes %llu\n", q.tag, rows, sum_cos / double(rows),
+                    min_cos, top1, rows, t1, (unsigned long long)q.e->debug_p6o_counters().mtp_fc_q8,
+                    (unsigned long long)q.e->debug_p6o_counters().mtp_layer_q);
+        if (std::strcmp(q.tag, "rollback") == 0) {
+            CHECK(bit_diff(m.mtp_logits, m_base.mtp_logits) == 0);
+            CHECK(q.e->debug_p6o_counters().mtp_fc_q8 == 0 && q.e->debug_p6o_counters().mtp_layer_q == 0);
+        } else {
+            CHECK(min_cos >= 0.99 && t1 >= 96.0);
+        }
+        q.e->debug_set_nax_enabled(true);
+    }
+    e_base->debug_set_nax_enabled(true);
+    CHECK(e_fc->debug_p6o_counters().mtp_fc_q8 > 0 && e_attn->debug_p6o_counters().mtp_layer_q > 0);
+    CHECK(e_fc->debug_p6o_counters().mtp_layer_q == 0 && e_attn->debug_p6o_counters().mtp_fc_q8 == 0);
+
+    // T = 0 parity (debug spec greedy + serving), NAX prompt passes on.
+    DebugForwardOptions o;
+    o.all_logits = true;
+    o.greedy_tokens = 24;
+    o.spec = true;
+    DebugForwardResult r_off;
+    CHECK_OK(e_off->debug_forward(p, o, &r_off));
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 24;
+    sp0.ignore_eos = true;
+    CHECK_OK(e_off->start());
+    const auto served_off = run_submit(*e_off, p, sp0, 1);
+    e_off->stop();
+    for (const Q& q : {Q{"base", e_base.get()}, Q{"fc", e_fc.get()}, Q{"attn", e_attn.get()}, Q{"fc+attn", e_both.get()},
+                       Q{"rollback", e_rb.get()}}) {
+        DebugForwardResult r;
+        CHECK_OK(q.e->debug_forward(p, o, &r));
+        CHECK_OK(q.e->start());
+        RequestMetrics m;
+        const auto served = run_submit(*q.e, p, sp0, 2, &m);
+        q.e->stop();
+        const bool ok = r.gen_tokens == r_off.gen_tokens && bit_diff(r.gen_logits, r_off.gen_logits) == 0 &&
+                        bit_diff(r.logits, r_off.logits) == 0 && served == served_off;
+        std::printf("  [P6o MTP quant %s] T=0 spec == off: %s (spec steps %u, accepted %u / %u)\n", q.tag,
+                    ok ? "0-bit" : "DIFF", r.spec_steps, r.spec_accepted, r.spec_proposed);
+        CHECK(ok && r.spec_steps > 0 && m.spec_steps > 0);
+    }
+    // Fused-commit cached drafts == the M3 per-step drafts under the conversion (rows-exact converted GEMVs).
+    {
+        std::unique_ptr<Qwen4Engine> e_m3;
+        EnvList env = kBoth;
+        env.push_back({"DYNAMO_NO_M4_FAST_MTP", "1"});
+        e_m3 = open_p6o(cfg(SpecMode::Mtp), env);
+        if (e_m3) {
+            DebugForwardOptions od;
+            od.greedy_tokens = 32;
+            od.spec = true;
+            DebugForwardResult a, b;
+            CHECK_OK(e_both->debug_forward(p, od, &a));
+            CHECK_OK(e_m3->debug_forward(p, od, &b));
+            std::printf("  [P6o MTP quant fc+attn] fast drafts vs DYNAMO_NO_M4_FAST_MTP drafts: %zu / %zu, %s\n",
+                        a.spec_drafts.size(), b.spec_drafts.size(), a.spec_drafts == b.spec_drafts ? "identical" : "DIFF");
+            CHECK(!a.spec_drafts.empty() && a.spec_drafts == b.spec_drafts && a.gen_tokens == b.gen_tokens);
+        }
+    }
+    // FP8 bundle: never converted (DynamoQ only), fingerprint unchanged.
+    {
+        EngineConfig c = make_cfg(fx / "tiny.dynamo", 64, false);
+        c.spec.mode = SpecMode::Mtp;
+        auto f_def = open_p6o(c, {});
+        auto f_q = open_p6o(c, kBoth);
+        if (f_def && f_q) {
+            CHECK(f_q->debug_p6o_counters().mtp_quant_mask == 0u && f_q->debug_build_fp() == f_def->debug_build_fp());
+        }
+    }
+    std::printf("  [P6o MTP quant] done\n");
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -5763,6 +6315,9 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6n_wiring_flags(fx);
     test_p6o_wiring_flags(repo, fx);
     test_e2e_p6o_wiring(fx);
+    test_p6o_q1_kernels();
+    test_p6o_mtp_q1_wiring(fx);
+    test_p6o_mtp_quant(repo, fx);
 }
 
 } // namespace
@@ -5811,6 +6366,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6O_MTP"); only != nullptr && only[0] == '1') {
+        test_p6o_q1_kernels();  // P6O MTP draft head / MTP weight compression sections only
+        test_p6o_mtp_q1_wiring(scratch);
+        test_p6o_mtp_quant(repo, scratch);
+        std::printf("%s: qwen4_forward(P6O MTP only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6O"); only != nullptr && only[0] == '1') {
         test_p6o_wiring_flags(repo, scratch);  // fast iteration on the P6O sections (all sections still run by default)
         test_e2e_p6o_wiring(scratch);
