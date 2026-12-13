@@ -147,6 +147,8 @@ struct BuildFpInputs {
     bool        p6_nd16           = false; // "P6N6": SpecMode::NaxDraft16 active
     bool        p6_no_tree16      = false; // "P6NT": DYNAMO_NO_P6D_TREE16=1
     bool        p6_no_tree_branch = false; // "P6NB": DYNAMO_NO_P6D_TREE_BRANCH=1
+    // ---- P6o (salted ONLY when != 0: every earlier fingerprint is unchanged) ----
+    uint32_t    p6o_mtp_quant     = 0;     // "P6OQ" + applied MTP weight-compression mask (1 fc Q8 | 2 attn q/o Q4)
 };
 Hash256 compute_build_fp(const BuildFpInputs& in);
 
@@ -303,10 +305,21 @@ public:
     //   batch_moe_nax      : decode_batch DynamoQ MoE layers on the grouped NAX MoE (opt-in DYNAMO_P6O_BATCH_MOE_NAX=1)
     //   dq_gemv_p6o        : STRICT DynamoQ GEMV dispatches routed to a P6O exact-R kernel   DYNAMO_NO_P6O_DQ_GEMV_TGX
     //   hc_batch_min       : decode_batch rows threshold of the NAX HcRead (DYNAMO_P6O_HC_BATCH_MIN; 12 when rolled back)
+    //   mtp_q1_p6o         : MTP draft picks through the P6O Q1 -> Q4 pick (q1_* = its config; 0 when inactive)
+    //                                                                                      DYNAMO_NO_P6O_MTP_QUANT
+    //   q1_shadow_*        : DYNAMO_P6O_Q1_SHADOW=1 audit: picks / live picks equal to the full-vocabulary Q4 argmax
+    //   mtp_quant_mask     : applied MTP weight compression (1 fc WHT-INT8 | 2 attn q / o WHT-INT4), wired bytes added;
+    //   mtp_fc_q8 / mtp_layer_q : MTP passes through the converted fc / layer views   DYNAMO_P6O_MTP_FC / _ATTN
     struct P6oCounters {
         uint64_t hc_read_nax = 0, moe_scan_p6o = 0, lm_head_argmax_p6o = 0, moe_gu_wht_p6o = 0;
         uint64_t batch_moe_nax = 0, dq_gemv_p6o = 0;
         uint32_t hc_batch_min = 0;
+        uint64_t mtp_q1_p6o = 0;
+        uint32_t q1_block_rows = 0, q1_topk = 0, q1_scale_group = 0;
+        bool     q1_fused = false;
+        uint64_t q1_shadow_picks = 0, q1_shadow_agree = 0;
+        uint32_t mtp_quant_mask = 0;
+        uint64_t mtp_quant_bytes = 0, mtp_fc_q8 = 0, mtp_layer_q = 0;
     };
     P6oCounters        debug_p6o_counters() const noexcept;
     void               debug_reset_p6o_counters() noexcept;

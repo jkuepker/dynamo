@@ -2466,3 +2466,423 @@ template [[host_name("qw4_head_q4_rerank_stage2_c1_s1")]] kernel void qw4_head_q
 template [[host_name("qw4_head_q4_rerank_stage2_c2_s1")]] kernel void qw4_head_q4_rerank_stage2<2u, 1u>(QW4_Q4RR_SIG);
 template [[host_name("qw4_head_q4_rerank_stage2_c4_s1")]] kernel void qw4_head_q4_rerank_stage2<4u, 1u>(QW4_Q4RR_SIG);
 #undef QW4_Q4RR_SIG
+
+// =========================================================================================================
+// P6O: tighter coarse-to-fine MTP draft head (APPROXIMATE draft proposals, like every head above: each drafted token is
+// verified by the exact target lm_head, so T = 0 spec off == on). Rollback: DYNAMO_NO_P6O_MTP_QUANT=1 (P6N chain).
+//   qw4_head_q1_rr_p6o<CPL, RPS, TOPK, SG>: qw4_head_q1_topk_stage1 (identical per-row Q1 integer dot; optional
+//     per-128-column scale SG = 128, or one per-row scale SG = 0) FUSED with the exact Q4-g64 rerank of the block's TOPK candidates inside the same
+//     threadgroup (per-row arithmetic of qw4_head_q4_rerank_stage2 / qw4_head_q4_argmax_stage1: lane chunks c = lane +
+//     32 i, fma chain, simd_sum), so the rerank dispatch + its device barrier disappear. One (value, id) per block feeds
+//     the UNCHANGED qw4_head_q4_argmax_stage2 (Qw4HeadQ4Params{V, D, D / 64, n_blocks}). For the same (B, TOPK, SG) the
+//     candidate set, the per-row Q4 values and the total order equal the P6N chain, so the pick is 0-bit the P6N pick.
+// Buffers: 0 xq U32 [G, 20] (qw4_head_q1_prep_x) | 1 q1 U8 [V, D / 8] | 2 q1 scales F16 [V, D / SG] ([V] for SG = 0)
+//          3 x BF16 [D]
+//          | 4 q4 U8 [V, D / 2] | 5 q4 scales F16 [V, D / 64] | 6 blk_val F32 [n_blocks] | 7 blk_id U32 [n_blocks]
+//          | 8 Qw4HeadQ1Params{vocab, d, d / 64, n_blocks}. Grid n_blocks = ceil(V / (8 RPS)) x 256.
+// =========================================================================================================
+// Constant-index top-K insertion (registers only, no dynamically indexed thread arrays): (v, n) replaces the worst
+// slot when better, then one unrolled compare-and-swap pass restores the qw4_q4_better order (slot 0 best).
+template <uint K>
+static inline void qw4_p6o_topk_insert(thread float* bv, thread uint* bi, float v, uint n) {
+    if (qw4_q4_better(v, n, bv[K - 1u], bi[K - 1u])) {
+        bv[K - 1u] = v;
+        bi[K - 1u] = n;
+#pragma unroll
+        for (uint s = K - 1u; s > 0u; --s) {
+            if (qw4_q4_better(bv[s], bi[s], bv[s - 1u], bi[s - 1u])) {
+                const float tvv = bv[s];
+                const uint  tii = bi[s];
+                bv[s] = bv[s - 1u];
+                bi[s] = bi[s - 1u];
+                bv[s - 1u] = tvv;
+                bi[s - 1u] = tii;
+            }
+        }
+    }
+}
+
+// Simdgroup-wide best (qw4_q4_better order) of one (v, n) per lane.
+static inline void qw4_p6o_simd_best(thread float& v, thread uint& n) {
+    for (ushort o = 16u; o > 0u; o >>= 1) {
+        const float ov = simd_shuffle_xor(v, o);
+        const uint  on = simd_shuffle_xor(n, o);
+        if (qw4_q4_better(ov, on, v, n)) {
+            v = ov;
+            n = on;
+        }
+    }
+}
+
+template <uint CPL, uint RPS, uint TOPK, uint SG>
+kernel void qw4_head_q1_rr_p6o(
+    device const uint*        xq      [[buffer(0)]],
+    device const uchar*       q1      [[buffer(1)]],
+    device const half*        sc1     [[buffer(2)]],
+    device const ushort*      x       [[buffer(3)]],
+    device const uchar*       q4      [[buffer(4)]],
+    device const half*        sc4     [[buffer(5)]],
+    device float*             blk_val [[buffer(6)]],
+    device uint*              blk_id  [[buffer(7)]],
+    constant Qw4HeadQ1Params& p       [[buffer(8)]],
+    uint                      tg      [[threadgroup_position_in_grid]],
+    uint                      sg      [[simdgroup_index_in_threadgroup]],
+    uint                      lane    [[thread_index_in_simdgroup]])
+{
+    constexpr uint GPR = 8u * CPL;          // 64-groups per row (D / 64)
+    constexpr uint RPP = 32u / GPR;         // rows per simdgroup pass
+    constexpr uint SPG = SG == 0u ? GPR : SG / 64u;  // 64-groups per Q1 scale (SG = 0: one scale per row)
+    constexpr uint SPR = GPR / SPG;                  // Q1 scales per row
+    static_assert(RPS % RPP == 0u, "rows per simdgroup must be a multiple of rows per pass");
+    static_assert(TOPK >= 1u && TOPK <= 8u, "1..8 reranked candidates per block (one simdgroup each, 8 x TOPK <= 64)");
+    static_assert(SG == 0u || SG == 64u || SG == 128u, "Q1 scale group 64 | 128 | row (0)");
+    constexpr uint NPASS = RPS / RPP;
+    threadgroup float tv[8 * TOPK];
+    threadgroup uint  ti[8 * TOPK];
+    threadgroup uint  tc[TOPK];
+    threadgroup float rv[TOPK];
+    threadgroup uint  ri[TOPK];
+    const uint g = lane % GPR;
+    const uint rr = lane / GPR;
+    device const uint* xg = xq + g * 20u;
+    uint A[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        A[i] = xg[i];
+    }
+    const float sx = as_type<float>(xg[16]);
+    const int   C = as_type<int>(xg[17]);
+    const bool  xbad = simd_or(xg[18]) != 0u;
+    const ulong rb = ulong(GPR) * 8ul;      // bytes per q1 row
+    float bv[TOPK];
+    uint  bi[TOPK];
+    for (uint k = 0u; k < TOPK; ++k) {
+        bv[k] = as_type<float>(0x7FC00000u);
+        bi[k] = 0xFFFFFFFFu;
+    }
+    const uint n0 = (tg * 8u + sg) * RPS;
+    for (uint ps = 0u; ps < NPASS; ++ps) {
+        const uint n = n0 + ps * RPP + rr;
+        const bool ok = n < p.vocab;
+        const ulong nc = ulong(ok ? n : 0u);  // clamped rows are computed (all lanes shuffle), never picked
+        const uint2 b = *reinterpret_cast<device const uint2*>(q1 + nc * rb + ulong(g) * 8ul);
+        const float sw = float(sc1[nc * SPR + g / SPG]);
+        int t = 0;
+        for (uint j = 0u; j < 8u; ++j) {
+            t += int(popcount(b.x & A[2u * j]) + popcount(b.y & A[2u * j + 1u])) << j;
+        }
+        const int dot = 2 * t - 256 * int(popcount(b.x) + popcount(b.y)) + C;
+        float v = float(dot) * (sx * sw);
+        for (uint o = 1u; o < GPR; o <<= 1) {
+            v += simd_shuffle_xor(v, ushort(o));
+        }
+        v = xbad ? 0.0f : v;
+        if (ok) {
+            qw4_p6o_topk_insert<TOPK>(bv, bi, v, n);
+        }
+    }
+    for (uint o = GPR; o < 32u; o <<= 1) {  // merge the row groups' (disjoint-row) lists
+        float ov[TOPK];
+        uint  oi[TOPK];
+        for (uint k = 0u; k < TOPK; ++k) {
+            ov[k] = simd_shuffle_xor(bv[k], ushort(o));
+            oi[k] = simd_shuffle_xor(bi[k], ushort(o));
+        }
+        for (uint k = 0u; k < TOPK; ++k) {
+            qw4_p6o_topk_insert<TOPK>(bv, bi, ov[k], oi[k]);
+        }
+    }
+    if (lane == 0u) {
+        for (uint k = 0u; k < TOPK; ++k) {
+            tv[sg * TOPK + k] = bv[k];
+            ti[sg * TOPK + k] = bi[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        // Simdgroup-parallel top-TOPK of the 8 x TOPK per-simdgroup lists (rows are disjoint, ids unique): lane l holds
+        // entries l and l + 32; TOPK rounds of a simdgroup best + removal of the winner.
+        constexpr uint NE = 8u * TOPK;
+        float ev[2];
+        uint  ei[2];
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint e = lane + 32u * h;
+            ev[h] = e < NE ? tv[e] : as_type<float>(0x7FC00000u);
+            ei[h] = e < NE ? ti[e] : 0xFFFFFFFFu;
+        }
+        for (uint k = 0u; k < TOPK; ++k) {
+            const bool  b1 = qw4_q4_better(ev[1], ei[1], ev[0], ei[0]);
+            float wv = b1 ? ev[1] : ev[0];
+            uint  wi = b1 ? ei[1] : ei[0];
+            qw4_p6o_simd_best(wv, wi);
+            if (lane == 0u) {
+                tc[k] = wi;
+            }
+            if (wi != 0xFFFFFFFFu) {  // remove the winner (unique id); an invalid winner leaves only invalid entries
+                if (ei[0] == wi) {
+                    ev[0] = as_type<float>(0x7FC00000u);
+                    ei[0] = 0xFFFFFFFFu;
+                }
+                if (ei[1] == wi) {
+                    ev[1] = as_type<float>(0x7FC00000u);
+                    ei[1] = 0xFFFFFFFFu;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Exact Q4-g64 rerank: simdgroup k scores candidate k (x chunk loaded per i: same values / order as x-in-registers).
+    if (sg < TOPK) {
+        const uint gid = tc[sg];
+        float s = as_type<float>(0x7FC00000u);
+        uint  id = 0xFFFFFFFFu;
+        if (gid < p.vocab) {  // uniform per simdgroup
+            device const uint2* qr = reinterpret_cast<device const uint2*>(q4 + ulong(gid) * (ulong(p.d) / 2ul));
+            device const half*  sr = sc4 + ulong(gid) * p.groups;
+            float acc = 0.0f;
+            for (uint i = 0u; i < CPL; ++i) {
+                const uint c = lane + 32u * i;
+                device const uint4* x4 = reinterpret_cast<device const uint4*>(x + c * 16u);
+                float xf[16];
+                qw4_unpack8(x4[0], xf);
+                qw4_unpack8(x4[1], xf + 8);
+                const uint2 v = qr[c];
+                float f[16];
+                qw4_q4_unpack8(v.x, f);
+                qw4_q4_unpack8(v.y, f + 8);
+                float d = 0.0f;
+                for (uint e = 0u; e < 16u; ++e) {
+                    d = fma(f[e], xf[e], d);
+                }
+                acc = fma(d, float(sr[c >> 2]), acc);
+            }
+            s = simd_sum(acc);
+            id = gid;
+        }
+        if (lane == 0u) {
+            rv[sg] = s;
+            ri[sg] = id;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float wv = as_type<float>(0x7FC00000u);
+        uint  wi = 0xFFFFFFFFu;
+        for (uint k = 0u; k < TOPK; ++k) {
+            if (qw4_q4_better(rv[k], ri[k], wv, wi)) {
+                wv = rv[k];
+                wi = ri[k];
+            }
+        }
+        blk_val[tg] = wv;
+        blk_id[tg] = wi;
+    }
+}
+
+#define QW4_Q1RR_SIG                                                                                        \
+    device const uint*, device const uchar*, device const half*, device const ushort*, device const uchar*,\
+    device const half*, device float*, device uint*, constant Qw4HeadQ1Params&, uint, uint, uint
+#define QW4_Q1RR_INST(C, R, B, K, S)                                                                        \
+    template [[host_name("qw4_head_q1_rr_p6o_c" #C "_b" #B "_k" #K "_s" #S)]]                               \
+    kernel void qw4_head_q1_rr_p6o<C##u, R##u, K##u, S##u>(QW4_Q1RR_SIG);
+#define QW4_Q1RR_CPL(B, R, K, S) QW4_Q1RR_INST(1, R, B, K, S) QW4_Q1RR_INST(2, R, B, K, S) QW4_Q1RR_INST(4, R, B, K, S)
+QW4_Q1RR_CPL(128, 16, 2, 64)
+QW4_Q1RR_CPL(128, 16, 2, 128)
+QW4_Q1RR_CPL(128, 16, 4, 64)
+QW4_Q1RR_CPL(128, 16, 4, 128)
+QW4_Q1RR_CPL(256, 32, 2, 64)
+QW4_Q1RR_CPL(256, 32, 2, 128)
+QW4_Q1RR_CPL(256, 32, 4, 64)
+QW4_Q1RR_CPL(256, 32, 4, 128)
+QW4_Q1RR_CPL(128, 16, 2, 0)
+QW4_Q1RR_CPL(128, 16, 4, 0)
+QW4_Q1RR_CPL(256, 32, 2, 0)
+QW4_Q1RR_CPL(256, 32, 4, 0)
+QW4_Q1RR_CPL(256, 32, 8, 0)
+QW4_Q1RR_CPL(256, 32, 8, 64)
+QW4_Q1RR_CPL(512, 64, 4, 0)
+QW4_Q1RR_CPL(512, 64, 8, 0)
+QW4_Q1RR_CPL(512, 64, 8, 64)
+QW4_Q1RR_CPL(512, 64, 8, 128)
+#undef QW4_Q1RR_CPL
+#undef QW4_Q1RR_INST
+#undef QW4_Q1RR_SIG
+
+// qw4_head_q1_scale128_p6o: per-128-column Q1 scales from the per-64 table (same rows): s128 = half(0.5 (s_a + s_b))
+// (the L2-optimal sign-code scale over the 128 columns == the mean of the two 64-column means), 0 when either half is 0
+// (all-zero / non-finite half: its bits are 0 and must not be decoded with the other half's scale).
+// Buffers: 0 s64 F16 [V, D / 64] | 1 s128 F16 [V, D / 128] | 2 uint n = V * D / 128. Grid ceil(n / 256) x 256.
+kernel void qw4_head_q1_scale128_p6o(
+    device const half* s64  [[buffer(0)]],
+    device half*       s128 [[buffer(1)]],
+    constant uint&     n    [[buffer(2)]],
+    uint               gid  [[thread_position_in_grid]])
+{
+    if (gid >= n) {
+        return;
+    }
+    const float a = float(s64[2u * gid]);
+    const float b = float(s64[2u * gid + 1u]);
+    s128[gid] = (a > 0.0f && b > 0.0f) ? half(0.5f * (a + b)) : half(0.0f);
+}
+
+// qw4_head_q1_scale_row_p6o: one Q1 scale per row = half(mean of the row's per-64 scales) (== mean |w| of the row: the
+// L2-optimal sign-code scale), 0 when any group scale is 0 (its bits are 0; the row then scores 0).
+// Buffers: 0 s64 F16 [V, G] | 1 srow F16 [V] | 2 uint2 {V, G}. Grid ceil(V / 256) x 256.
+kernel void qw4_head_q1_scale_row_p6o(
+    device const half* s64  [[buffer(0)]],
+    device half*       srow [[buffer(1)]],
+    constant uint2&    vg   [[buffer(2)]],
+    uint               gid  [[thread_position_in_grid]])
+{
+    if (gid >= vg.x) {
+        return;
+    }
+    float s = 0.0f;
+    bool  zero = false;
+    for (uint g = 0u; g < vg.y; ++g) {
+        const float a = float(s64[ulong(gid) * vg.y + g]);
+        zero = zero || !(a > 0.0f);
+        s += a;
+    }
+    srow[gid] = zero ? half(0.0f) : half(s / float(vg.y));
+}
+
+// qw4_head_p6o_shadow_cmp (DYNAMO_P6O_Q1_SHADOW=1 audit only): cnt[2 v] += 1, cnt[2 v + 1] += (ids[v] == ref[0]) for
+// v < n. Buffers: 0 ref I32 [1] (full-vocabulary Q4 argmax) | 1 ids I32 [n] | 2 cnt U32 [2 n] | 3 uint n. Grid 1 x 32.
+kernel void qw4_head_p6o_shadow_cmp(
+    device const int*  ref [[buffer(0)]],
+    device const int*  ids [[buffer(1)]],
+    device uint*       cnt [[buffer(2)]],
+    constant uint&     n   [[buffer(3)]],
+    uint               tid [[thread_position_in_grid]])
+{
+    if (tid >= n) {
+        return;
+    }
+    cnt[2u * tid] += 1u;
+    cnt[2u * tid + 1u] += ids[tid] == ref[0] ? 1u : 0u;
+}
+
+// =========================================================================================================
+// P6O startup MTP-layer weight compression (DRAFT-ONLY weights: the MTP layer never feeds the trunk, and every drafted
+// token is verified by the exact target, so T = 0 spec off == on). One-time conversion kernels; DynamoQ layout:
+// row-major [N, K] LSB-first two's complement, per-(row, 128-group) F16 scale s = alpha * amax / qmax with the
+// packer's clip grid alpha in {1.00, 0.98, ..., 0.80} (tools/packers/qwen4/dynamoq/gptq_ldlq.py, RTN branch),
+// q = clamp(rint(w / s), -2^(b-1), 2^(b-1) - 1).
+// =========================================================================================================
+struct Qw4P6oQuantParams {
+    uint n;          // rows
+    uint k;          // columns (% 128 == 0)
+    uint g_src;      // requant: source group size (64 | 128); quant: 128 (WHT block)
+    uint src_bf16;   // requant: source scales are BF16 (else F16)
+    uint sign_mode;  // quant: 0 none | 2 seeded (dq_seed_sign_bit)
+    uint seed_lo;
+    uint seed_hi;
+    uint pad;
+};
+static_assert(sizeof(Qw4P6oQuantParams) == 32, "Qw4P6oQuantParams layout");
+
+// Clip-searched scale of one 128-group given its values through `val(e)` (re-read per pass: no 128-float array).
+template <typename F>
+static inline float qw4_p6o_pick_scale(F val, float amax, float qmax, float qlo, float qhi) {
+    float best_s = 0.0f;
+    float best_e = INFINITY;
+    for (uint ai = 0u; ai <= 10u; ++ai) {
+        const float a = 1.0f - 0.02f * float(ai);
+        const float s = float(half(a * amax / qmax));
+        if (!(s > 0.0f) || !qw4_bits_isfinite(s)) {
+            continue;
+        }
+        float err = 0.0f;
+        for (uint e = 0u; e < 128u; ++e) {
+            const float w = val(e);
+            const float d = w - clamp(rint(w / s), qlo, qhi) * s;
+            err = fma(d, d, err);
+        }
+        if (err < best_e) {
+            best_e = err;
+            best_s = s;
+        }
+    }
+    return best_s;
+}
+
+// qw4_p6o_dq_requant_i4: WHT-INT8 [N, K] (+ F16 | BF16 scales [N, K / g_src]) -> WHT-INT4 [N, K / 2] + F16 [N, K / 128]
+// in the SAME rotated basis (σ, rot, act group unchanged). One thread per (row, 128-group).
+// Buffers: 0 q8 I8 [N, K] | 1 s8 [N, K / g_src] | 2 q4 U8 [N, K / 2] | 3 s4 F16 [N, K / 128] | 4 params.
+kernel void qw4_p6o_dq_requant_i4(
+    device const char*         q8  [[buffer(0)]],
+    device const ushort*       s8  [[buffer(1)]],
+    device uchar*              q4  [[buffer(2)]],
+    device half*               s4  [[buffer(3)]],
+    constant Qw4P6oQuantParams& p  [[buffer(4)]],
+    uint                       gid [[thread_position_in_grid]])
+{
+    const uint G = p.k / 128u;
+    if (gid >= p.n * G) {
+        return;
+    }
+    const uint n = gid / G, g = gid % G;
+    const ulong base = ulong(n) * p.k + ulong(g) * 128u;
+    const uint kg = p.k / p.g_src;
+    auto val = [&](uint e) {
+        const uint c = g * 128u + e;
+        return float(q8[base + e]) * dq_scale(s8[ulong(n) * kg + c / p.g_src], p.src_bf16 != 0u);
+    };
+    float amax = 0.0f;
+    for (uint e = 0u; e < 128u; ++e) {
+        amax = max(amax, fabs(val(e)));
+    }
+    const float s = amax > 0.0f && qw4_bits_isfinite(amax) ? qw4_p6o_pick_scale(val, amax, 7.0f, -8.0f, 7.0f) : 0.0f;
+    s4[ulong(n) * G + g] = half(s);
+    for (uint e = 0u; e < 128u; e += 2u) {
+        const int a = s > 0.0f ? int(clamp(rint(val(e) / s), -8.0f, 7.0f)) : 0;
+        const int b = s > 0.0f ? int(clamp(rint(val(e + 1u) / s), -8.0f, 7.0f)) : 0;
+        q4[(base + e) / 2u] = uchar((uint(a) & 0xFu) | ((uint(b) & 0xFu) << 4));
+    }
+}
+
+// qw4_p6o_dq_quant_wht_i8: BF16 W [N, K] -> WHT-INT8 [N, K] + F16 [N, K / 128] with W'' = W D_σ H_128 / 128 (the packer's
+// rotate_weights_wht: unnormalised Sylvester butterflies, strides 1, 2, 4, ... in FP32), so W'' x~ = W x for the
+// engine's x~ = H_128 (σ ⊙ x). One thread per (row, 128-block). Buffers: 0 W BF16 | 1 q8 I8 | 2 s F16 | 3 params.
+kernel void qw4_p6o_dq_quant_wht_i8(
+    device const ushort*       w   [[buffer(0)]],
+    device char*               q8  [[buffer(1)]],
+    device half*               s8  [[buffer(2)]],
+    constant Qw4P6oQuantParams& p  [[buffer(3)]],
+    uint                       gid [[thread_position_in_grid]])
+{
+    const uint G = p.k / 128u;
+    if (gid >= p.n * G) {
+        return;
+    }
+    const uint n = gid / G, g = gid % G;
+    const ulong base = ulong(n) * p.k + ulong(g) * 128u;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    float t[128];
+    for (uint e = 0u; e < 128u; ++e) {
+        const float v = as_type<float>(uint(w[base + e]) << 16);
+        const uint sb = p.sign_mode == 2u ? dq_seed_sign_bit(seed, g * 128u + e) : 0u;
+        t[e] = sb != 0u ? -v : v;
+    }
+    for (uint h = 1u; h < 128u; h <<= 1) {
+        for (uint i = 0u; i < 128u; i += 2u * h) {
+            for (uint j = i; j < i + h; ++j) {
+                const float a = t[j], b = t[j + h];
+                t[j] = a + b;
+                t[j + h] = a - b;
+            }
+        }
+    }
+    float amax = 0.0f;
+    for (uint e = 0u; e < 128u; ++e) {
+        t[e] *= (1.0f / 128.0f);
+        amax = max(amax, fabs(t[e]));
+    }
+    auto val = [&](uint e) { return t[e]; };
+    const float s = amax > 0.0f && qw4_bits_isfinite(amax) ? qw4_p6o_pick_scale(val, amax, 127.0f, -128.0f, 127.0f) : 0.0f;
+    s8[ulong(n) * G + g] = half(s);
+    for (uint e = 0u; e < 128u; ++e) {
+        q8[base + e] = s > 0.0f ? char(int(clamp(rint(t[e] / s), -128.0f, 127.0f))) : char(0);
+    }
+}
