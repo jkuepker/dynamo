@@ -5604,14 +5604,14 @@ void test_p6o_wiring_flags(const fs::path& repo, const fs::path& fx) {
         }
     }
 
-    // 5. tiny-dq8.dynamo (INT8 routed experts): fused INT8 R = 1 gate_up + WHT-128 (decode steps), 0-bit vs
-    //    DYNAMO_NO_P6O_MOE_GU_WHT and all-off; never at R >= 2 (decode_batch B = 4, NAX prompt passes).
+    // 5. tiny-dq8.dynamo (INT8 routed experts): opt-in fused INT8 R = 1 gate_up + WHT-128 (decode steps), 0-bit vs
+    //    default off and all-off; never at R >= 2 (decode_batch B = 4, NAX prompt passes).
     {
         EngineConfig c = make_cfg(dq8, 64, false);
         c.max_model_len = 256;
         c.max_num_seqs = 8;
-        auto on = open_p6o(c, {});
-        auto off = open_p6o(c, {{"DYNAMO_NO_P6O_MOE_GU_WHT", "1"}});
+        auto on = open_p6o(c, {{"DYNAMO_P6O_MOE_GU_WHT", "1"}});
+        auto off = open_p6o(c, {});
         auto all_off = open_p6o(c, kP6oAllOff);
         if (on && off && all_off) {
             const std::vector<int32_t> p = make_ids(40, 8800u, on->config().eos_id, {});
@@ -5690,12 +5690,12 @@ void test_e2e_p6o_wiring(const fs::path& fx) {
             CHECK(c_z.lm_head_argmax_p6o == 0 && c_z.dq_gemv_p6o == 0 && c_z.hc_read_nax == 0 && c_z.moe_scan_p6o == 0);
         }
     }
-    // 2. INT8 routed experts, R = 1 decode: fused gate_up + WHT-128 vs NO_P6O_MOE_GU_WHT.
+    // 2. INT8 routed experts, R = 1 decode: opt-in fused gate_up + WHT-128 vs default off.
     {
         EngineConfig c = make_cfg(dq8, 64, false);
         c.max_model_len = 256;
-        auto e_on = open_p6o(c, {});
-        auto e_off = open_p6o(c, {{"DYNAMO_NO_P6O_MOE_GU_WHT", "1"}});
+        auto e_on = open_p6o(c, {{"DYNAMO_P6O_MOE_GU_WHT", "1"}});
+        auto e_off = open_p6o(c, {});
         if (e_on && e_off) {
             const std::vector<int32_t> p = make_ids(33, 9200u, e_on->config().eos_id, {});
             CHECK_OK(e_on->start());

@@ -264,7 +264,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6m_moe_nax_down     = !env_flag("DYNAMO_NO_P6M_MOE_NAX_DOWN");
     opts_.p6o_moe_scan         = !env_flag("DYNAMO_NO_P6O_MOE_SCAN");
     opts_.p6o_lm_head_argmax   = !env_flag("DYNAMO_NO_P6O_LM_HEAD_ARGMAX") && !env_flag("DYNAMO_NO_P6O_LM_ARGMAX");
-    opts_.p6o_moe_gu_wht       = !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
+    opts_.p6o_moe_gu_wht       = env_flag("DYNAMO_P6O_MOE_GU_WHT") && !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
