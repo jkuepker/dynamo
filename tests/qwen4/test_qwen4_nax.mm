@@ -47,6 +47,11 @@
 //   * qw4_gdn_prefill_nax_prep_p6m (norm -> prep_p6m -> scan) vs FP64 recurrent oracle (out {2e-2, 8e-3}, state
 //     {2e-3, 5e-4}) and vs the full split prep, aliasing, 0-bit resume; ABBA prep alone and full chain, Hv = 32.
 //
+// P6o (test `p6o_hc`): fused HcRead Qwen4NaxKernels::hc_read_nax (qw4_hc_down_act_nax_*, qw4_hc_inj_act_nax_p6o,
+//   qw4_hc_up_mix_nax_*{,_tap}{,_wht128}) vs the 6-dispatch NAX hc_read of qwen4_graph.cpp at M = 8 / 9 / 12 / 16 / 64 /
+//   100 / 1024 / 2048: a / inj / x_in / tap 0-bit, FP64 oracle {8e-3, 4e-3}, xt vs FP64 WHT-128 {8e-3, 1e-3}, NaN
+//   sentinels, rollback == baseline; paired ABBA (GPU + wall time per call) at M = 8 / 9 / 12 / 16 / 64 / 1024 / 2048.
+//
 // Usage: test_qwen4_nax [path/qwen4.metallib] [--bench] [test-name]
 //   Exit code: 0 = pass, 1 = failure (or no checks ran), 77 = no Metal 4 device.
 
@@ -59,6 +64,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
@@ -4966,6 +4972,681 @@ void test_p6n_audit() {
     }
 }
 
+// =========================================================================================================
+// P6o: fused HcRead on the NAX (shaders/qwen4/qw4_hc_prefill_nax.metal, Qwen4NaxKernels::hc_read_nax)
+//   B (baseline) = the 6-dispatch NAX hc_read of qwen4_graph.cpp (rmsnorm | dense down + IEEE GEMV inj |
+//                  qw4_hc_lowrank_act | dense up | qw4_hc_mix(_tap) / qw4_hc_mix(_tap)_wht128), same pinned tile;
+//   A (fused)    = rmsnorm | qw4_hc_down_act_nax_* + qw4_hc_inj_act_nax_p6o | qw4_hc_up_mix_nax_*.
+//   G0: a / inj / x_in / tap 0-bit vs B; FP64 oracle {8e-3, 4e-3} (x_in, inj); xt vs FP64 WHT of x_in {8e-3, 1e-3}
+//   + bit-identical share vs the IEEE xt; NaN sentinels (rows >= M, tap gaps untouched); rollback path == B.
+//   ABBA: GPU (command-buffer) and host wall time per call, cycle 0 dropped, ratio B / A (> 1 => fused faster).
+// =========================================================================================================
+struct P6oHcW {
+    uint32_t D = 2048, HC = 4, RANK = 256, W = 8192;
+    std::vector<uint16_t> h_down, h_up, h_inj;
+    std::vector<uint32_t> h_signs;
+    Buf w_norm, w_down, w_up, w_inj, signs;
+};
+
+struct P6oHcOut {
+    Buf normed, a, d, u, inj_raw, x_in, inj, tap, xt, ws;
+};
+
+struct P6oHcCase {
+    uint32_t     m;
+    bool         inj;
+    uint32_t     tap_stride; // 0 => no tap
+    bool         wht;
+    uint32_t     sign_mode;
+    bool         xt_bf16;
+    NaxDenseTile tile;
+};
+
+constexpr uint32_t kP6oGuardRows = 3;
+
+uint64_t p6o_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = x;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+constexpr uint64_t kP6oSeed = 0x5EED0F0CA11ULL;
+
+P6oHcOut p6o_alloc_out(const P6oHcW& w, uint32_t M, uint32_t tap_stride) {
+    const uint64_t R = M + kP6oGuardRows;
+    P6oHcOut o;
+    o.normed = make_buf(R * w.W * 2);
+    o.a = make_buf(R * w.RANK * 2);
+    o.d = make_buf(R * w.RANK * 2);
+    o.u = make_buf(R * w.W * 2);
+    o.inj_raw = make_buf(R * w.HC * 2);
+    o.x_in = make_buf(R * w.D * 2);
+    o.inj = make_buf(R * w.HC * 2);
+    o.tap = make_buf(R * std::max(tap_stride, w.D) * 2);
+    o.xt = make_buf(R * w.D * 4);
+    o.ws = make_buf(nax_hc_read_workspace_bytes(uint32_t(R), w.RANK, NaxDenseTile::T16x64));
+    for (const Buf* b : {&o.normed, &o.a, &o.d, &o.u, &o.inj_raw, &o.x_in, &o.inj, &o.tap, &o.xt, &o.ws}) {
+        fill_sentinel(*b);
+    }
+    return o;
+}
+
+NaxHcReadArgs p6o_args(const P6oHcW& w, const Buf& x, const P6oHcOut& o, const P6oHcCase& c) {
+    NaxHcReadArgs a{};
+    a.x = x.view(); a.w_norm = w.w_norm.view(); a.w_down = w.w_down.view(); a.w_up = w.w_up.view();
+    a.w_inj = w.w_inj.view(); a.normed = o.normed.view(); a.a = o.a.view(); a.x_in = o.x_in.view();
+    a.inj = o.inj.view(); a.d = o.d.view(); a.u = o.u.view(); a.inj_raw = o.inj_raw.view(); a.ws = o.ws.view();
+    if (c.tap_stride != 0) {
+        a.tap = o.tap.view();
+        a.tap_stride = c.tap_stride;
+    }
+    a.wht = c.wht; a.xt = o.xt.view(); a.sign_bits = w.signs.view(); a.sign_mode = c.sign_mode; a.seed = kP6oSeed;
+    a.xt_bf16 = c.xt_bf16;
+    a.rows = c.m; a.d_model = w.D; a.hc_count = w.HC; a.rank = w.RANK; a.has_inj = c.inj; a.tile = c.tile;
+    return a;
+}
+
+// The 6-dispatch NAX hc_read exactly as qwen4_graph.cpp (Impl::hc_read, use_nax branch) encodes it.
+Status p6o_enc_base(MetalCommandStream& s, const P6oHcW& w, const Buf& x, const P6oHcOut& o, const P6oHcCase& c) {
+    const uint32_t M = c.m;
+    RmsNormArgs n{};
+    n.x = x.view(); n.w = w.w_norm.view(); n.y = o.normed.view(); n.rows = M; n.n_seg = w.HC; n.seg_len = w.D;
+    n.w_len = w.W; n.add_one = true;
+    TRY_ST(K().rmsnorm(s, n));
+    bar(s);
+    NaxDenseGemmArgs g{};
+    g.x = o.normed.view(); g.w = w.w_down.view(); g.y = o.d.view(); g.m = M; g.n = w.RANK; g.k = w.W; g.tile = c.tile;
+    TRY_ST(N().dense_gemm(s, g));
+    if (c.inj) {
+        Bf16GemvArgs gi{};
+        gi.x = o.normed.view(); gi.w = w.w_inj.view(); gi.y = o.inj_raw.view(); gi.rows = M; gi.n = w.HC; gi.k = w.W;
+        TRY_ST(K().bf16_gemv(s, gi));
+    }
+    bar(s);
+    HcLowrankActArgs la{};
+    la.d = o.d.view(); la.a = o.a.view(); la.inj_raw = o.inj_raw.view(); la.inj = o.inj.view();
+    la.rows = M; la.rank = w.RANK; la.hc_count = w.HC; la.has_inj = c.inj;
+    TRY_ST(K().hc_lowrank_act(s, la));
+    bar(s);
+    NaxDenseGemmArgs u{};
+    u.x = o.a.view(); u.w = w.w_up.view(); u.y = o.u.view(); u.m = M; u.n = w.W; u.k = w.RANK; u.tile = c.tile;
+    TRY_ST(N().dense_gemm(s, u));
+    bar(s);
+    if (c.wht) {
+        HcMixWhtArgs wa{};
+        wa.normed = o.normed.view(); wa.u = o.u.view(); wa.sign_bits = w.signs.view(); wa.x_in = o.x_in.view();
+        wa.xt = o.xt.view(); wa.rows = M; wa.d_model = w.D; wa.hc_count = w.HC; wa.sign_mode = c.sign_mode;
+        wa.seed = kP6oSeed; wa.out_bf16 = c.xt_bf16;
+        if (c.tap_stride != 0) {
+            wa.tap = o.tap.view();
+            wa.tap_stride = c.tap_stride;
+        }
+        return K().hc_mix_wht128(s, wa);
+    }
+    HcMixArgs mx{};
+    mx.normed = o.normed.view(); mx.u = o.u.view(); mx.x_in = o.x_in.view(); mx.rows = M; mx.d_model = w.D;
+    mx.hc_count = w.HC;
+    if (c.tap_stride != 0) {
+        mx.tap = o.tap.view();
+        mx.tap_stride = c.tap_stride;
+    }
+    return K().hc_mix(s, mx);
+}
+
+Status p6o_enc_fused(MetalCommandStream& s, const P6oHcW& w, const Buf& x, const P6oHcOut& o, const P6oHcCase& c) {
+    return N().hc_read_nax(s, K(), p6o_args(w, x, o, c));
+}
+
+P6oHcW p6o_make_weights() {
+    P6oHcW w;
+    w.h_down = rand_bf16(size_t(w.RANK) * w.W, -0.03f, 0.03f);
+    w.h_up = rand_bf16(size_t(w.W) * w.RANK, -0.25f, 0.25f);
+    w.h_inj = rand_bf16(size_t(w.HC) * w.W, -0.03f, 0.03f);
+    w.h_signs.resize(w.D / 32);
+    for (auto& v : w.h_signs) v = uint32_t(g_rng());
+    w.w_norm = make_buf_from(rand_bf16(w.W, -0.3f, 0.3f));
+    w.w_down = make_buf_from(w.h_down);
+    w.w_up = make_buf_from(w.h_up);
+    w.w_inj = make_buf_from(w.h_inj);
+    w.signs = make_buf_from(w.h_signs);
+    return w;
+}
+
+// FP64 oracle of one row from the (shared, bitwise-checked) normed row: returns x_in [D] and inj [HC].
+void p6o_oracle_row(const P6oHcW& w, const uint16_t* nrow, std::vector<double>* x_ref, std::vector<double>* inj_ref) {
+    const uint32_t D = w.D, HC = w.HC, RK = w.RANK, W = w.W;
+    const float hc = float(HC);
+    std::vector<double> nd(W);
+    for (uint32_t k = 0; k < W; ++k) nd[k] = bf2f(nrow[k]);
+    std::vector<double> a(RK);
+    for (uint32_t j = 0; j < RK; ++j) {
+        const uint16_t* wr = w.h_down.data() + size_t(j) * W;
+        double s = 0;
+        for (uint32_t k = 0; k < W; ++k) s += nd[k] * bf2f(wr[k]);
+        const float q = rA(float(rAd(s)) / hc);
+        a[j] = rA(float(silu_d(q)));
+    }
+    inj_ref->assign(HC, 0.0);
+    for (uint32_t t = 0; t < HC; ++t) {
+        const uint16_t* wr = w.h_inj.data() + size_t(t) * W;
+        double s = 0;
+        for (uint32_t k = 0; k < W; ++k) s += nd[k] * bf2f(wr[k]);
+        const float q = rA(float(rAd(s)) / hc);
+        (*inj_ref)[t] = rA(2.0f * rA(float(sigmoid_d(q))));
+    }
+    x_ref->assign(D, 0.0);
+    for (uint32_t d = 0; d < D; ++d) {
+        float acc = 0.0f;
+        for (uint32_t s = 0; s < HC; ++s) {
+            const uint16_t* wr = w.h_up.data() + size_t(s * D + d) * RK;
+            double u = 0;
+            for (uint32_t j = 0; j < RK; ++j) u += a[j] * bf2f(wr[j]);
+            const float mm = rA(float(sigmoid_d(rAd(u))));
+            acc += rA(mm * float(nd[s * D + d]));
+        }
+        (*x_ref)[d] = rA(acc / hc);
+    }
+}
+
+// FP64 unnormalized signed WHT-128 of one BF16 row (sign_mode 1: bits, 2: seeded splitmix64).
+void p6o_wht_ref(const P6oHcW& w, const uint16_t* xrow, uint32_t sign_mode, std::vector<double>* out) {
+    out->assign(w.D, 0.0);
+    for (uint32_t b0 = 0; b0 < w.D; b0 += 128) {
+        double v[128];
+        for (uint32_t i = 0; i < 128; ++i) {
+            const uint32_t idx = b0 + i;
+            uint32_t sb = 0;
+            if (sign_mode == 1) sb = (w.h_signs[idx >> 5] >> (idx & 31u)) & 1u;
+            if (sign_mode == 2) sb = uint32_t(p6o_splitmix64(kP6oSeed + idx) >> 63);
+            v[i] = sb ? -double(bf2f(xrow[idx])) : double(bf2f(xrow[idx]));
+        }
+        for (uint32_t h = 1; h < 128; h <<= 1) {
+            for (uint32_t i = 0; i < 128; ++i) {
+                if ((i & h) == 0) {
+                    const double x0 = v[i], x1 = v[i | h];
+                    v[i] = x0 + x1;
+                    v[i | h] = x0 - x1;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < 128; ++i) (*out)[b0 + i] = v[i];
+    }
+}
+
+// Rows [0, M) fully written (no sentinel) and rows [M, M + guard) untouched, for a [rows, stride] BF16 buffer
+// whose first `width` columns are written.
+bool p6o_sentinels_ok(const Buf& b, uint32_t M, uint32_t stride, uint32_t width, size_t* holes, size_t* stray) {
+    const uint16_t* p = b.as<uint16_t>();
+    *holes = 0;
+    *stray = 0;
+    for (uint32_t r = 0; r < M + kP6oGuardRows; ++r) {
+        for (uint32_t c = 0; c < stride; ++c) {
+            const bool sent = p[size_t(r) * stride + c] == 0xFFFFu;
+            const bool written = r < M && c < width;
+            if (written && sent) ++*holes;
+            if (!written && !sent) ++*stray;
+        }
+    }
+    return *holes == 0 && *stray == 0;
+}
+
+const char* p6o_tile_name(NaxDenseTile t) { return t == NaxDenseTile::T16x64 ? "16x64" : "64x64"; }
+
+void p6o_case_name(const P6oHcCase& c, char* nm, size_t n) {
+    std::snprintf(nm, n, "M=%u tile=%s inj=%d tap=%u wht=%d%s", c.m, p6o_tile_name(c.tile), int(c.inj), c.tap_stride,
+                  int(c.wht), c.wht ? (c.sign_mode == 1 ? " s1" : " s2") : "");
+}
+
+struct P6oAcc {
+    uint32_t m;
+    double x_rel, x_abs, inj_rel, inj_abs, xt_rel, xt_abs;
+    bool bit_ok;
+};
+
+void p6o_run_case(const P6oHcW& w, const P6oHcCase& c, std::vector<P6oAcc>* accs) {
+    char nm[160];
+    p6o_case_name(c, nm, sizeof nm);
+    const uint32_t M = c.m, D = w.D, HC = w.HC, W = w.W;
+    Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * W, -2.0f, 2.0f));
+    P6oHcOut ob = p6o_alloc_out(w, M, c.tap_stride), of = p6o_alloc_out(w, M, c.tap_stride),
+             orb = p6o_alloc_out(w, M, c.tap_stride);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_base(s, w, x, ob, c); }));
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_fused(s, w, x, of, c); }));
+    {
+        OptsGuard og;
+        Qwen4NaxOpts o = N().opts();
+        o.p6o_hc_nax = false;
+        N().set_opts(o);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_fused(s, w, x, orb, c); }));
+    }
+    const size_t nx = size_t(M) * D;
+    // T16x64 runs the split-K down (tolerance-exact); with p6o_hc_splitk off it must be 0-bit like T64x64.
+    const bool splitk = c.tile == NaxDenseTile::T16x64;
+    if (splitk) {
+        P6oHcOut on = p6o_alloc_out(w, M, c.tap_stride);
+        {
+            OptsGuard og;
+            Qwen4NaxOpts o = N().opts();
+            o.p6o_hc_splitk = false;
+            N().set_opts(o);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_fused(s, w, x, on, c); }));
+        }
+        bool nb = same_bytes(on.x_in.as<uint16_t>(), ob.x_in.as<uint16_t>(), nx * 2) &&
+                  same_bytes(on.a.as<uint16_t>(), ob.a.as<uint16_t>(), size_t(M) * w.RANK * 2);
+        if (c.inj) nb = nb && same_bytes(on.inj.as<uint16_t>(), ob.inj.as<uint16_t>(), size_t(M) * HC * 2);
+        if (c.tap_stride != 0) {
+            nb = nb && same_bytes(on.tap.as<uint16_t>(), ob.tap.as<uint16_t>(), size_t(M) * c.tap_stride * 2);
+        }
+        report(nb, "p6o %s: fused with p6o_hc_splitk = false (single-pass 16x64 down) == 6-dispatch chain bitwise", nm);
+        // Split-K a vs the single-pass a: tolerance (FP32 partial-sum order only).
+        const std::vector<double> ga = bf16_to_d(of.a.as<uint16_t>(), size_t(M) * w.RANK);
+        const std::vector<double> ra = bf16_to_d(ob.a.as<uint16_t>(), size_t(M) * w.RANK);
+        const BitCmp bs = cmp_bf16(of.a.as<uint16_t>(), ob.a.as<uint16_t>(), size_t(M) * w.RANK);
+        const TolResult ta = measure_tol(ga, ra, Tol{8e-3, 4e-3});
+        report(ta.ok, "p6o %s: split-K a vs single-pass a: max_abs=%.3e rel_l2=%.3e (%zu/%zu bit-identical)", nm,
+               ta.max_err, ta.rel, size_t(M) * w.RANK - bs.mism, size_t(M) * w.RANK);
+    }
+
+    // 0-bit vs the 6-dispatch chain (T64x64; T16x64 split-K: inj / normed only, the rest is tolerance-checked).
+    const BitCmp bn = cmp_bf16(of.normed.as<uint16_t>(), ob.normed.as<uint16_t>(), size_t(M) * W);
+    const BitCmp ba = cmp_bf16(of.a.as<uint16_t>(), ob.a.as<uint16_t>(), size_t(M) * w.RANK);
+    const BitCmp bx = cmp_bf16(of.x_in.as<uint16_t>(), ob.x_in.as<uint16_t>(), nx);
+    const BitCmp bi = c.inj ? cmp_bf16(of.inj.as<uint16_t>(), ob.inj.as<uint16_t>(), size_t(M) * HC) : BitCmp{};
+    BitCmp bt{};
+    if (c.tap_stride != 0) {
+        bt = cmp_bf16(of.tap.as<uint16_t>(), ob.tap.as<uint16_t>(), size_t(M) * c.tap_stride);
+    }
+    const bool bit_ok = bn.mism == 0 && ba.mism == 0 && bx.mism == 0 && bi.mism == 0 && bt.mism == 0;
+    if (splitk) {
+        report(bn.mism == 0 && bi.mism == 0, "p6o %s: split-K fused: normed / inj == 6-dispatch chain bitwise; "
+                                              "a %zu, x_in %zu, tap %zu BF16 mismatches (max %d ULP; tolerance-checked)",
+               nm, ba.mism, bx.mism, bt.mism, std::max({ba.max_ulp, bx.max_ulp, bt.max_ulp}));
+        if (c.tap_stride != 0) {
+            bool tap_same = true;
+            for (uint32_t r = 0; r < M; ++r) {
+                tap_same = tap_same && same_bytes(of.tap.as<uint16_t>() + size_t(r) * c.tap_stride,
+                                                  of.x_in.as<uint16_t>() + size_t(r) * D, size_t(D) * 2);
+            }
+            report(tap_same, "p6o %s: tap rows == x_in rows bitwise", nm);
+        }
+    } else {
+        report(bit_ok, "p6o %s: fused == 6-dispatch NAX chain bitwise (normed %zu, a %zu, inj %zu, x_in %zu, tap %zu "
+                       "mismatches; max %d ULP)", nm, bn.mism, ba.mism, bi.mism, bx.mism, bt.mism,
+               std::max({ba.max_ulp, bi.max_ulp, bx.max_ulp, bt.max_ulp}));
+    }
+
+    // Rollback (DYNAMO_NO_P6O_HC_NAX) path == the explicit 6-dispatch chain.
+    {
+        bool rb = same_bytes(orb.x_in.as<uint16_t>(), ob.x_in.as<uint16_t>(), nx * 2) &&
+                  same_bytes(orb.a.as<uint16_t>(), ob.a.as<uint16_t>(), size_t(M) * w.RANK * 2);
+        if (c.inj) rb = rb && same_bytes(orb.inj.as<uint16_t>(), ob.inj.as<uint16_t>(), size_t(M) * HC * 2);
+        if (c.tap_stride != 0) {
+            rb = rb && same_bytes(orb.tap.as<uint16_t>(), ob.tap.as<uint16_t>(), size_t(M) * c.tap_stride * 2);
+        }
+        if (c.wht) {
+            rb = rb && same_bytes(orb.xt.as<uint8_t>(), ob.xt.as<uint8_t>(), nx * (c.xt_bf16 ? 2 : 4));
+        }
+        report(rb, "p6o %s: rollback hc_read_nax (p6o_hc_nax = false) == explicit 6-dispatch chain bitwise", nm);
+    }
+
+    // Sentinels: written rows complete, guard rows / tap gaps untouched.
+    {
+        size_t h = 0, st = 0;
+        bool ok = p6o_sentinels_ok(of.x_in, M, D, D, &h, &st);
+        size_t h2 = 0, st2 = 0, h3 = 0, st3 = 0, h4 = 0, st4 = 0;
+        ok = p6o_sentinels_ok(of.a, M, w.RANK, w.RANK, &h2, &st2) && ok;
+        if (c.inj) ok = p6o_sentinels_ok(of.inj, M, HC, HC, &h3, &st3) && ok;
+        if (c.tap_stride != 0) ok = p6o_sentinels_ok(of.tap, M, c.tap_stride, D, &h4, &st4) && ok;
+        size_t h5 = 0, st5 = 0;
+        if (c.wht && c.xt_bf16) ok = p6o_sentinels_ok(of.xt, M, D, D, &h5, &st5) && ok;
+        if (c.wht && !c.xt_bf16) {
+            const uint32_t* p = of.xt.as<uint32_t>();
+            for (size_t i = 0; i < size_t(M + kP6oGuardRows) * D; ++i) {
+                const bool sent = p[i] == 0xFFFFFFFFu;
+                if (i < nx && sent) ++h5;
+                if (i >= nx && !sent) ++st5;
+            }
+            ok = ok && h5 == 0 && st5 == 0;
+        }
+        report(ok, "p6o %s: outputs complete, rows >= M / tap gaps untouched (holes x %zu a %zu inj %zu tap %zu xt %zu; "
+                   "stray %zu %zu %zu %zu %zu)", nm, h, h2, h3, h4, h5, st, st2, st3, st4, st5);
+    }
+
+    // FP64 oracle (all rows for M <= 128, else 128 spread rows incl. first / last).
+    std::vector<uint32_t> rows;
+    if (M <= 128) {
+        for (uint32_t r = 0; r < M; ++r) rows.push_back(r);
+    } else {
+        for (uint32_t i = 0; i < 128; ++i) rows.push_back(uint32_t((uint64_t(i) * (M - 1)) / 127));
+    }
+    std::vector<double> gx, rx, gi, ri, xr, ir;
+    const uint16_t* nrm = of.normed.as<uint16_t>();
+    for (uint32_t r : rows) {
+        p6o_oracle_row(w, nrm + size_t(r) * W, &xr, &ir);
+        for (uint32_t d = 0; d < D; ++d) {
+            gx.push_back(bf2f(of.x_in.as<uint16_t>()[size_t(r) * D + d]));
+            rx.push_back(xr[d]);
+        }
+        if (c.inj) {
+            for (uint32_t t = 0; t < HC; ++t) {
+                gi.push_back(bf2f(of.inj.as<uint16_t>()[size_t(r) * HC + t]));
+                ri.push_back(ir[t]);
+            }
+        }
+    }
+    char what[224];
+    std::snprintf(what, sizeof what, "p6o %s: x_in vs FP64 oracle (%zu rows)", nm, rows.size());
+    const TolResult tx = measure_tol(gx, rx, Tol{8e-3, 4e-3});
+    report(tx.ok, "%s: max_abs=%.3e (lim %.3e) rel_l2=%.3e (lim 4e-3) nonfinite=%zu", what, tx.max_err, tx.lim, tx.rel,
+           tx.nonfinite);
+    TolResult ti{};
+    if (c.inj) {
+        std::snprintf(what, sizeof what, "p6o %s: inj vs FP64 oracle", nm);
+        ti = measure_tol(gi, ri, Tol{8e-3, 4e-3});
+        report(ti.ok, "%s: max_abs=%.3e (lim %.3e) rel_l2=%.3e (lim 4e-3)", what, ti.max_err, ti.lim, ti.rel);
+    }
+    TolResult tw{};
+    if (c.wht) {
+        std::vector<double> gw, rw, wr;
+        size_t same = 0;
+        for (uint32_t r = 0; r < M; ++r) {
+            p6o_wht_ref(w, of.x_in.as<uint16_t>() + size_t(r) * D, c.sign_mode, &wr);
+            for (uint32_t d = 0; d < D; ++d) {
+                const size_t i = size_t(r) * D + d;
+                if (c.xt_bf16) {
+                    gw.push_back(bf2f(of.xt.as<uint16_t>()[i]));
+                    rw.push_back(rAd(wr[d]));
+                    same += of.xt.as<uint16_t>()[i] == ob.xt.as<uint16_t>()[i];
+                } else {
+                    gw.push_back(of.xt.as<float>()[i]);
+                    rw.push_back(wr[d]);
+                    same += of.xt.as<uint32_t>()[i] == ob.xt.as<uint32_t>()[i];
+                }
+            }
+        }
+        tw = measure_tol(gw, rw, Tol{8e-3, 1e-3});
+        report(tw.ok, "p6o %s: xt (%s) vs FP64 signed WHT-128 of x_in: max_abs=%.3e (lim %.3e) rel_l2=%.3e (lim 1e-3); "
+                      "%zu/%zu (%.3f%%) bit-identical to the IEEE qw4_hc_mix_wht128 xt", nm, c.xt_bf16 ? "bf16" : "f32",
+               tw.max_err, tw.lim, tw.rel, same, nx, 100.0 * double(same) / double(nx));
+    }
+    accs->push_back({M, tx.rel, tx.max_err, ti.rel, ti.max_err, tw.rel, tw.max_err, bit_ok});
+
+    // Row invariance (cold == resumed): the first rows of a longer pass are bit-identical to a shorter pass.
+    if (M >= 9 && !c.wht) {
+        const uint32_t M2 = M + (splitk ? 7u : 37u);
+        Buf x2 = make_buf(size_t(M2 + kP6oGuardRows) * W * 2);
+        std::memcpy(x2.as<uint16_t>(), x.as<uint16_t>(), size_t(M) * W * 2);
+        const std::vector<uint16_t> extra = rand_bf16(size_t(M2 + kP6oGuardRows - M) * W, -2.0f, 2.0f);
+        std::memcpy(x2.as<uint16_t>() + size_t(M) * W, extra.data(), extra.size() * 2);
+        P6oHcCase c2 = c;
+        c2.m = M2;
+        P6oHcOut o2 = p6o_alloc_out(w, M2, c.tap_stride);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_fused(s, w, x2, o2, c2); }));
+        bool same = same_bytes(o2.x_in.as<uint16_t>(), of.x_in.as<uint16_t>(), nx * 2);
+        if (c.inj) same = same && same_bytes(o2.inj.as<uint16_t>(), of.inj.as<uint16_t>(), size_t(M) * HC * 2);
+        report(same, "p6o %s: rows [0, %u) of an M = %u pass == the M = %u pass bitwise (row invariance)", nm, M, M2, M);
+    }
+}
+
+struct P6oAbba {
+    AbbaResult gpu;
+    double a_wall = 0, b_wall = 0, wall = 0, w_min = 0, w_max = 0;
+};
+
+// Paired ABBA recording GPU command-buffer time AND host wall time (begin_frame .. commit + wait) per call.
+template <typename FA, typename FB>
+P6oAbba p6o_abba(FA&& enc_a, FB&& enc_b, uint32_t cycles, uint32_t reps) {
+    auto time_one = [&](auto& enc, double* wall) -> double {
+        const auto t0 = std::chrono::steady_clock::now();
+        const Status st = run_frame([&](MetalCommandStream& s) {
+            for (uint32_t i = 0; i < reps; ++i) {
+                TRY_ST(enc(s));
+                bar(s);
+            }
+            return Status::Ok();
+        });
+        const auto t1 = std::chrono::steady_clock::now();
+        *wall = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(reps);
+        if (!st.ok()) {
+            report(false, "p6o abba: %s", st.message.c_str());
+            return NAN;
+        }
+        return g_gpu->stream->last_gpu_duration_us() / double(reps);
+    };
+    std::vector<double> as, bs, rs, aw, bw, rw;
+    for (uint32_t c = 0; c < cycles + 1; ++c) {
+        double wa1 = 0, wb1 = 0, wb2 = 0, wa2 = 0;
+        const double a1 = time_one(enc_a, &wa1);
+        const double b1 = time_one(enc_b, &wb1);
+        const double b2 = time_one(enc_b, &wb2);
+        const double a2 = time_one(enc_a, &wa2);
+        if (c == 0) continue;
+        as.push_back(0.5 * (a1 + a2));
+        bs.push_back(0.5 * (b1 + b2));
+        rs.push_back(bs.back() / as.back());
+        aw.push_back(0.5 * (wa1 + wa2));
+        bw.push_back(0.5 * (wb1 + wb2));
+        rw.push_back(bw.back() / aw.back());
+    }
+    auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v.empty() ? NAN : v[v.size() / 2];
+    };
+    P6oAbba r;
+    r.gpu = AbbaResult{med(as), med(bs), med(rs), *std::min_element(rs.begin(), rs.end()),
+                       *std::max_element(rs.begin(), rs.end())};
+    r.a_wall = med(aw);
+    r.b_wall = med(bw);
+    r.wall = med(rw);
+    r.w_min = *std::min_element(rw.begin(), rw.end());
+    r.w_max = *std::max_element(rw.begin(), rw.end());
+    return r;
+}
+
+// Direct encode of one P6o kernel (stage profile).
+template <size_t NB>
+void p6o_dispatch(MetalCommandStream& s, NaxKernel k, uint32_t gx, uint32_t gy, uint32_t tx,
+                  const std::array<BufferView, NB>& b, const Qw4HcNaxParams& p) {
+    s.dispatch_threadgroups(N().pipeline(k), gx, gy, 1, tx, 1, 1, b.data(), static_cast<uint32_t>(NB), &p,
+                            static_cast<uint32_t>(sizeof(p)), 0);
+}
+
+Qw4HcNaxParams p6o_params(const P6oHcW& w, uint32_t M, uint32_t tap_stride) {
+    Qw4HcNaxParams p{};
+    p.m = M; p.d_model = w.D; p.hc_count = w.HC; p.rank = w.RANK; p.n_stride = w.W; p.a_stride = w.RANK;
+    p.out_stride = w.D; p.tap_stride = tap_stride; p.inj_stride = w.HC; p.sign_mode = 1; p.seed_lo = 0; p.seed_hi = 0;
+    p.xt_bf16 = 1; p.xt_stride = w.D;
+    const uint32_t tm = (M + (M <= 16 ? 15u : 63u)) / (M <= 16 ? 16u : 64u);
+    p.swz_log = tm >= 8u ? 3u : (tm >= 4u ? 2u : 0u);
+    return p;
+}
+
+// On demand (`test_qwen4_nax p6o_hc_prof`): per-stage GPU time of the two HcRead chains.
+void test_p6o_hc_profile() {
+    std::printf("\n== P6o HcRead stage profile (GPU us per dispatch, median of 5) ==\n");
+    const P6oHcW w = p6o_make_weights();
+    std::printf("  %6s | %8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s %8s %8s %8s\n", "M", "B norm", "B down", "B inj",
+                "B act", "B up", "B mix", "B mixW", "A down", "A dnSK16", "A inj", "A dn+inj", "A up", "A upW");
+    for (uint32_t M : {16u, 64u, 1024u, 2048u}) {
+        const NaxDenseTile tile = M <= 16 ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
+        const bool t16 = tile == NaxDenseTile::T16x64;
+        const uint32_t bm = t16 ? 16u : 64u, tm = (M + bm - 1) / bm;
+        const P6oHcCase c{M, true, 2048 + 64, true, 1, true, tile};
+        Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+        P6oHcOut o = p6o_alloc_out(w, M, c.tap_stride);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return p6o_enc_base(s, w, x, o, c); }));
+        const Qw4HcNaxParams p = p6o_params(w, M, c.tap_stride);
+        const uint32_t reps = M <= 64 ? 20u : 4u;
+        auto T = [&](auto&& f) { return p6n_time_us(f, reps, 5); };
+        const double b_norm = T([&](MetalCommandStream& s) {
+            RmsNormArgs n{};
+            n.x = x.view(); n.w = w.w_norm.view(); n.y = o.normed.view(); n.rows = M; n.n_seg = w.HC; n.seg_len = w.D;
+            n.w_len = w.W;
+            return K().rmsnorm(s, n);
+        });
+        const double b_down = T([&](MetalCommandStream& s) {
+            NaxDenseGemmArgs g{};
+            g.x = o.normed.view(); g.w = w.w_down.view(); g.y = o.d.view(); g.m = M; g.n = w.RANK; g.k = w.W; g.tile = tile;
+            return N().dense_gemm(s, g);
+        });
+        const double b_inj = T([&](MetalCommandStream& s) {
+            Bf16GemvArgs gi{};
+            gi.x = o.normed.view(); gi.w = w.w_inj.view(); gi.y = o.inj_raw.view(); gi.rows = M; gi.n = w.HC; gi.k = w.W;
+            return K().bf16_gemv(s, gi);
+        });
+        const double b_act = T([&](MetalCommandStream& s) {
+            HcLowrankActArgs la{};
+            la.d = o.d.view(); la.a = o.a.view(); la.inj_raw = o.inj_raw.view(); la.inj = o.inj.view();
+            la.rows = M; la.rank = w.RANK; la.hc_count = w.HC;
+            return K().hc_lowrank_act(s, la);
+        });
+        const double b_up = T([&](MetalCommandStream& s) {
+            NaxDenseGemmArgs u{};
+            u.x = o.a.view(); u.w = w.w_up.view(); u.y = o.u.view(); u.m = M; u.n = w.W; u.k = w.RANK; u.tile = tile;
+            return N().dense_gemm(s, u);
+        });
+        const double b_mix = T([&](MetalCommandStream& s) {
+            HcMixArgs mx{};
+            mx.normed = o.normed.view(); mx.u = o.u.view(); mx.x_in = o.x_in.view(); mx.rows = M; mx.d_model = w.D;
+            mx.hc_count = w.HC;
+            return K().hc_mix(s, mx);
+        });
+        const double b_mixw = T([&](MetalCommandStream& s) {
+            HcMixWhtArgs wa{};
+            wa.normed = o.normed.view(); wa.u = o.u.view(); wa.sign_bits = w.signs.view(); wa.x_in = o.x_in.view();
+            wa.xt = o.xt.view(); wa.rows = M; wa.d_model = w.D; wa.hc_count = w.HC; wa.sign_mode = 1; wa.out_bf16 = true;
+            wa.tap = o.tap.view(); wa.tap_stride = c.tap_stride;
+            return K().hc_mix_wht128(s, wa);
+        });
+        const std::array<BufferView, 3> bd = {o.normed.view(), w.w_down.view(), o.a.view()};
+        const std::array<BufferView, 3> bi = {o.normed.view(), w.w_inj.view(), o.inj.view()};
+        const NaxKernel kd = t16 ? NaxKernel::HcDownAct16x64 : NaxKernel::HcDownAct64x64;
+        const double a_down = T([&](MetalCommandStream& s) {
+            p6o_dispatch(s, kd, w.RANK / 64u, tm, 128u, bd, p);
+            return Status::Ok();
+        });
+        Qw4HcNaxParams pk = p;
+        pk.splitk = kHcNaxDownSplitK16;
+        const std::array<BufferView, 3> bk = {o.normed.view(), w.w_down.view(), o.ws.view()};
+        const double a_part = T([&](MetalCommandStream& s) {
+            s.dispatch_threadgroups(N().pipeline(NaxKernel::HcDownPart16x64), w.RANK / 64u, (M + 15) / 16, pk.splitk, 128,
+                                    1, 1, bk.data(), 3u, &pk, sizeof(pk), 0);
+            return Status::Ok();
+        });
+        const bool r1 = M <= kHcNaxSmallRows;
+        const NaxKernel ki = r1 ? NaxKernel::HcInjActR1 : NaxKernel::HcInjAct;
+        const uint32_t gi = r1 ? M : (M + kHcNaxInjRows - 1) / kHcNaxInjRows;
+        const double a_inj = T([&](MetalCommandStream& s) {
+            p6o_dispatch(s, ki, gi, 1, w.HC * 32u, bi, p);
+            return Status::Ok();
+        });
+        const double a_dninj = T([&](MetalCommandStream& s) {
+            if (t16) {
+                s.dispatch_threadgroups(N().pipeline(NaxKernel::HcDownPart16x64), w.RANK / 64u, (M + 15) / 16, pk.splitk,
+                                        128, 1, 1, bk.data(), 3u, &pk, sizeof(pk), 0);
+            } else {
+                p6o_dispatch(s, kd, w.RANK / 64u, tm, 128u, bd, p);
+            }
+            p6o_dispatch(s, ki, gi, 1, w.HC * 32u, bi, p);
+            return Status::Ok();
+        });
+        const std::array<BufferView, 8> bu = {o.a.view(), w.w_up.view(), o.normed.view(), o.x_in.view(),
+                                              o.tap.view(), w.signs.view(), o.xt.view(), t16 ? o.ws.view() : o.normed.view()};
+        const bool u16 = M <= kHcNaxSmallRows;
+        const uint32_t ubm = u16 ? kHcNaxUpBm16 : kHcNaxUpBm64, utm = (M + ubm - 1) / ubm;
+        const uint32_t uthr = u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64;
+        Qw4HcNaxParams pu = p;
+        pu.swz_log = utm >= 8u ? 3u : (utm >= 4u ? 2u : 0u);
+        pu.splitk = t16 ? kHcNaxDownSplitK16 : 1u; // T16x64: time the split-K reduce prologue too
+        const double a_up = T([&](MetalCommandStream& s) {
+            p6o_dispatch(s, u16 ? NaxKernel::HcUpMix16x64 : NaxKernel::HcUpMix64x64, w.D / 128u, utm, uthr, bu, pu);
+            return Status::Ok();
+        });
+        const double a_upw = T([&](MetalCommandStream& s) {
+            p6o_dispatch(s, u16 ? NaxKernel::HcUpMix16x64TapWht : NaxKernel::HcUpMix64x64TapWht, w.D / 128u, utm, uthr,
+                         bu, pu);
+            return Status::Ok();
+        });
+        std::printf("  %6u | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f | %8.1f %8.1f %8.1f %8.1f %8.1f %8.1f\n", M, b_norm,
+                    b_down, b_inj, b_act, b_up, b_mix, b_mixw, a_down, a_part, a_inj, a_dninj, a_up, a_upw);
+        report(std::isfinite(a_up) && a_up > 0, "p6o profile M=%u ran", M);
+    }
+}
+
+void test_p6o_hc_nax() {
+    std::printf("\n== P6o: fused HcRead NAX (qw4_hc_down_act_nax / qw4_hc_inj_act_nax_p6o / qw4_hc_up_mix_nax) vs the "
+                "6-dispatch NAX hc_read: 0-bit, FP64 oracle, sentinels, rollback, paired ABBA ==\n");
+    OptsGuard og; // the fused chain is exercised regardless of DYNAMO_NO_P6O_HC_NAX
+    {
+        Qwen4NaxOpts o = N().opts();
+        o.p6o_hc_nax = true;
+        N().set_opts(o);
+    }
+    const P6oHcW w = p6o_make_weights();
+    const auto tile_for = [](uint32_t m) { return m <= 16u ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64; };
+    std::vector<P6oHcCase> cases;
+    for (uint32_t m : {8u, 9u, 12u, 16u, 64u, 100u, 1024u, 2048u}) {
+        cases.push_back({m, true, 0, false, 0, true, tile_for(m)});                       // attn / mlp HcRead
+        cases.push_back({m, true, 2048 + 64, true, (m & 1u) ? 2u : 1u, true, tile_for(m)}); // DynamoQ + AttnNext tap
+    }
+    cases.push_back({9, false, 0, false, 0, true, NaxDenseTile::T16x64});        // final mixer (no inj)
+    cases.push_back({12, true, 2048 + 4, false, 0, true, NaxDenseTile::T16x64}); // tap stride % 8 != 0 (masked path)
+    cases.push_back({100, true, 2048 + 8, false, 0, true, NaxDenseTile::T64x64}); // ragged 64x64 + tap
+    cases.push_back({100, true, 0, false, 0, true, NaxDenseTile::T16x64});      // multi-tile ragged 16x64
+    cases.push_back({64, true, 2048 + 4, true, 1, false, NaxDenseTile::T64x64}); // F32 xt + tap
+    cases.push_back({16, false, 0, true, 0, true, NaxDenseTile::T16x64});         // sign_mode 0, mixer
+    std::vector<P6oAcc> accs;
+    for (const P6oHcCase& c : cases) p6o_run_case(w, c, &accs);
+
+    std::printf("\n  -- accuracy summary (fused chain; FP64 oracle; xt vs FP64 WHT of x_in) --\n");
+    std::printf("  %6s %12s %12s %12s %12s %12s %12s %8s\n", "M", "x rel_l2", "x max_abs", "inj rel_l2", "inj max_abs",
+                "xt rel_l2", "xt max_abs", "0-bit");
+    for (size_t i = 0; i < accs.size(); ++i) {
+        const P6oAcc& a = accs[i];
+        char nm[160];
+        p6o_case_name(cases[i], nm, sizeof nm);
+        std::printf("  %6u %12.3e %12.3e %12.3e %12.3e %12.3e %12.3e %8s  %s\n", a.m, a.x_rel, a.x_abs, a.inj_rel,
+                    a.inj_abs, a.xt_rel, a.xt_abs, a.bit_ok ? "yes" : "NO", nm);
+    }
+
+    // Paired ABBA: A = fused hc_read_nax, B = 6-dispatch chain. GPU time + wall time per call.
+    std::printf("\n  -- paired ABBA (A = fused P6o, B = 6-dispatch NAX hc_read), cycle 0 dropped, ratio B / A --\n");
+    std::printf("  %-44s %10s %10s %8s %18s | %10s %10s %8s %18s\n", "workload", "A gpu us", "B gpu us", "gpu x",
+                "[min, max]", "A wall us", "B wall us", "wall x", "[min, max]");
+    double lg = 0, lw = 0;
+    int nb = 0;
+    for (uint32_t m : {8u, 9u, 12u, 16u, 64u, 1024u, 2048u}) {
+        for (int v = 0; v < 2; ++v) {
+            const P6oHcCase c = v == 0 ? P6oHcCase{m, true, 0, false, 0, true, tile_for(m)}
+                                       : P6oHcCase{m, true, 2048 + 64, true, 1, true, tile_for(m)};
+            Buf x = make_buf_from(rand_bf16(size_t(m + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+            P6oHcOut oa = p6o_alloc_out(w, m, c.tap_stride), ob = p6o_alloc_out(w, m, c.tap_stride);
+            auto ea = [&](MetalCommandStream& s) { return p6o_enc_fused(s, w, x, oa, c); };
+            auto eb = [&](MetalCommandStream& s) { return p6o_enc_base(s, w, x, ob, c); };
+            const uint32_t reps = m <= 64u ? 16u : (m <= 1024u ? 4u : 2u);
+            const P6oAbba r = p6o_abba(ea, eb, 8, reps);
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "M=%u %s tile=%s", m, v == 0 ? "plain   " : "wht+tap ", p6o_tile_name(c.tile));
+            std::printf("  %-44s %10.1f %10.1f %7.3fx [%6.3f, %6.3f] | %10.1f %10.1f %7.3fx [%6.3f, %6.3f]%s\n", nm,
+                        r.gpu.a_us, r.gpu.b_us, r.gpu.speedup, r.gpu.r_min, r.gpu.r_max, r.a_wall, r.b_wall, r.wall,
+                        r.w_min, r.w_max, r.gpu.r_min > 1.0 ? "  CLEAN WIN" : "");
+            report(std::isfinite(r.gpu.a_us) && r.gpu.a_us > 0 && std::isfinite(r.gpu.b_us) && r.gpu.b_us > 0,
+                   "p6o ABBA %s ran", nm);
+            if (m >= 1024u) {
+                // No-regression gate for the large-M prefill shapes (the exact ratios are in the table above).
+                report(r.gpu.speedup >= 0.98, "p6o ABBA %s: no regression (gpu median ratio %.3f >= 0.98, min %.3f)", nm,
+                       r.gpu.speedup, r.gpu.r_min);
+            }
+            lg += std::log(r.gpu.speedup);
+            lw += std::log(r.wall);
+            ++nb;
+        }
+    }
+    std::printf("  geomean over %d cells: gpu %.3fx, wall %.3fx\n", nb, std::exp(lg / nb), std::exp(lw / nb));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5051,6 +5732,8 @@ int main(int argc, char** argv) {
             {"p6n_gdn_profile", test_p6n_gdn_profile, false},
             {"p6n_gdn", test_p6n_gdn, false},
             {"p6n_audit", test_p6n_audit, true},
+            {"p6o_hc", test_p6o_hc_nax, false},
+            {"p6o_hc_prof", test_p6o_hc_profile, true},
         };
         int ran = 0;
         for (const T& t : tests) {

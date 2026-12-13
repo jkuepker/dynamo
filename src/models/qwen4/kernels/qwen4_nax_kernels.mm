@@ -38,6 +38,14 @@ inline uint64_t span(uint32_t rows, uint32_t stride, uint32_t width, uint32_t el
     return rows == 0 ? 0 : (uint64_t(rows - 1) * stride + width) * elem;
 }
 
+inline bool aligned8(const BufferView& v) noexcept {
+    return (v.gpu_addr & 7u) == 0;
+}
+
+inline bool views_overlap(const BufferView& a, const BufferView& b) noexcept {
+    return a.gpu_addr < b.gpu_addr + b.size && b.gpu_addr < a.gpu_addr + a.size;
+}
+
 inline uint64_t align256(uint64_t v) noexcept {
     return (v + 255u) & ~uint64_t(255u);
 }
@@ -155,6 +163,8 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6l_qsa_force_bq32 = env_flag("DYNAMO_P6L_QSA_FORCE_BQ32");
     opts_.p6m_gdn_split = env_flag("DYNAMO_P6M_GDN_SPLIT");
     opts_.p6m_qsa_bq4g8 = env_flag("DYNAMO_P6M_QSA_BQ4G8");
+    opts_.p6o_hc_nax = !env_flag("DYNAMO_NO_P6O_HC_NAX");
+    opts_.p6o_hc_splitk = !env_flag("DYNAMO_NO_P6O_HC_SPLITK");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
@@ -580,6 +590,185 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         }
         encode_sparse_span(cur, a.rows);
     }
+    return Status::Ok();
+}
+
+// =========================================================================================================
+// P6o fused HcRead (contract §3.2): rmsnorm | barrier | down_act + inj_act | barrier | up_mix (+ tap, + WHT-128)
+// =========================================================================================================
+Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k, const NaxHcReadArgs& a) const {
+    QW4N_REQUIRE(ready_, "nax hc_read: kernels not initialised");
+    QW4N_REQUIRE(a.rows > 0 && a.hc_count > 0 && a.hc_count <= 8, "nax hc_read: rows > 0, hc_count in 1..8");
+    QW4N_REQUIRE(a.rank > 0 && (a.rank % 8u) == 0, "nax hc_read: rank must be a positive multiple of 8");
+    QW4N_REQUIRE(a.d_model > 0 && (a.d_model % 128u) == 0, "nax hc_read: d_model must be a multiple of 128");
+    const uint32_t D = a.d_model, W = a.hc_count * D, R = a.rows;
+    const uint32_t os = or_default(a.out_stride, D);
+    const uint32_t ts = or_default(a.tap_stride, D);
+    const bool tap = a.tap.valid();
+    const NaxDenseTile tile = a.tile == NaxDenseTile::Auto ? NaxDenseTile::T64x64 : a.tile;
+    QW4N_REQUIRE(tile == NaxDenseTile::T64x64 || tile == NaxDenseTile::T16x64, "nax hc_read: tile must be T16x64 | T64x64");
+    QW4N_REQUIRE(os >= D && (!tap || ts >= D), "nax hc_read: stride smaller than row");
+    QW4N_REQUIRE(has(a.x, uint64_t(R) * W * 2u) && has(a.w_norm, uint64_t(W) * 2u), "nax hc_read: x / w_norm view too small");
+    QW4N_REQUIRE(has(a.w_down, uint64_t(a.rank) * W * 2u) && aligned16(a.w_down) &&
+                     has(a.w_up, uint64_t(W) * a.rank * 2u) && aligned16(a.w_up),
+                 "nax hc_read: w_down / w_up view too small / unaligned");
+    QW4N_REQUIRE(has(a.normed, uint64_t(R) * W * 2u) && aligned16(a.normed), "nax hc_read: normed view too small / unaligned");
+    QW4N_REQUIRE(has(a.a, uint64_t(R) * a.rank * 2u) && aligned16(a.a), "nax hc_read: a view too small / unaligned");
+    QW4N_REQUIRE(has(a.x_in, span(R, os, D, 2)) && aligned8(a.x_in), "nax hc_read: x_in view too small / unaligned");
+    if (a.has_inj) {
+        QW4N_REQUIRE(has(a.w_inj, uint64_t(a.hc_count) * W * 2u) && aligned16(a.w_inj) &&
+                         has(a.inj, uint64_t(R) * a.hc_count * 2u),
+                     "nax hc_read: w_inj / inj view too small / unaligned");
+    }
+    if (tap) {
+        QW4N_REQUIRE(has(a.tap, span(R, ts, D, 2)) && aligned8(a.tap), "nax hc_read: tap view too small / unaligned");
+    }
+    if (a.wht) {
+        QW4N_REQUIRE(a.sign_mode <= 2u, "nax hc_read: sign_mode must be 0..2");
+        QW4N_REQUIRE((os % 4u) == 0 && (!tap || (ts % 4u) == 0), "nax hc_read: wht needs out / tap strides % 4 == 0");
+        QW4N_REQUIRE(has(a.xt, uint64_t(R) * D * (a.xt_bf16 ? 2u : 4u)) && (a.xt_bf16 ? aligned8(a.xt) : aligned16(a.xt)),
+                     "nax hc_read: xt view too small / unaligned");
+        QW4N_REQUIRE(!views_overlap(a.x_in, a.xt) && (!tap || !views_overlap(a.tap, a.xt)),
+                     "nax hc_read: xt must not alias x_in / tap");
+        if (a.sign_mode == 1u) {
+            QW4N_REQUIRE(has(a.sign_bits, uint64_t(D / 32u) * 4u) && (a.sign_bits.gpu_addr & 3u) == 0,
+                         "nax hc_read: sign_mode 1 needs aligned sign_bits");
+        }
+    }
+
+    RmsNormArgs n{};
+    n.x = a.x; n.w = a.w_norm; n.y = a.normed; n.rows = R; n.n_seg = a.hc_count; n.seg_len = D;
+    n.w_len = W; n.add_one = true; n.eps = a.eps;
+    {
+        const Status st = k.rmsnorm(s, n);
+        if (!st.ok()) return st;
+    }
+    barrier(s);
+
+    const bool t16 = tile == NaxDenseTile::T16x64;
+    const uint32_t bm = t16 ? 16u : 64u;
+    const uint32_t tiles_m = ceil_div(R, bm);
+    const uint32_t swz = tiles_m >= 8u ? 3u : (tiles_m >= 4u ? 2u : 0u);
+
+    if (!opts_.p6o_hc_nax) {
+        // Rollback: the 6-dispatch NAX chain of qwen4_graph.cpp (rmsnorm | dense down + GEMV inj | lowrank_act |
+        // dense up | hc_mix(_tap) / hc_mix(_tap)_wht128).
+        QW4N_REQUIRE(has(a.d, uint64_t(R) * a.rank * 2u) && aligned16(a.d) && has(a.u, uint64_t(R) * W * 2u) &&
+                         aligned16(a.u) && (!a.has_inj || has(a.inj_raw, uint64_t(R) * a.hc_count * 2u)),
+                     "nax hc_read (rollback): d / u / inj_raw scratch too small / unaligned");
+        QW4N_REQUIRE(!a.wht || os == D, "nax hc_read (rollback): wht needs a contiguous x_in");
+        NaxDenseGemmArgs g{};
+        g.x = a.normed; g.w = a.w_down; g.y = a.d; g.m = R; g.n = a.rank; g.k = W; g.tile = tile;
+        {
+            const Status st = dense_gemm(s, g);
+            if (!st.ok()) return st;
+        }
+        if (a.has_inj) {
+            Bf16GemvArgs gi{};
+            gi.x = a.normed; gi.w = a.w_inj; gi.y = a.inj_raw; gi.rows = R; gi.n = a.hc_count; gi.k = W;
+            const Status st = k.bf16_gemv(s, gi);
+            if (!st.ok()) return st;
+        }
+        barrier(s);
+        HcLowrankActArgs la{};
+        la.d = a.d; la.a = a.a; la.inj_raw = a.inj_raw; la.inj = a.inj;
+        la.rows = R; la.rank = a.rank; la.hc_count = a.hc_count; la.has_inj = a.has_inj;
+        {
+            const Status st = k.hc_lowrank_act(s, la);
+            if (!st.ok()) return st;
+        }
+        barrier(s);
+        NaxDenseGemmArgs gu{};
+        gu.x = a.a; gu.w = a.w_up; gu.y = a.u; gu.m = R; gu.n = W; gu.k = a.rank; gu.tile = tile;
+        {
+            const Status st = dense_gemm(s, gu);
+            if (!st.ok()) return st;
+        }
+        barrier(s);
+        if (a.wht) {
+            HcMixWhtArgs wa{};
+            wa.normed = a.normed; wa.u = a.u; wa.sign_bits = a.sign_bits; wa.x_in = a.x_in; wa.xt = a.xt;
+            wa.rows = R; wa.d_model = D; wa.hc_count = a.hc_count; wa.sign_mode = a.sign_mode; wa.seed = a.seed;
+            wa.out_bf16 = a.xt_bf16;
+            if (tap) {
+                wa.tap = a.tap;
+                wa.tap_stride = ts;
+            }
+            return k.hc_mix_wht128(s, wa);
+        }
+        HcMixArgs mx{};
+        mx.normed = a.normed; mx.u = a.u; mx.x_in = a.x_in; mx.rows = R; mx.d_model = D; mx.hc_count = a.hc_count;
+        mx.out_stride = os;
+        if (tap) {
+            mx.tap = a.tap;
+            mx.tap_stride = ts;
+        }
+        return k.hc_mix(s, mx);
+    }
+
+    Qw4HcNaxParams p{};
+    p.m = R;
+    p.d_model = D;
+    p.hc_count = a.hc_count;
+    p.rank = a.rank;
+    p.n_stride = W;
+    p.a_stride = a.rank;
+    p.out_stride = os;
+    p.tap_stride = tap ? ts : 0u;
+    p.inj_stride = a.hc_count;
+    p.sign_mode = a.wht ? a.sign_mode : 0u;
+    p.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
+    p.seed_hi = static_cast<uint32_t>(a.seed >> 32);
+    p.xt_bf16 = a.xt_bf16 ? 1u : 0u;
+    p.xt_stride = D;
+    p.swz_log = swz;
+    p.splitk = 1u;
+
+    // T16x64 (<= 16-row passes): split-K down (64 threadgroups at M <= 16 instead of 4); the up-mix prologue reduces.
+    const uint32_t S = kHcNaxDownSplitK16; // <= kQw4HcSplitKMax (16) in qw4_hc_prefill_nax.metal
+    const bool splitk = t16 && opts_.p6o_hc_splitk && (W % (S * 8u)) == 0 && aligned16(a.ws) &&
+                        has(a.ws, nax_hc_read_workspace_bytes(R, a.rank, tile));
+    if (splitk) {
+        p.splitk = S;
+        const std::array<BufferView, 3> b = {a.normed, a.w_down, a.ws};
+        encode(s, pipeline(NaxKernel::HcDownPart16x64), ceil_div(a.rank, 64u), tiles_m, S, 128, b, p);
+    } else {
+        // Single-pass down. Small passes (rows <= kHcNaxSmallRows) use the 16-row tile even when T64x64 is pinned:
+        // 4x the threadgroups, same per-row bits (G0: 0-bit vs the dense 64x64 down + row invariance across the
+        // threshold, M = 64 vs M = 101).
+        const bool d16 = t16 || R <= kHcNaxSmallRows;
+        const uint32_t dtm = ceil_div(R, d16 ? 16u : 64u);
+        p.swz_log = dtm >= 8u ? 3u : (dtm >= 4u ? 2u : 0u);
+        const std::array<BufferView, 3> b = {a.normed, a.w_down, a.a};
+        encode(s, pipeline(d16 ? NaxKernel::HcDownAct16x64 : NaxKernel::HcDownAct64x64), ceil_div(a.rank, 64u), dtm, 1,
+               128, b, p);
+    }
+    if (a.has_inj) {
+        // Same inputs as down_act, disjoint outputs: no barrier between the two.
+        const std::array<BufferView, 3> b = {a.normed, a.w_inj, a.inj};
+        const bool r1 = R <= kHcNaxSmallRows;
+        encode(s, pipeline(r1 ? NaxKernel::HcInjActR1 : NaxKernel::HcInjAct), r1 ? R : ceil_div(R, kHcNaxInjRows), 1, 1,
+               a.hc_count * 32u, b, p);
+    }
+    barrier(s);
+    // Up-mix variant by pass size (bit-identical either way): 16-row tiles for small passes, 32-row tiles otherwise.
+    const bool u16 = R <= kHcNaxSmallRows;
+    NaxKernel uk;
+    if (a.wht) {
+        uk = tap ? (u16 ? NaxKernel::HcUpMix16x64TapWht : NaxKernel::HcUpMix64x64TapWht)
+                 : (u16 ? NaxKernel::HcUpMix16x64Wht : NaxKernel::HcUpMix64x64Wht);
+    } else {
+        uk = tap ? (u16 ? NaxKernel::HcUpMix16x64Tap : NaxKernel::HcUpMix64x64Tap)
+                 : (u16 ? NaxKernel::HcUpMix16x64 : NaxKernel::HcUpMix64x64);
+    }
+    const BufferView sb = (a.wht && a.sign_mode == 1u) ? a.sign_bits : a.normed;
+    const std::array<BufferView, 8> b = {a.a, a.w_up, a.normed, a.x_in, tap ? a.tap : a.x_in, sb,
+                                         a.wht ? a.xt : a.x_in, splitk ? a.ws : a.normed};
+    // Producer / consumer up-mix: BM x 128 tiles (BM = 16 | 32), (producers + 4 consumers) simdgroups.
+    const uint32_t ubm = u16 ? kHcNaxUpBm16 : kHcNaxUpBm64;
+    const uint32_t utm = ceil_div(R, ubm);
+    p.swz_log = utm >= 8u ? 3u : (utm >= 4u ? 2u : 0u);
+    encode(s, pipeline(uk), D / 128u, utm, 1, u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64, b, p);
     return Status::Ok();
 }
 

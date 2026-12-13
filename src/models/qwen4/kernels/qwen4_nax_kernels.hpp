@@ -21,6 +21,7 @@
 #include "../../../../shaders/qwen4/qw4_nax_common.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace dynamo::qwen4 {
@@ -49,6 +50,20 @@ enum class NaxKernel : uint32_t {
     AttnSparseBq2G8, // Phase L2: QSA sparse attention BQ=2 x G<=8 NAX (128T)
     AttnSparseBq4G8, // Phase M: QSA sparse attention BQ=4 x G<=8 NAX (256T)
     GdnPrepP6m,      // Phase M: Split-precision GdnPrep (hi-only NAX, full FP32 T & GdnScan)
+    // P6o fused HcRead (shaders/qwen4/qw4_hc_prefill_nax.metal)
+    HcDownAct64x64,
+    HcDownAct16x64,
+    HcInjAct,
+    HcUpMix64x64,
+    HcUpMix16x64,
+    HcUpMix64x64Tap,
+    HcUpMix16x64Tap,
+    HcUpMix64x64Wht,
+    HcUpMix16x64Wht,
+    HcUpMix64x64TapWht,
+    HcUpMix16x64TapWht,
+    HcDownPart16x64,
+    HcInjActR1,
     Count
 };
 
@@ -76,6 +91,19 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_attn_prefill_nax_sparse_bq2g8",
     "qw4_attn_prefill_nax_sparse_bq4g8",
     "qw4_gdn_prefill_nax_prep_p6m",
+    "qw4_hc_down_act_nax_64x64",
+    "qw4_hc_down_act_nax_16x64",
+    "qw4_hc_inj_act_nax_p6o",
+    "qw4_hc_up_mix_nax_64x64",
+    "qw4_hc_up_mix_nax_16x64",
+    "qw4_hc_up_mix_nax_64x64_tap",
+    "qw4_hc_up_mix_nax_16x64_tap",
+    "qw4_hc_up_mix_nax_64x64_wht128",
+    "qw4_hc_up_mix_nax_16x64_wht128",
+    "qw4_hc_up_mix_nax_64x64_tap_wht128",
+    "qw4_hc_up_mix_nax_16x64_tap_wht128",
+    "qw4_hc_down_part_nax_16x64",
+    "qw4_hc_inj_act_nax_p6o_r1",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -92,6 +120,8 @@ struct Qwen4NaxOpts {
     bool     p6m_gdn_split      = false; // DYNAMO_P6M_GDN_SPLIT=1 (opt-in ABBA; state rel_l2 ~2.5e-4 > 1e-4 G0)
     bool     p6m_qsa_bq4g8      = false; // DYNAMO_P6M_QSA_BQ4G8=1 (opt-in ABBA)
     uint32_t p6m_qsa_bq32_cutoff = 4096u; // DYNAMO_P6M_QSA_CUTOFF
+    bool     p6o_hc_nax         = true;  // !DYNAMO_NO_P6O_HC_NAX: hc_read_nax() fused 4-dispatch chain (off: 6-dispatch)
+    bool     p6o_hc_splitk      = true;  // !DYNAMO_NO_P6O_HC_SPLITK: T16x64 split-K down (off: 0-bit single-pass down)
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -123,6 +153,95 @@ struct NaxDenseGemmArgs {
     uint32_t     inj_stride    = 0; // 0 => hc_count
     NaxDenseTile tile          = NaxDenseTile::Auto;
     uint32_t     swz_log       = UINT32_MAX; // UINT32_MAX => auto
+};
+
+// ---------------------------------------------------------------------------------------------------------
+// P6o fused HcRead on the NAX (contract §3.2; shaders/qwen4/qw4_hc_prefill_nax.metal):
+//   rmsnorm(X -> N) | barrier | a = act1(rA(N . W_dn^T)) [qw4_hc_down_act_nax_*] + inj = act2(rA(N . W_inj^T))
+//   [qw4_hc_inj_act_nax_p6o] | barrier | x_in = mix(N, rA(a . W_up^T)) (+ tap, + WHT-128 xt) [qw4_hc_up_mix_nax_*]
+// 4 dispatches / 2 barriers; d, inj_raw and u never touch memory.
+//   T64x64 (prefill): 0-bit identical (a, inj, x_in, tap) to the 6-dispatch NAX chain rmsnorm | dense down + GEMV inj
+//     | qw4_hc_lowrank_act | dense up | qw4_hc_mix(_tap) (/ qw4_hc_mix(_tap)_wht128) at the same tile.
+//   T16x64 (<= 16-row decode / verify batches): split-K down (S = 16, F32 partials in `ws`, reduced + act1 in the
+//     up-mix prologue) => tolerance-exact a / x_in (inj, normed still 0-bit); DYNAMO_NO_P6O_HC_SPLITK=1 (or no `ws`)
+//     runs the single-pass 16x64 down and is 0-bit as well.
+// The tile must be PINNED by the caller (never derived from the pass size) so a row never depends on M (cold ==
+// resumed on the 64 grid). The up-mix / inj variants ARE chosen by pass size (rows <= 64: 16-row up-mix, 1-row inj),
+// which is bit-neutral. Rollback (opts().p6o_hc_nax == false, DYNAMO_NO_P6O_HC_NAX=1): the 6-dispatch chain on the
+// d / u / inj_raw scratch.
+// ---------------------------------------------------------------------------------------------------------
+struct Qw4HcNaxParams {          // == struct Qw4HcNaxParams in shaders/qwen4/qw4_hc_prefill_nax.metal
+    uint32_t m;
+    uint32_t d_model;
+    uint32_t hc_count;
+    uint32_t rank;
+    uint32_t n_stride;
+    uint32_t a_stride;
+    uint32_t out_stride;
+    uint32_t tap_stride;
+    uint32_t inj_stride;
+    uint32_t sign_mode;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t xt_bf16;
+    uint32_t xt_stride;
+    uint32_t swz_log;
+    uint32_t splitk;
+};
+static_assert(sizeof(Qw4HcNaxParams) == 64, "Qw4HcNaxParams layout (qw4_hc_prefill_nax.metal)");
+inline constexpr uint32_t kHcNaxInjRows = 8; // == kQw4HcInjRT (qw4_hc_inj_act_nax_p6o rows per threadgroup)
+// qw4_hc_up_mix_nax_* producer / consumer geometry (BM x 128 output tiles): T64x64 => BM = 32, 1 stream per stage
+// (4 producer + 4 consumer simdgroups); small passes => BM = 16, one 16 x 128 op of 2 simdgroups per stream
+// (2 producer + 4 consumer simdgroups).
+inline constexpr uint32_t kHcNaxUpBm64 = 32, kHcNaxUpThreads64 = 256;
+inline constexpr uint32_t kHcNaxUpBm16 = 16, kHcNaxUpThreads16 = 192;
+// Passes of <= kHcNaxSmallRows rows use the 16-row up-mix and the 1-row inj variant regardless of the pinned tile
+// (up-mix / inj bits are tile-independent: same NAX accumulation, same GEMV chain), only the down follows the tile.
+inline constexpr uint32_t kHcNaxSmallRows = 64;
+// T16x64 split-K of the down GEMM (qw4_hc_down_part_nax_16x64): K / 16 per threadgroup, F32 partials [16, rows, rank].
+inline constexpr uint32_t kHcNaxDownSplitK16 = 16;
+
+// Bytes of NaxHcReadArgs::ws for (rows, rank, tile): the T16x64 split-K partials, 0 for T64x64.
+inline uint64_t nax_hc_read_workspace_bytes(uint32_t rows, uint32_t rank, NaxDenseTile tile) {
+    return tile == NaxDenseTile::T16x64 ? uint64_t(kHcNaxDownSplitK16) * rows * rank * 4u : 0u;
+}
+static_assert(offsetof(Qw4HcNaxParams, n_stride) == 16 && offsetof(Qw4HcNaxParams, inj_stride) == 32 &&
+                  offsetof(Qw4HcNaxParams, sign_mode) == 36 && offsetof(Qw4HcNaxParams, xt_bf16) == 48 &&
+                  offsetof(Qw4HcNaxParams, swz_log) == 56 && offsetof(Qw4HcNaxParams, splitk) == 60,
+              "Qw4HcNaxParams offsets (qw4_hc_prefill_nax.metal)");
+
+struct NaxHcReadArgs {
+    BufferView   x;                 // BF16 [rows, hc * D] HC streams (contiguous rows)
+    BufferView   w_norm;            // BF16 [hc * D] (1 + w, grouped per stream)
+    BufferView   w_down;            // BF16 [rank, hc * D]
+    BufferView   w_up;              // BF16 [hc * D, rank]
+    BufferView   w_inj;             // BF16 [hc, hc * D] (has_inj)
+    BufferView   normed;            // scratch BF16 [rows, hc * D]
+    BufferView   a;                 // scratch BF16 [rows, rank] (activated low-rank vector)
+    BufferView   x_in;              // out BF16 [rows, out_stride]
+    BufferView   inj;               // out BF16 [rows, hc] (has_inj)
+    BufferView   tap;               // optional out BF16 [rows, tap_stride] (same bits as x_in)
+    // DynamoQ WHT-128 epilogue (wht): xt = rotate(x_in) = H_128^⊕(sigma ⊙ x_in), unnormalized.
+    BufferView   sign_bits;         // U32 [D / 32] (sign_mode 1)
+    BufferView   xt;                // out BF16 | F32 [rows, D] (must not alias x_in)
+    // T16x64 split-K partials F32 [16, rows, rank] (>= nax_hc_read_workspace_bytes; when absent or too small the
+    // single-pass down runs). 16-byte aligned.
+    BufferView   ws;
+    // Rollback scratch (6-dispatch chain only): d [rows, rank], u [rows, hc * D], inj_raw [rows, hc].
+    BufferView   d, u, inj_raw;
+    uint32_t     rows       = 1;
+    uint32_t     d_model    = 2048; // % 128 == 0
+    uint32_t     hc_count   = 4;    // 1..8
+    uint32_t     rank       = 256;  // % 8 == 0
+    uint32_t     out_stride = 0;    // 0 => d_model
+    uint32_t     tap_stride = 0;    // 0 => d_model
+    float        eps        = kRmsEps;
+    bool         has_inj    = true;
+    bool         wht        = false;
+    bool         xt_bf16    = true;
+    uint32_t     sign_mode  = 2;    // 0 none | 1 SIGN_BITS | 2 seeded
+    uint64_t     seed       = 0;
+    NaxDenseTile tile       = NaxDenseTile::T64x64; // T16x64 | T64x64 (Auto => T64x64)
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -272,6 +391,10 @@ public:
     //                     later rows attend the QSA-selected groups + the incomplete-group tail (sel / sel_count
     //                     from Qwen4Kernels::qsa_topk). Requires head_dim == 256 and page_tokens % 32 == 0.
     Status attention(MetalCommandStream& s, const AttnArgs& a, uint32_t budget_groups = kQsaBudgetGroups) const;
+
+    // P6o fused HcRead (see NaxHcReadArgs). `k` encodes the shared qw4_rmsnorm (and the rollback chain's IEEE
+    // stages). Composite op: inserts its own barriers; the caller barriers before reading x_in / inj / tap / xt.
+    Status hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k, const NaxHcReadArgs& a) const;
 
 private:
     std::array<MetalPipeline, static_cast<size_t>(NaxKernel::Count)> pipes_{};
