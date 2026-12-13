@@ -30,6 +30,8 @@
 //   DYNAMO_NO_P6G_GEMV_R16=1      : STRICT GEMV capped back to R <= 8 (linear()'s strict loop chunks by 8).
 //   DYNAMO_NO_P6C_DQ_I2_NAX=1     : INT2 prefill routes through the STRICT GEMV path (toolchains without metal4.1;
 //                                   also automatic when dyn_dq_gemm_nax_i2 is absent from the metallib) ("P6QN").
+//   DYNAMO_NO_P6O_DQ_GEMV_TGX=1   : gemv() rows 3..8 always run the baseline dyn_dq_gemv_{i8,i4} (no P6O exact-R TGX / XR
+//                                   kernels; all are 0-bit identical, so this is a pure speed rollback).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): WHT-128 -> int8 + s_x, `int8 x int{8,4,2} ->
 //                                   int32` for M >= 64 rows (salt "P6A8"). Lossy; FAST benchmark option.
 
@@ -66,6 +68,9 @@ struct DqOpts {
     bool p6h_dq_nax_opt = true;
     // !DYNAMO_NO_P6K_DQ_NAX: Phase K Bf16-A p0-only + half scale preload + float4 scale hoist (bitwise 0-bit).
     bool p6k_dq_nax_opt = true;
+    // !DYNAMO_NO_P6O_DQ_GEMV_TGX: gemv() routes the measured-winner (bits, R = 3..8, sg_split) cells of
+    // dq_gemv_p6o_route() to the P6O exact-R kernels (TG-staged TGX | direct XR / XRN; all 0-bit identical to the baseline).
+    bool p6o_dq_gemv_tgx = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -101,6 +106,18 @@ enum class DqKernel : uint32_t {
     GemvR16I8, GemvR16I4, GemvR16I2,        //                            RMAX = 16
     NaxBm16ArgmaxI8,                        // dyn_dq_gemm_nax.metal: fused BM=16 INT8 LM-head argmax, stage 1 (FAST)
     ArgmaxBlocks,                           // dyn_dq_gemm_nax.metal: stage 2 / FP32 row argmax (lowest-id tie-break)
+    GemvTgxR3I8, GemvTgxR4I8, GemvTgxR5I8,  // dyn_dq_gemv.metal: P6O TG-staged x~, monomorphic R = 3..8 (FULL_R)
+    GemvTgxR6I8, GemvTgxR7I8, GemvTgxR8I8,
+    GemvTgxR3I4, GemvTgxR4I4, GemvTgxR5I4,
+    GemvTgxR6I4, GemvTgxR7I4, GemvTgxR8I4,
+    GemvXrR3I8, GemvXrR4I8, GemvXrR5I8,     // dyn_dq_gemv.metal: P6O direct-x~ exact R = 3..8 (FULL_R), native NR
+    GemvXrR6I8, GemvXrR7I8, GemvXrR8I8,
+    GemvXrR3I4, GemvXrR4I4, GemvXrR5I4,
+    GemvXrR6I4, GemvXrR7I4, GemvXrR8I4,
+    GemvXrnR3I8, GemvXrnR4I8, GemvXrnR5I8,  //                    ... alternate NR (i8: 2, i4: 1)
+    GemvXrnR6I8, GemvXrnR7I8, GemvXrnR8I8,
+    GemvXrnR3I4, GemvXrnR4I4, GemvXrnR5I4,
+    GemvXrnR6I4, GemvXrnR7I4, GemvXrnR8I4,
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -111,6 +128,8 @@ DqKernel    dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept;  // mono
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
+// P6O exact-R kernels (bits 8 | 4, rows 3..8); variant kDqGemvP6oTgx | kDqGemvP6oXr | kDqGemvP6oXrn.
+DqKernel    dq_gemv_p6o_kernel(uint32_t variant, uint32_t bits, uint32_t rows) noexcept;
 
 // =====================================================================================================================
 // Shader parameter PODs (byte-identical to the `constant` structs in shaders/common/dyn_dq.h)
@@ -247,6 +266,63 @@ constexpr DqGemvPlan dq_gemv_plan([[maybe_unused]] uint32_t bits, uint32_t rows,
 constexpr uint32_t dq_gemv_r16_tg_bytes(uint32_t rows_per_tg, uint32_t sg_split, uint32_t rmax) noexcept {
     return sg_split > 1 ? sg_split * rows_per_tg * rmax * 4 : 16;
 }
+// P6O exact-R GEMV variants (rows 3..8, bits 8 | 4; DqGemvArgs::p6o forces one, 0 = production routing):
+//   kDqGemvP6oBase : baseline dyn_dq_gemv_{i8,i4} (RMAX ladder 1 | 2 | 4 | 8 with runtime row predicates)
+//   kDqGemvP6oTgx  : dyn_dq_gemv_tgx_r<R>_*  threadgroup-staged x~ (<= 4 KiB), monomorphic FULL_R, native NR
+//   kDqGemvP6oXr   : dyn_dq_gemv_xr_r<R>_*   direct x~, one FULL_R RMAX = R instantiation, native NR (i8 1 | i4 2)
+//   kDqGemvP6oXrn  : dyn_dq_gemv_xrn_r<R>_*  as Xr with the alternate NR (i8 2 | i4 1) => rows_per_tg x2 | /2
+// All share the baseline's S / Q / LG (fixed per (N, K, bits)), hence the per-(row, n) chunk schedule, fma chain, xor tree
+// and Q / S combine order => row t of every variant == the 1-row baseline decode at t, 0-bit.
+inline constexpr uint32_t kDqGemvP6oAuto = 0, kDqGemvP6oBase = 1, kDqGemvP6oTgx = 2, kDqGemvP6oXr = 3, kDqGemvP6oXrn = 4;
+inline constexpr uint32_t kDqGemvTgxStageFloats = 1024;  // DQ_GEMV_TGX_STAGE_FLOATS (4 KiB)
+inline constexpr uint32_t kDqGemvP6oMinRows = 3, kDqGemvP6oMaxRows = 8;
+// NR of a P6O variant (grid-only; see dq_gemv_run's NRX).
+constexpr uint32_t dq_gemv_p6o_nr(uint32_t variant, uint32_t bits) noexcept {
+    const uint32_t nr = dq_gemv_rows_per_slot(bits);
+    return variant == kDqGemvP6oXrn ? (nr == 1 ? 2u : 1u) : nr;
+}
+constexpr uint32_t dq_gemv_p6o_rows_per_tg(uint32_t variant, uint32_t k, uint32_t bits, uint32_t split_k,
+                                           uint32_t sg_split) noexcept {
+    return dq_gemv_rows_per_tg(k, bits, split_k, sg_split) / dq_gemv_rows_per_slot(bits) * dq_gemv_p6o_nr(variant, bits);
+}
+// TGX threadgroup(0) = max(x~ staging, Q > 1 combine) FP32 (the combine aliases the staging buffer). Staging = RB rows x
+// Q slices x LG x EPC floats, RB = min(rows, 1024 / (Q * LG * EPC)).
+constexpr uint32_t dq_gemv_tgx_tg_bytes(uint32_t k, uint32_t bits, uint32_t split_k, uint32_t sg_split,
+                                        uint32_t rows) noexcept {
+    const uint32_t s = split_k == 0 ? 1 : split_k;
+    const uint32_t q = sg_split == 0 ? 1 : sg_split;
+    const uint32_t qwf = q * dq_gemv_lanes_per_row(dq_gemv_chunks_per_row(k, bits) / s / q) * (128 / bits);
+    const uint32_t rb_max = kDqGemvTgxStageFloats / qwf;
+    const uint32_t rb = rows < rb_max ? rows : (rb_max == 0 ? 1 : rb_max);
+    const uint32_t stage = rb * qwf * 4;
+    const uint32_t red = q > 1 ? q * dq_gemv_rows_per_tg(k, bits, split_k, sg_split) * rows * 4 : 0;
+    const uint32_t b = stage > red ? stage : red;
+    return b < 16 ? 16 : (b + 15) & ~15u;
+}
+// Production routing (DqOpts::p6o_dq_gemv_tgx, DqGemvArgs::p6o == 0): variant per [bits == 8 ? 0 : 1][log2 Q][rows]
+// (0 / 1 = baseline). Rule (fixed before measuring): a (bits, Q, R) cell routes to the fastest P6O variant only if it is
+// >= 1.03x the baseline in the within-process paired ABBA (`test_kernels_dq bench_tgx`, cycle 0 dropped) on EVERY measured
+// Qwen4 shape with that (bits, Q) — [N, K] = [8192, 2048], [4096, 2048], [2048, 4096], [2048, 2048].
+// Per cell the variant with the best worst-shape speedup, required to hold in BOTH runs (fleetq #18187 x8 cycles, #18190
+// x12 cycles). TGX (staged) never qualified (0.58..1.02x). i4 XRN (NR 1): 1.27..1.79x everywhere. i8 XR: 1.06..1.32x at
+// R >= 4 (R = 4 at Q = 1: XRN 1.10..1.14x). i8 R = 3 stays baseline (Q = 1: XR 1.014x on [4096, 2048] in #18190; Q = 2:
+// XR 0.956..0.960x on [2048, 4096]). i8 Q = 4 has no measured shape => baseline.
+inline constexpr uint8_t kDqGemvP6oRoute[2][3][9] = {
+    // R:  0  1  2  3  4  5  6  7  8
+    {{0, 0, 0, 0, 4, 3, 3, 3, 3},   // i8 Q = 1: R4 XRN, R5..8 XR
+     {0, 0, 0, 0, 3, 3, 3, 3, 3},   // i8 Q = 2: R4..8 XR
+     {0, 0, 0, 0, 0, 0, 0, 0, 0}},  // i8 Q = 4: not measured
+    {{0, 0, 0, 4, 4, 4, 4, 4, 4},   // i4 Q = 1: XRN
+     {0, 0, 0, 4, 4, 4, 4, 4, 4},   // i4 Q = 2: XRN
+     {0, 0, 0, 4, 4, 4, 4, 4, 4}},  // i4 Q = 4: XRN
+};
+// Routed variant (kDqGemvP6oBase when not routed).
+constexpr uint32_t dq_gemv_p6o_route(uint32_t bits, uint32_t rows, uint32_t sg_split) noexcept {
+    if ((bits != 8 && bits != 4) || rows < kDqGemvP6oMinRows || rows > kDqGemvP6oMaxRows) return kDqGemvP6oBase;
+    const uint32_t qi = sg_split >= 4 ? 2u : sg_split == 2 ? 1u : 0u;
+    const uint32_t v = kDqGemvP6oRoute[bits == 8 ? 0 : 1][qi][rows];
+    return v >= kDqGemvP6oTgx ? v : kDqGemvP6oBase;
+}
 // STRICT GEMV K-splits, fixed per (N, K, bits) — NEVER a function of R (rows-exact contract):
 //   dq_gemv_sg_split(n, k, bits, S): Q in {1, 2, 4} simdgroups of one threadgroup split each row's K slice (combined
 //     in threadgroup memory, ascending). Doubles Q while the grid has < 160 threadgroups (~4 per M5 Max core) and
@@ -316,6 +392,9 @@ struct DqGemvArgs {
     // 0 = auto (R <= 8: dyn_dq_gemv_{i8,i4,i2}; R > 8: dq_gemv_plan); 1 | 6 | 8 | 10 | 12 | 16: single pass, see
     // dq_gemv_mono_rmax (tests / benchmarks; valid for any R <= the kernel's RMAX).
     uint32_t   r16_variant = 0;
+    // P6O (rows <= 8, r16_variant == 0): kDqGemvP6oAuto (DqKernels::gemv_p6o: p6o_dq_gemv_tgx && dq_gemv_p6o_route) |
+    // kDqGemvP6oBase forces dyn_dq_gemv_{i8,i4,i2} | kDqGemvP6oTgx / Xr / Xrn force that kernel (bits 8 | 4, rows 3..8).
+    uint32_t   p6o = kDqGemvP6oAuto;
 };
 
 // FAST NAX GEMM (bfloat x int{8,4,2}).
@@ -421,6 +500,11 @@ public:
     // ---------------- STRICT ----------------
     Status wht_rows(MetalCommandStream& s, const DqWhtArgs& a);
     Status gemv(MetalCommandStream& s, const DqGemvArgs& a);  // split_k > 1 => + reduce (own barrier)
+    // The variant gemv() dispatches for `rows` rows (r16_variant == 0, the given DqGemvArgs::p6o / split_k):
+    // kDqGemvP6oBase (baseline kernel) | kDqGemvP6oTgx | kDqGemvP6oXr | kDqGemvP6oXrn. In auto mode the rollback flag
+    // DYNAMO_NO_P6O_DQ_GEMV_TGX (p6o_dq_gemv_tgx = false) always yields kDqGemvP6oBase.
+    uint32_t gemv_p6o(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k, uint32_t split_k = 0,
+                      uint32_t p6o = kDqGemvP6oAuto) const;
     Status row_i4_gather(MetalCommandStream& s, const DqRowGatherArgs& a);
 
     // ---------------- FAST ----------------
