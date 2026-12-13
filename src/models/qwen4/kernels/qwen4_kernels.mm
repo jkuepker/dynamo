@@ -148,6 +148,17 @@ constexpr uint32_t kM5QsaSliceMaxRows = 16;
 // (1.986x vs BF16), R = 2..3 -> batched (1.326x / 1.137x), R >= 4 -> BF16 lm_head + argmax (= baseline). These
 // wins assume all rows screen; a model with a high per-row fallback rate should lower _hi. All routes are 0-bit.
 
+// ---- P6o p6o_hc_decode (DYNAMO_NO_P6O_HC_DECODE=1 reverts; also off under DYNAMO_NO_P6M_HC_OPT=1). Every kernel is
+// 0-bit identical to the p6o-off dispatch it replaces (tests/qwen4/test_qwen4_kernels.mm `p6o_hc`); paired ABBA in
+// `p6o_hc_bench` (Stage A per kernel, Stage B = the full HcRead chain on / off; numbers in qw4_norm_hc.metal). ----
+// qw4_hc_down_inj_gemv_p6o_r<R>: exact-R, kP6oHcDnSg simdgroups x 1 output, U = 4 chunk loads in flight per lane.
+constexpr uint32_t kP6oHcDnSg = 4;
+// qw4_hc_up_mix_p6o_r<R>{,_tap}: kP6oHcUpSg simdgroups x 1 column (64-thread threadgroups), transposing-butterfly
+// epilogue; Qwen4 geometry only (hc_count == 4, rank == 256).
+constexpr uint32_t kP6oHcUpSg = 2;
+// qw4_rmsnorm_gated_wht128_p6o: kP6oGnwHeads heads (simdgroups) per threadgroup.
+constexpr uint32_t kP6oGnwHeads = 2;
+
 // Roofline GEMV variant geometry: compile-time row bound, outputs per simdgroup, simdgroups per threadgroup.
 struct GemvRfInfo {
     uint32_t rmax, nr, sg;
@@ -265,6 +276,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6o_moe_scan         = !env_flag("DYNAMO_NO_P6O_MOE_SCAN");
     opts_.p6o_lm_head_argmax   = !env_flag("DYNAMO_NO_P6O_LM_HEAD_ARGMAX") && !env_flag("DYNAMO_NO_P6O_LM_ARGMAX");
     opts_.p6o_moe_gu_wht       = env_flag("DYNAMO_P6O_MOE_GU_WHT") && !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
+    opts_.p6o_hc_decode        = !env_flag("DYNAMO_NO_P6O_HC_DECODE");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -280,6 +292,20 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
             const uint32_t mt = p6o_gu_wht_i8_.max_threads_per_threadgroup;
             p6o_gu_wht_threads_ = mt >= 1024u ? 1024u : (mt >= 512u ? 512u : 0u);
         }
+        // p6o_hc_decode: the 24 exact-R HcRead pipelines resolve all-or-nothing (a miss keeps the p6m / M4 routes).
+        bool hc_ok = true;
+        for (uint32_t r = 1; r <= 8u; ++r) {
+            const std::string rs = std::to_string(r);
+            auto get = [&](const std::string& nm, MetalPipeline* out, uint32_t threads) {
+                return dev.get_pipeline(nm, out).ok() && out->valid() && out->max_threads_per_threadgroup >= threads;
+            };
+            hc_ok = hc_ok && get("qw4_hc_down_inj_gemv_p6o_r" + rs, &p6o_hc_dn_[r - 1u], 32u * kP6oHcDnSg) &&
+                    get("qw4_hc_up_mix_p6o_r" + rs, &p6o_hc_up_[r - 1u], 32u * kP6oHcUpSg) &&
+                    get("qw4_hc_up_mix_p6o_r" + rs + "_tap", &p6o_hc_up_tap_[r - 1u], 32u * kP6oHcUpSg);
+        }
+        p6o_hc_ok_ = hc_ok;
+        p6o_gnw_ok_ = dev.get_pipeline("qw4_rmsnorm_gated_wht128_p6o", &p6o_gnw_).ok() && p6o_gnw_.valid() &&
+                      p6o_gnw_.max_threads_per_threadgroup >= 32u * kP6oGnwHeads;
     }
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
@@ -948,6 +974,26 @@ Status Qwen4Kernels::hc_read_fused(MetalCommandStream& s, const HcReadArgs& a) c
     QW4_TRY(rmsnorm(s, n));
     barrier(s);
 
+    // P6o: exact-R, load-unrolled W_dn (+ W_inj) in ONE launch for R = 1..8 (R = 1 replaces the two bf16_gemv launches,
+    // R = 2..8 the p6m row-tiled kernels that re-stream W_dn per row tile; without inject (final mixer) n_inj = 0 and
+    // it replaces the plain W_dn bf16_gemv). 0-bit identical (same per-output chain and hc_act epilogue).
+    if (hc_read_uses_p6o(a)) {
+        const uint32_t n_inj = a.has_inj ? a.hc_count : 0u;
+        struct P6oDownInjParams {
+            uint32_t rows, k, n_dn, n_inj, x_stride, a_stride, inj_stride, hc_count;
+        } dp{a.rows, W, a.rank, n_inj, W, a.rank, a.hc_count, a.hc_count};
+        static_assert(sizeof(P6oDownInjParams) == 32, "P6oDownInjParams must match Qw4HcDownInjParams (qw4_norm_hc.metal)");
+        // Without inject buffers 2 / 4 are never read / written (n_inj = 0): bind W_dn / a as placeholders.
+        const std::array<BufferView, 5> db = {a.normed, a.w_down, a.has_inj ? a.w_inj : a.w_down, a.a,
+                                              a.has_inj ? a.inj : a.a};
+        encode(s, p6o_hc_dn_[a.rows - 1u], ceil_div(a.rank + n_inj, kP6oHcDnSg), 1, 1, 32u * kP6oHcDnSg, db, dp);
+        barrier(s);
+        HcUpMixArgs m{};
+        m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = a.rows; m.d_model = a.d_model;
+        m.hc_count = a.hc_count; m.rank = a.rank; m.tap = a.tap; m.tap_stride = a.tap_stride;
+        return hc_up_mix(s, m);
+    }
+
     if (opts_.p6m_hc_opt && a.has_inj && a.rows >= 2u && a.rows <= 8u && (W % 8u) == 0 &&
         a.rank + a.hc_count <= 4096u && a16(a.normed) && a16(a.w_down) && a16(a.w_inj) &&
         has(a.normed, uint64_t(a.rows) * W * 2u) && has(a.w_down, uint64_t(a.rank) * W * 2u) &&
@@ -1029,6 +1075,22 @@ Status Qwen4Kernels::hc_up_mix(MetalCommandStream& s, const HcUpMixArgs& a) cons
                     "hc_up_mix: tap view too small");
     }
     const bool aligned = (as % 8u) == 0 && a16(a.a) && a16(a.w_up);
+    // P6o: exact-R butterfly-epilogue tail (rows 1..8, hc_count 4, rank 256), one 64-thread threadgroup per 2 columns.
+    if (hc_up_mix_uses_p6o(a)) {
+        Qw4HcUpMixParams p{a.rows, a.d_model, a.hc_count, a.rank, as, ns, os, tap ? a.tap_stride : 0u};
+        const uint32_t gx = ceil_div(a.d_model, kP6oHcUpSg);
+        const BufferView av = a.a.slice(0, span(a.rows, as, a.rank, 2));
+        const BufferView nv = a.normed.slice(0, span(a.rows, ns, W, 2));
+        const BufferView xv = a.x_in.slice(0, span(a.rows, os, a.d_model, 2));
+        if (tap) {
+            const std::array<BufferView, 5> bufs = {av, a.w_up, nv, xv, a.tap.slice(0, span(a.rows, a.tap_stride, a.d_model, 2))};
+            encode(s, p6o_hc_up_tap_[a.rows - 1u], gx, 1, 1, 32u * kP6oHcUpSg, bufs, p);
+        } else {
+            const std::array<BufferView, 4> bufs = {av, a.w_up, nv, xv};
+            encode(s, p6o_hc_up_[a.rows - 1u], gx, 1, 1, 32u * kP6oHcUpSg, bufs, p);
+        }
+        return Status::Ok();
+    }
     for (uint32_t r0 = 0; r0 < a.rows; r0 += QW4_MAX_BATCH) {
         const uint32_t rr = std::min<uint32_t>(QW4_MAX_BATCH, a.rows - r0);
         const bool use_p6m_r8 = opts_.p6m_hc_opt && aligned && rr >= 5u && rr <= 8u && a.rank <= 256u;
@@ -2785,8 +2847,36 @@ Status Qwen4Kernels::rmsnorm_gated_wht128(MetalCommandStream& s, const RmsNormGa
     p.seed_hi = static_cast<uint32_t>(a.seed >> 32); p.flags = a.out_bf16 ? 1u : 0u; p.eps = a.eps;
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.w;
     const std::array<BufferView, 5> bufs = {a.x, a.z, a.w, sb, a.out};
+    if (rmsnorm_gated_wht128_uses_p6o(a)) {  // P6o (rows <= 8): 2 heads / threadgroup + 8-byte vector loads (0-bit)
+        encode(s, p6o_gnw_, ceil_div(a.heads, kP6oGnwHeads), a.rows, 1u, 32u * kP6oGnwHeads, bufs, p);
+        return Status::Ok();
+    }
     encode(s, pipeline(Kernel::RmsNormGatedWht128), a.heads, a.rows, 1u, 32u, bufs, p);
     return Status::Ok();
+}
+
+// ---- P6o p6o_hc_decode routing queries (mirror the dispatchers above; validation stays in the dispatchers) ----
+bool Qwen4Kernels::hc_read_uses_p6o(const HcReadArgs& a) const noexcept {
+    const uint64_t W = uint64_t(a.hc_count) * a.d_model;
+    return ready_ && p6o_hc_ok_ && opts_.p6o_hc_decode && opts_.p6m_hc_opt && opts_.m4_hc_fuse && a.rows >= 1u &&
+           a.rows <= 8u && a.hc_count >= 1u && a.hc_count <= 8u && a.rank > 0u && (a.rank % 8u) == 0 && (W % 8u) == 0 &&
+           W <= 0xFFFFFFFFull && a16(a.normed) && a16(a.w_down) && has(a.normed, uint64_t(a.rows) * W * 2u) &&
+           has(a.w_down, uint64_t(a.rank) * W * 2u) &&
+           (!a.has_inj || (a16(a.w_inj) && has(a.w_inj, uint64_t(a.hc_count) * W * 2u)));
+}
+
+bool Qwen4Kernels::hc_up_mix_uses_p6o(const HcUpMixArgs& a) const noexcept {
+    const uint32_t as = or_default(a.a_stride, a.rank);
+    return ready_ && p6o_hc_ok_ && opts_.p6o_hc_decode && opts_.p6m_hc_opt && a.rows >= 1u && a.rows <= 8u &&
+           a.hc_count == 4u && a.rank == 256u && a.d_model > 0u && (as % 8u) == 0 && a16(a.a) && a16(a.w_up);
+}
+
+bool Qwen4Kernels::rmsnorm_gated_wht128_uses_p6o(const RmsNormGatedWhtArgs& a) const noexcept {
+    const uint32_t w = a.heads * 128u;
+    const uint32_t xrs = or_default(a.x_row_stride, w);
+    const uint32_t zrs = or_default(a.z_row_stride, w);
+    return ready_ && p6o_gnw_ok_ && opts_.p6o_hc_decode && a.rows <= 8u && (xrs % 4u) == 0 && (zrs % 4u) == 0 &&
+           (a.x.gpu_addr & 7u) == 0 && (a.z.gpu_addr & 7u) == 0 && (a.w.gpu_addr & 7u) == 0;
 }
 
 Status Qwen4Kernels::swiglu_wht128(MetalCommandStream& s, const SwigluWhtArgs& a) const {

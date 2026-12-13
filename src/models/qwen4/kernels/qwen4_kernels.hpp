@@ -530,9 +530,15 @@ struct Qwen4KernelOpts {
     //                        (alias DYNAMO_NO_P6O_LM_ARGMAX)    instead of the predicated p6m_r6 / p6m_r8 bodies
     //   p6o_moe_gu_wht     : !DYNAMO_NO_P6O_MOE_GU_WHT       -> INT8 R = 1 routed gate_up: ONE qw4_dq_moe_gu_wht128_p6o_i8
     //                        dispatch instead of gu_nowht_q1_i8 | barrier | moe_wht128 (engine-dispatched)
+    //   p6o_hc_decode      : !DYNAMO_NO_P6O_HC_DECODE        -> rows-exact HcRead / GDN-out decode kernels, R = 1..8
+    //                        (HcRead routes also need p6m_hc_opt): exact-R load-unrolled qw4_hc_down_inj_gemv_p6o_r<R>
+    //                        (with inject it replaces 2 bf16_gemv at R = 1 / the p6m row tiles at R = 2..8; without
+    //                        inject the W_dn bf16_gemv), butterfly-epilogue qw4_hc_up_mix_p6o_r<R>{,_tap} (hc = 4,
+    //                        rank = 256) and qw4_rmsnorm_gated_wht128_p6o (rows <= 8, 2 heads / threadgroup)
     bool     p6o_moe_scan       = true;
     bool     p6o_lm_head_argmax = true;
     bool     p6o_moe_gu_wht     = true;
+    bool     p6o_hc_decode      = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -2068,6 +2074,14 @@ public:
     // opts().p6o_moe_gu_wht is off or the pipeline is unavailable / below 512 threads.
     const MetalPipeline* dq_moe_gu_wht_p6o_i8() const noexcept;
     uint32_t             dq_moe_gu_wht_p6o_threads() const noexcept { return p6o_gu_wht_threads_; }
+    // p6o_hc_decode routes (each 0-bit identical to the p6o-off dispatch it replaces):
+    //   hc_read(a) runs qw4_hc_down_inj_gemv_p6o_r<rows> for W_dn (+ W_inj) (m4 fused HcRead, rows 1..8);
+    //   hc_up_mix(a) runs qw4_hc_up_mix_p6o_r<rows>{,_tap} (rows 1..8, hc_count 4, rank 256, aligned);
+    //   rmsnorm_gated_wht128(a) runs qw4_rmsnorm_gated_wht128_p6o (rows 1..8, 8-byte aligned x / z / w, row strides
+    //   % 4 == 0; it LOSES at rows >= 64).
+    bool hc_read_uses_p6o(const HcReadArgs& a) const noexcept;
+    bool hc_up_mix_uses_p6o(const HcUpMixArgs& a) const noexcept;
+    bool rmsnorm_gated_wht128_uses_p6o(const RmsNormGatedWhtArgs& a) const noexcept;
 
     // ---- P6 Phase D: R <= 16 tree verify GDN / PLE / Ring helpers ----
     static constexpr uint32_t kTree16KernelCount = 11;
@@ -2171,6 +2185,11 @@ private:
     std::array<bool, 4>          p6o_lm_ok_{};
     MetalPipeline p6o_gu_wht_i8_{};                          // qw4_dq_moe_gu_wht128_p6o_i8 (init)
     uint32_t      p6o_gu_wht_threads_ = 0;                   // 1024 | 512 | 0 (unavailable)
+    std::array<MetalPipeline, 8> p6o_hc_dn_{};               // qw4_hc_down_inj_gemv_p6o_r{1..8} (init)
+    std::array<MetalPipeline, 8> p6o_hc_up_{}, p6o_hc_up_tap_{}; // qw4_hc_up_mix_p6o_r{1..8}{,_tap} (init)
+    bool          p6o_hc_ok_ = false;                         // all 24 HcRead pipelines resolved
+    MetalPipeline p6o_gnw_{};                                 // qw4_rmsnorm_gated_wht128_p6o (init)
+    bool          p6o_gnw_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
     Qwen4KernelOpts opts_{};

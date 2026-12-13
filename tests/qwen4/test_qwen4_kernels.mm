@@ -7686,7 +7686,9 @@ void test_p6k_hc() {
     REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r4", &pv[0]));
     REQUIRE_OK(g_gpu->dev->get_pipeline("qw4_hc_down_inj_gemv_r8", &pv[1]));
     const uint32_t D = 2048u, hc = 4u, RANK = 256u, W = hc * D, NW = 40u, tap_stride = D * 2u;
-    const Qwen4KernelOpts on = m5_default_opts(), off = p6k_off_opts();
+    // p6o_hc_decode off on BOTH arms: its HcRead route does not depend on p6k, so it would otherwise hide the P6k delta.
+    Qwen4KernelOpts on = m5_default_opts(), off = p6k_off_opts();
+    on.p6o_hc_decode = off.p6o_hc_decode = false;
     Buf wdn = make_buf(uint64_t(NW) * RANK * W * 2u), winj = make_buf(uint64_t(NW) * hc * W * 2u),
         wup = make_buf(uint64_t(NW) * W * RANK * 2u);
     Buf x = make_buf(16u * W * 2u), wnorm = make_buf(W * 2u), normed = make_buf(16u * W * 2u);
@@ -8759,7 +8761,9 @@ void test_p6m_lm_head() {
 // ---------------------------------------------------------------------------------------------------------
 void test_p6m_bench() {
     std::printf("\n[p6m_bench] P6m paired ABBA (A = candidate, B = baseline; Qwen4-35B geometry)\n");
-    OptsGuard og(m5_default_opts());
+    Qwen4KernelOpts p6m_o = m5_default_opts();
+    p6m_o.p6o_hc_decode = false;  // baselines stay the P6m-era routes (p6o_hc_bench measures the p6o kernels)
+    OptsGuard og(p6m_o);
     P6mHcPipes pp;
     REQUIRE_OK(p6m_load_hc(&pp));
     // 1. hc_up_mix (D = 2048, hc = 4, rank = 256), W_up cycled over NW = 40 layer slices (4 MiB each).
@@ -11169,6 +11173,423 @@ void test_p6o_dc_bench() {
 // =========================================================================================================
 // main
 // =========================================================================================================
+// ---- P6o p6o_hc_decode bench helpers ----
+const MetalPipeline& p6o_pipe(const std::string& name) {
+    static std::vector<std::pair<std::string, MetalPipeline>>* cache = new std::vector<std::pair<std::string, MetalPipeline>>();
+    for (auto& e : *cache) {
+        if (e.first == name) return e.second;
+    }
+    MetalPipeline mp{};
+    const Status st = g_gpu->dev->get_pipeline(name, &mp);
+    if (!st.ok() || !mp.valid()) {
+        std::fprintf(stderr, "p6o_pipe: missing pipeline %s\n", name.c_str());
+        std::exit(1);
+    }
+    cache->emplace_back(name, mp);
+    return cache->back().second;
+}
+
+bool p6o_env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+// =========================================================================================================
+// test_p6o_hc: p6o_hc_decode (DYNAMO_NO_P6O_HC_DECODE) G0 — routing queries, 0-bit parity of p6o on == p6o off == the
+// M3 5-dispatch HcRead chain (rmsnorm | 2 x bf16_gemv | hc_lowrank_act | bf16_gemv | hc_mix) for R = 1..8 (with / without
+// inject and AttnNext tap), FP64 oracle tolerance, rows-exact, sentinel no-overrun, strided hc_up_mix, odd-shape fallback,
+// and qw4_rmsnorm_gated_wht128_p6o == qw4_rmsnorm_gated_wht128 (FP32 / BF16 out, sign modes 0 / 1 / 2, strided rows).
+// =========================================================================================================
+Qwen4KernelOpts p6o_hc_opts(bool on) {
+    Qwen4KernelOpts o = m5_default_opts();
+    o.p6o_hc_decode = on;
+    return o;
+}
+
+void test_p6o_hc() {
+    std::printf("\n[test_p6o_hc] p6o_hc_decode: exact-R HcRead down_inj / up_mix (+tap) and gated WHT norm, 0-bit vs p6o off\n");
+    const uint32_t D = 2048u, HC = 4u, RANK = 256u, W = D * HC, RM = 16u, TS = D + 64u;
+    HcWeights h = make_hc(D, HC, RANK);
+    auto X = rand_bf16(size_t(RM) * W, -2.0f, 2.0f);
+    for (uint32_t r = 0; r < RM; ++r)
+        for (uint32_t s = 0; s < HC; ++s)
+            for (uint32_t c = 0; c < D; ++c) X[size_t(r) * W + s * D + c] = f2bf(bf2f(X[size_t(r) * W + s * D + c]) * (0.5f + s));
+    Buf bX = make_buf_from(X);
+
+    // ---- 1. routing queries ----
+    {
+        HcScratch sc = make_hc_scratch(8u, h);
+        bool on_all = true, off_any = false, p6m_any = false, fuse_any = false, noinj_all = true, r9 = true;
+        for (uint32_t R = 1u; R <= 8u; ++R) {
+            const HcReadArgs a = hc_args(h, sc, bX.view(), R, true);
+            HcUpMixArgs m{};
+            m.a = sc.a.view(); m.w_up = h.b_up.view(); m.normed = sc.normed.view(); m.x_in = sc.x_in.view();
+            m.rows = R; m.d_model = D; m.hc_count = HC; m.rank = RANK;
+            { OptsGuard g(p6o_hc_opts(true)); on_all = on_all && K().hc_read_uses_p6o(a) && K().hc_up_mix_uses_p6o(m); }
+            { OptsGuard g(p6o_hc_opts(false)); off_any = off_any || K().hc_read_uses_p6o(a) || K().hc_up_mix_uses_p6o(m); }
+            {
+                Qwen4KernelOpts o = p6o_hc_opts(true);
+                o.p6m_hc_opt = false;
+                OptsGuard g(o);
+                p6m_any = p6m_any || K().hc_read_uses_p6o(a) || K().hc_up_mix_uses_p6o(m);
+            }
+            {
+                Qwen4KernelOpts o = p6o_hc_opts(true);
+                o.m4_hc_fuse = false;
+                OptsGuard g(o);
+                fuse_any = fuse_any || K().hc_read_uses_p6o(a);
+            }
+            OptsGuard g(p6o_hc_opts(true));
+            noinj_all = noinj_all && K().hc_read_uses_p6o(hc_args(h, sc, bX.view(), R, false));
+        }
+        {
+            OptsGuard g(p6o_hc_opts(true));
+            HcUpMixArgs m{};
+            m.a = sc.a.view(); m.w_up = h.b_up.view(); m.normed = sc.normed.view(); m.x_in = sc.x_in.view();
+            m.rows = 9u; m.d_model = D; m.hc_count = HC; m.rank = RANK;
+            r9 = !K().hc_up_mix_uses_p6o(m) && !K().hc_read_uses_p6o(hc_args(h, sc, bX.view(), 9u, true));
+            m.rows = 4u; m.rank = 128u;
+            r9 = r9 && !K().hc_up_mix_uses_p6o(m);
+            m.rank = RANK; m.hc_count = 3u;
+            r9 = r9 && !K().hc_up_mix_uses_p6o(m);
+            m.hc_count = HC; m.a_stride = RANK + 4u;
+            r9 = r9 && !K().hc_up_mix_uses_p6o(m);
+        }
+        report(on_all, "p6o on: hc_read and hc_up_mix route to the p6o kernels at every R = 1..8 (Qwen4 geometry)");
+        report(!off_any, "p6o off (DYNAMO_NO_P6O_HC_DECODE): no p6o route at any R");
+        report(!p6m_any, "p6m off (DYNAMO_NO_P6M_HC_OPT): no p6o route at any R (full pre-p6m rollback)");
+        report(!fuse_any, "no p6o down_inj route under m4_hc_fuse off (M3 5-dispatch chain)");
+        report(noinj_all, "no-inject (final mixer) hc_read routes W_dn to the p6o kernel (n_inj = 0) at every R = 1..8");
+        report(r9, "no p6o route for R = 9 / rank 128 / hc 3 / a_stride %% 8 != 0");
+    }
+
+    // ---- 2. hc_read parity: p6o on == p6o off == M3 5-dispatch chain, R = 1..8, inject x tap ----
+    Qwen4KernelOpts m3c = p6o_hc_opts(false);
+    m3c.m4_hc_fuse = false;
+    std::vector<std::vector<uint16_t>> xin8(2);
+    for (int inj = 1; inj >= 0; --inj) {
+        for (int tp = 0; tp < 2; ++tp) {
+            if (tp && !inj) continue; // the tap is only fused into the inject (attn) HcRead
+            uint32_t pass = 0;
+            for (uint32_t R = 1u; R <= 8u; ++R) {
+                Buf tb[3] = {make_buf(size_t(RM) * TS * 2u), make_buf(size_t(RM) * TS * 2u), make_buf(size_t(RM) * TS * 2u)};
+                HcScratch sc[3] = {make_hc_scratch(RM, h), make_hc_scratch(RM, h), make_hc_scratch(RM, h)};
+                const Qwen4KernelOpts os[3] = {p6o_hc_opts(true), p6o_hc_opts(false), m3c};
+                bool ok = true;
+                for (int v = 0; v < 3; ++v) {
+                    fill_sentinel(tb[v]); fill_sentinel(sc[v].a);
+                    OptsGuard g(os[v]);
+                    HcReadArgs a = hc_args(h, sc[v], bX.view(), R, inj != 0);
+                    if (tp) { a.tap = tb[v].view(); a.tap_stride = TS; }
+                    ok = ok && run_frame([&](MetalCommandStream& s) { return K().hc_read(s, a); }).ok();
+                }
+                const uint16_t* x0 = sc[0].x_in.as<uint16_t>();
+                ok = ok && count_sentinel_u16(x0, size_t(R) * D) == 0 &&
+                     count_sentinel_u16(x0 + size_t(R) * D, size_t(RM - R) * D) == size_t(RM - R) * D;
+                for (int v = 1; v < 3 && ok; ++v) {
+                    ok = same_bytes(x0, sc[v].x_in.as<uint16_t>(), size_t(R) * D * 2u) &&
+                         same_bytes(sc[0].a.as<uint16_t>(), sc[v].a.as<uint16_t>(), size_t(R) * RANK * 2u);
+                    if (inj) ok = ok && same_bytes(sc[0].inj.as<uint16_t>(), sc[v].inj.as<uint16_t>(), size_t(R) * HC * 2u);
+                    if (tp) {
+                        for (uint32_t r = 0; r < R && ok; ++r)
+                            ok = same_bytes(tb[0].as<uint16_t>() + size_t(r) * TS, x0 + size_t(r) * D, size_t(D) * 2u) &&
+                                 same_bytes(tb[v].as<uint16_t>() + size_t(r) * TS, x0 + size_t(r) * D, size_t(D) * 2u);
+                        ok = ok && count_sentinel_u16(tb[0].as<uint16_t>() + size_t(R) * TS, size_t(RM - R) * TS) ==
+                                       size_t(RM - R) * TS;
+                    }
+                }
+                if (inj) ok = ok && count_sentinel_u16(sc[0].inj.as<uint16_t>(), size_t(R) * HC) == 0 &&
+                              count_sentinel_u16(sc[0].inj.as<uint16_t>() + size_t(R) * HC, size_t(RM - R) * HC) ==
+                                  size_t(RM - R) * HC;
+                if (ok) pass |= 1u << (R - 1u);
+                if (R == 8u && !tp) xin8[inj] = download<uint16_t>(sc[0].x_in, size_t(R) * D);
+            }
+            report(pass == 0xFFu, "hc_read p6o on == p6o off == M3 5-dispatch chain (x_in, a%s%s), R = 1..8, no write past "
+                   "row R - 1 (pass mask 0x%02X, 0-bit)", inj ? ", inj" : ", no inject", tp ? ", tap" : "", pass);
+        }
+    }
+    // FP64 oracle (R = 8, p6o on) and the no-inject mixer == inject x_in (same weights).
+    {
+        std::vector<double> rx, ri, rx_all;
+        for (uint32_t r = 0; r < 8u; ++r) {
+            hc_oracle(h, X.data() + size_t(r) * W, 4.0, rx, ri);
+            rx_all.insert(rx_all.end(), rx.begin(), rx.end());
+        }
+        check_tol("p6o HcRead x_in (R = 8) vs FP64 oracle", bf16_to_d(xin8[1].data(), size_t(8) * D), rx_all,
+                  Tol{1.5e-2, 6e-3});
+        report(xin8[0] == xin8[1], "p6o no-inject HcRead x_in == inject HcRead x_in (same weights, R = 8)");
+    }
+    // Rows-exact (p6o on): row r of an R-row HcRead == the 1-row HcRead of row r, for every R = 2..8.
+    {
+        OptsGuard g(p6o_hc_opts(true));
+        std::vector<HcScratch> s1;
+        for (uint32_t r = 0; r < 8u; ++r) s1.push_back(make_hc_scratch(1u, h));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            for (uint32_t r = 0; r < 8u; ++r) {
+                TRY_ST(K().hc_read(s, hc_args(h, s1[r], bX.at(uint64_t(r) * W * 2u, uint64_t(W) * 2u), 1u, true)));
+                bar(s);
+            }
+            return Status::Ok();
+        }));
+        uint32_t pass = 0;
+        for (uint32_t R = 2u; R <= 8u; ++R) {
+            HcScratch sc = make_hc_scratch(R, h);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().hc_read(s, hc_args(h, sc, bX.view(), R, true)); }));
+            bool ok = true;
+            for (uint32_t r = 0; r < R && ok; ++r)
+                ok = same_bytes(sc.x_in.as<uint16_t>() + size_t(r) * D, s1[r].x_in.as<uint16_t>(), size_t(D) * 2u) &&
+                     same_bytes(sc.inj.as<uint16_t>() + size_t(r) * HC, s1[r].inj.as<uint16_t>(), size_t(HC) * 2u);
+            if (ok) pass |= 1u << (R - 1u);
+        }
+        report(pass == 0xFEu, "p6o hc_read rows-exact: row r of R = 2..8 == 1-row call on row r (x_in, inj; mask 0x%02X)",
+               pass);
+    }
+
+    // ---- 3. hc_up_mix: strided a / N / out + tap stride (p6o route) and odd shapes (fallback), on == off ----
+    {
+        struct UpCase {
+            const char* name;
+            uint32_t    D, hc, rank, as, ns, os, ts;
+            bool        p6o;
+        };
+        const UpCase cases[] = {
+            {"qwen4-35b strided", 2048u, 4u, 256u, 264u, 8192u + 64u, 2048u + 32u, 3u * 2048u, true},
+            {"D200 hc4 r256 (odd D)", 200u, 4u, 256u, 256u, 800u, 200u, 200u, true},
+            {"D136 hc3 r256 (fallback)", 136u, 3u, 256u, 256u, 408u, 136u, 136u, false},
+            {"D96 hc4 r128 (fallback)", 96u, 4u, 128u, 128u, 384u, 96u, 96u, false},
+        };
+        std::mt19937 rng(0x50364F48u);
+        for (const UpCase& c : cases) {
+            const uint32_t Wc = c.hc * c.D;
+            Buf a = make_buf(uint64_t(RM) * c.as * 2u), w = make_buf(uint64_t(Wc) * c.rank * 2u),
+                nrm = make_buf(uint64_t(RM) * c.ns * 2u);
+            p6m_fill_bf16(a.as<uint16_t>(), size_t(RM) * c.as, rng, -1.5f, 3.0f);
+            p6m_fill_bf16(w.as<uint16_t>(), size_t(Wc) * c.rank, rng, -0.08f, 0.08f);
+            p6m_fill_bf16(nrm.as<uint16_t>(), size_t(RM) * c.ns, rng, -3.0f, 3.0f);
+            p6m_plant_edges(a.as<uint16_t>(), size_t(RM) * c.as, 29u, rng);
+            p6m_plant_edges(nrm.as<uint16_t>(), size_t(RM) * c.ns, 41u, rng);
+            uint32_t pass = 0;
+            bool routed = true;
+            for (uint32_t R = 1u; R <= 8u; ++R) {
+                for (int tp = 0; tp < 2; ++tp) {
+                    Buf o[2] = {make_buf(uint64_t(RM) * c.os * 2u), make_buf(uint64_t(RM) * c.os * 2u)};
+                    Buf t[2] = {make_buf(uint64_t(RM) * c.ts * 2u), make_buf(uint64_t(RM) * c.ts * 2u)};
+                    bool ok = true;
+                    for (int v = 0; v < 2; ++v) {
+                        fill_sentinel(o[v]); fill_sentinel(t[v]);
+                        OptsGuard g(p6o_hc_opts(v == 0));
+                        HcUpMixArgs m{};
+                        m.a = a.view(); m.w_up = w.view(); m.normed = nrm.view(); m.x_in = o[v].view();
+                        m.rows = R; m.d_model = c.D; m.hc_count = c.hc; m.rank = c.rank;
+                        m.a_stride = c.as; m.n_row_stride = c.ns; m.out_stride = c.os;
+                        if (tp) { m.tap = t[v].view(); m.tap_stride = c.ts; }
+                        if (v == 0) routed = routed && (K().hc_up_mix_uses_p6o(m) == c.p6o);
+                        ok = ok && run_frame([&](MetalCommandStream& s) { return K().hc_up_mix(s, m); }).ok();
+                    }
+                    for (uint32_t r = 0; r < R && ok; ++r) {
+                        const uint16_t* g0 = o[0].as<uint16_t>() + size_t(r) * c.os;
+                        ok = count_sentinel_u16(g0, c.D) == 0 &&
+                             same_bytes(g0, o[1].as<uint16_t>() + size_t(r) * c.os, size_t(c.D) * 2u) &&
+                             count_sentinel_u16(g0 + c.D, c.os - c.D) == c.os - c.D; // stride gap untouched
+                        if (tp) ok = ok && same_bytes(t[0].as<uint16_t>() + size_t(r) * c.ts, g0, size_t(c.D) * 2u) &&
+                                     same_bytes(t[1].as<uint16_t>() + size_t(r) * c.ts, g0, size_t(c.D) * 2u);
+                    }
+                    ok = ok && count_sentinel_u16(o[0].as<uint16_t>() + size_t(R) * c.os, size_t(RM - R) * c.os) ==
+                                   size_t(RM - R) * c.os;
+                    if (ok) pass |= 1u << ((R - 1u) * 2u + uint32_t(tp));
+                }
+            }
+            report(pass == 0xFFFFu && routed, "hc_up_mix %-26s p6o on == off, R = 1..8 x tap (route %s, mask 0x%04X, 0-bit)",
+                   c.name, c.p6o ? "p6o" : "fallback", pass);
+        }
+    }
+
+    // ---- 4. qw4_rmsnorm_gated_wht128_p6o == qw4_rmsnorm_gated_wht128 ----
+    {
+        const uint32_t H = 32u, GW = H * 128u, XS = GW + 64u, ZS = GW + 128u, OS = GW + 32u, RG = 16u;
+        Buf xg = make_buf(uint64_t(RG) * XS * 2u + 16u), zg = make_buf(uint64_t(RG) * ZS * 2u + 16u),
+            wg = make_buf(128u * 2u + 16u), sbits = make_buf(uint64_t(GW / 32u) * 4u);
+        std::mt19937 rng(0x50364F47u);
+        p6m_fill_bf16(xg.as<uint16_t>(), size_t(RG) * XS + 8u, rng, -2.5f, 2.5f);
+        p6m_fill_bf16(zg.as<uint16_t>(), size_t(RG) * ZS + 8u, rng, -6.0f, 6.0f);
+        p6m_fill_bf16(wg.as<uint16_t>(), 128u + 8u, rng, -1.5f, 1.5f);
+        p6m_plant_edges(xg.as<uint16_t>(), size_t(RG) * XS, 31u, rng);
+        p6m_plant_edges(zg.as<uint16_t>(), size_t(RG) * ZS, 37u, rng);
+        for (uint32_t i = 0; i < GW / 32u; ++i) sbits.as<uint32_t>()[i] = uint32_t(fast_u64());
+        // one all-zero head (rs = rsqrt(eps)) in row 0
+        std::memset(xg.as<uint16_t>() + 5u * 128u, 0, 128u * 2u);
+        uint32_t fails = 0, runs = 0;
+        bool routed = true, fallback = true;
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+            for (uint32_t sm = 0; sm <= 2u; ++sm) {
+                for (int bf = 0; bf < 2; ++bf) {
+                    for (int strided = 0; strided < 2; ++strided) {
+                        Buf o[2] = {make_buf(uint64_t(RG) * OS * 4u), make_buf(uint64_t(RG) * OS * 4u)};
+                        bool ok = true;
+                        for (int v = 0; v < 2; ++v) {
+                            fill_sentinel(o[v]);
+                            OptsGuard g(p6o_hc_opts(v == 0));
+                            RmsNormGatedWhtArgs ga{};
+                            ga.x = xg.view(); ga.z = zg.view(); ga.w = wg.view(); ga.sign_bits = sbits.view();
+                            ga.out = o[v].view(); ga.rows = R; ga.heads = H; ga.sign_mode = sm;
+                            ga.seed = 0x0123456789ABCDEFull ^ R; ga.out_bf16 = bf != 0; ga.eps = 1e-6f;
+                            if (strided) { ga.x_row_stride = XS; ga.z_row_stride = ZS; ga.out_stride = OS; }
+                            if (v == 0) routed = routed && (K().rmsnorm_gated_wht128_uses_p6o(ga) == (R <= 8u));
+                            ok = ok && run_frame([&](MetalCommandStream& s) { return K().rmsnorm_gated_wht128(s, ga); }).ok();
+                        }
+                        const size_t n = size_t(R) * (strided ? OS : GW) * (bf ? 2u : 4u);
+                        ok = ok && same_bytes(o[0].as<uint8_t>(), o[1].as<uint8_t>(), size_t(RG) * OS * 4u) &&
+                             (bf ? count_sentinel_u16(o[0].as<uint16_t>(), n / 2u) <= (strided ? size_t(R) * 32u : 0u)
+                                 : count_sentinel_u32(o[0].as<uint32_t>(), n / 4u) <= (strided ? size_t(R) * 32u : 0u));
+                        fails += !ok;
+                        ++runs;
+                    }
+                }
+            }
+        }
+        // Misaligned x (2-byte offset view) -> base kernel (route off), still == p6o-off output.
+        {
+            OptsGuard g(p6o_hc_opts(true));
+            RmsNormGatedWhtArgs ga{};
+            ga.x = xg.from(2u); ga.z = zg.view(); ga.w = wg.view(); ga.out = xg.view(); ga.rows = 1u; ga.heads = H;
+            fallback = !K().rmsnorm_gated_wht128_uses_p6o(ga);
+            ga.x = xg.view(); ga.x_row_stride = GW + 2u;
+            fallback = fallback && !K().rmsnorm_gated_wht128_uses_p6o(ga);
+        }
+        report(fails == 0 && routed, "rmsnorm_gated_wht128 p6o (R = 1..8; R = 16 stays on the base kernel) == p6o off: "
+               "sign_mode 0/1/2 x FP32/BF16 x strided (%u/%u runs 0-bit, whole output buffer)", runs - fails, runs);
+        report(fallback, "rmsnorm_gated_wht128: misaligned x view / odd row stride -> base kernel (no p6o route)");
+    }
+}
+
+// test_p6o_hc_bench: Stage A — each wired kernel vs the production p6o-off dispatch it replaces; Stage B (the wiring
+// gate) — the FULL rows-exact HcRead chain (rmsnorm | down_inj | up_mix) through K().hc_read with
+// p6o_hc_decode off (B) vs on (A), 80 HcReads per frame over 80 distinct layer weight sets (w_norm, W_dn, W_inj, W_up:
+// ~680 MB with DYNAMO_P6O_HC_BENCH_FULL=1, 24 layers / reps otherwise), R = 1..8, attn HcRead (+tap), mlp HcRead and
+// the no-inject final mixer; plus the GDN-out gated WHT norm (30 calls / frame, R = 1..8).
+void test_p6o_hc_bench() {
+    std::printf("\n[p6o_hc_bench] p6o_hc_decode paired ABBA (A = p6o on, B = p6o off; Qwen4-35B geometry, cycle 0 dropped)\n");
+    const bool quick = !p6o_env_on("DYNAMO_P6O_HC_BENCH_FULL");
+    const uint32_t D = 2048u, HC = 4u, RANK = 256u, W = D * HC, NL = quick ? 24u : 80u, TS = D;
+    const int REPS = quick ? 24 : 80;
+    // All NL layers' weights in one buffer per tensor (layer l at offset l * size).
+    HcWeights hw{D, HC, RANK, {}, {}, {}, {}, make_buf(uint64_t(NL) * W * 2u), make_buf(uint64_t(NL) * RANK * W * 2u),
+                 make_buf(uint64_t(NL) * W * RANK * 2u), make_buf(uint64_t(NL) * HC * W * 2u)};
+    fast_bf16(hw.b_norm.as<uint16_t>(), size_t(NL) * W, 0.5f);
+    fast_bf16(hw.b_dn.as<uint16_t>(), size_t(NL) * RANK * W, 0.02f);
+    fast_bf16(hw.b_up.as<uint16_t>(), size_t(NL) * W * RANK, 0.15f);
+    fast_bf16(hw.b_inj.as<uint16_t>(), size_t(NL) * HC * W, 0.04f);
+    Buf X = make_buf(uint64_t(8) * W * 2u), tap = make_buf(uint64_t(8) * TS * 2u);
+    fast_bf16(X.as<uint16_t>(), size_t(8) * W, 2.0f);
+    HcScratch sc = make_hc_scratch(8u, hw);
+    auto args = [&](uint32_t li, uint32_t R, bool inj, bool tp) {
+        const uint32_t l = li % NL;
+        HcReadArgs a{};
+        a.x = X.view(); a.w_norm = hw.b_norm.at(uint64_t(l) * W * 2u, uint64_t(W) * 2u);
+        a.w_down = hw.b_dn.at(uint64_t(l) * RANK * W * 2u, uint64_t(RANK) * W * 2u);
+        a.w_up = hw.b_up.at(uint64_t(l) * W * RANK * 2u, uint64_t(W) * RANK * 2u);
+        a.w_inj = hw.b_inj.at(uint64_t(l) * HC * W * 2u, uint64_t(HC) * W * 2u);
+        a.normed = sc.normed.view(); a.d = sc.d.view(); a.a = sc.a.view(); a.u = sc.u.view();
+        a.inj_raw = sc.inj_raw.view(); a.x_in = sc.x_in.view(); a.inj = sc.inj.view();
+        a.rows = R; a.d_model = D; a.hc_count = HC; a.rank = RANK; a.has_inj = inj;
+        if (tp) { a.tap = tap.view(); a.tap_stride = TS; }
+        return a;
+    };
+    const Qwen4KernelOpts on = p6o_hc_opts(true), off = p6o_hc_opts(false);
+    // ---- Stage A (per kernel) ----
+    // W_dn + W_inj: qw4_hc_down_inj_gemv_p6o_r<R> vs the production p6o-off route (R = 1: 2 x bf16_gemv hc_act;
+    // R = 2: p6m r1_s1; 3..4: p6m r1_s4; 5..8: p6m r2_s4 — exactly what hc_read_fused dispatches with p6o off).
+    {
+        P6mHcPipes pp;
+        REQUIRE_OK(p6m_load_hc(&pp));
+        auto x = sc.normed.view();
+        auto base = [&](MetalCommandStream& s, uint32_t R, uint32_t li) -> Status {
+            const HcReadArgs a = args(li, R, true, false);
+            if (R == 1u) {
+                Bf16GemvArgs g{};
+                g.x = x; g.w = a.w_down; g.y = a.a; g.x_stride = W; g.rows = R; g.n = RANK; g.k = W;
+                g.hc_count = HC; g.hc_act = 1u;
+                TRY_ST(K().bf16_gemv(s, g));
+                g.w = a.w_inj; g.y = a.inj; g.n = HC; g.hc_act = 2u;
+                return K().bf16_gemv(s, g);
+            }
+            const P6kDownInjParams p{R, W, RANK, HC, W, RANK, HC, HC};
+            const size_t v = R == 2u ? 0u : (R <= 4u ? 2u : 4u);
+            p6m_down_enc(s, pp.down[v], kP6mDown[v].rt, kP6mDown[v].sg, p, x, a.w_down, a.w_inj, a.a, a.inj);
+            return Status::Ok();
+        };
+        for (uint32_t R = 1u; R <= 8u; ++R) {
+            const MetalPipeline& pipe = p6o_pipe("qw4_hc_down_inj_gemv_p6o_r" + std::to_string(R));
+            const P6kDownInjParams p{R, W, RANK, HC, W, RANK, HC, HC};
+            uint32_t lb = 0u, lc = 0u;
+            char label[128];
+            std::snprintf(label, sizeof label, "P6O stageA down_inj R=%u p6o_r%u vs %s", R, R,
+                          R == 1u ? "2x bf16_gemv" : R == 2u ? "p6m_r1_s1" : R <= 4u ? "p6m_r1_s4" : "p6m_r2_s4");
+            abba_pair(label, double(RANK + HC) * W * 2.0, REPS, [&](MetalCommandStream& s) { return base(s, R, lb++); },
+                      [&](MetalCommandStream& s) {
+                          const HcReadArgs a = args(lc++, R, true, false);
+                          const BufferView b[5] = {x, a.w_down, a.w_inj, a.a, a.inj};
+                          s.dispatch_threadgroups(pipe, (RANK + HC + 3u) / 4u, 1u, 1u, 128u, 1u, 1u, b, 5u, &p, sizeof(p));
+                          return Status::Ok();
+                      });
+        }
+        // hc_up_mix (+ tap): K().hc_up_mix with p6o off (hc_up_mix_r1 / _r4 / p6m_r8) vs on (p6o_r<R>).
+        for (int tp = 0; tp < 2; ++tp) {
+            for (uint32_t R = 1u; R <= 8u; ++R) {
+                uint32_t li = 0u;
+                char label[128];
+                std::snprintf(label, sizeof label, "P6O stageA up_mix%s R=%u p6o_r%u vs %s", tp ? "_tap" : "", R, R,
+                              R == 1u ? "hc_up_mix_r1" : R <= 4u ? "hc_up_mix_r4" : "p6m_r8");
+                abba_opts(label, double(W) * RANK * 2.0, REPS, off, on, [&](MetalCommandStream& s) {
+                    const HcReadArgs a = args(li++, R, true, tp != 0);
+                    HcUpMixArgs m{};
+                    m.a = a.a; m.w_up = a.w_up; m.normed = a.normed; m.x_in = a.x_in; m.rows = R; m.d_model = D;
+                    m.hc_count = HC; m.rank = RANK; m.tap = a.tap; m.tap_stride = a.tap_stride;
+                    return K().hc_up_mix(s, m);
+                });
+            }
+        }
+    }
+    // ---- Stage B (full rows-exact HcRead chain) ----
+    struct Kind { const char* name; bool inj, tap; };
+    const Kind kinds[] = {{"attn HcRead (+tap)", true, true}, {"mlp HcRead", true, false}, {"mixer HcRead (no inj)", false, false}};
+    for (const Kind& kd : kinds) {
+        for (uint32_t R = 1u; R <= 8u; ++R) {
+            uint32_t li = 0u;
+            char label[128];
+            std::snprintf(label, sizeof label, "P6O hc_read R=%u %s", R, kd.name);
+            abba_opts(label, double(2u * RANK + HC) * W * 2.0, REPS, off, on,
+                      [&](MetalCommandStream& s) { return K().hc_read(s, args(li++, R, kd.inj, kd.tap)); });
+        }
+    }
+    // GDN out: qw4_rmsnorm_gated_wht128 (32 heads x 128, FP32 out at decode, sign_mode 2), 30 calls / frame.
+    {
+        const uint32_t H = 32u, GW = H * 128u, NG = 30u, RX = 8u;
+        Buf xg = make_buf(uint64_t(RX) * GW * 2u), zg = make_buf(uint64_t(RX) * GW * 2u), wg = make_buf(uint64_t(NG) * 256u),
+            og = make_buf(uint64_t(RX) * GW * 4u);
+        fast_bf16(xg.as<uint16_t>(), size_t(RX) * GW, 2.0f);
+        fast_bf16(zg.as<uint16_t>(), size_t(RX) * GW, 4.0f);
+        fast_bf16(wg.as<uint16_t>(), size_t(NG) * 128u, 1.5f);
+        // Routed rows only (R = 1..8, FP32 decode out + BF16 out). Larger row counts stay on the base kernel: the 2-head
+        // variant LOST there (fleetq #18262: R = 16 1.054x / 1.036x, R = 64 0.902x / 0.897x, R = 512 0.809x / 0.812x).
+        for (uint32_t R : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+            for (int bf = 0; bf < 2; ++bf) {
+                uint32_t li = 0u;
+                char label[128];
+                std::snprintf(label, sizeof label, "P6O rmsnorm_gated_wht128 R=%u %s", R, bf ? "BF16" : "FP32");
+                abba_opts(label, double(R) * GW * (4.0 + (bf ? 2.0 : 4.0)), 30, off, on,
+                          [&](MetalCommandStream& s) {
+                              RmsNormGatedWhtArgs g{};
+                              g.x = xg.view(); g.z = zg.view(); g.w = wg.at(uint64_t(li++ % NG) * 256u, 256u);
+                              g.out = og.view(); g.rows = R; g.heads = H; g.sign_mode = 2u; g.seed = 0x5EEDull;
+                              g.out_bf16 = bf != 0;
+                              return K().rmsnorm_gated_wht128(s, g);
+                          });
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::printf("=== dynamo Qwen4 G0 kernel oracle suite (tests/qwen4/test_qwen4_kernels) ===\n");
@@ -11283,6 +11704,8 @@ int main(int argc, char** argv) {
             {"p6o_gu_bench", test_p6o_gu_bench},
             {"p6o_lm_bench", test_p6o_lm_bench},
             {"p6o_dc_bench", test_p6o_dc_bench},
+            {"p6o_hc", test_p6o_hc},
+            {"p6o_hc_bench", test_p6o_hc_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
