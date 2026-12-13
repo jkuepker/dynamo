@@ -2165,3 +2165,347 @@ QW4_DQ_MOE_NAX_P6M_DN_KERNEL(p6m_bm32_bn128_i4, int4b_format, 4u, 32u, qw4_dq_p6
 QW4_DQ_MOE_NAX_P6M_DN_KERNEL(bm64_bn128_i8, int8_t, 8u, 64u, qw4_dq_p6m_dn64_tile)
 QW4_DQ_MOE_NAX_P6M_DN_KERNEL(bm64_bn128_i4, int4b_format, 4u, 64u, qw4_dq_p6m_dn64_tile)
 #undef QW4_DQ_MOE_NAX_P6M_DN_KERNEL
+
+// =========================================================================================================
+// Phase O (P6O): parallel scan / bucket for the routed MoE NAX prefill (+ grouped-N traversal GEMMs, measured neutral).
+// Additive: every kernel above is untouched (P6K / P6J / P6M rollback intact).
+//
+// Measured diagnosis (E=256 K=8 D=2048 I=512, paired ABBA in test_qwen4_dynamoq --p6o-bench):
+//   * scan_p6k is single-threaded (thread 0 walks E experts x 2 buckets with device-memory reloads) and the legacy bucket
+//     walks the ids 256 at a time with 2 barriers per step in each of the E threadgroups: 63 us (M=16) .. 254-356 us
+//     (M=4096) per call, i.e. ~10% of the routed MoE at M=16..128 and still ~4-5% at M=4096.
+//     scan_p6o + bucket_p6o: 8-9 .. 38-56 us (6.4x .. 13x), bitwise identical offsets / counts / sorted / inv / tiles.
+//     Routed MoE (scan_p6o + bucket_p6o + the unchanged production GEMMs): 1.16x (M=16) .. 1.05x (M=4096).
+//   * Grid traversal is NOT the bottleneck: the 2-D (n_tiles, NB) grids of the production GEMMs already run as fast as
+//     an explicit expert-local grouped-N order (caps 1 / 2 / 4 / 8 / whole expert all 1.00x +- 1% on gate_up and down
+//     at M = 16 .. 4096), while the SAME kernel forced into the literal X-innermost legacy order through a 1-D grid is
+//     0.84x - 0.91x on down at M = 4096 (hs = M * K * I * 2 B = 32 MiB re-streamed NB = 16 times): the hardware's 2-D
+//     threadgroup rasterization already keeps the hs / x~ rows of neighbouring tiles hot. The unique x~ source is only
+//     M * D * 2 B (16 MiB at M = 4096) and stays SLC-resident under the gather.
+//   * Inner loop: register prefetch of the next x~ / scale step (+2..4% at M <= 512, -4% at M >= 2048),
+//     [[max_total_threads_per_threadgroup(128)]] (1.00x) and BM 32 tiles for dense experts (ce >= 24, P6M 9 KiB TG:
+//     0.84x - 0.96x on gate_up at M >= 512, bitwise equal to BM 16) all fail the >= 1.04x bar; the BM 16 P6K gate_up
+//     stays.
+//
+// Kernels:
+//   qw4_dq_moe_nax_scan_p6o    : RECOMMENDED. Same 10-buffer ABI / outputs as qw4_dq_moe_nax_scan_p6k (gate_up BM 16,
+//                                down BM 32, [2 buckets][max_tiles] each, ind grids (n_tiles, NB, 1)), computed in
+//                                parallel (one thread per expert, threadgroup prefix sums). Optional p.bucket flags below.
+//   qw4_dq_moe_nax_bucket_p6o  : RECOMMENDED. Same 6-buffer ABI / output as qw4_dq_moe_nax_bucket (stable (expert, a)
+//                                order, bitwise identical sorted / inv), 8 ids per thread per step (8x fewer barrier steps).
+//   *_p6o GEMM kernels         : GATED (QW4_DQ_P6O_GRID_GROUPED, neutral 1.00x; not for wiring): 1-D grid L in
+//                                [0, n_tiles * NB): consecutive threadgroups walk ONE group of <= cap consecutive tiles of
+//                                ONE expert across all NB n-blocks (n outer, tile inner); P6K / P6M tile bodies => bitwise
+//                                identical to production.
+// Tile entry: uint4 {expert, row0, nrows, w}, w = first tile of the group (bits [21:0], relative to the bucket sub-list)
+// | group size (bits [31:22], 1..1023); w == 0xFFFFFFFF = legacy global order (one group = the whole list).
+// Remap: ta = L / NB lies inside L's group by construction (a group of c tiles starting at f owns [f * NB, (f+c) * NB)),
+// so tiles[ta].w gives (f, c) with no search: nb = (L - f * NB) / c, tile = f + (L - f * NB) % c.
+// Group caps: Qw4DqMoeNaxParams::bucket bits [15:12] (gate_up) / [19:16] (down): 0 = default, c = 1..10 -> 1 << (c-1),
+// 11..15 -> 1023 (whole expert); bit 20 / 21 = legacy global order (diagnostic A/B of the traversal alone).
+// =========================================================================================================
+#define QW4_DQ_P6O_GU_CAP_SHIFT   12u
+#define QW4_DQ_P6O_DN_CAP_SHIFT   16u
+#define QW4_DQ_P6O_CAP_MASK       15u
+#define QW4_DQ_P6O_GLOBAL_GU      (1u << 20)
+#define QW4_DQ_P6O_GLOBAL_DN      (1u << 21)
+#define QW4_DQ_P6O_GRID_GROUPED   (1u << 22)  // 1-D grouped-N grids (n_tiles * NB, 1, 1) for the *_p6o GEMM kernels
+#define QW4_DQ_P6O_GU_DENSE32     (1u << 23)  // gate_up: experts with ce >= 24 rows take BM 32 tiles (second list)
+#define QW4_DQ_P6O_DENSE32_MIN    24u
+#define QW4_DQ_P6O_GU_CAP_DEFAULT 1023u
+#define QW4_DQ_P6O_DN_CAP_DEFAULT 1023u
+#define QW4_DQ_P6O_FIRST_MASK     0x3FFFFFu
+#define QW4_DQ_P6O_CNT_SHIFT      22u
+#define QW4_DQ_P6O_CNT_MAX        1023u
+#define QW4_DQ_P6O_W_GLOBAL       0xFFFFFFFFu
+#define QW4_DQ_P6O_SCAN_NV        7u  // offsets, gate_up BM16 tiles b0 / b1, down b0 / b1, gate_up BM32 b0 / b1
+
+static inline uint qw4_dq_p6o_cap(uint bucket, uint shift, uint dflt) {
+    const uint c = (bucket >> shift) & QW4_DQ_P6O_CAP_MASK;
+    return c == 0u ? dflt : (c <= 10u ? (1u << (c - 1u)) : QW4_DQ_P6O_CNT_MAX);
+}
+
+// Tiles [k0, k0 + nt) of one expert (BM rows each, ce rows total) -> list (capacity cap_tiles), grouped by gcap.
+static inline void qw4_dq_p6o_emit(device uint4* list, uint cap_tiles, uint k0, uint e, uint base, uint ce, uint bm,
+                                   uint gcap, bool global) {
+    const uint nt = (ce + bm - 1u) / bm;
+    for (uint j = 0u; j < nt && k0 + j < cap_tiles; ++j) {
+        const uint gj = (j / gcap) * gcap;
+        // Group size also clamped to the list capacity: a truncated list never sends the remap past its end.
+        const uint gc = min(min(gcap, nt - gj), cap_tiles - (k0 + gj));
+        const uint w = global ? QW4_DQ_P6O_W_GLOBAL : ((k0 + gj) & QW4_DQ_P6O_FIRST_MASK) | (gc << QW4_DQ_P6O_CNT_SHIFT);
+        list[k0 + j] = uint4(e, base + j * bm, min(bm, ce - j * bm), w);
+    }
+}
+
+// Scan (P6O): ABI of qw4_dq_moe_nax_scan_p6k. Grid 1 x 1024 (E <= 1024), one thread per expert + TG prefix sums.
+// Buffers: 0 ids I32 [n_assign] | 1 refs | 2 offsets U32 [E + 1] | 3 counts U32 [E] | 4 tiles_gu uint4 [2, max_tiles]
+//          | 5 tiles_dn uint4 [2, max_tiles] | 6 ind_gu U32 [2, 3] | 7 ind_dn U32 [2, 3] | 8 inv U32 [n_assign]
+//          | 9 params. offsets / counts / inv and the tile (x, y, z) lists are identical to qw4_dq_moe_nax_scan_p6k.
+// p.bucket (scan only; GEMM dispatches keep p.bucket = bit-width bucket):
+//   0 (default)            : ind_gu[b] = (n_tiles_gu, d_ff / 128, 1), ind_dn[b] = (n_tiles_dn, d_model / 128, 1)
+//                            == scan_p6k => drives the production 2-D kernels qw4_dq_moe_nax_gate_up_gather_bm16_* and
+//                            qw4_dq_moe_nax_down_p6m_bm32_bn128_* unchanged.
+//   QW4_DQ_P6O_GRID_GROUPED : ind_gu[b] = (n_tiles_gu * d_ff / 128, 1, 1), ind_dn[b] = (n_tiles_dn * d_model / 128, 1, 1)
+//                            for the grouped-N *_p6o GEMM kernels (+ cap / global bits [21:12]).
+//   QW4_DQ_P6O_GU_DENSE32   : (measured loser, kept for the A/B) gate_up tiles of experts with ce >= 24 go to a SECOND
+//                            BM 32 list tiles_gu[2 + b] with 2-D grid ind_gu[2 + b] (caller sizes tiles_gu 4 x max_tiles,
+//                            ind_gu 12 words) for qw4_dq_moe_nax_gate_up_gather_bm32_{i8,i4}.
+// tile.w = traversal group descriptor (always written; ignored by the 2-D kernels).
+kernel void qw4_dq_moe_nax_scan_p6o(device const int*            ids      [[buffer(0)]],
+                                    device const Qw4DqExpertRef* refs     [[buffer(1)]],
+                                    device uint*                 offsets  [[buffer(2)]],
+                                    device uint*                 counts   [[buffer(3)]],
+                                    device uint4*                tiles_gu [[buffer(4)]],
+                                    device uint4*                tiles_dn [[buffer(5)]],
+                                    device uint*                 ind_gu   [[buffer(6)]],
+                                    device uint*                 ind_dn   [[buffer(7)]],
+                                    device uint*                 inv      [[buffer(8)]],
+                                    constant Qw4DqMoeNaxParams&  p        [[buffer(9)]],
+                                    uint                         tid      [[thread_index_in_threadgroup]],
+                                    uint                         sg       [[simdgroup_index_in_threadgroup]],
+                                    uint                         lane     [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint hist[1024];
+    threadgroup uint sg_tot[32u * QW4_DQ_P6O_SCAN_NV];
+    const uint E = min(p.n_experts, 1024u);
+    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        inv[a] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint a = tid; a < p.n_assign; a += 1024u) {
+        const int e = ids[a];
+        if (e >= 0 && uint(e) < E) {
+            atomic_fetch_add_explicit(&hist[uint(e)], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool grouped = (p.bucket & QW4_DQ_P6O_GRID_GROUPED) != 0u;
+    const bool dense32 = (p.bucket & QW4_DQ_P6O_GU_DENSE32) != 0u;
+    const uint e = tid;
+    uint ce = 0u, bgu = 2u, bdn = 2u;  // bucket 2 = none (INT2 / other widths never get NAX tiles)
+    if (e < E) {
+        ce = atomic_load_explicit(&hist[e], memory_order_relaxed);
+        const uint bg = refs[e].bits_gu, bd = refs[e].bits_dn;
+        bgu = bg == 8u ? 0u : (bg == 4u ? 1u : 2u);
+        bdn = bd == 8u ? 0u : (bd == 4u ? 1u : 2u);
+    }
+    const bool gu32 = dense32 && ce >= QW4_DQ_P6O_DENSE32_MIN;
+    const uint ngu = gu32 ? 0u : (ce + QW4_DQ_NAX_GU_BM_16 - 1u) / QW4_DQ_NAX_GU_BM_16;
+    const uint ngu32 = gu32 ? (ce + QW4_DQ_NAX_BM - 1u) / QW4_DQ_NAX_BM : 0u;
+    const uint ndn = (ce + QW4_DQ_NAX_DN_BM - 1u) / QW4_DQ_NAX_DN_BM;
+    uint v[QW4_DQ_P6O_SCAN_NV] = {ce,
+                                  bgu == 0u ? ngu : 0u,
+                                  bgu == 1u ? ngu : 0u,
+                                  bdn == 0u ? ndn : 0u,
+                                  bdn == 1u ? ndn : 0u,
+                                  bgu == 0u ? ngu32 : 0u,
+                                  bgu == 1u ? ngu32 : 0u};
+    uint ex[QW4_DQ_P6O_SCAN_NV];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < QW4_DQ_P6O_SCAN_NV; ++i) {
+        ex[i] = simd_prefix_exclusive_sum(v[i]);
+        if (lane == 31u) {
+            sg_tot[sg * QW4_DQ_P6O_SCAN_NV + i] = ex[i] + v[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot[QW4_DQ_P6O_SCAN_NV] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    for (uint s = 0u; s < 32u; ++s) {
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < QW4_DQ_P6O_SCAN_NV; ++i) {
+            const uint x = sg_tot[s * QW4_DQ_P6O_SCAN_NV + i];
+            ex[i] += s < sg ? x : 0u;
+            tot[i] += x;
+        }
+    }
+    if (e < E) {
+        offsets[e] = ex[0];
+        counts[e] = ce;
+    }
+    const uint gcap = qw4_dq_p6o_cap(p.bucket, QW4_DQ_P6O_GU_CAP_SHIFT, QW4_DQ_P6O_GU_CAP_DEFAULT);
+    const uint dcap = qw4_dq_p6o_cap(p.bucket, QW4_DQ_P6O_DN_CAP_SHIFT, QW4_DQ_P6O_DN_CAP_DEFAULT);
+    if (ce != 0u && bgu < 2u) {
+        if (gu32) {
+            qw4_dq_p6o_emit(tiles_gu + (2u + bgu) * p.max_tiles, p.max_tiles, ex[5u + bgu], e, ex[0], ce,
+                            QW4_DQ_NAX_BM, gcap, false);
+        } else {
+            qw4_dq_p6o_emit(tiles_gu + bgu * p.max_tiles, p.max_tiles, ex[1u + bgu], e, ex[0], ce,
+                            QW4_DQ_NAX_GU_BM_16, gcap, (p.bucket & QW4_DQ_P6O_GLOBAL_GU) != 0u);
+        }
+    }
+    if (ce != 0u && bdn < 2u) {
+        qw4_dq_p6o_emit(tiles_dn + bdn * p.max_tiles, p.max_tiles, ex[3u + bdn], e, ex[0], ce, QW4_DQ_NAX_DN_BM, dcap,
+                        (p.bucket & QW4_DQ_P6O_GLOBAL_DN) != 0u);
+    }
+    if (tid == 0u) {
+        offsets[E] = tot[0];
+        const uint nbg = p.d_ff / QW4_DQ_NAX_GU_BN;
+        const uint nbd = p.d_model / QW4_DQ_NAX_DN_BN_128;
+        for (uint b = 0u; b < 2u; ++b) {
+            const uint kg = min(tot[1u + b], p.max_tiles);
+            const uint kd = min(tot[3u + b], p.max_tiles);
+            ind_gu[b * 3u + 0u] = grouped ? kg * nbg : kg;
+            ind_gu[b * 3u + 1u] = grouped ? 1u : nbg;
+            ind_gu[b * 3u + 2u] = 1u;
+            ind_dn[b * 3u + 0u] = grouped ? kd * nbd : kd;
+            ind_dn[b * 3u + 1u] = grouped ? 1u : nbd;
+            ind_dn[b * 3u + 2u] = 1u;
+            if (dense32) {
+                ind_gu[(2u + b) * 3u + 0u] = min(tot[5u + b], p.max_tiles);
+                ind_gu[(2u + b) * 3u + 1u] = nbg;
+                ind_gu[(2u + b) * 3u + 2u] = 1u;
+            }
+        }
+    }
+}
+
+// Bucket (P6O): ABI / outputs of qw4_dq_moe_nax_bucket (stable (expert, a) order; bitwise identical sorted / inv).
+// Grid n_experts x 256; every thread owns 8 consecutive assignments per step (2048 ids per barrier pair).
+// Buffers: 0 ids | 1 offsets | 2 counts | 3 sorted U32 [n_assign] | 4 inv U32 [n_assign] | 5 params
+#define QW4_DQ_P6O_BK_PER 8u
+kernel void qw4_dq_moe_nax_bucket_p6o(device const int*           ids     [[buffer(0)]],
+                                      device const uint*          offsets [[buffer(1)]],
+                                      device const uint*          counts  [[buffer(2)]],
+                                      device uint*                sorted  [[buffer(3)]],
+                                      device uint*                inv     [[buffer(4)]],
+                                      constant Qw4DqMoeNaxParams& p       [[buffer(5)]],
+                                      uint                        e       [[threadgroup_position_in_grid]],
+                                      uint                        tid     [[thread_index_in_threadgroup]],
+                                      uint                        sg      [[simdgroup_index_in_threadgroup]],
+                                      uint                        lane    [[thread_index_in_simdgroup]]) {
+    threadgroup uint sg_tot[8];
+    const uint ce = counts[e];
+    if (ce == 0u) {
+        return;  // threadgroup-uniform
+    }
+    const uint base = offsets[e];
+    uint run = 0u;
+    for (uint a0 = 0u; a0 < p.n_assign && run < ce; a0 += 256u * QW4_DQ_P6O_BK_PER) {
+        const uint ab = a0 + tid * QW4_DQ_P6O_BK_PER;
+        uint mask = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < QW4_DQ_P6O_BK_PER; ++j) {
+            const uint a = ab + j;
+            mask |= (a < p.n_assign && ids[a] == int(e)) ? (1u << j) : 0u;
+        }
+        const uint m = popcount(mask);
+        const uint ex = simd_prefix_exclusive_sum(m);
+        if (lane == 31u) {
+            sg_tot[sg] = ex + m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint before = 0u;
+        uint total = 0u;
+        for (uint i = 0u; i < 8u; ++i) {
+            before += (i < sg) ? sg_tot[i] : 0u;
+            total += sg_tot[i];
+        }
+        uint pos = base + run + before + ex;
+        while (mask != 0u) {
+            const uint j = ctz(mask);
+            mask &= mask - 1u;
+            sorted[pos] = ab + j;
+            inv[ab + j] = pos;
+            ++pos;
+        }
+        run += total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// L (1-D threadgroup index) -> tile entry + n-block (see the P6O header). Returns z = 0 for an out-of-range n-block.
+static inline uint4 qw4_dq_p6o_tile(device const uint4* tiles, uint L, uint ntg, uint NB, thread uint& nb) {
+    const uint ta = L / NB;
+    const uint4 t0 = tiles[ta];
+    uint f = 0u;
+    uint c = ntg / NB;
+    if (t0.w != QW4_DQ_P6O_W_GLOBAL) {
+        f = t0.w & QW4_DQ_P6O_FIRST_MASK;
+        c = t0.w >> QW4_DQ_P6O_CNT_SHIFT;
+    }
+    c = max(c, 1u);
+    const uint loc = L - f * NB;
+    nb = loc / c;
+    const uint ti = f + (loc - nb * c);
+    uint4 t = ti == ta ? t0 : tiles[ti];
+    if (nb >= NB) {
+        t.z = 0u;
+    }
+    return t;
+}
+
+// gate_up (P6O): the P6K BM 16 zero-copy gather tile (qw4_dq_nax_gu_gather_bm16_tile, 13 KiB TG) on the grouped-N
+// traversal, bitwise identical to qw4_dq_moe_nax_gate_up_gather_bm16_{i8,i4}.
+// Buffers: 0 refs | 1 xt BF16 x~ [tokens, p.x_stride] (16-B aligned rows) | 2 tiles (bucket sub-list of scan_p6o)
+//          | 3 sorted U32 [n_assign] | 4 hs BF16 [n_assign, d_ff] | 5 sign_bits | 6 Qw4DqMoeNaxParams
+// Indirect grid ind_gu[bucket] = (n_tiles * d_ff / 128, 1, 1) x 128 threads: REQUIRES scan_p6o with
+// QW4_DQ_P6O_GRID_GROUPED (tile.w = group descriptor + 1-D grids). The legacy scans write w = 0, which leaves most
+// (tile, n-block) pairs unprocessed.
+#define QW4_DQ_MOE_NAX_P6O_GU_KERNEL(SUF, TB, BITS)                                                                 \
+    kernel void qw4_dq_moe_nax_gate_up_gather_bm16_p6o_##SUF(                                                   \
+        device const Qw4DqExpertRef* refs [[buffer(0)]], device const ushort* xt [[buffer(1)]],                     \
+        device const uint4* tiles [[buffer(2)]], device const uint* sorted [[buffer(3)]],                           \
+        device ushort* hs [[buffer(4)]], device const uint* sign_bits [[buffer(5)]],                                \
+        constant Qw4DqMoeNaxParams& p [[buffer(6)]], uint tgl [[threadgroup_position_in_grid]],                     \
+        uint ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {                             \
+        threadgroup ushort4 st_h4[QW4_DQ_NAX_GU_BM_16 * (QW4_DQ_NAX_GU_BN / 4u)];                                   \
+        threadgroup uint4 st_x16[2u * QW4_DQ_NAX_GU_BM_16 * (QW4_DQ_NAX_GU_BN / 8u)];                               \
+        threadgroup float4 tg_s01_4[2u * (QW4_DQ_NAX_GU_BN / 4u)];                                                  \
+        threadgroup float* tg_s01 = reinterpret_cast<threadgroup float*>(tg_s01_4);                                 \
+        uint nb = 0u;                                                                                               \
+        const uint4 t = qw4_dq_p6o_tile(tiles, tgl, ntg, p.d_ff / QW4_DQ_NAX_GU_BN, nb);                            \
+        if (t.z == 0u || t.y >= p.n_assign || t.x >= p.n_experts) {                                                 \
+            return; /* threadgroup-uniform */                                                                       \
+        }                                                                                                           \
+        device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
+        if (ref.bits_gu != BITS || ref.group_gu != 128u) {                                                          \
+            return;                                                                                                 \
+        }                                                                                                           \
+        const uint mrows = min(min(t.z, QW4_DQ_NAX_GU_BM_16), p.n_assign - t.y);                                    \
+        qw4_dq_nax_gu_gather_bm16_tile<TB>(ref, xt, sorted, hs, sign_bits, p, t.y, mrows, nb * QW4_DQ_NAX_GU_BN,    \
+                                           tid, reinterpret_cast<threadgroup ushort*>(st_h4), st_x16, tg_s01,       \
+                                           tg_s01 + QW4_DQ_NAX_GU_BN);                                              \
+    }
+
+QW4_DQ_MOE_NAX_P6O_GU_KERNEL(i8, int8_t, 8u)
+QW4_DQ_MOE_NAX_P6O_GU_KERNEL(i4, int4b_format, 4u)
+#undef QW4_DQ_MOE_NAX_P6O_GU_KERNEL
+
+// down (P6O): the P6M BM 32 x BN 128 tile (qw4_dq_p6m_dn32_tile, 4.1 KiB TG, bitwise identical to
+// qw4_dq_moe_nax_down_p6m_bm32_bn128_{i8,i4}) on the grouped-N traversal.
+// Buffers: 0 refs | 1 hs BF16 [n_assign, d_ff] | 2 tiles (bucket sub-list of scan_p6o) | 3 sorted | 4 w BF16 [n_assign]
+//          | 5 y_sorted BF16 [n_assign, d_model] | 6 Qw4DqMoeNaxParams
+// Indirect grid ind_dn[bucket] = (n_tiles * d_model / 128, 1, 1) x 128 threads.
+#define QW4_DQ_MOE_NAX_P6O_DN_KERNEL(SUF, TB, BITS)                                                                 \
+    [[max_total_threads_per_threadgroup(128)]]                                                                      \
+    kernel void qw4_dq_moe_nax_down_bm32_bn128_p6o_##SUF(                                                           \
+        device const Qw4DqExpertRef* refs [[buffer(0)]], device const bfloat* hs [[buffer(1)]],                     \
+        device const uint4* tiles [[buffer(2)]], device const uint* sorted [[buffer(3)]],                           \
+        device const ushort* wts [[buffer(4)]], device ushort* ys [[buffer(5)]],                                    \
+        constant Qw4DqMoeNaxParams& p [[buffer(6)]], uint tgl [[threadgroup_position_in_grid]],                     \
+        uint ntg [[threadgroups_per_grid]], uint tid [[thread_index_in_threadgroup]]) {                             \
+        threadgroup float tg_wt[QW4_DQ_NAX_DN_BM];                                                                  \
+        threadgroup float4 tg_s4[QW4_DQ_P6M_DN_TAB_KG * QW4_DQ_NAX_DN_BN_128 / 4u];                                \
+        threadgroup float* tg_s = reinterpret_cast<threadgroup float*>(tg_s4);                                      \
+        uint nb = 0u;                                                                                               \
+        const uint4 t = qw4_dq_p6o_tile(tiles, tgl, ntg, p.d_model / QW4_DQ_NAX_DN_BN_128, nb);                     \
+        if (t.z == 0u || t.y >= p.n_assign || t.x >= p.n_experts) {                                                 \
+            return; /* threadgroup-uniform */                                                                       \
+        }                                                                                                           \
+        device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
+        if (ref.bits_dn != BITS || ref.group_dn != 128u) {                                                          \
+            return;                                                                                                 \
+        }                                                                                                           \
+        const uint n0 = nb * QW4_DQ_NAX_DN_BN_128;                                                                  \
+        const uint mrows = min(min(t.z, QW4_DQ_NAX_DN_BM), p.n_assign - t.y);                                       \
+        if (t.y + QW4_DQ_NAX_DN_BM <= p.n_assign) {                                                                 \
+            qw4_dq_p6m_dn32_tile<TB, true>(ref, hs, sorted, wts, ys, p, t.y, mrows, n0, tid, tg_wt, tg_s);          \
+        } else {                                                                                                    \
+            qw4_dq_p6m_dn32_tile<TB, false>(ref, hs, sorted, wts, ys, p, t.y, mrows, n0, tid, tg_wt, tg_s);         \
+        }                                                                                                           \
+    }
+
+QW4_DQ_MOE_NAX_P6O_DN_KERNEL(i8, int8_t, 8u)
+QW4_DQ_MOE_NAX_P6O_DN_KERNEL(i4, int4b_format, 4u)
+#undef QW4_DQ_MOE_NAX_P6O_DN_KERNEL
