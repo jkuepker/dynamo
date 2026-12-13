@@ -35,6 +35,12 @@
 //
 // Phase G: R = 1..16. dyn_dq_gemv_{i8,i4,i2} serve R <= 8 (RMAX in {1,2,4,8}, identical to Phase F).
 // R = 9..16: monomorphic kernels dyn_dq_gemv_r{6,8,10,12,16}_* (same NR / rows_per_tg / grid as the R <= 8 kernel).
+//
+// Phase O (P6O, R = 3..8, i8 / i4; DqKernels::gemv routes per (bits, Q, R) via dq_gemv_p6o_route, rollback
+// DYNAMO_NO_P6O_DQ_GEMV_TGX=1): exact-R FULL_R kernels with the baseline's S / Q / LG (=> 0-bit identical rows):
+//   dyn_dq_gemv_tgx_r{3..8}_*  threadgroup-staged x~ (<= 4 KiB) — measured slower everywhere (barriers), never routed;
+//   dyn_dq_gemv_xr_r{3..8}_*   direct x~, native NR (routed: i8 R >= 4 / 5);
+//   dyn_dq_gemv_xrn_r{3..8}_*  direct x~, alternate NR (i8 2 | i4 1; routed: every i4 R = 3..8, i8 R = 4 at Q = 1).
 // DqKernels::gemv plans R > 8 as one single-pass dispatch (R <= 10) or balanced sequential waves
 // (6 + (R - 6) | 8 + (R - 8); an int4 / int2 R = 8 wave with split_k == 1 runs the plain R <= 8 kernel); with
 // split_k > 1 the waves share one part buffer (DqGemvParams::pad0, see dq_gemv_run) and one reduce.
@@ -118,8 +124,10 @@ template <uint BITS> static inline DqChunk<BITS> dq_unpack_chunk(uint4 c) {
 // out[nr] = Σ_{k∈chunk} q[nr]·x~ for NR weight rows sharing ONE pass over the chunk's x~ (each float4 of x~ is
 // loaded once and feeds all NR rows). Per row: a fixed float4 fma chain over the char4 order above, then a fixed
 // horizontal sum — identical for every NR / RMAX.
-template <uint BITS, uint NR>
-static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, device const float4* xp, thread float* out) {
+// XP: `device const float4*` (x~ straight from the activation buffer) or `threadgroup const float4*` (P6O TGX staged x~):
+// identical fma chain / horizontal sum on identical FP32 values => identical bits.
+template <uint BITS, uint NR, typename XP>
+static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, XP xp, thread float* out) {
     float4 p[NR];
     _Pragma("clang loop unroll(full)")
     for (uint nr = 0u; nr < NR; ++nr) {
@@ -165,13 +173,15 @@ static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, device const floa
 // R > 8 plan; with split_k > 1 DqGemvParams::pad0 = 0 | (R_total << 16) | r_off places this wave's rows in the shared
 // part [S, R_total, N] (xt / y / hc_* are sliced by the host per wave). Per-(row, n) arithmetic is identical for every
 // RMAX / R / FULL_R / MULTI_WAVE, so any row split is 0-bit rows-exact.
-template <uint BITS, uint RMAX, bool FULL_R = (RMAX == 1u), bool MULTI_WAVE = false>
+// NRX (default DqGemvTraits<BITS>::NR): weight rows per lane slot. Grid-only (rows_per_tg = (4 / Q) * (32 / LG) * NRX): every
+// (row, n) runs the identical chunk schedule / fma chain / xor tree for any NRX, so a P6O XR kernel may override it.
+template <uint BITS, uint RMAX, bool FULL_R = (RMAX == 1u), bool MULTI_WAVE = false, uint NRX = DqGemvTraits<BITS>::NR>
 static inline void dq_gemv_run(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
                                device float* part, device ushort* hc_x, device const ushort* hc_inj,
                                constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
                                threadgroup float* red) {
     constexpr uint EPC = 128u / BITS;  // elements per 16-byte chunk
-    constexpr uint NR = DqGemvTraits<BITS>::NR;
+    constexpr uint NR = NRX;
     const uint N = p.N;
     const uint K = p.K;
     const uint G = p.G;
@@ -384,6 +394,261 @@ DQ_GEMV_KERNEL(r12_i2, 2u, DQ_CALL_M12_I2)
 DQ_GEMV_KERNEL(r16_i8, 8u, DQ_CALL_M16_I8)
 DQ_GEMV_KERNEL(r16_i4, 4u, DQ_CALL_M16_I4)
 DQ_GEMV_KERNEL(r16_i2, 2u, DQ_CALL_M16_I2)
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P6O TGX: threadgroup-staged x~, monomorphic R = 3..8 (FULL_R), i8 / i4 — dyn_dq_gemv_tgx_r{3..8}_{i8,i4}.
+//
+// Same N / K / S / Q / LG / NR / rows_per_tg / grid as the R <= 8 kernel (host-chosen, never from R), and the same per-lane
+// chunk schedule c = c0 + j * LG + li (j ascending), written as a threadgroup-uniform step loop (steps = ceil(CPQ / LG);
+// lanes with c >= c1 skip the fma exactly as the baseline loop never visits them). Per step, the x~ window of every slice
+// qi (LG consecutive chunks = one contiguous K segment of LG * EPC floats per row) is loaded cooperatively by the 128
+// threads into threadgroup memory ONCE (instead of 4 / Q simdgroups x 32 / LG slots re-reading it from device memory) in
+// row batches of RB = min(R, 1024 / (Q * LG * EPC)) rows (<= 4 KiB staging), then each lane runs the identical
+// dq_chunk_dot fma chain / horizontal sum and acc = fma(pr, s, acc) on the staged copy (exact FP32 values). Rows are
+// independent accumulators, so the row batching never changes any row's operation sequence. The xor tree, the Q > 1
+// combine (aliased onto the staging buffer behind a barrier) and dq_gemv_store / split-K part writes are the baseline's
+// => row t of an R-row TGX pass == the 1-row baseline dispatch at t, 0-bit.
+//
+// threadgroup(0): max(RB * Q * LG * EPC, Q > 1 ? Q * rows_per_tg * R : 0) FP32 (host: dq_gemv_tgx_tg_bytes).
+// ---------------------------------------------------------------------------------------------------------------------
+#define DQ_GEMV_TGX_STAGE_FLOATS 1024u  // 4 KiB staging budget
+
+template <uint BITS, uint R>
+static inline void dq_gemv_tgx_run(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
+                                   device float* part, device ushort* hc_x, device const ushort* hc_inj,
+                                   constant DqGemvParams& p, uint2 tg, uint sg, uint lane, uint tid,
+                                   threadgroup float* tgm) {
+    constexpr uint EPC = 128u / BITS;  // elements per 16-byte chunk
+    constexpr uint NR = DqGemvTraits<BITS>::NR;
+    const uint N = p.N;
+    const uint K = p.K;
+    const uint G = p.G;
+    const uint RB = K * BITS / 8u;  // row bytes
+    const uint S = max(p.split_k, 1u);
+    const uint Q = min(1u << ((p.mode >> DQ_GEMV_SG_SPLIT_SHIFT) & 3u), DQ_GEMV_SG);
+    const uint CPT = (RB / 16u) / S;
+    const uint CPQ = CPT / Q;
+    const uint LG = dq_gemv_lg(CPQ);
+    const uint SLOTS = 32u / LG;
+    const uint RSG = SLOTS * NR;
+    const uint ROWS_TG = (DQ_GEMV_SG / Q) * RSG;
+    const uint qi = sg % Q;
+    const uint slot = lane / LG;
+    const uint li = lane % LG;
+    const uint rl0 = (sg / Q) * RSG + slot * NR;
+    const uint n0 = tg.x * ROWS_TG + rl0;
+    const uint cb = tg.y * CPT;  // first chunk of this threadgroup's split
+    const uint c0 = cb + qi * CPQ;
+    const uint c1 = c0 + CPQ;
+    const uint KG = K / G;
+    const bool bf = dq_scale_is_bf16(p.mode);
+
+    // Staging geometry (all powers of two): WF floats per (row, slice) window, QWF per staged row, RBT rows per batch.
+    const uint WF = LG * EPC;
+    const uint QWF = Q * WF;
+    const uint RBT = max(1u, min(R, DQ_GEMV_TGX_STAGE_FLOATS / QWF));
+    const uint wf_log = ctz(WF);
+    const uint qwf_log = ctz(QWF);
+    const uint steps = (CPQ + LG - 1u) / LG;
+    threadgroup float4* xs4 = reinterpret_cast<threadgroup float4*>(tgm);
+
+    float acc[NR][R];
+    _Pragma("clang loop unroll(full)")
+    for (uint nr = 0u; nr < NR; ++nr) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < R; ++r) {
+            acc[nr][r] = 0.0f;
+        }
+    }
+
+    for (uint j = 0u; j < steps; ++j) {  // threadgroup-uniform trip count (barriers inside)
+        const uint c = c0 + j * LG + li;
+        const bool act = c < c1;
+        const uint k0 = c * EPC;
+        const uint g = k0 / G;
+        DqChunk<BITS> u[NR];
+        float sc[NR];
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            const uint n = n0 + nr;
+            const bool ok = act && n < N;
+            const uint4 wv = ok ? *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(RB) + ulong(c) * 16ul)
+                                : uint4(0u);
+            sc[nr] = ok ? dq_scale(s[ulong(n) * ulong(KG) + g], bf) : 0.0f;
+            u[nr] = dq_unpack_chunk<BITS>(wv);
+        }
+        for (uint b0 = 0u; b0 < R; b0 += RBT) {
+            const uint nb = min(RBT, R - b0);
+            if (j != 0u || b0 != 0u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);  // previous batch fully consumed
+            }
+            // Cooperative load: xs[rr][qq][o] = x~[b0 + rr, (cb + qq * CPQ + j * LG) * EPC + o] (0 past the slice end).
+            const uint cnt4 = (nb << qwf_log) >> 2;
+            for (uint i4 = tid; i4 < cnt4; i4 += DQ_GEMV_SG * 32u) {
+                const uint f = i4 << 2;
+                const uint rr = f >> qwf_log;
+                const uint rem = f & (QWF - 1u);
+                const uint qq = rem >> wf_log;
+                const uint o = rem & (WF - 1u);
+                const uint cs = cb + qq * CPQ;            // slice start chunk
+                const uint cc = cs + j * LG + o / EPC;    // chunk of this float4
+                float4 v = float4(0.0f);
+                if (cc < cs + CPQ) {
+                    v = *reinterpret_cast<device const float4*>(xt + ulong(b0 + rr) * ulong(p.x_stride) +
+                                                                ulong(cc) * EPC + (o & (EPC - 1u)));
+                }
+                xs4[i4] = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (act) {
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0u; r < R; ++r) {
+                    if (r >= b0 && r < b0 + nb) {  // threadgroup-uniform
+                        threadgroup const float4* xp = reinterpret_cast<threadgroup const float4*>(
+                            tgm + ((((r - b0) * Q + qi) << wf_log) + li * EPC));
+                        float d[NR];
+                        dq_chunk_dot<BITS, NR>(u, xp, d);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint nr = 0u; nr < NR; ++nr) {
+                            acc[nr][r] = fma(d[nr], sc[nr], acc[nr][r]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fixed xor tree over the LG lanes of the slot (identical to dq_gemv_run).
+    _Pragma("clang loop unroll(full)")
+    for (uint nr = 0u; nr < NR; ++nr) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < R; ++r) {
+            float v = acc[nr][r];
+            for (uint o = 1u; o < LG; o <<= 1) {
+                v += simd_shuffle_xor(v, ushort(o));
+            }
+            acc[nr][r] = v;
+        }
+    }
+
+    if (Q > 1u) {  // threadgroup-uniform; `red` aliases the staging buffer
+        threadgroup float* red = tgm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup is done reading the last staged batch
+        if (li == 0u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint nr = 0u; nr < NR; ++nr) {
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0u; r < R; ++r) {
+                    red[(qi * ROWS_TG + rl0 + nr) * R + r] = acc[nr][r];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (qi != 0u) {
+            return;
+        }
+        // Slices combined in ascending order: v = p_0 + p_1 + ... + p_{Q-1}.
+        _Pragma("clang loop unroll(full)")
+        for (uint nr = 0u; nr < NR; ++nr) {
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < R; ++r) {
+                float v = acc[nr][r];
+                for (uint qq = 1u; qq < Q; ++qq) {
+                    v += red[(qq * ROWS_TG + rl0 + nr) * R + r];
+                }
+                acc[nr][r] = v;
+            }
+        }
+    }
+    if (li != 0u) {
+        return;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint nr = 0u; nr < NR; ++nr) {
+        const uint n = n0 + nr;
+        if (n < N) {
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < R; ++r) {
+                if (S == 1u) {
+                    dq_gemv_store(y, hc_x, hc_inj, p, r, n, acc[nr][r]);
+                } else {
+                    part[(ulong(tg.y) * ulong(R) + r) * ulong(N) + n] = acc[nr][r];
+                }
+            }
+        }
+    }
+}
+
+#define DQ_GEMV_TGX_KERNEL(SUF, BITS, RR)                                                                            \
+    kernel void dyn_dq_gemv_tgx_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],   \
+                                      device const float* xt [[buffer(2)]], device void* y [[buffer(3)]],          \
+                                      device float* part [[buffer(4)]], device ushort* hc_x [[buffer(5)]],         \
+                                      device const ushort* hc_inj [[buffer(6)]],                                   \
+                                      constant DqGemvParams& p [[buffer(7)]],                                      \
+                                      threadgroup float* tgm [[threadgroup(0)]],                                   \
+                                      uint2 tg [[threadgroup_position_in_grid]],                                   \
+                                      uint sg [[simdgroup_index_in_threadgroup]],                                  \
+                                      uint lane [[thread_index_in_simdgroup]],                                     \
+                                      uint tid [[thread_index_in_threadgroup]]) {                                  \
+        dq_gemv_tgx_run<BITS, RR>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, tid, tgm);                     \
+    }
+
+DQ_GEMV_TGX_KERNEL(r3_i8, 8u, 3u)
+DQ_GEMV_TGX_KERNEL(r4_i8, 8u, 4u)
+DQ_GEMV_TGX_KERNEL(r5_i8, 8u, 5u)
+DQ_GEMV_TGX_KERNEL(r6_i8, 8u, 6u)
+DQ_GEMV_TGX_KERNEL(r7_i8, 8u, 7u)
+DQ_GEMV_TGX_KERNEL(r8_i8, 8u, 8u)
+DQ_GEMV_TGX_KERNEL(r3_i4, 4u, 3u)
+DQ_GEMV_TGX_KERNEL(r4_i4, 4u, 4u)
+DQ_GEMV_TGX_KERNEL(r5_i4, 4u, 5u)
+DQ_GEMV_TGX_KERNEL(r6_i4, 4u, 6u)
+DQ_GEMV_TGX_KERNEL(r7_i4, 4u, 7u)
+DQ_GEMV_TGX_KERNEL(r8_i4, 4u, 8u)
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P6O XR: direct-x~ exact-R kernels dyn_dq_gemv_xr_r{3..8}_{i8,i4} (native NR) and dyn_dq_gemv_xrn_r{3..8}_{i8,i4}
+// (alternate NR: i8 2, i4 1). ONE instantiation dq_gemv_run<BITS, R, FULL_R = true, false, NR> (no RMAX ladder, no runtime
+// row predicates, no dual-FULL_R branch) => straight-line R-row body. Same S / Q / LG as the baseline (host), grid from
+// the kernel's NR. threadgroup(0): dq_gemv_r16_tg_bytes(rows_per_tg, Q, R).
+// ---------------------------------------------------------------------------------------------------------------------
+#define DQ_GEMV_XR_KERNEL(SUF, BITS, RR, NRK)                                                                         \
+    kernel void dyn_dq_gemv_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],        \
+                                  device const float* xt [[buffer(2)]], device void* y [[buffer(3)]],               \
+                                  device float* part [[buffer(4)]], device ushort* hc_x [[buffer(5)]],              \
+                                  device const ushort* hc_inj [[buffer(6)]],                                        \
+                                  constant DqGemvParams& p [[buffer(7)]],                                           \
+                                  threadgroup float* red [[threadgroup(0)]],                                        \
+                                  uint2 tg [[threadgroup_position_in_grid]],                                        \
+                                  uint sg [[simdgroup_index_in_threadgroup]],                                       \
+                                  uint lane [[thread_index_in_simdgroup]]) {                                        \
+        dq_gemv_run<BITS, RR, true, false, NRK>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);             \
+    }
+
+DQ_GEMV_XR_KERNEL(xr_r3_i8, 8u, 3u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r4_i8, 8u, 4u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r5_i8, 8u, 5u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r6_i8, 8u, 6u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r7_i8, 8u, 7u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r8_i8, 8u, 8u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r3_i4, 4u, 3u, 2u)
+DQ_GEMV_XR_KERNEL(xr_r4_i4, 4u, 4u, 2u)
+DQ_GEMV_XR_KERNEL(xr_r5_i4, 4u, 5u, 2u)
+DQ_GEMV_XR_KERNEL(xr_r6_i4, 4u, 6u, 2u)
+DQ_GEMV_XR_KERNEL(xr_r7_i4, 4u, 7u, 2u)
+DQ_GEMV_XR_KERNEL(xr_r8_i4, 4u, 8u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r3_i8, 8u, 3u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r4_i8, 8u, 4u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r5_i8, 8u, 5u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r6_i8, 8u, 6u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r7_i8, 8u, 7u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r8_i8, 8u, 8u, 2u)
+DQ_GEMV_XR_KERNEL(xrn_r3_i4, 4u, 3u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r4_i4, 4u, 4u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r5_i4, 4u, 5u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r6_i4, 4u, 6u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r7_i4, 4u, 7u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r8_i4, 4u, 8u, 1u)
 
 // Split-K combine: v = part[0] + part[1] + ... (s ascending), then the GEMV epilogue.
 // Grid (ceil(N / 256), R) x 256 threads. Buffers: 0 part | 1 y | 2 hc_x | 3 hc_inj | 4 DqGemvParams.
