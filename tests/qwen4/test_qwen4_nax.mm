@@ -5833,7 +5833,7 @@ void test_p6p_gdn_conv_norm() {
 }
 
 void test_p6p_gdn() {
-    std::printf("\n== P6P: qw4_gdn_prefill_conv_norm_p6p + _prep_p6p + _scan_p6p (full split-precision): "
+    std::printf("\n== P6P: qw4_gdn_prefill_conv_norm_p6p + GdnPrep + _scan_p6p (full split-precision): "
                 "FP64 oracle, 0-bit conv+norm & resume invariance, aliasing, rollback flag, paired ABBA ==\n");
     const bool env_off = env_set("DYNAMO_NO_P6P_GDN_PREFILL");
     report(N().opts().p6p_gdn_prefill == !env_off,
@@ -6036,18 +6036,9 @@ void test_p6p_gdn() {
                                   hk);
         }));
         const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
-        const std::array<BufferView, 3> pb = {beta.view(), gbuf.view(), ws.view()};
         const std::array<BufferView, 4> sb = {ws.view(), bs.view(), s1.view(), o1.view()};
         const uint32_t reps = T <= 512u ? 4u : 2u;
 
-        auto prep_a = [&](MetalCommandStream& s) {
-            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrepP6p), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
-            return Status::Ok();
-        };
-        auto prep_b = [&](MetalCommandStream& s) {
-            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
-            return Status::Ok();
-        };
         auto scan_a = [&](MetalCommandStream& s) {
             p6i_dispatch(s, N().pipeline(NaxKernel::GdnScanP6p), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
                          sb, p);
@@ -6062,7 +6053,8 @@ void test_p6p_gdn() {
             p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
                          std::array<BufferView, 2>{bq.view(), ws.view()}, p);
             bar(s);
-            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrepP6p), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{beta.view(), gbuf.view(), ws.view()}, p);
             bar(s);
             p6i_dispatch(s, N().pipeline(NaxKernel::GdnScanP6p), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
                          sb, p);
@@ -6072,7 +6064,8 @@ void test_p6p_gdn() {
             p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
                          std::array<BufferView, 2>{bq.view(), ws.view()}, p);
             bar(s);
-            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{beta.view(), gbuf.view(), ws.view()}, p);
             bar(s);
             p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
                          sb, p);
@@ -6104,9 +6097,6 @@ void test_p6p_gdn() {
         };
 
         char nm[96];
-        const AbbaResult rp = abba(prep_a, prep_b, 8, reps);
-        std::snprintf(nm, sizeof nm, "prep T=%u Hv=32 Hk=16", T);
-        print_abba(nm, "prep_p6p", "prep_def", rp);
         const AbbaResult rs = abba(scan_a, scan_b, 8, reps);
         std::snprintf(nm, sizeof nm, "scan T=%u Hv=32 Hk=16", T);
         print_abba(nm, "scan_p6p", "scan_def", rs);
@@ -6116,7 +6106,7 @@ void test_p6p_gdn() {
         const AbbaResult rf = abba(full_a, full_b, 8, reps);
         std::snprintf(nm, sizeof nm, "gdn_core T=%u Hv=32 Hk=16", T);
         print_abba(nm, "p6p_core", "base_core", rf);
-        report(std::isfinite(rp.a_us) && std::isfinite(rs.a_us) && std::isfinite(rc.a_us) && std::isfinite(rf.a_us),
+        report(std::isfinite(rs.a_us) && std::isfinite(rc.a_us) && std::isfinite(rf.a_us),
                "P6P GDN ABBA suite T=%u ran", T);
     }
 }

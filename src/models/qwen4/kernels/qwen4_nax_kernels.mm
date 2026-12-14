@@ -471,10 +471,8 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     }
     {
         const std::array<BufferView, 3> b = {a.beta, a.g, a.workspace};
-        const NaxKernel pk = opts_.p6m_gdn_split
-                                 ? NaxKernel::GdnPrepP6m
-                                 : (opts_.p6p_gdn_prefill ? NaxKernel::GdnPrepP6p : NaxKernel::GdnPrep);
-        encode(s, pipeline(pk), w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
+        encode(s, pipeline(opts_.p6m_gdn_split ? NaxKernel::GdnPrepP6m : NaxKernel::GdnPrep),
+               w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
     }
     barrier(s);
     {
