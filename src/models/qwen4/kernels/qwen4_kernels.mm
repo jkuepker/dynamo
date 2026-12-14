@@ -277,6 +277,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6o_lm_head_argmax   = !env_flag("DYNAMO_NO_P6O_LM_HEAD_ARGMAX") && !env_flag("DYNAMO_NO_P6O_LM_ARGMAX");
     opts_.p6o_moe_gu_wht       = env_flag("DYNAMO_P6O_MOE_GU_WHT") && !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
     opts_.p6o_hc_decode        = !env_flag("DYNAMO_NO_P6O_HC_DECODE");
+    opts_.p6p_attn_decode      = !env_flag("DYNAMO_NO_P6P_ATTN_DECODE");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -306,6 +307,16 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
         p6o_hc_ok_ = hc_ok;
         p6o_gnw_ok_ = dev.get_pipeline("qw4_rmsnorm_gated_wht128_p6o", &p6o_gnw_).ok() && p6o_gnw_.valid() &&
                       p6o_gnw_.max_threads_per_threadgroup >= 32u * kP6oGnwHeads;
+        bool p6p_ok = true;
+        auto get_p6p = [&](const std::string& nm, MetalPipeline* out, uint32_t min_threads) {
+            return dev.get_pipeline(nm, out).ok() && out->valid() && out->max_threads_per_threadgroup >= min_threads;
+        };
+        for (uint32_t r = 1u; r <= QW4_MAX_ROWS; ++r) {
+            p6p_ok = p6p_ok && get_p6p("qw4_qsa_score_p6p_r" + std::to_string(r), &p6p_qsa_score_[r - 1u], 128u);
+        }
+        p6p_ok = p6p_ok && get_p6p("qw4_attn_split_mr_p6p", &p6p_attn_mr_, 256u) &&
+                 get_p6p("qw4_attn_split_swz_p6p", &p6p_attn_swz_, 256u);
+        p6p_attn_ok_ = p6p_ok;
     }
     for (uint32_t i = 0; i < 2; ++i) {
         QW4_TRY(dev.alloc_shared(kAttnPartBytes, 16384, &attn_part_[i]));
@@ -1513,6 +1524,11 @@ Status Qwen4Kernels::qsa_score(MetalCommandStream& s, const QsaScoreArgs& a) con
     QW4_REQUIRE(has(a.scores, span(a.rows, ss, ng, 4)), "qsa_score: scores view too small");
     Qw4QsaScoreParams p{a.rows, a.pos0, a.n_heads, qrs, a.q_head_stride, ss, ng, 0};
     const std::array<BufferView, 3> bufs = {a.q, a.pool, a.scores};
+    if (opts_.p6p_attn_decode && opts_.parallel_qsa && p6p_attn_ok_ && a.rows <= QW4_MAX_ROWS && a.n_heads <= 4u &&
+        a16(a.pool) && a16(a.q) && (qrs % 8u) == 0 && (a.q_head_stride % 8u) == 0) {
+        encode(s, p6p_qsa_score_[a.rows - 1u], ceil_div(ng, 32u), 1, 1, 128, bufs, p);
+        return Status::Ok();
+    }
     if (opts_.parallel_qsa && a.rows <= QW4_MAX_ROWS && a.n_heads <= 4 && a16(a.pool)) {
         encode(s, pipeline(Kernel::QsaScoreRf), ceil_div(ng, 64u), 1, 1, 256, bufs, p);
         return Status::Ok();
@@ -1749,7 +1765,20 @@ Status Qwen4Kernels::attn_split(MetalCommandStream& s, const AttnArgs* a, const 
     const BufferView pml = pb.view(kAttnPartOBytes, kAttnPartBytes - kAttnPartOBytes);
     sb[7] = po;
     sb[8] = pml;
-    encode(s, pipeline(Kernel::AttnSplit), hk, kAttnMaxSplits, p.rows, 256, sb, p);
+    if (opts_.p6p_attn_decode && p6p_attn_ok_ && a != nullptr && p.rows <= QW4_MAX_ROWS) {
+        auto split_chunk_host = [&](uint32_t nvis) {
+            return std::max(std::max(p.min_chunk, 1u), ceil_div(nvis, p.max_splits));
+        };
+        if (p.sparse == 0u && p.rows >= 2u &&
+            split_chunk_host(p.pos0 + 1u) == split_chunk_host(p.pos0 + p.rows)) {
+            constexpr uint32_t kBr = 2u;
+            encode(s, p6p_attn_mr_, ceil_div(p.rows, kBr), hk, p.max_splits, 256, sb, p);
+        } else {
+            encode(s, p6p_attn_swz_, p.rows, hk, p.max_splits, 256, sb, p);
+        }
+    } else {
+        encode(s, pipeline(Kernel::AttnSplit), hk, kAttnMaxSplits, p.rows, 256, sb, p);
+    }
     barrier(s);
     if (w != nullptr && w->x_rot.valid()) {
         const uint32_t rs = or_default(w->rot_stride, p.heads * p.head_dim);

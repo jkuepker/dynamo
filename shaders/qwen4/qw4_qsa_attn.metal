@@ -1787,3 +1787,535 @@ kernel void qw4_gather_rows_bf16(
     const uint node = qw4_chain_node(p.chain_packed, r);
     dst[ulong(r) * p.dst_stride + c] = src[ulong(node) * p.src_stride + c];
 }
+
+// =========================================================================================================
+// Phase P: Multi-row KV-sharing dense split-KV, swizzled group-amortized sparse split-KV,
+//          and vectorized multi-row QSA score (all IEEE-strict `-fno-fast-math`, 0-bit identical).
+// =========================================================================================================
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_qsa_score_p6p_r<R>: 4-threads-per-group coalesced QSA score (G_BLK = 32 groups per 128-thread TG).
+// pool is loaded ONCE coalesced into threadgroup tk[32][16] (8 KiB) and shared across R = 1..8 rows;
+// q is loaded ONCE into threadgroup tq[R][4][16] (<= 8 KiB). Exact d = 0..127 fma order (0-bit identical
+// to qw4_qsa_score). Grid (ceil(n_groups / 32), 1) x 128.
+// ---------------------------------------------------------------------------------------------------------
+constant uint kQw4QsaP6pGBlk = 32u;
+
+template <uint RR>
+inline void qw4_qsa_score_p6p_body(
+    device const ushort*        q,
+    device const ushort*        pool,
+    device float*               scores,
+    constant Qw4QsaScoreParams& p,
+    threadgroup uint4*          tk,
+    threadgroup uint4*          tq,
+    uint                        tg,
+    uint                        tid)
+{
+    constexpr uint TPG = kQw4QsaP6pGBlk * 4u;
+    const uint H = min(p.n_heads, 4u);
+    const uint g0 = tg * kQw4QsaP6pGBlk;
+    const uint g_valid = (g0 < p.n_groups) ? min(kQw4QsaP6pGBlk, p.n_groups - g0) : 0u;
+    const uint total_k4 = g_valid * 16u;
+    for (uint idx = tid; idx < total_k4; idx += TPG) {
+        tk[idx] = *reinterpret_cast<device const uint4*>(pool + ulong(g0) * QW4_QSA_DIM + idx * 8u);
+    }
+    const uint total_q4 = RR * H * 16u;
+    for (uint idx = tid; idx < total_q4; idx += TPG) {
+        const uint c = idx & 15u;
+        const uint hr = idx >> 4u;
+        const uint h = hr % H;
+        const uint r = hr / H;
+        tq[(r * 4u + h) * 16u + c] = *reinterpret_cast<device const uint4*>(
+            q + ulong(r) * p.q_row_stride + ulong(h) * p.q_head_stride + c * 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint gl = tid >> 2u;
+    const uint h = tid & 3u;
+    const uint g = g0 + gl;
+
+    float dot[RR];
+    for (uint r = 0u; r < RR; ++r) {
+        dot[r] = 0.0f;
+    }
+    if (g < p.n_groups && h < H) {
+        threadgroup const uint4* kg4 = tk + gl * 16u;
+        threadgroup const uint4* qh4 = tq + h * 16u;
+        for (uint c = 0u; c < 16u; ++c) {
+            float kf[8];
+            qw4_unpack8(kg4[c], kf);
+            for (uint r = 0u; r < RR; ++r) {
+                float qf[8];
+                qw4_unpack8(qh4[r * 64u + c], qf);
+                float a = dot[r];
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0u; e < 8u; ++e) {
+                    a = fma(qf[e], kf[e], a);
+                }
+                dot[r] = a;
+            }
+        }
+    }
+    const uint lane = tid & 31u;
+    for (uint r = 0u; r < RR; ++r) {
+        float tot = 0.0f;
+        for (uint hh = 0u; hh < 4u; ++hh) {
+            const float dv = simd_shuffle(dot[r], ushort((lane & ~3u) | hh));
+            if (hh < H) {
+                tot += max(dv, 0.0f);
+            }
+        }
+        if (h == 0u && g < p.n_groups) {
+            const uint t = p.pos0 + r;
+            const uint cg = (t + 1u) / QW4_QSA_RATIO;
+            scores[ulong(r) * p.score_stride + g] = (g < cg) ? precise::divide(tot, kQw4SqrtQsaDim) : -INFINITY;
+        }
+    }
+}
+
+#define QW4_QSA_SCORE_P6P_KERNEL(RR)                                        \
+    kernel void qw4_qsa_score_p6p_r##RR(                                    \
+        device const ushort*        q      [[buffer(0)]],                   \
+        device const ushort*        pool   [[buffer(1)]],                   \
+        device float*               scores [[buffer(2)]],                   \
+        constant Qw4QsaScoreParams& p      [[buffer(3)]],                   \
+        uint                        tg     [[threadgroup_position_in_grid]],\
+        uint                        tid    [[thread_index_in_threadgroup]]) \
+    {                                                                       \
+        threadgroup uint4 tk[kQw4QsaP6pGBlk * 16u];                         \
+        threadgroup uint4 tq[RR * 4u * 16u];                                \
+        qw4_qsa_score_p6p_body<RR>(q, pool, scores, p, tk, tq, tg, tid);    \
+    }
+
+QW4_QSA_SCORE_P6P_KERNEL(1)
+QW4_QSA_SCORE_P6P_KERNEL(2)
+QW4_QSA_SCORE_P6P_KERNEL(3)
+QW4_QSA_SCORE_P6P_KERNEL(4)
+QW4_QSA_SCORE_P6P_KERNEL(5)
+QW4_QSA_SCORE_P6P_KERNEL(6)
+QW4_QSA_SCORE_P6P_KERNEL(7)
+QW4_QSA_SCORE_P6P_KERNEL(8)
+
+#undef QW4_QSA_SCORE_P6P_KERNEL
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_attn_split_mr_p6p_b<BR>: Dense Multi-Row KV-Sharing split-KV pass (sparse == 0, batched == 0,
+// R = 2..8, when chunk(pos0) == chunk(pos0 + R - 1)). Each TG handles (r_blk, kvh, split) with BR rows,
+// loading k_pool & v_pool ONCE per 4-key step and computing exact per-row fma + qw4_simd_sum + precise::exp2
+// online softmax (0-bit identical to qw4_attn_split / R = 1).
+// Grid: (ceil(rows / BR), Hk, max_splits) x 256.
+// ---------------------------------------------------------------------------------------------------------
+template <uint BR>
+inline void qw4_attn_split_mr_p6p_body(
+    device const ushort*         q,
+    device const ushort*         k_pool,
+    device const ushort*         v_pool,
+    device const int*            page_table,
+    device float*                part_o,
+    device float*                part_ml,
+    constant Qw4AttnSplitParams& p,
+    uint3                        tg,
+    uint                         sg,
+    uint                         lane)
+{
+    const uint r_blk = tg.x;
+    const uint kvh = tg.y;
+    const uint s = tg.z;
+    const uint r_base = r_blk * BR;
+    if (r_base >= p.rows) {
+        return;
+    }
+    const uint chunk = qw4_split_chunk(p, p.pos0 + r_base + 1u);
+    const uint i0 = s * chunk;
+    const uint r_end = min(p.rows, r_base + BR) - 1u;
+    const uint nvis_max = p.pos0 + r_end + 1u;
+    if (i0 >= nvis_max) {
+        return;
+    }
+    const uint i1_max = min(nvis_max, i0 + chunk);
+    const uint G = max(p.heads / p.hk, 1u);
+    const uint lanes = p.head_dim / 8u;
+    const bool la = lane < lanes;
+    const float sl2 = p.scale * kQw4Log2e;
+    const ulong kv_step = ulong(p.hk) * p.head_dim;
+
+    uint i1_r[BR];
+    bool all_full = (r_base + BR <= p.rows);
+    for (uint rr = 0u; rr < BR; ++rr) {
+        const uint r = r_base + rr;
+        const uint nvis_r = p.pos0 + r + 1u;
+        i1_r[rr] = (r < p.rows && i0 < nvis_r) ? min(nvis_r, i0 + chunk) : 0u;
+        all_full = all_full && (i1_r[rr] == i1_max);
+    }
+
+    for (uint hh = sg; hh < G; hh += 8u) {
+        const uint h = kvh * G + hh;
+        float qf[BR][8];
+        float m[BR];
+        float l[BR];
+        float o[BR][8];
+        for (uint rr = 0u; rr < BR; ++rr) {
+            m[rr] = -INFINITY;
+            l[rr] = 0.0f;
+            for (uint e = 0u; e < 8u; ++e) {
+                qf[rr][e] = 0.0f;
+                o[rr][e] = 0.0f;
+            }
+            if (la && i0 < i1_r[rr]) {
+                const uint r = r_base + rr;
+                qw4_unpack8(*reinterpret_cast<device const uint4*>(
+                    q + ulong(r) * p.q_row_stride + ulong(h) * p.q_head_stride + lane * 8u), qf[rr]);
+            }
+        }
+        if (all_full) {
+            for (uint i = i0; i < i1_max; i += 4u) {
+                const uint nb = min(4u, i1_max - i);
+                uint4 kq[4];
+                uint4 vq[4];
+                for (uint b = 0u; b < 4u; ++b) {
+                    kq[b] = uint4(0u);
+                    vq[b] = uint4(0u);
+                }
+                if (la) {
+                    const uint slot0 = i % p.page_tokens;
+                    if (nb == 4u && slot0 + 3u < p.page_tokens) {
+                        const ulong a0 =
+                            (ulong(uint(page_table[i / p.page_tokens])) * p.page_tokens + slot0) * kv_step +
+                            ulong(kvh) * p.head_dim + lane * 8u;
+                        kq[0] = *reinterpret_cast<device const uint4*>(k_pool + a0);
+                        vq[0] = *reinterpret_cast<device const uint4*>(v_pool + a0);
+                        kq[1] = *reinterpret_cast<device const uint4*>(k_pool + a0 + kv_step);
+                        vq[1] = *reinterpret_cast<device const uint4*>(v_pool + a0 + kv_step);
+                        kq[2] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 2u * kv_step);
+                        vq[2] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 2u * kv_step);
+                        kq[3] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 3u * kv_step);
+                        vq[3] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 3u * kv_step);
+                    } else {
+                        for (uint b = 0u; b < nb; ++b) {
+                            const ulong a =
+                                qw4_kv_addr(page_table, i + b, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                            kq[b] = *reinterpret_cast<device const uint4*>(k_pool + a);
+                            vq[b] = *reinterpret_cast<device const uint4*>(v_pool + a);
+                        }
+                    }
+                }
+                float sc[BR][4];
+                for (uint b = 0u; b < 4u; ++b) {
+                    float kf[8];
+                    qw4_unpack8(kq[b], kf);
+                    for (uint rr = 0u; rr < BR; ++rr) {
+                        float acc = 0.0f;
+                        for (uint e = 0u; e < 8u; ++e) {
+                            acc = fma(qf[rr][e], kf[e], acc);
+                        }
+                        sc[rr][b] = (b < nb) ? qw4_simd_sum(acc) * sl2 : -INFINITY;
+                    }
+                }
+                for (uint rr = 0u; rr < BR; ++rr) {
+                    const float mn = max(max(m[rr], max(sc[rr][0], sc[rr][1])), max(sc[rr][2], sc[rr][3]));
+                    const float corr = (m[rr] == -INFINITY) ? 0.0f : precise::exp2(m[rr] - mn);
+                    for (uint b = 0u; b < 4u; ++b) {
+                        sc[rr][b] = (b < nb) ? precise::exp2(sc[rr][b] - mn) : 0.0f;
+                    }
+                    l[rr] = (((l[rr] * corr + sc[rr][0]) + sc[rr][1]) + sc[rr][2]) + sc[rr][3];
+                    for (uint e = 0u; e < 8u; ++e) {
+                        o[rr][e] *= corr;
+                    }
+                    m[rr] = mn;
+                }
+                for (uint b = 0u; b < 4u; ++b) {
+                    float vf[8];
+                    qw4_unpack8(vq[b], vf);
+                    for (uint rr = 0u; rr < BR; ++rr) {
+                        const float pb = sc[rr][b];
+                        for (uint e = 0u; e < 8u; ++e) {
+                            o[rr][e] = fma(pb, vf[e], o[rr][e]);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint i = i0; i < i1_max; i += 4u) {
+                const uint nb_max = min(4u, i1_max - i);
+                uint4 kq[4];
+                uint4 vq[4];
+                for (uint b = 0u; b < 4u; ++b) {
+                    kq[b] = uint4(0u);
+                    vq[b] = uint4(0u);
+                }
+                if (la) {
+                    const uint slot0 = i % p.page_tokens;
+                    if (nb_max == 4u && slot0 + 3u < p.page_tokens) {
+                        const ulong a0 =
+                            (ulong(uint(page_table[i / p.page_tokens])) * p.page_tokens + slot0) * kv_step +
+                            ulong(kvh) * p.head_dim + lane * 8u;
+                        kq[0] = *reinterpret_cast<device const uint4*>(k_pool + a0);
+                        vq[0] = *reinterpret_cast<device const uint4*>(v_pool + a0);
+                        kq[1] = *reinterpret_cast<device const uint4*>(k_pool + a0 + kv_step);
+                        vq[1] = *reinterpret_cast<device const uint4*>(v_pool + a0 + kv_step);
+                        kq[2] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 2u * kv_step);
+                        vq[2] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 2u * kv_step);
+                        kq[3] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 3u * kv_step);
+                        vq[3] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 3u * kv_step);
+                    } else {
+                        for (uint b = 0u; b < nb_max; ++b) {
+                            const ulong a =
+                                qw4_kv_addr(page_table, i + b, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                            kq[b] = *reinterpret_cast<device const uint4*>(k_pool + a);
+                            vq[b] = *reinterpret_cast<device const uint4*>(v_pool + a);
+                        }
+                    }
+                }
+                float sc[BR][4];
+                for (uint rr = 0u; rr < BR; ++rr) {
+                    for (uint b = 0u; b < 4u; ++b) {
+                        sc[rr][b] = -INFINITY;
+                    }
+                }
+                for (uint b = 0u; b < nb_max; ++b) {
+                    float kf[8];
+                    qw4_unpack8(kq[b], kf);
+                    for (uint rr = 0u; rr < BR; ++rr) {
+                        if (i + b < i1_r[rr]) {
+                            float acc = 0.0f;
+                            for (uint e = 0u; e < 8u; ++e) {
+                                acc = fma(qf[rr][e], kf[e], acc);
+                            }
+                            sc[rr][b] = qw4_simd_sum(acc) * sl2;
+                        }
+                    }
+                }
+                for (uint rr = 0u; rr < BR; ++rr) {
+                    if (i < i1_r[rr]) {
+                        const uint nb = min(4u, i1_r[rr] - i);
+                        const float mn = max(max(m[rr], max(sc[rr][0], sc[rr][1])), max(sc[rr][2], sc[rr][3]));
+                        const float corr = (m[rr] == -INFINITY) ? 0.0f : precise::exp2(m[rr] - mn);
+                        for (uint b = 0u; b < 4u; ++b) {
+                            sc[rr][b] = (b < nb) ? precise::exp2(sc[rr][b] - mn) : 0.0f;
+                        }
+                        l[rr] = (((l[rr] * corr + sc[rr][0]) + sc[rr][1]) + sc[rr][2]) + sc[rr][3];
+                        for (uint e = 0u; e < 8u; ++e) {
+                            o[rr][e] *= corr;
+                        }
+                        m[rr] = mn;
+                    } else {
+                        for (uint b = 0u; b < 4u; ++b) {
+                            sc[rr][b] = 0.0f;
+                        }
+                    }
+                }
+                for (uint b = 0u; b < 4u; ++b) {
+                    float vf[8];
+                    if (b < nb_max) {
+                        qw4_unpack8(vq[b], vf);
+                    } else {
+                        for (uint e = 0u; e < 8u; ++e) {
+                            vf[e] = 0.0f;
+                        }
+                    }
+                    for (uint rr = 0u; rr < BR; ++rr) {
+                        if (i < i1_r[rr]) {
+                            const float pb = sc[rr][b];
+                            const bool vb = (i + b < i1_r[rr]);
+                            for (uint e = 0u; e < 8u; ++e) {
+                                o[rr][e] = fma(pb, vb ? vf[e] : 0.0f, o[rr][e]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (uint rr = 0u; rr < BR; ++rr) {
+            if (i0 < i1_r[rr]) {
+                const uint r = r_base + rr;
+                const ulong slot = (ulong(r) * p.heads + h) * p.max_splits + s;
+                if (la) {
+                    device float4* po = reinterpret_cast<device float4*>(part_o + slot * p.head_dim + lane * 8u);
+                    po[0] = float4(o[rr][0], o[rr][1], o[rr][2], o[rr][3]);
+                    po[1] = float4(o[rr][4], o[rr][5], o[rr][6], o[rr][7]);
+                }
+                if (lane == 0u) {
+                    part_ml[slot * 2u] = m[rr];
+                    part_ml[slot * 2u + 1u] = l[rr];
+                }
+            }
+        }
+    }
+}
+
+#define QW4_ATTN_SPLIT_MR_P6P_KERNEL(BR)                                                \
+    kernel void qw4_attn_split_mr_p6p(                                                  \
+        device const ushort*         q          [[buffer(0)]],                          \
+        device const ushort*         k_pool     [[buffer(1)]],                          \
+        device const ushort*         v_pool     [[buffer(2)]],                          \
+        device const int*            page_table [[buffer(3)]],                          \
+        device const int*            sel        [[buffer(4)]],                          \
+        device const uint*           sel_count  [[buffer(5)]],                          \
+        device const Qw4AttnSlot*    slots      [[buffer(6)]],                          \
+        device float*                part_o     [[buffer(7)]],                          \
+        device float*                part_ml    [[buffer(8)]],                          \
+        constant Qw4AttnSplitParams& p          [[buffer(9)]],                          \
+        uint3                        tg         [[threadgroup_position_in_grid]],       \
+        uint                         sg         [[simdgroup_index_in_threadgroup]],     \
+        uint                         lane       [[thread_index_in_simdgroup]])          \
+    {                                                                                   \
+        (void)sel; (void)sel_count; (void)slots;                                        \
+        qw4_attn_split_mr_p6p_body<BR>(q, k_pool, v_pool, page_table, part_o, part_ml, p, tg, sg, lane); \
+    }
+
+QW4_ATTN_SPLIT_MR_P6P_KERNEL(2)
+
+#undef QW4_ATTN_SPLIT_MR_P6P_KERNEL
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_attn_split_swz_p6p: Row-inner swizzled & QSA group-amortized split-KV pass (batched == 0, R = 1..8).
+// Grid: (rows, Hk, max_splits) x 256 -> r = tg.x is INNER so all R rows for one (kvh, split) co-schedule
+// into L2/SLC concurrently. Inside the 4-key loop, aligned QSA groups with page_tokens % 4 == 0 compute
+// qw4_kv_addr ONCE for key 0 and step + ulong(p.hk) * p.head_dim for keys 1..3.
+// 0-bit identical to qw4_attn_split.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_attn_split_swz_p6p(
+    device const ushort*         q          [[buffer(0)]],
+    device const ushort*         k_pool     [[buffer(1)]],
+    device const ushort*         v_pool     [[buffer(2)]],
+    device const int*            page_table [[buffer(3)]],
+    device const int*            sel        [[buffer(4)]],
+    device const uint*           sel_count  [[buffer(5)]],
+    device const Qw4AttnSlot*    slots      [[buffer(6)]],
+    device float*                part_o     [[buffer(7)]],
+    device float*                part_ml    [[buffer(8)]],
+    constant Qw4AttnSplitParams& p          [[buffer(9)]],
+    uint3                        tg         [[threadgroup_position_in_grid]],
+    uint                         sg         [[simdgroup_index_in_threadgroup]],
+    uint                         lane       [[thread_index_in_simdgroup]])
+{
+    const uint r = tg.x;
+    const uint kvh = tg.y;
+    const uint s = tg.z;
+    const Qw4VisRow vr = qw4_vis_row(p, page_table, sel, sel_count, slots, r);
+    const uint chunk = qw4_split_chunk(p, vr.nvis);
+    const uint nsplit = (vr.nvis + chunk - 1u) / chunk;
+    if (s >= nsplit) {
+        return;
+    }
+    const uint i0 = s * chunk;
+    const uint i1 = min(vr.nvis, i0 + chunk);
+    const uint G = max(p.heads / p.hk, 1u);
+    const uint lanes = p.head_dim / 8u;
+    const bool la = lane < lanes;
+    const float sl2 = p.scale * kQw4Log2e;
+    const ulong kv_step = ulong(p.hk) * p.head_dim;
+    const bool pt4 = (p.page_tokens & 3u) == 0u;
+
+    for (uint hh = sg; hh < G; hh += 8u) {
+        const uint h = kvh * G + hh;
+        float qf[8];
+        float o[8];
+        for (uint e = 0u; e < 8u; ++e) {
+            qf[e] = 0.0f;
+            o[e] = 0.0f;
+        }
+        if (la) {
+            qw4_unpack8(*reinterpret_cast<device const uint4*>(q + ulong(r) * p.q_row_stride +
+                                                              ulong(h) * p.q_head_stride + lane * 8u), qf);
+        }
+        float m = -INFINITY;
+        float l = 0.0f;
+        for (uint i = i0; i < i1; i += 4u) {
+            const uint nb = min(4u, i1 - i);
+            uint4 kq[4];
+            uint4 vq[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                kq[b] = uint4(0u);
+                vq[b] = uint4(0u);
+            }
+            if (la) {
+                if (nb == 4u && i + 3u < vr.nsel4 && (i & 3u) == 0u && pt4) {
+                    const uint pos0 = uint(vr.selrow[i >> 2]) * QW4_QSA_RATIO;
+                    const ulong a0 = qw4_kv_addr(vr.pt, pos0, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                    kq[0] = *reinterpret_cast<device const uint4*>(k_pool + a0);
+                    vq[0] = *reinterpret_cast<device const uint4*>(v_pool + a0);
+                    kq[1] = *reinterpret_cast<device const uint4*>(k_pool + a0 + kv_step);
+                    vq[1] = *reinterpret_cast<device const uint4*>(v_pool + a0 + kv_step);
+                    kq[2] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 2u * kv_step);
+                    vq[2] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 2u * kv_step);
+                    kq[3] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 3u * kv_step);
+                    vq[3] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 3u * kv_step);
+                } else if (p.sparse == 0u && nb == 4u && (i % p.page_tokens) + 3u < p.page_tokens) {
+                    const ulong a0 = qw4_kv_addr(vr.pt, i, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                    kq[0] = *reinterpret_cast<device const uint4*>(k_pool + a0);
+                    vq[0] = *reinterpret_cast<device const uint4*>(v_pool + a0);
+                    kq[1] = *reinterpret_cast<device const uint4*>(k_pool + a0 + kv_step);
+                    vq[1] = *reinterpret_cast<device const uint4*>(v_pool + a0 + kv_step);
+                    kq[2] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 2u * kv_step);
+                    vq[2] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 2u * kv_step);
+                    kq[3] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 3u * kv_step);
+                    vq[3] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 3u * kv_step);
+                } else {
+                    ulong a_grp = 0ul;
+                    bool has_grp = false;
+                    for (uint b = 0u; b < nb; ++b) {
+                        const uint idx = i + b;
+                        ulong a;
+                        if (idx < vr.nsel4 && pt4) {
+                            if (has_grp && (idx & 3u) != 0u) {
+                                a_grp += kv_step;
+                                a = a_grp;
+                            } else {
+                                const uint pos = qw4_vis_pos(vr, idx);
+                                a = qw4_kv_addr(vr.pt, pos, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                                a_grp = a;
+                                has_grp = true;
+                            }
+                        } else {
+                            has_grp = false;
+                            const uint pos = qw4_vis_pos(vr, idx);
+                            a = qw4_kv_addr(vr.pt, pos, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
+                        }
+                        kq[b] = *reinterpret_cast<device const uint4*>(k_pool + a);
+                        vq[b] = *reinterpret_cast<device const uint4*>(v_pool + a);
+                    }
+                }
+            }
+            float sc[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                float kf[8];
+                qw4_unpack8(kq[b], kf);
+                float acc = 0.0f;
+                for (uint e = 0u; e < 8u; ++e) {
+                    acc = fma(qf[e], kf[e], acc);
+                }
+                sc[b] = (b < nb) ? qw4_simd_sum(acc) * sl2 : -INFINITY;
+            }
+            const float mn = max(max(m, max(sc[0], sc[1])), max(sc[2], sc[3]));
+            const float corr = (m == -INFINITY) ? 0.0f : precise::exp2(m - mn);
+            float pe[4];
+            for (uint b = 0u; b < 4u; ++b) {
+                pe[b] = (b < nb) ? precise::exp2(sc[b] - mn) : 0.0f;
+            }
+            l = (((l * corr + pe[0]) + pe[1]) + pe[2]) + pe[3];
+            for (uint e = 0u; e < 8u; ++e) {
+                o[e] *= corr;
+            }
+            for (uint b = 0u; b < 4u; ++b) {
+                float vf[8];
+                qw4_unpack8(vq[b], vf);
+                for (uint e = 0u; e < 8u; ++e) {
+                    o[e] = fma(pe[b], vf[e], o[e]);
+                }
+            }
+            m = mn;
+        }
+        const ulong slot = (ulong(r) * p.heads + h) * p.max_splits + s;
+        if (la) {
+            device float4* po = reinterpret_cast<device float4*>(part_o + slot * p.head_dim + lane * 8u);
+            po[0] = float4(o[0], o[1], o[2], o[3]);
+            po[1] = float4(o[4], o[5], o[6], o[7]);
+        }
+        if (lane == 0u) {
+            part_ml[slot * 2u] = m;
+            part_ml[slot * 2u + 1u] = l;
+        }
+    }
+}

@@ -539,6 +539,10 @@ struct Qwen4KernelOpts {
     bool     p6o_lm_head_argmax = true;
     bool     p6o_moe_gu_wht     = true;
     bool     p6o_hc_decode      = true;
+    // P6p (0-bit identical to the split-KV / QSA score paths they replace; rollback DYNAMO_NO_P6P_ATTN_DECODE=1):
+    //   p6p_attn_decode : dense multi-row KV-sharing attn_split, sparse group-amortized + row-inner swizzled
+    //                     attn_split, uniform max_splits tuning, and vectorized multi-row qw4_qsa_score_p6p.
+    bool     p6p_attn_decode    = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -2190,6 +2194,11 @@ private:
     bool          p6o_hc_ok_ = false;                         // all 24 HcRead pipelines resolved
     MetalPipeline p6o_gnw_{};                                 // qw4_rmsnorm_gated_wht128_p6o (init)
     bool          p6o_gnw_ok_ = false;
+    // P6p attention / QSA decode pipelines (init).
+    std::array<MetalPipeline, QW4_MAX_ROWS> p6p_qsa_score_{}; // qw4_qsa_score_p6p_r{1..8}
+    MetalPipeline                           p6p_attn_mr_{};   // qw4_attn_split_mr_p6p (BR = 2)
+    MetalPipeline                           p6p_attn_swz_{};  // qw4_attn_split_swz_p6p
+    bool          p6p_attn_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
     Qwen4KernelOpts opts_{};

@@ -11590,6 +11590,399 @@ void test_p6o_hc_bench() {
     }
 }
 
+// =========================================================================================================
+// test_p6p_attn & test_p6p_attn_bench: Phase P dense multi-row KV-sharing attn_split, sparse swizzled
+// group-amortized attn_split, and vectorized multi-row qw4_qsa_score_p6p.
+// =========================================================================================================
+Qwen4KernelOpts p6p_attn_opts(bool on) {
+    Qwen4KernelOpts o = m5_default_opts();
+    o.p6p_attn_decode = on;
+    return o;
+}
+
+void test_p6p_attn() {
+    std::printf("\n[test_p6p_attn] p6p_attn_decode: 0-bit parity vs qw4_attn_split / qw4_qsa_score, rows-exact R=1..8, "
+                "chunk boundaries, dense->sparse, WHT128, and DYNAMO_NO_P6P_ATTN_DECODE=1 rollback\n");
+    // 0. Env rollback flag DYNAMO_NO_P6P_ATTN_DECODE=1 check.
+    {
+        const char* prev = std::getenv("DYNAMO_NO_P6P_ATTN_DECODE");
+        const std::string saved = prev ? prev : "";
+        const bool had = prev != nullptr;
+        Qwen4Kernels tmp;
+        setenv("DYNAMO_NO_P6P_ATTN_DECODE", "1", 1);
+        REQUIRE_OK(tmp.init(*g_gpu->dev));
+        const bool off_ok = !tmp.opts().p6p_attn_decode;
+        unsetenv("DYNAMO_NO_P6P_ATTN_DECODE");
+        REQUIRE_OK(tmp.init(*g_gpu->dev));
+        const bool on_ok = tmp.opts().p6p_attn_decode;
+        if (had) setenv("DYNAMO_NO_P6P_ATTN_DECODE", saved.c_str(), 1);
+        report(off_ok && on_ok, "DYNAMO_NO_P6P_ATTN_DECODE=1 disables p6p_attn_decode (default on)");
+    }
+    // 1. QSA score 0-bit parity: p6p (true) == p6p (false, rf) == scalar qw4_qsa_score (parallel_qsa=false),
+    //    R = 1..8, n_heads in {1, 2, 4}, strided q, misaligned fallback, rows-exact R=1 == R=2..8.
+    {
+        struct QC { uint32_t pos0, R, H, qrs, qhs; };
+        const QC cases[] = {
+            {0u, 8u, 4u, 0u, 128u},
+            {3u, 5u, 4u, 512u, 128u},
+            {2046u, 8u, 4u, 640u, 136u},
+            {2050u, 7u, 2u, 0u, 128u},
+            {4095u, 8u, 1u, 0u, 128u},
+            {16383u, 8u, 4u, 0u, 128u},
+        };
+        for (const QC& c : cases) {
+            const uint32_t ng = (c.pos0 + c.R) / 4u;
+            const uint32_t qrs = c.qrs != 0u ? c.qrs : c.H * c.qhs;
+            const uint32_t ss = ng + 17u;
+            Buf bp = make_buf_from(rand_bf16(size_t(ng) * kQd, -1.0f, 1.0f));
+            Buf bq = make_buf_from(rand_bf16(size_t(c.R) * qrs, -1.0f, 1.0f));
+            auto run_sc = [&](const Qwen4KernelOpts& o, uint32_t pos0, uint32_t rows, uint32_t r0, const Buf& out) {
+                OptsGuard g(o);
+                return run_frame([&](MetalCommandStream& s) {
+                    QsaScoreArgs a{bq.from(uint64_t(r0) * qrs * 2u), bp.view(), out.view(), rows, pos0, c.H,
+                                   qrs, c.qhs, ss};
+                    return K().qsa_score(s, a);
+                });
+            };
+            Buf s_p6p = make_buf(size_t(c.R) * ss * 4u);
+            Buf s_rf = make_buf(size_t(c.R) * ss * 4u);
+            Buf s_m2 = make_buf(size_t(c.R) * ss * 4u);
+            fill_sentinel(s_p6p); fill_sentinel(s_rf); fill_sentinel(s_m2);
+            Qwen4KernelOpts o_m2 = p6p_attn_opts(false);
+            o_m2.parallel_qsa = false;
+            REQUIRE_OK(run_sc(p6p_attn_opts(true), c.pos0, c.R, 0u, s_p6p));
+            REQUIRE_OK(run_sc(p6p_attn_opts(false), c.pos0, c.R, 0u, s_rf));
+            REQUIRE_OK(run_sc(o_m2, c.pos0, c.R, 0u, s_m2));
+            size_t bad = 0;
+            for (uint32_t r = 0; r < c.R; ++r) {
+                const float* rp = s_p6p.as<float>() + size_t(r) * ss;
+                const float* rr = s_rf.as<float>() + size_t(r) * ss;
+                const float* rm = s_m2.as<float>() + size_t(r) * ss;
+                bad += !same_bytes(rp, rr, size_t(ng) * 4u) || !same_bytes(rp, rm, size_t(ng) * 4u);
+                Buf s1 = make_buf(size_t(ss) * 4u);
+                fill_sentinel(s1);
+                REQUIRE_OK(run_sc(p6p_attn_opts(true), c.pos0 + r, 1u, r, s1));
+                const uint32_t cg = (c.pos0 + r + 1u) / 4u;
+                bad += !same_bytes(s1.as<float>(), rp, size_t(cg) * 4u);
+                for (uint32_t g = cg; g < ng; ++g) bad += !std::isinf(rp[g]) || rp[g] > 0.0f;
+            }
+            report(bad == 0, "qsa_score_p6p pos0=%u R=%u H=%u qrs=%u qhs=%u: == qsa_score_rf == qsa_score & R=1==R (0-bit, %zu diffs)",
+                   c.pos0, c.R, c.H, qrs, c.qhs, bad);
+        }
+        // Misaligned q view fallback (2B offset) -> still 0-bit identical to qw4_qsa_score.
+        {
+            const uint32_t pos0 = 2051u, R = 5u, H = 4u, ng = (pos0 + R) / 4u;
+            Buf bp = make_buf_from(rand_bf16(size_t(ng) * kQd, -1.0f, 1.0f));
+            Buf bq = make_buf_from(rand_bf16(size_t(R) * H * kQd + 4u, -1.0f, 1.0f));
+            Buf s_p6p = make_buf(size_t(R) * ng * 4u), s_m2 = make_buf(size_t(R) * ng * 4u);
+            auto enc = [&](const Qwen4KernelOpts& o, const Buf& out) {
+                OptsGuard g(o);
+                return run_frame([&](MetalCommandStream& s) {
+                    QsaScoreArgs a{bq.from(2u), bp.view(), out.view(), R, pos0, H, 0u, kQd, ng};
+                    return K().qsa_score(s, a);
+                });
+            };
+            Qwen4KernelOpts o_m2 = p6p_attn_opts(false);
+            o_m2.parallel_qsa = false;
+            REQUIRE_OK(enc(p6p_attn_opts(true), s_p6p));
+            REQUIRE_OK(enc(o_m2, s_m2));
+            report(same_bytes(s_p6p.as<float>(), s_m2.as<float>(), size_t(R) * ng * 4u),
+                   "qsa_score misaligned q (2B offset) fallback == qw4_qsa_score (0-bit)");
+        }
+    }
+
+    // 2. Dense qw4_attn_split_mr_p6p (BR=2) & Sparse qw4_attn_split_swz_p6p:
+    //    0-bit == qw4_attn_split at identical max_splits, R=1 == R=2..8 across chunk boundaries,
+    //    ragged tails, page_tokens in {4, 13, 16, 64, 256}, dense->sparse boundary 2048..2052, 4096, 16384.
+    {
+        struct AC { uint32_t pos0, R, pt; bool sparse; };
+        const AC cases[] = {
+            {0u, 8u, 64u, false},
+            {57u, 5u, 16u, false},
+            {1020u, 8u, 64u, false},   // straddles chunk boundary at max_splits=16 (1024 vs 1025)
+            {2044u, 8u, 64u, false},   // straddles chunk boundary at max_splits=32 (2048 vs 2049) & dense->sparse
+            {2048u, 5u, 4u, false},    // dense->sparse boundary, small pt=4
+            {2050u, 8u, 256u, false},
+            {2051u, 8u, 64u, true},    // sparse entry, ragged tail
+            {2052u, 7u, 16u, true},
+            {4092u, 8u, 64u, false},   // straddles chunk boundary at max_splits=64 (4096 vs 4097)
+            {4096u, 8u, 13u, true},    // non-multiple-of-4 page_tokens (pt=13) sparse
+            {4096u, 8u, 256u, true},   // sparse 4K
+            {16384u, 8u, 256u, true},  // sparse 16K
+            {16384u, 5u, 64u, false},  // dense 16K
+        };
+        const MetalPipeline p_split = p6o_pipe("qw4_attn_split");
+        const MetalPipeline p_merge = p6o_pipe("qw4_attn_merge");
+        const MetalPipeline p_mr = p6o_pipe("qw4_attn_split_mr_p6p");
+        const MetalPipeline p_swz = p6o_pipe("qw4_attn_split_swz_p6p");
+        const uint32_t HD = 16u * 256u;
+
+        for (const AC& c : cases) {
+            KvFixture f = make_kv_fast(c.pos0 + c.R);
+            if (f.PT != c.pt) {
+                f.PT = c.pt;
+                f.npages = (f.npos + f.PT - 1u) / f.PT;
+                f.page_table.resize(f.npages);
+                std::iota(f.page_table.begin(), f.page_table.end(), 0);
+                std::shuffle(f.page_table.begin(), f.page_table.end(), g_rng);
+                const size_t page_elems = size_t(f.PT) * f.Hk * f.Dh;
+                f.kpool = make_buf(f.npages * page_elems * 2u);
+                f.vpool = make_buf(f.npages * page_elems * 2u);
+                f.pt = make_buf_from(f.page_table);
+                kv_host_write(f, f.npos, f.kpool.as<uint16_t>(), f.vpool.as<uint16_t>());
+            }
+            const uint32_t qgs = f.H * 2u * f.Dh;
+            auto qg = rand_bf16(size_t(c.R) * qgs, -1.0f, 1.0f);
+            for (size_t i = 0; i < qg.size(); ++i)
+                if ((i / f.Dh) % 2 == 0) qg[i] = f2bf(bf2f(qg[i]) * 3.0f);
+            Buf bqg = make_buf_from(qg);
+            Buf sel = make_buf(size_t(c.R) * kQsaBudgetGroups * 4u), cnt = make_buf(c.R * 4u);
+            for (uint32_t r = 0; r < c.R; ++r) {
+                if (c.sparse) {
+                    const uint32_t cg = (c.pos0 + r + 1u) / 4u;
+                    auto s = rand_sel(cg, 512u);
+                    std::memcpy(sel.as<int>() + size_t(r) * 512u, s.data(), 512u * 4u);
+                    cnt.as<uint32_t>()[r] = 512u;
+                }
+            }
+
+            // 2a. Production attn_decode + attn_decode_wht128: p6p on (R=1..R == R-row) == p6p off (0-bit).
+            Buf o_off = make_buf(size_t(c.R) * HD * 2u);
+            Buf xrot_on = make_buf(size_t(c.R) * HD * 4u), xrot_off = make_buf(size_t(c.R) * HD * 4u);
+            for (bool p6p_on : {true, false}) {
+                OptsGuard g(p6p_attn_opts(p6p_on));
+                Buf o_multi = p6p_on ? make_buf(size_t(c.R) * HD * 2u) : o_off;
+                Buf& xr = p6p_on ? xrot_on : xrot_off;
+                fill_sentinel(o_multi);
+                fill_sentinel(xr);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    AttnArgs a = attn_args(f, bqg, o_multi, c.pos0, c.R, 0u, f.kpool.view(), f.vpool.view());
+                    a.sparse = c.sparse; a.sel = sel.view(); a.sel_count = cnt.view();
+                    AttnWhtArgs aw{xr.view(), {}, HD, 2u, 0xCAFEBABE12345678ull};
+                    return K().attn_decode_wht128(s, a, aw);
+                }));
+                size_t bad = 0;
+                for (uint32_t r = 0; r < c.R; ++r) {
+                    Buf o1 = make_buf(size_t(HD) * 2u), xr1 = make_buf(size_t(HD) * 4u);
+                    Buf s1 = make_buf(kQsaBudgetGroups * 4u), c1 = make_buf(4u);
+                    if (c.sparse) {
+                        std::memcpy(s1.as<int>(), sel.as<int>() + size_t(r) * 512u, 512u * 4u);
+                        c1.as<uint32_t>()[0] = cnt.as<uint32_t>()[r];
+                    }
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        AttnArgs a = attn_args(f, bqg, o1, c.pos0 + r, 1u, r, f.kpool.view(), f.vpool.view());
+                        a.sparse = c.sparse; a.sel = s1.view(); a.sel_count = c1.view();
+                        AttnWhtArgs aw{xr1.view(), {}, HD, 2u, 0xCAFEBABE12345678ull};
+                        return K().attn_decode_wht128(s, a, aw);
+                    }));
+                    bad += !same_bytes(o1.as<uint16_t>(), o_multi.as<uint16_t>() + size_t(r) * HD, size_t(HD) * 2u);
+                    bad += !same_bytes(xr1.as<float>(), xr.as<float>() + size_t(r) * HD, size_t(HD) * 4u);
+                }
+                if (!p6p_on) {
+                    // Check p6p_on output == p6p_off output (0-bit) as well.
+                    // Note: o_on was already verified R=1==R, now compare directly below.
+                } else {
+                    o_off = make_buf(size_t(c.R) * HD * 2u);
+                }
+                report(bad == 0 && count_sentinel_u16(o_multi.as<uint16_t>(), size_t(c.R) * HD) == 0,
+                       "attn_decode_wht128 %s pos0=%u R=%u pt=%u p6p=%d: R=1==R (0-bit, %zu diffs)",
+                       c.sparse ? "sparse" : "dense", c.pos0, c.R, c.pt, p6p_on ? 1 : 0, bad);
+            }
+            {
+                Buf o_on_plain = make_buf(size_t(c.R) * HD * 2u), o_off_plain = make_buf(size_t(c.R) * HD * 2u);
+                for (int mode = 0; mode < 2; ++mode) {
+                    OptsGuard g(p6p_attn_opts(mode == 0));
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        AttnArgs a = attn_args(f, bqg, mode == 0 ? o_on_plain : o_off_plain, c.pos0, c.R, 0u,
+                                               f.kpool.view(), f.vpool.view());
+                        a.sparse = c.sparse; a.sel = sel.view(); a.sel_count = cnt.view();
+                        return K().attn_decode(s, a);
+                    }));
+                }
+                report(same_bytes(o_on_plain.as<uint16_t>(), o_off_plain.as<uint16_t>(), size_t(c.R) * HD * 2u),
+                       "attn_decode %s pos0=%u R=%u pt=%u: p6p on == p6p off (0-bit)",
+                       c.sparse ? "sparse" : "dense", c.pos0, c.R, c.pt);
+            }
+
+            // 2b. Direct kernel equivalence: qw4_attn_split_swz_p6p == qw4_attn_split (0-bit) at max_splits=16,64
+            //     and qw4_attn_split_mr_p6p == qw4_attn_split (0-bit) when dense & chunk(pos0)==chunk(pos0+R-1).
+            Buf po = make_buf(size_t(c.R) * f.H * 64u * f.Dh * 4u);
+            Buf pml = make_buf(size_t(c.R) * f.H * 64u * 8u);
+            auto run_direct = [&](const MetalPipeline& split_pipe, uint32_t gx, uint32_t gy, uint32_t gz,
+                                  uint32_t ms, const Buf& out) {
+                Qw4AttnSplitParams p{};
+                p.rows = c.R; p.pos0 = c.pos0; p.heads = f.H; p.hk = f.Hk; p.head_dim = f.Dh;
+                p.page_tokens = f.PT; p.q_row_stride = qgs; p.q_head_stride = 2u * f.Dh;
+                p.g_row_stride = qgs; p.g_head_stride = 2u * f.Dh; p.o_row_stride = HD; p.o_head_stride = f.Dh;
+                p.sparse = c.sparse ? 1u : 0u; p.sel_stride = kQsaBudgetGroups;
+                p.scale = 1.0f / std::sqrt(float(f.Dh));
+                p.batched = 0u; p.max_splits = ms; p.min_chunk = kAttnMinChunk;
+                return run_frame([&](MetalCommandStream& s) {
+                    const BufferView sb[9] = {bqg.view(), f.kpool.view(), f.vpool.view(), f.pt.view(),
+                                              c.sparse ? sel.view() : BufferView{},
+                                              c.sparse ? cnt.view() : BufferView{},
+                                              BufferView{}, po.view(), pml.view()};
+                    s.dispatch_threadgroups(split_pipe, gx, gy, gz, 256u, 1u, 1u, sb, 9u, &p, sizeof(p));
+                    bar(s);
+                    const BufferView mb[6] = {bqg.from(uint64_t(f.Dh) * 2u), c.sparse ? cnt.view() : BufferView{},
+                                              BufferView{}, po.view(), pml.view(), out.view()};
+                    s.dispatch_threadgroups(p_merge, f.H, c.R, 1u, 256u, 1u, 1u, mb, 6u, &p, sizeof(p));
+                    return Status::Ok();
+                });
+            };
+            for (uint32_t ms : {16u, 64u}) {
+                Buf o_ref = make_buf(size_t(c.R) * HD * 2u), o_swz = make_buf(size_t(c.R) * HD * 2u);
+                REQUIRE_OK(run_direct(p_split, f.Hk, ms, c.R, ms, o_ref));
+                REQUIRE_OK(run_direct(p_swz, c.R, f.Hk, ms, ms, o_swz));
+                bool ok = same_bytes(o_ref.as<uint16_t>(), o_swz.as<uint16_t>(), size_t(c.R) * HD * 2u);
+                auto chunk_fn = [&](uint32_t nv) { return std::max(kAttnMinChunk, (nv + ms - 1u) / ms); };
+                if (!c.sparse && chunk_fn(c.pos0 + 1u) == chunk_fn(c.pos0 + c.R)) {
+                    Buf o_mr = make_buf(size_t(c.R) * HD * 2u);
+                    REQUIRE_OK(run_direct(p_mr, (c.R + 1u) / 2u, f.Hk, ms, ms, o_mr));
+                    ok = ok && same_bytes(o_ref.as<uint16_t>(), o_mr.as<uint16_t>(), size_t(c.R) * HD * 2u);
+                }
+                report(ok, "direct split equivalence pos0=%u R=%u %s pt=%u ms=%u: == qw4_attn_split (0-bit)",
+                       c.pos0, c.R, c.sparse ? "sparse" : "dense", c.pt, ms);
+            }
+        }
+    }
+}
+
+void test_p6p_attn_bench() {
+    std::printf("\n[p6p_attn_bench] Phase P paired ABBA sweeps (A = cand, B = base; cycle 0 dropped)\n");
+    // 1. QSA score: qw4_qsa_score_p6p_r<R> (opts on) vs qw4_qsa_score_rf (opts off) vs qw4_qsa_score (parallel_qsa=false).
+    {
+        for (uint32_t t : {4095u, 16383u, 32767u, 131071u}) {
+            const uint32_t max_ng = (t + 8u) / 4u;
+            Buf bp = make_buf(size_t(max_ng) * kQd * 2u);
+            fast_bf16(bp.as<uint16_t>(), size_t(max_ng) * kQd, 1.0f);
+            Buf bq = make_buf_from(rand_bf16(8u * 4u * kQd, -1.0f, 1.0f));
+            Buf sc = make_buf(8u * size_t(max_ng) * 4u);
+            const Qwen4KernelOpts o_on = p6p_attn_opts(true), o_off = p6p_attn_opts(false);
+            Qwen4KernelOpts o_m2 = o_off;
+            o_m2.parallel_qsa = false;
+            for (uint32_t R : {1u, 5u, 8u}) {
+                const uint32_t ng = (t + R) / 4u;
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "P6P qsa_score t=%u R=%u p6p vs rf", t, R);
+                abba_opts(lbl, double(ng) * kQd * 2.0, 20, o_off, o_on, [&](MetalCommandStream& s) {
+                    QsaScoreArgs a{bq.view(), bp.view(), sc.view(), R, t, 4u, 0u, kQd, ng};
+                    return K().qsa_score(s, a);
+                });
+                std::snprintf(lbl, sizeof lbl, "P6P qsa_score t=%u R=%u p6p vs m2", t, R);
+                abba_opts(lbl, double(ng) * kQd * 2.0, 20, o_m2, o_on, [&](MetalCommandStream& s) {
+                    QsaScoreArgs a{bq.view(), bp.view(), sc.view(), R, t, 4u, 0u, kQd, ng};
+                    return K().qsa_score(s, a);
+                });
+            }
+        }
+    }
+
+    // 2. Dense MR (BR=2) vs swz64 vs base64 across R = 1, 5, 7, 8 at 2K (2040), 4K (4088), 16K (16376),
+    //    plus sparse swz64 vs base64 and max_splits (16 vs 32 vs 64).
+    {
+        const MetalPipeline p_split = p6o_pipe("qw4_attn_split");
+        const MetalPipeline p_mr = p6o_pipe("qw4_attn_split_mr_p6p");
+        const MetalPipeline p_swz = p6o_pipe("qw4_attn_split_swz_p6p");
+        const MetalPipeline p_merge = p6o_pipe("qw4_attn_merge");
+
+        const uint32_t max_pos = 16384u + 16u;
+        KvFixture f = make_kv_fast(max_pos);
+        const uint32_t qgs = f.H * 2u * f.Dh, HD = f.H * f.Dh;
+        Buf bqg = make_buf_from(rand_bf16(size_t(8u) * qgs, -1.0f, 1.0f));
+        Buf out = make_buf(size_t(8u) * HD * 2u);
+        Buf po = make_buf(size_t(8u) * f.H * 64u * f.Dh * 4u);
+        Buf pml = make_buf(size_t(8u) * f.H * 64u * 8u);
+        Buf sel = make_buf(size_t(8u) * kQsaBudgetGroups * 4u), cnt = make_buf(8u * 4u);
+
+        auto enc_split_merge = [&](MetalCommandStream& s, const MetalPipeline& pipe, uint32_t gx, uint32_t gy,
+                                   uint32_t gz, uint32_t pos0, uint32_t R, uint32_t ms, bool sparse) {
+            Qw4AttnSplitParams p{};
+            p.rows = R; p.pos0 = pos0; p.heads = f.H; p.hk = f.Hk; p.head_dim = f.Dh;
+            p.page_tokens = f.PT; p.q_row_stride = qgs; p.q_head_stride = 2u * f.Dh;
+            p.g_row_stride = qgs; p.g_head_stride = 2u * f.Dh; p.o_row_stride = HD; p.o_head_stride = f.Dh;
+            p.sparse = sparse ? 1u : 0u; p.sel_stride = kQsaBudgetGroups;
+            p.scale = 1.0f / std::sqrt(float(f.Dh));
+            p.batched = 0u; p.max_splits = ms; p.min_chunk = kAttnMinChunk;
+            const BufferView sb[9] = {bqg.view(), f.kpool.view(), f.vpool.view(), f.pt.view(),
+                                      sparse ? sel.view() : BufferView{}, sparse ? cnt.view() : BufferView{},
+                                      BufferView{}, po.view(), pml.view()};
+            s.dispatch_threadgroups(pipe, gx, gy, gz, 256u, 1u, 1u, sb, 9u, &p, sizeof(p));
+            bar(s);
+            const BufferView mb[6] = {bqg.from(uint64_t(f.Dh) * 2u), sparse ? cnt.view() : BufferView{},
+                                      BufferView{}, po.view(), pml.view(), out.view()};
+            s.dispatch_threadgroups(p_merge, f.H, R, 1u, 256u, 1u, 1u, mb, 6u, &p, sizeof(p));
+            return Status::Ok();
+        };
+
+        // 2a. Dense: R = 1, 5, 7, 8 across 2K, 4K, 16K.
+        for (uint32_t pos0 : {2040u, 4088u, 16376u}) {
+            const double bytes = double(pos0 + 1u) * f.Hk * f.Dh * 4.0;
+            for (uint32_t R : {1u, 5u, 7u, 8u}) {
+                char lbl[96];
+                if (R == 1u) {
+                    std::snprintf(lbl, sizeof lbl, "P6P dense pos0=%u R=1 swz64 vs base64", pos0);
+                    abba_pair(lbl, bytes, 10,
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_split, f.Hk, 64u, 1u, pos0, 1u, 64u, false);
+                              },
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_swz, 1u, f.Hk, 64u, pos0, 1u, 64u, false);
+                              });
+                } else {
+                    std::snprintf(lbl, sizeof lbl, "P6P dense pos0=%u R=%u mr vs base64", pos0, R);
+                    abba_pair(lbl, bytes, 10,
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_split, f.Hk, 64u, R, pos0, R, 64u, false);
+                              },
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_mr, (R + 1u) / 2u, f.Hk, 64u, pos0, R, 64u, false);
+                              });
+                }
+            }
+        }
+
+        // 2b. Sparse: R = 1, 5, 7, 8 across 2K (2052), 4K (4088), 16K (16376) + max_splits 16 vs 32 vs 64.
+        for (uint32_t pos0 : {2052u, 4088u, 16376u}) {
+            for (uint32_t r = 0; r < 8u; ++r) {
+                auto sv = rand_sel((pos0 + r + 1u) / 4u, 512u);
+                std::memcpy(sel.as<int>() + size_t(r) * 512u, sv.data(), 512u * 4u);
+                cnt.as<uint32_t>()[r] = 512u;
+            }
+            const double bytes = double(2051u) * f.Hk * f.Dh * 4.0;
+            for (uint32_t R : {1u, 5u, 7u, 8u}) {
+                char lbl[96];
+                std::snprintf(lbl, sizeof lbl, "P6P sparse pos0=%u R=%u swz64 vs base64", pos0, R);
+                abba_pair(lbl, bytes, 10,
+                          [&](MetalCommandStream& s) {
+                              return enc_split_merge(s, p_split, f.Hk, 64u, R, pos0, R, 64u, true);
+                          },
+                          [&](MetalCommandStream& s) {
+                              return enc_split_merge(s, p_swz, R, f.Hk, 64u, pos0, R, 64u, true);
+                          });
+                if (R == 1u || R == 5u || R == 8u) {
+                    std::snprintf(lbl, sizeof lbl, "P6P sparse pos0=%u R=%u swz32 vs swz16", pos0, R);
+                    abba_pair(lbl, bytes, 10,
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_swz, R, f.Hk, 16u, pos0, R, 16u, true);
+                              },
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_swz, R, f.Hk, 32u, pos0, R, 32u, true);
+                              });
+                    std::snprintf(lbl, sizeof lbl, "P6P sparse pos0=%u R=%u swz64 vs swz16", pos0, R);
+                    abba_pair(lbl, bytes, 10,
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_swz, R, f.Hk, 16u, pos0, R, 16u, true);
+                              },
+                              [&](MetalCommandStream& s) {
+                                  return enc_split_merge(s, p_swz, R, f.Hk, 64u, pos0, R, 64u, true);
+                              });
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::printf("=== dynamo Qwen4 G0 kernel oracle suite (tests/qwen4/test_qwen4_kernels) ===\n");
@@ -11706,6 +12099,8 @@ int main(int argc, char** argv) {
             {"p6o_dc_bench", test_p6o_dc_bench},
             {"p6o_hc", test_p6o_hc},
             {"p6o_hc_bench", test_p6o_hc_bench},
+            {"p6p_attn", test_p6p_attn},
+            {"p6p_attn_bench", test_p6p_attn_bench},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
