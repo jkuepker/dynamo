@@ -278,6 +278,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6o_moe_gu_wht       = env_flag("DYNAMO_P6O_MOE_GU_WHT") && !env_flag("DYNAMO_NO_P6O_MOE_GU_WHT");
     opts_.p6o_hc_decode        = !env_flag("DYNAMO_NO_P6O_HC_DECODE");
     opts_.p6p_attn_decode      = !env_flag("DYNAMO_NO_P6P_ATTN_DECODE");
+    opts_.p6p_moe_nax          = !env_flag("DYNAMO_NO_P6P_MOE_NAX");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -3081,6 +3082,19 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
                         dq_nax_p6o_scan_.valid() && dq_nax_p6o_bucket_.valid() &&
                         dq_nax_p6o_scan_.max_threads_per_threadgroup >= 1024u &&
                         dq_nax_p6o_bucket_.max_threads_per_threadgroup >= 256u;
+    // P6p gate_up / routed down: optional, each all-or-nothing over {i8, i4} (a miss keeps the P6K / P6M kernel).
+    auto p6p_pair = [&](const char* i8, const char* i4, std::array<MetalPipeline, 2>* pp) {
+        bool ok = true;
+        for (uint32_t b = 0; b < 2u; ++b) {
+            ok = ok && dev.get_pipeline(b == 0u ? i8 : i4, &(*pp)[b]).ok() && (*pp)[b].valid() &&
+                 (*pp)[b].max_threads_per_threadgroup >= 128u;
+        }
+        return ok;
+    };
+    dq_nax_p6p_gu_ok_ = p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm16_p6p_i8", "qw4_dq_moe_nax_gate_up_gather_bm16_p6p_i4",
+                                 &dq_nax_p6p_gu_);
+    dq_nax_p6p_dn_ok_ = p6p_pair("qw4_dq_moe_nax_down_bm32_bn128_p6p_i8", "qw4_dq_moe_nax_down_bm32_bn128_p6p_i4",
+                                 &dq_nax_p6p_dn_);
     dq_nax_ready_ = true;
     return Status::Ok();
 }
@@ -3096,6 +3110,15 @@ bool Qwen4Kernels::dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept {
     // scan_p6o reproduces scan_p6k's outputs (tile lists + default ind grids), so it only replaces that scan.
     return dq_nax_ready_ && dq_nax_p6o_ready_ && opts_.p6o_moe_scan && dq_moe_nax_p6k_gu(opts_) && n_experts >= 1u &&
            n_experts <= 1024u;
+}
+
+bool Qwen4Kernels::dq_moe_nax_uses_p6p_gate_up() const noexcept {
+    return dq_nax_ready_ && dq_nax_p6p_gu_ok_ && opts_.p6p_moe_nax && dq_moe_nax_p6k_gu(opts_);
+}
+
+bool Qwen4Kernels::dq_moe_nax_uses_p6p_down() const noexcept {
+    return dq_nax_ready_ && dq_nax_p6p_dn_ok_ && opts_.p6p_moe_nax && opts_.p6j_dq_moe_prefill &&
+           opts_.p6m_moe_nax_down;
 }
 
 Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, BufferView* y_sorted,
@@ -3171,13 +3194,15 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     barrier(s);
     const BufferView sb = a.sign_mode == 1u ? a.sign_bits : a.refs;
     if (use_p6k_gu) {
+        // P6p: same ABI / tiles / grid as the P6K BM 16 gate_up (0-bit), raw scale table + p0 + compile-time KG = 16.
+        const bool use_p6p_gu = dq_moe_nax_uses_p6p_gate_up();
         for (uint32_t b = 0; b < 2u; ++b) {
             if (((mgu & 3u) & (1u << b)) == 0u) continue;
             p.bucket = b;
             const std::array<BufferView, 6> bufs = {
                 a.refs, a.xt, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
                 sorted, hs, sb};
-            s.dispatch_threadgroups_indirect(dq_nax_pipes_[13u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+            s.dispatch_threadgroups_indirect(use_p6p_gu ? dq_nax_p6p_gu_[b] : dq_nax_pipes_[13u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
                                              bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
         }
     } else if (opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg) {
@@ -3206,6 +3231,8 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         }
     }
     barrier(s);
+    // P6p: same ABI / tiles / grid as the P6M down (0-bit), raw scale table + compile-time KG = 4.
+    const bool use_p6p_dn = dq_moe_nax_uses_p6p_down();
     for (uint32_t b = 0; b < 2u; ++b) {
         if (((mdn & 3u) & (1u << b)) == 0u) continue;
         p.bucket = b;
@@ -3213,7 +3240,7 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
             a.refs, hs, tiles_dn.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
             sorted, a.weights, ys};
         const uint32_t dn_base = (use_p6j_down && opts_.p6m_moe_nax_down) ? 15u : (use_p6j_down ? 10u : 5u);
-        s.dispatch_threadgroups_indirect(dq_nax_pipes_[dn_base + b],
+        s.dispatch_threadgroups_indirect(use_p6p_dn ? dq_nax_p6p_dn_[b] : dq_nax_pipes_[dn_base + b],
                                          ind_dn.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
                                          bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
     }

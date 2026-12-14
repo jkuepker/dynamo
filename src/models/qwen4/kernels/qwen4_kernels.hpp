@@ -543,6 +543,14 @@ struct Qwen4KernelOpts {
     //   p6p_attn_decode : dense multi-row KV-sharing attn_split, sparse group-amortized + row-inner swizzled
     //                     attn_split, uniform max_splits tuning, and vectorized multi-row qw4_qsa_score_p6p.
     bool     p6p_attn_decode    = true;
+    // P6p MoE NAX prefill (0-bit identical; rollback DYNAMO_NO_P6P_MOE_NAX=1; pipelines resolve OPTIONALLY, a miss
+    // keeps the old kernel). Both use a raw fp16 / bf16 [KG][128] scale table staged by one coalesced block load
+    // per (tile, pass) with the format as a template parameter:
+    //   p6p_moe_nax : dq_moe_nax gate_up runs qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (p0-only, compile-time
+    //                 KG = 16 at d_model = 2048; P6K BM 16 route only) instead of qw4_dq_moe_nax_gate_up_gather_bm16_*,
+    //                 and the routed down runs qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (compile-time KG = 4 at
+    //                 d_ff = 512; P6M down route only) instead of qw4_dq_moe_nax_down_p6m_bm32_bn128_{i8,i4}.
+    bool     p6p_moe_nax        = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -2070,6 +2078,10 @@ public:
     // ---- P6o routing queries (engine engagement counters / tests; each mirrors the dispatcher's decision) ----
     // dq_moe_nax runs qw4_dq_moe_nax_{scan,bucket}_p6o for this expert count (0-bit == scan_p6k + bucket).
     bool dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept;
+    // dq_moe_nax runs the P6P gate_up qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (0-bit == the P6K BM 16 gate_up).
+    bool dq_moe_nax_uses_p6p_gate_up() const noexcept;
+    // dq_moe_nax runs the P6P routed down qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (0-bit == the P6M down).
+    bool dq_moe_nax_uses_p6p_down() const noexcept;
     // dq_lm_head_argmax(rows) runs the exact-R qw4_dq_lm_head_argmax_i8_p6o_r<rows> body (rows 5..8).
     bool dq_lm_head_argmax_uses_p6o(uint32_t rows) const noexcept;
     // qw4_dq_moe_gu_wht128_p6o_i8 (INT8 only; i4 / R >= 2 measured losers are never exposed): == qw4_dq_moe_gu_nowht_q1_i8
@@ -2185,6 +2197,9 @@ private:
     // P6o optional pipelines (outside the all-or-nothing tables: a miss only disables that P6O route).
     MetalPipeline dq_nax_p6o_scan_{}, dq_nax_p6o_bucket_{};   // init_dq_nax
     bool          dq_nax_p6o_ready_ = false;
+    std::array<MetalPipeline, 2> dq_nax_p6p_gu_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6p_dn_{};  // qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (init_dq_nax)
+    bool                         dq_nax_p6p_gu_ok_ = false, dq_nax_p6p_dn_ok_ = false;
     std::array<MetalPipeline, 4> p6o_lm_pipes_{};            // qw4_dq_lm_head_argmax_i8_p6o_r{5,6,7,8} (init)
     std::array<bool, 4>          p6o_lm_ok_{};
     MetalPipeline p6o_gu_wht_i8_{};                          // qw4_dq_moe_gu_wht128_p6o_i8 (init)

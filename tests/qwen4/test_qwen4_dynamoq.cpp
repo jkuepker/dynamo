@@ -22,7 +22,8 @@
 //   o. P6O: parallel qw4_dq_moe_nax_scan_p6o / bucket_p6o feeding the production NAX prefill GEMMs, grouped-N traversal
 //      GEMMs (*_p6o), dense-expert BM 32 gate_up: 0-bit vs production on hs / ys / sorted / inv / tiles, FP64 oracle.
 // Flags: --gpu (accepted), --no-bench, --no-e2e, --e2e-only, --keep-fixture, --p6g/--p6j/--p6k/--p6m/--p6n/--p6o-bench (G0 +
-// paired ABBA of that phase only; --p6o-bench honours DYNAMO_P6O_BENCH_M / DYNAMO_P6O_BENCH_SKEW). GPU-less hosts exit 77.
+// paired ABBA of that phase only; --p6o-bench honours DYNAMO_P6O_BENCH_M / DYNAMO_P6O_BENCH_SKEW), --p6p-moe-nax-bench
+// (P6P routed-MoE NAX scale tables: G0 + ABBA; DYNAMO_P6P_BENCH_{M,GU,DN,GU_MASK,DN_MASK,D32}). GPU-less hosts exit 77.
 
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
@@ -206,9 +207,11 @@ uint16_t make_scale(std::mt19937_64& rng, float base, bool bf) {
 }
 
 // bits_of(e) / group_of(e) choose the per-expert format. h~ magnitude ~ sqrt(128) * 0.3 drives the down scale.
+// scale_mode: -1 = mixed per expert (e % 4 == 1 BF16 gate/up, e % 4 == 2 BF16 down, else FP16), 0 = all FP16,
+// 1 = all BF16 (the RNG stream is identical in every mode).
 template <typename BitsOf, typename GroupOf>
 bool make_experts(Gpu& g, ExpertSet* es, uint32_t E, uint32_t D, uint32_t I, uint64_t seed, BitsOf bits_of,
-                  GroupOf group_of, bool host_copy = true) {
+                  GroupOf group_of, bool host_copy = true, int scale_mode = -1) {
     es->D = D;
     es->I = I;
     es->E = E;
@@ -239,8 +242,8 @@ bool make_experts(Gpu& g, ExpertSet* es, uint32_t E, uint32_t D, uint32_t I, uin
         h.g_gu = group_of(e);
         h.g_dn = group_of(e + 1);  // exercise gu / dn group sizes independently
         if (I % h.g_dn != 0) h.g_dn = h.g_gu;
-        h.bf_gu = (e % 4) == 1;
-        h.bf_dn = (e % 4) == 2;
+        h.bf_gu = scale_mode < 0 ? (e % 4) == 1 : scale_mode == 1;
+        h.bf_dn = scale_mode < 0 ? (e % 4) == 2 : scale_mode == 1;
         es->bucket_mask |= h.bits == 8 ? kDqBucketMaskI8 : (h.bits == 4 ? kDqBucketMaskI4 : kDqBucketMaskI2);
         const uint64_t gu_q = uint64_t(I) * D * h.bits / 8, dn_q = uint64_t(D) * I * h.bits / 8;
         const uint64_t gu_sn = uint64_t(I) * (D / h.g_gu), dn_sn = uint64_t(D) * (I / h.g_dn);
@@ -7238,6 +7241,431 @@ void bench_dq_moe_nax_p6o(Gpu& g) {
 }
 
 // =========================================================================================================
+// Phase P (P6P) routed-MoE NAX prefill scale tables: qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (raw fp16 / bf16
+// [KG][128] table staged once per pass, p0-only, compile-time KG = 16 at D = 2048) and
+// qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (raw table, compile-time KG = 4 at I = 512).
+// G0: 0-bit == production (hs + ys) over KG 2 / 3 / 4 / 8 / 16 / 17 shapes x mixed / FP16 / BF16 scales, plus the
+// Qwen4Kernels::dq_moe_nax route: DYNAMO_NO_P6P_MOE_NAX parsing, routing queries and on == off (0-bit).
+// =========================================================================================================
+struct P6pNaxPipes {
+    static constexpr uint32_t kGu = 1, kDn = 1;
+    MetalPipeline gu[kGu][2], dn[kDn][2];
+};
+const char* const kP6pGuName[P6pNaxPipes::kGu] = {"p6p tab16+p0+kg16"};
+const char* const kP6pDnName[P6pNaxPipes::kDn] = {"p6p tab+kg4"};
+
+bool p6p_nax_pipes(Gpu& g, P6pNaxPipes* Q) {
+    bool ok = true;
+    auto get = [&](const std::string& n, MetalPipeline* p) {
+        ++g_checks;
+        const Status st = g.dev->get_pipeline(n.c_str(), p);
+        if (!st.ok() || !p->valid() || p->max_threads_per_threadgroup < 128u) {
+            ++g_fail;
+            ok = false;
+            std::fprintf(stderr, "FAIL get_pipeline(%s): %s\n", n.c_str(), st.message.c_str());
+        }
+    };
+    for (uint32_t b = 0; b < 2u; ++b) {
+        const char* bs = b == 0u ? "i8" : "i4";
+        get(std::string("qw4_dq_moe_nax_gate_up_gather_bm16_p6p_") + bs, &Q->gu[0][b]);
+        get(std::string("qw4_dq_moe_nax_down_bm32_bn128_p6p_") + bs, &Q->dn[0][b]);
+    }
+    return ok;
+}
+
+// Production (scan_p6o + bucket_p6o + gate_up_gather_bm16 + down_p6m_bm32_bn128) with gate_up variant gv / down
+// variant dv swapped in (-1 = the production kernel).
+P6oKs p6p_ks(const P6oPipes& P, const P6pNaxPipes& Q, int gv, int dv) {
+    P6oKs k = p6o_ks_fastscan_prod(P);
+    for (uint32_t b = 0; b < 2u; ++b) {
+        if (gv >= 0) k.gu[b] = &Q.gu[gv][b];
+        if (dv >= 0) k.dn[b] = &Q.dn[dv][b];
+    }
+    return k;
+}
+
+void test_dq_moe_nax_p6p_scale(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok()) {
+        std::printf("[dq_moe_nax_p6p_scale] no Metal 4 NAX pipelines -> skipped\n");
+        return;
+    }
+    P6oPipes P;
+    P6pNaxPipes Q;
+    if (!p6o_pipes(g, &P) || !p6p_nax_pipes(g, &Q)) {
+        CHECK(false);
+        return;
+    }
+    struct Shape {
+        uint32_t D, I, E, T, routing;
+        bool     neg1;
+    };
+    const Shape shapes[] = {
+        {256u, 256u, 32u, 200u, 0u, false},    // KG 2 / 2, every tile size class, empty experts
+        {384u, 384u, 24u, 101u, 0u, true},     // KG 3 / 3 (scalar table staging), odd T, -1 unrouted ids
+        {512u, 512u, 16u, 77u, 1u, false},     // KG 4 / 4 (ushort4 staging; down compile-time KG = 4)
+        {1024u, 1024u, 16u, 60u, 0u, false},   // KG 8 / 8 (uint4 staging; largest down table)
+        {2176u, 256u, 16u, 60u, 0u, false},    // gate_up KG 17 > 16: production per-step fallback
+        {256u, 2176u, 16u, 60u, 0u, false},    // down KG 17 > 8: production per-step fallback
+        {256u, 256u, 32u, 300u, 2u, false},    // dense routing (many tiles per expert)
+        {256u, 384u, 16u, 1u, 1u, false},      // M = 1
+        {2048u, 512u, 64u, 133u, 1u, false},   // 35B D / I (KG 16 / 4), odd M
+    };
+    constexpr uint32_t K = 8;
+    size_t n_cmp = 0, n_diff = 0;
+    for (int sm : {-1, 0, 1}) {
+        const char* smn = sm < 0 ? "mixed" : (sm == 0 ? "fp16" : "bf16");
+        for (const Shape& sh : shapes) {
+            const uint32_t D = sh.D, I = sh.I, E = sh.E, T = sh.T, n = T * K;
+            ExpertSet es;
+            if (!make_experts(g, &es, E, D, I, 0x6F90ull + D * 3u + I + T + sh.routing,
+                              [](uint32_t e) { return (e % 2u == 0u) ? 8u : 4u; }, [](uint32_t) { return 128u; },
+                              false, sm)) {
+                CHECK(false);
+                return;
+            }
+            std::mt19937_64 rng(0x50365053ull + D + I + T + sh.routing);
+            std::vector<int32_t> ids;
+            std::vector<uint16_t> wts;
+            std::vector<float> xt;
+            p6o_routing(sh.routing, rng, E, T, K, D, &ids, &wts, &xt);
+            if (sh.neg1) {
+                for (uint32_t s = 5u; s < n; s += 13u) {
+                    ids[s] = -1;
+                    wts[s] = 0u;
+                }
+            }
+            std::vector<uint16_t> xb(xt.size());
+            for (size_t i = 0; i < xt.size(); ++i) xb[i] = f2bf(xt[i]);
+            const DqMoeNaxLayout L = dq_moe_nax_layout(T, K, E, D, I);
+            MetalBuffer bids = alloc(g, uint64_t(n) * 4), bw = alloc(g, uint64_t(n) * 2),
+                        bx = alloc(g, uint64_t(T) * D * 2), ws = alloc(g, L.total);
+            P6mTiles tl;
+            if (!bids.valid() || !bw.valid() || !bx.valid() || !ws.valid() || !p6m_tiles(g, &tl, L.max_tiles)) {
+                CHECK(false);
+                return;
+            }
+            std::memcpy(bids.host_ptr, ids.data(), size_t(n) * 4);
+            std::memcpy(bw.host_ptr, wts.data(), size_t(n) * 2);
+            std::memcpy(bx.host_ptr, xb.data(), xb.size() * 2);
+            P6mCall c;
+            c.es = &es;
+            c.ws = &ws;
+            c.L = L;
+            c.K = K;
+            c.tok = T;
+            c.ids = bids.view(0, uint64_t(n) * 4u);
+            c.wts = bw.view(0, uint64_t(n) * 2u);
+            c.xt = bx.view(0, uint64_t(T) * D * 2u);
+            auto run = [&](const P6oKs& ks, P6mOut* out) {
+                std::memset(ws.host_ptr, 0xFF, ws.size);
+                std::memset(tl.buf.host_ptr, 0xFF, tl.buf.size);
+                CHECK_OK(run_frame(g, [&]() -> Status {
+                    p6o_enc_full(g, c, tl, P, ks);
+                    return Status::Ok();
+                }));
+                p6m_read(c, ids.data(), out);
+            };
+            P6mOut o_prod, o;
+            run(p6p_ks(P, Q, -1, -1), &o_prod);
+            std::printf("  [p6p-nax] %s D=%u I=%u E=%u T=%u routing=%u%s:", smn, D, I, E, T, sh.routing,
+                        sh.neg1 ? " -1ids" : "");
+            for (uint32_t v = 0; v < P6pNaxPipes::kGu; ++v) {
+                run(p6p_ks(P, Q, int(v), -1), &o);
+                const size_t dh = p6m_bitdiff(o.hs, o_prod.hs), dy = p6m_bitdiff(o.ys, o_prod.ys);
+                CHECK(o.valid == o_prod.valid && dh == 0u && dy == 0u);
+                n_cmp += o.hs.size() + o.ys.size();
+                n_diff += dh + dy;
+                std::printf(" gu[%s] %zu/%zu", kP6pGuName[v], dh, dy);
+            }
+            for (uint32_t v = 0; v < P6pNaxPipes::kDn; ++v) {
+                run(p6p_ks(P, Q, -1, int(v)), &o);
+                const size_t dh = p6m_bitdiff(o.hs, o_prod.hs), dy = p6m_bitdiff(o.ys, o_prod.ys);
+                CHECK(o.valid == o_prod.valid && dh == 0u && dy == 0u);
+                n_cmp += o.hs.size() + o.ys.size();
+                n_diff += dh + dy;
+                std::printf(" dn[%s] %zu", kP6pDnName[v], dy);
+            }
+            {  // both P6P kernels (the dq_moe_nax route)
+                run(p6p_ks(P, Q, 0, 0), &o);
+                const size_t dh = p6m_bitdiff(o.hs, o_prod.hs), dy = p6m_bitdiff(o.ys, o_prod.ys);
+                CHECK(o.valid == o_prod.valid && dh == 0u && dy == 0u);
+                n_cmp += o.hs.size() + o.ys.size();
+                n_diff += dh + dy;
+                std::printf(" gu+dn %zu/%zu", dh, dy);
+            }
+            std::printf(" bits (of %zu hs / %zu ys)\n", o_prod.hs.size(), o_prod.ys.size());
+        }
+    }
+    std::printf("[dq_moe_nax_p6p_scale] %zu BF16 hs / ys outputs vs production, %zu differing bits-words\n", n_cmp,
+                n_diff);
+
+    // Qwen4Kernels route: DYNAMO_NO_P6P_MOE_NAX parsing (fresh init), routing queries, and dq_moe_nax on == off.
+    {
+        Qwen4Kernels kon, koff;
+        {
+            ScopedEnv env("DYNAMO_NO_P6P_MOE_NAX", "1");
+            CHECK_OK(koff.init(*g.dev));
+            CHECK_OK(koff.init_dq_nax(*g.dev));
+        }
+        {
+            ScopedEnv env("DYNAMO_NO_P6P_MOE_NAX", "0");
+            CHECK_OK(kon.init(*g.dev));
+            CHECK_OK(kon.init_dq_nax(*g.dev));
+        }
+        CHECK(kon.opts().p6p_moe_nax && !koff.opts().p6p_moe_nax);
+        CHECK(kon.dq_moe_nax_uses_p6p_gate_up() && kon.dq_moe_nax_uses_p6p_down());
+        CHECK(!koff.dq_moe_nax_uses_p6p_gate_up() && !koff.dq_moe_nax_uses_p6p_down());
+        {  // each rollback the P6P route depends on also disables it
+            Qwen4KernelOpts o = kon.opts();
+            o.p6m_moe_nax_down = false;
+            kon.set_opts(o);
+            CHECK(kon.dq_moe_nax_uses_p6p_gate_up() && !kon.dq_moe_nax_uses_p6p_down());
+            o = koff.opts();
+            o.p6p_moe_nax = true;
+            o.p6k_dq_moe_zcg16 = false;
+            kon.set_opts(o);
+            CHECK(!kon.dq_moe_nax_uses_p6p_gate_up() && kon.dq_moe_nax_uses_p6p_down());
+            o.p6k_dq_moe_zcg16 = true;
+            kon.set_opts(o);
+            CHECK(kon.dq_moe_nax_uses_p6p_gate_up() && kon.dq_moe_nax_uses_p6p_down());
+        }
+        struct RS {
+            uint32_t D, I, E, T;
+            int      sm;
+        };
+        size_t nd = 0, nc = 0;
+        for (const RS& rs : {RS{2048u, 512u, 64u, 150u, -1}, RS{2048u, 512u, 64u, 150u, 1}, RS{384u, 384u, 16u, 37u, 0},
+                             RS{1024u, 1024u, 16u, 64u, -1}}) {
+            ExpertSet es;
+            if (!make_experts(g, &es, rs.E, rs.D, rs.I, 0x6F9Eull + rs.D + rs.T,
+                              [](uint32_t e) { return (e % 2u == 0u) ? 8u : 4u; }, [](uint32_t) { return 128u; },
+                              false, rs.sm)) {
+                CHECK(false);
+                return;
+            }
+            const uint32_t n = rs.T * K;
+            std::mt19937_64 rng(0x6F9E5ull + rs.D + rs.T);
+            std::vector<int32_t> ids;
+            std::vector<uint16_t> wts;
+            std::vector<float> xt;
+            fill_routing(rng, rs.E, K, rs.D, &ids, &wts, &xt, rs.T);
+            MetalBuffer bids = alloc(g, uint64_t(n) * 4), bw = alloc(g, uint64_t(n) * 2),
+                        bx = alloc(g, uint64_t(rs.T) * rs.D * 2),
+                        ws = alloc(g, dq_moe_nax_workspace_bytes(rs.T, K, rs.E, rs.D, rs.I));
+            if (!bids.valid() || !bw.valid() || !bx.valid() || !ws.valid()) {
+                CHECK(false);
+                return;
+            }
+            std::memcpy(bids.host_ptr, ids.data(), size_t(n) * 4);
+            std::memcpy(bw.host_ptr, wts.data(), size_t(n) * 2);
+            auto* xbp = static_cast<uint16_t*>(bx.host_ptr);
+            for (size_t i = 0; i < xt.size(); ++i) xbp[i] = f2bf(xt[i]);
+            DqMoeNaxArgs a;
+            a.refs = es.refs.view();
+            a.ids = bids.view();
+            a.weights = bw.view();
+            a.xt = bx.view();
+            a.sign_bits = es.refs.view();
+            a.workspace = ws.view();
+            a.tokens = rs.T;
+            a.top_k = K;
+            a.d_model = rs.D;
+            a.d_ff = rs.I;
+            a.n_experts = rs.E;
+            a.sign_mode = 2;
+            a.seed = 0x5EEDF00Dull;
+            a.bucket_mask = es.bucket_mask;
+            auto run = [&](const Qwen4Kernels& kk, std::vector<uint16_t>* hs_out, std::vector<uint16_t>* ys_out) {
+                std::memset(ws.host_ptr, 0xFF, ws.size);
+                BufferView ys, inv;
+                CHECK_OK(run_frame(g, [&] { return kk.dq_moe_nax(*g.s, a, &ys, &inv); }));
+                const DqMoeNaxLayout L = dq_moe_nax_layout(rs.T, K, rs.E, rs.D, rs.I);
+                const auto* hp = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(ws.host_ptr) + L.hs);
+                hs_out->assign(hp, hp + size_t(n) * rs.I);
+                const auto* yp = static_cast<const uint16_t*>(ys.host_ptr);
+                ys_out->assign(yp, yp + size_t(n) * rs.D);
+            };
+            std::vector<uint16_t> h_on, y_on, h_off, y_off;
+            run(kon, &h_on, &y_on);
+            run(koff, &h_off, &y_off);
+            const size_t d = p6m_bitdiff(h_on, h_off) + p6m_bitdiff(y_on, y_off);
+            CHECK(d == 0u);
+            nd += d;
+            nc += h_on.size() + y_on.size();
+        }
+        std::printf("[dq_moe_nax_p6p_scale] Qwen4Kernels::dq_moe_nax P6P on vs DYNAMO_NO_P6P_MOE_NAX=1: %zu of %zu "
+                    "BF16 hs / ys differ\n",
+                    nd, nc);
+    }
+}
+
+// Paired ABBA P6P vs production at 35B geometry (E=256 K=8 D=2048 I=512), T = 512 / 1024 / 2048 / 4096, all-FP16 and
+// all-BF16 scales: A/A control, gate_up (INT4 in both profiles) per variant, down per variant for DynamoQ (dn INT8)
+// and DynamoQ-Q4 (dn INT4), and the full routed MoE (scan_p6o + gate_up + down) with the chosen pair.
+// Env: DYNAMO_P6P_BENCH_M=<T> one T only; DYNAMO_P6P_BENCH_GU / _DN = 0 (P6P) or -1 (production) in the full arm;
+// DYNAMO_P6P_BENCH_GU_MASK / _DN_MASK / _D32 select the per-kernel / reference arms.
+void bench_dq_moe_nax_p6p_scale(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok()) {
+        std::printf("[dq_moe_nax_p6p_bench] no Metal 4 NAX pipelines -> skipped\n");
+        return;
+    }
+    P6oPipes P;
+    P6pNaxPipes Q;
+    if (!p6o_pipes(g, &P) || !p6p_nax_pipes(g, &Q)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t E = 256, K = 8, D = 2048, I = 512, TMAX = 4096;
+    auto env_int = [](const char* n, int dflt) {
+        const char* v = std::getenv(n);
+        return v != nullptr ? std::atoi(v) : dflt;
+    };
+    const int full_gu = env_int("DYNAMO_P6P_BENCH_GU", 0), full_dn = env_int("DYNAMO_P6P_BENCH_DN", 0);
+    // Arm masks (bit v = variant v; 0 drops the per-kernel arms); DYNAMO_P6P_BENCH_D32=1 adds the existing P6O dense
+    // BM 32 gate_up full arm (measured loser, kept as a reference arm).
+    const uint32_t gu_mask = uint32_t(env_int("DYNAMO_P6P_BENCH_GU_MASK", 1));
+    const uint32_t dn_mask = uint32_t(env_int("DYNAMO_P6P_BENCH_DN_MASK", 1));
+    const bool d32_arm = env_int("DYNAMO_P6P_BENCH_D32", 0) != 0;
+    const char* env_m = std::getenv("DYNAMO_P6P_BENCH_M");
+    ExpertSet es4[2], es8[2], es_dn8[2];
+    for (int sm = 0; sm < 2; ++sm) {
+        if (!make_experts(g, &es4[sm], E, D, I, 0x7004ull, [](uint32_t) { return 4u; }, [](uint32_t) { return 128u; },
+                          false, sm) ||
+            !make_experts(g, &es8[sm], E, D, I, 0x7008ull, [](uint32_t) { return 8u; }, [](uint32_t) { return 128u; },
+                          false, sm) ||
+            !make_experts(g, &es_dn8[sm], E, D, I, 0x70D8ull, [](uint32_t) { return 4u; },
+                          [](uint32_t) { return 128u; }, false, sm)) {
+            CHECK(false);
+            return;
+        }
+        auto* r8 = static_cast<const Qw4DqExpertRef*>(es8[sm].refs.host_ptr);
+        auto* rm = static_cast<Qw4DqExpertRef*>(es_dn8[sm].refs.host_ptr);
+        for (uint32_t e = 0; e < E; ++e) {
+            rm[e].down_q = r8[e].down_q;
+            rm[e].down_s = r8[e].down_s;
+            rm[e].bits_dn = 8u;
+        }
+    }
+    const DqMoeNaxLayout LMAX = dq_moe_nax_layout(TMAX, K, E, D, I);
+    MetalBuffer bids = alloc(g, uint64_t(TMAX) * K * 4), bw = alloc(g, uint64_t(TMAX) * K * 2),
+                bx = alloc(g, uint64_t(TMAX) * D * 2), ws = alloc(g, LMAX.total);
+    P6mTiles tl;
+    if (!bids.valid() || !bw.valid() || !bx.valid() || !ws.valid() || !p6m_tiles(g, &tl, LMAX.max_tiles)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint32_t kBenchShard = 6;
+    for (int sm = 0; sm < 2; ++sm) {
+        for (const ExpertSet* es : {&es4[sm], &es8[sm], &es_dn8[sm]}) {
+            CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es->blob));
+            CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, es->refs));
+        }
+    }
+    for (const MetalBuffer* b : {&ws, &bids, &bw, &bx, &tl.buf}) CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, *b));
+    CHECK_OK(g.dev->commit_residency_shards());
+    for (int sm = 0; sm < 2; ++sm) {
+        CHECK_OK(g.dev->warmup_wire_buffer(es4[sm].blob.view()));
+        CHECK_OK(g.dev->warmup_wire_buffer(es8[sm].blob.view()));
+        CHECK_OK(g.dev->warmup_wire_buffer(es_dn8[sm].blob.view()));
+    }
+    std::printf("\n== Phase P DynamoQ MoE NAX scale-table paired ABBA (E=%u K=%u D=%u I=%u, uniform routing; base = "
+                "production scan_p6o + gate_up_gather_bm16 + down_p6m_bm32_bn128; full arm gu=%d dn=%d) ==\n",
+                E, K, D, I, full_gu, full_dn);
+    for (uint32_t T : {512u, 1024u, 2048u, 4096u}) {
+        if (env_m != nullptr && uint32_t(std::atoi(env_m)) != T) continue;
+        const uint32_t n = T * K;
+        std::mt19937_64 rng(0x70B000ull + T);
+        std::vector<int32_t> ids;
+        std::vector<uint16_t> wts;
+        std::vector<float> xt;
+        fill_routing(rng, E, K, D, &ids, &wts, &xt, T);
+        auto* xbp = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < xt.size(); ++i) xbp[i] = f2bf(xt[i]);
+        std::memcpy(bids.host_ptr, ids.data(), ids.size() * 4);
+        std::memcpy(bw.host_ptr, wts.data(), wts.size() * 2);
+        const DqMoeNaxLayout L = dq_moe_nax_layout(T, K, E, D, I);
+        for (int sm = 0; sm < 2; ++sm) {
+            const char* smn = sm == 0 ? "fp16" : "bf16";
+            bool first_profile = true;
+            for (bool dn8 : {true, false}) {
+                const ExpertSet& es = dn8 ? es_dn8[sm] : es4[sm];
+                const uint32_t dn_b = dn8 ? 0u : 1u;
+                const char* prof = dn8 ? "DynamoQ" : "DQ-Q4";
+                P6mCall c;
+                c.es = &es;
+                c.ws = &ws;
+                c.L = L;
+                c.tok = T;
+                c.K = K;
+                c.ids = bids.view(0, uint64_t(n) * 4u);
+                c.wts = bw.view(0, uint64_t(n) * 2u);
+                c.xt = bx.view(0, uint64_t(T) * D * 2u);
+                const P6oKs kprod = p6o_ks_buckets(p6p_ks(P, Q, -1, -1), 1u, dn_b);
+                const P6oKs kfull = p6o_ks_buckets(p6p_ks(P, Q, full_gu, full_dn), 1u, dn_b);
+                {  // 0-bit at bench geometry (full pipeline, hs + ys in sorted order)
+                    const uint64_t hs_b = uint64_t(n) * I * 2u, ys_b = uint64_t(n) * D * 2u;
+                    std::vector<uint8_t> hs0(hs_b), ys0(ys_b);
+                    CHECK_OK(run_frame(g, [&]() -> Status {
+                        p6o_enc_full(g, c, tl, P, kprod);
+                        return Status::Ok();
+                    }));
+                    std::memcpy(hs0.data(), c.v(L.hs, hs_b).host_ptr, hs_b);
+                    std::memcpy(ys0.data(), c.v(L.ys, ys_b).host_ptr, ys_b);
+                    std::memset(c.v(L.hs, hs_b).host_ptr, 0xFF, hs_b);
+                    std::memset(c.v(L.ys, ys_b).host_ptr, 0xFF, ys_b);
+                    CHECK_OK(run_frame(g, [&]() -> Status {
+                        p6o_enc_full(g, c, tl, P, kfull);
+                        return Status::Ok();
+                    }));
+                    const bool same = std::memcmp(hs0.data(), c.v(L.hs, hs_b).host_ptr, hs_b) == 0 &&
+                                      std::memcmp(ys0.data(), c.v(L.ys, ys_b).host_ptr, ys_b) == 0;
+                    CHECK(same);
+                    std::printf("  [p6p-nax] M=%u %s %s full gu=%d dn=%d %s production\n", T, smn, prof, full_gu,
+                                full_dn, same ? "== (0-bit)" : "!= (0-bit FAILED)");
+                }
+                CHECK_OK(run_frame(g, [&]() -> Status {  // tiles / sorted for the gu / dn-only arms
+                    p6o_enc_scan(g, c, tl, P, kprod);
+                    return Status::Ok();
+                }));
+                auto gu = [&](int v) {
+                    const P6oKs k = p6o_ks_buckets(p6p_ks(P, Q, v, -1), 1u, dn_b);
+                    return [&, k]() { p6o_enc_gu(g, c, tl, k); };
+                };
+                auto dn = [&](int v) {
+                    const P6oKs k = p6o_ks_buckets(p6p_ks(P, Q, -1, v), 1u, dn_b);
+                    return [&, k]() { p6o_enc_dn(g, c, tl, k); };
+                };
+                auto full = [&](const P6oKs& k) { return [&, k]() { p6o_enc_full(g, c, tl, P, k); }; };
+                char lbl[160];
+                if (first_profile) {  // gate_up is INT4 in both profiles: measured once per (M, scale format)
+                    std::snprintf(lbl, sizeof lbl, "M=%u %s A/A gate_up prod vs prod", T, smn);
+                    p6o_abba(g, lbl, gu(-1), gu(-1));
+                    for (uint32_t v = 0; v < P6pNaxPipes::kGu; ++v) {
+                        if (((gu_mask >> v) & 1u) == 0u) continue;
+                        std::snprintf(lbl, sizeof lbl, "M=%u %s gate_up %s", T, smn, kP6pGuName[v]);
+                        p6o_abba(g, lbl, gu(-1), gu(int(v)));
+                    }
+                }
+                for (uint32_t v = 0; v < P6pNaxPipes::kDn; ++v) {
+                    if (((dn_mask >> v) & 1u) == 0u) continue;
+                    std::snprintf(lbl, sizeof lbl, "M=%u %s %s down %s", T, smn, prof, kP6pDnName[v]);
+                    p6o_abba(g, lbl, dn(-1), dn(int(v)));
+                }
+                std::snprintf(lbl, sizeof lbl, "M=%u %s %s FULL routed MoE gu=%d dn=%d", T, smn, prof, full_gu,
+                              full_dn);
+                p6o_abba(g, lbl, full(kprod), full(kfull));
+                if (d32_arm) {  // existing P6O adaptive dense BM 32 gate_up (ce >= 24, BM 16 tail), 9 KiB TG
+                    const P6oKs kd32 = p6o_ks_buckets(p6o_ks_fastscan_prod(P, true), 1u, dn_b);
+                    std::snprintf(lbl, sizeof lbl, "M=%u %s %s FULL p6o dense32 gate_up", T, smn, prof);
+                    p6o_abba(g, lbl, full(kprod), full(kd32));
+                }
+                first_profile = false;
+            }
+        }
+    }
+}
+
+// =========================================================================================================
 // Phase P (P6P): moe_str_gu / moe_str_dc stream kernels — 0-bit G0 vs the production chain + 35B paired ABBA.
 //   gate_up chain : qw4_dq_moe_gu_p6p_i4 (nsg 1 | 2 | 4) | barrier | qw4_dq_moe_wht128
 //                   ==  qw4_dq_moe_gu_nowht_q1_i4 (64 t) | barrier | qw4_dq_moe_wht128
@@ -7859,7 +8287,7 @@ void bench_dq_moe_p6p(Gpu& g) {
 
 int main(int argc, char** argv) {
     bool bench = true, e2e = true, kernels = true, keep = false, p6g_bench = false, p6j_bench = false, p6k_bench = false,
-         p6m_bench = false, p6n_bench = false, p6o_bench = false, p6p_bench = false;
+         p6m_bench = false, p6n_bench = false, p6o_bench = false, p6p_bench = false, p6p_nax_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-bench") == 0) bench = false;
         else if (std::strcmp(argv[i], "--no-e2e") == 0) e2e = false;
@@ -7871,7 +8299,9 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--p6m-bench") == 0) { p6m_bench = true; kernels = bench = e2e = false; }
         else if (std::strcmp(argv[i], "--p6n-bench") == 0) { p6n_bench = true; kernels = bench = e2e = false; }
         else if (std::strcmp(argv[i], "--p6o-bench") == 0) { p6o_bench = true; kernels = bench = e2e = false; }
-        else if (std::strcmp(argv[i], "--p6p-bench") == 0) { p6p_bench = true; kernels = bench = e2e = false; }        else if (std::strcmp(argv[i], "--gpu") != 0) std::fprintf(stderr, "test_qwen4_dynamoq: ignoring %s\n", argv[i]);
+        else if (std::strcmp(argv[i], "--p6p-bench") == 0) { p6p_bench = true; kernels = bench = e2e = false; }
+        else if (std::strcmp(argv[i], "--p6p-moe-nax-bench") == 0) { p6p_nax_bench = true; kernels = bench = e2e = false; }
+        else if (std::strcmp(argv[i], "--gpu") != 0) std::fprintf(stderr, "test_qwen4_dynamoq: ignoring %s\n", argv[i]);
     }
     const auto t0 = std::chrono::steady_clock::now();
     int e2e_rc = 0;
@@ -7910,6 +8340,10 @@ int main(int argc, char** argv) {
             test_dq_moe_p6p(g);
             bench_dq_moe_p6p(g);
         }
+        if (p6p_nax_bench) {
+            test_dq_moe_nax_p6p_scale(g);
+            bench_dq_moe_nax_p6p_scale(g);
+        }
         if (kernels) {
             test_dq_moe(g, 256, 256, 12);
             test_dq_moe(g, 128, 256, 12);
@@ -7921,6 +8355,7 @@ int main(int argc, char** argv) {
             test_dq_moe_p6m_decode(g);
             test_dq_moe_p6n(g);
             test_dq_moe_nax_p6o(g);
+            test_dq_moe_nax_p6p_scale(g);
             test_dq_moe_p6p(g);
             test_dq_fused_wht(g);
             test_dq_moe_down_combine(g);
