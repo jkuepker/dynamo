@@ -566,6 +566,20 @@ struct Qwen4Engine::Impl {
     DqLin p6o_fc_e, p6o_fc_h;                // converted fc projections (kP6oMtpFc)
     uint64_t p6o_mtp_bytes = 0;              // wired bytes added by the conversion
     std::atomic<uint64_t> c_p6o_mtp_fc{0}, c_p6o_mtp_layer{0};
+    // ---- P6p (Wave 1 Phase P wiring; every path 0-bit vs its rollback) -------------------------------------------
+    //   no_p6p_moe_str     : DYNAMO_NO_P6P_MOE_STR=1     -> both STRICT MoE P6P paths off (== _GU=1 + _DC=1)
+    //   no_p6p_moe_gu      : DYNAMO_NO_P6P_MOE_GU=1      -> routed INT4 gate_up R >= 2 on qw4_dq_moe_gu_nowht_q1_i4
+    //   no_p6p_moe_dc      : DYNAMO_NO_P6P_MOE_DC=1      -> fused down+combine on the r1 / i4_sh8 / p6m kernels
+    //   no_p6p_gdn_prefill : DYNAMO_NO_P6P_GDN_PREFILL=1 -> NAX prompt GDN: gdn_conv + gdn_chunk (GdnNorm) (also clears
+    //                        Qwen4NaxOpts::p6p_gdn_prefill => GdnScan instead of GdnScanP6p)
+    // DYNAMO_NO_P6P_ATTN_DECODE lives in Qwen4KernelOpts, DYNAMO_NO_P6P_DQ_NAX_BM128 in DqOpts (no graph gating).
+    bool no_p6p_moe_str = false, no_p6p_moe_gu = false, no_p6p_moe_dc = false, no_p6p_gdn_prefill = false;
+    MetalPipeline p_dq_gu_p6p_i4;                       // qw4_dq_moe_gu_p6p_i4
+    std::array<MetalPipeline, 3> p_dq_dc_p6p{};         // qw4_dq_moe_dc_p6p_{i8, i4, i4_sh8}
+    std::atomic<uint64_t> c_p6p_moe_gu{0}, c_p6p_moe_dc{0}, c_p6p_gdn_conv_norm{0};
+    bool p6p_gu_on() const noexcept { return !no_p6p_moe_str && !no_p6p_moe_gu && p_dq_gu_p6p_i4.valid(); }
+    bool p6p_dc_on() const noexcept { return !no_p6p_moe_str && !no_p6p_moe_dc; }
+    bool p6p_gdn_on() const noexcept { return nax_ready && !no_p6p_gdn_prefill && nax.opts().p6p_gdn_prefill; }
     uint32_t qsa_row_block = kQsaRowBlock;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
@@ -2933,9 +2947,15 @@ struct Qwen4Engine::Impl {
                                                           1u, bf, 5u, &p, sizeof p);
                             c_p6o_gu_wht.fetch_add(1, std::memory_order_relaxed);
                         } else {
+                            // P6p: INT4 R >= 2 => qw4_dq_moe_gu_p6p_i4 (software-pipelined chunk loads, compile-time
+                            // FP16 / BF16 scale decode; same ABI / grid / h bits as gu_nowht_q1_i4). R = 1 stays on q1
+                            // (Wave 1 ABBA). Rollback DYNAMO_NO_P6P_MOE_GU / _STR.
+                            const bool gu_p6p = mgu == kDqBucketMaskI4 && n >= 2u && p6p_gu_on();
                             const BufferView b1[4] = {X.refs, a.xt, a.ids, sc.m_h.view()};
-                            stream->dispatch_threadgroups(p_dq_gu_q1[gu_idx], (Iff + rows_tg - 1u) / rows_tg, n * K,
-                                                          1u, 64u, 1u, 1u, b1, 4u, &p, sizeof p);
+                            stream->dispatch_threadgroups(gu_p6p ? p_dq_gu_p6p_i4 : p_dq_gu_q1[gu_idx],
+                                                          (Iff + rows_tg - 1u) / rows_tg, n * K, 1u, 64u, 1u, 1u, b1,
+                                                          4u, &p, sizeof p);
+                            if (gu_p6p) c_p6p_moe_gu.fetch_add(1, std::memory_order_relaxed);
                             barrier();
                             const BufferView b2[4] = {sc.m_h.view(), a.ids, X.refs, a.ht};
                             stream->dispatch_threadgroups(p_dq_wht128, Iff / 128u, n * K, 1u, 32u, 1u, 1u, b2, 4u, &p,
@@ -2963,7 +2983,35 @@ struct Qwen4Engine::Impl {
                     dc.hc_inj = sc.inj.view(uint64_t(t0) * HC * 2u);
                     dc.bits = dn_bits; dc.rows = n; dc.top_k = K; dc.d_model = D; dc.d_ff = Iff; dc.n_experts = E;
                     dc.hc_fuse = true; dc.hc_count = HC;
-                    if (fuse_shdn_mixed_i4_sh8) {
+                    // P6p: every fused-shared-down R = 1..8 block on qw4_dq_moe_dc_p6p_{i8,i4,i4_sh8} (BR = 1, 2
+                    // simdgroups, lane-parallel stable rank sort; same 12-slot ABI / params as down_combine_p6m, 0-bit).
+                    // The gate re-checks what Qwen4Kernels::dq_moe_down_combine would (routed LG == shared LG, shared
+                    // group 64 | 128, top_k <= 16). Rollback DYNAMO_NO_P6P_MOE_DC / _STR.
+                    const uint32_t dc_p6p_idx = fuse_shdn_mixed_i4_sh8 ? 2u : (dn_bits == 8u ? 0u : 1u);
+                    const bool dc_p6p =
+                        fuse_shdn_in_dc && p6p_dc_on() && n >= 1u && n <= QW4_MAX_ROWS && K <= 16u &&
+                        p_dq_dc_p6p[dc_p6p_idx].valid() &&
+                        (Mw.dq_sh_down.w.group_size == 64u || Mw.dq_sh_down.w.group_size == 128u) &&
+                        dq_gemv_lanes_per_row((Iff * dn_bits / 8u) / 16u) ==
+                            dq_gemv_lanes_per_row((Is * Mw.dq_sh_down.w.bits / 8u) / 16u);
+                    if (dc_p6p) {
+                        Qw4DqMoeDownCombineParams dp{};
+                        dp.rows = n; dp.top_k = K; dp.d_model = D; dp.d_ff = Iff; dp.n_experts = E;
+                        dp.out_stride = D; dp.shared_stride = D; dp.gate_stride = 1u;
+                        dp.hc_count = HC; dp.hc_row_stride = W; dp.inj_stride = HC;
+                        dp.flags = QW4_DQ_DC_HAS_SHARED_DQ | QW4_DQ_DC_HC_FUSE |
+                                   (Mw.dq_sh_down.w.scale_bf16 ? QW4_DQ_DC_SH_BF16 : 0u);  // hf_bitwise: never set
+                        dp.sh_d_ff = Is; dp.sh_group = Mw.dq_sh_down.w.group_size;
+                        const BufferView sh_ht =
+                            dq_xt_view(1u, 0u, rows, Is).slice(uint64_t(t0) * Is * 4u, uint64_t(n) * Is * 4u);
+                        const BufferView dcb[11] = {
+                            X.refs, a.ht, a.ids, a.weights, Mw.dq_sh_down.w.q, Mw.dq_sh_down.w.scales, sh_ht,
+                            dc.shared_gate, dc.out, dc.hc_x, dc.hc_inj};
+                        const uint32_t rows_tg = 2u * (32u / dq_gemv_lanes_per_row((Iff * dn_bits / 8u) / 16u));
+                        stream->dispatch_threadgroups(p_dq_dc_p6p[dc_p6p_idx], (D + rows_tg - 1u) / rows_tg, n, 1u, 64u,
+                                                      1u, 1u, dcb, 11u, &dp, sizeof dp);
+                        c_p6p_moe_dc.fetch_add(1, std::memory_order_relaxed);
+                    } else if (fuse_shdn_mixed_i4_sh8) {
                         Qw4DqMoeDownCombineParams dp{};
                         dp.rows = n; dp.top_k = K; dp.d_model = D; dp.d_ff = Iff; dp.n_experts = E;
                         dp.out_stride = D; dp.shared_stride = D; dp.gate_stride = 1u;
@@ -3122,6 +3170,12 @@ struct Qwen4Engine::Impl {
         const bool fuse_conv_rec =
             !no_p6i_gdn_conv_fuse && fuse_gdn_gates && rows <= QW4_MAX_ROWS &&
             (f.mode != Mode::Batch || !no_m4_batch_conv);
+        // P6p: NAX prompt passes fuse conv4 + SiLU + conv_state_out + l2norm + split-precision planes into ONE dispatch
+        // (gdn_prefill_conv_norm, concurrent with gdn_gates), then gdn_chunk(skip_norm) — 0-bit == gdn_conv + gdn_chunk.
+        // sc.conv_out is never written (nothing reads it on a prompt pass); conv_state_out is. Rollback
+        // DYNAMO_NO_P6P_GDN_PREFILL=1.
+        const bool p6p_gdn = f.mode == Mode::Prompt && f.nax && p6p_gdn_on() &&
+                             C == 2u * Hk * QW4_GDN_DK + Hv * QW4_GDN_DV;
         if (fuse_conv_rec) {
             if (f.mode == Mode::Batch) {
                 GdnConvRecurrentBatchGatesArgs ba{};
@@ -3182,6 +3236,14 @@ struct Qwen4Engine::Impl {
             const BufferView tv = tape_view(st, L.sub);
             const uint32_t moff = gdn_tape_mixed_off(Hk, Hv);
             Q4_TRY(encode_strided_copy(sc.mixed.view(), C, tv.slice(moff, tv.size - moff), trb / 2u, rows, C));
+        } else if (p6p_gdn) {
+            Qwen4SlotState& st = *f.st;
+            NaxGdnConvNormArgs cna{};
+            cna.mixed = sc.mixed.view(); cna.conv_state_in = st.gdn_conv[st.conv_cur].view(L.sub * cs, cs);
+            cna.conv_w = G.conv; cna.conv_state_out = st.gdn_conv[st.conv_cur ^ 1u].view(L.sub * cs, cs);
+            cna.workspace = sc.nax_ws.view(); cna.tokens = rows; cna.hv = Hv; cna.hk = Hk; cna.x_stride = C;
+            Q4_TRY(nax.gdn_prefill_conv_norm(*stream, cna));
+            c_p6p_gdn_conv_norm.fetch_add(1, std::memory_order_relaxed);
         } else {
             Qwen4SlotState& st = *f.st;
             GdnConvArgs ca{};
@@ -3223,6 +3285,7 @@ struct Qwen4Engine::Impl {
                     NaxGdnArgs na{};
                     na.qkv = sc.conv_out.view(); na.beta = sc.beta.view(); na.g = sc.g.view(); na.workspace = sc.nax_ws.view();
                     na.state_in = S; na.state_out = S; na.out = sc.gout.view(); na.tokens = rows; na.hv = Hv; na.hk = Hk;
+                    na.skip_norm = p6p_gdn;  // planes already populated by gdn_prefill_conv_norm (P6p)
                     Q4_TRY(nax.gdn_chunk(*stream, na));
                     barrier();
                 } else {
@@ -6687,6 +6750,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6n_router_gemm = env_flag("DYNAMO_NO_P6N_ROUTER_GEMM");
     I.no_p6o_hc_nax = env_flag("DYNAMO_NO_P6O_HC_NAX");
     I.p6o_batch_moe_nax = env_flag("DYNAMO_P6O_BATCH_MOE_NAX");
+    I.no_p6p_moe_str = env_flag("DYNAMO_NO_P6P_MOE_STR");
+    I.no_p6p_moe_gu = env_flag("DYNAMO_NO_P6P_MOE_GU");
+    I.no_p6p_moe_dc = env_flag("DYNAMO_NO_P6P_MOE_DC");
+    I.no_p6p_gdn_prefill = env_flag("DYNAMO_NO_P6P_GDN_PREFILL");  // also parsed by Qwen4NaxKernels::init
     if (const char* ev = std::getenv("DYNAMO_P6O_HC_BATCH_MIN"); ev != nullptr && ev[0] != '\0') {
         const long v = std::atol(ev);
         I.p6o_hc_batch_min = static_cast<uint32_t>(std::clamp<long>(v, 1L, 64L));
@@ -6815,6 +6882,21 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
             Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_i4_sh8", &I.p_dq_dc_i4_sh8));
             Q4_TRY(I.dev->get_pipeline("qw4_dq_moe_down_combine_p6m_i4_sh8", &I.p_dq_dc_p6m_sh8));
             I.p6g_dq_ready = true;
+            // P6p STRICT MoE kernels: optional (a miss keeps the P6G / P6M kernel, 0-bit either way). Not loaded under
+            // their rollback flags.
+            auto get_p6p = [&](const char* name, MetalPipeline* out) {
+                if (!I.dev->get_pipeline(name, out).ok()) {
+                    *out = MetalPipeline{};
+                    std::fprintf(stderr, "warning: qwen4: P6P pipeline %s missing from qwen4.metallib; using the "
+                                         "pre-P6P kernel\n", name);
+                }
+            };
+            if (!I.no_p6p_moe_str && !I.no_p6p_moe_gu) get_p6p("qw4_dq_moe_gu_p6p_i4", &I.p_dq_gu_p6p_i4);
+            if (!I.no_p6p_moe_str && !I.no_p6p_moe_dc) {
+                get_p6p("qw4_dq_moe_dc_p6p_i8", &I.p_dq_dc_p6p[0]);
+                get_p6p("qw4_dq_moe_dc_p6p_i4", &I.p_dq_dc_p6p[1]);
+                get_p6p("qw4_dq_moe_dc_p6p_i4_sh8", &I.p_dq_dc_p6p[2]);
+            }
         }
         I.dq_has_i2_nax = I.dq.has_kernel(DqKernel::NaxI2);
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
@@ -7633,6 +7715,27 @@ void Qwen4Engine::debug_reset_p6o_counters() noexcept {
     I.c_p6o_q1 = 0;
     I.c_p6o_mtp_fc = 0;
     I.c_p6o_mtp_layer = 0;
+}
+
+Qwen4Engine::P6pCounters Qwen4Engine::debug_p6p_counters() const noexcept {
+    const Impl& I = *impl_;
+    P6pCounters c;
+    c.moe_gu_p6p = I.c_p6p_moe_gu.load();
+    c.moe_dc_p6p = I.c_p6p_moe_dc.load();
+    c.gdn_conv_norm_p6p = I.c_p6p_gdn_conv_norm.load();
+    c.moe_gu_on = I.p6p_gu_on();
+    c.moe_dc_on = I.p6p_dc_on() && (I.p_dq_dc_p6p[0].valid() || I.p_dq_dc_p6p[1].valid() || I.p_dq_dc_p6p[2].valid());
+    c.gdn_prefill_on = I.p6p_gdn_on();
+    c.attn_decode_on = I.k.opts().p6p_attn_decode;
+    c.dq_nax_bm128_on = I.dynamoq && I.dq.opts().p6p_dq_nax_bm128;
+    return c;
+}
+
+void Qwen4Engine::debug_reset_p6p_counters() noexcept {
+    Impl& I = *impl_;
+    I.c_p6p_moe_gu = 0;
+    I.c_p6p_moe_dc = 0;
+    I.c_p6p_gdn_conv_norm = 0;
 }
 
 Qwen4Engine::DrafterFacts Qwen4Engine::debug_drafter_facts(uint32_t slot) const {

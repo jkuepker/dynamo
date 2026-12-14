@@ -5744,6 +5744,365 @@ void test_e2e_p6o_wiring(const fs::path& fx) {
     std::printf("  [P6o e2e] done\n");
 }
 
+// =========================================================================================================
+// P6p (Wave 1 Phase P) wiring: STRICT routed INT4 gate_up R = 2..8 (qw4_dq_moe_gu_p6p_i4), fused down+combine
+// R = 1..8 (qw4_dq_moe_dc_p6p_{i8,i4,i4_sh8}), fused NAX prompt GDN conv_norm + gdn_chunk(skip_norm) (+ scan_p6p),
+// P6P attention decode / QSA score (Qwen4Kernels) and the opt-in DynamoQ NAX BM = 128 tile (DqKernels).
+// Every path is 0-bit vs its rollback: all-on == each single rollback == all-off over NAX prompt passes, STRICT
+// prompt passes, R = 1 decode, MTP verify R = 2..8 and decode_batch B = 2..8.
+// Extra fixtures: tiny-dq-i512 / tiny-dq8-i512 (moe_intermediate_size 512 => the dc_p6p I = 512 register-block path
+// that the 35B runs; the I = 256 tiny-dq fixtures take its generic-I branch).
+// =========================================================================================================
+const char* kP6pDqFixturePy = R"PY(
+import json, sys
+from pathlib import Path
+from tools.eval import qwen4_tiny as qt
+from tools.packers.qwen4.dynamoq import pack_dynamoq as pd
+out = Path(sys.argv[1])
+EOS, V = 273, 640
+cfg = qt.make_tiny_config(vocab_size=V, eos_token_id=EOS, qsa_budget=8, qsa_ratio=4, mtp=True,
+                          moe_intermediate_size=512, shared_expert_intermediate_size=256)
+tc = cfg["text_config"]
+tc.update({"head_dim": 256, "indexer_head_dim": 128, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+           "partial_rotary_factor": 0.25})
+tc["rope_parameters"].update({"mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25})
+T = qt.make_tiny_tensors(cfg, seed=1)
+ck = out / "ckpt-dq-i512"
+qt.write_checkpoint(ck, cfg, T)
+pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq-i512.dynamo", include_mtp=True, backend="numpy")
+pd.pack_tiny_dynamoq_bundle(ck, out / "tiny-dq8-i512.dynamo", include_mtp=True, backend="numpy", routed_bits=8)
+(out / "p6p_dq_fixture.json").write_text(json.dumps({"eos": EOS, "vocab": V}))
+)PY";
+
+bool generate_p6p_dq_fixture(const fs::path& repo, const fs::path& out) {
+    const std::string stamp = std::to_string(fnv1a(kP6pDqFixturePy));
+    if (fs::exists(out / "P6P_DQ_DONE") && read_text(out / "P6P_DQ_DONE") == stamp &&
+        fs::exists(out / "tiny-dq-i512.dynamo") && fs::exists(out / "tiny-dq8-i512.dynamo")) {
+        return true;
+    }
+    {
+        std::ofstream py(out / "gen_p6p_dq_fixture.py");
+        py << kP6pDqFixturePy;
+    }
+    const std::string cmd =
+        "cd '" + out.string() + "' && UV=\"$(command -v uv || echo \"$HOME/.local/bin/uv\")\" && "
+        "PYTHONPATH='" + repo.string() + "' PYTHONDONTWRITEBYTECODE=1 \"$UV\" run --no-project --python 3.12 "
+        "--with numpy --with safetensors python gen_p6p_dq_fixture.py '" + out.string() +
+        "' > gen_p6p_dq_fixture.log 2>&1";
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0 || !fs::exists(out / "tiny-dq-i512.dynamo") || !fs::exists(out / "tiny-dq8-i512.dynamo")) {
+        std::fprintf(stderr, "FAIL: P6p DynamoQ fixture generation exited %d; log:\n%s\n", rc,
+                     read_text(out / "gen_p6p_dq_fixture.log").c_str());
+        return false;
+    }
+    std::ofstream(out / "P6P_DQ_DONE") << stamp;
+    return true;
+}
+
+using P6pC = Qwen4Engine::P6pCounters;
+
+void print_p6p(const char* tag, const P6pC& c) {
+    std::printf("  [P6p %s] moe_gu_p6p=%llu moe_dc_p6p=%llu gdn_conv_norm_p6p=%llu | on: gu=%d dc=%d gdn=%d attn=%d "
+                "bm128=%d\n",
+                tag, (unsigned long long)c.moe_gu_p6p, (unsigned long long)c.moe_dc_p6p,
+                (unsigned long long)c.gdn_conv_norm_p6p, int(c.moe_gu_on), int(c.moe_dc_on), int(c.gdn_prefill_on),
+                int(c.attn_decode_on), int(c.dq_nax_bm128_on));
+}
+
+// Every P6P rollback flag (opt-in DYNAMO_P6P_DQ_NAX_BM128_MIN_M stays unset).
+const EnvList kP6pAllOff = {{"DYNAMO_NO_P6P_MOE_STR", "1"},       {"DYNAMO_NO_P6P_MOE_GU", "1"},
+                            {"DYNAMO_NO_P6P_MOE_DC", "1"},        {"DYNAMO_NO_P6P_GDN_PREFILL", "1"},
+                            {"DYNAMO_NO_P6P_ATTN_DECODE", "1"},   {"DYNAMO_NO_P6P_DQ_NAX_BM128", "1"}};
+
+struct P6pRun {
+    const char* tag = "";
+    EnvList env;
+    bool ok = false;
+    DebugForwardResult prompt;                          // long prompt (NAX passes), all logits + R = 1 greedy decode
+    std::vector<DebugForwardResult> spec;               // MTP verify spec_k = 1..7 (R = 2..8)
+    std::vector<DebugForwardResult> shortp;             // STRICT prompts (6 / 12 rows) + R = 1 decode
+    std::vector<std::vector<DebugForwardResult>> batch; // decode_batch B = 2, 5, 8
+    P6pC c{};
+};
+
+// One engine, every row regime: NAX prompt (P = 150), R = 1 decode, MTP verify R = 2..8 (with logits), STRICT prompts of
+// 6 / 12 rows (STRICT MoE blocks of n = 6 / 12 rows), decode_batch B = 2 / 5 / 8.
+void p6p_exercise(Qwen4Engine& e, uint32_t seed, bool mtp, P6pRun* r) {
+    const int32_t eos = e.config().eos_id;
+    const std::vector<int32_t> p = make_ids(150, seed, eos, {});
+    DebugForwardOptions o;
+    o.all_logits = true;
+    o.greedy_tokens = 12;
+    CHECK_OK(e.debug_forward(p, o, &r->prompt));
+    r->spec.clear();
+    if (mtp) {
+        r->spec.assign(7, {});
+        for (uint32_t kk = 1; kk <= 7; ++kk) {
+            DebugForwardOptions os;
+            os.greedy_tokens = 12;
+            os.spec = true;
+            os.spec_k = kk;
+            CHECK_OK(e.debug_forward(p, os, &r->spec[kk - 1u]));
+        }
+    }
+    r->shortp.assign(2, {});
+    for (uint32_t i = 0; i < 2u; ++i) {
+        DebugForwardOptions os;
+        os.all_logits = true;
+        os.greedy_tokens = 6;
+        CHECK_OK(e.debug_forward(make_ids(i == 0 ? 6u : 12u, seed + 31u * (i + 1u), eos, {}), os, &r->shortp[i]));
+    }
+    r->batch.assign(3, {});
+    const uint32_t bs[3] = {2u, 5u, 8u};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        CHECK_OK(e.debug_decode_batch(p6o_prompts(bs[i], 5u, 6u, seed + 101u * bs[i], eos), 4, &r->batch[i], false));
+    }
+    r->c = e.debug_p6p_counters();
+    r->ok = !r->prompt.logits.empty();
+}
+
+bool p6p_same(const P6pRun& a, const P6pRun& b) {
+    if (!a.ok || !b.ok || !p6o_same_fwd(a.prompt, b.prompt) || a.spec.size() != b.spec.size() ||
+        a.shortp.size() != b.shortp.size() || a.batch.size() != b.batch.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.spec.size(); ++i) {
+        if (!p6o_same_fwd(a.spec[i], b.spec[i]) || a.spec[i].spec_m != b.spec[i].spec_m) return false;
+    }
+    for (size_t i = 0; i < a.shortp.size(); ++i) {
+        if (!p6o_same_fwd(a.shortp[i], b.shortp[i])) return false;
+    }
+    for (size_t i = 0; i < a.batch.size(); ++i) {
+        if (!p6o_same_batch(a.batch[i], b.batch[i])) return false;
+    }
+    return true;
+}
+
+void test_p6p_wiring_flags(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6p wiring flags: MOE_STR / MOE_GU / MOE_DC / GDN_PREFILL / ATTN_DECODE / DQ_NAX_BM128\n");
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    CHECK(generate_p6p_dq_fixture(repo, fx));
+    const fs::path dq4 = fx / "tiny-dq.dynamo";
+    auto cfg = [](const fs::path& b, uint32_t chunk) {
+        EngineConfig c = make_cfg(b, chunk, false);
+        c.max_model_len = 512;
+        c.max_num_seqs = 16;
+        c.spec.mode = SpecMode::Mtp;
+        c.spec.max_draft_k = 7;
+        return c;
+    };
+
+    // 1. Flag parsing (tiny-dq): every flag clears exactly its own switch; MOE_STR clears both MoE paths.
+    if (fs::exists(dq4)) {
+        struct F {
+            const char* tag;
+            EnvList env;
+            bool gu, dc, gdn, attn, bm;
+        };
+        const std::vector<F> fl = {
+            {"all-on", {}, true, true, true, true, true},
+            {"NO_MOE_STR", {{"DYNAMO_NO_P6P_MOE_STR", "1"}}, false, false, true, true, true},
+            {"NO_MOE_GU", {{"DYNAMO_NO_P6P_MOE_GU", "1"}}, false, true, true, true, true},
+            {"NO_MOE_DC", {{"DYNAMO_NO_P6P_MOE_DC", "1"}}, true, false, true, true, true},
+            {"NO_GDN_PREFILL", {{"DYNAMO_NO_P6P_GDN_PREFILL", "1"}}, true, true, false, true, true},
+            {"NO_ATTN_DECODE", {{"DYNAMO_NO_P6P_ATTN_DECODE", "1"}}, true, true, true, false, true},
+            {"NO_DQ_NAX_BM128", {{"DYNAMO_NO_P6P_DQ_NAX_BM128", "1"}}, true, true, true, true, false},
+            {"all-off", kP6pAllOff, false, false, false, false, false},
+        };
+        for (const F& f : fl) {
+            auto e = open_p6o(cfg(dq4, 64), f.env);
+            if (!e) continue;
+            const P6pC c = e->debug_p6p_counters();
+            const bool nax = e->nax_available();
+            print_p6p(f.tag, c);
+            CHECK(c.moe_gu_on == f.gu && c.moe_dc_on == f.dc && c.gdn_prefill_on == (f.gdn && nax) &&
+                  c.attn_decode_on == f.attn && c.dq_nax_bm128_on == f.bm);
+            CHECK(c.moe_gu_p6p == 0 && c.moe_dc_p6p == 0 && c.gdn_conv_norm_p6p == 0);
+        }
+    }
+
+    // 2. all-on == every single rollback == all-off (0-bit) per fixture; each counter engaged on, 0 under its rollback.
+    struct Fx {
+        const char* name;
+        bool dq, gu_i4;
+        std::vector<uint32_t> chunks;
+    };
+    const std::vector<Fx> fixtures = {
+        {"tiny.dynamo", false, false, {64u, 1024u}},
+        {"tiny-dq.dynamo", true, true, {64u, 1024u}},
+        {"tiny-dq8.dynamo", true, false, {64u}},
+        {"tiny-dq-i512.dynamo", true, true, {64u}},
+        {"tiny-dq8-i512.dynamo", true, false, {64u}},
+    };
+    for (const Fx& x : fixtures) {
+        const fs::path b = fx / x.name;
+        if (!fs::exists(b)) {
+            CHECK(false);
+            continue;
+        }
+        for (const uint32_t chunk : x.chunks) {
+            std::vector<P6pRun> runs(8);
+            runs[0].tag = "all-on";
+            runs[1].tag = "NO_MOE_STR";      runs[1].env = {{"DYNAMO_NO_P6P_MOE_STR", "1"}};
+            runs[2].tag = "NO_MOE_GU";       runs[2].env = {{"DYNAMO_NO_P6P_MOE_GU", "1"}};
+            runs[3].tag = "NO_MOE_DC";       runs[3].env = {{"DYNAMO_NO_P6P_MOE_DC", "1"}};
+            runs[4].tag = "NO_GDN_PREFILL";  runs[4].env = {{"DYNAMO_NO_P6P_GDN_PREFILL", "1"}};
+            runs[5].tag = "NO_ATTN_DECODE";  runs[5].env = {{"DYNAMO_NO_P6P_ATTN_DECODE", "1"}};
+            runs[6].tag = "NO_DQ_NAX_BM128"; runs[6].env = {{"DYNAMO_NO_P6P_DQ_NAX_BM128", "1"}};
+            runs[7].tag = "all-off";         runs[7].env = kP6pAllOff;
+            bool nax = false;
+            for (P6pRun& r : runs) {
+                auto e = open_p6o(cfg(b, chunk), r.env);
+                if (!e) continue;
+                nax = e->nax_available();
+                p6p_exercise(*e, 7700u + chunk, e->mtp_active(), &r);
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "%s chunk=%u %s", x.name, chunk, r.tag);
+                print_p6p(tag, r.c);
+            }
+            const P6pRun& on = runs[0];
+            CHECK(on.ok && !on.spec.empty());
+            for (const DebugForwardResult& s : on.spec) CHECK(s.spec_steps > 0);
+            for (const P6pRun& r : runs) {
+                const bool same = p6p_same(r, on);
+                std::printf("  [P6p %s chunk=%u %s] vs all-on: prompt + decode + verify R=2..8 + STRICT prompts + "
+                            "batch B=2/5/8 %s\n", x.name, chunk, r.tag, same ? "0-bit" : "DIFF");
+                CHECK(same);
+            }
+            // spec off == spec on (T = 0 parity) on the P6P-on engine.
+            for (const DebugForwardResult& s : on.spec) CHECK(s.gen_tokens == on.prompt.gen_tokens);
+            const P6pC& c = on.c;
+            CHECK(x.dq ? c.moe_dc_p6p > 0 : c.moe_dc_p6p == 0);
+            CHECK(x.gu_i4 ? c.moe_gu_p6p > 0 : c.moe_gu_p6p == 0);
+            CHECK(nax ? c.gdn_conv_norm_p6p > 0 : c.gdn_conv_norm_p6p == 0);
+            CHECK(runs[1].c.moe_gu_p6p == 0 && runs[1].c.moe_dc_p6p == 0 &&
+                  runs[1].c.gdn_conv_norm_p6p == c.gdn_conv_norm_p6p);
+            CHECK(runs[2].c.moe_gu_p6p == 0 && runs[2].c.moe_dc_p6p == c.moe_dc_p6p);
+            CHECK(runs[3].c.moe_dc_p6p == 0 && runs[3].c.moe_gu_p6p == c.moe_gu_p6p);
+            CHECK(runs[4].c.gdn_conv_norm_p6p == 0 && runs[4].c.moe_gu_p6p == c.moe_gu_p6p &&
+                  runs[4].c.moe_dc_p6p == c.moe_dc_p6p);
+            for (const size_t i : {size_t(5), size_t(6)}) {
+                CHECK(runs[i].c.moe_gu_p6p == c.moe_gu_p6p && runs[i].c.moe_dc_p6p == c.moe_dc_p6p &&
+                      runs[i].c.gdn_conv_norm_p6p == c.gdn_conv_norm_p6p);
+            }
+            const P6pC& z = runs[7].c;
+            CHECK(z.moe_gu_p6p == 0 && z.moe_dc_p6p == 0 && z.gdn_conv_norm_p6p == 0);
+        }
+    }
+
+    // 3. Opt-in DynamoQ NAX BM = 128 tile (DYNAMO_P6P_DQ_NAX_BM128_MIN_M=16 routes every >= 16-row BF16-A NAX GEMM to it):
+    //    0-bit vs the same opt-in under DYNAMO_NO_P6P_DQ_NAX_BM128=1 and vs the default (bm128 never routed).
+    if (fs::exists(dq4)) {
+        P6pRun on, bm, bm_off;
+        auto e_on = open_p6o(cfg(dq4, 64), {});
+        auto e_bm = open_p6o(cfg(dq4, 64), {{"DYNAMO_P6P_DQ_NAX_BM128_MIN_M", "16"}});
+        auto e_bo = open_p6o(cfg(dq4, 64), {{"DYNAMO_P6P_DQ_NAX_BM128_MIN_M", "16"}, {"DYNAMO_NO_P6P_DQ_NAX_BM128", "1"}});
+        if (e_on && e_bm && e_bo) {
+            p6p_exercise(*e_on, 7900u, true, &on);
+            p6p_exercise(*e_bm, 7900u, true, &bm);
+            p6p_exercise(*e_bo, 7900u, true, &bm_off);
+            std::printf("  [P6p tiny-dq BM128_MIN_M=16] vs NO_DQ_NAX_BM128: %s, vs default: %s\n",
+                        p6p_same(bm, bm_off) ? "0-bit" : "DIFF", p6p_same(bm, on) ? "0-bit" : "DIFF");
+            CHECK(p6p_same(bm, bm_off) && p6p_same(bm, on));
+            CHECK(bm.c.dq_nax_bm128_on && !bm_off.c.dq_nax_bm128_on);
+        }
+    }
+    std::printf("  [P6p wiring flags] done\n");
+}
+
+// End-to-end serving (Engine::submit), T = 0: all-P6P-on == all-off == spec off tokens with MTP verify (R = 8 greedy),
+// on the I = 256 and I = 512 DynamoQ fixtures + FP8 tiny.dynamo, and 8 concurrent requests (decode_batch) all-on == all-off.
+void test_e2e_p6p_wiring(const fs::path& fx) {
+    std::printf("[TEST] P6p e2e serving: MTP verify / R=1 decode / 8 concurrent requests, all-on == all-off\n");
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 24;
+    sp0.ignore_eos = true;
+    for (const char* name : {"tiny.dynamo", "tiny-dq.dynamo", "tiny-dq-i512.dynamo", "tiny-dq8-i512.dynamo"}) {
+        const fs::path b = fx / name;
+        if (!fs::exists(b)) {
+            CHECK(false);
+            continue;
+        }
+        const bool dq = std::string(name) != "tiny.dynamo";
+        // 1. MTP serving (verify R = k + 1 = 8, greedy) vs spec off, all-on vs all-off.
+        {
+            auto cfg = [&](SpecMode sm) {
+                EngineConfig c = make_cfg(b, 64, false);
+                c.max_model_len = 512;
+                c.spec.mode = sm;
+                c.spec.max_draft_k = 7;
+                return c;
+            };
+            auto e_off = open_p6o(cfg(SpecMode::Off), {});
+            auto e_on = open_p6o(cfg(SpecMode::Mtp), {});
+            auto e_z = open_p6o(cfg(SpecMode::Mtp), kP6pAllOff);
+            if (e_off && e_on && e_z) {
+                const std::vector<int32_t> p = make_ids(90, 9400u, e_off->config().eos_id, {});
+                RequestMetrics m_on;
+                CHECK_OK(e_off->start());
+                const auto t_off = run_submit(*e_off, p, sp0, 1);
+                e_off->stop();
+                CHECK_OK(e_on->start());
+                const auto t_on = run_submit(*e_on, p, sp0, 2, &m_on);
+                e_on->stop();
+                CHECK_OK(e_z->start());
+                const auto t_z = run_submit(*e_z, p, sp0, 3);
+                e_z->stop();
+                const P6pC c_on = e_on->debug_p6p_counters(), c_z = e_z->debug_p6p_counters();
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "e2e %s mtp all-on", name);
+                print_p6p(tag, c_on);
+                std::printf("  [P6p e2e %s MTP] served %zu tokens: all-on %s off, all-off %s off (spec steps %llu)\n",
+                            name, t_off.size(), t_on == t_off ? "==" : "!=", t_z == t_off ? "==" : "!=",
+                            (unsigned long long)m_on.spec_steps);
+                CHECK(t_off.size() == 24u && t_on == t_off && t_z == t_off && m_on.spec_steps > 0);
+                CHECK(!dq || c_on.moe_dc_p6p > 0);
+                CHECK(!e_on->nax_available() || c_on.gdn_conv_norm_p6p > 0);
+                CHECK(c_z.moe_gu_p6p == 0 && c_z.moe_dc_p6p == 0 && c_z.gdn_conv_norm_p6p == 0);
+            }
+        }
+        // 2. 8 concurrent requests (spec off => decode_batch B <= 8): all-on tokens == all-off tokens per request.
+        {
+            EngineConfig c = make_cfg(b, 64, false);
+            c.max_model_len = 256;
+            c.max_num_seqs = 8;
+            auto e_on = open_p6o(c, {});
+            auto e_z = open_p6o(c, kP6pAllOff);
+            if (e_on && e_z) {
+                std::vector<std::vector<int32_t>> toks[2];
+                uint32_t mb[2] = {0u, 0u};
+                Qwen4Engine* es[2] = {e_on.get(), e_z.get()};
+                bool ok = true;
+                for (int v = 0; v < 2; ++v) {
+                    CHECK_OK(es[v]->start());
+                    es[v]->debug_reset_max_decode_batch();
+                    std::vector<std::unique_ptr<RunCollector>> cs;
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        cs.push_back(std::make_unique<RunCollector>());
+                        submit_req(*es[v], make_ids(6u + (i % 5u) * 7u, 9500u + i, es[v]->config().eos_id, {}), sp0,
+                                   200u + i, cs.back().get());
+                    }
+                    for (auto& rc : cs) {
+                        ok = rc->wait() && ok;
+                        ok = ok && rc->err.empty() && rc->toks.size() == 24u;
+                        toks[v].push_back(rc->toks);
+                    }
+                    es[v]->stop();
+                    mb[v] = es[v]->debug_max_decode_batch();
+                }
+                std::printf("  [P6p e2e %s x8] all-on %s all-off (max decode batch %u / %u), moe_dc_p6p %llu\n", name,
+                            toks[0] == toks[1] ? "==" : "!=", mb[0], mb[1],
+                            (unsigned long long)e_on->debug_p6p_counters().moe_dc_p6p);
+                CHECK(ok && toks[0] == toks[1] && mb[0] >= 2u);
+                CHECK(!dq || e_on->debug_p6p_counters().moe_dc_p6p > 0);
+                CHECK(e_z->debug_p6p_counters().moe_dc_p6p == 0 && e_z->debug_p6p_counters().moe_gu_p6p == 0);
+            }
+        }
+    }
+    std::printf("  [P6p e2e] done\n");
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // P6o MTP draft head kernels at the 35B head geometry (D = 2048): the fused Q1 stage 1 + in-threadgroup exact Q4
 // rerank (qw4_head_q1_rr_p6o_c4_b{128,256}_k{2,4}_s{64,128,0}) vs the P6N wrapper (Qwen4Kernels::head_q1_rerank_argmax)
@@ -6315,6 +6674,8 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6n_wiring_flags(fx);
     test_p6o_wiring_flags(repo, fx);
     test_e2e_p6o_wiring(fx);
+    test_p6p_wiring_flags(repo, fx);
+    test_e2e_p6p_wiring(fx);
     test_p6o_q1_kernels();
     test_p6o_mtp_q1_wiring(fx);
     test_p6o_mtp_quant(repo, fx);
@@ -6377,6 +6738,12 @@ int main(int argc, char** argv) {
         test_p6o_wiring_flags(repo, scratch);  // fast iteration on the P6O sections (all sections still run by default)
         test_e2e_p6o_wiring(scratch);
         std::printf("%s: qwen4_forward(P6O only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6P"); only != nullptr && only[0] == '1') {
+        test_p6p_wiring_flags(repo, scratch);  // fast iteration on the P6P sections (all sections still run by default)
+        test_e2e_p6p_wiring(scratch);
+        std::printf("%s: qwen4_forward(P6P only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
         return g_fail ? 1 : 0;
     }
     if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6"); only != nullptr && only[0] == '1') {

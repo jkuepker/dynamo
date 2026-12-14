@@ -323,6 +323,20 @@ public:
     };
     P6oCounters        debug_p6o_counters() const noexcept;
     void               debug_reset_p6o_counters() noexcept;
+    // P6p engagement (tests): every counter stays 0 under its rollback. All P6P paths are 0-bit vs their rollback.
+    //   moe_gu_p6p        : STRICT routed INT4 gate_up R = 2..8 on qw4_dq_moe_gu_p6p_i4          DYNAMO_NO_P6P_MOE_GU
+    //   moe_dc_p6p        : STRICT fused down+combine R = 1..8 on qw4_dq_moe_dc_p6p_{i8,i4,i4_sh8} DYNAMO_NO_P6P_MOE_DC
+    //                       (DYNAMO_NO_P6P_MOE_STR=1 disables both MoE paths)
+    //   gdn_conv_norm_p6p : NAX prompt GDN layers on the fused conv_norm + gdn_chunk(skip_norm)  DYNAMO_NO_P6P_GDN_PREFILL
+    //   *_on              : effective switches after the env flags (+ pipeline / NAX availability for the graph paths;
+    //                       attn_decode / dq_nax_bm128 mirror Qwen4KernelOpts::p6p_attn_decode / DqOpts::p6p_dq_nax_bm128)
+    struct P6pCounters {
+        uint64_t moe_gu_p6p = 0, moe_dc_p6p = 0, gdn_conv_norm_p6p = 0;
+        bool     moe_gu_on = false, moe_dc_on = false, gdn_prefill_on = false;
+        bool     attn_decode_on = false, dq_nax_bm128_on = false;
+    };
+    P6pCounters        debug_p6p_counters() const noexcept;
+    void               debug_reset_p6p_counters() noexcept;
     // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
     struct DrafterFacts {
         bool        loaded = false;
