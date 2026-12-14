@@ -2242,7 +2242,7 @@ kernel void qw4_attn_split_swz_p6p(
                     vq[2] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 2u * kv_step);
                     kq[3] = *reinterpret_cast<device const uint4*>(k_pool + a0 + 3u * kv_step);
                     vq[3] = *reinterpret_cast<device const uint4*>(v_pool + a0 + 3u * kv_step);
-                } else if (p.sparse == 0u && nb == 4u && (i % p.page_tokens) + 3u < p.page_tokens) {
+                } else if (p.sparse == 0u && p.batched == 0u && nb == 4u && (i % p.page_tokens) + 3u < p.page_tokens) {
                     const ulong a0 = qw4_kv_addr(vr.pt, i, p.page_tokens, p.hk, kvh, p.head_dim) + lane * 8u;
                     kq[0] = *reinterpret_cast<device const uint4*>(k_pool + a0);
                     vq[0] = *reinterpret_cast<device const uint4*>(v_pool + a0);

@@ -305,7 +305,8 @@ struct OptsGuard {
 // Every M5 switch off (= all DYNAMO_NO_QW4_M5_*=1): the exact M4 dispatch sequences.
 void clear_m5(Qwen4KernelOpts& o) {
     o.m5_gemv_2d = o.m5_batch_screen = o.m5_q4_draft = o.m5_fuse_norm_rope = o.m5_replay_all = false;
-    o.p6k_decode_fuse = false; // M2 / M3 / M4 baselines never take the Phase K routes
+    o.p6k_decode_fuse = false; // M2 / M3 / M4 baselines never take the Phase K or Phase P routes
+    o.p6p_attn_decode = false;
 }
 
 Qwen4KernelOpts m2_opts() {
@@ -11623,10 +11624,15 @@ void test_p6p_attn() {
     {
         struct QC { uint32_t pos0, R, H, qrs, qhs; };
         const QC cases[] = {
-            {0u, 8u, 4u, 0u, 128u},
+            {0u, 1u, 4u, 0u, 128u},
+            {5u, 2u, 4u, 0u, 128u},
+            {9u, 3u, 4u, 512u, 128u},
+            {15u, 4u, 2u, 0u, 128u},
             {3u, 5u, 4u, 512u, 128u},
-            {2046u, 8u, 4u, 640u, 136u},
+            {2043u, 6u, 4u, 640u, 136u},
             {2050u, 7u, 2u, 0u, 128u},
+            {0u, 8u, 4u, 0u, 128u},
+            {2046u, 8u, 4u, 640u, 136u},
             {4095u, 8u, 1u, 0u, 128u},
             {16383u, 8u, 4u, 0u, 128u},
         };
@@ -11747,11 +11753,11 @@ void test_p6p_attn() {
             }
 
             // 2a. Production attn_decode + attn_decode_wht128: p6p on (R=1..R == R-row) == p6p off (0-bit).
-            Buf o_off = make_buf(size_t(c.R) * HD * 2u);
+            Buf o_on = make_buf(size_t(c.R) * HD * 2u), o_off = make_buf(size_t(c.R) * HD * 2u);
             Buf xrot_on = make_buf(size_t(c.R) * HD * 4u), xrot_off = make_buf(size_t(c.R) * HD * 4u);
             for (bool p6p_on : {true, false}) {
                 OptsGuard g(p6p_attn_opts(p6p_on));
-                Buf o_multi = p6p_on ? make_buf(size_t(c.R) * HD * 2u) : o_off;
+                Buf& o_multi = p6p_on ? o_on : o_off;
                 Buf& xr = p6p_on ? xrot_on : xrot_off;
                 fill_sentinel(o_multi);
                 fill_sentinel(xr);
@@ -11778,16 +11784,14 @@ void test_p6p_attn() {
                     bad += !same_bytes(o1.as<uint16_t>(), o_multi.as<uint16_t>() + size_t(r) * HD, size_t(HD) * 2u);
                     bad += !same_bytes(xr1.as<float>(), xr.as<float>() + size_t(r) * HD, size_t(HD) * 4u);
                 }
-                if (!p6p_on) {
-                    // Check p6p_on output == p6p_off output (0-bit) as well.
-                    // Note: o_on was already verified R=1==R, now compare directly below.
-                } else {
-                    o_off = make_buf(size_t(c.R) * HD * 2u);
-                }
                 report(bad == 0 && count_sentinel_u16(o_multi.as<uint16_t>(), size_t(c.R) * HD) == 0,
                        "attn_decode_wht128 %s pos0=%u R=%u pt=%u p6p=%d: R=1==R (0-bit, %zu diffs)",
                        c.sparse ? "sparse" : "dense", c.pos0, c.R, c.pt, p6p_on ? 1 : 0, bad);
             }
+            report(same_bytes(o_on.as<uint16_t>(), o_off.as<uint16_t>(), size_t(c.R) * HD * 2u) &&
+                       same_bytes(xrot_on.as<float>(), xrot_off.as<float>(), size_t(c.R) * HD * 4u),
+                   "attn_decode_wht128 %s pos0=%u R=%u pt=%u: p6p on == p6p off (0-bit)",
+                   c.sparse ? "sparse" : "dense", c.pos0, c.R, c.pt);
             {
                 Buf o_on_plain = make_buf(size_t(c.R) * HD * 2u), o_off_plain = make_buf(size_t(c.R) * HD * 2u);
                 for (int mode = 0; mode < 2; ++mode) {
