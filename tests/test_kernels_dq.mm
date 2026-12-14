@@ -42,6 +42,9 @@
 //                fp16 (+ subnormal) / bf16 scales, KG 5..64, 6 epilogues, untouched bounds; 64-row offset invariance;
 //                nax_tile() routing; gemm_nax() on / off == direct dispatches; DYNAMO_NO_P6P_DQ_NAX_BM128 / _MIN_M env.
 //   bench_p6p  : on demand (`bench_p6p [cycles]`): paired ABBA 64x64 vs bm128, M = 128..2048, Qwen4 dense shapes, i8 / i4.
+//   p6p_gdn_out: DYNAMO_NO_P6P_GDN_OUT env + rollback, gemv_p6p_route() routing, R=1..8 0-bit parity (fp16/bf16 scales,
+//                Qwen4 + edge shapes, all epilogues, forced split_k) + linear() StrictGemv parity.
+//   bench_p6p_gemv : on demand (`bench_p6p_gemv [cycles]`): paired ABBA baseline vs P6O vs P6P on Qwen4 shapes R=1..8.
 //
 // Usage: test_kernels_dq [path/x.metallib] [test-name [cycles]]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX device.
 
@@ -4046,6 +4049,300 @@ void test_bench_p6p() {
     report(ok, "bench_p6p dispatches completed (timings are informational)");
 }
 
+// P6P GDN-out & GEMV optimizations: DYNAMO_NO_P6P_GDN_OUT rollback, gemv_p6p_route(), 0-bit rows-exactness R=1..8
+// across FP16/BF16 scales, Qwen4 + edge shapes, all epilogues, and linear() rollback parity.
+void test_p6p_gdn_out() {
+    std::printf("\n-- p6p_gdn_out: DYNAMO_NO_P6P_GDN_OUT, gemv_p6p_route(), 0-bit R=1..8 parity (fp16/bf16 scales) --\n");
+    const DqOpts saved = DK().opts();
+    struct Shape { uint32_t n, k; };
+    const Shape qshapes[] = {{8192, 2048}, {2048, 4096}, {6144, 2048}, {4096, 2048}, {2048, 2048}};
+    {
+        const char* prev = std::getenv("DYNAMO_NO_P6P_GDN_OUT");
+        const std::string prev_s = prev ? prev : "";
+        const bool had = prev != nullptr;
+        setenv("DYNAMO_NO_P6P_GDN_OUT", "1", 1);
+        const bool off1 = !dq_opts_from_env().p6p_gdn_out;
+        DqKernels dk_off;
+        const bool init_ok = dk_off.init(*g_gpu->dev).ok();
+        bool off_ok = init_ok && !dk_off.opts().p6p_gdn_out;
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : qshapes) {
+                const uint32_t S = dq_gemv_split_k(sh.n, sh.k, bits), Q = dq_gemv_sg_split(sh.n, sh.k, bits, S);
+                for (uint32_t R = 1; R <= 8; ++R) {
+                    const auto rt = dk_off.gemv_p6p_route(bits, R, sh.n, sh.k, S);
+                    const uint32_t want_p6o = R >= 3 ? dq_gemv_p6o_route(bits, R, Q) : kDqGemvP6oBase;
+                    off_ok &= (want_p6o == kDqGemvP6oBase) ? !rt.exact_r : (rt.exact_r && rt.kernel == dq_gemv_p6o_kernel(want_p6o, bits, R));
+                }
+            }
+        }
+        setenv("DYNAMO_NO_P6P_GDN_OUT", "0", 1);
+        const bool on0 = dq_opts_from_env().p6p_gdn_out;
+        unsetenv("DYNAMO_NO_P6P_GDN_OUT");
+        const bool onu = dq_opts_from_env().p6p_gdn_out;
+        if (had) setenv("DYNAMO_NO_P6P_GDN_OUT", prev_s.c_str(), 1);
+        report(off1 && off_ok && on0 && onu,
+               "dq_opts_from_env: DYNAMO_NO_P6P_GDN_OUT=1 -> off %d (fresh init: pre-P6P routing %d), =0 -> on %d, unset -> on %d",
+               int(off1), int(off_ok), int(on0), int(onu));
+    }
+
+    // Check gemv_p6p_route() expected kernels on Qwen4 shapes + P6O rollback isolation + i2/R>8 fallback.
+    {
+        DqOpts on = saved;
+        on.p6p_gdn_out = true;
+        on.p6o_dq_gemv_tgx = true;
+        DK().set_opts(on);
+        bool r_ok = true;
+        r_ok &= DK().gemv_p6p_route(8, 1, 8192, 2048).kernel == DqKernel::GemvXru2R1I8;
+        r_ok &= DK().gemv_p6p_route(8, 1, 6144, 2048).kernel == DqKernel::GemvXru2R1I8;
+        r_ok &= DK().gemv_p6p_route(8, 1, 2048, 4096).kernel == DqKernel::GemvXru2R1I8;
+        r_ok &= DK().gemv_p6p_route(8, 1, 2048, 2048).kernel == DqKernel::GemvXrR1I8;
+        r_ok &= DK().gemv_p6p_route(8, 2, 8192, 2048).kernel == DqKernel::GemvXrR2I8;
+        r_ok &= DK().gemv_p6p_route(8, 2, 6144, 2048).kernel == DqKernel::GemvXru2R2I8;
+        r_ok &= DK().gemv_p6p_route(8, 2, 2048, 4096).kernel == DqKernel::GemvXrnu2R2I8;
+        r_ok &= DK().gemv_p6p_route(8, 2, 2048, 2048).kernel == DqKernel::GemvXrR2I8;
+        r_ok &= DK().gemv_p6p_route(8, 3, 8192, 2048).kernel == DqKernel::GemvXrnR3I8;
+        r_ok &= DK().gemv_p6p_route(8, 3, 6144, 2048).kernel == DqKernel::GemvXru2R3I8;
+        r_ok &= DK().gemv_p6p_route(8, 3, 2048, 4096).kernel == DqKernel::GemvI8;
+        r_ok &= DK().gemv_p6p_route(8, 3, 2048, 2048).kernel == DqKernel::GemvXrR3I8;
+        r_ok &= DK().gemv_p6p_route(8, 4, 8192, 2048).kernel == DqKernel::GemvXrnR4I8;
+        r_ok &= DK().gemv_p6p_route(8, 4, 6144, 2048).kernel == DqKernel::GemvXrnR4I8;
+        r_ok &= DK().gemv_p6p_route(8, 4, 4096, 2048).kernel == DqKernel::GemvXrR4I8;
+        r_ok &= DK().gemv_p6p_route(8, 4, 2048, 4096).kernel == DqKernel::GemvXrR4I8;
+        r_ok &= DK().gemv_p6p_route(4, 1, 2048, 4096).kernel == DqKernel::GemvXrnR1I4;
+        r_ok &= DK().gemv_p6p_route(4, 2, 2048, 4096).kernel == DqKernel::GemvXrnR2I4;
+        r_ok &= !DK().gemv_p6p_route(2, 1, 2048, 2048).exact_r;
+        r_ok &= !DK().gemv_p6p_route(8, 9, 2048, 2048).exact_r;
+        // With p6o off and p6p on, gemv_p6o() stays kDqGemvP6oBase while R=1..2 still use P6P and R=3..8 use base.
+        DqOpts p6o_off = on;
+        p6o_off.p6o_dq_gemv_tgx = false;
+        DK().set_opts(p6o_off);
+        r_ok &= DK().gemv_p6o(8, 4, 8192, 2048) == kDqGemvP6oBase;
+        r_ok &= DK().gemv_p6p_route(8, 1, 2048, 4096).kernel == DqKernel::GemvXru2R1I8;
+        r_ok &= !DK().gemv_p6p_route(8, 4, 8192, 2048).exact_r;
+        report(r_ok, "gemv_p6p_route(): Qwen4 i8/i4 R=1..8 routes verified + P6O isolation + i2/R>8 fallback");
+    }
+
+    // 0-bit verification: p6p_gdn_out=true R=1..8 == p6p_gdn_out=false R=1..8 == 1-row baseline across Qwen4 & edge shapes,
+    // FP16 & BF16 scales, G=64/128, all 4 epilogue modes, and forced split_k.
+    {
+        const Shape eshapes[] = {{1000, 2048}, {200, 384}, {16, 128}, {128, 10240}, {2050, 1024}};
+        uint64_t seed = 0x884422;
+        uint32_t cases = 0, cmps = 0;
+        bool all_ok = true;
+        auto check_shape = [&](uint32_t bits, uint32_t N, uint32_t K, uint32_t G, bool bf, uint32_t sk,
+                               bool all_modes) {
+            HostW w = make_w(N, K, bits, G, ++seed, bf);
+            DevW d = upload(w);
+            Buf xt = upload_vec(rand_vec(size_t(8) * K, ++seed, 8.0));
+            const uint32_t S = sk == 0 ? dq_gemv_split_k(N, K, bits) : sk;
+            for (TgxMode m : {TgxMode::Plain, TgxMode::OutF32, TgxMode::Residual, TgxMode::HcFuse}) {
+                if (!all_modes && m != TgxMode::Plain && m != TgxMode::Residual) continue;
+                const uint64_t esz = m == TgxMode::OutF32 ? 4 : 2, rb = uint64_t(N) * esz;
+                const uint64_t hb = uint64_t(kTgxHc) * N * 2;
+                Buf part = make_buf(uint64_t(S) * 8 * N * 4);
+                Buf yref = make_buf(8 * rb), y0 = make_buf(8 * rb), y_on = make_buf(8 * rb), y_off = make_buf(8 * rb);
+                Buf hxref = make_buf(m == TgxMode::HcFuse ? 8 * hb : 16);
+                Buf hx0 = make_buf(m == TgxMode::HcFuse ? 8 * hb : 16);
+                Buf hx_on = make_buf(m == TgxMode::HcFuse ? 8 * hb : 16);
+                Buf hx_off = make_buf(m == TgxMode::HcFuse ? 8 * hb : 16);
+                Buf hinj = make_buf(8 * kTgxHc * 2);
+                Rng rr(++seed);
+                if (m == TgxMode::Residual || m == TgxMode::HcFuse) {
+                    for (uint64_t i = 0; i < 8 * N; ++i) y0.as<uint16_t>()[i] = f2bf(float(rr.sym()));
+                } else {
+                    std::memset(y0.as<void>(), 0xA5, size_t(8 * rb));
+                }
+                if (m == TgxMode::HcFuse) {
+                    for (uint64_t i = 0; i < 8 * hb / 2; ++i) hx0.as<uint16_t>()[i] = f2bf(float(rr.sym()));
+                    for (uint32_t i = 0; i < 8 * kTgxHc; ++i) hinj.as<uint16_t>()[i] = f2bf(float(rr.uni() * 2.0));
+                }
+                auto reset = [&](const Buf& yb, const Buf& hb_buf) {
+                    std::memcpy(yb.as<void>(), y0.as<void>(), size_t(8 * rb));
+                    if (m == TgxMode::HcFuse) std::memcpy(hb_buf.as<void>(), hx0.as<void>(), size_t(8 * hb));
+                };
+                reset(yref, hxref);
+                DqOpts off = saved;
+                off.p6o_dq_gemv_tgx = true;
+                off.p6p_gdn_out = false;
+                DqOpts on = saved;
+                on.p6o_dq_gemv_tgx = true;
+                on.p6p_gdn_out = true;
+                DK().set_opts(off);
+                const Status rst = run_frame([&](MetalCommandStream& s) -> Status {
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        const Status st = tgx_gemv(s, d, xt, yref, part, hxref, hinj, m, t, 1, sk, kDqGemvP6oBase);
+                        if (!st.ok()) return st;
+                        if (S > 1) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                    return Status::Ok();
+                });
+                all_ok &= rst.ok();
+                for (uint32_t R = 1; R <= 8; ++R) {
+                    reset(y_on, hx_on);
+                    reset(y_off, hx_off);
+                    DK().set_opts(on);
+                    const Status s_on = run_frame([&](MetalCommandStream& s) -> Status {
+                        return tgx_gemv(s, d, xt, y_on, part, hx_on, hinj, m, 0, R, sk, kDqGemvP6oAuto);
+                    });
+                    DK().set_opts(off);
+                    const Status s_off = run_frame([&](MetalCommandStream& s) -> Status {
+                        return tgx_gemv(s, d, xt, y_off, part, hx_off, hinj, m, 0, R, sk, kDqGemvP6oAuto);
+                    });
+                    bool same = s_on.ok() && s_off.ok() &&
+                                std::memcmp(y_on.as<void>(), yref.as<void>(), size_t(R * rb)) == 0 &&
+                                std::memcmp(y_on.as<void>(), y_off.as<void>(), size_t(8 * rb)) == 0 &&
+                                std::memcmp(y_on.as<uint8_t>() + R * rb, y0.as<uint8_t>() + R * rb,
+                                            size_t((8 - R) * rb)) == 0;
+                    if (m == TgxMode::HcFuse) {
+                        same = same && std::memcmp(hx_on.as<void>(), hxref.as<void>(), size_t(R * hb)) == 0 &&
+                               std::memcmp(hx_on.as<void>(), hx_off.as<void>(), size_t(8 * hb)) == 0 &&
+                               std::memcmp(hx_on.as<uint8_t>() + R * hb, hx0.as<uint8_t>() + R * hb,
+                                           size_t((8 - R) * hb)) == 0;
+                    }
+                    if (!same && all_ok) {
+                        std::printf("  [FAIL] p6p_gdn_out parity bits=%u [%u,%u] G=%u bf=%d S=%u mode=%s R=%u\n",
+                                    bits, N, K, G, int(bf), S, tgx_mode_name(m), R);
+                    }
+                    all_ok &= same;
+                    ++cmps;
+                }
+                ++cases;
+            }
+        };
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : qshapes) {
+                for (bool bf : {false, true}) check_shape(bits, sh.n, sh.k, 128u, bf, 0u, true);
+            }
+            for (const Shape& sh : eshapes) {
+                for (uint32_t G : {128u, 64u}) {
+                    if (sh.k % G != 0) continue;
+                    const uint32_t cpr = dq_gemv_chunks_per_row(sh.k, bits);
+                    check_shape(bits, sh.n, sh.k, G, (seed % 2) == 0, 0u, true);
+                    for (uint32_t sk : {1u, 2u, 4u}) {
+                        if (cpr % sk == 0) check_shape(bits, sh.n, sh.k, G, (seed % 2) == 0, sk, false);
+                    }
+                }
+            }
+        }
+        report(all_ok, "p6p_gdn_out: %u cases, %u R=1..8 dispatches 0-bit == rollback == 1-row baseline (fp16/bf16)",
+               cases, cmps);
+    }
+
+    // linear() StrictGemv R=1..8 rollback parity (p6p_gdn_out on == off, 0-bit).
+    {
+        bool lin_ok = true;
+        uint64_t seed = 0x771133;
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : {Shape{2048, 4096}, Shape{8192, 2048}}) {
+                HostW w = make_w(sh.n, sh.k, bits, 128, ++seed, bits == 4);
+                DevW d = upload(w);
+                HostSigns hs = make_signs(1, sh.k, ++seed);
+                Buf dbits = upload_vec(hs.bits);
+                Buf x = upload_vec(to_bf(rand_vec(size_t(8) * sh.k, ++seed, 2.0)));
+                Buf y_on = make_buf(uint64_t(8) * sh.n * 2), y_off = make_buf(uint64_t(8) * sh.n * 2);
+                Buf ws = make_buf(DqKernels::workspace_bytes(8, sh.k, sh.n, bits));
+                for (uint32_t R = 1; R <= 8; ++R) {
+                    DqOpts o = saved;
+                    o.p6o_dq_gemv_tgx = true;
+                    o.p6p_gdn_out = true;
+                    DK().set_opts(o);
+                    const Status s1 = run_frame([&](MetalCommandStream& s) -> Status {
+                        DqLinearArgs a;
+                        a.w = d.w; a.x = x.view(); a.signs = dev_signs(hs, &dbits); a.y = y_on.view();
+                        a.workspace = ws.view(); a.rows = R;
+                        return DK().linear(s, a);
+                    });
+                    o.p6p_gdn_out = false;
+                    DK().set_opts(o);
+                    const Status s2 = run_frame([&](MetalCommandStream& s) -> Status {
+                        DqLinearArgs a;
+                        a.w = d.w; a.x = x.view(); a.signs = dev_signs(hs, &dbits); a.y = y_off.view();
+                        a.workspace = ws.view(); a.rows = R;
+                        return DK().linear(s, a);
+                    });
+                    lin_ok &= s1.ok() && s2.ok() && std::memcmp(y_on.as<void>(), y_off.as<void>(), size_t(R) * sh.n * 2) == 0;
+                }
+            }
+        }
+        report(lin_ok, "linear() StrictGemv R=1..8: p6p_gdn_out on == off (0-bit)");
+    }
+
+    DK().set_opts(saved);
+}
+
+// On-demand (`test_kernels_dq bench_p6p_gemv [cycles]`): paired ABBA baseline vs pre-P6P (P6O) vs P6P across the
+// Qwen4 shapes {8192x2048, 2048x4096, 6144x2048, 2048x2048}, i8 & i4, R=1..8, FP16 & BF16 scales.
+void test_bench_p6p_gemv() {
+    std::printf("\n-- bench_p6p_gemv: baseline vs P6O (p6p off) vs P6P (p6p on), Qwen4 shapes, R=1..8, ABBA x%u --\n",
+                g_bench_cycles);
+    bool ok = true;
+    const DqOpts saved = DK().opts();
+    const uint64_t ring_bytes = 1024ull << 20;
+    Buf big = make_buf(ring_bytes);
+    std::memset(big.as<void>(), 0x5A, size_t(ring_bytes));
+    const uint32_t G = 128, kMaxK = 4096, kMaxN = 8192;
+    Buf xt = upload_vec(rand_vec(size_t(8) * kMaxK, 11, 4.0));
+    Buf y = make_buf(uint64_t(8) * kMaxN * 4);
+    Buf part = make_buf(uint64_t(8) * 8 * kMaxN * 4);
+    struct Shape { uint32_t n, k; };
+    const Shape shapes[] = {{8192, 2048}, {2048, 4096}, {6144, 2048}, {2048, 2048}};
+    for (bool bf : {false, true}) {
+        std::printf("\n  === %s scales ===\n", bf ? "BF16" : "FP16");
+        std::printf("  [N, K]       bits | R | base us | P6O us (x/base) | P6P us (x/base, x/P6O) | kernel\n");
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n;
+                const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+                const uint64_t per = align_up(wb, 16384) + align_up(sb, 16384);
+                const uint32_t copies = uint32_t(std::max<uint64_t>(1, ring_bytes / per));
+                const uint32_t iters = std::min<uint32_t>(copies, 64u);
+                auto weight = [&](uint32_t c) {
+                    DqWeight w;
+                    w.q = big.at(uint64_t(c) * per, wb);
+                    w.scales = big.at(uint64_t(c) * per + align_up(wb, 16384), sb);
+                    w.n = N; w.k = K; w.bits = bits; w.group_size = G; w.scale_bf16 = bf;
+                    return w;
+                };
+                for (uint32_t R = 1; R <= 8; ++R) {
+                    auto run = [&](uint32_t vi) -> double {
+                        DqOpts o = saved;
+                        o.p6o_dq_gemv_tgx = vi >= 1;
+                        o.p6p_gdn_out = vi == 2;
+                        DK().set_opts(o);
+                        auto enc = [&](MetalCommandStream& s) -> Status {
+                            for (uint32_t i = 0; i < iters; ++i) {
+                                DqGemvArgs g;
+                                g.w = weight(i % copies);
+                                g.xt = xt.at(0, uint64_t(R) * K * 4);
+                                g.y = y.at(0, uint64_t(R) * N * 2);
+                                g.part = part.view();
+                                g.rows = R;
+                                const Status st = DK().gemv(s, g);
+                                if (!st.ok()) return st;
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            return Status::Ok();
+                        };
+                        return time_frame(enc, iters, &ok);
+                    };
+                    for (uint32_t vi = 0; vi < 3; ++vi) run(vi);
+                    const AbRes r = abba(3, g_bench_cycles, run);
+                    DqOpts o_on = saved;
+                    o_on.p6o_dq_gemv_tgx = true;
+                    o_on.p6p_gdn_out = true;
+                    DK().set_opts(o_on);
+                    const auto rt = DK().gemv_p6p_route(bits, R, N, K);
+                    std::printf("  [%4u,%4u] %s   | %u | %7.2f | %7.2f (%5.3fx) | %7.2f (%5.3fx, %5.3fx) | %s\n",
+                                N, K, bits_name(bits), R, r.med[0], r.med[1], r.med[0] / r.med[1],
+                                r.med[2], r.med[0] / r.med[2], r.med[1] / r.med[2], dq_kernel_name(rt.kernel));
+                }
+            }
+        }
+    }
+    DK().set_opts(saved);
+    report(ok, "bench_p6p_gemv dispatches completed");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4067,7 +4364,8 @@ int main(int argc, char** argv) {
             const size_t n = std::strlen(argv[i]);
             if (n > 9 && std::strcmp(argv[i] + n - 9, ".metallib") == 0) {
                 cfg.metallib_path = argv[i];
-            } else if (only != nullptr && (std::strcmp(only, "bench_tgx") == 0 || std::strcmp(only, "bench_p6p") == 0) &&
+            } else if (only != nullptr && (std::strcmp(only, "bench_tgx") == 0 || std::strcmp(only, "bench_p6p") == 0 ||
+                                           std::strcmp(only, "bench_p6p_gemv") == 0) &&
                        std::atoi(argv[i]) >= 2) {
                 g_bench_cycles = uint32_t(std::atoi(argv[i]));  // `bench_tgx <cycles>` | `bench_p6p <cycles>`
             } else {
@@ -4103,7 +4401,9 @@ int main(int argc, char** argv) {
                            {"p6k_opts", test_p6k_opts},     {"bench_p6k", test_bench_p6k, true},
                            {"tgx", test_tgx},               {"tgx_opts", test_tgx_opts},
                            {"bench_tgx", test_bench_tgx, true},
-                           {"p6p_bm128", test_p6p_bm128},   {"bench_p6p", test_bench_p6p, true}};
+                           {"p6p_bm128", test_p6p_bm128},   {"bench_p6p", test_bench_p6p, true},
+                           {"p6p_gdn_out", test_p6p_gdn_out},
+                           {"bench_p6p_gemv", test_bench_p6p_gemv, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

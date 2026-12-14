@@ -38,12 +38,16 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemv_xrn_r3_i4", "dyn_dq_gemv_xrn_r4_i4", "dyn_dq_gemv_xrn_r5_i4",
     "dyn_dq_gemv_xrn_r6_i4", "dyn_dq_gemv_xrn_r7_i4", "dyn_dq_gemv_xrn_r8_i4",
     "dyn_dq_gemm_nax_bm128_i8", "dyn_dq_gemm_nax_bm128_i4",
+    "dyn_dq_gemv_xr_r1_i8", "dyn_dq_gemv_xr_r2_i8",
+    "dyn_dq_gemv_xrn_r1_i4", "dyn_dq_gemv_xrn_r2_i4",
+    "dyn_dq_gemv_xru2_r1_i8", "dyn_dq_gemv_xru2_r2_i8", "dyn_dq_gemv_xru2_r3_i8",
+    "dyn_dq_gemv_xrnu2_r2_i8",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 static_assert(static_cast<size_t>(DqKernel::GemvTgxR3I8) == 33 && static_cast<size_t>(DqKernel::GemvXrR3I8) == 45 &&
                   static_cast<size_t>(DqKernel::GemvXrnR3I8) == 57 && static_cast<size_t>(DqKernel::NaxBm128I8) == 69 &&
-                  kDqKernelCount == 71,
-              "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair, in kNames order");
+                  static_cast<size_t>(DqKernel::GemvXrR1I8) == 71 && kDqKernelCount == 79,
+              "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair and P6P GEMV winners, in kNames order");
 static_assert(dq_nax_bm128_tg_bytes(16) == 2048 && dq_nax_bm128_tg_bytes(32) == 4096 && dq_nax_bm128_tg_bytes(33) == 16,
               "P6P bm128 threadgroup(0) = the 16-bit KG x 64 scale table (<= 4 KiB)");
 static_assert(dq_gemv_p6o_rows_per_tg(kDqGemvP6oXrn, 2048, 4, 1, 1) == 16 &&
@@ -156,6 +160,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6k_dq_nax_opt = !env_on("DYNAMO_NO_P6K_DQ_NAX");
     o.p6o_dq_gemv_tgx = !env_on("DYNAMO_NO_P6O_DQ_GEMV_TGX");
     o.p6p_dq_nax_bm128 = !env_on("DYNAMO_NO_P6P_DQ_NAX_BM128");
+    o.p6p_gdn_out = !env_on("DYNAMO_NO_P6P_GDN_OUT");
     o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
     if (const char* v = std::getenv("DYNAMO_P6P_DQ_NAX_BM128_MIN_M"); v != nullptr && v[0] != '\0') {
         char* end = nullptr;
@@ -406,7 +411,18 @@ Status DqKernels::gemv(MetalCommandStream& s, const DqGemvArgs& a) {
         return bad("gemv: forced P6O variant needs r16_variant == 0, bits 8 | 4 and rows 3..8");
     }
     const uint32_t v6o = legacy ? gemv_p6o(a.w.bits, a.rows, a.w.n, a.w.k, S, a.p6o) : kDqGemvP6oBase;
-    if (v6o != kDqGemvP6oBase) {
+    if (legacy && a.p6o == kDqGemvP6oAuto && opts_.p6p_gdn_out && (a.w.bits == 8 || a.w.bits == 4)) {
+        const GemvRoute rt = gemv_p6p_route(a.w.bits, a.rows, a.w.n, a.w.k, S);
+        if (rt.exact_r) {
+            const uint32_t rpv = rpt / dq_gemv_rows_per_slot(a.w.bits) * rt.nr;
+            st = dispatch(s, rt.kernel, div_up(a.w.n, rpv), S, kDqGemvThreads, b, 7, &p, sizeof p,
+                          dq_gemv_r16_tg_bytes(rpv, Q, a.rows));
+        } else {
+            st = dispatch(s, rt.kernel, div_up(a.w.n, rpt), S, kDqGemvThreads, b, 7, &p, sizeof p,
+                          dq_gemv_tg_bytes(a.w.k, a.w.bits, S, Q));
+        }
+        if (!st.ok()) return st;
+    } else if (v6o != kDqGemvP6oBase) {
         // P6O exact-R kernel: same S / Q / LG as the baseline (=> 0-bit identical rows), grid from the variant's NR.
         const uint32_t rpv = dq_gemv_p6o_rows_per_tg(v6o, a.w.k, a.w.bits, S, Q);
         const uint32_t tgb = v6o == kDqGemvP6oTgx ? dq_gemv_tgx_tg_bytes(a.w.k, a.w.bits, S, Q, a.rows)
@@ -467,6 +483,54 @@ uint32_t DqKernels::gemv_p6o(uint32_t bits, uint32_t rows, uint32_t n, uint32_t 
     if (!opts_.p6o_dq_gemv_tgx) return kDqGemvP6oBase;
     const uint32_t S = split_k == 0 ? dq_gemv_split_k(n, k, bits) : split_k;
     return dq_gemv_p6o_route(bits, rows, dq_gemv_sg_split(n, k, bits, S));
+}
+
+DqKernels::GemvRoute DqKernels::gemv_p6p_route(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k,
+                                               uint32_t split_k) const {
+    const uint32_t nat_nr = dq_gemv_rows_per_slot(bits);
+    if ((bits != 8 && bits != 4) || rows < 1 || rows > kMaxTokensPerStep) {
+        return {dq_gemv_kernel(bits), nat_nr, false};
+    }
+    const uint32_t S = split_k == 0 ? dq_gemv_split_k(n, k, bits) : split_k;
+    const uint32_t Q = dq_gemv_sg_split(n, k, bits, S);
+    if (opts_.p6p_gdn_out) {
+        if (bits == 4) {
+            if (rows == 1) return {DqKernel::GemvXrnR1I4, 1u, true};
+            if (rows == 2) return {DqKernel::GemvXrnR2I4, 1u, true};
+        } else {
+            if (rows == 1) {
+                if (n >= 4096u || k >= 4096u) return {DqKernel::GemvXru2R1I8, 1u, true};
+                return {DqKernel::GemvXrR1I8, 1u, true};
+            }
+            if (rows == 2) {
+                if ((Q == 1u && n >= 8192u) || (Q >= 2u && k < 4096u) || n < 2048u) {
+                    return {DqKernel::GemvXrR2I8, 1u, true};
+                }
+                if (Q == 1u && n >= 6144u) return {DqKernel::GemvXru2R2I8, 1u, true};
+                return {DqKernel::GemvXrnu2R2I8, 2u, true};
+            }
+            if (opts_.p6o_dq_gemv_tgx) {
+                if (rows == 3) {
+                    if (Q == 1u && n >= 8192u) return {DqKernel::GemvXrnR3I8, 2u, true};
+                    if (Q == 1u && n >= 6144u) return {DqKernel::GemvXru2R3I8, 1u, true};
+                    if (Q >= 2u && k < 4096u) return {DqKernel::GemvXrR3I8, 1u, true};
+                    return {DqKernel::GemvI8, 1u, false};
+                }
+                if (rows == 4) {
+                    const uint32_t rpv2 = dq_gemv_p6o_rows_per_tg(kDqGemvP6oXrn, k, 8u, S, Q);
+                    const uint64_t tgs_xrn = uint64_t(div_up(n, rpv2)) * S;
+                    if (Q == 1u && tgs_xrn >= kDqGemvMinTgs) return {DqKernel::GemvXrnR4I8, 2u, true};
+                    return {DqKernel::GemvXrR4I8, 1u, true};
+                }
+            }
+        }
+    }
+    if (rows < kDqGemvP6oMinRows || !opts_.p6o_dq_gemv_tgx) {
+        return {dq_gemv_kernel(bits), nat_nr, false};
+    }
+    const uint32_t v = dq_gemv_p6o_route(bits, rows, Q);
+    if (v == kDqGemvP6oBase) return {dq_gemv_kernel(bits), nat_nr, false};
+    return {dq_gemv_p6o_kernel(v, bits, rows), dq_gemv_p6o_nr(v, bits), true};
 }
 
 // ---------------------------------------------------------------- STRICT row gather

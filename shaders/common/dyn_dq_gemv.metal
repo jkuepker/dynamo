@@ -45,6 +45,9 @@
 // (6 + (R - 6) | 8 + (R - 8); an int4 / int2 R = 8 wave with split_k == 1 runs the plain R <= 8 kernel); with
 // split_k > 1 the waves share one part buffer (DqGemvParams::pad0, see dq_gemv_run) and one reduce.
 
+// P6P (R = 1..8, i8 / i4): exact-R kernels for R = 1, 2 (`xr_r{1,2}_i8`, `xrn_r{1,2}_i4`), plus 2x-chunk unrolled
+// (`OPT = 1`: `xru2_r{1,2,3}_i8`, `xrnu2_r2_i8`) with dual uint4 prefetch and same-group scale reuse (0-bit identical).
+
 #include "dyn_dq.h"
 
 #define DQ_GEMV_LG_MAX 8u
@@ -175,7 +178,8 @@ static inline void dq_chunk_dot(thread const DqChunk<BITS>* u, XP xp, thread flo
 // RMAX / R / FULL_R / MULTI_WAVE, so any row split is 0-bit rows-exact.
 // NRX (default DqGemvTraits<BITS>::NR): weight rows per lane slot. Grid-only (rows_per_tg = (4 / Q) * (32 / LG) * NRX): every
 // (row, n) runs the identical chunk schedule / fma chain / xor tree for any NRX, so a P6O XR kernel may override it.
-template <uint BITS, uint RMAX, bool FULL_R = (RMAX == 1u), bool MULTI_WAVE = false, uint NRX = DqGemvTraits<BITS>::NR>
+template <uint BITS, uint RMAX, bool FULL_R = (RMAX == 1u), bool MULTI_WAVE = false, uint NRX = DqGemvTraits<BITS>::NR,
+          uint OPT = 0u>
 static inline void dq_gemv_run(device const uchar* w, device const ushort* s, device const float* xt, device void* y,
                                device float* part, device ushort* hc_x, device const ushort* hc_inj,
                                constant DqGemvParams& p, uint2 tg, uint sg, uint lane,
@@ -214,30 +218,123 @@ static inline void dq_gemv_run(device const uchar* w, device const ushort* s, de
         }
     }
 
-    for (uint c = c0 + li; c < c1; c += LG) {
-        const uint k0 = c * EPC;
-        const uint g = k0 / G;
-        DqChunk<BITS> u[NR];
-        float sc[NR];
-        _Pragma("clang loop unroll(full)")
-        for (uint nr = 0u; nr < NR; ++nr) {
-            const uint n = n0 + nr;
-            const bool ok = n < N;
-            const uint4 wv = ok ? *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(RB) + ulong(c) * 16ul)
-                                : uint4(0u);
-            sc[nr] = ok ? dq_scale(s[ulong(n) * ulong(KG) + g], bf) : 0.0f;
-            u[nr] = dq_unpack_chunk<BITS>(wv);
+    if constexpr (OPT == 0u) {
+        for (uint c = c0 + li; c < c1; c += LG) {
+            const uint k0 = c * EPC;
+            const uint g = k0 / G;
+            DqChunk<BITS> u[NR];
+            float sc[NR];
+            _Pragma("clang loop unroll(full)")
+            for (uint nr = 0u; nr < NR; ++nr) {
+                const uint n = n0 + nr;
+                const bool ok = n < N;
+                const uint4 wv = ok ? *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(RB) + ulong(c) * 16ul)
+                                    : uint4(0u);
+                sc[nr] = ok ? dq_scale(s[ulong(n) * ulong(KG) + g], bf) : 0.0f;
+                u[nr] = dq_unpack_chunk<BITS>(wv);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < RMAX; ++r) {
+                if (FULL_R || r < R) {
+                    device const float4* xp =
+                        reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
+                    float d[NR];
+                    dq_chunk_dot<BITS, NR>(u, xp, d);
+                    _Pragma("clang loop unroll(full)")
+                    for (uint nr = 0u; nr < NR; ++nr) {
+                        acc[nr][r] = fma(d[nr], sc[nr], acc[nr][r]);
+                    }
+                }
+            }
         }
-        _Pragma("clang loop unroll(full)")
-        for (uint r = 0u; r < RMAX; ++r) {
-            if (FULL_R || r < R) {
-                device const float4* xp =
-                    reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
-                float d[NR];
-                dq_chunk_dot<BITS, NR>(u, xp, d);
+    } else {
+        // OPT == 1u: 2x-chunk unroll with dual uint4 prefetch and same-group scale reuse (exact ascending chunk order).
+        uint c = c0 + li;
+        for (; c + LG < c1; c += 2u * LG) {
+            const uint c1_i = c + LG;
+            const uint k0_0 = c * EPC;
+            const uint k0_1 = c1_i * EPC;
+            const uint g0 = k0_0 / G;
+            const uint g1 = k0_1 / G;
+            uint4 wv0[NR], wv1[NR];
+            float sc0[NR], sc1[NR];
+            _Pragma("clang loop unroll(full)")
+            for (uint nr = 0u; nr < NR; ++nr) {
+                const uint n = n0 + nr;
+                const bool ok = n < N;
+                const ulong wr = ulong(n) * ulong(RB);
+                const ulong sr = ulong(n) * ulong(KG);
+                wv0[nr] = ok ? *reinterpret_cast<device const uint4*>(w + wr + ulong(c) * 16ul) : uint4(0u);
+                wv1[nr] = ok ? *reinterpret_cast<device const uint4*>(w + wr + ulong(c1_i) * 16ul) : uint4(0u);
+                sc0[nr] = ok ? dq_scale(s[sr + g0], bf) : 0.0f;
+                sc1[nr] = ok ? ((g1 == g0) ? sc0[nr] : dq_scale(s[sr + g1], bf)) : 0.0f;
+            }
+            {
+                DqChunk<BITS> u[NR];
                 _Pragma("clang loop unroll(full)")
                 for (uint nr = 0u; nr < NR; ++nr) {
-                    acc[nr][r] = fma(d[nr], sc[nr], acc[nr][r]);
+                    u[nr] = dq_unpack_chunk<BITS>(wv0[nr]);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0u; r < RMAX; ++r) {
+                    if (FULL_R || r < R) {
+                        device const float4* xp =
+                            reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0_0);
+                        float d[NR];
+                        dq_chunk_dot<BITS, NR>(u, xp, d);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint nr = 0u; nr < NR; ++nr) {
+                            acc[nr][r] = fma(d[nr], sc0[nr], acc[nr][r]);
+                        }
+                    }
+                }
+            }
+            {
+                DqChunk<BITS> u[NR];
+                _Pragma("clang loop unroll(full)")
+                for (uint nr = 0u; nr < NR; ++nr) {
+                    u[nr] = dq_unpack_chunk<BITS>(wv1[nr]);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint r = 0u; r < RMAX; ++r) {
+                    if (FULL_R || r < R) {
+                        device const float4* xp =
+                            reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0_1);
+                        float d[NR];
+                        dq_chunk_dot<BITS, NR>(u, xp, d);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint nr = 0u; nr < NR; ++nr) {
+                            acc[nr][r] = fma(d[nr], sc1[nr], acc[nr][r]);
+                        }
+                    }
+                }
+            }
+        }
+        if (c < c1) {
+            const uint k0 = c * EPC;
+            const uint g = k0 / G;
+            DqChunk<BITS> u[NR];
+            float sc[NR];
+            _Pragma("clang loop unroll(full)")
+            for (uint nr = 0u; nr < NR; ++nr) {
+                const uint n = n0 + nr;
+                const bool ok = n < N;
+                const uint4 wv = ok ? *reinterpret_cast<device const uint4*>(w + ulong(n) * ulong(RB) + ulong(c) * 16ul)
+                                    : uint4(0u);
+                sc[nr] = ok ? dq_scale(s[ulong(n) * ulong(KG) + g], bf) : 0.0f;
+                u[nr] = dq_unpack_chunk<BITS>(wv);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < RMAX; ++r) {
+                if (FULL_R || r < R) {
+                    device const float4* xp =
+                        reinterpret_cast<device const float4*>(xt + ulong(r) * ulong(p.x_stride) + k0);
+                    float d[NR];
+                    dq_chunk_dot<BITS, NR>(u, xp, d);
+                    _Pragma("clang loop unroll(full)")
+                    for (uint nr = 0u; nr < NR; ++nr) {
+                        acc[nr][r] = fma(d[nr], sc[nr], acc[nr][r]);
+                    }
                 }
             }
         }
@@ -649,6 +746,30 @@ DQ_GEMV_XR_KERNEL(xrn_r5_i4, 4u, 5u, 1u)
 DQ_GEMV_XR_KERNEL(xrn_r6_i4, 4u, 6u, 1u)
 DQ_GEMV_XR_KERNEL(xrn_r7_i4, 4u, 7u, 1u)
 DQ_GEMV_XR_KERNEL(xrn_r8_i4, 4u, 8u, 1u)
+
+// P6P verified winners: exact-R R = 1, 2 (`xr_r{1,2}_i8`, `xrn_r{1,2}_i4`) and 2x-chunk unrolled
+// (`xru2_r{1,2,3}_i8`, `xrnu2_r2_i8`). All 0-bit identical to baseline R = 1.
+#define DQ_GEMV_XRO_KERNEL(SUF, BITS, RR, NRK, OPTK)                                                                  \
+    kernel void dyn_dq_gemv_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],        \
+                                  device const float* xt [[buffer(2)]], device void* y [[buffer(3)]],               \
+                                  device float* part [[buffer(4)]], device ushort* hc_x [[buffer(5)]],              \
+                                  device const ushort* hc_inj [[buffer(6)]],                                        \
+                                  constant DqGemvParams& p [[buffer(7)]],                                           \
+                                  threadgroup float* red [[threadgroup(0)]],                                        \
+                                  uint2 tg [[threadgroup_position_in_grid]],                                        \
+                                  uint sg [[simdgroup_index_in_threadgroup]],                                       \
+                                  uint lane [[thread_index_in_simdgroup]]) {                                        \
+        dq_gemv_run<BITS, RR, true, false, NRK, OPTK>(w, s, xt, y, part, hc_x, hc_inj, p, tg, sg, lane, red);       \
+    }
+
+DQ_GEMV_XR_KERNEL(xr_r1_i8, 8u, 1u, 1u)
+DQ_GEMV_XR_KERNEL(xr_r2_i8, 8u, 2u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r1_i4, 4u, 1u, 1u)
+DQ_GEMV_XR_KERNEL(xrn_r2_i4, 4u, 2u, 1u)
+DQ_GEMV_XRO_KERNEL(xru2_r1_i8, 8u, 1u, 1u, 1u)
+DQ_GEMV_XRO_KERNEL(xru2_r2_i8, 8u, 2u, 1u, 1u)
+DQ_GEMV_XRO_KERNEL(xru2_r3_i8, 8u, 3u, 1u, 1u)
+DQ_GEMV_XRO_KERNEL(xrnu2_r2_i8, 8u, 2u, 2u, 1u)
 
 // Split-K combine: v = part[0] + part[1] + ... (s ascending), then the GEMV epilogue.
 // Grid (ceil(N / 256), R) x 256 threads. Buffers: 0 part | 1 y | 2 hc_x | 3 hc_inj | 4 DqGemvParams.

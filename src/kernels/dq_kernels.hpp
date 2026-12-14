@@ -36,6 +36,7 @@
 //                                   256-thread dyn_dq_gemm_nax_bm128_{i8,i4} for rows >= DYNAMO_P6P_DQ_NAX_BM128_MIN_M).
 //                                   The BM = 128 tile also requires P6H + P6K on (their rollbacks win).
 //   DYNAMO_P6P_DQ_NAX_BM128_MIN_M=<m> : opt in to bm128 for rows >= m (default: never — measured 0.985x-0.994x, #18402).
+//   DYNAMO_NO_P6P_GDN_OUT=1       : disable P6P dyn_dq_gemv optimizations (R=1..2 exact-R kernels, routing/unroll/split).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): WHT-128 -> int8 + s_x, `int8 x int{8,4,2} ->
 //                                   int32` for M >= 64 rows (salt "P6A8"). Lossy; FAST benchmark option.
 
@@ -85,6 +86,8 @@ struct DqOpts {
     // a measured loser; 0 / unparsable -> default), so the tile is opt-in, e.g. DYNAMO_P6P_DQ_NAX_BM128_MIN_M=128.
     bool     p6p_dq_nax_bm128 = true;
     uint32_t p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
+    // !DYNAMO_NO_P6P_GDN_OUT: P6P dyn_dq_gemv optimizations (exact-R R=1..2, routing/unroll/split refinements).
+    bool     p6p_gdn_out = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -133,6 +136,10 @@ enum class DqKernel : uint32_t {
     GemvXrnR3I4, GemvXrnR4I4, GemvXrnR5I4,
     GemvXrnR6I4, GemvXrnR7I4, GemvXrnR8I4,
     NaxBm128I8, NaxBm128I4,                 // dyn_dq_gemm_nax.metal: P6P BM=128 x BN=64, 256 threads, Bf16 A (FAST)
+    GemvXrR1I8, GemvXrR2I8,                 // dyn_dq_gemv.metal: P6P exact R = 1..2 (FULL_R), native NR = 1
+    GemvXrnR1I4, GemvXrnR2I4,               //                    ... i4 NR = 1
+    GemvXru2R1I8, GemvXru2R2I8, GemvXru2R3I8,  //                 ... 2x-chunk unroll, i8 NR = 1
+    GemvXrnu2R2I8,                             //                 ... 2x-chunk unroll, i8 NR = 2
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -531,6 +538,14 @@ public:
     // DYNAMO_NO_P6O_DQ_GEMV_TGX (p6o_dq_gemv_tgx = false) always yields kDqGemvP6oBase.
     uint32_t gemv_p6o(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k, uint32_t split_k = 0,
                       uint32_t p6o = kDqGemvP6oAuto) const;
+    // P6P GEMV selection for `rows` <= 8 (r16_variant == 0, p6o == kDqGemvP6oAuto): returns the routed exact-R kernel
+    // and NR (or {GemvI{8,4,2}, native NR} when baseline). Honors both opts_.p6p_gdn_out and opts_.p6o_dq_gemv_tgx.
+    struct GemvRoute {
+        DqKernel kernel = DqKernel::GemvI8;
+        uint32_t nr = 1;
+        bool     exact_r = false;
+    };
+    GemvRoute gemv_p6p_route(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k, uint32_t split_k = 0) const;
     Status row_i4_gather(MetalCommandStream& s, const DqRowGatherArgs& a);
 
     // ---------------- FAST ----------------
