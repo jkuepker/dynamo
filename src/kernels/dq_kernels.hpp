@@ -32,6 +32,10 @@
 //                                   also automatic when dyn_dq_gemm_nax_i2 is absent from the metallib) ("P6QN").
 //   DYNAMO_NO_P6O_DQ_GEMV_TGX=1   : gemv() rows 3..8 always run the baseline dyn_dq_gemv_{i8,i4} (no P6O exact-R TGX / XR
 //                                   kernels; all are 0-bit identical, so this is a pure speed rollback).
+//   DYNAMO_NO_P6P_DQ_NAX_BM128=1  : gemm_nax() with DqAMode::Bf16 always uses the 64 x 64 tile (no P6P BM = 128 x BN = 64,
+//                                   256-thread dyn_dq_gemm_nax_bm128_{i8,i4} for rows >= DYNAMO_P6P_DQ_NAX_BM128_MIN_M).
+//                                   The BM = 128 tile also requires P6H + P6K on (their rollbacks win).
+//   DYNAMO_P6P_DQ_NAX_BM128_MIN_M=<m> : opt in to bm128 for rows >= m (default: never — measured 0.985x-0.994x, #18402).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): WHT-128 -> int8 + s_x, `int8 x int{8,4,2} ->
 //                                   int32` for M >= 64 rows (salt "P6A8"). Lossy; FAST benchmark option.
 
@@ -48,6 +52,11 @@ namespace dynamo {
 // =====================================================================================================================
 // Options / rollback flags
 // =====================================================================================================================
+// Default DqOpts::p6p_dq_nax_bm128_min_m = never: bm128 measured 0.985x-0.994x geomean vs 64x64 (fleetq #18402,
+// hot + cold, fp16 + bf16 scales, i8 + i4, M = 128..2048), so it is opt-in (DYNAMO_P6P_DQ_NAX_BM128_MIN_M=128).
+inline constexpr uint32_t kDqNaxBm128MinM   = 0xFFFFFFFFu;
+inline constexpr uint32_t kDqNaxBm128OptInM = 128;  // the spec'd threshold when opted in (tests / benchmarks)
+
 struct DqOpts {
     bool nax        = true;   // !DYNAMO_NO_P6C_DQ_NAX
     bool fused_wht  = true;   // !DYNAMO_NO_P6C_DQ_FUSED_WHT
@@ -71,6 +80,11 @@ struct DqOpts {
     // !DYNAMO_NO_P6O_DQ_GEMV_TGX: gemv() routes the measured-winner (bits, R = 3..8, sg_split) cells of
     // dq_gemv_p6o_route() to the P6O exact-R kernels (TG-staged TGX | direct XR / XRN; all 0-bit identical to the baseline).
     bool p6o_dq_gemv_tgx = true;
+    // !DYNAMO_NO_P6P_DQ_NAX_BM128: gemm_nax() DqAMode::Bf16, bits 8 | 4, K / G <= 32, rows >= p6p_dq_nax_bm128_min_m
+    // => BM = 128 x BN = 64, 8-simdgroup tile. min_m = DYNAMO_P6P_DQ_NAX_BM128_MIN_M (default kDqNaxBm128MinM = never,
+    // a measured loser; 0 / unparsable -> default), so the tile is opt-in, e.g. DYNAMO_P6P_DQ_NAX_BM128_MIN_M=128.
+    bool     p6p_dq_nax_bm128 = true;
+    uint32_t p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -118,6 +132,7 @@ enum class DqKernel : uint32_t {
     GemvXrnR6I8, GemvXrnR7I8, GemvXrnR8I8,
     GemvXrnR3I4, GemvXrnR4I4, GemvXrnR5I4,
     GemvXrnR6I4, GemvXrnR7I4, GemvXrnR8I4,
+    NaxBm128I8, NaxBm128I4,                 // dyn_dq_gemm_nax.metal: P6P BM=128 x BN=64, 256 threads, Bf16 A (FAST)
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -128,6 +143,7 @@ DqKernel    dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept;  // mono
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
+DqKernel    dq_nax_bm128_kernel(uint32_t bits) noexcept;  // 8 | 4 (no 2-bit variant => NaxI2)
 // P6O exact-R kernels (bits 8 | 4, rows 3..8); variant kDqGemvP6oTgx | kDqGemvP6oXr | kDqGemvP6oXrn.
 DqKernel    dq_gemv_p6o_kernel(uint32_t variant, uint32_t bits, uint32_t rows) noexcept;
 
@@ -184,9 +200,13 @@ inline constexpr uint32_t kDqNaxBM           = 64;   // DQ_NAX_BM
 inline constexpr uint32_t kDqNaxBN           = 64;   // DQ_NAX_BN
 inline constexpr uint32_t kDqNaxBm16         = 16;   // small-M tile rows (dyn_dq_gemm_nax_bm16_*)
 inline constexpr uint32_t kDqNaxThreads      = 128;  // 4 simdgroups
+inline constexpr uint32_t kDqNaxBm128        = 128;  // P6P tile rows (dyn_dq_gemm_nax_bm128_*, DQ_NAX_BM128)
+inline constexpr uint32_t kDqNaxBm128Threads = 256;  // 8 simdgroups (DQ_NAX_BM128_THREADS)
 inline constexpr uint32_t kDqNaxStageBytes   = kDqNaxBM * 128 * 2;  // 64 x 128 bfloat A staging tile
 inline constexpr uint32_t kDqModeNoP6hOpt    = 16u;       // DQ_MODE_NO_P6H_OPT
 inline constexpr uint32_t kDqModeNoP6kOpt    = 1u << 8;   // DQ_MODE_NO_P6K_OPT
+inline constexpr uint32_t kDqModeP6pBm128NoSwz = 1u << 9;  // DQ_MODE_P6P_BM128_NO_SWZ (benchmarks only; never routed)
+inline constexpr uint32_t kDqModeP6pNoBf16Fast = 1u << 10; // DQ_MODE_P6P_NO_BF16_FAST (benchmarks only; never routed)
 // Bf16 A scale-preload capacity (mirrors DQ_NAX_PRELOAD_KG in dyn_dq.h).
 inline constexpr uint32_t kDqNaxPreloadKg = 32;
 // gemm_nax threadgroup(0) bytes (single source for host + tests); the kernels declare no static threadgroup memory.
@@ -196,6 +216,12 @@ constexpr uint32_t dq_nax_tg_bytes(bool staged, uint32_t bm, uint32_t kg, bool p
     if (staged) return bm * 128u * 2u + 512u;
     if (!p6h) return 8192u;
     return kg <= kDqNaxPreloadKg ? (kg * 256u > 512u ? kg * 256u : 512u) : 512u;
+}
+
+// P6P bm128 threadgroup(0): the 16-bit scale table KG x 64 x 2 B (KG <= 32 => <= 4 KiB). KG > 32 is never routed to
+// bm128 (the kernel would read device-direct scales) and binds the 16-B floor.
+constexpr uint32_t dq_nax_bm128_tg_bytes(uint32_t kg) noexcept {
+    return (kg <= kDqNaxPreloadKg && kg * kDqNaxBN * 2u > 16u) ? kg * kDqNaxBN * 2u : 16u;
 }
 
 // Scratch of DqKernels::gemm_nax_bm16_argmax: FP32 vals [rows, T] + u32 ids [rows, T], T = ceil(n / kDqNaxBN) (256-B aligned).
@@ -508,10 +534,14 @@ public:
     Status row_i4_gather(MetalCommandStream& s, const DqRowGatherArgs& a);
 
     // ---------------- FAST ----------------
-    // gemm_nax picks the tile from `rows`: BM=16 for rows <= 16 (bits 8 | 4, p6f_dq_nax_bm16), else 64 x 64.
-    // `nax_tile` reports the choice (tests / benchmarks).
-    enum class NaxTile : uint32_t { T64x64 = 0, Bm16 = 1 };
+    // gemm_nax picks the tile from `rows`: BM=16 for rows <= 16 (bits 8 | 4, p6f_dq_nax_bm16), else 64 x 64, except
+    // the P6P BM=128 x BN=64 tile for DqAMode::Bf16 (nax_tile(rows, bits, amode, kg)).
+    // `nax_tile(rows, bits)` reports the small-M choice only (Bm16 | T64x64, unchanged since P6F).
+    enum class NaxTile : uint32_t { T64x64 = 0, Bm16 = 1, Bm128 = 2 };
     NaxTile nax_tile(uint32_t rows, uint32_t bits);
+    // The tile gemm_nax() dispatches: Bm16 (as above) | Bm128 (p6p_dq_nax_bm128 && p6h_dq_nax_opt && p6k_dq_nax_opt &&
+    // amode == Bf16 && bits 8 | 4 && kg = K / G <= 32 && rows >= p6p_dq_nax_bm128_min_m && kernel present) | T64x64.
+    NaxTile nax_tile(uint32_t rows, uint32_t bits, DqAMode amode, uint32_t kg);
     Status gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a);
     // Fused BM=16 INT8 LM-head argmax (rows <= 16): stage 1 (dyn_dq_gemm_nax_bm16_argmax_i8) + its own stage_barrier +
     // stage 2 (dyn_dq_argmax_blocks). Ties resolve to the lowest id. Unavailable (Unsupported) when absent from the metallib.

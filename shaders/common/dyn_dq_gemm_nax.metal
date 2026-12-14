@@ -3,7 +3,8 @@
 //
 //   y[m, n] = Σ_{g ascending} s[n, g] · Σ_{k∈g} rA(x~[m, k]) · q[n, k]      (bfloat x {int8_t, int4b_format} -> float)
 //
-// Kernels: dyn_dq_gemm_nax_i8, dyn_dq_gemm_nax_i4 (int2b lives in dyn_dq_gemm_nax_i2.metal, metal4.1).
+// Kernels: dyn_dq_gemm_nax_i8, dyn_dq_gemm_nax_i4 (int2b lives in dyn_dq_gemm_nax_i2.metal, metal4.1);
+// P6P dyn_dq_gemm_nax_bm128_{i8,i4} (BM = 128 x BN = 64, 256 threads, DQ_A_BF16 only).
 // B = the DynamoQ weight [N, K] consumed IN PLACE from device memory (kLayoutNaxNativePacked, NT, tilek = G) — zero
 // weight threadgroup staging, zero dequant. Every bfloat x int product is exact in FP32; only the per-chunk
 // K-reduction order is implementation-defined => FAST tier (prefill / batched M > 8 only, never rows-exact).
@@ -54,6 +55,50 @@ DQ_NAX_BF_KERNEL(i4, int4b_format)
 
 DQ_NAX_BM16_KERNEL(i8, int8_t)
 DQ_NAX_BM16_KERNEL(i4, int4b_format)
+
+// P6P BM = 128 x BN = 64 tile, 8 simdgroups (256 threads), DQ_A_BF16 only (DYNAMO_NO_P6P_DQ_NAX_BM128=1 rolls back to
+// the 64 x 64 tile). Same buffers / epilogues as dyn_dq_gemm_nax_{i8,i4}; p.amode is ignored (always device-direct
+// BF16 x~). Grid (ceil(N/64), ceil(M/128)) x 256 threads; threadgroup(0) >= KG * 128 B (16-bit scale table, KG <= 32).
+#define DQ_NAX_BM128_KERNEL(SUF, TB)                                                                                \
+    [[max_total_threads_per_threadgroup(256)]]                                                                      \
+    kernel void dyn_dq_gemm_nax_bm128_##SUF(                                                                        \
+        device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],                                  \
+        device const void* x [[buffer(2)]], device const uint* sign_bits [[buffer(3)]],                             \
+        device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]], device const ushort* hc_inj [[buffer(6)]], \
+        constant DqNaxParams& p [[buffer(7)]], threadgroup bfloat* stage [[threadgroup(0)]],                        \
+        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {                      \
+        (void)sign_bits;                                                                                            \
+        dq_nax_gemm_bm128_dispatch<TB>(w, s, x, y, hc_x, hc_inj, p, tg, tid, stage);                                \
+    }
+
+DQ_NAX_BM128_KERNEL(i8, int8_t)
+DQ_NAX_BM128_KERNEL(i4, int4b_format)
+
+// P6P test probe: the 128 x 64 / NSG = 8 destination cooperative-tensor layout per thread (256 threads, one threadgroup):
+// out[4 * tid + {0, 1, 2, 3}] = {dq_nax_check_hoist4 (0 | 1), col_lo, col_hi, capacity}. Verifies that the hoist4
+// register path is the one dyn_dq_gemm_nax_bm128_* actually takes (G = 128; the layout depends only on the tile/NSG).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void dyn_dq_nax_bm128_layout_probe(device const uchar* w [[buffer(0)]], device const void* x [[buffer(1)]],
+                                          device uint* out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    using TAT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TBT = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    TAT tA(reinterpret_cast<device bfloat*>(const_cast<device void*>(x)), dextents<int, 2>(128, 128),
+           array<int, 2>{1, 128});
+    TBT tB(reinterpret_cast<device int8_t*>(const_cast<device uchar*>(w)), dextents<int, 2>(128, 64),
+           array<int, 2>{1, 128});
+    constexpr auto desc = matmul2d_descriptor(128, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto sA0 = tA.template slice<128, 128>(0, 0);
+    auto sB0 = tB.template slice<128, 64>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    uint col_lo = 0u, col_hi = 0u;
+    const bool hoist4 = dq_nax_check_hoist4(acc, col_lo, col_hi);
+    out[4u * tid + 0u] = hoist4 ? 1u : 0u;
+    out[4u * tid + 1u] = col_lo;
+    out[4u * tid + 2u] = col_hi;
+    out[4u * tid + 3u] = uint(acc.get_capacity());
+}
 
 // P6J fused BM=16 INT8 LM-head argmax, stage 1: the dyn_dq_gemm_nax_bm16_i8 tile, but the epilogue reduces every row of the
 // 16 x 64 FP32 tile to (max, lowest id of max) and writes ONE partial per (row, N tile) instead of the [R, N] logits:

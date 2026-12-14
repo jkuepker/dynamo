@@ -37,6 +37,11 @@
 //   tgx_opts   : DYNAMO_NO_P6O_DQ_GEMV_TGX env + programmatic rollback, gemv_p6o() == route table, forced-variant bounds,
 //                auto == rollback == forced variants (0-bit).
 //   bench_tgx  : on demand (`bench_tgx [cycles]`): paired ABBA baseline vs TGX / XR / XRN vs routed, Qwen4 shapes, R = 1..8.
+//   p6p_bm128  : P6P dyn_dq_gemm_nax_bm128_{i8,i4} (BM = 128 x BN = 64, 256 threads, Bf16 A): pipelines (>= 256 threads),
+//                128 x 64 / NSG = 8 cooperative-tensor layout probe (hoist4), FP64 oracle + 0-bit == 64x64 over ragged M / N,
+//                fp16 (+ subnormal) / bf16 scales, KG 5..64, 6 epilogues, untouched bounds; 64-row offset invariance;
+//                nax_tile() routing; gemm_nax() on / off == direct dispatches; DYNAMO_NO_P6P_DQ_NAX_BM128 / _MIN_M env.
+//   bench_p6p  : on demand (`bench_p6p [cycles]`): paired ABBA 64x64 vs bm128, M = 128..2048, Qwen4 dense shapes, i8 / i4.
 //
 // Usage: test_kernels_dq [path/x.metallib] [test-name [cycles]]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX device.
 
@@ -3562,6 +3567,485 @@ void test_bench_tgx() {
     report(ok, "bench_tgx dispatches completed (timings are informational)");
 }
 
+// =====================================================================================================================
+// P6P: dyn_dq_gemm_nax_bm128_{i8,i4} — BM = 128 x BN = 64, 8 simdgroups (256 threads), DQ_A_BF16 only.
+// =====================================================================================================================
+// Direct dispatch of the bm128 tile or the production 64 x 64 tile (P6H + P6K on) with the host's threadgroup sizing.
+void p6p_dispatch(MetalCommandStream& s, const MetalPipeline& mp, bool bm128, const DqNaxParams& p,
+                  const BufferView* bufs) {
+    const uint32_t kg = p.K / p.G;
+    if (bm128) {
+        s.dispatch_threadgroups(mp, (p.N + kDqNaxBN - 1) / kDqNaxBN, (p.M + kDqNaxBm128 - 1) / kDqNaxBm128, 1u,
+                                kDqNaxBm128Threads, 1u, 1u, bufs, 7u, &p, sizeof(p), dq_nax_bm128_tg_bytes(kg));
+    } else {
+        s.dispatch_threadgroups(mp, (p.N + kDqNaxBN - 1) / kDqNaxBN, (p.M + kDqNaxBM - 1) / kDqNaxBM, 1u, kDqNaxThreads,
+                                1u, 1u, bufs, 7u, &p, sizeof(p), dq_nax_tg_bytes(false, kDqNaxBM, kg, true));
+    }
+}
+
+size_t count_diff_u16(const uint16_t* a, const uint16_t* b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) d += a[i] != b[i];
+    return d;
+}
+
+void test_p6p_bm128() {
+    std::printf("\n-- p6p_bm128: dyn_dq_gemm_nax_bm128_{i8,i4} (BM=128 x BN=64, 256 threads, Bf16 A) vs FP64 oracle, == 64x64 "
+                "(0-bit), 64-row offset invariance, layout probe, routing, DYNAMO_NO_P6P_DQ_NAX_BM128 / _MIN_M --\n");
+    MetalPipeline pb[2], p64[2];
+    bool have = true;
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t bits = i == 0 ? 8u : 4u;
+        have &= DK().pipeline(dq_nax_bm128_kernel(bits), &pb[i]).ok() && DK().pipeline(dq_nax_kernel(bits), &p64[i]).ok();
+    }
+    report(have && pb[0].max_threads_per_threadgroup >= kDqNaxBm128Threads &&
+               pb[1].max_threads_per_threadgroup >= kDqNaxBm128Threads,
+           "bm128 pipelines present; maxTotalThreadsPerThreadgroup i8 %u i4 %u (>= 256)",
+           have ? pb[0].max_threads_per_threadgroup : 0u, have ? pb[1].max_threads_per_threadgroup : 0u);
+    if (!have) return;
+
+    // (1) 128 x 64 / NSG = 8 destination layout: 32 elements per thread; does dq_nax_check_hoist4 accept it?
+    {
+        MetalPipeline pr;
+        if (!g_gpu->dev->get_pipeline("dyn_dq_nax_bm128_layout_probe", &pr).ok()) {
+            report(false, "missing dyn_dq_nax_bm128_layout_probe");
+        } else {
+            Buf wq = make_buf(128 * 64), xa = make_buf(128 * 128 * 2), out = make_buf(256 * 4 * 4);
+            const uint32_t dummy = 0;
+            const BufferView b[3] = {wq.view(), xa.view(), out.view()};
+            const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                s.dispatch_threadgroups(pr, 1u, 1u, 1u, 256u, 1u, 1u, b, 3u, &dummy, sizeof(dummy), 0u);
+                return Status::Ok();
+            });
+            uint32_t n_hoist = 0, n_cap32 = 0;
+            const uint32_t* o = out.as<uint32_t>();
+            for (uint32_t t = 0; t < 256; ++t) {
+                n_hoist += o[4 * t] == 1u;
+                n_cap32 += o[4 * t + 3] == 32u;
+            }
+            report(st.ok() && n_cap32 == 256u,
+                   "bm128 layout probe: capacity 32 on %u/256 threads (64x64/NSG=4 VGPR budget); dq_nax_check_hoist4 "
+                   "accepts %u/256 (t0 cols %u/%u, t31 %u/%u, t32 %u/%u, t255 %u/%u)",
+                   n_cap32, n_hoist, o[1], o[2], o[4 * 31 + 1], o[4 * 31 + 2], o[4 * 32 + 1], o[4 * 32 + 2],
+                   o[4 * 255 + 1], o[4 * 255 + 2]);
+            if (n_hoist != 256u) note("bm128: hoist4 rejected on some threads => scalar TG-table scale loop (correct, slower)");
+        }
+    }
+
+    // (2) FP64 oracle + bitwise parity with the 64 x 64 tile + 64-row offset invariance (prefix resume on the 64 grid).
+    struct Shape {
+        uint32_t k, n, G;
+    };
+    // KG 16 / 32 / 5 / 32 (G = 64), ragged N; KG 35 / 64 exercise the in-kernel device-direct fallback (never routed).
+    const Shape shapes[] = {{2048, 200, 128}, {4096, 520, 128}, {640, 136, 128},
+                            {2048, 136, 64},  {4480, 72, 128},  {4096, 136, 64}};
+    const uint32_t Ms[] = {1u, 127u, 128u, 129u, 255u, 300u};
+    constexpr uint32_t Mmax = 300, HC = 2;
+    uint64_t seed = 0x6F00;
+    for (int bi = 0; bi < 2; ++bi) {
+        const uint32_t bits = bi == 0 ? 8u : 4u;
+        for (const Shape& sh : shapes) {
+            for (bool bf : {false, true}) {
+                const uint32_t K = sh.k, N = sh.n, G = sh.G, KG = K / G;
+                HostW w = make_w(N, K, bits, G, ++seed, bf);
+                if (!w.bf) {  // fp16 subnormal scales (exact hardware fp16 -> fp32 decode)
+                    const uint16_t sub[3] = {0x0001, 0x03FF, 0x0155};
+                    for (size_t i = 0; i < w.s.size(); i += 7) w.s[i] = sub[(i / 7) % 3];
+                }
+                DevW d = upload(w);
+                const std::vector<float> xf = rand_vec(size_t(Mmax) * K, ++seed, 2.0);
+                const std::vector<uint16_t> xb = to_bf(xf);
+                const std::vector<float> xr = from_bf(xb);
+                const std::vector<uint32_t> ns = all_rows(N);
+                const std::vector<double> ref = oracle(w, xr, Mmax, K, ns);
+                std::vector<uint16_t> xbp(size_t(Mmax) * (K + 16), 0);
+                for (uint32_t m = 0; m < Mmax; ++m)
+                    for (uint32_t k = 0; k < K; ++k) xbp[size_t(m) * (K + 16) + k] = xb[size_t(m) * K + k];
+                Buf dx = upload_vec(xb), dxp = upload_vec(xbp);
+                double rel_f32 = 0.0, rel_bf = 0.0, ratio_bf = 0.0;
+                size_t diff = 0;
+                bool ran = true, bounds_ok = true;
+                for (uint32_t M : Ms) {
+                    // 0: BF16 y | 1: FP32 y | 2: residual | 3: strided y | 4: hc_fuse | 5: strided x
+                    for (int epi = 0; epi < 6; ++epi) {
+                        const uint64_t ybytes = uint64_t(Mmax) * (N + 16) * 4;
+                        Buf y[2] = {make_buf(ybytes), make_buf(ybytes)};
+                        Buf hc[2] = {make_buf(uint64_t(Mmax) * HC * N * 2), make_buf(uint64_t(Mmax) * HC * N * 2)};
+                        Buf inj = make_buf(uint64_t(Mmax) * HC * 2);
+                        Rng rr(seed + uint64_t(M) * 8 + uint64_t(epi));
+                        for (size_t i = 0; i < ybytes / 2; ++i) {
+                            const uint16_t v = epi == 2 ? f2bf(float(rr.sym())) : uint16_t(0x3F80);
+                            y[0].as<uint16_t>()[i] = v;
+                            y[1].as<uint16_t>()[i] = v;
+                        }
+                        for (size_t i = 0; i < size_t(Mmax) * HC * N; ++i) {
+                            const uint16_t v = f2bf(float(rr.sym()));
+                            hc[0].as<uint16_t>()[i] = v;
+                            hc[1].as<uint16_t>()[i] = v;
+                        }
+                        for (size_t i = 0; i < size_t(Mmax) * HC; ++i) inj.as<uint16_t>()[i] = f2bf(float(rr.uni() * 2.0));
+                        DqNaxParams p{};
+                        p.M = M; p.N = N; p.K = K; p.G = G;
+                        p.x_stride = (epi == 5) ? (K + 16) : K;
+                        p.y_stride = (epi == 3) ? (N + 16) : N;
+                        p.amode = 0u;
+                        p.mode = w.bf ? kDqScaleBf16 : 0u;
+                        if (epi == 1) p.mode |= kDqModeOutF32;
+                        if (epi == 2) p.mode |= kDqModeResidual;
+                        if (epi == 4) {
+                            p.mode |= kDqModeHcFuse;
+                            p.hc_count = HC;
+                            p.hc_row_stride = HC * N;
+                            p.inj_stride = HC;
+                        }
+                        const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                            for (int v = 0; v < 2; ++v) {  // 0: bm128 | 1: 64 x 64
+                                const BufferView bufs[7] = {d.w.q, d.w.scales, (epi == 5 ? dxp : dx).view(), dx.view(),
+                                                            y[v].view(), hc[v].view(), inj.view()};
+                                p6p_dispatch(s, v == 0 ? pb[bi] : p64[bi], v == 0, p, bufs);
+                            }
+                            return Status::Ok();
+                        });
+                        if (!st.ok()) {
+                            ran = false;
+                            report(false, "p6p_bm128: %s", st.message.c_str());
+                            continue;
+                        }
+                        const std::vector<double> refM(ref.begin(), ref.begin() + size_t(M) * N);
+                        if (epi == 1) {
+                            rel_f32 = std::max(rel_f32, compare(refM, gather_rows(y[0].as<float>(), M, N, ns)).rel_l2);
+                            for (size_t i = 0; i < size_t(M) * N; ++i) diff += y[0].as<uint32_t>()[i] != y[1].as<uint32_t>()[i];
+                        } else {
+                            const uint32_t ys = p.y_stride;
+                            if (epi == 0) {
+                                const Err eb = compare(refM, gather_rows_bf(y[0].as<uint16_t>(), M, N, ns));
+                                rel_bf = std::max(rel_bf, eb.rel_l2);
+                                ratio_bf = std::max(ratio_bf, eb.worst_ratio);
+                                for (size_t i = size_t(M) * N; i < size_t(Mmax) * N; ++i)
+                                    bounds_ok &= y[0].as<uint16_t>()[i] == 0x3F80;
+                            }
+                            // Every y element incl. the strided padding / rows >= M (must stay identical: untouched).
+                            diff += count_diff_u16(y[0].as<uint16_t>(), y[1].as<uint16_t>(), size_t(Mmax) * ys);
+                            if (epi == 3) {
+                                for (uint32_t m = 0; m < M; ++m)
+                                    for (uint32_t n = N; n < N + 16; ++n)
+                                        bounds_ok &= y[0].as<uint16_t>()[size_t(m) * ys + n] == 0x3F80;
+                            }
+                            if (epi == 4) diff += count_diff_u16(hc[0].as<uint16_t>(), hc[1].as<uint16_t>(), size_t(Mmax) * HC * N);
+                        }
+                    }
+                }
+                // 64-row offset invariance: rows [64, 300) of an M = 300 pass == an M = 236 pass on x + 64 rows (FP32).
+                size_t off_diff = 0;
+                {
+                    Buf ya = make_buf(uint64_t(Mmax) * N * 4), yb = make_buf(uint64_t(Mmax) * N * 4);
+                    DqNaxParams pa{};
+                    pa.M = Mmax; pa.N = N; pa.K = K; pa.G = G; pa.x_stride = K; pa.y_stride = N;
+                    pa.mode = kDqModeOutF32 | (w.bf ? kDqScaleBf16 : 0u);
+                    DqNaxParams pbp = pa;
+                    pbp.M = Mmax - 64;
+                    const BufferView xo = dx.at(uint64_t(64) * K * 2, uint64_t(Mmax - 64) * K * 2);
+                    const BufferView ba[7] = {d.w.q, d.w.scales, dx.view(), dx.view(), ya.view(), ya.view(), ya.view()};
+                    const BufferView bb[7] = {d.w.q, d.w.scales, xo, xo, yb.view(), yb.view(), yb.view()};
+                    const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                        p6p_dispatch(s, pb[bi], true, pa, ba);
+                        p6p_dispatch(s, pb[bi], true, pbp, bb);
+                        return Status::Ok();
+                    });
+                    ran &= st.ok();
+                    for (size_t i = 0; i < size_t(Mmax - 64) * N; ++i)
+                        off_diff += ya.as<uint32_t>()[size_t(64) * N + i] != yb.as<uint32_t>()[i];
+                }
+                // BF16 out: one bf16 rounding (<= 2^-8 rel) => per-element ratio + a rel_l2 bound that tolerates the
+                // small-sample noise of M = 1 x N = 72 (FP32 out is the tight accuracy gate).
+                report(ran && bounds_ok && rel_f32 <= 1e-6 && rel_bf <= 3e-3 && ratio_bf <= 1.0 && diff == 0u &&
+                           off_diff == 0u,
+                       "bm128 %s G=%-3u [%4u->%3u] KG=%2u %s scales, M=1..300 x 6 epilogues: FP64 rel_l2 f32 %.1e bf16 %.1e "
+                       "(max ratio %.2f), == 64x64 (diff=%zu), 64-row offset (diff=%zu), bounds %s",
+                       bits_name(bits), G, K, N, KG, bf ? "bf16" : "fp16", rel_f32, rel_bf, ratio_bf, diff, off_diff,
+                       bounds_ok ? "ok" : "VIOLATED");
+            }
+        }
+    }
+
+    // (2b) Benchmark-only mode bits are numerically inert: 64x64 BF16-scale fast path == pre-P6P BF16 route
+    // (kDqModeP6pNoBf16Fast) and bm128 == bm128 without the swizzle (kDqModeP6pBm128NoSwz), 0-bit, FP32 + BF16 out.
+    {
+        bool inert = true;
+        for (int bi = 0; bi < 2; ++bi) {
+            const uint32_t bits = bi == 0 ? 8u : 4u;
+            for (const Shape& sh : {Shape{2048, 200, 128}, Shape{4096, 520, 128}, Shape{2048, 136, 64}}) {
+                const uint32_t K = sh.k, N = sh.n, M = 300;
+                HostW w = make_w(N, K, bits, sh.G, 0x6FA0 + bits + K + N, true);
+                DevW d = upload(w);
+                Buf dx = upload_vec(to_bf(rand_vec(size_t(M) * K, 0x6FB0 + bits, 2.0)));
+                for (uint32_t out_mode : {0u, kDqModeOutF32}) {
+                    const uint64_t yb = uint64_t(M) * N * 4;
+                    Buf y[4] = {make_buf(yb), make_buf(yb), make_buf(yb), make_buf(yb)};
+                    const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                        for (int v = 0; v < 4; ++v) {
+                            DqNaxParams p{};
+                            p.M = M; p.N = N; p.K = K; p.G = sh.G; p.x_stride = K; p.y_stride = N;
+                            p.mode = kDqScaleBf16 | out_mode | (v == 1 ? kDqModeP6pNoBf16Fast : 0u) |
+                                     (v == 3 ? kDqModeP6pBm128NoSwz : 0u);
+                            const BufferView bufs[7] = {d.w.q, d.w.scales, dx.view(), dx.view(),
+                                                        y[v].view(), y[v].view(), y[v].view()};
+                            p6p_dispatch(s, v < 2 ? p64[bi] : pb[bi], v >= 2, p, bufs);
+                        }
+                        return Status::Ok();
+                    });
+                    const size_t bytes = size_t(M) * N * (out_mode ? 4u : 2u);
+                    inert &= st.ok() && std::memcmp(y[0].as<void>(), y[1].as<void>(), bytes) == 0 &&
+                             std::memcmp(y[2].as<void>(), y[3].as<void>(), bytes) == 0 &&
+                             std::memcmp(y[0].as<void>(), y[2].as<void>(), bytes) == 0;
+                }
+            }
+        }
+        report(inert, "bf16 scales M=300 i8/i4 x 3 shapes x {bf16, f32} out: 64x64 P6P fast == pre-P6P bf16 route "
+                      "(kDqModeP6pNoBf16Fast) == bm128 == bm128 no-swizzle (0-bit)");
+    }
+
+    // (3) Routing predicate (nax_tile 4-arg) and gemm_nax() end-to-end == the direct dispatches.
+    const DqOpts saved = DK().opts();
+    {
+        DqOpts on = saved;
+        on.p6p_dq_nax_bm128 = true;
+        on.p6p_dq_nax_bm128_min_m = kDqNaxBm128OptInM;
+        on.p6h_dq_nax_opt = true;
+        on.p6k_dq_nax_opt = true;
+        on.p6f_dq_nax_bm16 = true;
+        using NT = DqKernels::NaxTile;
+        auto tile = [&](const DqOpts& o, uint32_t rows, uint32_t bits, DqAMode am, uint32_t kg) {
+            DK().set_opts(o);
+            return DK().nax_tile(rows, bits, am, kg);
+        };
+        bool r = true;
+        for (uint32_t bits : {8u, 4u}) {
+            r &= tile(on, 127, bits, DqAMode::Bf16, 16) == NT::T64x64 && tile(on, 128, bits, DqAMode::Bf16, 16) == NT::Bm128;
+            r &= tile(on, 4096, bits, DqAMode::Bf16, 32) == NT::Bm128 && tile(on, 4096, bits, DqAMode::Bf16, 33) == NT::T64x64;
+            r &= tile(on, 300, bits, DqAMode::Fused, 16) == NT::T64x64 && tile(on, 300, bits, DqAMode::F32, 16) == NT::T64x64;
+            r &= tile(on, 16, bits, DqAMode::Bf16, 16) == NT::Bm16;
+            DK().set_opts(on);
+            r &= DK().nax_tile(300, bits) == NT::T64x64;  // the 2-arg small-M query is unchanged
+            DqOpts o = on;
+            o.p6p_dq_nax_bm128 = false;
+            r &= tile(o, 2048, bits, DqAMode::Bf16, 16) == NT::T64x64;
+            o = on;
+            o.p6h_dq_nax_opt = false;
+            r &= tile(o, 2048, bits, DqAMode::Bf16, 16) == NT::T64x64;
+            o = on;
+            o.p6k_dq_nax_opt = false;
+            r &= tile(o, 2048, bits, DqAMode::Bf16, 16) == NT::T64x64;
+            o = on;
+            o.p6p_dq_nax_bm128_min_m = 256;
+            r &= tile(o, 255, bits, DqAMode::Bf16, 16) == NT::T64x64 && tile(o, 256, bits, DqAMode::Bf16, 16) == NT::Bm128;
+            o = on;
+            o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;  // the shipped default: never routed, even at M = 2^32 - 1
+            r &= tile(o, 0xFFFFFFFFu, bits, DqAMode::Bf16, 16) == NT::T64x64 && tile(o, 4096, bits, DqAMode::Bf16, 16) == NT::T64x64;
+        }
+        r &= tile(on, 2048, 2, DqAMode::Bf16, 16) == NT::T64x64;
+        report(r, "nax_tile(rows, bits, amode, kg): Bm128 iff Bf16 && bits 8|4 && kg <= 32 && rows >= min_m && p6p && p6h && "
+                  "p6k (Fused / F32 / i2 / NO_P6H / NO_P6K / NO_P6P -> 64x64; rows <= 16 -> Bm16; 2-arg query unchanged)");
+
+        // gemm_nax(): p6p on == direct bm128, p6p off == direct 64x64 (0-bit), i8 / i4 x fp16 / bf16, ragged M / N.
+        const uint32_t K = 2048, N = 200, M = 300;
+        bool same = true;
+        for (int bi = 0; bi < 2; ++bi) {
+            const uint32_t bits = bi == 0 ? 8u : 4u;
+            for (bool bf : {false, true}) {
+                HostW w = make_w(N, K, bits, 128, 0x6F80 + bits + (bf ? 1 : 0), bf);
+                DevW d = upload(w);
+                Buf dx = upload_vec(to_bf(rand_vec(size_t(M) * K, 0x6F90 + bits, 2.0)));
+                Buf yr[2] = {make_buf(uint64_t(M) * N * 2), make_buf(uint64_t(M) * N * 2)};
+                Buf yd[2] = {make_buf(uint64_t(M) * N * 2), make_buf(uint64_t(M) * N * 2)};
+                for (int v = 0; v < 2; ++v) {  // 0: p6p on | 1: off
+                    DqOpts o = on;
+                    o.p6p_dq_nax_bm128 = v == 0;
+                    DK().set_opts(o);
+                    DqNaxParams p{};
+                    p.M = M; p.N = N; p.K = K; p.G = 128; p.x_stride = K; p.y_stride = N;
+                    p.mode = bf ? kDqScaleBf16 : 0u;
+                    const BufferView bufs[7] = {d.w.q, d.w.scales, dx.view(), dx.view(), yd[v].view(), yd[v].view(),
+                                                yd[v].view()};
+                    const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                        DqGemmNaxArgs g;
+                        g.w = d.w;
+                        g.x = dx.view();
+                        g.y = yr[v].view();
+                        g.rows = M;
+                        g.amode = DqAMode::Bf16;
+                        const Status gs = DK().gemm_nax(s, g);
+                        if (!gs.ok()) return gs;
+                        p6p_dispatch(s, v == 0 ? pb[bi] : p64[bi], v == 0, p, bufs);
+                        return Status::Ok();
+                    });
+                    same &= st.ok() && std::memcmp(yr[v].as<void>(), yd[v].as<void>(), size_t(M) * N * 2) == 0;
+                }
+                same &= std::memcmp(yr[0].as<void>(), yr[1].as<void>(), size_t(M) * N * 2) == 0;
+            }
+        }
+        report(same, "gemm_nax() Bf16 [2048->200] M=300 i8/i4 fp16/bf16: p6p on == direct bm128, off == direct 64x64, "
+                     "on == off (0-bit)");
+    }
+    DK().set_opts(saved);
+
+    // (4) Env: DYNAMO_NO_P6P_DQ_NAX_BM128 and DYNAMO_P6P_DQ_NAX_BM128_MIN_M (fresh init(dev) parses like production).
+    {
+        const char* names[2] = {"DYNAMO_NO_P6P_DQ_NAX_BM128", "DYNAMO_P6P_DQ_NAX_BM128_MIN_M"};
+        std::string prev[2];
+        bool had[2];
+        for (int i = 0; i < 2; ++i) {
+            const char* v = std::getenv(names[i]);
+            had[i] = v != nullptr;
+            prev[i] = v ? v : "";
+        }
+        unsetenv(names[1]);
+        setenv(names[0], "1", 1);
+        const bool off1 = !dq_opts_from_env().p6p_dq_nax_bm128;
+        DqKernels dk_off;
+        bool fresh_off = dk_off.init(*g_gpu->dev).ok() && !dk_off.opts().p6p_dq_nax_bm128;
+        for (uint32_t bits : {8u, 4u})
+            fresh_off &= dk_off.nax_tile(2048, bits, DqAMode::Bf16, 16) == DqKernels::NaxTile::T64x64;
+        setenv(names[0], "0", 1);
+        const bool on0 = dq_opts_from_env().p6p_dq_nax_bm128;
+        unsetenv(names[0]);
+        const DqOpts du = dq_opts_from_env();
+        const bool onu = du.p6p_dq_nax_bm128 && du.p6p_dq_nax_bm128_min_m == kDqNaxBm128MinM;
+        DqKernels dk_def;  // shipped default: the flag is on but min_m = never => 64x64 at every M (opt-in tile)
+        bool fresh_on = dk_def.init(*g_gpu->dev).ok();
+        for (uint32_t bits : {8u, 4u})
+            fresh_on &= dk_def.nax_tile(4096, bits, DqAMode::Bf16, 16) == DqKernels::NaxTile::T64x64;
+        setenv(names[1], "128", 1);  // opt in at the spec'd threshold
+        DqKernels dk_on;
+        fresh_on &= dk_on.init(*g_gpu->dev).ok() && dk_on.opts().p6p_dq_nax_bm128_min_m == kDqNaxBm128OptInM;
+        for (uint32_t bits : {8u, 4u})
+            fresh_on &= dk_on.nax_tile(128, bits, DqAMode::Bf16, 16) == DqKernels::NaxTile::Bm128 &&
+                        dk_on.nax_tile(127, bits, DqAMode::Bf16, 16) == DqKernels::NaxTile::T64x64;
+        bool min_ok = true;
+        setenv(names[1], "256", 1);
+        min_ok &= dq_opts_from_env().p6p_dq_nax_bm128_min_m == 256u;
+        DqKernels dk_m;
+        min_ok &= dk_m.init(*g_gpu->dev).ok() &&
+                  dk_m.nax_tile(255, 8, DqAMode::Bf16, 16) == DqKernels::NaxTile::T64x64 &&
+                  dk_m.nax_tile(256, 8, DqAMode::Bf16, 16) == DqKernels::NaxTile::Bm128;
+        for (const char* bad_v : {"0", "abc", "12x", ""}) {
+            setenv(names[1], bad_v, 1);
+            min_ok &= dq_opts_from_env().p6p_dq_nax_bm128_min_m == kDqNaxBm128MinM;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (had[i]) {
+                setenv(names[i], prev[i].c_str(), 1);
+            } else {
+                unsetenv(names[i]);
+            }
+        }
+        report(off1 && fresh_off && on0 && onu && fresh_on && min_ok,
+               "DYNAMO_NO_P6P_DQ_NAX_BM128=1 -> off %d (fresh init(dev) -> 64x64 %d), =0 -> on %d, unset -> on + min_m never %d "
+               "(fresh default: 64x64 at M=4096; MIN_M=128 opt-in: 128 -> Bm128, 127 -> 64x64 %d); MIN_M=256 honored, "
+               "0 / abc / 12x / '' -> default %d",
+               int(off1), int(fresh_off), int(on0), int(onu), int(fresh_on), int(min_ok));
+    }
+}
+
+// On-demand (`test_kernels_dq bench_p6p [cycles]`): within-process paired ABBA (cycle 0 dropped), production Bf16 A,
+// fp16 scales, hot weights: 64 x 64 (P6H + P6K) vs P6P bm128 at M = 128 / 512 / 1024 / 2048, Qwen4 dense shapes.
+void test_bench_p6p() {
+    std::printf("\n-- bench_p6p: dense NAX Bf16 A, 64x64 (P6K) vs BM=128 x BN=64 (P6P), paired ABBA x%u (cycle 0 dropped); log "
+                "macmon alongside --\n", g_bench_cycles);
+    bool ok = true;
+    MetalPipeline pb[2], p64[2];
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t bits = i == 0 ? 8u : 4u;
+        if (!DK().pipeline(dq_nax_bm128_kernel(bits), &pb[i]).ok() || !DK().pipeline(dq_nax_kernel(bits), &p64[i]).ok()) {
+            report(false, "missing dyn_dq_gemm_nax{,_bm128}_%s", bits_name(bits));
+            return;
+        }
+    }
+    struct Shape {
+        uint32_t k, n;
+    };
+    const Shape shapes[] = {{2048, 8192}, {2048, 4096}, {4096, 2048}, {2048, 512}};
+    const uint32_t Ms[] = {128u, 512u, 1024u, 2048u};
+    constexpr uint32_t kMaxM = 2048;
+    constexpr uint64_t kRing = 1ull << 30;  // cold: >= 1 GiB of weight + scale copies, rotated per dispatch
+    // Variants: 0 = 64x64 (P6H + P6K, production today) | 1 = bm128 (P6P) | 2 = bm128 without the L2 swizzle |
+    //           3 = 64x64 NO_P6K (DYNAMO_NO_P6K_DQ_NAX rollback) |
+    //           4 = 64x64 with kDqModeP6pNoBf16Fast (bf16 scales only: the exact pre-P6P BF16-scale route).
+    constexpr uint32_t kNvMax = 5;
+    std::printf("  columns: us per op (median of per-cycle ABBA means) for v0 64x64-P6K | v1 bm128 | v2 bm128-noswz | "
+                "v3 64x64-NO_P6K | [bf16s] v4 64x64 pre-P6P bf16 route; speedups vs v0 (min..max spread across cycles)\n");
+    for (int temp = 0; temp < 2; ++temp) {  // 0: hot (one weight copy) | 1: cold (1 GiB ring)
+        for (int bi = 0; bi < 2; ++bi) {
+            const uint32_t bits = bi == 0 ? 8u : 4u;
+            for (int sbf = 0; sbf < 2; ++sbf) {  // 0: fp16 scales | 1: bf16 scales
+                const uint32_t kNv = sbf ? 5u : 4u;
+                double geo[kNvMax] = {0, 0, 0, 0, 0};
+                int n_cases = 0;
+                for (const Shape& sh : shapes) {
+                    const uint32_t K = sh.k, N = sh.n, G = 128u;
+                    const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+                    const uint64_t stride = align_up(wb, 16384) + align_up(sb, 16384);
+                    const uint32_t copies = temp == 0 ? 1u : uint32_t(std::max<uint64_t>(2, (kRing + stride - 1) / stride));
+                    Buf big = make_buf(stride * copies);
+                    std::memset(big.as<void>(), 0x5A, size_t(stride * copies));
+                    for (uint32_t c = 0; c < copies; ++c) {
+                        uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * stride + align_up(wb, 16384));
+                        for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = sbf ? uint16_t(0x3C00) : uint16_t(0x2C00);
+                    }
+                    Buf dx = upload_vec(to_bf(rand_vec(size_t(kMaxM) * K, 5, 2.0)));
+                    Buf y = make_buf(uint64_t(kMaxM) * N * 2);
+                    uint32_t ring = 0;
+                    for (uint32_t M : Ms) {
+                        const uint32_t iters = M <= 512u ? 16u : 8u;
+                        DqNaxParams p0{};
+                        p0.M = M; p0.N = N; p0.K = K; p0.G = G; p0.x_stride = K; p0.y_stride = N;
+                        p0.mode = sbf ? kDqScaleBf16 : 0u;
+                        auto run_v = [&](uint32_t v) -> double {
+                            DqNaxParams p = p0;
+                            if (v == 2) p.mode |= kDqModeP6pBm128NoSwz;
+                            if (v == 3) p.mode |= kDqModeNoP6kOpt;
+                            if (v == 4) p.mode |= kDqModeP6pNoBf16Fast;
+                            const bool b128 = v == 1 || v == 2;
+                            auto enc = [&](MetalCommandStream& s) -> Status {
+                                for (uint32_t i = 0; i < iters; ++i) {
+                                    const uint64_t off = uint64_t(ring++ % copies) * stride;
+                                    const BufferView bufs[7] = {big.at(off, wb), big.at(off + align_up(wb, 16384), sb),
+                                                                dx.view(), dx.view(), y.view(), y.view(), y.view()};
+                                    p6p_dispatch(s, b128 ? pb[bi] : p64[bi], b128, p, bufs);
+                                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                                }
+                                return Status::Ok();
+                            };
+                            return time_frame(enc, iters, &ok);
+                        };
+                        for (uint32_t v = 0; v < kNv; ++v) run_v(v);  // warm-up (pipelines, residency)
+                        const AbRes r = abba(kNv, g_bench_cycles, run_v);
+                        ++n_cases;
+                        for (uint32_t v = 1; v < kNv; ++v) geo[v] += std::log(r.med[0] / r.med[v]);
+                        char v4[64] = "";
+                        if (sbf) {
+                            std::snprintf(v4, sizeof v4, " | pre-P6P %7.1f (P6P fast %.3fx)", r.med[4], r.med[4] / r.med[0]);
+                        }
+                        std::printf("  [P6P %s %s %s] [%4u->%4u] M=%4u | %7.1f | %7.1f %.3fx (%.3f..%.3f) | %7.1f %.3fx | "
+                                    "%7.1f %.3fx%s | v0 %.2f TOPS\n",
+                                    temp ? "cold" : "hot ", bits_name(bits), sbf ? "bf16s" : "fp16s", K, N, M, r.med[0],
+                                    r.med[1], r.med[0] / r.med[1], r.lo[0] / r.hi[1], r.hi[0] / r.lo[1], r.med[2],
+                                    r.med[0] / r.med[2], r.med[3], r.med[0] / r.med[3], v4,
+                                    2.0 * M * N * K * 1e-6 / r.med[0]);
+                    }
+                }
+                char g4[64] = "";
+                if (sbf) std::snprintf(g4, sizeof g4, " | P6P bf16 fast vs pre-P6P %.4fx", 1.0 / std::exp(geo[4] / n_cases));
+                std::printf("  [P6P GEOMEAN %s %s %s, %d cases] bm128 %.4fx | bm128-noswz %.4fx | 64x64 P6K vs NO_P6K "
+                            "%.4fx%s\n",
+                            temp ? "cold" : "hot", bits_name(bits), sbf ? "bf16s" : "fp16s", n_cases,
+                            std::exp(geo[1] / n_cases), std::exp(geo[2] / n_cases), 1.0 / std::exp(geo[3] / n_cases), g4);
+            }
+        }
+    }
+    report(ok, "bench_p6p dispatches completed (timings are informational)");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -3583,8 +4067,9 @@ int main(int argc, char** argv) {
             const size_t n = std::strlen(argv[i]);
             if (n > 9 && std::strcmp(argv[i] + n - 9, ".metallib") == 0) {
                 cfg.metallib_path = argv[i];
-            } else if (only != nullptr && std::strcmp(only, "bench_tgx") == 0 && std::atoi(argv[i]) >= 2) {
-                g_bench_cycles = uint32_t(std::atoi(argv[i]));  // `bench_tgx <cycles>`
+            } else if (only != nullptr && (std::strcmp(only, "bench_tgx") == 0 || std::strcmp(only, "bench_p6p") == 0) &&
+                       std::atoi(argv[i]) >= 2) {
+                g_bench_cycles = uint32_t(std::atoi(argv[i]));  // `bench_tgx <cycles>` | `bench_p6p <cycles>`
             } else {
                 only = argv[i];
             }
@@ -3617,7 +4102,8 @@ int main(int argc, char** argv) {
                            {"p6h_opts", test_p6h_opts},     {"bench_p6h", test_bench_p6h, true},
                            {"p6k_opts", test_p6k_opts},     {"bench_p6k", test_bench_p6k, true},
                            {"tgx", test_tgx},               {"tgx_opts", test_tgx_opts},
-                           {"bench_tgx", test_bench_tgx, true}};
+                           {"bench_tgx", test_bench_tgx, true},
+                           {"p6p_bm128", test_p6p_bm128},   {"bench_p6p", test_bench_p6p, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

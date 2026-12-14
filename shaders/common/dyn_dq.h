@@ -91,6 +91,9 @@ constant uint kDqScaleBf16 = 4u;  // group / row scales are bf16 (default fp16)
 #ifndef DQ_MODE_NO_P6K_OPT
 #define DQ_MODE_NO_P6K_OPT (1u << 8)
 #endif
+// P6P benchmark-only DqNaxParams.mode bit (never set by DqKernels): BF16-scale dense NAX skips the P6P bfloat-table fast
+// path (= the pre-P6P BF16-scale route). Bit 9 (DQ_MODE_P6P_BM128_NO_SWZ) is likewise benchmark-only.
+#define DQ_MODE_P6P_NO_BF16_FAST (1u << 10)
 // GEMV geometry (mirrored on the host: dq_gemv_lanes_per_row / dq_gemv_rows_per_slot / dq_gemv_rows_per_tg /
 // dq_gemv_sg_split / dq_gemv_split_k).
 #define DQ_GEMV_SG 4u                 // simdgroups per threadgroup (128 threads)
@@ -549,9 +552,30 @@ static inline void dq_nax_scale_acc_hoist2(thread const CT& p0, thread const CT&
     }
 }
 
-// P6K fast path for DQ_A_BF16 (BMT == 64, KG <= 32, FP16 scales): single-partial p0 loop (64 vs 96 CT regs/thread) +
-// half TG scale table + half4 register-hoisted scale loads.
-template <typename TB, uint G, bool FULL, uint BMT, bool ARGMAX>
+// P6P: BF16 twin of dq_nax_scale_acc_tg_h (raw bf16 bits in threadgroup memory; bfloat -> float is exact).
+template <bool FULL, typename CT>
+static inline void dq_nax_scale_acc_tg_bf(thread CT& part, thread CT& acc, threadgroup const bfloat* tg_b) {
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < part.get_capacity(); ++i) {
+        if (part.is_valid_element(i)) {
+            const uint cn = uint(part.get_multidimensional_index(i)[0]);
+            acc[i] = fma(part[i], float(tg_b[cn]), acc[i]);
+        }
+    }
+}
+
+// 16-bit scale table entry (ST = half | bfloat): the raw fp16 / bf16 bits, reinterpreted (never converted).
+template <typename ST>
+static inline ST dq_nax_scale_raw(ushort raw) {
+    return as_type<ST>(raw);
+}
+// The preloaded 16-bit scale table (KG <= 32 groups x BN = 64 columns x 2 B) fits the 4 KiB P6K / P6P budget.
+static_assert(DQ_NAX_PRELOAD_KG * DQ_NAX_BN * 2u == 4096u, "16-bit scale preload table must stay 4 KiB");
+
+// P6K fast path for DQ_A_BF16 (BMT == 64, KG <= 32): single-partial p0 loop (64 vs 96 CT regs/thread) + 16-bit TG scale
+// table (ST = half for FP16 scales, bfloat for BF16 scales since P6P) + 4-wide register-hoisted scale loads. Both
+// fp16 -> fp32 and bf16 -> fp32 are exact, so this is bitwise identical to the FP32-table / tg2 path.
+template <typename TB, uint G, bool FULL, uint BMT, bool ARGMAX, typename ST>
 static inline void dq_nax_gemm_bf16_p6k_fast(device const uchar* w, device const ushort* s, device const void* x,
                                              device void* y, device ushort* hc_x, device const ushort* hc_inj,
                                              constant DqNaxParams& p, uint m0, uint n0, uint tid,
@@ -581,25 +605,28 @@ static inline void dq_nax_gemm_bf16_p6k_fast(device const uchar* w, device const
     }
     uint col_lo = 0u, col_hi = 0u;
     const bool hoist4 = dq_nax_check_hoist4(acc, col_lo, col_hi);
-    threadgroup half* tg_h = reinterpret_cast<threadgroup half*>(stage);
+    threadgroup ST* tg_h = reinterpret_cast<threadgroup ST*>(stage);
     for (uint i = tid; i < KG * DQ_NAX_BN; i += 128u) {
         const uint c = i / KG;
         const uint kg = i - c * KG;
         const uint n = n0 + c;
-        tg_h[kg * DQ_NAX_BN + c] = (FULL || n < p.N) ? as_type<half>(s[ulong(n) * ulong(KG) + kg]) : half(0.0h);
+        tg_h[kg * DQ_NAX_BN + c] = dq_nax_scale_raw<ST>((FULL || n < p.N) ? s[ulong(n) * ulong(KG) + kg] : ushort(0));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint g = 0u; g < KG; ++g) {
         auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * G), int(m0));
         auto tB0 = dq_nax_slice<GK, BN, FULL>(tB, int(g * G), int(n0));
         op.run(tA0, tB0, p0);
-        threadgroup const half* gp = tg_h + g * DQ_NAX_BN;
+        threadgroup const ST* gp = tg_h + g * DQ_NAX_BN;
         if (hoist4) {
-            const float4 slo = float4(*reinterpret_cast<threadgroup const half4*>(gp + col_lo));
-            const float4 shi = float4(*reinterpret_cast<threadgroup const half4*>(gp + col_hi));
+            using ST4 = vec<ST, 4>;
+            const float4 slo = float4(*reinterpret_cast<threadgroup const ST4*>(gp + col_lo));
+            const float4 shi = float4(*reinterpret_cast<threadgroup const ST4*>(gp + col_hi));
             dq_nax_scale_acc_hoist1(p0, acc, slo, shi);
-        } else {
+        } else if constexpr (is_same_v<ST, half>) {
             dq_nax_scale_acc_tg_h<FULL>(p0, acc, gp);
+        } else {
+            dq_nax_scale_acc_tg_bf<FULL>(p0, acc, gp);
         }
     }
     if constexpr (ARGMAX) {
@@ -627,8 +654,16 @@ static inline void dq_nax_gemm_bf_tile(device const uchar* w, device const ushor
     const bool p6h = (p.mode & DQ_MODE_NO_P6H_OPT) == 0u;
     const bool p6k = p6h && (p.mode & DQ_MODE_NO_P6K_OPT) == 0u;
     if constexpr (AMODE == DQ_A_BF16 && BMT == 64u && !ARGMAX) {
-        if (p6k && !bf && KG <= DQ_NAX_PRELOAD_KG) {
-            dq_nax_gemm_bf16_p6k_fast<TB, G, FULL, BMT, ARGMAX>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid, stage);
+        // P6P: BF16 scales take the fast path too (bfloat table). DQ_MODE_P6P_NO_BF16_FAST (benchmarks only, never set
+        // by DqKernels) restores the pre-P6P BF16-scale route (P6H p0/p1 FP32 table + hoist4) for paired A/Bs.
+        if (p6k && KG <= DQ_NAX_PRELOAD_KG && !(bf && (p.mode & DQ_MODE_P6P_NO_BF16_FAST) != 0u)) {
+            if (bf) {
+                dq_nax_gemm_bf16_p6k_fast<TB, G, FULL, BMT, ARGMAX, bfloat>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid,
+                                                                            stage);
+            } else {
+                dq_nax_gemm_bf16_p6k_fast<TB, G, FULL, BMT, ARGMAX, half>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid,
+                                                                          stage);
+            }
             return;
         }
     }
@@ -909,6 +944,140 @@ static inline void dq_nax_gemm_bf_dispatch(device const uchar* w, device const u
             dq_nax_gemm_bf<TB, 64u, DQ_A_BF16, BMT, ARGMAX>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, tg_s0,
                                                     tg_s1);
         }
+    }
+}
+
+// =========================================================================================================
+// P6P: BM = 128 x BN = 64 dense NAX tile, 8 simdgroups (256 threads), DQ_A_BF16 only (rollback:
+// DYNAMO_NO_P6P_DQ_NAX_BM128=1). 128 x 64 / 256 threads = 32 output elements per thread (the 64 x 64 / NSG = 4 VGPR
+// budget: p0 + acc = 64 CT floats), and every weight chunk read from device feeds 2x the rows. Same K loop as P6K:
+// tilek = G, acc = fma(p0, s[n, g], acc) chunks ascending, 16-bit scale table preloaded into threadgroup memory
+// (KG <= 32 => <= 4 KiB; ST = half | bfloat = the raw scale bits) + the hoist4 register path when the 128 x 64 /
+// NSG = 8 cooperative-tensor layout passes dq_nax_check_hoist4 (else the scalar TG-table loop). KG > 32 is never
+// routed here by the host; it still runs correctly via the device-direct dq_nax_scale_acc (no TG table).
+// Staged A modes (F32 / FUSED) are NOT supported: a 128 x 128 bfloat A tile is 32 KiB (> the 16 KiB budget).
+// =========================================================================================================
+#define DQ_NAX_BM128 128u
+#define DQ_NAX_BM128_THREADS 256u
+// Benchmark-only (never set by DqKernels): bm128 without the L2 M-tile swizzle (row-major tile order).
+#define DQ_MODE_P6P_BM128_NO_SWZ (1u << 9)
+
+template <typename TB, uint G, bool FULL, bool ARGMAX, typename ST>
+static inline void dq_nax_gemm_bf16_bm128_p6p(device const uchar* w, device const ushort* s, device const void* x,
+                                              device void* y, device ushort* hc_x, device const ushort* hc_inj,
+                                              constant DqNaxParams& p, uint m0, uint n0, uint tid,
+                                              threadgroup bfloat* stage) {
+    static_assert(!ARGMAX, "the fused argmax epilogue assumes the 16-row / 128-thread tile");
+    using namespace mpp::tensor_ops;
+    constexpr int GK = int(G);
+    constexpr int BM = int(DQ_NAX_BM128);
+    constexpr int BN = int(DQ_NAX_BN);
+    const uint KG = p.K / G;
+    using TAT = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TBT = tensor<device TB, dextents<int, 2>, tensor_inline>;
+    TAT tA(reinterpret_cast<device bfloat*>(const_cast<device void*>(x)), dextents<int, 2>(int(p.K), int(p.M)),
+           array<int, 2>{1, int(p.x_stride)});
+    TBT tB(reinterpret_cast<typename TBT::data_handle_type>(const_cast<device uchar*>(w)),
+           dextents<int, 2>(int(p.K), int(p.N)), array<int, 2>{1, int(p.K)});
+    constexpr auto desc = matmul2d_descriptor(BM, BN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto sA0 = dq_nax_slice<GK, BM, FULL>(tA, 0, int(m0));
+    auto sB0 = dq_nax_slice<GK, BN, FULL>(tB, 0, int(n0));
+    auto p0 = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+    if (KG <= DQ_NAX_PRELOAD_KG) {
+        uint col_lo = 0u, col_hi = 0u;
+        const bool hoist4 = dq_nax_check_hoist4(acc, col_lo, col_hi);
+        threadgroup ST* tg_h = reinterpret_cast<threadgroup ST*>(stage);
+        for (uint i = tid; i < KG * DQ_NAX_BN; i += DQ_NAX_BM128_THREADS) {  // row-coalesced (adjacent kg of one row)
+            const uint c = i / KG;
+            const uint kg = i - c * KG;
+            const uint n = n0 + c;
+            tg_h[kg * DQ_NAX_BN + c] = dq_nax_scale_raw<ST>((FULL || n < p.N) ? s[ulong(n) * ulong(KG) + kg] : ushort(0));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0u; g < KG; ++g) {
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * G), int(m0));
+            auto tB0 = dq_nax_slice<GK, BN, FULL>(tB, int(g * G), int(n0));
+            op.run(tA0, tB0, p0);
+            threadgroup const ST* gp = tg_h + g * DQ_NAX_BN;
+            if (hoist4) {
+                using ST4 = vec<ST, 4>;
+                const float4 slo = float4(*reinterpret_cast<threadgroup const ST4*>(gp + col_lo));
+                const float4 shi = float4(*reinterpret_cast<threadgroup const ST4*>(gp + col_hi));
+                dq_nax_scale_acc_hoist1(p0, acc, slo, shi);
+            } else if constexpr (is_same_v<ST, half>) {
+                dq_nax_scale_acc_tg_h<FULL>(p0, acc, gp);
+            } else {
+                dq_nax_scale_acc_tg_bf<FULL>(p0, acc, gp);
+            }
+        }
+    } else {
+        const bool bf = dq_scale_is_bf16(p.mode);
+        for (uint g = 0u; g < KG; ++g) {
+            auto tA0 = dq_nax_slice<GK, BM, FULL>(tA, int(g * G), int(m0));
+            auto tB0 = dq_nax_slice<GK, BN, FULL>(tB, int(g * G), int(n0));
+            op.run(tA0, tB0, p0);
+            dq_nax_scale_acc<FULL>(p0, acc, s, n0, p.N, KG, g, bf);
+        }
+    }
+    dq_nax_store_bf_or_tile<BN, BM, FULL>(acc, op, sA0, sB0, y, hc_x, hc_inj, p, m0, n0);
+}
+
+// Grid (ceil(N / 64), ceil(M / 128)) x 256 threads. L2 M-tile swizzle = the P6H row-group sizes expressed in 128-row
+// tiles (256 rows from M > 128, 512 rows from M > 1024, 1024 rows for M >= ~2K with K > 2048).
+template <typename TB, uint G>
+static inline void dq_nax_gemm_bm128(device const uchar* w, device const ushort* s, device const void* x,
+                                     device void* y, device ushort* hc_x, device const ushort* hc_inj,
+                                     constant DqNaxParams& p, uint2 tg, uint tid, threadgroup bfloat* stage) {
+    const uint tiles_m = (p.M + DQ_NAX_BM128 - 1u) / DQ_NAX_BM128;
+    const uint tiles_n = (p.N + DQ_NAX_BN - 1u) / DQ_NAX_BN;
+    uint swz = 0u;
+    if ((p.mode & DQ_MODE_P6P_BM128_NO_SWZ) != 0u) {
+        swz = 0u;
+    } else if (tiles_m >= 16u && tiles_n >= 8u && p.K > 2048u) {
+        swz = 3u;
+    } else if (tiles_m >= 9u && tiles_n >= 4u) {
+        swz = 2u;
+    } else if (tiles_m >= 2u && tiles_n >= 4u) {
+        swz = 1u;
+    }
+    const uint2 t = dq_nax_swizzle(tg, tiles_m, tiles_n, swz);
+    if (t.x >= tiles_n || t.y >= tiles_m) {
+        return;  // threadgroup-uniform
+    }
+    const uint m0 = t.y * DQ_NAX_BM128;
+    const uint n0 = t.x * DQ_NAX_BN;
+    const bool full = m0 + DQ_NAX_BM128 <= p.M && n0 + DQ_NAX_BN <= p.N;  // threadgroup-uniform
+    if (dq_scale_is_bf16(p.mode)) {
+        if (full) {
+            dq_nax_gemm_bf16_bm128_p6p<TB, G, true, false, bfloat>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid, stage);
+        } else {
+            dq_nax_gemm_bf16_bm128_p6p<TB, G, false, false, bfloat>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid, stage);
+        }
+    } else {
+        if (full) {
+            dq_nax_gemm_bf16_bm128_p6p<TB, G, true, false, half>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid, stage);
+        } else {
+            dq_nax_gemm_bf16_bm128_p6p<TB, G, false, false, half>(w, s, x, y, hc_x, hc_inj, p, m0, n0, tid, stage);
+        }
+    }
+}
+
+template <typename TB>
+static inline void dq_nax_gemm_bm128_dispatch(device const uchar* w, device const ushort* s, device const void* x,
+                                              device void* y, device ushort* hc_x, device const ushort* hc_inj,
+                                              constant DqNaxParams& p, uint2 tg, uint tid, threadgroup bfloat* stage) {
+    if (p.G == 128u) {
+        dq_nax_gemm_bm128<TB, 128u>(w, s, x, y, hc_x, hc_inj, p, tg, tid, stage);
+    } else {
+        dq_nax_gemm_bm128<TB, 64u>(w, s, x, y, hc_x, hc_inj, p, tg, tid, stage);
     }
 }
 

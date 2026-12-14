@@ -37,11 +37,15 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemv_xrn_r6_i8", "dyn_dq_gemv_xrn_r7_i8", "dyn_dq_gemv_xrn_r8_i8",
     "dyn_dq_gemv_xrn_r3_i4", "dyn_dq_gemv_xrn_r4_i4", "dyn_dq_gemv_xrn_r5_i4",
     "dyn_dq_gemv_xrn_r6_i4", "dyn_dq_gemv_xrn_r7_i4", "dyn_dq_gemv_xrn_r8_i4",
+    "dyn_dq_gemm_nax_bm128_i8", "dyn_dq_gemm_nax_bm128_i4",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 static_assert(static_cast<size_t>(DqKernel::GemvTgxR3I8) == 33 && static_cast<size_t>(DqKernel::GemvXrR3I8) == 45 &&
-                  static_cast<size_t>(DqKernel::GemvXrnR3I8) == 57 && kDqKernelCount == 69,
-              "P6O TGX / XR / XRN kernels are appended after ArgmaxBlocks in kNames order");
+                  static_cast<size_t>(DqKernel::GemvXrnR3I8) == 57 && static_cast<size_t>(DqKernel::NaxBm128I8) == 69 &&
+                  kDqKernelCount == 71,
+              "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair, in kNames order");
+static_assert(dq_nax_bm128_tg_bytes(16) == 2048 && dq_nax_bm128_tg_bytes(32) == 4096 && dq_nax_bm128_tg_bytes(33) == 16,
+              "P6P bm128 threadgroup(0) = the 16-bit KG x 64 scale table (<= 4 KiB)");
 static_assert(dq_gemv_p6o_rows_per_tg(kDqGemvP6oXrn, 2048, 4, 1, 1) == 16 &&
                   dq_gemv_p6o_rows_per_tg(kDqGemvP6oXrn, 2048, 8, 1, 2) == 16 &&
                   dq_gemv_p6o_rows_per_tg(kDqGemvP6oXr, 2048, 4, 1, 4) == 8,
@@ -151,6 +155,13 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6h_dq_nax_opt = !env_on("DYNAMO_NO_P6H_DQ_NAX_OPT");
     o.p6k_dq_nax_opt = !env_on("DYNAMO_NO_P6K_DQ_NAX");
     o.p6o_dq_gemv_tgx = !env_on("DYNAMO_NO_P6O_DQ_GEMV_TGX");
+    o.p6p_dq_nax_bm128 = !env_on("DYNAMO_NO_P6P_DQ_NAX_BM128");
+    o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
+    if (const char* v = std::getenv("DYNAMO_P6P_DQ_NAX_BM128_MIN_M"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long m = std::strtoul(v, &end, 10);
+        if (end != nullptr && *end == '\0' && m > 0 && m <= 0xFFFFFFFFul) o.p6p_dq_nax_bm128_min_m = uint32_t(m);
+    }
     return o;
 }
 
@@ -184,6 +195,10 @@ DqKernel dq_nax_a8_kernel(uint32_t bits) noexcept {
 
 DqKernel dq_nax_bm16_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::NaxBm16I8 : bits == 4 ? DqKernel::NaxBm16I4 : DqKernel::NaxI2;
+}
+
+DqKernel dq_nax_bm128_kernel(uint32_t bits) noexcept {
+    return bits == 8 ? DqKernel::NaxBm128I8 : bits == 4 ? DqKernel::NaxBm128I4 : DqKernel::NaxI2;
 }
 
 const char* dq_route_name(DqRoute r) noexcept {
@@ -502,12 +517,18 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     const BufferView b[7] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.y,
                              a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
     // [[threadgroup(0)]] is always bound (>= 16 B) so the encoder never carries a stale length into this kernel.
-    const bool bm16 = nax_tile(a.rows, a.w.bits) == NaxTile::Bm16;
-    const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
-    // staged: BM x 128 bfloat A tile + 512 B tg_s0 / tg_s1; Bf16: KG * 256 B for KG <= 32, else 512 B; legacy 8 KiB.
+    const uint32_t kg = a.w.group_size ? a.w.k / a.w.group_size : 1u;
+    const NaxTile tile = nax_tile(a.rows, a.w.bits, a.amode, kg);
     if (!opts_.p6h_dq_nax_opt) p.mode |= kDqModeNoP6hOpt;
     if (!opts_.p6k_dq_nax_opt) p.mode |= kDqModeNoP6kOpt;
-    const uint32_t kg = a.w.group_size ? a.w.k / a.w.group_size : 1u;
+    if (tile == NaxTile::Bm128) {
+        // P6P: BM = 128 x BN = 64, 8 simdgroups; threadgroup(0) = the 16-bit KG x 64 scale table.
+        return dispatch(s, dq_nax_bm128_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBm128),
+                        kDqNaxBm128Threads, b, 7, &p, sizeof p, dq_nax_bm128_tg_bytes(kg));
+    }
+    const bool bm16 = tile == NaxTile::Bm16;
+    const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
+    // staged: BM x 128 bfloat A tile + 512 B tg_s0 / tg_s1; Bf16: KG * 256 B for KG <= 32, else 512 B; legacy 8 KiB.
     const uint32_t tg_bytes = dq_nax_tg_bytes(staged, bm, kg, opts_.p6h_dq_nax_opt);
     return dispatch(s, bm16 ? dq_nax_bm16_kernel(a.w.bits) : dq_nax_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN),
                     div_up(a.rows, bm), kDqNaxThreads, b, 7, &p, sizeof p, tg_bytes);
@@ -517,6 +538,18 @@ DqKernels::NaxTile DqKernels::nax_tile(uint32_t rows, uint32_t bits) {
     if ((bits == 8 || bits == 4) && opts_.p6f_dq_nax_bm16 && rows <= kDqNaxBm16MaxRows &&
         has_kernel(dq_nax_bm16_kernel(bits))) {
         return NaxTile::Bm16;
+    }
+    return NaxTile::T64x64;
+}
+
+DqKernels::NaxTile DqKernels::nax_tile(uint32_t rows, uint32_t bits, DqAMode amode, uint32_t kg) {
+    const NaxTile small = nax_tile(rows, bits);
+    if (small == NaxTile::Bm16) return small;
+    if ((bits == 8 || bits == 4) && amode == DqAMode::Bf16 && opts_.p6p_dq_nax_bm128 && opts_.p6h_dq_nax_opt &&
+        opts_.p6k_dq_nax_opt && kg <= kDqNaxPreloadKg && opts_.p6p_dq_nax_bm128_min_m != kDqNaxBm128MinM &&
+        rows >= std::max(opts_.p6p_dq_nax_bm128_min_m, 1u) &&
+        has_kernel(dq_nax_bm128_kernel(bits))) {
+        return NaxTile::Bm128;
     }
     return NaxTile::T64x64;
 }
