@@ -4734,7 +4734,8 @@ void test_p6n_gdn() {
         fill_sentinel(sr);
         fill_sentinel(orf);
         REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
-            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), wsr.view(), bs.view(), sr.view(), orf.view(), T, Hv, Hk);
+            return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), wsr.view(), bs.view(), sr.view(), orf.view(), T,
+                                      Hv, Hk, false, false);
         }));
         const char* vn[3] = {"prep_p6n", "scan_p6n", "prep_p6n+scan_p6n"};
         Buf sv = make_buf(SN * 4), ov = make_buf(ON * 2);
@@ -4888,7 +4889,8 @@ void test_p6n_gdn() {
                                       true, true);
         };
         auto chain_b = [&](MetalCommandStream& s) {
-            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv, hk);
+            return nax_gdn_p6n_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv,
+                                      hk, false, false);
         };
         const AbbaResult rp = abba(prep_a, prep_b, 6, 3);
         const AbbaResult rs = abba(scan_a, scan_b, 6, 3);
@@ -5647,6 +5649,478 @@ void test_p6o_hc_nax() {
     std::printf("  geomean over %d cells: gpu %.3fx, wall %.3fx\n", nb, std::exp(lg / nb), std::exp(lw / nb));
 }
 
+// =========================================================================================================
+// P6P: GDN prefill sub-stage breakdown (conv + gates + norm + prep + scan at T = 512, 2048, 4096,
+// Hk = 16, Hv = 32, D = 128)
+// =========================================================================================================
+void test_p6p_gdn_profile() {
+    std::printf("\n== P6P: GDN prefill sub-stage breakdown (Hk=16, Hv=32, D=128; T = 512, 2048, 4096) ==\n");
+    const uint32_t hv = 32, hk = 16, D = kDk, C = 2u * hk * D + hv * D;
+    const size_t sn = size_t(hv) * D * D;
+    Buf cw = make_buf_from(rand_bf16(size_t(C) * 4u, -0.5f, 0.5f));
+    Buf alog = make_buf_from(rand_bf16(hv, -2.0f, 2.0f));
+    Buf dtb = make_buf_from(rand_bf16(hv, -1.0f, 1.0f));
+    Buf cin = make_buf_from(rand_bf16(3u * C, -1.0f, 1.0f));
+    Buf cout = make_buf(3u * C * 2u);
+    std::vector<float> S0(sn);
+    for (auto& v : S0) v = urand(-0.1f, 0.1f);
+    Buf bs = make_buf_from(S0), s1 = make_buf(sn * 4u);
+
+    for (uint32_t T : {512u, 2048u, 4096u}) {
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u;
+        Buf mixed = make_buf_from(rand_bf16(size_t(T) * C, -1.0f, 1.0f));
+        Buf conv_out = make_buf(size_t(T) * C * 2u);
+        Buf ga = make_buf_from(rand_bf16(size_t(T) * hv, -2.0f, 2.0f));
+        Buf gb = make_buf_from(rand_bf16(size_t(T) * hv, -2.0f, 2.0f));
+        Buf beta = make_buf(size_t(T) * hv * 4u), g = make_buf(size_t(T) * hv * 4u);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk));
+        Buf out = make_buf(size_t(T) * hv * D * 2u);
+        const Qw4NaxGdnParams p{T, nch, hv, hk, C, tp, 0, 0};
+
+        auto do_conv = [&](MetalCommandStream& s) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = cin.view(); ca.w = cw.view();
+            ca.y = conv_out.view(); ca.state_out = cout.view();
+            ca.rows = T; ca.channels = C;
+            return K().gdn_conv(s, ca);
+        };
+        auto do_gates = [&](MetalCommandStream& s) {
+            GdnGatesArgs gg{};
+            gg.a = ga.view(); gg.b = gb.view(); gg.a_log = alog.view(); gg.dt_bias = dtb.view();
+            gg.beta = beta.view(); gg.g = g.view(); gg.rows = T; gg.hv = hv;
+            return K().gdn_gates(s, gg);
+        };
+        auto do_norm = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{conv_out.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        auto do_prep = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{beta.view(), g.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        auto do_scan = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv,
+                         QW4_NAX_GDN_SCAN_THREADS,
+                         std::array<BufferView, 4>{ws.view(), bs.view(), s1.view(), out.view()}, p);
+            return Status::Ok();
+        };
+        auto do_full = [&](MetalCommandStream& s) {
+            TRY_ST(do_conv(s));
+            TRY_ST(do_gates(s));
+            bar(s);
+            return nax_gdn_encode(s, conv_out.view(), beta.view(), g.view(), ws.view(), bs.view(), s1.view(),
+                                  out.view(), T, hv, hk);
+        };
+        REQUIRE_OK(run_frame(do_full));
+
+        const uint32_t reps = T <= 512u ? 4u : 2u;
+        const double t_conv  = p6n_time_us(do_conv, reps, 5);
+        const double t_gates = p6n_time_us(do_gates, reps, 5);
+        const double t_norm  = p6n_time_us(do_norm, reps, 5);
+        const double t_prep  = p6n_time_us(do_prep, reps, 5);
+        const double t_scan  = p6n_time_us(do_scan, reps, 5);
+        const double t_full  = p6n_time_us(do_full, reps, 5);
+        const double sum_us  = t_conv + t_gates + t_norm + t_prep + t_scan;
+        info("T=%4u: conv=%6.1f | gates=%5.1f | norm=%6.1f | prep=%6.1f | scan=%6.1f | sum=%6.1f | full=%6.1f us "
+             "(x30=%.2f ms: conv %.2f + gates %.2f + norm %.2f + prep %.2f + scan %.2f)",
+             T, t_conv, t_gates, t_norm, t_prep, t_scan, sum_us, t_full, t_full * 30e-3, t_conv * 30e-3,
+             t_gates * 30e-3, t_norm * 30e-3, t_prep * 30e-3, t_scan * 30e-3);
+        report(std::isfinite(t_full) && t_full > 0, "p6p GDN profile T=%u ran", T);
+    }
+}
+
+void test_p6p_gdn_conv_norm() {
+    std::printf("\n== P6P: qw4_gdn_prefill_conv_norm_p6p: 0-bit == gdn_conv + norm, ABBA T=512,2048,4096 ==\n");
+    struct Case {
+        uint32_t T, hv, hk, pad_stride;
+    };
+    const Case cases[] = {
+        {1, 4, 2, 0},   {2, 4, 2, 0},    {3, 4, 2, 0},   {4, 4, 2, 16},  {19, 4, 2, 0},
+        {63, 4, 2, 0},  {64, 4, 2, 32},  {65, 4, 2, 0},  {100, 4, 2, 0}, {128, 4, 2, 0},
+        {65, 32, 16, 0}, {512, 32, 16, 16},
+    };
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, hv = c.hv, hk = c.hk, width = 2u * hk * kDk + hv * kDk;
+        const uint32_t xs = width + c.pad_stride;
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u;
+        const uint64_t plane_bytes = 4ull * tp * hk * kDk * 2u + uint64_t(tp) * hv * kDk * 2u;
+
+        std::vector<uint16_t> h_mixed(size_t(T) * xs, 0xFFFFu);
+        for (uint32_t r = 0; r < T; ++r) {
+            auto row = rand_bf16(width, -2.0f, 2.0f);
+            std::memcpy(&h_mixed[size_t(r) * xs], row.data(), width * 2u);
+        }
+        Buf mixed = make_buf_from(h_mixed);
+        Buf cin = make_buf_from(rand_bf16(3u * width, -2.0f, 2.0f));
+        Buf cw = make_buf_from(rand_bf16(size_t(width) * 4u, -1.0f, 1.0f));
+        Buf conv_out = make_buf(size_t(T) * width * 2u);
+        Buf cout_ref = make_buf(3u * width * 2u), cout_p6p = make_buf(3u * width * 2u);
+        Buf ws_ref = make_buf(nax_gdn_workspace_bytes(T, hv, hk));
+        Buf ws_p6p = make_buf(nax_gdn_workspace_bytes(T, hv, hk));
+        fill_sentinel(cout_ref);
+        fill_sentinel(cout_p6p);
+        fill_sentinel(ws_ref);
+        fill_sentinel(ws_p6p);
+
+        const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = cin.view(); ca.w = cw.view();
+            ca.y = conv_out.view(); ca.state_out = cout_ref.view();
+            ca.rows = T; ca.channels = width; ca.x_stride = xs;
+            TRY_ST(K().gdn_conv(s, ca));
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{conv_out.view(), ws_ref.view()}, p);
+            return Status::Ok();
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            NaxGdnConvNormArgs na{};
+            na.mixed = mixed.view(); na.conv_state_in = cin.view(); na.conv_w = cw.view();
+            na.conv_state_out = cout_p6p.view(); na.workspace = ws_p6p.view();
+            na.tokens = T; na.hv = hv; na.hk = hk; na.x_stride = xs;
+            return N().gdn_prefill_conv_norm(s, na);
+        }));
+
+        const bool state_ok = same_bytes(cout_ref.as<uint16_t>(), cout_p6p.as<uint16_t>(), 3u * width * 2u);
+        size_t plane_diffs = 0;
+        const uint16_t* pr = ws_ref.as<uint16_t>();
+        const uint16_t* pp = ws_p6p.as<uint16_t>();
+        for (size_t i = 0; i < plane_bytes / 2u; ++i) plane_diffs += (pr[i] != pp[i]);
+        report(state_ok && plane_diffs == 0,
+               "T=%u Hv=%u Hk=%u xs=%u conv_norm_p6p == conv+norm (0-bit: state_ok=%d, plane_diffs=%zu/%llu)",
+               T, hv, hk, xs, int(state_ok), plane_diffs, (unsigned long long)(plane_bytes / 2u));
+    }
+
+    // Paired ABBA at T = 512, 2048, 4096 (Hk=16, Hv=32, D=128).
+    const uint32_t hv = 32, hk = 16, width = 2u * hk * kDk + hv * kDk;
+    Buf cw = make_buf_from(rand_bf16(size_t(width) * 4u, -0.5f, 0.5f));
+    Buf cin = make_buf_from(rand_bf16(3u * width, -1.0f, 1.0f));
+    Buf cout = make_buf(3u * width * 2u);
+    for (uint32_t T : {512u, 2048u, 4096u}) {
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u;
+        Buf mixed = make_buf_from(rand_bf16(size_t(T) * width, -1.0f, 1.0f));
+        Buf conv_out = make_buf(size_t(T) * width * 2u);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk));
+        const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
+
+        auto enc_a = [&](MetalCommandStream& s) {
+            NaxGdnConvNormArgs na{};
+            na.mixed = mixed.view(); na.conv_state_in = cin.view(); na.conv_w = cw.view();
+            na.conv_state_out = cout.view(); na.workspace = ws.view();
+            na.tokens = T; na.hv = hv; na.hk = hk;
+            return N().gdn_prefill_conv_norm(s, na);
+        };
+        auto enc_b = [&](MetalCommandStream& s) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = cin.view(); ca.w = cw.view();
+            ca.y = conv_out.view(); ca.state_out = cout.view();
+            ca.rows = T; ca.channels = width;
+            TRY_ST(K().gdn_conv(s, ca));
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{conv_out.view(), ws.view()}, p);
+            return Status::Ok();
+        };
+        const AbbaResult r = abba(enc_a, enc_b, 8, T <= 512u ? 4u : 2u);
+        char nm[96];
+        std::snprintf(nm, sizeof nm, "conv_norm T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "conv_norm_p6p", "conv+norm", r);
+        report(std::isfinite(r.a_us) && r.a_us > 0 && std::isfinite(r.b_us) && r.b_us > 0, "conv_norm ABBA T=%u ran", T);
+    }
+}
+
+void test_p6p_gdn() {
+    std::printf("\n== P6P: qw4_gdn_prefill_conv_norm_p6p + _prep_p6p + _scan_p6p (full split-precision): "
+                "FP64 oracle, 0-bit conv+norm & resume invariance, aliasing, rollback flag, paired ABBA ==\n");
+    const bool env_off = env_set("DYNAMO_NO_P6P_GDN_PREFILL");
+    report(N().opts().p6p_gdn_prefill == !env_off,
+           "Qwen4NaxKernels::init parsed DYNAMO_NO_P6P_GDN_PREFILL (%s -> p6p_gdn_prefill=%d)",
+           env_off ? "set" : "unset", int(N().opts().p6p_gdn_prefill));
+
+    // 1. Accuracy vs FP64 oracle (O BF16 tol + ULP vs f2bf(oracle), FP32 state S <= 1e-4) + full fused stage parity.
+    const Tol tol_out{2e-2, 8e-3}, tol_state{1e-4, 1e-4};
+    struct Case {
+        uint32_t T, hv, hk;
+    };
+    std::vector<Case> cases;
+    for (uint32_t T : {1u, 19u, 63u, 64u, 65u, 100u, 128u, 256u}) cases.push_back({T, 4u, 2u});
+    cases.push_back({65u, 32u, 16u});
+    cases.push_back({256u, 32u, 16u});
+    for (const Case& c : cases) {
+        const uint32_t T = c.T, Hv = c.hv, Hk = c.hk, Wd = 2u * Hk * kDk + Hv * kDk;
+        const size_t SN = size_t(Hv) * kDk * kDk, ON = size_t(T) * Hv * kDk;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, T >= 64u);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), sv = make_buf(SN * 4u), ov = make_buf(ON * 2u);
+        fill_sentinel(ws);
+        fill_sentinel(sv);
+        fill_sentinel(ov);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs.view(), sv.view(), ov.view(), T, Hv, Hk);
+        }));
+        report(count_sentinel_u16(ov.as<uint16_t>(), ON) == 0 && count_sentinel_u32(sv.as<uint32_t>(), SN) == 0,
+               "T=%u Hv=%u p6p gdn_chunk: 0 surviving sentinels", T, Hv);
+        std::vector<double> S(S0.begin(), S0.end()), out;
+        out.reserve(ON);
+        gdn_oracle(in.qkv.data(), Wd, in.beta.data(), in.g.data(), T, Hv, Hk, S, &out);
+        char nm[160];
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6p out vs FP64 oracle", T, Hv);
+        check_tol(nm, bf16_to_d(ov.as<uint16_t>(), ON), out, tol_out);
+        std::snprintf(nm, sizeof nm, "T=%u Hv=%u p6p FP32 state vs FP64 oracle (<= 1e-4)", T, Hv);
+        check_tol(nm, f32_to_d(sv.as<float>(), SN), S, tol_state);
+        std::vector<uint16_t> out_bf16(ON);
+        for (size_t i = 0; i < ON; ++i) out_bf16[i] = f2bf(float(out[i]));
+        const BitCmp bc = cmp_bf16(ov.as<uint16_t>(), out_bf16.data(), ON);
+        info("T=%u Hv=%u p6p out vs f2bf(FP64 oracle): %zu/%zu differ, max_ulp=%d",
+             T, Hv, bc.mism, ON, bc.max_ulp);
+    }
+
+    // 2. Full conv_norm_p6p + gdn_chunk(skip_norm=true) 0-bit == conv + gdn_chunk(skip_norm=false), plus DYNAMO_NO_P6P_GDN_PREFILL toggle.
+    for (const Case& c : {Case{65u, 4u, 2u}, Case{128u, 32u, 16u}}) {
+        const uint32_t T = c.T, Hv = c.hv, Hk = c.hk, Wd = 2u * Hk * kDk + Hv * kDk;
+        const size_t SN = size_t(Hv) * kDk * kDk, ON = size_t(T) * Hv * kDk;
+        Buf mixed = make_buf_from(rand_bf16(size_t(T) * Wd, -1.5f, 1.5f));
+        Buf cin = make_buf_from(rand_bf16(3u * Wd, -1.5f, 1.5f));
+        Buf cw = make_buf_from(rand_bf16(size_t(Wd) * 4u, -0.5f, 0.5f));
+        Buf cout1 = make_buf(3u * Wd * 2u), cout2 = make_buf(3u * Wd * 2u), conv_y = make_buf(size_t(T) * Wd * 2u);
+        std::vector<float> hbeta(size_t(T) * Hv), hg(size_t(T) * Hv), S0(SN);
+        for (auto& v : hbeta) v = urand(0.05f, 0.95f);
+        for (auto& v : hg) v = urand(-0.15f, -0.005f);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bb = make_buf_from(hbeta), bg = make_buf_from(hg), bs = make_buf_from(S0);
+        Buf ws1 = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), ws2 = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk));
+        Buf s1 = make_buf(SN * 4u), s2 = make_buf(SN * 4u), o1 = make_buf(ON * 2u), o2 = make_buf(ON * 2u);
+
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = cin.view(); ca.w = cw.view();
+            ca.y = conv_y.view(); ca.state_out = cout1.view(); ca.rows = T; ca.channels = Wd;
+            TRY_ST(K().gdn_conv(s, ca));
+            bar(s);
+            return nax_gdn_encode(s, conv_y.view(), bb.view(), bg.view(), ws1.view(), bs.view(), s1.view(), o1.view(),
+                                  T, Hv, Hk);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            NaxGdnConvNormArgs na{};
+            na.mixed = mixed.view(); na.conv_state_in = cin.view(); na.conv_w = cw.view();
+            na.conv_state_out = cout2.view(); na.workspace = ws2.view(); na.tokens = T; na.hv = Hv; na.hk = Hk;
+            TRY_ST(N().gdn_prefill_conv_norm(s, na));
+            bar(s);
+            NaxGdnArgs ga{};
+            ga.beta = bb.view(); ga.g = bg.view(); ga.workspace = ws2.view();
+            ga.state_in = bs.view(); ga.state_out = s2.view(); ga.out = o2.view();
+            ga.tokens = T; ga.hv = Hv; ga.hk = Hk; ga.skip_norm = true;
+            return N().gdn_chunk(s, ga);
+        }));
+        report(same_bytes(cout1.as<uint16_t>(), cout2.as<uint16_t>(), 3u * Wd * 2u) &&
+                   same_bytes(s1.as<float>(), s2.as<float>(), SN * 4u) &&
+                   same_bytes(o1.as<uint16_t>(), o2.as<uint16_t>(), ON * 2u),
+               "T=%u Hv=%u conv_norm_p6p + gdn_chunk(skip_norm) == conv + gdn_chunk (0-bit)", T, Hv);
+    }
+
+    // Rollback toggle (opts.p6p_gdn_prefill = false -> 0-bit == GdnNorm + GdnPrep + GdnScan).
+    {
+        const uint32_t T = 100u, Hv = 4u, Hk = 2u;
+        const size_t SN = size_t(Hv) * kDk * kDk, ON = size_t(T) * Hv * kDk;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs = make_buf_from(S0);
+        Buf ws1 = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk)), ws2 = make_buf(nax_gdn_workspace_bytes(T, Hv, Hk));
+        Buf s1 = make_buf(SN * 4u), s2 = make_buf(SN * 4u), o1 = make_buf(ON * 2u), o2 = make_buf(ON * 2u);
+        const Qwen4NaxOpts saved = N().opts();
+        Qwen4NaxOpts off = saved;
+        off.p6p_gdn_prefill = false;
+        off.p6m_gdn_split = false;
+        g_gpu->nax.set_opts(off);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws1.view(), bs.view(), s1.view(), o1.view(), T, Hv, Hk);
+        }));
+        g_gpu->nax.set_opts(saved);
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u, wd = 2u * Hk * kDk + Hv * kDk;
+        const Qw4NaxGdnParams p{T, nch, Hv, Hk, wd, tp, 0, 0};
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * Hk + Hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{bq.view(), ws2.view()}, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, Hv, QW4_NAX_GDN_PREP_THREADS,
+                         std::array<BufferView, 3>{bb.view(), bg.view(), ws2.view()}, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, Hv, QW4_NAX_GDN_SCAN_THREADS,
+                         std::array<BufferView, 4>{ws2.view(), bs.view(), s2.view(), o2.view()}, p);
+            return Status::Ok();
+        }));
+        report(same_bytes(s1.as<float>(), s2.as<float>(), SN * 4u) &&
+                   same_bytes(o1.as<uint16_t>(), o2.as<uint16_t>(), ON * 2u),
+               "p6p_gdn_prefill=false rollback == baseline GdnNorm+GdnPrep+GdnScan (0-bit)");
+    }
+
+    // 3. State aliasing + chunk-grid resume (0-bit).
+    {
+        const uint32_t Hv = 4u, Hk = 2u, Wd = 2u * Hk * kDk + Hv * kDk, T = 192u;
+        const size_t SN = size_t(Hv) * kDk * kDk, ob = size_t(Hv) * kDk * 2u;
+        GdnInputs in = make_gdn_inputs(T, Hv, Hk, true);
+        std::vector<float> S0(SN);
+        for (auto& v : S0) v = urand(-0.1f, 0.1f);
+        Buf bq = make_buf_from(in.qkv), bb = make_buf_from(in.beta), bg = make_buf_from(in.g), bs0 = make_buf_from(S0);
+        Buf sa = make_buf_from(S0), sb = make_buf_from(S0), ws = make_buf(nax_gdn_workspace_bytes(100u, Hv, Hk));
+        Buf o1a = make_buf(100u * ob), o1b = make_buf(100u * ob);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), bs0.view(), sa.view(), o1a.view(), 100u, Hv,
+                                  Hk);
+        }));
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            return nax_gdn_encode(s, bq.view(), bb.view(), bg.view(), ws.view(), sb.view(), sb.view(), o1b.view(), 100u, Hv,
+                                  Hk);
+        }));
+        report(same_bytes(sa.as<float>(), sb.as<float>(), SN * 4u) && same_bytes(o1a.as<uint16_t>(), o1b.as<uint16_t>(), 100u * ob),
+               "p6p: state_out aliasing state_in == separate buffers (bitwise)");
+
+        auto run_seg = [&](uint32_t t0, uint32_t n, const BufferView& sin, Buf& sout, Buf& out) -> Status {
+            Buf wseg = make_buf(nax_gdn_workspace_bytes(n, Hv, Hk));
+            return run_frame([&](MetalCommandStream& s) {
+                return nax_gdn_encode(s, bq.at(uint64_t(t0) * Wd * 2u, uint64_t(n) * Wd * 2u),
+                                      bb.at(uint64_t(t0) * Hv * 4u, uint64_t(n) * Hv * 4u),
+                                      bg.at(uint64_t(t0) * Hv * 4u, uint64_t(n) * Hv * 4u), wseg.view(), sin, sout.view(),
+                                      out.view(), n, Hv, Hk);
+            });
+        };
+        Buf s1 = make_buf(SN * 4u), o1 = make_buf(64u * ob);
+        REQUIRE_OK(run_seg(0u, 64u, bs0.view(), s1, o1));
+        for (const uint32_t total : {128u, 192u, 100u}) {
+            Buf sc = make_buf(SN * 4u), oc = make_buf(total * ob);
+            REQUIRE_OK(run_seg(0u, total, bs0.view(), sc, oc));
+            Buf s2 = make_buf(SN * 4u), o2 = make_buf((total - 64u) * ob);
+            REQUIRE_OK(run_seg(64u, total - 64u, s1.view(), s2, o2));
+            size_t od = 0, sd = 0;
+            for (size_t i = 0; i < 64u * ob / 2u; ++i) od += oc.as<uint16_t>()[i] != o1.as<uint16_t>()[i];
+            for (size_t i = 0; i < (total - 64u) * ob / 2u; ++i)
+                od += oc.as<uint16_t>()[64u * ob / 2u + i] != o2.as<uint16_t>()[i];
+            for (size_t i = 0; i < SN; ++i) sd += sc.as<uint32_t>()[i] != s2.as<uint32_t>()[i];
+            report(od == 0 && sd == 0,
+                   "p6p resume_grid_bitwise: cold [0,%u) == [0,64) + resumed [64,%u) (%zu out / %zu state words differ)",
+                   total, total, od, sd);
+        }
+    }
+
+    // 4. Paired ABBA across T = 512, 2048, 4096 (Hk=16, Hv=32, D=128).
+    std::printf("\n  -- P6P paired ABBA (Hv=32 Hk=16 D=128, cycle 0 dropped, ratio B / A where B = baseline) --\n");
+    const uint32_t hv = 32u, hk = 16u, width = 2u * hk * kDk + hv * kDk;
+    const size_t sn = size_t(hv) * kDk * kDk;
+    Buf cw = make_buf_from(rand_bf16(size_t(width) * 4u, -0.5f, 0.5f));
+    Buf cin = make_buf_from(rand_bf16(3u * width, -1.0f, 1.0f));
+    Buf cout = make_buf(3u * width * 2u);
+    for (uint32_t T : {512u, 2048u, 4096u}) {
+        const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u;
+        Buf mixed = make_buf_from(rand_bf16(size_t(T) * width, -1.0f, 1.0f));
+        Buf conv_out = make_buf(size_t(T) * width * 2u);
+        Buf bq = make_buf_from(rand_bf16(size_t(T) * width, -1.0f, 1.0f));
+        Buf ba = make_buf_from(rand_bf16(size_t(T) * hv, -0.5f, 0.5f));
+        Buf bdt = make_buf_from(rand_bf16(size_t(T) * hv, -1.0f, 1.0f));
+        std::vector<float> a_log_v(hv, -1.0f);
+        Buf alog = make_buf_from(a_log_v), dtb = make_buf_from(std::vector<float>(hv, 0.0f));
+        Buf beta = make_buf(size_t(T) * hv * 4u), gbuf = make_buf(size_t(T) * hv * 4u);
+        std::vector<float> S0(sn, 0.01f);
+        Buf bs = make_buf_from(S0), ws = make_buf(nax_gdn_workspace_bytes(T, hv, hk));
+        Buf s1 = make_buf(sn * 4u), o1 = make_buf(size_t(T) * hv * kDk * 2u);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            GdnGatesArgs ga{ba.view(), bdt.view(), alog.view(), dtb.view(), beta.view(), gbuf.view(), T, hv};
+            TRY_ST(K().gdn_gates(s, ga));
+            bar(s);
+            return nax_gdn_encode(s, bq.view(), beta.view(), gbuf.view(), ws.view(), bs.view(), s1.view(), o1.view(), T, hv,
+                                  hk);
+        }));
+        const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
+        const std::array<BufferView, 3> pb = {beta.view(), gbuf.view(), ws.view()};
+        const std::array<BufferView, 4> sb = {ws.view(), bs.view(), s1.view(), o1.view()};
+        const uint32_t reps = T <= 512u ? 4u : 2u;
+
+        auto prep_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrepP6p), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto prep_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            return Status::Ok();
+        };
+        auto scan_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScanP6p), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                         sb, p);
+            return Status::Ok();
+        };
+        auto scan_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                         sb, p);
+            return Status::Ok();
+        };
+        auto chunk_a = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{bq.view(), ws.view()}, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrepP6p), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScanP6p), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                         sb, p);
+            return Status::Ok();
+        };
+        auto chunk_b = [&](MetalCommandStream& s) {
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnNorm), (tp * (2u * hk + hv) + 3u) / 4u, 1u, 128u,
+                         std::array<BufferView, 2>{bq.view(), ws.view()}, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnPrep), nch, hv, QW4_NAX_GDN_PREP_THREADS, pb, p);
+            bar(s);
+            p6i_dispatch(s, N().pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, hv, QW4_NAX_GDN_SCAN_THREADS,
+                         sb, p);
+            return Status::Ok();
+        };
+        auto full_a = [&](MetalCommandStream& s) {
+            NaxGdnConvNormArgs na{};
+            na.mixed = mixed.view(); na.conv_state_in = cin.view(); na.conv_w = cw.view();
+            na.conv_state_out = cout.view(); na.workspace = ws.view(); na.tokens = T; na.hv = hv; na.hk = hk;
+            TRY_ST(N().gdn_prefill_conv_norm(s, na));
+            GdnGatesArgs ga{ba.view(), bdt.view(), alog.view(), dtb.view(), beta.view(), gbuf.view(), T, hv};
+            TRY_ST(K().gdn_gates(s, ga));
+            bar(s);
+            NaxGdnArgs args{};
+            args.beta = beta.view(); args.g = gbuf.view(); args.workspace = ws.view();
+            args.state_in = bs.view(); args.state_out = s1.view(); args.out = o1.view();
+            args.tokens = T; args.hv = hv; args.hk = hk; args.skip_norm = true;
+            return N().gdn_chunk(s, args);
+        };
+        auto full_b = [&](MetalCommandStream& s) {
+            GdnConvArgs ca{};
+            ca.mixed = mixed.view(); ca.state_in = cin.view(); ca.w = cw.view();
+            ca.y = conv_out.view(); ca.state_out = cout.view(); ca.rows = T; ca.channels = width;
+            TRY_ST(K().gdn_conv(s, ca));
+            GdnGatesArgs ga{ba.view(), bdt.view(), alog.view(), dtb.view(), beta.view(), gbuf.view(), T, hv};
+            TRY_ST(K().gdn_gates(s, ga));
+            bar(s);
+            return chunk_b(s);
+        };
+
+        char nm[96];
+        const AbbaResult rp = abba(prep_a, prep_b, 8, reps);
+        std::snprintf(nm, sizeof nm, "prep T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "prep_p6p", "prep_def", rp);
+        const AbbaResult rs = abba(scan_a, scan_b, 8, reps);
+        std::snprintf(nm, sizeof nm, "scan T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "scan_p6p", "scan_def", rs);
+        const AbbaResult rc = abba(chunk_a, chunk_b, 8, reps);
+        std::snprintf(nm, sizeof nm, "gdn_chunk T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "p6p_chunk", "base_chunk", rc);
+        const AbbaResult rf = abba(full_a, full_b, 8, reps);
+        std::snprintf(nm, sizeof nm, "gdn_core T=%u Hv=32 Hk=16", T);
+        print_abba(nm, "p6p_core", "base_core", rf);
+        report(std::isfinite(rp.a_us) && std::isfinite(rs.a_us) && std::isfinite(rc.a_us) && std::isfinite(rf.a_us),
+               "P6P GDN ABBA suite T=%u ran", T);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5734,6 +6208,9 @@ int main(int argc, char** argv) {
             {"p6n_audit", test_p6n_audit, true},
             {"p6o_hc", test_p6o_hc_nax, false},
             {"p6o_hc_prof", test_p6o_hc_profile, true},
+            {"p6p_gdn_profile", test_p6p_gdn_profile, false},
+            {"p6p_gdn_conv_norm", test_p6p_gdn_conv_norm, false},
+            {"p6p_gdn", test_p6p_gdn, false},
         };
         int ran = 0;
         for (const T& t : tests) {
