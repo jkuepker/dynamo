@@ -165,6 +165,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6m_qsa_bq4g8 = env_flag("DYNAMO_P6M_QSA_BQ4G8");
     opts_.p6o_hc_nax = !env_flag("DYNAMO_NO_P6O_HC_NAX");
     opts_.p6o_hc_splitk = !env_flag("DYNAMO_NO_P6O_HC_SPLITK");
+    opts_.p6p_gdn_prefill = !env_flag("DYNAMO_NO_P6P_GDN_PREFILL");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
@@ -449,10 +450,12 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     QW4N_REQUIRE(a.tokens > 0, "nax gdn_chunk: tokens must be > 0");
     const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
     const uint32_t qs = or_default(a.qkv_stride, width);
-    QW4N_REQUIRE((qs % 4u) == 0 && (a.qkv.gpu_addr & 7u) == 0, "nax gdn_chunk: qkv rows must be 8-byte aligned");
+    if (!a.skip_norm) {
+        QW4N_REQUIRE((qs % 4u) == 0 && (a.qkv.gpu_addr & 7u) == 0, "nax gdn_chunk: qkv rows must be 8-byte aligned");
+        QW4N_REQUIRE(has(a.qkv, span(a.tokens, qs, width, 2)), "nax gdn_chunk: qkv view too small");
+    }
     const GdnWs w = gdn_ws(a.tokens, a.hv, a.hk);
     const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
-    QW4N_REQUIRE(has(a.qkv, span(a.tokens, qs, width, 2)), "nax gdn_chunk: qkv view too small");
     QW4N_REQUIRE(has(a.beta, uint64_t(a.tokens) * a.hv * 4u) && has(a.g, uint64_t(a.tokens) * a.hv * 4u),
                  "nax gdn_chunk: gate views too small");
     QW4N_REQUIRE(has(a.workspace, w.total) && aligned16(a.workspace), "nax gdn_chunk: workspace too small (nax_gdn_workspace_bytes)");
@@ -461,11 +464,11 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     QW4N_REQUIRE(has(a.out, uint64_t(a.tokens) * a.hv * QW4_GDN_DV * 2u) && aligned16(a.out),
                  "nax gdn_chunk: out view too small / unaligned");
     Qw4NaxGdnParams p{a.tokens, w.n_chunks, a.hv, a.hk, qs, w.t_pad, 0, 0};
-    {
+    if (!a.skip_norm) {
         const std::array<BufferView, 2> b = {a.qkv, a.workspace};
         encode(s, pipeline(NaxKernel::GdnNorm), ceil_div(w.t_pad * (2u * a.hk + a.hv), 4u), 1, 1, 128, b, p);
+        barrier(s);
     }
-    barrier(s);
     {
         const std::array<BufferView, 3> b = {a.beta, a.g, a.workspace};
         encode(s, pipeline(opts_.p6m_gdn_split ? NaxKernel::GdnPrepP6m : NaxKernel::GdnPrep),
@@ -474,8 +477,35 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     barrier(s);
     {
         const std::array<BufferView, 4> b = {a.workspace, a.state_in, a.state_out, a.out};
-        encode(s, pipeline(NaxKernel::GdnScan), QW4_GDN_DV / QW4_NAX_GDN_SW, a.hv, 1, QW4_NAX_GDN_SCAN_THREADS, b, p);
+        const NaxKernel sk = opts_.p6p_gdn_prefill ? NaxKernel::GdnScanP6p : NaxKernel::GdnScan;
+        encode(s, pipeline(sk), QW4_GDN_DV / QW4_NAX_GDN_SW, a.hv, 1, QW4_NAX_GDN_SCAN_THREADS, b, p);
     }
+    return Status::Ok();
+}
+
+Status Qwen4NaxKernels::gdn_prefill_conv_norm(MetalCommandStream& s, const NaxGdnConvNormArgs& a) const {
+    QW4N_REQUIRE(ready_, "nax gdn_prefill_conv_norm: kernels not initialised");
+    QW4N_REQUIRE(a.hv > 0 && a.hk > 0 && a.hv >= a.hk && (a.hv % a.hk) == 0,
+                 "nax gdn_prefill_conv_norm: hv must be a multiple of hk");
+    QW4N_REQUIRE(a.tokens > 0, "nax gdn_prefill_conv_norm: tokens must be > 0");
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t xs = or_default(a.x_stride, width);
+    QW4N_REQUIRE(xs >= width && (xs % 4u) == 0, "nax gdn_prefill_conv_norm: x_stride must be >= width and % 4 == 0");
+    QW4N_REQUIRE(aligned8(a.mixed) && aligned8(a.conv_state_in) && aligned8(a.conv_state_out) && aligned8(a.conv_w),
+                 "nax gdn_prefill_conv_norm: inputs/state/w must be 8-byte aligned");
+    QW4N_REQUIRE(!views_overlap(a.conv_state_in, a.conv_state_out),
+                 "nax gdn_prefill_conv_norm: conv_state_out must not alias conv_state_in");
+    const GdnWs w = gdn_ws(a.tokens, a.hv, a.hk);
+    QW4N_REQUIRE(has(a.mixed, span(a.tokens, xs, width, 2)), "nax gdn_prefill_conv_norm: mixed view too small");
+    QW4N_REQUIRE(has(a.conv_state_in, uint64_t(3) * width * 2u) && has(a.conv_state_out, uint64_t(3) * width * 2u),
+                 "nax gdn_prefill_conv_norm: conv_state view too small");
+    QW4N_REQUIRE(has(a.conv_w, uint64_t(width) * 4u * 2u), "nax gdn_prefill_conv_norm: conv_w view too small");
+    QW4N_REQUIRE(has(a.workspace, w.total) && aligned16(a.workspace),
+                 "nax gdn_prefill_conv_norm: workspace too small (nax_gdn_workspace_bytes)");
+    const Qw4NaxGdnParams p{a.tokens, w.n_chunks, a.hv, a.hk, xs, w.t_pad, 0, 0};
+    const uint32_t units = 2u * a.hk + a.hv;
+    const std::array<BufferView, 5> b = {a.mixed, a.conv_state_in, a.conv_w, a.conv_state_out, a.workspace};
+    encode(s, pipeline(NaxKernel::GdnConvNormP6p), units, w.t_pad / 32u, 1, 128, b, p);
     return Status::Ok();
 }
 

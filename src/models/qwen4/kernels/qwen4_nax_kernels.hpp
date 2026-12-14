@@ -64,6 +64,8 @@ enum class NaxKernel : uint32_t {
     HcUpMix16x64TapWht,
     HcDownPart16x64,
     HcInjActR1,
+    GdnConvNormP6p,  // Phase P: fused conv4 + SiLU + conv_state_out + l2norm + split-precision planes
+    GdnScanP6p,      // Phase P: static-K op_o128/op_o64 + ct_u.load + 16 KiB aliased TG scan
     Count
 };
 
@@ -104,6 +106,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_hc_up_mix_nax_16x64_tap_wht128",
     "qw4_hc_down_part_nax_16x64",
     "qw4_hc_inj_act_nax_p6o_r1",
+    "qw4_gdn_prefill_conv_norm_p6p",
+    "qw4_gdn_prefill_nax_scan_p6p",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -122,6 +126,7 @@ struct Qwen4NaxOpts {
     uint32_t p6m_qsa_bq32_cutoff = 4096u; // DYNAMO_P6M_QSA_CUTOFF
     bool     p6o_hc_nax         = true;  // !DYNAMO_NO_P6O_HC_NAX: hc_read_nax() fused 4-dispatch chain (off: 6-dispatch)
     bool     p6o_hc_splitk      = true;  // !DYNAMO_NO_P6O_HC_SPLITK: T16x64 split-K down (off: 0-bit single-pass down)
+    bool     p6p_gdn_prefill    = true;  // !DYNAMO_NO_P6P_GDN_PREFILL: P6P GDN scan_p6p (gdn_chunk) + Stage-2 caller gate for gdn_prefill_conv_norm()
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -322,7 +327,7 @@ struct NaxMoeCombineInvArgs {
 uint64_t nax_gdn_workspace_bytes(uint32_t tokens, uint32_t hv, uint32_t hk);
 
 struct NaxGdnArgs {
-    BufferView qkv;         // BF16 [tokens, qkv_stride] post-conv (q | k | v)
+    BufferView qkv;         // BF16 [tokens, qkv_stride] post-conv (q | k | v) (unused when skip_norm)
     BufferView beta, g;     // F32 [tokens, hv]
     BufferView workspace;   // >= nax_gdn_workspace_bytes(tokens, hv, hk)
     BufferView state_in;    // F32 [hv, 128, 128]  ([v head][d_k][d_v])
@@ -332,6 +337,19 @@ struct NaxGdnArgs {
     uint32_t   hv         = 32;
     uint32_t   hk         = 16;
     uint32_t   qkv_stride = 0;
+    bool       skip_norm  = false; // true when gdn_prefill_conv_norm already populated workspace planes
+};
+
+struct NaxGdnConvNormArgs {
+    BufferView mixed;          // BF16 [tokens, x_stride] pre-conv (q | k | v)
+    BufferView conv_state_in;  // BF16 [3, C]
+    BufferView conv_w;         // BF16 [C, 4]
+    BufferView conv_state_out; // BF16 [3, C] (!= conv_state_in)
+    BufferView workspace;      // >= nax_gdn_workspace_bytes(tokens, hv, hk)
+    uint32_t   tokens   = 0;
+    uint32_t   hv       = 32;
+    uint32_t   hk       = 16;
+    uint32_t   x_stride = 0;   // 0 => 2 * hk * 128 + hv * 128
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -384,6 +402,12 @@ public:
 
     // GatedDeltaNet chunked prefill (absolute 64-grid; cold == resumed bitwise at every multiple of 64).
     Status gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) const;
+
+    // P6P fused pre-conv + SiLU + conv_state_out + l2norm + split-precision plane populate (0-bit == conv + norm).
+    // Always executes qw4_gdn_prefill_conv_norm_p6p when called directly (since Qwen4Kernels::gdn_conv lives in
+    // qwen4_kernels); Stage-2 graph callers gate fused conv_norm + gdn_chunk(skip_norm) vs conv + gdn_chunk on
+    // opts().p6p_gdn_prefill (!DYNAMO_NO_P6P_GDN_PREFILL).
+    Status gdn_prefill_conv_norm(MetalCommandStream& s, const NaxGdnConvNormArgs& a) const;
 
     // head_dim 256 gated attention prefill over the paged BF16 KV pool (64-bit addressing).
     //   a.sparse = false: dense causal for every row.
