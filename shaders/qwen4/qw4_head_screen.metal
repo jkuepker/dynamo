@@ -2886,3 +2886,485 @@ kernel void qw4_p6o_dq_quant_wht_i8(
         q8[base + e] = s > 0.0f ? char(int(clamp(rint(t[e] / s), -128.0f, 127.0f))) : char(0);
     }
 }
+
+// =========================================================================================================
+// P6Q: multi-branch Tree-MTP draft head. ONE Q1 -> Q4 pass returns the top-B (B <= 4) exact Q4 logits of a row plus a
+// full-vocabulary probability estimate, so a single MTP draft pass yields both the greedy token and its branch
+// candidates (APPROXIMATE draft proposals: the exact target lm_head verifies every tree node, T = 0 spec off == on).
+// Host rollback: DYNAMO_NO_P6Q_MTP_TREE=1 (linear P6O chain, src/models/qwen4/qwen4_mtp_tree.hpp).
+//   qw4_head_q1_rr_topk_p6q<CPL, RPS, TOPK, SG, B, NR> (stage 1), per block of 8 RPS vocabulary rows and per activation
+//     row of NR rows that share ONE Q1 / Q4 weight pass: the qw4_head_q1_rr_p6o Q1 screen, top-TOPK selection and exact
+//     in-threadgroup Q4-g64 rerank (identical per-row arithmetic and candidate order: slot 0 == the p6o block winner,
+//     bit for bit), then the block's best B reranked (value, id) pairs in qw4_q4_better order plus a block "tail"
+//     log-sum-exp (m, s): the LSE of every row's Q1 coarse score EXCEPT the TOPK reranked rows, merged with the exact Q4
+//     values of the reranked rows that are not emitted (rank >= B).
+//   qw4_head_q1_rr_topk_p6q_stage2<B>, per activation row: the global top-B of the n_blocks * B pairs (NaN loses, ties
+//     -> lowest id: slot 0 == qw4_head_q4_argmax_stage2's pick), lse = log(sum exp(emitted exact) + sum exp(tails)),
+//     prob_k = exp(l_k - lse) (0 for a non-finite l_k), cum_mass = sum_k prob_k, margin = l_0 - l_1, tail_mass = the
+//     tails' share of the partition sum. The Q1 tail is an ESTIMATE (sign-code scores): probabilities only steer the
+//     draft tree's shape, never an emitted token.
+// Buffers (stage 1): 0 xq U32 [rows, G, 20] (qw4_head_q1_prep_x per row) | 1 q1 U8 [V, D / 8] | 2 q1 scales F16
+//   [V, D / SG] ([V] for SG = 0) | 3 x BF16 [rows, D] | 4 q4 U8 [V, D / 2] | 5 q4 scales F16 [V, D / 64]
+//   | 6 blk_val F32 [rows, n_blocks, B] | 7 blk_id U32 [rows, n_blocks, B] | 8 blk_lse F32 [rows, n_blocks, 2]
+//   | 9 Qw4HeadQ1TopkParams. Grid (n_blocks = ceil(V / (8 RPS)), ceil(rows / NR)) x 256.
+// Buffers (stage 2): 0 blk_val | 1 blk_id | 2 blk_lse | 3 out Qw4HeadTopkOut [rows] | 4 Qw4HeadQ1TopkParams.
+//   Grid rows x 1024.
+// =========================================================================================================
+struct Qw4HeadQ1TopkParams {
+    uint vocab;
+    uint d;         // 512 / 1024 / 2048
+    uint groups;    // d / 64
+    uint n_blocks;  // stage-1 threadgroups along x
+    uint rows;      // activation rows (>= 1)
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+static_assert(sizeof(Qw4HeadQ1TopkParams) == 32, "Qw4HeadQ1TopkParams layout");
+
+struct Qw4HeadTopkOut {
+    uint  ids[4];      // top-B token ids (0xFFFFFFFF past B / for an invalid slot)
+    float logits[4];   // exact Q4-g64 logits (NaN past B)
+    float probs[4];    // full-vocabulary softmax estimate (0 for a non-finite logit)
+    float lse;         // log partition-sum estimate
+    float margin;      // logits[0] - logits[1] (NaN when B == 1 or either is non-finite)
+    float cum_mass;    // sum_k probs[k]
+    float tail_mass;   // share of the Q1-estimated tail in the partition sum
+};
+static_assert(sizeof(Qw4HeadTopkOut) == 64, "Qw4HeadTopkOut layout");
+
+// LSE accumulator (m, s) with s == 0 meaning empty (no infinity sentinels under fast-math); non-finite values skipped.
+static inline void qw4_p6q_lse_add(thread float& m, thread float& s, float v) {
+    if (!qw4_bits_isfinite(v)) {
+        return;
+    }
+    if (!(s > 0.0f)) {
+        m = v;
+        s = 1.0f;
+    } else if (v > m) {
+        s = fma(s, exp(m - v), 1.0f);
+        m = v;
+    } else {
+        s += exp(v - m);
+    }
+}
+
+static inline void qw4_p6q_lse_merge(thread float& m, thread float& s, float m2, float s2) {
+    if (!(s2 > 0.0f) || !qw4_bits_isfinite(s2) || !qw4_bits_isfinite(m2)) {
+        return;
+    }
+    if (!(s > 0.0f)) {
+        m = m2;
+        s = s2;
+    } else if (m2 > m) {
+        s = fma(s, exp(m - m2), s2);
+        m = m2;
+    } else {
+        s = fma(s2, exp(m2 - m), s);
+    }
+}
+
+// Simdgroup-wide top-B of the lanes' sorted (qw4_q4_better order, slot 0 best) lists of B entries with unique ids: B
+// rounds of a simdgroup best over the list heads, the owning lane pops its head. Result identical on every lane.
+template <uint B>
+static inline void qw4_p6q_simd_topb(thread float* bv, thread uint* bi, thread float* ov, thread uint* oi) {
+    for (uint k = 0u; k < B; ++k) {
+        float wv = bv[0];
+        uint  wi = bi[0];
+        qw4_p6o_simd_best(wv, wi);
+        ov[k] = wv;
+        oi[k] = wi;
+        if (wi != 0xFFFFFFFFu && bi[0] == wi) {  // an invalid winner leaves only invalid heads: nothing to pop
+            for (uint j = 0u; j + 1u < B; ++j) {
+                bv[j] = bv[j + 1u];
+                bi[j] = bi[j + 1u];
+            }
+            bv[B - 1u] = as_type<float>(0x7FC00000u);
+            bi[B - 1u] = 0xFFFFFFFFu;
+        }
+    }
+}
+
+// Simdgroup-wide merge of the lanes' (m, s) LSE pairs (s == 0: empty). Result identical on every lane.
+static inline void qw4_p6q_simd_lse(thread float& m, thread float& s) {
+    const bool  ok = s > 0.0f && qw4_bits_isfinite(s) && qw4_bits_isfinite(m);
+    const float mv = simd_max(ok ? m : -3.0e38f);
+    s = simd_sum(ok ? s * exp(m - mv) : 0.0f);
+    m = s > 0.0f ? mv : 0.0f;
+}
+
+template <uint CPL, uint RPS, uint TOPK, uint SG, uint B, uint NR>
+kernel void qw4_head_q1_rr_topk_p6q(
+    device const uint*            xq      [[buffer(0)]],
+    device const uchar*           q1      [[buffer(1)]],
+    device const half*            sc1     [[buffer(2)]],
+    device const ushort*          x       [[buffer(3)]],
+    device const uchar*           q4      [[buffer(4)]],
+    device const half*            sc4     [[buffer(5)]],
+    device float*                 blk_val [[buffer(6)]],
+    device uint*                  blk_id  [[buffer(7)]],
+    device float*                 blk_lse [[buffer(8)]],
+    constant Qw4HeadQ1TopkParams& p       [[buffer(9)]],
+    uint2                         tgp     [[threadgroup_position_in_grid]],
+    uint                          sg      [[simdgroup_index_in_threadgroup]],
+    uint                          lane    [[thread_index_in_simdgroup]])
+{
+    constexpr uint GPR = 8u * CPL;                   // 64-groups per row (D / 64)
+    constexpr uint RPP = 32u / GPR;                  // vocabulary rows per simdgroup pass
+    constexpr uint SPG = SG == 0u ? GPR : SG / 64u;  // 64-groups per Q1 scale (SG = 0: one scale per row)
+    constexpr uint SPR = GPR / SPG;                  // Q1 scales per vocabulary row
+    static_assert(RPS % RPP == 0u, "rows per simdgroup must be a multiple of rows per pass");
+    static_assert(TOPK >= 1u && TOPK <= 8u, "1..8 reranked candidates per block");
+    static_assert(B >= 1u && B <= TOPK && B <= 4u, "top-B (B <= min(TOPK, 4)) emitted per block");
+    static_assert(NR == 1u || NR == 2u || NR == 4u, "1 | 2 | 4 activation rows per weight pass");
+    static_assert(SG == 0u || SG == 64u || SG == 128u, "Q1 scale group 64 | 128 | row (0)");
+    static_assert(RPS <= 32u, "one lane owns each of the simdgroup's rows for the tail LSE");
+    constexpr uint NPASS = RPS / RPP;
+    constexpr uint NE = 8u * TOPK;                   // per activation row: 8 simdgroup lists of TOPK
+    constexpr uint NC = NR * TOPK;                   // reranked candidates per threadgroup
+    threadgroup float tv[NR * NE];
+    threadgroup uint  ti[NR * NE];
+    threadgroup float tm[NR * 8u];
+    threadgroup float ts[NR * 8u];
+    threadgroup uint  tc[NC];
+    threadgroup float tq[NC];
+    threadgroup float rv[NC];
+    threadgroup uint  ri[NC];
+    const uint tg = tgp.x;
+    const uint row0 = tgp.y * NR;
+    const uint g = lane % GPR;
+    const uint rr = lane / GPR;
+    uint  A[NR][16];
+    float sx[NR];
+    int   C[NR];
+    bool  xbad[NR];
+    for (uint r = 0u; r < NR; ++r) {
+        const uint row = min(row0 + r, p.rows - 1u);  // clamped rows are computed, never written
+        device const uint* xg = xq + (ulong(row) * ulong(p.groups) + ulong(g)) * 20ul;
+        for (uint i = 0u; i < 16u; ++i) {
+            A[r][i] = xg[i];
+        }
+        sx[r] = as_type<float>(xg[16]);
+        C[r] = as_type<int>(xg[17]);
+        xbad[r] = simd_or(xg[18]) != 0u;
+    }
+    const ulong rb = ulong(GPR) * 8ul;  // bytes per q1 row
+    float bv[NR][TOPK];
+    uint  bi[NR][TOPK];
+    float own_v[NR];  // lane l < RPS owns row n0 + l of this simdgroup for the tail LSE (one exp per lane, not per row)
+    for (uint r = 0u; r < NR; ++r) {
+        for (uint k = 0u; k < TOPK; ++k) {
+            bv[r][k] = as_type<float>(0x7FC00000u);
+            bi[r][k] = 0xFFFFFFFFu;
+        }
+        own_v[r] = 0.0f;
+    }
+    const uint n0 = (tg * 8u + sg) * RPS;
+    const ushort own_src = ushort((lane % RPP) * GPR);  // a lane of the row group that holds the owned row's score
+    const uint   own_ps = lane / RPP;                   // pass that scores the owned row
+    for (uint ps = 0u; ps < NPASS; ++ps) {
+        const uint n = n0 + ps * RPP + rr;
+        const bool ok = n < p.vocab;
+        const ulong nc = ulong(ok ? n : 0u);  // clamped rows are computed (all lanes shuffle), never picked
+        const uint2 b = *reinterpret_cast<device const uint2*>(q1 + nc * rb + ulong(g) * 8ul);
+        const float sw = float(sc1[nc * SPR + g / SPG]);
+        for (uint r = 0u; r < NR; ++r) {
+            int t = 0;
+            for (uint j = 0u; j < 8u; ++j) {
+                t += int(popcount(b.x & A[r][2u * j]) + popcount(b.y & A[r][2u * j + 1u])) << j;
+            }
+            const int dot = 2 * t - 256 * int(popcount(b.x) + popcount(b.y)) + C[r];
+            float v = float(dot) * (sx[r] * sw);
+            for (uint o = 1u; o < GPR; o <<= 1) {
+                v += simd_shuffle_xor(v, ushort(o));
+            }
+            v = xbad[r] ? 0.0f : v;
+            if (ok) {
+                qw4_p6o_topk_insert<TOPK>(bv[r], bi[r], v, n);
+            }
+            const float vo = simd_shuffle(v, own_src);
+            own_v[r] = own_ps == ps ? vo : own_v[r];
+        }
+    }
+    // Per activation row: simdgroup LSE of the RPS owned Q1 scores (identical on every lane).
+    const bool own = lane < RPS && n0 + lane < p.vocab;
+    float lm[NR];
+    float ls[NR];
+    for (uint r = 0u; r < NR; ++r) {
+        const bool  okv = own && qw4_bits_isfinite(own_v[r]);
+        const float mv = simd_max(okv ? own_v[r] : -3.0e38f);
+        ls[r] = simd_sum(okv ? exp(own_v[r] - mv) : 0.0f);
+        lm[r] = ls[r] > 0.0f ? mv : 0.0f;
+    }
+    for (uint o = GPR; o < 32u; o <<= 1) {  // merge the row groups' (disjoint-row) lists
+        for (uint r = 0u; r < NR; ++r) {
+            float ov[TOPK];
+            uint  oi[TOPK];
+            for (uint k = 0u; k < TOPK; ++k) {
+                ov[k] = simd_shuffle_xor(bv[r][k], ushort(o));
+                oi[k] = simd_shuffle_xor(bi[r][k], ushort(o));
+            }
+            for (uint k = 0u; k < TOPK; ++k) {
+                qw4_p6o_topk_insert<TOPK>(bv[r], bi[r], ov[k], oi[k]);
+            }
+        }
+    }
+    if (lane == 0u) {
+        for (uint r = 0u; r < NR; ++r) {
+            for (uint k = 0u; k < TOPK; ++k) {
+                tv[r * NE + sg * TOPK + k] = bv[r][k];
+                ti[r * NE + sg * TOPK + k] = bi[r][k];
+            }
+            tm[r * 8u + sg] = lm[r];
+            ts[r * 8u + sg] = ls[r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        // Per activation row, the p6o simdgroup-parallel top-TOPK of the 8 x TOPK lists (rounds of best + removal).
+        for (uint r = 0u; r < NR; ++r) {
+            float ev[2];
+            uint  ei[2];
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint e = lane + 32u * h;
+                ev[h] = e < NE ? tv[r * NE + e] : as_type<float>(0x7FC00000u);
+                ei[h] = e < NE ? ti[r * NE + e] : 0xFFFFFFFFu;
+            }
+            for (uint k = 0u; k < TOPK; ++k) {
+                const bool  b1 = qw4_q4_better(ev[1], ei[1], ev[0], ei[0]);
+                float wv = b1 ? ev[1] : ev[0];
+                uint  wi = b1 ? ei[1] : ei[0];
+                qw4_p6o_simd_best(wv, wi);
+                if (lane == 0u) {
+                    tc[r * TOPK + k] = wi;
+                    tq[r * TOPK + k] = wv;
+                }
+                if (wi != 0xFFFFFFFFu) {
+                    if (ei[0] == wi) {
+                        ev[0] = as_type<float>(0x7FC00000u);
+                        ei[0] = 0xFFFFFFFFu;
+                    }
+                    if (ei[1] == wi) {
+                        ev[1] = as_type<float>(0x7FC00000u);
+                        ei[1] = 0xFFFFFFFFu;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Exact Q4-g64 rerank (the p6o per-candidate code): simdgroup sg scores candidates sg, sg + 8, ...
+    for (uint j = sg; j < NC; j += 8u) {
+        const uint row = min(row0 + j / TOPK, p.rows - 1u);
+        const uint gid = tc[j];
+        float s = as_type<float>(0x7FC00000u);
+        uint  id = 0xFFFFFFFFu;
+        if (gid < p.vocab) {  // uniform per simdgroup
+            device const ushort* xr = x + ulong(row) * ulong(p.d);
+            device const uint2*  qr = reinterpret_cast<device const uint2*>(q4 + ulong(gid) * (ulong(p.d) / 2ul));
+            device const half*   sr = sc4 + ulong(gid) * p.groups;
+            float acc = 0.0f;
+            for (uint i = 0u; i < CPL; ++i) {
+                const uint c = lane + 32u * i;
+                device const uint4* x4 = reinterpret_cast<device const uint4*>(xr + c * 16u);
+                float xf[16];
+                qw4_unpack8(x4[0], xf);
+                qw4_unpack8(x4[1], xf + 8);
+                const uint2 v = qr[c];
+                float f[16];
+                qw4_q4_unpack8(v.x, f);
+                qw4_q4_unpack8(v.y, f + 8);
+                float d = 0.0f;
+                for (uint e = 0u; e < 16u; ++e) {
+                    d = fma(f[e], xf[e], d);
+                }
+                acc = fma(d, float(sr[c >> 2]), acc);
+            }
+            s = simd_sum(acc);
+            id = gid;
+        }
+        if (lane == 0u) {
+            rv[j] = s;
+            ri[j] = id;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < NR) {
+        const uint r = lane;
+        const uint row = row0 + r;
+        if (row < p.rows) {
+            float m = tm[r * 8u];
+            float s = ts[r * 8u];
+            for (uint q = 1u; q < 8u; ++q) {
+                qw4_p6q_lse_merge(m, s, tm[r * 8u + q], ts[r * 8u + q]);
+            }
+            if (s > 0.0f) {  // remove the reranked rows' Q1 terms (they re-enter with exact values below)
+                float sub = 0.0f;
+                for (uint k = 0u; k < TOPK; ++k) {
+                    const float q = tq[r * TOPK + k];
+                    if (tc[r * TOPK + k] < p.vocab && qw4_bits_isfinite(q)) {
+                        sub += exp(q - m);
+                    }
+                }
+                s = max(s - sub, 0.0f);
+            }
+            float ov[B];
+            uint  oi[B];
+            for (uint k = 0u; k < B; ++k) {
+                ov[k] = as_type<float>(0x7FC00000u);
+                oi[k] = 0xFFFFFFFFu;
+            }
+            for (uint k = 0u; k < TOPK; ++k) {
+                qw4_p6o_topk_insert<B>(ov, oi, rv[r * TOPK + k], ri[r * TOPK + k]);
+            }
+            for (uint k = 0u; k < TOPK; ++k) {  // reranked but not emitted -> exact tail terms
+                const uint id = ri[r * TOPK + k];
+                bool emitted = false;
+                for (uint e = 0u; e < B; ++e) {
+                    emitted = emitted || oi[e] == id;
+                }
+                if (!emitted && id < p.vocab) {
+                    qw4_p6q_lse_add(m, s, rv[r * TOPK + k]);
+                }
+            }
+            const ulong base = (ulong(row) * ulong(p.n_blocks) + ulong(tg)) * ulong(B);
+            for (uint k = 0u; k < B; ++k) {
+                blk_val[base + k] = ov[k];
+                blk_id[base + k] = oi[k];
+            }
+            const ulong lb = (ulong(row) * ulong(p.n_blocks) + ulong(tg)) * 2ul;
+            blk_lse[lb + 0ul] = s > 0.0f ? m : 0.0f;
+            blk_lse[lb + 1ul] = s;
+        }
+    }
+}
+
+#define QW4_Q1RRT_SIG                                                                                       \
+    device const uint*, device const uchar*, device const half*, device const ushort*, device const uchar*,\
+    device const half*, device float*, device uint*, device float*, constant Qw4HeadQ1TopkParams&, uint2,  \
+    uint, uint
+#define QW4_Q1RRT_INST(C, R, BL, K, S, T, N)                                                                \
+    template [[host_name("qw4_head_q1_rr_topk_p6q_c" #C "_b" #BL "_k" #K "_s" #S "_t" #T "_r" #N)]]          \
+    kernel void qw4_head_q1_rr_topk_p6q<C##u, R##u, K##u, S##u, T##u, N##u>(QW4_Q1RRT_SIG);
+#define QW4_Q1RRT_CPL(R, BL, K, S, T, N)                                                                    \
+    QW4_Q1RRT_INST(1, R, BL, K, S, T, N) QW4_Q1RRT_INST(2, R, BL, K, S, T, N) QW4_Q1RRT_INST(4, R, BL, K, S, T, N)
+// The shipped P6O default (128-row blocks, top-4 reranked rows, per-row Q1 scale) at B = 2 | 4. Rows-batched passes
+// default to NR = 1 (activation rows on grid y: 4 rows 0.889x of 4 sequential p6o picks, fleetq #18916); NR = 2
+// shares the weight pass but measured a tie (the Q1 screen is ALU-bound), NR = 4 spills (1.68x, not instantiated).
+QW4_Q1RRT_CPL(16, 128, 4, 0, 2, 1)
+QW4_Q1RRT_CPL(16, 128, 4, 0, 4, 1)
+QW4_Q1RRT_CPL(16, 128, 4, 0, 4, 2)
+#undef QW4_Q1RRT_CPL
+#undef QW4_Q1RRT_INST
+#undef QW4_Q1RRT_SIG
+
+template <uint B>
+kernel void qw4_head_q1_rr_topk_p6q_stage2(
+    device const float*           blk_val [[buffer(0)]],
+    device const uint*            blk_id  [[buffer(1)]],
+    device const float*           blk_lse [[buffer(2)]],
+    device Qw4HeadTopkOut*        out     [[buffer(3)]],
+    constant Qw4HeadQ1TopkParams& p       [[buffer(4)]],
+    uint                          row     [[threadgroup_position_in_grid]],
+    uint                          tid     [[thread_index_in_threadgroup]],
+    uint                          sg      [[simdgroup_index_in_threadgroup]],
+    uint                          lane    [[thread_index_in_simdgroup]])
+{
+    static_assert(B >= 1u && B <= 4u, "top-B, B <= 4");
+    threadgroup float tv[32u * B];
+    threadgroup uint  ti[32u * B];
+    threadgroup float tl[32u * 4u];
+    if (row >= p.rows) {  // uniform per threadgroup
+        return;
+    }
+    const uint ne = p.n_blocks * B;
+    device const float* bvp = blk_val + ulong(row) * ulong(ne);
+    device const uint*  bip = blk_id + ulong(row) * ulong(ne);
+    device const float* blp = blk_lse + ulong(row) * ulong(p.n_blocks) * 2ul;
+    float bv[B];
+    uint  bi[B];
+    for (uint k = 0u; k < B; ++k) {
+        bv[k] = as_type<float>(0x7FC00000u);
+        bi[k] = 0xFFFFFFFFu;
+    }
+    float me = 0.0f, se = 0.0f, mt = 0.0f, st = 0.0f;  // exact emitted / tail LSE accumulators
+    for (uint i = tid; i < ne; i += 1024u) {
+        const float v = bvp[i];
+        const uint  id = bip[i];
+        qw4_p6o_topk_insert<B>(bv, bi, v, id);
+        if (id < p.vocab) {
+            qw4_p6q_lse_add(me, se, v);
+        }
+    }
+    for (uint i = tid; i < p.n_blocks; i += 1024u) {
+        qw4_p6q_lse_merge(mt, st, blp[2u * i], blp[2u * i + 1u]);
+    }
+    float wv[B];
+    uint  wi[B];
+    qw4_p6q_simd_topb<B>(bv, bi, wv, wi);
+    qw4_p6q_simd_lse(me, se);
+    qw4_p6q_simd_lse(mt, st);
+    if (lane == 0u) {
+        for (uint k = 0u; k < B; ++k) {
+            tv[sg * B + k] = wv[k];
+            ti[sg * B + k] = wi[k];
+        }
+        tl[sg * 4u + 0u] = me;
+        tl[sg * 4u + 1u] = se;
+        tl[sg * 4u + 2u] = mt;
+        tl[sg * 4u + 3u] = st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0u) {
+        return;
+    }
+    // Simdgroup 0: lane l holds simdgroup l's sorted top-B list and LSE pairs (1024 threads = 32 simdgroups).
+    for (uint k = 0u; k < B; ++k) {
+        bv[k] = tv[lane * B + k];
+        bi[k] = ti[lane * B + k];
+    }
+    me = tl[lane * 4u + 0u];
+    se = tl[lane * 4u + 1u];
+    mt = tl[lane * 4u + 2u];
+    st = tl[lane * 4u + 3u];
+    qw4_p6q_simd_topb<B>(bv, bi, wv, wi);
+    qw4_p6q_simd_lse(me, se);
+    qw4_p6q_simd_lse(mt, st);
+    if (lane != 0u) {
+        return;
+    }
+    float m = me, s = se;
+    qw4_p6q_lse_merge(m, s, mt, st);
+    const bool  have = s > 0.0f;
+    const float lse = have ? m + log(s) : as_type<float>(0x7FC00000u);
+    Qw4HeadTopkOut o;
+    float cum = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) {
+        o.ids[k] = 0xFFFFFFFFu;
+        o.logits[k] = as_type<float>(0x7FC00000u);
+        o.probs[k] = 0.0f;
+    }
+    for (uint k = 0u; k < B; ++k) {
+        o.ids[k] = wi[k];
+        o.logits[k] = wv[k];
+        const bool fin = have && wi[k] < p.vocab && qw4_bits_isfinite(wv[k]);
+        o.probs[k] = fin ? exp(wv[k] - lse) : 0.0f;
+        cum += o.probs[k];
+    }
+    constexpr uint K1 = B >= 2u ? 1u : 0u;
+    o.lse = lse;
+    o.margin = (B >= 2u && qw4_bits_isfinite(wv[0]) && qw4_bits_isfinite(wv[K1])) ? wv[0] - wv[K1]
+                                                                                    : as_type<float>(0x7FC00000u);
+    o.cum_mass = cum;
+    o.tail_mass = (have && st > 0.0f) ? (st * exp(mt - m)) / s : 0.0f;
+    out[row] = o;
+}
+
+#define QW4_Q1RRT2_SIG                                                                                      \
+    device const float*, device const uint*, device const float*, device Qw4HeadTopkOut*,                  \
+    constant Qw4HeadQ1TopkParams&, uint, uint, uint, uint
+template [[host_name("qw4_head_q1_rr_topk_p6q_stage2_t2")]]
+kernel void qw4_head_q1_rr_topk_p6q_stage2<2u>(QW4_Q1RRT2_SIG);
+template [[host_name("qw4_head_q1_rr_topk_p6q_stage2_t4")]]
+kernel void qw4_head_q1_rr_topk_p6q_stage2<4u>(QW4_Q1RRT2_SIG);
+#undef QW4_Q1RRT2_SIG

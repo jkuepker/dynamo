@@ -148,6 +148,92 @@ Status build_tree_plan_branched(const int32_t* tokens, const int8_t* parents, ui
     return validate_tree_plan(*out);
 }
 
+Status build_tree_plan_from_level_order(const int32_t* tokens, const int8_t* parents_lo, const float* cond_probs,
+                                        uint32_t R, TreePlan* out, uint8_t* plan_index) {
+    if (out == nullptr || tokens == nullptr || parents_lo == nullptr) {
+        return invalid("build_tree_plan_from_level_order: null pointer");
+    }
+    if (R == 0u || R > kMaxTreeRows) return invalid("build_tree_plan_from_level_order: R out of range");
+    if (parents_lo[0] != -1) return invalid("build_tree_plan_from_level_order: parents_lo[0] must be -1");
+    uint8_t kids[kMaxTreeRows][kMaxTreeRows] = {};
+    uint32_t nkids[kMaxTreeRows] = {};
+    for (uint32_t i = 1u; i < R; ++i) {
+        const int32_t p = parents_lo[i];
+        if (p < 0 || static_cast<uint32_t>(p) >= i) {
+            return invalid("build_tree_plan_from_level_order: parents_lo[i] must satisfy 0 <= p < i");
+        }
+        kids[p][nkids[p]++] = static_cast<uint8_t>(i);
+    }
+    // Iterative DFS preorder, children in ascending input index (push in reverse).
+    int32_t toks[kMaxTreeRows] = {};
+    int8_t pars[kMaxTreeRows] = {};
+    uint8_t perm[kMaxTreeRows] = {};
+    uint8_t stack[kMaxTreeRows] = {};
+    uint32_t sp = 0u, n = 0u;
+    stack[sp++] = 0u;
+    while (sp > 0u) {
+        const uint32_t u = stack[--sp];
+        perm[u] = static_cast<uint8_t>(n);
+        toks[n] = tokens[u];
+        pars[n] = (u == 0u) ? int8_t(-1) : static_cast<int8_t>(perm[static_cast<uint32_t>(parents_lo[u])]);
+        ++n;
+        for (uint32_t j = nkids[u]; j > 0u; --j) stack[sp++] = kids[u][j - 1u];
+    }
+    if (n != R) return invalid("build_tree_plan_from_level_order: disconnected tree");
+    if (Status s = build_tree_plan_branched(toks, pars, R, out); !s.ok()) return s;
+    for (uint32_t i = 0u; i < R; ++i) {
+        out->node_probs[perm[i]] = (cond_probs != nullptr && i > 0u) ? cond_probs[i] : (i == 0u ? 1.0f : 0.0f);
+        if (plan_index != nullptr) plan_index[i] = perm[i];
+    }
+    return Status::Ok();
+}
+
+uint32_t tree_plan_level_order(const TreePlan& plan, uint8_t order[kMaxTreeRows],
+                               uint32_t level_start[kMaxTreeRows + 1]) {
+    if (!validate_tree_plan(plan).ok()) return 0u;
+    uint32_t max_d = 0u;
+    for (uint32_t u = 0u; u < plan.R; ++u) max_d = std::max(max_d, plan.depth[u]);
+    uint32_t n = 0u;
+    for (uint32_t d = 0u; d <= max_d; ++d) {
+        level_start[d] = n;
+        for (uint32_t u = 0u; u < plan.R; ++u) {
+            if (plan.depth[u] == d) order[n++] = static_cast<uint8_t>(u);
+        }
+    }
+    level_start[max_d + 1u] = n;
+    return max_d + 1u;
+}
+
+uint32_t tree_plan_path(const TreePlan& plan, uint32_t u, uint8_t path[kMaxTreeRows]) {
+    if (u >= plan.R || plan.R > kMaxTreeRows) return 0u;
+    const uint32_t len = plan.depth[u] + 1u;
+    if (len > kMaxTreeRows) return 0u;
+    uint32_t v = u;
+    for (uint32_t i = len; i > 0u; --i) {
+        path[i - 1u] = static_cast<uint8_t>(v);
+        if (i > 1u) {
+            if (plan.parent[v] < 0) return 0u;
+            v = static_cast<uint32_t>(plan.parent[v]);
+        }
+    }
+    return path[0] == 0u ? len : 0u;
+}
+
+double tree_plan_expected_accepted(const TreePlan& plan) {
+    if (plan.R == 0u || plan.R > kMaxTreeRows) return 0.0;
+    double pp[kMaxTreeRows] = {};
+    pp[0] = 1.0;
+    double e = 0.0;
+    for (uint32_t u = 1u; u < plan.R; ++u) {
+        const int32_t p = plan.parent[u];
+        if (p < 0 || static_cast<uint32_t>(p) >= u) return 0.0;
+        const double c = std::isfinite(plan.node_probs[u]) ? std::clamp(double(plan.node_probs[u]), 0.0, 1.0) : 0.0;
+        pp[u] = pp[p] * c;
+        e += pp[u];
+    }
+    return e;
+}
+
 Status tree_verify_greedy(const TreePlan& plan, const int32_t* target_argmax, uint32_t V, TreeVerifyOutcome* out) {
     if (out == nullptr || target_argmax == nullptr || V == 0u) {
         return invalid("tree_verify_greedy: null pointer or empty vocab");

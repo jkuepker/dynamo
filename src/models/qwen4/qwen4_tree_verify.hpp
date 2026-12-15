@@ -41,6 +41,28 @@ Status build_tree_plan_linear(const int32_t* tokens, uint32_t R, TreePlan* out);
 // Automatically selects `trunk_leaf` (deepest leaf on the primary trunk, breaking ties by lowest node index).
 Status build_tree_plan_branched(const int32_t* tokens, const int8_t* parents, uint32_t R, TreePlan* out);
 
+// P6Q (dynamic Tree-MTP): builds a validated DFS-preorder plan from a tree given in ANY topological order, e.g. the
+// level (breadth-first) order in which a level-batched drafter grows it: parents_lo[0] == -1, 0 <= parents_lo[i] < i.
+// The children of every node are visited in ascending input index (= the drafter's preference order), so the
+// first-child chain from the root lands on plan indices 0..L (contiguous: a zero-gather commit when it is accepted, and
+// `trunk_leaf` = its tip whenever it is the deepest path). `cond_probs` (nullable) -> plan.node_probs (drafter
+// conditional probability of each node given its parent; root ignored). `plan_index` (nullable, [R]) receives the
+// input index -> plan index permutation.
+Status build_tree_plan_from_level_order(const int32_t* tokens, const int8_t* parents_lo, const float* cond_probs,
+                                        uint32_t R, TreePlan* out, uint8_t* plan_index = nullptr);
+
+// Level (breadth-first) listing of a valid plan: order[level_start[d] .. level_start[d + 1]) are the plan indices at
+// depth d in ascending index order. Returns the number of levels (max depth + 1), 0 for an invalid plan.
+uint32_t tree_plan_level_order(const TreePlan& plan, uint8_t order[kMaxTreeRows],
+                               uint32_t level_start[kMaxTreeRows + 1]);
+
+// Root-to-u path (both inclusive) as plan indices; returns its length depth(u) + 1 (0 when u >= plan.R).
+uint32_t tree_plan_path(const TreePlan& plan, uint32_t u, uint8_t path[kMaxTreeRows]);
+
+// Expected accepted DRAFT tokens of a plan under its node_probs (conditional acceptance estimates, siblings disjoint):
+// sum over non-root nodes of the product of node_probs along the root path.
+double tree_plan_expected_accepted(const TreePlan& plan);
+
 struct TreeVerifyOutcome {
     uint32_t accepted_nodes[kMaxTreeRows]  = {}; // root-to-accepted-tip node indices (accepted_nodes[0] == 0)
     int32_t  emitted_tokens[kMaxTreeRows]  = {}; // accepted draft tokens + 1 final correction/bonus token
