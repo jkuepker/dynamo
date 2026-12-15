@@ -39,6 +39,11 @@
 //   DYNAMO_NO_P6P_GDN_OUT=1       : disable P6P dyn_dq_gemv optimizations (R=1..2 exact-R kernels, routing/unroll/split).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): WHT-128 -> int8 + s_x, `int8 x int{8,4,2} ->
 //                                   int32` for M >= 64 rows (salt "P6A8"). Lossy; FAST benchmark option.
+//   DYNAMO_NO_P6Q_A8_NAX=1        : A8 path (a8_prefill route, gemm_nax_a8(), gemm_nax() with DqAMode::Int8) rolls back
+//                                   to the pre-P6Q kernels: the FAST dyn_dq_wht128_i8s_prefill quantizer and the legacy
+//                                   64 x 64 A8 tile (DQ_MODE_NO_P6Q_A8), no BM = 16 A8 tile. P6Q (default) = STRICT
+//                                   bit-exact dyn_dq_wht128_q8_rows + the TG-scale-table / hoisted-epilogue / swizzled
+//                                   dyn_dq_gemm_nax_a8_{i8,i4} (bitwise == legacy) + dyn_dq_gemm_nax_a8_bm16_{i8,i4}.
 
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
@@ -88,6 +93,25 @@ struct DqOpts {
     uint32_t p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
     // !DYNAMO_NO_P6P_GDN_OUT: P6P dyn_dq_gemv optimizations (exact-R R=1..2, routing/unroll/split refinements).
     bool     p6p_gdn_out = true;
+    // !DYNAMO_NO_P6Q_A8_NAX: P6Q A8 kernels whenever the A8 path is requested (a8_prefill route / gemm_nax_a8 /
+    // DqAMode::Int8). Does NOT enable A8 by itself: a8_prefill stays opt-in (DYNAMO_P6_A8_PREFILL=1).
+    // Measured (M5 Max, within-process paired ABBA x7, `test_kernels_dq bench_p6q`, Qwen4 dense + vocab shapes, M = 16..4096;
+    // fleetq #18906 / #18918 / #18926 / #18931 experiments, #18944 / final job in the commit message):
+    //   kept   : P6Q GEMM vs legacy A8 tile 3.2-3.9x (geomean); vs BF16 NAX 1.26x hot i8 / 1.18x hot i4 (1.13x / 1.09x
+    //            cold); hoisted epilogue (no-hoist 2.06-2.21x slower); 64x64 TG <= 2 KiB (s_x from device, s table in
+    //            16-group windows: both TG tables / WKG 32 were 1.00-1.075x slower (#18931) and only 0.70-0.77x BF16 at
+    //            [4096->2048] M=512 (#18906 / #18918 / #18926));
+    //            BM16 A8 tile (64x64 at M=16 1.26-1.66x slower; ~parity with the BF16 BM16 tile, weight-bound).
+    //   neutral: compile-time KG (runtime KG 0.99-1.02x), L2 swizzle (no swizzle 0.99-1.02x) — kept (no measured loss).
+    //   losers (reverted): p0/p1 dual-issue 1.28-1.41x slower (#18906); BM=128 x BN=64 8-simdgroup A8 tile 0.996-1.041x
+    //            (#18931; its NAX-only roofline == 64x64 => NAX-throughput-bound, int8 NAX ~83 TOPS vs BF16 ~48 TOPS);
+    //            max_total_threads(128) ~1.00x (#18931); all-device scales (no TG) 1.00-1.04x slower than the kept 2 KiB
+    //            layout (#18926); q8 quantizer: NB = 2 items per simdgroup 1.02-1.15x slower than NB = 1 (#18918), NB = 4
+    //            1.18-1.38x slower than NB = 2 (#18906), per-element IEEE division 1.08-1.16x slower than the (1-step)
+    //            division-free quotient (#18918; the kept quantizer uses the 2-step form).
+    //   note   : the STRICT bit-exact q8 quantizer takes 1.13-1.17x the time of the legacy FAST i8s quantizer it replaces
+    //            (#18949; kept for exactness: q / s_x == the CPU reference, 0 tie flips).
+    bool     p6q_a8_nax = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -140,6 +164,8 @@ enum class DqKernel : uint32_t {
     GemvXrnR1I4, GemvXrnR2I4,               //                    ... i4 NR = 1
     GemvXru2R1I8, GemvXru2R2I8, GemvXru2R3I8,  //                 ... 2x-chunk unroll, i8 NR = 1
     GemvXrnu2R2I8,                             //                 ... 2x-chunk unroll, i8 NR = 2
+    NaxA8Bm16I8, NaxA8Bm16I4,               // dyn_dq_gemm_nax_a8.metal: P6Q BM=16 x BN=64 A8 tile (FAST)
+    Wht128Q8Rows,                           // dyn_dq_rot.metal: P6Q STRICT WHT-128 -> int8 q + FP32 s_x
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -149,6 +175,7 @@ DqKernel    dq_gemv_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2 (R <= 8)
 DqKernel    dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept;  // monomorphic RMAX 6 | 8 | 10 | 12 | 16
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
+DqKernel    dq_nax_a8_bm16_kernel(uint32_t bits) noexcept;  // 8 | 4 (no 2-bit variant => NaxA8I2)
 DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
 DqKernel    dq_nax_bm128_kernel(uint32_t bits) noexcept;  // 8 | 4 (no 2-bit variant => NaxI2)
 // P6O exact-R kernels (bits 8 | 4, rows 3..8); variant kDqGemvP6oTgx | kDqGemvP6oXr | kDqGemvP6oXrn.
@@ -194,6 +221,8 @@ enum class DqAMode : uint32_t {
     Bf16  = 0,  // pre-rotated BF16 x~, device-direct (no staging)
     F32   = 1,  // pre-rotated FP32 x~, staged rA(x~)
     Fused = 2,  // unrotated BF16 x, register WHT-128 (+σ) fused into the A staging
+    Int8  = 3,  // A8 (lossy, explicit opt-in): x = int8 q [rows, x_stride] + DqGemmNaxArgs::s_x (wht_i8s_prefill)
+                // => gemm_nax_a8() (int8 x int{8,4,2} -> int32, FP32 epilogue)
 };
 
 // =====================================================================================================================
@@ -216,6 +245,26 @@ inline constexpr uint32_t kDqModeP6pBm128NoSwz = 1u << 9;  // DQ_MODE_P6P_BM128_
 inline constexpr uint32_t kDqModeP6pNoBf16Fast = 1u << 10; // DQ_MODE_P6P_NO_BF16_FAST (benchmarks only; never routed)
 // Bf16 A scale-preload capacity (mirrors DQ_NAX_PRELOAD_KG in dyn_dq.h).
 inline constexpr uint32_t kDqNaxPreloadKg = 32;
+// P6Q A8 (dyn_dq.h): mode bits (11 = rollback; 12, 13, [18:16] = benchmark / test only, never set by DqKernels).
+inline constexpr uint32_t kDqModeNoP6qA8      = 1u << 11;  // DQ_MODE_NO_P6Q_A8 (legacy A8 tile)
+inline constexpr uint32_t kDqModeP6qA8NoHoist = 1u << 12;  // DQ_MODE_P6Q_A8_NO_HOIST (scalar TG-table epilogue)
+inline constexpr uint32_t kDqModeP6qA8RtKg    = 1u << 13;  // DQ_MODE_P6Q_A8_RT_KG (runtime-KG K loop)
+inline constexpr uint32_t kDqModeP6qA8SwzShift = 16;       // DQ_MODE_P6Q_A8_SWZ_SHIFT: 0 auto | 1 + forced swz_log
+inline constexpr uint32_t kDqNaxA8Wkg = 32;                // DQ_NAX_A8_WKG: scale-table window (groups)
+inline constexpr uint32_t kDqQ8Nb     = 1;                 // DQ_Q8_NB: (row, block) items per simdgroup
+// P6Q A8 threadgroup(0):
+//   64 x 64 (bm >= 64): s table only, min(KG, 16) x 64 x 2 B (s_x is read from device; <= 2 KiB);
+//   BM = 16          : s table min(KG, WKG) x 64 x 2 B + s_x table ceil(min(KG, WKG) * G / 128) x 16 x 4 B.
+inline constexpr uint32_t kDqNaxA8Wkg64 = 16;  // 64 x 64 s-table window (DQ_A8V_W16)
+constexpr uint32_t dq_nax_a8_tg_bytes(uint32_t bm, uint32_t kg, uint32_t g) noexcept {
+    if (bm >= kDqNaxBM) {
+        const uint32_t wkg = kg < kDqNaxA8Wkg64 ? kg : kDqNaxA8Wkg64;
+        return wkg * kDqNaxBN * 2u < 16u ? 16u : wkg * kDqNaxBN * 2u;
+    }
+    const uint32_t wkg = kg < kDqNaxA8Wkg ? kg : kDqNaxA8Wkg;
+    const uint32_t b = wkg * kDqNaxBN * 2u + ((wkg * g + 127u) / 128u) * bm * 4u;
+    return b < 16u ? 16u : (b + 15u) & ~15u;
+}
 // gemm_nax threadgroup(0) bytes (single source for host + tests); the kernels declare no static threadgroup memory.
 //   staged: BM x 128 bfloat A tile + 512 B tg_s0/1 (carved behind it)
 //   Bf16  : P6H KG * 256 B when KG <= 32 (else 512 B for tg_s0/1); legacy 8 KiB
@@ -433,7 +482,8 @@ struct DqGemvArgs {
 // FAST NAX GEMM (bfloat x int{8,4,2}).
 struct DqGemmNaxArgs {
     DqWeight   w;
-    BufferView x;      // Bf16: BF16 x~ | F32: FP32 x~ | Fused: BF16 x (unrotated)
+    BufferView x;      // Bf16: BF16 x~ | F32: FP32 x~ | Fused: BF16 x (unrotated) | Int8: int8 q
+    BufferView s_x;    // Int8 only: FP32 [rows, k/128] activation scales
     DqSigns    signs;  // Fused only
     BufferView y;
     BufferView hc_x, hc_inj;
@@ -564,8 +614,13 @@ public:
     // Baseline: lowest-id argmax of FP32 logits [rows, row_stride] (n columns) -> u32 id [rows] + FP32 value [rows].
     Status argmax_f32_rows(MetalCommandStream& s, const BufferView& logits, uint32_t rows, uint32_t n, uint32_t row_stride,
                            const BufferView& out_id, const BufferView& out_val);
+    // A8 activation quantizer: P6Q STRICT dyn_dq_wht128_q8_rows (bit-exact vs CPU) when p6q_a8_nax and present, else the
+    // legacy FAST dyn_dq_wht128_i8s_prefill (same buffers / outputs up to RNE tie flips).
     Status wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a);
+    // A8 GEMM: tile = nax_a8_tile(rows, bits); 64 x 64 runs the P6Q tile, or the legacy tile when !p6q_a8_nax.
     Status gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a);
+    // Bm16 (p6q_a8_nax && bits 8 | 4 && rows <= 16 && dyn_dq_gemm_nax_a8_bm16_* present) | T64x64.
+    NaxTile nax_a8_tile(uint32_t rows, uint32_t bits);
 
     // ---------------- Routed composite (honors DqOpts) ----------------
     // `n` (output width) refines the !strict_rows_exact BM=16 crossover (dq_nax_bm16_min_rows); 0 = unknown.

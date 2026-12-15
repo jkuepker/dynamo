@@ -42,12 +42,20 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemv_xrn_r1_i4", "dyn_dq_gemv_xrn_r2_i4",
     "dyn_dq_gemv_xru2_r1_i8", "dyn_dq_gemv_xru2_r2_i8", "dyn_dq_gemv_xru2_r3_i8",
     "dyn_dq_gemv_xrnu2_r2_i8",
+    "dyn_dq_gemm_nax_a8_bm16_i8", "dyn_dq_gemm_nax_a8_bm16_i4",
+    "dyn_dq_wht128_q8_rows",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 static_assert(static_cast<size_t>(DqKernel::GemvTgxR3I8) == 33 && static_cast<size_t>(DqKernel::GemvXrR3I8) == 45 &&
                   static_cast<size_t>(DqKernel::GemvXrnR3I8) == 57 && static_cast<size_t>(DqKernel::NaxBm128I8) == 69 &&
-                  static_cast<size_t>(DqKernel::GemvXrR1I8) == 71 && kDqKernelCount == 79,
-              "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair and P6P GEMV winners, in kNames order");
+                  static_cast<size_t>(DqKernel::GemvXrR1I8) == 71 && static_cast<size_t>(DqKernel::NaxA8Bm16I8) == 79 &&
+                  kDqKernelCount == 82,
+              "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair and P6P GEMV winners, then the P6Q "
+              "A8 bm16 pair and q8 quantizer, in kNames order");
+static_assert(dq_nax_a8_tg_bytes(64, 16, 128) == 2048 && dq_nax_a8_tg_bytes(64, 32, 128) == 2048 &&
+                  dq_nax_a8_tg_bytes(16, 16, 128) == 3072 && dq_nax_a8_tg_bytes(16, 32, 128) == 6144 &&
+                  dq_nax_a8_tg_bytes(64, 64, 64) == 2048,
+              "P6Q A8 threadgroup(0): 64x64 = the 16-group s window (2 KiB); BM16 = s + s_x tables (<= 6 KiB)");
 static_assert(dq_nax_bm128_tg_bytes(16) == 2048 && dq_nax_bm128_tg_bytes(32) == 4096 && dq_nax_bm128_tg_bytes(33) == 16,
               "P6P bm128 threadgroup(0) = the 16-bit KG x 64 scale table (<= 4 KiB)");
 static_assert(dq_gemv_p6o_rows_per_tg(kDqGemvP6oXrn, 2048, 4, 1, 1) == 16 &&
@@ -161,6 +169,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6o_dq_gemv_tgx = !env_on("DYNAMO_NO_P6O_DQ_GEMV_TGX");
     o.p6p_dq_nax_bm128 = !env_on("DYNAMO_NO_P6P_DQ_NAX_BM128");
     o.p6p_gdn_out = !env_on("DYNAMO_NO_P6P_GDN_OUT");
+    o.p6q_a8_nax = !env_on("DYNAMO_NO_P6Q_A8_NAX");
     o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
     if (const char* v = std::getenv("DYNAMO_P6P_DQ_NAX_BM128_MIN_M"); v != nullptr && v[0] != '\0') {
         char* end = nullptr;
@@ -196,6 +205,9 @@ DqKernel dq_nax_kernel(uint32_t bits) noexcept {
 }
 DqKernel dq_nax_a8_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::NaxA8I8 : bits == 4 ? DqKernel::NaxA8I4 : DqKernel::NaxA8I2;
+}
+DqKernel dq_nax_a8_bm16_kernel(uint32_t bits) noexcept {
+    return bits == 8 ? DqKernel::NaxA8Bm16I8 : bits == 4 ? DqKernel::NaxA8Bm16I4 : DqKernel::NaxA8I2;
 }
 
 DqKernel dq_nax_bm16_kernel(uint32_t bits) noexcept {
@@ -557,6 +569,26 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
     Status st = check_weight(a.w, "gemm_nax");
     if (!st.ok()) return st;
     if (a.rows == 0) return bad("gemm_nax: rows == 0");
+    if (a.amode == DqAMode::Int8) {  // explicit A8 opt-in: int8 q + s_x => gemm_nax_a8 (P6Q unless rolled back)
+        if (!a.s_x.valid()) return bad("gemm_nax: DqAMode::Int8 needs s_x");
+        DqGemmNaxA8Args g;
+        g.w = a.w;
+        g.act.q = a.x;
+        g.act.s_x = a.s_x;
+        g.act.x_stride = a.x_stride;
+        g.y = a.y;
+        g.hc_x = a.hc_x;
+        g.hc_inj = a.hc_inj;
+        g.rows = a.rows;
+        g.y_stride = a.y_stride;
+        g.out_f32 = a.out_f32;
+        g.residual = a.residual;
+        g.hc_fuse = a.hc_fuse;
+        g.hc_count = a.hc_count;
+        g.hc_row_stride = a.hc_row_stride;
+        g.inj_stride = a.inj_stride;
+        return gemm_nax_a8(s, g);
+    }
     const bool staged = a.amode != DqAMode::Bf16;
     if (staged && a.w.k % 128 != 0) return bad("gemm_nax: staged A modes need k % 128 == 0");
     if (a.amode == DqAMode::Fused) {
@@ -641,6 +673,7 @@ Status DqKernels::gemm_nax_bm16_argmax(MetalCommandStream& s, const DqGemmNaxArg
     if (!st.ok()) return st;
     if (a.w.bits != 8) return bad("gemm_nax_bm16_argmax: INT8 weights only");
     if (a.rows == 0 || a.rows > kDqNaxBm16MaxRows) return bad("gemm_nax_bm16_argmax: rows must be 1..16");
+    if (a.amode == DqAMode::Int8) return bad("gemm_nax_bm16_argmax: DqAMode::Int8 unsupported (bfloat A only)");
     const bool staged = a.amode != DqAMode::Bf16;
     if (staged && a.w.k % 128 != 0) return bad("gemm_nax_bm16_argmax: staged A modes need k % 128 == 0");
     if (a.amode == DqAMode::Fused) {
@@ -698,14 +731,35 @@ Status DqKernels::wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a) {
     p.flags = a.x_f32 ? kDqRotInF32 : 0u;
     p.seed_lo = uint32_t(a.signs.seed);
     p.seed_hi = uint32_t(a.signs.seed >> 32);
+    if (!a.act.q.valid() || a.act.q.size < uint64_t(a.rows - 1) * p.out_stride + a.cols) {
+        return bad("wht_i8s_prefill: q buffer too small");
+    }
+    if (!a.act.s_x.valid() || a.act.s_x.size < uint64_t(a.rows) * (a.cols / 128) * 4) {
+        return bad("wht_i8s_prefill: s_x buffer too small");
+    }
     const BufferView b[4] = {a.x, pick(a.signs.bits, a.x), a.act.q, a.act.s_x};
-    return dispatch(s, DqKernel::Wht128I8sPrefill, div_up(a.rows * (a.cols / 128), 8), 1, 256, b, 4, &p, sizeof p);
+    const uint32_t items = a.rows * (a.cols / 128);
+    if (opts_.p6q_a8_nax && has_kernel(DqKernel::Wht128Q8Rows)) {
+        return dispatch(s, DqKernel::Wht128Q8Rows, div_up(items, 8 * kDqQ8Nb), 1, 256, b, 4, &p, sizeof p);
+    }
+    return dispatch(s, DqKernel::Wht128I8sPrefill, div_up(items, 8), 1, 256, b, 4, &p, sizeof p);
+}
+
+DqKernels::NaxTile DqKernels::nax_a8_tile(uint32_t rows, uint32_t bits) {
+    if (opts_.p6q_a8_nax && (bits == 8 || bits == 4) && rows <= kDqNaxBm16MaxRows &&
+        has_kernel(dq_nax_a8_bm16_kernel(bits))) {
+        return NaxTile::Bm16;
+    }
+    return NaxTile::T64x64;
 }
 
 Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
     const Status st = check_weight(a.w, "gemm_nax_a8");
     if (!st.ok()) return st;
     if (a.rows == 0 || a.w.k % 128 != 0) return bad("gemm_nax_a8: k % 128 == 0 required");
+    if (!a.act.q.valid() || !a.act.s_x.valid() || a.act.s_x.size < uint64_t(a.rows) * (a.w.k / 128) * 4) {
+        return bad("gemm_nax_a8: q / s_x [rows, k/128] required");
+    }
     DqNaxParams p;
     p.M = a.rows;
     p.N = a.w.n;
@@ -718,8 +772,19 @@ Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
     if (!hst.ok()) return hst;
     const BufferView b[7] = {a.w.q, a.w.scales, a.act.q, a.act.s_x, a.y,
                              a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
+    if (a.w.bits == 2) {  // dyn_dq_gemm_nax_a8_i2 (metal4.1 TU): the legacy tile, no threadgroup memory
+        return dispatch(s, DqKernel::NaxA8I2, div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b, 7,
+                        &p, sizeof p);
+    }
+    const uint32_t kg = a.w.k / a.w.group_size;
+    const uint32_t tg_bytes = dq_nax_a8_tg_bytes(kDqNaxBM, kg, a.w.group_size);  // >= the bm16 table; legacy: unused
+    if (nax_a8_tile(a.rows, a.w.bits) == NaxTile::Bm16) {
+        return dispatch(s, dq_nax_a8_bm16_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBm16),
+                        kDqNaxThreads, b, 7, &p, sizeof p, dq_nax_a8_tg_bytes(kDqNaxBm16, kg, a.w.group_size));
+    }
+    if (!opts_.p6q_a8_nax) p.mode |= kDqModeNoP6qA8;
     return dispatch(s, dq_nax_a8_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b,
-                    7, &p, sizeof p);
+                    7, &p, sizeof p, tg_bytes);
 }
 
 // ---------------------------------------------------------------- routed linear

@@ -45,6 +45,15 @@
 //   p6p_gdn_out: DYNAMO_NO_P6P_GDN_OUT env + rollback, gemv_p6p_route() routing, R=1..8 0-bit parity (fp16/bf16 scales,
 //                Qwen4 + edge shapes, all epilogues, forced split_k) + linear() StrictGemv parity.
 //   bench_p6p_gemv : on demand (`bench_p6p_gemv [cycles]`): paired ABBA baseline vs P6O vs P6P on Qwen4 shapes R=1..8.
+//   p6q_a8     : P6Q A8 — int32 CT layout probe (hoisted epilogue taken), STRICT dyn_dq_wht128_q8_rows == CPU (0-bit q / s_x;
+//                sign modes, BF16 / FP32 in, tiny scales; host check of the division-free quotient), P6Q
+//                dyn_dq_gemm_nax_a8_{i8,i4} (+ no-hoist / runtime-KG / swizzle mode-bit variants) == legacy tile 0-bit
+//                + FP64 own-q oracle (fp16 / bf16 scales, G 64 / 128, KG up to 64,
+//                ragged M / N), BF16 / residual / hc_fuse epilogues 0-bit, BM16 rows == 64x64 rows (M = 1..17), rel L2 vs
+//                FP32-activation reference < 1e-2, DYNAMO_NO_P6Q_A8_NAX env + programmatic rollback == legacy kernels,
+//                DqAMode::Int8, route() unchanged.
+//   bench_p6q  : on demand (`bench_p6q [cycles]`): paired ABBA BF16 NAX vs legacy A8 vs P6Q A8 (+ sub-variants, quantizers),
+//                Qwen4 dense + vocab shapes, M = 16..4096, hot + cold.
 //
 // Usage: test_kernels_dq [path/x.metallib] [test-name [cycles]]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX device.
 
@@ -1097,11 +1106,14 @@ void test_linear() {
     no_i2.i2_nax = false;
     DqOpts a8;
     a8.a8_prefill = true;
+    DqOpts a8_legacy = a8;
+    a8_legacy.p6q_a8_nax = false;
     const Flag flags[] = {{"default", def},
                           {"NO_P6C_DQ_NAX", no_nax},
                           {"NO_P6C_DQ_FUSED_WHT", no_fused},
                           {"NO_P6C_DQ_I2_NAX", no_i2},
-                          {"P6_A8_PREFILL", a8}};
+                          {"P6_A8_PREFILL", a8},
+                          {"A8+NO_P6Q_A8_NAX", a8_legacy}};
     const uint32_t K = 2048, N = 1024;
     for (uint32_t bits : {8u, 4u, 2u}) {
         for (uint32_t rot : {128u, 256u}) {
@@ -4343,6 +4355,771 @@ void test_bench_p6p_gemv() {
     report(ok, "bench_p6p_gemv dispatches completed");
 }
 
+// =====================================================================================================================
+// P6Q: A8 dense NAX — dyn_dq_gemm_nax_a8_{i8,i4} (TG scale tables, hoisted epilogue, L2 swizzle, cooperative BF16
+// store), dyn_dq_gemm_nax_a8_bm16_{i8,i4}, STRICT dyn_dq_wht128_q8_rows; DYNAMO_NO_P6Q_A8_NAX rollback.
+// =====================================================================================================================
+uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// CPU twin of dyn_dq_wht128_q8_rows on a rotated FP32 x~ [M, K]: s_x = amax / 127, q = clamp(rne(x~ / s_x), +-127).
+void cpu_q8(const float* xt, uint32_t M, uint32_t K, std::vector<int8_t>* q, std::vector<float>* sx) {
+    q->assign(size_t(M) * K, 0);
+    sx->assign(size_t(M) * (K / 128), 0.0f);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t b = 0; b < K / 128; ++b) {
+            const float* v = xt + size_t(m) * K + b * 128;
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[i]));
+            const float s = amax / 127.0f;
+            (*sx)[size_t(m) * (K / 128) + b] = s;
+            for (uint32_t i = 0; i < 128; ++i) {
+                (*q)[size_t(m) * K + b * 128 + i] =
+                    s > 0.0f ? int8_t(std::clamp(std::nearbyint(v[i] / s), -127.0f, 127.0f)) : int8_t(0);
+            }
+        }
+    }
+}
+
+// LLM-like activations: ~N(0, 1) (Box-Muller) with ~1% outlier channels x 20 (heavy tail).
+std::vector<float> llm_act(uint32_t M, uint32_t K, uint64_t seed) {
+    Rng r(seed);
+    std::vector<float> chan(K);
+    for (auto& c : chan) c = r.uni() < 0.01 ? 20.0f : 1.0f;
+    std::vector<float> v(size_t(M) * K);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const double u1 = std::max(r.uni(), 1e-12), u2 = r.uni();
+        v[i] = float(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2)) * chan[i % K];
+    }
+    return v;
+}
+
+DqNaxParams a8_params(const DqWeight& w, uint32_t M, uint32_t mode) {
+    DqNaxParams p{};
+    p.M = M;
+    p.N = w.n;
+    p.K = w.k;
+    p.G = w.group_size;
+    p.x_stride = w.k;
+    p.y_stride = w.n;
+    p.mode = mode | (w.scale_bf16 ? kDqScaleBf16 : 0u);
+    return p;
+}
+
+// Direct A8 GEMM dispatch (BM = 64 | 16) with the host's threadgroup sizing; bufs = {w, s, q, s_x, y, hc_x, hc_inj}.
+void a8_dispatch(MetalCommandStream& s, const MetalPipeline& mp, uint32_t bm, const DqNaxParams& p,
+                 const BufferView* bufs, uint32_t tg_bytes = 0) {
+    s.dispatch_threadgroups(mp, cdiv(p.N, kDqNaxBN), cdiv(p.M, bm), 1u, kDqNaxThreads, 1u, 1u, bufs, 7u, &p, sizeof(p),
+                            tg_bytes ? tg_bytes : dq_nax_a8_tg_bytes(bm, p.K / p.G, p.G));
+}
+
+// Direct quantizer dispatch (q8 NB = nb | legacy prefill nb = 1); bufs = {x, sign bits, q, s_x}.
+void q8_dispatch(MetalCommandStream& s, const MetalPipeline& mp, uint32_t nb, const DqRotParams& p,
+                 const BufferView* bufs) {
+    s.dispatch_threadgroups(mp, cdiv(p.rows * (p.cols / 128), 8 * nb), 1u, 1u, 256u, 1u, 1u, bufs, 4u, &p, sizeof(p), 0u);
+}
+
+DqRotParams q8_params(uint32_t M, uint32_t K, const DqSigns& sg, bool x_f32) {
+    DqRotParams p;
+    p.rows = M;
+    p.cols = K;
+    p.x_stride = K;
+    p.out_stride = K;
+    p.sign_mode = sg.mode;
+    p.flags = x_f32 ? kDqRotInF32 : 0u;
+    p.seed_lo = uint32_t(sg.seed);
+    p.seed_hi = uint32_t(sg.seed >> 32);
+    return p;
+}
+
+bool same_bytes(const Buf& a, const Buf& b, uint64_t bytes) { return std::memcmp(a.as<void>(), b.as<void>(), bytes) == 0; }
+
+void test_p6q_a8() {
+    std::printf("\n-- p6q_a8: P6Q A8 dense NAX (64x64 + BM16) == legacy A8 tile (0-bit), STRICT q8 quantizer == CPU (0-bit), "
+                "FP64 oracles, DYNAMO_NO_P6Q_A8_NAX --\n");
+    const DqOpts saved = DK().opts();
+    {
+        const char* ev = std::getenv("DYNAMO_NO_P6Q_A8_NAX");
+        const bool env_off = ev != nullptr && ev[0] != '\0' && !(ev[0] == '0' && ev[1] == '\0');
+        report(saved.p6q_a8_nax == !env_off, "env-initialized DqKernels: p6q_a8_nax = %d (DYNAMO_NO_P6Q_A8_NAX %s)",
+               int(saved.p6q_a8_nax), ev ? ev : "unset");
+    }
+    DqOpts p6q_on = saved;  // the P6Q checks below run with P6Q on regardless of the env (rollback covered in (7))
+    p6q_on.p6q_a8_nax = true;
+    DK().set_opts(p6q_on);
+    // ---------------- (1) int32 destination layout probe: the hoisted epilogue must be the path actually taken ----------------
+    {
+        MetalPipeline pr;
+        if (!g_gpu->dev->get_pipeline("dyn_dq_nax_a8_layout_probe", &pr).ok()) {
+            report(false, "missing dyn_dq_nax_a8_layout_probe");
+        } else {
+            Buf qa = make_buf(128 * 64), wq = make_buf(128 * 64), out = make_buf((128 * 40 + 128 * 10) * 4);
+            const uint32_t dummy = 0;
+            const BufferView b[3] = {qa.view(), wq.view(), out.view()};
+            const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                s.dispatch_threadgroups(pr, 1u, 1u, 1u, 128u, 1u, 1u, b, 3u, &dummy, sizeof(dummy), 0u);
+                return Status::Ok();
+            });
+            const uint32_t* o = out.as<uint32_t>();
+            uint32_t n_hoist = 0;
+            std::vector<int> cov(64 * 64, 0), cov16(16 * 64, 0);
+            for (uint32_t t = 0; t < 128; ++t) {
+                n_hoist += o[40 * t] == 1u;
+                const uint32_t cap = std::min(o[40 * t + 7], 32u);
+                for (uint32_t i = 0; i < cap; ++i) {
+                    const uint32_t rc = o[40 * t + 8 + i], r = rc >> 16, c = rc & 0xFFFFu;
+                    if (r < 64 && c < 64) ++cov[r * 64 + c];
+                }
+                const uint32_t* o16 = o + 128 * 40 + 10 * t;
+                for (uint32_t i = 0; i < std::min(o16[0], 8u); ++i) {
+                    const uint32_t rc = o16[2 + i], r = rc >> 16, c = rc & 0xFFFFu;
+                    if (((o16[1] >> i) & 1u) != 0 && r < 16 && c < 64) ++cov16[r * 64 + c];
+                }
+            }
+            const bool cover = std::all_of(cov.begin(), cov.end(), [](int v) { return v == 1; });
+            const bool cover16 = std::all_of(cov16.begin(), cov16.end(), [](int v) { return v == 1; });
+            report(st.ok() && n_hoist == 128 && cover && cover16,
+                   "a8 int32 CT layout: 64x64 hoist (4-aligned col pairs x 4 rows) on %u/128 threads (cap %u; t0 c_lo %u "
+                   "c_hi %u rows %u,%u,%u,%u; t1 rows %u,%u,%u,%u), covers 64x64 once: %s | 16x64 cap %u (t0 elem0 r%u c%u) "
+                   "covers once: %s",
+                   n_hoist, o[7], o[1], o[2], o[3], o[4], o[5], o[6], o[43], o[44], o[45], o[46], cover ? "yes" : "NO",
+                   o[128 * 40], o[128 * 40 + 2] >> 16, o[128 * 40 + 2] & 0xFFFFu, cover16 ? "yes" : "NO");
+        }
+    }
+    MetalPipeline pq8, pi8s;
+    const bool have_q8 = DK().pipeline(DqKernel::Wht128Q8Rows, &pq8).ok() &&
+                         DK().pipeline(DqKernel::Wht128I8sPrefill, &pi8s).ok();
+    if (!have_q8) {
+        report(false, "missing dyn_dq_wht128_q8_rows / dyn_dq_wht128_i8s_prefill");
+        DK().set_opts(saved);
+        return;
+    }
+    // ---------------- (2a) host: the quantizer's division-free quotient == the IEEE quotient (rint'ed) ----------------
+    {
+        // r = RN(1/s), q0 = RN(v r), two steps q' = RN(q + fma(-q, s, v) r) (tiny s: on (v 2^64, s 2^64)). Random blocks
+        // (s = amax / 127, |v| <= amax) plus adversarial near-ties v = (k + 1/2) s +- a few ulps.
+        Rng rng(0x9A8C);
+        uint64_t n = 0, quot_diff = 0, q_diff = 0, zero_sign = 0;
+        auto check = [&](float v, float s) {
+            const float k = s < 0x1p-100f ? 0x1p64f : 1.0f;  // the kernel's exact tiny-s rescale
+            const float ss = s * k, vs = v * k;
+            const float r = 1.0f / ss;
+            const float q0 = vs * r;
+            const float q1 = std::fma(std::fma(-q0, ss, vs), r, q0);
+            const float qm = std::fma(std::fma(-q1, ss, vs), r, q1);
+            const float qd = v / s;
+            ++n;
+            // Values must match exactly; only the sign of a zero quotient may differ (v = -0: IEEE -0 / s = -0, the fma
+            // steps give +0) — irrelevant, char(rint(+-0)) = 0.
+            const bool diff = !(qm == qd);
+            if (diff && quot_diff == 0) {
+                note("first quotient diff: v %a s %a: division-free %a vs IEEE %a", double(v), double(s), double(qm),
+                     double(qd));
+            }
+            quot_diff += diff;
+            zero_sign += !diff && fbits(qm) != fbits(qd);
+            q_diff += std::clamp(std::nearbyint(qm), -127.0f, 127.0f) != std::clamp(std::nearbyint(qd), -127.0f, 127.0f);
+        };
+        for (int i = 0; i < (1 << 23); ++i) {
+            // 1 in 4 blocks tiny (amax 2^-135 .. 2^-95: s subnormal / below the 2^-100 rescale threshold).
+            const float amax = float(std::ldexp(0.5 + rng.uni(), (i & 3) == 0 ? rng.irange(-135, -95) : rng.irange(-30, 30)));
+            const float s = amax / 127.0f;
+            for (int j = 0; j < 4; ++j) check(float(rng.sym()) * amax, s);
+            const float k = float(rng.irange(-127, 126)) + 0.5f;
+            float t = k * s;
+            for (int u = 0; u < 3; ++u) t = std::nextafter(t, -INFINITY);
+            for (int u = 0; u < 7; ++u, t = std::nextafter(t, INFINITY)) check(t, s);
+        }
+        report(quot_diff == 0 && q_diff == 0,
+               "q8 division-free quotient (2-step Markstein): %llu (v, s) pairs incl. near-ties and tiny s: quotient value "
+               "diffs %llu (+-0 sign only: %llu), q diffs %llu",
+               (unsigned long long)n, (unsigned long long)quot_diff, (unsigned long long)zero_sign,
+               (unsigned long long)q_diff);
+    }
+    // ---------------- (2) STRICT q8 quantizer: q and s_x bit-identical to the CPU reference ----------------
+    struct QCase {
+        uint32_t M, K, smode;
+        bool f32, tiny;  // tiny: FP32 blocks scaled by 1e-26 .. 1e-32 => s_x on both sides of the 2^-100 IEEE guard
+    };
+    const QCase qcases[] = {{130, 2048, 2, false, false}, {7, 384, 1, false, false}, {33, 4096, 0, true, false},
+                            {5, 640, 2, true, false},     {1, 128, 1, false, false}, {4, 640, 1, true, true}};
+    for (const QCase& c : qcases) {
+        std::vector<float> xf = llm_act(c.M, c.K, 0x9A + c.M + c.K);
+        if (c.tiny) {
+            const float f[5] = {1e-26f, 1e-28f, 1e-30f, 1e-31f, 1e-32f};
+            for (size_t i = 0; i < xf.size(); ++i) xf[i] *= f[(i % c.K) / 128 % 5];
+        }
+        std::vector<float> xr = xf;
+        Buf dx;
+        if (c.f32) {
+            dx = upload_vec(xf);
+        } else {
+            const std::vector<uint16_t> xb = to_bf(xf);
+            xr = from_bf(xb);
+            dx = upload_vec(xb);
+        }
+        const HostSigns hs = make_signs(c.smode, c.K, 0xC0FFEEull + c.K);
+        Buf dbits = upload_vec(hs.bits);
+        std::vector<float> xt(size_t(c.M) * c.K);
+        for (uint32_t m = 0; m < c.M; ++m) cpu_rotate_row(xr.data() + size_t(m) * c.K, xt.data() + size_t(m) * c.K, c.K, 128, hs);
+        std::vector<int8_t> qr;
+        std::vector<float> sr;
+        cpu_q8(xt.data(), c.M, c.K, &qr, &sr);
+        const uint64_t qb = uint64_t(c.M) * c.K, sb = uint64_t(c.M) * (c.K / 128) * 4;
+        Buf q = make_buf(qb), sx = make_buf(sb), ql = make_buf(qb), sl = make_buf(sb);
+        const DqSigns dsg = dev_signs(hs, &dbits);
+        RUN_OK("q8 quantizers", {
+            DqI8sArgs a;
+            a.x = dx.view();
+            a.signs = dsg;
+            a.act.q = q.view();
+            a.act.s_x = sx.view();
+            a.rows = c.M;
+            a.cols = c.K;
+            a.x_f32 = c.f32;
+            const Status st = DK().wht_i8s_prefill(s, a);  // P6Q => dyn_dq_wht128_q8_rows
+            if (!st.ok()) return st;
+            const DqRotParams p = q8_params(c.M, c.K, dsg, c.f32);
+            const BufferView bl[4] = {dx.view(), dsg.mode == 1 ? dbits.view() : dx.view(), ql.view(), sl.view()};
+            q8_dispatch(s, pi8s, 1, p, bl);
+            return Status::Ok();
+        });
+        const bool q_eq = std::memcmp(q.as<void>(), qr.data(), size_t(qb)) == 0;
+        const bool s_eq = std::memcmp(sx.as<void>(), sr.data(), size_t(sb)) == 0;
+        size_t legacy_flips = 0, q_ne = 0;
+        int legacy_max = 0;
+        for (size_t i = 0; i < size_t(qb); ++i) {
+            const int d = std::abs(int(ql.as<int8_t>()[i]) - int(qr[i]));
+            legacy_flips += d != 0;
+            legacy_max = std::max(legacy_max, d);
+            q_ne += q.as<int8_t>()[i] != qr[i];
+        }
+        float smin = INFINITY;
+        for (float v : sr) smin = std::min(smin, v);
+        report(q_eq && s_eq && (c.tiny || legacy_max <= 1),
+               "q8 M=%3u K=%4u sign_mode %u %s%s: q %s (%zu diffs), s_x %s vs CPU (0-bit; min s_x %.2e) | legacy FAST "
+               "i8s: %zu flips (max |dq| %d)",
+               c.M, c.K, c.smode, c.f32 ? "FP32" : "BF16", c.tiny ? " tiny" : "", q_eq ? "==" : "!=", q_ne,
+               s_eq ? "==" : "!=", double(smin), legacy_flips, legacy_max);
+    }
+    // ---------------- (3) A8 GEMM: P6Q (+ every benchmark sub-variant) == legacy tile, FP64 own-q oracle ----------------
+    struct GCase {
+        uint32_t n, k, m, g;
+    };
+    const GCase gcases[] = {{2048, 2048, 130, 128}, {200, 2048, 130, 128}, {192, 4096, 70, 128},
+                            {136, 8192, 64, 128},   {256, 4096, 72, 64},   {320, 2048, 129, 64}};
+    for (uint32_t bits : {8u, 4u}) {
+        MetalPipeline p64, p16;
+        if (!DK().pipeline(dq_nax_a8_kernel(bits), &p64).ok() || !DK().pipeline(dq_nax_a8_bm16_kernel(bits), &p16).ok()) {
+            report(false, "missing dyn_dq_gemm_nax_a8{,_bm16}_%s", bits_name(bits));
+            continue;
+        }
+        for (int sbf = 0; sbf < 2; ++sbf) {
+            for (const GCase& c : gcases) {
+                const uint32_t M = c.m, N = c.n, K = c.k;
+                HostW w = make_w(N, K, bits, c.g, 0x6A8 + bits * 7 + N + K + c.g + sbf, sbf != 0);
+                DevW d = upload(w);
+                const std::vector<float> xf = llm_act(M, K, 0x51 + K + M);
+                const std::vector<uint16_t> xb = to_bf(xf);
+                Buf dx = upload_vec(xb), dbits = make_buf(16);
+                Buf q = make_buf(uint64_t(M) * K), sx = make_buf(uint64_t(M) * (K / 128) * 4);
+                RUN_OK("a8 quant", {
+                    DqI8sArgs a;
+                    a.x = dx.view();
+                    a.act.q = q.view();
+                    a.act.s_x = sx.view();
+                    a.rows = M;
+                    a.cols = K;
+                    return DK().wht_i8s_prefill(s, a);
+                });
+                // Variants (out_f32): 0 legacy | 1 P6Q | 2 no-hoist | 3 runtime KG | 4 swz 0 | 5 swz 2 | 6 swz 4 |
+                //                    7 no-hoist + runtime KG.
+                constexpr uint32_t kNv = 8;
+                const uint32_t modes[kNv] = {kDqModeNoP6qA8, 0u, kDqModeP6qA8NoHoist, kDqModeP6qA8RtKg,
+                                             1u << kDqModeP6qA8SwzShift, 3u << kDqModeP6qA8SwzShift,
+                                             5u << kDqModeP6qA8SwzShift, kDqModeP6qA8NoHoist | kDqModeP6qA8RtKg};
+                const uint64_t yb = uint64_t(M) * N * 4;
+                std::vector<Buf> ys;
+                for (uint32_t v = 0; v < kNv; ++v) ys.push_back(make_buf(yb));
+                RUN_OK("a8 gemm variants", {
+                    for (uint32_t v = 0; v < kNv; ++v) {
+                        const DqNaxParams p = a8_params(d.w, M, modes[v] | kDqModeOutF32);
+                        const BufferView b[7] = {d.w.q, d.w.scales, q.view(), sx.view(), ys[v].view(), ys[v].view(),
+                                                 ys[v].view()};
+                        a8_dispatch(s, p64, kDqNaxBM, p, b);
+                    }
+                    return Status::Ok();
+                });
+                uint32_t n_eq = 0;
+                for (uint32_t v = 1; v < kNv; ++v) n_eq += same_bytes(ys[0], ys[v], yb) ? 1u : 0u;
+                // FP64 oracle on the quantized activations (exact int32 chunk sums).
+                std::vector<double> ref(size_t(M) * N);
+                const int8_t* qp = q.as<int8_t>();
+                const float* sxp = sx.as<float>();
+                const HostW* wp = &w;
+                double* rp = ref.data();
+                const uint32_t G = c.g, KG = K / G;
+                dispatch_apply(N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+                    for (uint32_t m = 0; m < M; ++m) {
+                        double acc = 0;
+                        for (uint32_t g = 0; g < KG; ++g) {
+                            int64_t cs = 0;
+                            for (uint32_t k = g * G; k < (g + 1) * G; ++k)
+                                cs += int64_t(wp->q[n * K + k]) * int64_t(qp[size_t(m) * K + k]);
+                            acc += double(sxp[size_t(m) * (K / 128) + (g * G) / 128]) * double(wp->scale(uint32_t(n), g)) *
+                                   double(cs);
+                        }
+                        rp[size_t(m) * N + n] = acc;
+                    }
+                });
+                const Err e = compare(ref, std::vector<float>(ys[1].as<float>(), ys[1].as<float>() + size_t(M) * N));
+                if (n_eq != kNv - 1) {
+                    for (uint32_t v = 1; v < kNv; ++v) {
+                        if (!same_bytes(ys[0], ys[v], yb)) note("variant %u differs from legacy", v);
+                    }
+                }
+                report(n_eq == kNv - 1 && e.rel_l2 <= 1e-5,
+                       "a8_%s %s G=%3u [%4u->%4u] M=%3u: P6Q / no-hoist / rt-KG / swz 0,2,4 / no-hoist+rt-KG == legacy tile 0-bit: "
+                       "%u/%u | vs own-q FP64 oracle rel_l2 %.1e",
+                       bits_name(bits), sbf ? "bf16s" : "fp16s", c.g, K, N, M, n_eq, kNv - 1, e.rel_l2);
+            }
+        }
+        // ---------------- (4) epilogues: BF16 (cooperative tile store) / residual / hc_fuse == legacy, 0-bit ----------------
+        {
+            const uint32_t M = 130, N = 2048, K = 2048, HC = 4;
+            HostW w = make_w(N, K, bits, 128, 0xE91 + bits);
+            DevW d = upload(w);
+            Buf dx = upload_vec(to_bf(llm_act(M, K, 0xE92)));
+            Buf q = make_buf(uint64_t(M) * K), sx = make_buf(uint64_t(M) * (K / 128) * 4);
+            RUN_OK("a8 quant (epilogues)", {
+                DqI8sArgs a;
+                a.x = dx.view();
+                a.act.q = q.view();
+                a.act.s_x = sx.view();
+                a.rows = M;
+                a.cols = K;
+                return DK().wht_i8s_prefill(s, a);
+            });
+            const std::vector<uint16_t> y0 = to_bf(rand_vec(size_t(M) * N, 0xE93, 1.0));
+            const std::vector<uint16_t> hx0 = to_bf(rand_vec(size_t(M) * HC * N, 0xE94, 1.0));
+            const std::vector<uint16_t> inj = to_bf(rand_vec(size_t(M) * HC, 0xE95, 1.0));
+            Buf dinj = upload_vec(inj);
+            const char* names[3] = {"bf16", "residual", "hc_fuse"};
+            for (int ep = 0; ep < 3; ++ep) {
+                Buf y[2] = {upload_vec(y0), upload_vec(y0)};
+                Buf hx[2] = {upload_vec(hx0), upload_vec(hx0)};
+                RUN_OK("a8 epilogues", {
+                    for (int v = 0; v < 2; ++v) {
+                        DqNaxParams p = a8_params(d.w, M, (v == 0 ? kDqModeNoP6qA8 : 0u) |
+                                                              (ep == 1 ? kDqModeResidual : ep == 2 ? kDqModeHcFuse : 0u));
+                        p.hc_count = ep == 2 ? HC : 0u;
+                        p.hc_row_stride = HC * N;
+                        p.inj_stride = HC;
+                        const BufferView b[7] = {d.w.q, d.w.scales, q.view(), sx.view(), y[v].view(), hx[v].view(),
+                                                 dinj.view()};
+                        a8_dispatch(s, p64, kDqNaxBM, p, b);
+                    }
+                    return Status::Ok();
+                });
+                const bool eq = same_bytes(y[0], y[1], uint64_t(M) * N * 2) &&
+                                same_bytes(hx[0], hx[1], uint64_t(M) * HC * N * 2);
+                report(eq, "a8_%s epilogue %-8s [2048->2048] M=130 (interior + edge tiles): P6Q == legacy (y%s) 0-bit",
+                       bits_name(bits), names[ep], ep == 2 ? " + hc_x" : "");
+            }
+        }
+        // ---------------- (5) BM16: rows == the 64 x 64 P6Q rows (exact int32 chunks => 0-bit), FP32 + BF16 out ----------------
+        struct BCase {
+            uint32_t n, k, g;
+        };
+        // [K, G] = [4096, 64]: KG = 64 => two 32-group windows in the BM16 TG-table path.
+        const BCase bcases[] = {{2048, 2048, 128}, {200, 2048, 128}, {200, 4096, 64}};
+        for (int sbf = 0; sbf < 2; ++sbf) {
+            for (const BCase& bc : bcases) {
+                const uint32_t N = bc.n, K = bc.k, Mx = 17;
+                HostW w = make_w(N, K, bits, bc.g, 0xB16 + bits + N + K + bc.g + sbf, sbf != 0);
+                DevW d = upload(w);
+                Buf dx = upload_vec(to_bf(llm_act(Mx, K, 0xB17)));
+                Buf q = make_buf(uint64_t(Mx) * K), sx = make_buf(uint64_t(Mx) * (K / 128) * 4);
+                RUN_OK("a8 quant (bm16)", {
+                    DqI8sArgs a;
+                    a.x = dx.view();
+                    a.act.q = q.view();
+                    a.act.s_x = sx.view();
+                    a.rows = Mx;
+                    a.cols = K;
+                    return DK().wht_i8s_prefill(s, a);
+                });
+                uint32_t n_ok = 0, n_cases = 0;
+                std::string bad_at;
+                for (uint32_t M : {1u, 2u, 5u, 6u, 8u, 11u, 16u, 17u}) {
+                    for (int obf = 0; obf < 2; ++obf) {
+                        const uint64_t yb = uint64_t(M) * N * (obf ? 2 : 4);
+                        Buf y64 = make_buf(yb), y16 = make_buf(yb), yr = make_buf(yb), y16n = make_buf(yb);
+                        RUN_OK("a8 bm16", {
+                            const DqNaxParams p = a8_params(d.w, M, obf ? 0u : kDqModeOutF32);
+                            const DqNaxParams pn = a8_params(d.w, M, (obf ? 0u : kDqModeOutF32) | kDqModeP6qA8RtKg);
+                            const BufferView b64[7] = {d.w.q, d.w.scales, q.view(), sx.view(), y64.view(), y64.view(), y64.view()};
+                            const BufferView b16[7] = {d.w.q, d.w.scales, q.view(), sx.view(), y16.view(), y16.view(), y16.view()};
+                            const BufferView b16n[7] = {d.w.q, d.w.scales, q.view(), sx.view(), y16n.view(), y16n.view(), y16n.view()};
+                            a8_dispatch(s, p64, kDqNaxBM, p, b64);
+                            a8_dispatch(s, p16, kDqNaxBm16, p, b16);
+                            a8_dispatch(s, p16, kDqNaxBm16, pn, b16n);  // BM16 runtime-KG loop
+                            DqGemmNaxA8Args g;  // routed: BM16 for M <= 16, else 64 x 64
+                            g.w = d.w;
+                            g.act.q = q.view();
+                            g.act.s_x = sx.view();
+                            g.y = yr.view();
+                            g.rows = M;
+                            g.out_f32 = obf == 0;
+                            return DK().gemm_nax_a8(s, g);
+                        });
+                        ++n_cases;
+                        const bool ok = same_bytes(y64, y16, yb) && same_bytes(y64, yr, yb) && same_bytes(y64, y16n, yb) &&
+                                        DK().nax_a8_tile(M, bits) == (M <= 16 ? DqKernels::NaxTile::Bm16
+                                                                               : DqKernels::NaxTile::T64x64);
+                        n_ok += ok ? 1u : 0u;
+                        if (!ok) bad_at += " M=" + std::to_string(M) + (obf ? "/bf16" : "/f32");
+                    }
+                }
+                report(n_ok == n_cases, "a8_bm16_%s %s G=%3u [%4u->%4u] M = 1..17: bm16 (+ rt-KG) == 64x64 P6Q rows 0-bit, "
+                       "routed tile ok: %u/%u%s", bits_name(bits), sbf ? "bf16s" : "fp16s", bc.g, K, N, n_ok, n_cases,
+                       bad_at.c_str());
+            }
+        }
+    }
+    // ---------------- (6) accuracy vs the FP32-activation reference (lossy A8; target rel_l2 < 1e-2) ----------------
+    for (uint32_t bits : {8u, 4u}) {
+        for (uint32_t K : {2048u, 4096u}) {
+            const uint32_t M = 128, N = 2048;
+            HostW w = make_w(N, K, bits, 128, 0xACC + bits + K);
+            DevW d = upload(w);
+            const std::vector<float> xf = llm_act(M, K, 0xACD + K);
+            const std::vector<uint16_t> xb = to_bf(xf);
+            const std::vector<float> xr = from_bf(xb);
+            const HostSigns hs = make_signs(1, K, 0x5167 + K);
+            Buf dbits = upload_vec(hs.bits), dx = upload_vec(xb);
+            std::vector<float> xt(size_t(M) * K), xa(xt.size());
+            for (uint32_t m = 0; m < M; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+            for (size_t i = 0; i < xt.size(); ++i) xa[i] = rA(xt[i]);
+            Buf q = make_buf(uint64_t(M) * K), sx = make_buf(uint64_t(M) * (K / 128) * 4), y = make_buf(uint64_t(M) * N * 4);
+            RUN_OK("a8 accuracy", {
+                DqI8sArgs a;
+                a.x = dx.view();
+                a.signs = dev_signs(hs, &dbits);
+                a.act.q = q.view();
+                a.act.s_x = sx.view();
+                a.rows = M;
+                a.cols = K;
+                Status st = DK().wht_i8s_prefill(s, a);
+                if (!st.ok()) return st;
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                DqGemmNaxA8Args g;
+                g.w = d.w;
+                g.act = a.act;
+                g.y = y.view();
+                g.rows = M;
+                g.out_f32 = true;
+                return DK().gemm_nax_a8(s, g);
+            });
+            const std::vector<double> ref = oracle(w, xt, M, K, all_rows(N));
+            const Err e = compare(ref, std::vector<float>(y.as<float>(), y.as<float>() + size_t(M) * N));
+            const std::vector<double> ref_bf = oracle(w, xa, M, K, all_rows(N));
+            std::vector<float> bfo(ref_bf.begin(), ref_bf.end());
+            const Err eb = compare(ref, bfo);
+            report(e.rel_l2 < 1e-2, "a8_%s [%u->%u] M=%u LLM-like (1%% x20 outlier channels): rel L2 vs FP32-activation "
+                   "reference %.2e (< 1e-2) | BF16-activation NAX for comparison %.2e", bits_name(bits), K, N, M,
+                   e.rel_l2, eb.rel_l2);
+        }
+    }
+    // ---------------- (7) options: env parse, programmatic rollback == legacy kernels, DqAMode::Int8, route() ----------------
+    {
+        const char* prev = std::getenv("DYNAMO_NO_P6Q_A8_NAX");
+        const std::string prev_s = prev ? prev : "";
+        unsetenv("DYNAMO_NO_P6Q_A8_NAX");
+        const bool def_on = dq_opts_from_env().p6q_a8_nax;
+        setenv("DYNAMO_NO_P6Q_A8_NAX", "1", 1);
+        const bool one_off = !dq_opts_from_env().p6q_a8_nax;
+        setenv("DYNAMO_NO_P6Q_A8_NAX", "0", 1);
+        const bool zero_on = dq_opts_from_env().p6q_a8_nax;
+        if (prev) {
+            setenv("DYNAMO_NO_P6Q_A8_NAX", prev_s.c_str(), 1);
+        } else {
+            unsetenv("DYNAMO_NO_P6Q_A8_NAX");
+        }
+        report(def_on && one_off && zero_on && DqOpts{}.p6q_a8_nax && !DqOpts{}.a8_prefill,
+               "DYNAMO_NO_P6Q_A8_NAX: unset -> p6q on, =1 -> off, =0 -> on; DqOpts defaults p6q on, a8_prefill off (opt-in)");
+        // Rollback (programmatic) == the legacy kernels, bit for bit; P6Q default == DqAMode::Int8 via gemm_nax().
+        const uint32_t M = 130, N = 640, K = 2048;
+        bool ok = true;
+        std::string why;
+        for (uint32_t bits : {8u, 4u}) {
+            HostW w = make_w(N, K, bits, 128, 0x7B + bits);
+            DevW d = upload(w);
+            Buf dx = upload_vec(to_bf(llm_act(M, K, 0x7C)));
+            const uint64_t qb = uint64_t(M) * K, sb = uint64_t(M) * (K / 128) * 4, yb = uint64_t(M) * N * 2;
+            Buf qp = make_buf(qb), sp = make_buf(sb), qr = make_buf(qb), sr = make_buf(sb), ql = make_buf(qb), sl = make_buf(sb);
+            for (uint32_t rows : {M, 12u}) {
+                Buf yp = make_buf(yb), yi = make_buf(yb), yr = make_buf(yb), yl = make_buf(yb);
+                DqKernels::NaxTile t_on = DqKernels::NaxTile::T64x64, t_off = DqKernels::NaxTile::Bm16;
+                auto quant = [&](const Buf& q, const Buf& sx) {
+                    return [&, qv = q.view(), sv = sx.view()](MetalCommandStream& s) -> Status {
+                        DqI8sArgs a;
+                        a.x = dx.view();
+                        a.act.q = qv;
+                        a.act.s_x = sv;
+                        a.rows = M;
+                        a.cols = K;
+                        return DK().wht_i8s_prefill(s, a);
+                    };
+                };
+                auto gemm = [&](const Buf& q, const Buf& sx, const Buf& y, bool via_int8) {
+                    return [&, qv = q.view(), sv = sx.view(), yv = y.view(), via_int8](MetalCommandStream& s) -> Status {
+                        if (via_int8) {
+                            DqGemmNaxArgs g;
+                            g.w = d.w;
+                            g.x = qv;
+                            g.s_x = sv;
+                            g.y = yv;
+                            g.rows = rows;
+                            g.amode = DqAMode::Int8;
+                            return DK().gemm_nax(s, g);
+                        }
+                        DqGemmNaxA8Args g;
+                        g.w = d.w;
+                        g.act.q = qv;
+                        g.act.s_x = sv;
+                        g.y = yv;
+                        g.rows = rows;
+                        return DK().gemm_nax_a8(s, g);
+                    };
+                };
+                DqOpts on = saved;
+                on.p6q_a8_nax = true;
+                DqOpts off = saved;
+                off.p6q_a8_nax = false;
+                DK().set_opts(on);
+                t_on = DK().nax_a8_tile(rows, bits);
+                Status st = run_frame(quant(qp, sp));
+                if (st.ok()) st = run_frame(gemm(qp, sp, yp, false));
+                if (st.ok()) st = run_frame(gemm(qp, sp, yi, true));
+                DK().set_opts(off);
+                t_off = DK().nax_a8_tile(rows, bits);
+                if (st.ok()) st = run_frame(quant(qr, sr));
+                if (st.ok()) st = run_frame(gemm(qr, sr, yr, false));
+                // Direct legacy kernels: FAST prefill quantizer + the legacy tile (DQ_MODE_NO_P6Q_A8), on the same inputs.
+                if (st.ok()) {
+                    st = run_frame([&](MetalCommandStream& s) -> Status {
+                        const BufferView bq[4] = {dx.view(), dx.view(), ql.view(), sl.view()};
+                        q8_dispatch(s, pi8s, 1, q8_params(M, K, DqSigns{}, false), bq);
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        MetalPipeline mp;
+                        const Status pst = DK().pipeline(dq_nax_a8_kernel(bits), &mp);
+                        if (!pst.ok()) return pst;
+                        const BufferView b[7] = {d.w.q, d.w.scales, ql.view(), sl.view(), yl.view(), yl.view(), yl.view()};
+                        a8_dispatch(s, mp, kDqNaxBM, a8_params(d.w, rows, kDqModeNoP6qA8), b);
+                        return Status::Ok();
+                    });
+                }
+                DK().set_opts(saved);
+                const bool good = st.ok() && same_bytes(yp, yi, yb) && same_bytes(qr, ql, qb) && same_bytes(sr, sl, sb) &&
+                                  same_bytes(yr, yl, yb) &&
+                                  t_on == (rows <= 16 ? DqKernels::NaxTile::Bm16 : DqKernels::NaxTile::T64x64) &&
+                                  t_off == DqKernels::NaxTile::T64x64;
+                if (!good) why += std::string(" ") + bits_name(bits) + " rows=" + std::to_string(rows) + (st.ok() ? "" : " " + st.message);
+                ok &= good;
+            }
+        }
+        report(ok, "programmatic rollback: p6q off => legacy FAST quantizer + legacy 64x64 tile (0-bit), no BM16; p6q on: "
+               "gemm_nax(DqAMode::Int8) == gemm_nax_a8 (0-bit), BM16 for rows <= 16%s", why.c_str());
+        {
+            // The fused bfloat-A argmax must reject int8 activations (it would read q bytes as bfloat).
+            HostW w = make_w(256, 256, 8, 128, 0xA4);
+            DevW d = upload(w);
+            Buf xq = make_buf(4 * 256), scratch = make_buf(4096), oid = make_buf(16), oval = make_buf(16);
+            const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+                DqGemmNaxArgmaxArgs a;
+                a.w = d.w;
+                a.x = xq.view();
+                a.scratch = scratch.view();
+                a.out_id = oid.view();
+                a.out_val = oval.view();
+                a.rows = 4;
+                a.amode = DqAMode::Int8;
+                return DK().gemm_nax_bm16_argmax(s, a);
+            });
+            report(!st.ok(), "gemm_nax_bm16_argmax rejects DqAMode::Int8 (%s)", st.ok() ? "accepted!" : st.message.c_str());
+        }
+        // route(): A8 stays opt-in (a8_prefill) and M >= 64; p6q never changes the route.
+        bool r_ok = true;
+        for (int a8 = 0; a8 < 2; ++a8) {
+            for (int pq = 0; pq < 2; ++pq) {
+                DqOpts o = saved;
+                o.a8_prefill = a8 != 0;
+                o.p6q_a8_nax = pq != 0;
+                DK().set_opts(o);
+                r_ok &= DK().route(128, 4, 128) == (a8 ? DqRoute::NaxA8 : DqRoute::NaxFused);
+                r_ok &= DK().route(63, 4, 128) == DqRoute::NaxFused;
+                r_ok &= DK().route(8, 4, 128) == DqRoute::StrictGemv;
+                r_ok &= DK().route(128, 4, 256) == DqRoute::NaxPrerot;
+            }
+        }
+        DK().set_opts(saved);
+        report(r_ok, "route(): NaxA8 only with a8_prefill && rows >= 64 && rot 128, independent of p6q_a8_nax");
+    }
+    DK().set_opts(saved);
+}
+
+// On-demand (`test_kernels_dq bench_p6q [cycles]`): within-process paired ABBA (cycle 0 dropped), Qwen4 dense shapes,
+// M = 16 / 128 / 512 / 2048 / 4096 (vocab shapes M <= 512), hot weights (+ cold 1 GiB ring for M <= 128), fp16 scales.
+void test_bench_p6q() {
+    std::printf("\n-- bench_p6q: A8 (int8 x int{8,4} -> int32) P6Q vs legacy A8 vs BF16 NAX, paired ABBA x%u (cycle 0 "
+                "dropped); log macmon alongside --\n", g_bench_cycles);
+    bool ok = true;
+    MetalPipeline pq8, pi8s, pwht;
+    if (!DK().pipeline(DqKernel::Wht128Q8Rows, &pq8).ok() || !DK().pipeline(DqKernel::Wht128I8sPrefill, &pi8s).ok() ||
+        !DK().pipeline(DqKernel::Wht128Rows, &pwht).ok()) {
+        report(false, "bench_p6q: missing quantizer / rotation kernels");
+        return;
+    }
+    struct Shape {
+        uint32_t n, k;
+    };
+    const Shape shapes[] = {{8192, 2048}, {2048, 4096}, {6144, 2048}, {2048, 2048}, {151936, 2048}, {248320, 2048}};
+    const uint32_t Ms[] = {16u, 128u, 512u, 2048u, 4096u};
+    constexpr uint32_t kMaxM = 4096, kMaxK = 4096;
+    constexpr uint64_t kRing = 1ull << 30;
+    // Variants: 0 BF16 NAX (Bf16 A device-direct; production tile: BM16 for M <= 16 else 64x64 P6K) | 1 A8 legacy tile
+    //   (DYNAMO_NO_P6Q_A8_NAX) | 2 A8 P6Q (production: BM16 for M <= 16) | 3 P6Q no-hoist | 4 P6Q runtime KG |
+    //   5 P6Q swz 0 (M > 16) or the 64x64 P6Q tile (M <= 16) | 6 q8 quantizer (P6Q) | 7 legacy FAST i8s quantizer |
+    //   8 BF16 rotation pre-pass (dyn_dq_wht128_rows, BF16 out: what the BF16 path pays instead of the quantizer).
+    constexpr uint32_t kNv = 9;
+    Buf dx = upload_vec(to_bf(llm_act(kMaxM, kMaxK, 0xBE)));
+    Buf xtb = make_buf(uint64_t(kMaxM) * kMaxK * 2);
+    Buf q = make_buf(uint64_t(kMaxM) * kMaxK), sx = make_buf(uint64_t(kMaxM) * (kMaxK / 128) * 4);
+    for (uint32_t bits : {8u, 4u}) {
+        MetalPipeline pbf64, pbf16, pa64, pa16;
+        if (!DK().pipeline(dq_nax_kernel(bits), &pbf64).ok() || !DK().pipeline(dq_nax_bm16_kernel(bits), &pbf16).ok() ||
+            !DK().pipeline(dq_nax_a8_kernel(bits), &pa64).ok() || !DK().pipeline(dq_nax_a8_bm16_kernel(bits), &pa16).ok()) {
+            report(false, "bench_p6q: missing GEMM kernels for %s", bits_name(bits));
+            continue;
+        }
+        for (int temp = 0; temp < 2; ++temp) {
+            double geo[kNv] = {};  // variants 3, 4: M > 16 only
+            double geo_e2e = 0, geo_noswz = 0, geo_64 = 0, geo_q = 0;
+            int n_cases = 0, n_big = 0, n_small = 0;
+            for (const Shape& sh : shapes) {
+                const uint32_t K = sh.k, N = sh.n, G = 128u, KG = K / G;
+                const bool vocab = N > 100000u;
+                const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, G);
+                const uint64_t stride = align_up(wb, 16384) + align_up(sb, 16384);
+                const uint32_t copies = temp == 0 ? 1u : uint32_t(std::max<uint64_t>(2, (kRing + stride - 1) / stride));
+                Buf big = make_buf(stride * copies);
+                std::memset(big.as<void>(), 0x5A, size_t(stride * copies));
+                for (uint32_t c = 0; c < copies; ++c) {
+                    uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * stride + align_up(wb, 16384));
+                    for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = uint16_t(0x2C00);
+                }
+                const uint32_t maxm = vocab ? 512u : kMaxM;
+                Buf y = make_buf(uint64_t(maxm) * N * 2);
+                uint32_t ring = 0;
+                for (uint32_t M : Ms) {
+                    if (M > maxm || (temp == 1 && M > 128u)) continue;
+                    const uint64_t flop = 2ull * M * N * K;
+                    const uint32_t iters = std::max<uint32_t>(2u, uint32_t(std::min<uint64_t>(32, 2000000000000ull / std::max<uint64_t>(flop, 1) / 100 + 1)));
+                    const bool small = M <= kDqNaxBm16MaxRows;
+                    DqNaxParams pb{};
+                    pb.M = M; pb.N = N; pb.K = K; pb.G = G; pb.x_stride = K; pb.y_stride = N; pb.amode = 0;
+                    const DqRotParams pr = q8_params(M, K, DqSigns{}, false);
+                    DqRotParams pw = pr;
+                    pw.flags = kDqRotOutBf16;
+                    // Real quantized activations for this K (the GEMM timings do not depend on them).
+                    const Status qst = run_frame([&](MetalCommandStream& s) -> Status {
+                        const BufferView bq[4] = {dx.view(), dx.view(), q.view(), sx.view()};
+                        q8_dispatch(s, pq8, kDqQ8Nb, pr, bq);  // production quantizer
+                        const BufferView bw[3] = {dx.view(), dx.view(), xtb.view()};
+                        s.dispatch_threadgroups(pwht, cdiv(M * (K / 128), 8), 1u, 1u, 256u, 1u, 1u, bw, 3u, &pw, sizeof(pw), 0u);
+                        return Status::Ok();
+                    });
+                    if (!qst.ok()) {
+                        report(false, "bench_p6q quant: %s", qst.message.c_str());
+                        ok = false;
+                        continue;
+                    }
+                    auto run_v = [&](uint32_t v) -> double {
+                        auto enc = [&](MetalCommandStream& s) -> Status {
+                            for (uint32_t i = 0; i < iters; ++i) {
+                                const uint64_t off = uint64_t(ring++ % copies) * stride;
+                                const BufferView wv = big.at(off, wb), sv = big.at(off + align_up(wb, 16384), sb);
+                                if (v == 0) {
+                                    const BufferView b[7] = {wv, sv, xtb.view(), xtb.view(), y.view(), y.view(), y.view()};
+                                    s.dispatch_threadgroups(small ? pbf16 : pbf64, cdiv(N, kDqNaxBN),
+                                                            cdiv(M, small ? kDqNaxBm16 : kDqNaxBM), 1u, kDqNaxThreads, 1u,
+                                                            1u, b, 7u, &pb, sizeof(pb), dq_nax_tg_bytes(false, kDqNaxBM, KG, true));
+                                } else if (v <= 5) {
+                                    uint32_t mode = 0;
+                                    if (v == 1) mode = kDqModeNoP6qA8;
+                                    if (v == 3) mode = kDqModeP6qA8NoHoist;
+                                    if (v == 4) mode = kDqModeP6qA8RtKg;
+                                    if (v == 5 && !small) mode = 1u << kDqModeP6qA8SwzShift;
+                                    const DqNaxParams p = a8_params(DqWeight{wv, sv, N, K, bits, G, false}, M, mode);
+                                    const BufferView b[7] = {wv, sv, q.view(), sx.view(), y.view(), y.view(), y.view()};
+                                    const bool use16 = small && (v == 2 || v == 3 || v == 4);
+                                    a8_dispatch(s, use16 ? pa16 : pa64, use16 ? kDqNaxBm16 : kDqNaxBM, p, b);
+                                } else if (v <= 7) {
+                                    const BufferView bq[4] = {dx.view(), dx.view(), q.view(), sx.view()};
+                                    q8_dispatch(s, v == 6 ? pq8 : pi8s, v == 6 ? kDqQ8Nb : 1u, pr, bq);
+                                } else {
+                                    const BufferView bw[3] = {dx.view(), dx.view(), xtb.view()};
+                                    s.dispatch_threadgroups(pwht, cdiv(M * (K / 128), 8), 1u, 1u, 256u, 1u, 1u, bw, 3u, &pw,
+                                                            sizeof(pw), 0u);
+                                }
+                                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                            }
+                            return Status::Ok();
+                        };
+                        return time_frame(enc, iters, &ok);
+                    };
+                    for (uint32_t v = 0; v < kNv; ++v) run_v(v);  // warm-up (pipelines, residency)
+                    const AbRes r = abba(kNv, g_bench_cycles, run_v);
+                    const double* t = r.med.data();
+                    ++n_cases;
+                    geo[0] += std::log(t[0] / t[2]);
+                    geo[1] += std::log(t[1] / t[2]);
+                    geo[7] += std::log(t[7] / t[6]);
+                    geo_q += std::log(t[6] / t[2]);
+                    if (small) {
+                        geo_64 += std::log(t[5] / t[2]);
+                        ++n_small;
+                    } else {
+                        geo_noswz += std::log(t[5] / t[2]);
+                        for (uint32_t v : {3u, 4u}) geo[v] += std::log(t[v] / t[2]);
+                        ++n_big;
+                    }
+                    const double e2e = (t[8] + t[0]) / (t[6] + t[2]);
+                    geo_e2e += std::log(e2e);
+                    const double qbytes = double(M) * K * 2 + double(M) * K + double(M) * (K / 128) * 4;
+                    std::printf("  [P6Q %s %s] [%4u->%6u] M=%4u | BF16 %8.1f | A8-legacy %8.1f | A8-P6Q %8.1f = %.3fx BF16 "
+                                "(%.3f..%.3f), %.3fx legacy | time rel. P6Q: nohoist %.3f rtKG %.3f %s %.3f | q8 %6.1f us "
+                                "(%.0f GB/s, %.1f%% of P6Q GEMM; legacy i8s %.3fx q8 time) | rot %6.1f | e2e (rot+BF16) / "
+                                "(q8+P6Q) %.3fx | %.1f TOPS (BF16 %.1f)\n",
+                                temp ? "cold" : "hot ", bits_name(bits), K, N, M, t[0], t[1], t[2], t[0] / t[2],
+                                r.lo[0] / r.hi[2], r.hi[0] / r.lo[2], t[1] / t[2], t[3] / t[2], t[4] / t[2],
+                                small ? "a8-64x64" : "noswz", t[5] / t[2], t[6], qbytes * 1e-3 / t[6], 100.0 * t[6] / t[2],
+                                t[7] / t[6], t[8], e2e, double(flop) * 1e-6 / t[2], double(flop) * 1e-6 / t[0]);
+                }
+            }
+            if (n_cases == 0) continue;
+            auto gm = [](double s, int n) { return n ? std::exp(s / n) : 0.0; };
+            std::printf("  [P6Q GEOMEAN %s %s, %d cases] P6Q vs BF16 NAX %.4fx | vs legacy A8 %.4fx | e2e %.4fx | q8 / P6Q "
+                        "GEMM %.2f%% (geomean) | legacy i8s / q8 time %.4f | time rel. P6Q (M > 16, %d cases): nohoist %.4f "
+                        "rtKG %.4f noswz %.4f | a8-64x64@M16 %.4f (%d)\n",
+                        temp ? "cold" : "hot", bits_name(bits), n_cases, gm(geo[0], n_cases), gm(geo[1], n_cases),
+                        gm(geo_e2e, n_cases), 100.0 * gm(geo_q, n_cases), gm(geo[7], n_cases), n_big, gm(geo[3], n_big),
+                        gm(geo[4], n_big), gm(geo_noswz, n_big), gm(geo_64, n_small), n_small);
+        }
+    }
+    report(ok, "bench_p6q dispatches completed (timings are informational)");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -4365,7 +5142,7 @@ int main(int argc, char** argv) {
             if (n > 9 && std::strcmp(argv[i] + n - 9, ".metallib") == 0) {
                 cfg.metallib_path = argv[i];
             } else if (only != nullptr && (std::strcmp(only, "bench_tgx") == 0 || std::strcmp(only, "bench_p6p") == 0 ||
-                                           std::strcmp(only, "bench_p6p_gemv") == 0) &&
+                                           std::strcmp(only, "bench_p6p_gemv") == 0 || std::strcmp(only, "bench_p6q") == 0) &&
                        std::atoi(argv[i]) >= 2) {
                 g_bench_cycles = uint32_t(std::atoi(argv[i]));  // `bench_tgx <cycles>` | `bench_p6p <cycles>`
             } else {
@@ -4403,7 +5180,8 @@ int main(int argc, char** argv) {
                            {"bench_tgx", test_bench_tgx, true},
                            {"p6p_bm128", test_p6p_bm128},   {"bench_p6p", test_bench_p6p, true},
                            {"p6p_gdn_out", test_p6p_gdn_out},
-                           {"bench_p6p_gemv", test_bench_p6p_gemv, true}};
+                           {"bench_p6p_gemv", test_bench_p6p_gemv, true},
+                           {"p6q_a8", test_p6q_a8},         {"bench_p6q", test_bench_p6q, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
