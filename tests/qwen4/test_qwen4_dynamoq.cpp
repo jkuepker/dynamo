@@ -5059,6 +5059,8 @@ void test_e2e_p6i_batch_nax(const fs::path& fx) {
         c.strict_rows_exact = strict;
         return c;
     };
+    // P6i/P6k 0-bit batch NAX test compares non-strict rollback prompt+decode vs strict solo on P >= 64; keep A8 prefill off here.
+    ScopedEnv no_a8("DYNAMO_NO_P6Q_A8_PREFILL", "1");
     std::unique_ptr<Qwen4Engine> e_strict, e_nax, e_roll;
     CHECK_OK(open_engine(cfg_for(true), &e_strict));
     CHECK_OK(open_engine(cfg_for(false), &e_nax));
