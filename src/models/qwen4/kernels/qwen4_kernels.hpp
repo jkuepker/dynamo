@@ -551,6 +551,14 @@ struct Qwen4KernelOpts {
     //                 and the routed down runs qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (compile-time KG = 4 at
     //                 d_ff = 512; P6M down route only) instead of qw4_dq_moe_nax_down_p6m_bm32_bn128_{i8,i4}.
     bool     p6p_moe_nax        = true;
+    // P6q routed MoE NAX (pipelines resolve OPTIONALLY in init_dq_nax; a miss keeps the P6P / production route):
+    //   p6q_a8_moe_nax : !DYNAMO_NO_P6Q_A8_MOE_NAX -> dq_moe_nax with DqMoeNaxArgs::a8 (caller opt-in) runs the native
+    //                    A8 kernels qw4_dq_moe_nax_gate_up_gather_bm16_a8_{i8,i4} (int8 x_q / x_sx -> int8 hs_q / hs_sx)
+    //                    + qw4_dq_moe_nax_down_bm32_bn128_a8_{i8,i4}. LOSSY: rel L2 ~1.24e-2 vs BF16 NAX on Gaussian
+    //                    (WHT-like) x~ — does NOT meet the < 1e-2 target; do not enable in the engine by default.
+    //                    Off / unavailable => the BF16 route on DqMoeNaxArgs::xt (bit-identical to a8 = false).
+    //   (P6q fast-verify R = 5..16 MoE was a measured loser vs moe_str and is not shipped; see the shader header.)
+    bool     p6q_a8_moe_nax     = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1646,6 +1654,12 @@ struct DqMoeNaxArgs {
     uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4;  // must not contain kDqBucketMaskI2
     uint32_t   bucket_mask_gu = 0;  // 0 => use bucket_mask
     uint32_t   bucket_mask_dn = 0;  // 0 => use bucket_mask
+    // P6q native A8 (int8 activations; LOSSY, FAST tier). Used only when dq_moe_nax_uses_a8(d_model, d_ff); otherwise
+    // the call runs the BF16 route on `xt` (which therefore stays REQUIRED, the rollback input).
+    bool       a8        = false;
+    BufferView x_q;            // INT8 [tokens, xq_stride] x~ quantized per 128-block (dyn_dq_wht128_i8s_prefill recipe)
+    BufferView x_sx;           // F32  [tokens, d_model / 128] per-block scales (max|x~| / 127)
+    uint32_t   xq_stride = 0;  // 0 => d_model (bytes, % 16 == 0)
 };
 
 struct DqMoeNaxLayout {
@@ -2082,6 +2096,9 @@ public:
     bool dq_moe_nax_uses_p6p_gate_up() const noexcept;
     // dq_moe_nax runs the P6P routed down qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (0-bit == the P6M down).
     bool dq_moe_nax_uses_p6p_down() const noexcept;
+    // P6q: dq_moe_nax(a.a8 = true) runs the native A8 gate_up + A8 down on the P6K BM 16 gate_up + P6J BM 32 down tile
+    // route (d_model <= 2048, d_ff <= 1024).
+    bool dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
     // dq_lm_head_argmax(rows) runs the exact-R qw4_dq_lm_head_argmax_i8_p6o_r<rows> body (rows 5..8).
     bool dq_lm_head_argmax_uses_p6o(uint32_t rows) const noexcept;
     // qw4_dq_moe_gu_wht128_p6o_i8 (INT8 only; i4 / R >= 2 measured losers are never exposed): == qw4_dq_moe_gu_nowht_q1_i8
@@ -2200,6 +2217,9 @@ private:
     std::array<MetalPipeline, 2> dq_nax_p6p_gu_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6p_dn_{};  // qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (init_dq_nax)
     bool                         dq_nax_p6p_gu_ok_ = false, dq_nax_p6p_dn_ok_ = false;
+    std::array<MetalPipeline, 2> dq_nax_p6q_a8_gu_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6q_a8_dn_{};  // qw4_dq_moe_nax_down_bm32_bn128_a8_{i8,i4} (init_dq_nax)
+    bool                         dq_nax_p6q_a8_ok_ = false;
     std::array<MetalPipeline, 4> p6o_lm_pipes_{};            // qw4_dq_lm_head_argmax_i8_p6o_r{5,6,7,8} (init)
     std::array<bool, 4>          p6o_lm_ok_{};
     MetalPipeline p6o_gu_wht_i8_{};                          // qw4_dq_moe_gu_wht128_p6o_i8 (init)
