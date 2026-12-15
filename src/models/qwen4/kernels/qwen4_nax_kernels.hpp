@@ -67,6 +67,7 @@ enum class NaxKernel : uint32_t {
     GdnConvNormP6p,  // Phase P: fused conv4 + SiLU + conv_state_out + l2norm + split-precision planes
     GdnScanP6p,      // Phase P: static-K op_o128/op_o64 + ct_u.load + 16 KiB aliased TG scan
     DqWht128I8sPrefill,   // dyn_dq_wht128_i8s_prefill (shaders/common): hc_read_nax A8 rollback
+    DqWht128Q8Rows,       // dyn_dq_wht128_q8_rows (shaders/common): IEEE-strict hc_read_nax A8 rollback
     HcUpMix64x64WhtA8,    // P6Q qw4_hc_up_mix_nax_*_wht128_a8 (qw4_bf16_dense_prefill_nax.metal)
     HcUpMix16x64WhtA8,
     HcUpMix64x64TapWhtA8,
@@ -114,6 +115,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_gdn_prefill_conv_norm_p6p",
     "qw4_gdn_prefill_nax_scan_p6p",
     "dyn_dq_wht128_i8s_prefill",
+    "dyn_dq_wht128_q8_rows",
     "qw4_hc_up_mix_nax_64x64_wht128_a8",
     "qw4_hc_up_mix_nax_16x64_wht128_a8",
     "qw4_hc_up_mix_nax_64x64_tap_wht128_a8",
@@ -138,6 +140,7 @@ struct Qwen4NaxOpts {
     bool     p6o_hc_splitk      = true;  // !DYNAMO_NO_P6O_HC_SPLITK: T16x64 split-K down (off: 0-bit single-pass down)
     bool     p6p_gdn_prefill    = true;  // !DYNAMO_NO_P6P_GDN_PREFILL: P6P GDN scan_p6p (gdn_chunk) + Stage-2 caller gate for gdn_prefill_conv_norm()
     bool     p6q_hc_a8          = true;  // !DYNAMO_NO_P6Q_HC_A8: hc_read_nax() a8 epilogue in the up-mix (off: + wht_i8s)
+    bool     p6q_a8_nax         = true;  // !DYNAMO_NO_P6Q_A8_NAX: match DqKernels::wht_i8s_prefill IEEE-strict Wht128Q8Rows
 };
 
 // ---------------------------------------------------------------------------------------------------------

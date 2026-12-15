@@ -169,6 +169,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6o_hc_splitk = !env_flag("DYNAMO_NO_P6O_HC_SPLITK");
     opts_.p6p_gdn_prefill = !env_flag("DYNAMO_NO_P6P_GDN_PREFILL");
     opts_.p6q_hc_a8 = !env_flag("DYNAMO_NO_P6Q_HC_A8");
+    opts_.p6q_a8_nax = !env_flag("DYNAMO_NO_P6Q_A8_NAX");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
@@ -669,7 +670,7 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
                          "nax hc_read: sign_mode 1 needs aligned sign_bits");
         }
     }
-    // A8 rollback tail: x_in -> dyn_dq_wht128_i8s_prefill (== DqKernels::wht_i8s_prefill).
+    // A8 rollback tail: x_in -> DqKernels::wht_i8s_prefill (IEEE-strict Wht128Q8Rows when p6q_a8_nax).
     auto enc_i8s = [&]() {
         barrier(s);
         DqRotParams rp{};
@@ -677,7 +678,8 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
         rp.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
         rp.seed_hi = static_cast<uint32_t>(a.seed >> 32);
         const std::array<BufferView, 4> b = {a.x_in, a.sign_mode == 1u ? a.sign_bits : a.x_in, a.q, a.s_x};
-        encode(s, pipeline(NaxKernel::DqWht128I8sPrefill), ceil_div(R * (D / 128u), 8u), 1, 1, 256, b, rp);
+        const NaxKernel wk = opts_.p6q_a8_nax ? NaxKernel::DqWht128Q8Rows : NaxKernel::DqWht128I8sPrefill;
+        encode(s, pipeline(wk), ceil_div(R * (D / 128u), 8u), 1, 1, 256, b, rp);
     };
     if (a.has_inj) {
         QW4N_REQUIRE(has(a.w_inj, uint64_t(a.hc_count) * W * 2u) && aligned16(a.w_inj) &&
