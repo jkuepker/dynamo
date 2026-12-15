@@ -2874,3 +2874,29 @@ QW4_DQ_DC_P6P_KERNEL(i8, 8u, 8u)
 QW4_DQ_DC_P6P_KERNEL(i4, 4u, 4u)
 QW4_DQ_DC_P6P_KERNEL(i4_sh8, 4u, 8u)
 #undef QW4_DQ_DC_P6P_KERNEL
+
+// =========================================================================================================
+// Phase Q (P6Q) expert-DEDUPLICATED verify MoE (R = 2..8): MEASURED LOSER, removed (nothing wired; the P6P stream
+// kernels above stay the R = 1..8 moe_str_gu / moe_str_dc path). Second independent design after P6N (coal above).
+//   Tried (0-bit vs production: gu 768/768 + rows-exact 384/384, dc 4608/4608 + rows-exact 1404/1404, i8 / i4 / i4_sh8,
+//   mixed FP16 / BF16 / subnormal scales, G 64 / 128, -1 / >= E ids, identical / disjoint / m > 8 routings):
+//     gu_dedup_{i8,i4}   : gu_p6p grid, O(1) ballot leader election per pair (no bucketer dispatch), leader TG fetches
+//                          each gate / up chunk ONCE for all m <= 8 pairs (qw4_dq_p6m_dotn, NP = m switch).
+//     dc_dedup_*_s{1,2,4}: grid (D / 4) x 32 S, all R rows per TG, in-register ascending unique-expert walk, S
+//                          simdgroups split the experts (next block prefetched), ye / shv staged in 1.1 KiB TG memory,
+//                          exact (expert, slot) combine + shared + HcWrite by simdgroup 0.
+//   Paired ABBA (fleetq #19000, E 256, K 8, D 2048, I = Is = 512, 32 fresh routings / frame, 9 cycles, cycle 0 dropped;
+//   ratio = production / dedup, > 1 = dedup faster; "real" U = 8 + 4.4 (R - 1) = 12 / 21 / 30 / 34 / 39 at R = 2..8):
+//     gu i4 (both 35B profiles) vs gu_p6p_i4 64 t : real 0.778 / 0.841 / 0.904 / 0.935 / 0.955, disj 0.95..1.00
+//     gu i8 vs gu_nowht_q1_i8 64 t                : real 0.95..1.02, disj 0.98..1.01 (neutral)
+//     dc DynamoQ (i8 dn + i8 sh) vs dc_p6p        : S = 2 | 4: real 0.56..0.72, disj 0.59..0.71 (S = 1: 0.44..0.61)
+//     dc DynamoQ-Q4 (i4_sh8) vs dc_p6p            : S = 2: real 0.78..0.84, disj 0.59..0.70 (S = 1 | 4 worse)
+//     R = 1 (no dedup possible): gu i4 1.011x vs gu_p6p (production R = 1 is q1), dc 0.68..0.88x -> no R = 1 win.
+//   Why (base GB/s on UNIQUE expert bytes, real vs disjoint): i8 gate_up 538 / 544 (R = 6), 530 / 546 (R = 8) GB/s of
+//   614 nominal and i8 down 473 / 505, 472 / 518 => base time already scales with U, not R K: duplicate expert lines are
+//   served by the SLC while the first fetch is in flight, so there are no DRAM bytes left to deduplicate. INT4 gate_up
+//   time scales with P instead (136 us real vs 139 us disjoint at R = 8): it is bound by the per-pair FP32 x~ operand
+//   traffic (4 B / element, ~0.27 GB of L1 loads per R = 8 call) + FMAs, which dedup cannot reduce — it only serializes m pairs
+//   into the leader threadgroup (and the NP = 8 register allocation costs occupancy even at m = 1). The fused dc loses R x
+//   threadgroup parallelism vs dc_p6p's (D / 8, R) grid and every simdgroup re-walks up to 64 ids.
+// =========================================================================================================
