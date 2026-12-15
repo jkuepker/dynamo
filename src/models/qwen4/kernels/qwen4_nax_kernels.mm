@@ -5,6 +5,8 @@
 
 #include "qwen4_nax_kernels.hpp"
 
+#include "kernels/dq_kernels.hpp"  // DqRotParams (dyn_dq_wht128_i8s_prefill: hc_read_nax A8 rollback)
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -166,6 +168,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6o_hc_nax = !env_flag("DYNAMO_NO_P6O_HC_NAX");
     opts_.p6o_hc_splitk = !env_flag("DYNAMO_NO_P6O_HC_SPLITK");
     opts_.p6p_gdn_prefill = !env_flag("DYNAMO_NO_P6P_GDN_PREFILL");
+    opts_.p6q_hc_a8 = !env_flag("DYNAMO_NO_P6Q_HC_A8");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
@@ -644,7 +647,38 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
                  "nax hc_read: w_down / w_up view too small / unaligned");
     QW4N_REQUIRE(has(a.normed, uint64_t(R) * W * 2u) && aligned16(a.normed), "nax hc_read: normed view too small / unaligned");
     QW4N_REQUIRE(has(a.a, uint64_t(R) * a.rank * 2u) && aligned16(a.a), "nax hc_read: a view too small / unaligned");
-    QW4N_REQUIRE(has(a.x_in, span(R, os, D, 2)) && aligned8(a.x_in), "nax hc_read: x_in view too small / unaligned");
+    QW4N_REQUIRE(!(a.wht && a.a8), "nax hc_read: wht and a8 are mutually exclusive");
+    // P6Q: A8 quantizer fused into the up-mix epilogue (x_in optional there); else x_in + dyn_dq_wht128_i8s_prefill.
+    const bool a8f = a.a8 && opts_.p6o_hc_nax && opts_.p6q_hc_a8;
+    const bool has_x = a.x_in.valid();
+    QW4N_REQUIRE(has_x || a8f, "nax hc_read: x_in required (optional only on the fused A8 path)");
+    QW4N_REQUIRE(!has_x || (has(a.x_in, span(R, os, D, 2)) && aligned8(a.x_in)),
+                 "nax hc_read: x_in view too small / unaligned");
+    const uint32_t qs = or_default(a.q_stride, D);
+    if (a.a8) {
+        QW4N_REQUIRE(a.sign_mode <= 2u, "nax hc_read: sign_mode must be 0..2");
+        QW4N_REQUIRE(qs >= D && (qs % 4u) == 0 && has(a.q, span(R, qs, D, 1)) && (a.q.gpu_addr & 3u) == 0,
+                     "nax hc_read: a8 q view too small / unaligned (q_stride % 4 == 0)");
+        QW4N_REQUIRE(has(a.s_x, uint64_t(R) * (D / 128u) * 4u) && (a.s_x.gpu_addr & 3u) == 0,
+                     "nax hc_read: a8 s_x view too small / unaligned");
+        QW4N_REQUIRE(a8f || (os % 4u) == 0, "nax hc_read: a8 rollback needs out_stride % 4 == 0");
+        QW4N_REQUIRE((!has_x || !views_overlap(a.x_in, a.q)) && (!tap || !views_overlap(a.tap, a.q)),
+                     "nax hc_read: a8 q must not alias x_in / tap");
+        if (a.sign_mode == 1u) {
+            QW4N_REQUIRE(has(a.sign_bits, uint64_t(D / 32u) * 4u) && (a.sign_bits.gpu_addr & 3u) == 0,
+                         "nax hc_read: sign_mode 1 needs aligned sign_bits");
+        }
+    }
+    // A8 rollback tail: x_in -> dyn_dq_wht128_i8s_prefill (== DqKernels::wht_i8s_prefill).
+    auto enc_i8s = [&]() {
+        barrier(s);
+        DqRotParams rp{};
+        rp.rows = R; rp.cols = D; rp.x_stride = os; rp.out_stride = qs; rp.sign_mode = a.sign_mode; rp.flags = 0u;
+        rp.seed_lo = static_cast<uint32_t>(a.seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(a.seed >> 32);
+        const std::array<BufferView, 4> b = {a.x_in, a.sign_mode == 1u ? a.sign_bits : a.x_in, a.q, a.s_x};
+        encode(s, pipeline(NaxKernel::DqWht128I8sPrefill), ceil_div(R * (D / 128u), 8u), 1, 1, 256, b, rp);
+    };
     if (a.has_inj) {
         QW4N_REQUIRE(has(a.w_inj, uint64_t(a.hc_count) * W * 2u) && aligned16(a.w_inj) &&
                          has(a.inj, uint64_t(R) * a.hc_count * 2u),
@@ -733,7 +767,12 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
             mx.tap = a.tap;
             mx.tap_stride = ts;
         }
-        return k.hc_mix(s, mx);
+        {
+            const Status st = k.hc_mix(s, mx);
+            if (!st.ok() || !a.a8) return st;
+        }
+        enc_i8s();
+        return Status::Ok();
     }
 
     Qw4HcNaxParams p{};
@@ -783,6 +822,25 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
     barrier(s);
     // Up-mix variant by pass size (bit-identical either way): 16-row tiles for small passes, 32-row tiles otherwise.
     const bool u16 = R <= kHcNaxSmallRows;
+    // Producer / consumer up-mix: BM x 128 tiles (BM = 16 | 32), (producers + 4 consumers) simdgroups.
+    const uint32_t ubm = u16 ? kHcNaxUpBm16 : kHcNaxUpBm64;
+    const uint32_t utm = ceil_div(R, ubm);
+    p.swz_log = utm >= 8u ? 3u : (utm >= 4u ? 2u : 0u);
+    if (a8f) {
+        // P6Q: x_in -> WHT-128 -> (int8 q, F32 s_x) in the consumer registers (no BF16 x_in round trip).
+        const NaxKernel ak = tap ? (u16 ? NaxKernel::HcUpMix16x64TapWhtA8 : NaxKernel::HcUpMix64x64TapWhtA8)
+                                 : (u16 ? NaxKernel::HcUpMix16x64WhtA8 : NaxKernel::HcUpMix64x64WhtA8);
+        p.out_stride = has_x ? os : 0u;
+        p.sign_mode = a.sign_mode;
+        p.xt_bf16 = 0u;
+        p.xt_stride = qs;
+        const BufferView xv = has_x ? a.x_in : a.normed; // placeholder binding when no BF16 x_in store
+        const std::array<BufferView, 9> b = {a.a, a.w_up, a.normed, xv, tap ? a.tap : xv,
+                                             a.sign_mode == 1u ? a.sign_bits : a.normed, a.q,
+                                             splitk ? a.ws : a.normed, a.s_x};
+        encode(s, pipeline(ak), D / 128u, utm, 1, u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64, b, p);
+        return Status::Ok();
+    }
     NaxKernel uk;
     if (a.wht) {
         uk = tap ? (u16 ? NaxKernel::HcUpMix16x64TapWht : NaxKernel::HcUpMix64x64TapWht)
@@ -794,11 +852,10 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
     const BufferView sb = (a.wht && a.sign_mode == 1u) ? a.sign_bits : a.normed;
     const std::array<BufferView, 8> b = {a.a, a.w_up, a.normed, a.x_in, tap ? a.tap : a.x_in, sb,
                                          a.wht ? a.xt : a.x_in, splitk ? a.ws : a.normed};
-    // Producer / consumer up-mix: BM x 128 tiles (BM = 16 | 32), (producers + 4 consumers) simdgroups.
-    const uint32_t ubm = u16 ? kHcNaxUpBm16 : kHcNaxUpBm64;
-    const uint32_t utm = ceil_div(R, ubm);
-    p.swz_log = utm >= 8u ? 3u : (utm >= 4u ? 2u : 0u);
     encode(s, pipeline(uk), D / 128u, utm, 1, u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64, b, p);
+    if (a.a8) {
+        enc_i8s(); // p6q_hc_a8 off: A8 activations from the stored x_in (rollback)
+    }
     return Status::Ok();
 }
 

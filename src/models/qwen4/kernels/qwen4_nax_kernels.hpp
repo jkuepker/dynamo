@@ -66,6 +66,11 @@ enum class NaxKernel : uint32_t {
     HcInjActR1,
     GdnConvNormP6p,  // Phase P: fused conv4 + SiLU + conv_state_out + l2norm + split-precision planes
     GdnScanP6p,      // Phase P: static-K op_o128/op_o64 + ct_u.load + 16 KiB aliased TG scan
+    DqWht128I8sPrefill,   // dyn_dq_wht128_i8s_prefill (shaders/common): hc_read_nax A8 rollback
+    HcUpMix64x64WhtA8,    // P6Q qw4_hc_up_mix_nax_*_wht128_a8 (qw4_bf16_dense_prefill_nax.metal)
+    HcUpMix16x64WhtA8,
+    HcUpMix64x64TapWhtA8,
+    HcUpMix16x64TapWhtA8,
     Count
 };
 
@@ -108,6 +113,11 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_hc_inj_act_nax_p6o_r1",
     "qw4_gdn_prefill_conv_norm_p6p",
     "qw4_gdn_prefill_nax_scan_p6p",
+    "dyn_dq_wht128_i8s_prefill",
+    "qw4_hc_up_mix_nax_64x64_wht128_a8",
+    "qw4_hc_up_mix_nax_16x64_wht128_a8",
+    "qw4_hc_up_mix_nax_64x64_tap_wht128_a8",
+    "qw4_hc_up_mix_nax_16x64_tap_wht128_a8",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -127,6 +137,7 @@ struct Qwen4NaxOpts {
     bool     p6o_hc_nax         = true;  // !DYNAMO_NO_P6O_HC_NAX: hc_read_nax() fused 4-dispatch chain (off: 6-dispatch)
     bool     p6o_hc_splitk      = true;  // !DYNAMO_NO_P6O_HC_SPLITK: T16x64 split-K down (off: 0-bit single-pass down)
     bool     p6p_gdn_prefill    = true;  // !DYNAMO_NO_P6P_GDN_PREFILL: P6P GDN scan_p6p (gdn_chunk) + Stage-2 caller gate for gdn_prefill_conv_norm()
+    bool     p6q_hc_a8          = true;  // !DYNAMO_NO_P6Q_HC_A8: hc_read_nax() a8 epilogue in the up-mix (off: + wht_i8s)
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -164,6 +175,7 @@ struct NaxDenseGemmArgs {
 // P6o fused HcRead on the NAX (contract §3.2; shaders/qwen4/qw4_hc_prefill_nax.metal):
 //   rmsnorm(X -> N) | barrier | a = act1(rA(N . W_dn^T)) [qw4_hc_down_act_nax_*] + inj = act2(rA(N . W_inj^T))
 //   [qw4_hc_inj_act_nax_p6o] | barrier | x_in = mix(N, rA(a . W_up^T)) (+ tap, + WHT-128 xt) [qw4_hc_up_mix_nax_*]
+//   (P6Q a8: + WHT-128 -> A8 q / s_x in the same epilogue [qw4_hc_up_mix_nax_*_wht128_a8, qw4_bf16_dense_prefill_nax])
 // 4 dispatches / 2 barriers; d, inj_raw and u never touch memory.
 //   T64x64 (prefill): 0-bit identical (a, inj, x_in, tap) to the 6-dispatch NAX chain rmsnorm | dense down + GEMV inj
 //     | qw4_hc_lowrank_act | dense up | qw4_hc_mix(_tap) (/ qw4_hc_mix(_tap)_wht128) at the same tile.
@@ -234,6 +246,14 @@ struct NaxHcReadArgs {
     BufferView   ws;
     // Rollback scratch (6-dispatch chain only): d [rows, rank], u [rows, hc * D], inj_raw [rows, hc].
     BufferView   d, u, inj_raw;
+    // P6Q A8 epilogue (a8; mutually exclusive with wht; uses sign_mode / sign_bits / seed): the DynamoQ A8 prefill
+    // activations of x_in, q = int8 [rows, q_stride] and s_x = F32 [rows, D / 128] == DqKernels::wht_i8s_prefill(x_in)
+    // (s_x / x_in / tap 0-bit; q 0-bit except rare +-1 flips of elements sitting on a rounding tie, both TUs being
+    // -ffast-math with identical IR: <= 4 of 2M at M = 1024). Fused into the up-mix (qw4_hc_up_mix_nax_*_wht128_a8)
+    // when p6o_hc_nax && p6q_hc_a8; there x_in is OPTIONAL (no BF16 x_in store when invalid; tap still honoured).
+    // Otherwise x_in is required and dyn_dq_wht128_i8s_prefill re-reads it (rollback DYNAMO_NO_P6Q_HC_A8=1).
+    BufferView   q, s_x;
+    uint32_t     q_stride   = 0;    // 0 => d_model; % 4 == 0
     uint32_t     rows       = 1;
     uint32_t     d_model    = 2048; // % 128 == 0
     uint32_t     hc_count   = 4;    // 1..8
@@ -243,6 +263,7 @@ struct NaxHcReadArgs {
     float        eps        = kRmsEps;
     bool         has_inj    = true;
     bool         wht        = false;
+    bool         a8         = false;
     bool         xt_bf16    = true;
     uint32_t     sign_mode  = 2;    // 0 none | 1 SIGN_BITS | 2 seeded
     uint64_t     seed       = 0;

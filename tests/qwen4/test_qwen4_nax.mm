@@ -52,6 +52,10 @@
 //   100 / 1024 / 2048: a / inj / x_in / tap 0-bit, FP64 oracle {8e-3, 4e-3}, xt vs FP64 WHT-128 {8e-3, 1e-3}, NaN
 //   sentinels, rollback == baseline; paired ABBA (GPU + wall time per call) at M = 8 / 9 / 12 / 16 / 64 / 1024 / 2048.
 //
+// P6Q (tests `p6q_hc`, `p6q_bench` on demand): A8 epilogue hc_read_nax(a8) (qw4_hc_up_mix_nax_*_wht128_a8) vs
+//   hc_read_nax | DqKernels::wht_i8s_prefill (s_x / x_in / tap 0-bit, q 0-bit up to +-1 rounding-tie flips, FP64
+//   quantizer bound, rollback), hc_read_nax at M = 5..16 on T16x64 / T64x64; ABBA at T = 1024 / 2048 / 4096.
+//
 // Usage: test_qwen4_nax [path/qwen4.metallib] [--bench] [test-name]
 //   Exit code: 0 = pass, 1 = failure (or no checks ran), 77 = no Metal 4 device.
 
@@ -6111,6 +6115,231 @@ void test_p6p_gdn() {
     }
 }
 
+// =========================================================================================================
+// P6Q (tests `p6q_hc` (G0) and `p6q_bench` (on demand, paired ABBA)):
+//   * A8 epilogue hc_read_nax(a8) (qw4_hc_up_mix_nax_*_wht128_a8) vs hc_read_nax | DqKernels::wht_i8s_prefill(x_in):
+//     s_x / x_in / tap 0-bit, q 0-bit up to +-1 flips at rounding ties (both quantizers are -ffast-math TUs with the
+//     same IR), dequantized |q s_x - WHT(x_in)| <= s_x / 2 (FP64), x_in-less variant, rollback (p6q_hc_a8 = false);
+//   * Fast-Verify: hc_read_nax at M = 5..16 on T16x64 and T64x64 (p6o_run_case: 0-bit / split-K tolerance, oracle).
+//   * ABBA (p6q_bench): A8 epilogue vs hc_read_nax + wht_i8s_prefill at T = 1024 / 2048 / 4096.
+// Reverted loser (not kept): the single-dispatch decode HcRead (+ WHT-128) macro-fusion; see the P6Q commit message.
+// =========================================================================================================
+constexpr uint32_t kP6qTapStride = 2048 + 64;
+
+// A8 epilogue: hc_read_nax(a8) vs hc_read_nax | DqKernels::wht_i8s_prefill(x_in).
+void p6q_a8_case(DqKernels& dq, const P6oHcW& w, uint32_t M, NaxDenseTile tile, bool tap, uint32_t sign_mode,
+                 bool store_x) {
+    char nm[128];
+    std::snprintf(nm, sizeof nm, "M=%u tile=%s tap=%d s%u x_in=%s", M, p6o_tile_name(tile), int(tap), sign_mode,
+                  store_x ? "stored" : "none");
+    const uint32_t D = w.D, W = w.W, nb = D / 128u;
+    const uint32_t tsd = tap ? kP6qTapStride : 0u;
+    const P6oHcCase c{M, true, tsd, false, 0, true, tile};
+    Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * W, -2.0f, 2.0f));
+    P6oHcOut ob = p6o_alloc_out(w, M, tsd), of = p6o_alloc_out(w, M, tsd), orb = p6o_alloc_out(w, M, tsd);
+    const size_t qn = size_t(M + kP6oGuardRows) * D, sn = size_t(M + kP6oGuardRows) * nb;
+    Buf qb = make_buf(qn), qf = make_buf(qn), qr = make_buf(qn);
+    Buf sb = make_buf(sn * 4), sf = make_buf(sn * 4), sr = make_buf(sn * 4);
+    for (const Buf* b : {&qb, &qf, &qr, &sb, &sf, &sr}) fill_sentinel(*b);
+    auto a8_args = [&](const P6oHcOut& o, const Buf& q, const Buf& sx, bool with_x) {
+        NaxHcReadArgs a = p6o_args(w, x, o, c);
+        a.a8 = true; a.q = q.view(); a.s_x = sx.view(); a.sign_mode = sign_mode; a.seed = kP6oSeed;
+        a.sign_bits = w.signs.view();
+        if (!with_x) a.x_in = BufferView{};
+        return a;
+    };
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+        TRY_ST(N().hc_read_nax(s, K(), p6o_args(w, x, ob, c)));
+        bar(s);
+        DqI8sArgs ia{};
+        ia.x = ob.x_in.view(); ia.signs.mode = sign_mode; ia.signs.bits = w.signs.view(); ia.signs.seed = kP6oSeed;
+        ia.act.q = qb.view(); ia.act.s_x = sb.view(); ia.act.x_stride = D; ia.rows = M; ia.cols = D;
+        return dq.wht_i8s_prefill(s, ia);
+    }));
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return N().hc_read_nax(s, K(), a8_args(of, qf, sf, store_x)); }));
+    {
+        OptsGuard og;
+        Qwen4NaxOpts o = N().opts();
+        o.p6q_hc_a8 = false;
+        N().set_opts(o);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return N().hc_read_nax(s, K(), a8_args(orb, qr, sr, true)); }));
+    }
+    const size_t nq = size_t(M) * D, ns = size_t(M) * nb;
+    size_t mq = 0, ms = 0, rq = 0, rs = 0;
+    for (size_t i = 0; i < nq; ++i) {
+        mq += qf.as<uint8_t>()[i] != qb.as<uint8_t>()[i];
+        rq += qr.as<uint8_t>()[i] != qb.as<uint8_t>()[i];
+    }
+    for (size_t i = 0; i < ns; ++i) {
+        ms += sf.as<uint32_t>()[i] != sb.as<uint32_t>()[i];
+        rs += sr.as<uint32_t>()[i] != sb.as<uint32_t>()[i];
+    }
+    size_t mx = 0, mt = 0;
+    if (store_x) mx = cmp_bf16(of.x_in.as<uint16_t>(), ob.x_in.as<uint16_t>(), nq).mism;
+    if (tap) mt = cmp_bf16(of.tap.as<uint16_t>(), ob.tap.as<uint16_t>(), size_t(M) * tsd).mism;
+    // Both quantizers are -ffast-math TUs with identical IR (q = rint(x~ * 127 * (1 / amax))); the GPU backend may
+    // schedule the fast-math WHT / scaling differently, which can only move an element that sits on a rounding tie.
+    // Gate: s_x / x_in / tap 0-bit; every q mismatch is +-1 at |x~ / s_x| within 1e-3 of k + 1/2 (FP64 x~).
+    size_t ties = 0, hard = 0;
+    if (mq != 0) {
+        std::vector<double> ref;
+        const uint16_t* xb = ob.x_in.as<uint16_t>();
+        for (uint32_t r = 0; r < M; ++r) {
+            bool row_ref = false;
+            for (uint32_t k = 0; k < D; ++k) {
+                const size_t i = size_t(r) * D + k;
+                const int qa = int8_t(qf.as<uint8_t>()[i]), qbv = int8_t(qb.as<uint8_t>()[i]);
+                if (qa == qbv) continue;
+                if (!row_ref) {
+                    p6o_wht_ref(w, xb + size_t(r) * D, sign_mode, &ref);
+                    row_ref = true;
+                }
+                const double s = sb.as<float>()[size_t(r) * nb + k / 128u];
+                const double t = s > 0.0 ? std::fabs(ref[k] / s) : 0.0;
+                const bool tie = std::fabs(t - std::floor(t) - 0.5) < 1e-3;
+                (std::abs(qa - qbv) == 1 && tie) ? ++ties : ++hard;
+            }
+        }
+    }
+    report(ms == 0 && mx == 0 && mt == 0 && hard == 0,
+           "p6q a8 %s: fused vs hc_read_nax | wht_i8s_prefill: s_x %zu/%zu, x_in %zu, tap %zu mismatches; q %zu/%zu "
+           "mismatches (%zu +-1 rounding-tie flips, %zu other)", nm, ms, ns, mx, mt, mq, nq, ties, hard);
+    report(rq == 0 && rs == 0, "p6q a8 %s: rollback (p6q_hc_a8 = false) == baseline bitwise (q %zu, s_x %zu)", nm, rq, rs);
+    {
+        size_t hole = 0, stray = 0;
+        for (size_t i = 0; i < qn; ++i) {
+            const bool sent = qf.as<uint8_t>()[i] == 0xFFu && (i >= nq || qb.as<uint8_t>()[i] != 0xFFu);
+            if (i < nq && sent) ++hole;
+            if (i >= nq && !sent) ++stray;
+        }
+        for (size_t i = 0; i < sn; ++i) {
+            const bool sent = sf.as<uint32_t>()[i] == 0xFFFFFFFFu;
+            if (i < ns && sent) ++hole;
+            if (i >= ns && !sent) ++stray;
+        }
+        size_t hx = 0, sx = 0;
+        const bool xok = store_x ? p6o_sentinels_ok(of.x_in, M, D, D, &hx, &sx)
+                                 : count_sentinel_u16(of.x_in.as<uint16_t>(), size_t(M + kP6oGuardRows) * D) ==
+                                       size_t(M + kP6oGuardRows) * D;
+        report(hole == 0 && stray == 0 && xok, "p6q a8 %s: q / s_x complete, guard rows untouched, x_in %s (holes %zu, "
+               "stray %zu)", nm, store_x ? "complete" : "never written", hole, stray);
+    }
+    // Quantizer semantics vs FP64: |q * s_x - WHT(sigma x_in)| <= s_x / 2 (+ FP32 slack) on every element.
+    {
+        std::vector<double> ref;
+        double worst = 0.0;
+        size_t viol = 0;
+        const uint16_t* xb = ob.x_in.as<uint16_t>();
+        for (uint32_t r = 0; r < M; ++r) {
+            p6o_wht_ref(w, xb + size_t(r) * D, sign_mode, &ref);
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float s = sf.as<float>()[size_t(r) * nb + b];
+                double amax = 0.0;
+                for (uint32_t i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(ref[b * 128 + i]));
+                for (uint32_t i = 0; i < 128; ++i) {
+                    const size_t k = size_t(r) * D + b * 128 + i;
+                    const double e = std::fabs(double(int8_t(qf.as<uint8_t>()[k])) * s - ref[b * 128 + i]);
+                    const double lim = 0.5 * double(s) * 1.001 + 1e-5 * amax + 1e-30;
+                    worst = std::max(worst, e / (double(s) > 0 ? double(s) : 1.0));
+                    viol += e > lim;
+                }
+            }
+        }
+        report(viol == 0, "p6q a8 %s: |q s_x - FP64 WHT(x_in)| <= s_x / 2 everywhere (worst %.4f s_x, %zu violations)",
+               nm, worst, viol);
+    }
+}
+
+void test_p6q_hc() {
+    std::printf("\n== P6Q: A8 up-mix epilogue (qw4_hc_up_mix_nax_*_wht128_a8) vs hc_read_nax | wht_i8s_prefill; "
+                "hc_read_nax M = 5..16 (T16x64 / T64x64) ==\n");
+    OptsGuard og;
+    {
+        Qwen4NaxOpts o = N().opts();
+        o.p6o_hc_nax = true;
+        o.p6q_hc_a8 = true;
+        N().set_opts(o);
+    }
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    const P6oHcW w = p6o_make_weights();
+
+    // A8 prefill epilogue.
+    p6q_a8_case(dq, w, 64, NaxDenseTile::T64x64, false, 2, true);
+    p6q_a8_case(dq, w, 100, NaxDenseTile::T64x64, true, 1, true);
+    p6q_a8_case(dq, w, 1024, NaxDenseTile::T64x64, false, 2, false);
+    p6q_a8_case(dq, w, 16, NaxDenseTile::T16x64, true, 2, true);   // split-K down + 16-row up-mix
+    p6q_a8_case(dq, w, 12, NaxDenseTile::T16x64, false, 1, false);
+
+    // Fast-Verify shapes: hc_read_nax at M = 5..16 on both pinned tiles (0-bit vs the 6-dispatch chain; T16x64 split-K
+    // tolerance-checked + 0-bit with p6o_hc_splitk off), FP64 oracle, sentinels, row invariance (M >= 9).
+    std::vector<P6oAcc> accs;
+    for (uint32_t m = 5; m <= 16; ++m) {
+        p6o_run_case(w, {m, true, 0, false, 0, true, NaxDenseTile::T16x64}, &accs);
+        p6o_run_case(w, {m, true, (m & 1u) ? 2048u + 64u : 0u, (m & 1u) == 0u, (m & 2u) ? 1u : 2u, true,
+                         NaxDenseTile::T64x64}, &accs);
+    }
+    size_t nbit = 0;
+    for (const P6oAcc& a : accs) nbit += a.bit_ok;
+    info("p6q hc_read_nax M = 5..16: %zu/%zu cases 0-bit vs the 6-dispatch chain (the rest are T16x64 split-K, "
+         "tolerance-checked above)", nbit, accs.size());
+}
+
+void test_p6q_bench() {
+    std::printf("\n== P6Q paired ABBA: A8 up-mix epilogue (hc_read_nax a8) vs hc_read_nax + wht_i8s_prefill, ratio = B / A "
+                "(> 1 => fused faster) ==\n");
+    OptsGuard og;
+    {
+        Qwen4NaxOpts o = N().opts();
+        o.p6o_hc_nax = true;
+        o.p6q_hc_a8 = true;
+        N().set_opts(o);
+    }
+    DqKernels dq;
+    REQUIRE_OK(dq.init(*g_gpu->dev));
+    const P6oHcW w = p6o_make_weights();
+    // A8 prefill epilogue: A = hc_read_nax(a8) [x_in stored | not], B = hc_read_nax | barrier | wht_i8s_prefill(x_in).
+    std::printf("  %-34s %10s %10s %8s %18s | %10s %10s %8s %18s\n", "workload", "A gpu us", "B gpu us", "gpu x",
+                "[min, max]", "A wall us", "B wall us", "wall x", "[min, max]");
+    double lg = 0;
+    int nbm = 0;
+    for (uint32_t M : {1024u, 2048u, 4096u}) {
+        const P6oHcCase c{M, true, 0, false, 0, true, NaxDenseTile::T64x64};
+        Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+        P6oHcOut oa = p6o_alloc_out(w, M, 0), ob = p6o_alloc_out(w, M, 0);
+        Buf qa = make_buf(size_t(M) * w.D), qbb = make_buf(size_t(M) * w.D);
+        Buf sa = make_buf(size_t(M) * (w.D / 128u) * 4u), sbb = make_buf(size_t(M) * (w.D / 128u) * 4u);
+        for (int v = 0; v < 2; ++v) {
+            const bool with_x = v == 0;
+            auto ea = [&](MetalCommandStream& s) {
+                NaxHcReadArgs a = p6o_args(w, x, oa, c);
+                a.a8 = true; a.q = qa.view(); a.s_x = sa.view(); a.sign_mode = 2; a.seed = kP6oSeed;
+                if (!with_x) a.x_in = BufferView{};
+                return N().hc_read_nax(s, K(), a);
+            };
+            auto eb = [&](MetalCommandStream& s) {
+                TRY_ST(N().hc_read_nax(s, K(), p6o_args(w, x, ob, c)));
+                bar(s);
+                DqI8sArgs ia{};
+                ia.x = ob.x_in.view(); ia.signs.mode = 2; ia.signs.seed = kP6oSeed;
+                ia.act.q = qbb.view(); ia.act.s_x = sbb.view(); ia.act.x_stride = w.D; ia.rows = M; ia.cols = w.D;
+                return dq.wht_i8s_prefill(s, ia);
+            };
+            const uint32_t reps = M <= 1024u ? 8u : (M <= 2048u ? 4u : 2u);
+            const P6oAbba r = p6o_abba(ea, eb, 10, reps);
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "a8 T=%u %s", M, with_x ? "(x_in stored)" : "(no x_in)    ");
+            std::printf("  %-34s %10.1f %10.1f %7.3fx [%6.3f, %6.3f] | %10.1f %10.1f %7.3fx [%6.3f, %6.3f]%s\n", nm,
+                        r.gpu.a_us, r.gpu.b_us, r.gpu.speedup, r.gpu.r_min, r.gpu.r_max, r.a_wall, r.b_wall, r.wall,
+                        r.w_min, r.w_max, r.gpu.r_min > 1.0 ? "  CLEAN WIN" : "");
+            report(std::isfinite(r.gpu.a_us) && r.gpu.a_us > 0, "p6q ABBA %s ran", nm);
+            lg += std::log(r.gpu.speedup);
+            ++nbm;
+        }
+    }
+    std::printf("  a8 geomean over %d cells: gpu %.3fx\n", nbm, std::exp(lg / nbm));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -6201,6 +6430,8 @@ int main(int argc, char** argv) {
             {"p6p_gdn_profile", test_p6p_gdn_profile, false},
             {"p6p_gdn_conv_norm", test_p6p_gdn_conv_norm, false},
             {"p6p_gdn", test_p6p_gdn, false},
+            {"p6q_hc", test_p6q_hc, false},
+            {"p6q_bench", test_p6q_bench, true},
         };
         int ran = 0;
         for (const T& t : tests) {
