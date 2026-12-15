@@ -7,6 +7,7 @@
 
 #include "qwen4_constants.hpp"
 #include "qwen4_dflash.hpp"
+#include "qwen4_mtp_tree.hpp"
 #include "qwen4_nax_draft16.hpp"
 #include "qwen4_spec_cascade.hpp"
 #include "qwen4_state_codec.hpp"
@@ -306,6 +307,9 @@ Hash256 compute_build_fp(const BuildFpInputs& in) {
         salt(0x50364F51u);  // "P6OQ": P6o MTP-layer weight compression (committed MTP KV / QSA rows change)
         salt(in.p6o_mtp_quant);
     }
+    // P6Q A8 DynamoQ prefill (lossy activations: every resumed prompt row changes). Only ever set on DynamoQ bundles.
+    if (in.p6q_a8_dense) salt(0x50365144u);  // "P6QD"
+    if (in.p6q_a8_moe) salt(0x5036514Du);    // "P6QM"
     return h.finalize();
 }
 
@@ -580,6 +584,26 @@ struct Qwen4Engine::Impl {
     bool p6p_gu_on() const noexcept { return !no_p6p_moe_str && !no_p6p_moe_gu && p_dq_gu_p6p_i4.valid(); }
     bool p6p_dc_on() const noexcept { return !no_p6p_moe_str && !no_p6p_moe_dc; }
     bool p6p_gdn_on() const noexcept { return nax_ready && !no_p6p_gdn_prefill && nax.opts().p6p_gdn_prefill; }
+    // ---- P6Q / Stage 2 (qwen4-v2.0.0) wiring: every path requires !strict_rows_exact --------------------------------
+    //   no_p6q_fast_verify : DYNAMO_NO_P6Q_FAST_VERIFY=1     -> verify frames keep the rows-exact GEMV (0-bit == R = 1)
+    //   no_p6q_mtp_tree    : DYNAMO_NO_P6Q_MTP_TREE=1        -> the linear MTP chain (spec_step, unchanged)
+    //   p6q_a8_optin       : DYNAMO_P6Q_A8_PREFILL=1         -> A8 DynamoQ prefill ON (lossy; default OFF, see create)
+    //   no_p6q_a8_prefill  : DYNAMO_NO_P6Q_A8_PREFILL=1      -> both A8 prefill paths off (== _DENSE + _MOE)
+    //   no_p6q_a8_dense    : DYNAMO_NO_P6Q_A8_DENSE_PREFILL=1 -> dense DynamoQ prefill projections stay on BF16 NAX
+    //   no_p6q_a8_moe      : DYNAMO_NO_P6Q_A8_MOE_PREFILL=1   -> routed-MoE NAX prefill stays on the BF16 x~ route
+    bool no_p6q_fast_verify = false, no_p6q_mtp_tree = false;
+    bool p6q_a8_optin = false, no_p6q_a8_prefill = false, no_p6q_a8_dense = false, no_p6q_a8_moe = false;
+    bool p6q_a8_dense = false, p6q_a8_moe = false;   // effective A8 switches (create; salted into build_fp)
+    bool p6q_tree_infra = false;  // R <= 16 tree verify buffers / kernels sized for Tree-MTP (create, before slots)
+    bool p6q_tree_ready = false;  // Tree-MTP usable: infra + qw4_head_q1_rr_topk_p6q + P6O Q1 / Q4 draft tables
+    static constexpr uint32_t kP6qFastVerifyMinRows = 6u;
+    MtpTreeConfig                 p6q_tree_cfg{};
+    std::unique_ptr<Qwen4MtpTree> p6q_tree;      // planner (exec_mu; reused across steps)
+    MtpTreeResult                 p6q_tree_res{};
+    bool p6q_fv_frame = false, p6q_fv_hit = false;  // fast-verify engagement of the frame being encoded
+    std::atomic<uint64_t> c_p6q_fast_verify{0}, c_p6q_tree_steps{0}, c_p6q_tree_nodes{0}, c_p6q_tree_accepted{0};
+    std::atomic<uint64_t> c_p6q_tree_branched{0}, c_p6q_tree_passes{0}, c_p6q_tree_noncontig{0};
+    std::atomic<uint64_t> c_p6q_a8_dense{0}, c_p6q_a8_hc{0}, c_p6q_a8_moe{0};
     uint32_t qsa_row_block = kQsaRowBlock;
     static constexpr uint32_t kPleBatchMinRows = 4u; // P6i: decode_batch PLE gathers of >= 4 slots share one pool job
     bool p6g_fp8_ready = false;    // Phase G FP8 MoE pipelines resolved
@@ -624,6 +648,8 @@ struct Qwen4Engine::Impl {
         MetalBuffer ikeep, qprobs, mb_tokens, mb_count;      // spec verify
         MetalBuffer me, men, mehat, mn, mids, mpos, mh, mlogits, mdraft, ones, mtail_keep; // MTP
         MetalBuffer mtail_next;                              // M4 fused commit: committed MTP tail [0, S_next)
+        MetalBuffer mtree_y, mtree_h, mtree_xq, mtree_bval, mtree_bid, mtree_lse, mtree_out; // P6Q Tree-MTP drafting
+        MetalBuffer dq_a8q[2], dq_a8sx[2];                   // P6Q A8 prefill activations: int8 q / F32 s_x slots
         MetalBuffer head_q, head_scale, head_err, hs_hi, hs_blk, hs_cand, hs_ccnt, hs_list, hs_hdr, hs_ind, hs_info;
         MetalBuffer head_q4, head_q4_scale, hq4_blk_val, hq4_blk_id; // M5 Q4-g64 MTP draft head
         MetalBuffer head_q4_sl, head_q4_sl_scale, head_q4_sl_ids;    // P6m vocab-shortlist MTP Q4 head
@@ -654,6 +680,9 @@ struct Qwen4Engine::Impl {
         uint32_t rot = 0, k = 0, rows = 0, tier = 0;  // tier: 0 FP32 (STRICT), 1 BF16 (NAX)
     } dq_rot[2];
     uint32_t dq_rot_next = 0;
+    // P6Q A8 activation cache (two slots of q = int8 WHT-128(σ ⊙ x) / s_x, keyed like DqRot; cleared by fq_reset()).
+    DqRot dq_a8_rot[2];
+    uint32_t dq_a8_next = 0;
     // P6 FITQ rotation cache: the rotated activation currently held in sc.fq_ws (one rotation per distinct
     // (input, shared sign record, rot_in, K, rows, kernel tier) inside a projection group; reset per group).
     struct FqRot {
@@ -851,12 +880,10 @@ struct Qwen4Engine::Impl {
     std::vector<int32_t>          df_tap_of_layer;  // [num_layers]: tap index captured at this layer's attn HcRead
     std::string                   target_cfg_sha;   // SHA-256 hex of the target config.json (pairing key)
 
-    uint32_t gdn_tape_rows() const noexcept {
-        return (p6_has_nd16() && !no_p6d_tree16) ? kGdnTreeTapeRows : kGdnTapeRows;
-    }
-    uint32_t verify_keep_rows() const noexcept {
-        return (p6_has_nd16() && !no_p6d_tree16) ? kMaxTreeRows : QW4_MAX_ROWS;
-    }
+    // R <= 16 tree verify (Phase D NAX-Draft-16 or P6Q Tree-MTP): 16-row GDN tape / kept indexer keys + tree scratch.
+    bool tree16_infra() const noexcept { return (p6_has_nd16() && !no_p6d_tree16) || p6q_tree_infra; }
+    uint32_t gdn_tape_rows() const noexcept { return tree16_infra() ? kGdnTreeTapeRows : kGdnTapeRows; }
+    uint32_t verify_keep_rows() const noexcept { return tree16_infra() ? kMaxTreeRows : QW4_MAX_ROWS; }
     uint32_t effective_tap_stride() const noexcept {
         return tap_row_stride != 0 ? tap_row_stride : df_ntaps * D;
     }
@@ -1054,6 +1081,8 @@ struct Qwen4Engine::Impl {
             b->dq_no_fused_wht = !o.fused_wht;
             b->dq_no_shared_rot = no_dq_shared_rot;
             b->dq_a8_prefill = o.a8_prefill;
+            b->p6q_a8_dense = p6q_a8_dense;
+            b->p6q_a8_moe = p6q_a8_moe;
         }
         b->mtp_sidecar = w->mtp_from_sidecar && mtp_active;
         b->sidecar_fp = w->sidecar_fp;
@@ -1398,6 +1427,13 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_rt(r * dq_kmax * 2u, &sc.dq_xb[i]));
                 Q4_TRY(alloc_rt(dq_part_bytes, &sc.dq_part[i]));
             }
+            if (p6q_a8_dense || p6q_a8_moe) {
+                // P6Q A8: int8 q [RX, Kmax] + F32 s_x [RX, Kmax / 128] per slot (DqKernels::wht_i8s_prefill layout).
+                for (uint32_t i = 0; i < 2; ++i) {
+                    Q4_TRY(alloc_rt(r * dq_kmax, &sc.dq_a8q[i]));
+                    Q4_TRY(alloc_rt(r * ((dq_kmax + 127u) / 128u) * 4u, &sc.dq_a8sx[i]));
+                }
+            }
             if (dq_lin_ws_bytes != 0) Q4_TRY(alloc_rt(dq_lin_ws_bytes, &sc.dq_lin_ws));
             Q4_TRY(alloc_rt(QW4_DQ_PLAN_BYTES, &sc.dq_moe_plan));
             Q4_TRY(alloc_rt(uint64_t(QW4_DQ_MOE_MAX_PAIRS) * Iff * 4u, &sc.dq_moe_ht));
@@ -1416,15 +1452,28 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_rt(t16_r * 16u * 4u, &sc.df_t16_id));
             }
             if (p6_has_nd16() && !no_p6d_tree16) {
-                if (mc.num_full() > 0) {
-                    const uint64_t frows = uint64_t(mc.num_full()) * kMaxTreeRows;
-                    Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_k));
-                    Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_v));
-                    Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * 4u * QW4_QSA_DIM * 2u, &sc.tree_virt_qsa));
-                    Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * sizeof(Qw4AttnSlot), &sc.tree_attn_slots));
-                }
                 Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * effective_tap_stride() * 2u, &sc.tree_taps_tmp));
             }
+        }
+        if (tree16_infra() && mc.num_full() > 0) {
+            // Tree verify K / V stash (per full layer, compacted into the pool at commit) + virtual QSA keys + slots.
+            const uint64_t frows = uint64_t(mc.num_full()) * kMaxTreeRows;
+            Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_k));
+            Q4_TRY(alloc_rt(frows * Hk * hd * 2u, &sc.tree_v));
+            Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * 4u * QW4_QSA_DIM * 2u, &sc.tree_virt_qsa));
+            Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * sizeof(Qw4AttnSlot), &sc.tree_attn_slots));
+        }
+        if (p6q_tree_infra) {
+            // P6Q Tree-MTP drafting: per-node MTP streams Y [16, W], one level's mixer rows [4, D] and the top-B head
+            // scratch for kMtpTreeMaxLevelRows rows (B = kMtpTreeMaxB).
+            const uint32_t lr = kMtpTreeMaxLevelRows;
+            Q4_TRY(alloc_rt(uint64_t(kMaxTreeRows) * W * 2u, &sc.mtree_y));
+            Q4_TRY(alloc_rt(uint64_t(lr) * D * 2u, &sc.mtree_h));
+            Q4_TRY(alloc_rt(mtp_topk_xq_bytes(D, lr), &sc.mtree_xq));
+            Q4_TRY(alloc_rt(mtp_topk_blk_bytes(V, kMtpTreeMaxB, lr), &sc.mtree_bval));
+            Q4_TRY(alloc_rt(mtp_topk_blk_bytes(V, kMtpTreeMaxB, lr), &sc.mtree_bid));
+            Q4_TRY(alloc_rt(mtp_topk_lse_bytes(V, lr), &sc.mtree_lse));
+            Q4_TRY(alloc_rt(uint64_t(lr) * sizeof(MtpTopkRow), &sc.mtree_out));
         }
         if (mtp_active) {
             Q4_TRY(alloc_rt(r * D * 2, &sc.me));
@@ -2027,7 +2076,14 @@ struct Qwen4Engine::Impl {
             const BufferView xv = sc.X.view(row0 * W * 2);
             if (a16(xv) && a16(sc.normed.view()) && a16(hw.down) && a16(sc.hd.view()) && a16(sc.ha.view()) &&
                 a16(hw.up) && a16(sc.hu.view())) {
-                const bool can_wht = row0 == 0 && rot_for != nullptr && rot_for->valid() && rot_for->rot == 128u &&
+                // P6Q fast verify: a NAX HcRead (fused hc_read_nax or the NAX dense-GEMM chain below) in a verify frame.
+                if (p6q_fv_frame) p6q_fv_hit = true;
+                // P6Q A8 prefill: the consumer projections run int8 x int -> int32 (dq_use_a8 == dq_linear's pick), so
+                // the HcRead epilogue emits q / s_x of x_in in their act group's basis instead of the BF16 x~.
+                const bool can_a8 = row0 == 0 && rot_for != nullptr && rot_for->w.k == D && (D % 128u) == 0 &&
+                                    dq_use_a8(false, *rot_for, rows) && dense_tile == NaxDenseTile::T64x64 &&
+                                    (tap == nullptr || (tap_stride >= D && (tap_stride % 4u) == 0));
+                const bool can_wht = !can_a8 && row0 == 0 && rot_for != nullptr && rot_for->valid() && rot_for->rot == 128u &&
                                      rot_for->w.k == D && D <= dq_kmax && rows <= RX && !no_p6j_hc_mix_wht &&
                                      !no_dq_shared_rot && !dq.opts().a8_prefill && (D % 128u) == 0 &&
                                      (tap == nullptr || (tap_stride >= D && (tap_stride % 4u) == 0));
@@ -2054,9 +2110,20 @@ struct Qwen4Engine::Impl {
                         fq_reset();
                         na.wht = true; na.sign_bits = rot_for->signs().bits; na.xt = dq_xt_view(0u, 1u, rows, D);
                         na.xt_bf16 = true; na.sign_mode = rot_for->sign_mode; na.seed = rot_for->sign_seed;
+                    } else if (can_a8) {
+                        // x_in stays stored (router / shared gate scalar / GDN b, a / taps read the BF16 rows).
+                        fq_reset();
+                        const DqA8Act act = dq_a8_view(0u, rows, D);
+                        na.a8 = true; na.q = act.q; na.s_x = act.s_x; na.q_stride = D;
+                        na.sign_bits = rot_for->signs().bits; na.sign_mode = rot_for->sign_mode; na.seed = rot_for->sign_seed;
                     }
                     Q4_TRY(nax.hc_read_nax(*stream, k, na));
                     c_p6o_hc_nax.fetch_add(1, std::memory_order_relaxed);
+                    if (can_a8) {
+                        dq_seed_a8_cache(0u, x_in, *rot_for, rows);
+                        c_p6q_a8_hc.fetch_add(1, std::memory_order_relaxed);
+                        if (rot_seeded != nullptr) *rot_seeded = true;
+                    }
                     if (can_wht) {
                         dq_seed_rot_cache(0u, x_in, *rot_for, rows, 1u);
                         if (rot_seeded != nullptr) *rot_seeded = true;
@@ -2205,6 +2272,7 @@ struct Qwen4Engine::Impl {
     void fq_reset() noexcept {
         fq_rot.valid = false;
         for (DqRot& r : dq_rot) r.valid = false;
+        for (DqRot& r : dq_a8_rot) r.valid = false;
     }
 
     // y[rows, n] = W x for a FITQ projection. `strict` forces the STRICT rows-exact GEMV (<= 8-row chunks; bitwise
@@ -2345,6 +2413,49 @@ struct Qwen4Engine::Impl {
         *xt = a.xt;
         return Status::Ok();
     }
+    // ---- P6Q A8 prefill (DynamoQ, !strict_rows_exact) -------------------------------------------------------------
+    // The ONE A8 decision of a DynamoQ projection (the hc_read_nax a8 producer and dq_linear must agree): FAST NAX
+    // prompt rows (>= kDqA8MinRows = 64, like the legacy DYNAMO_P6_A8_PREFILL route), WHT-128 rotation, K % 128 == 0,
+    // the int8 x int{8,4,2} GEMM present. A row's tier depends only on its pass size (64-grid: cold == resumed).
+    bool dq_use_a8(bool strict, const DqLin& d, uint32_t rows) {
+        return p6q_a8_dense && !strict && rows >= kDqA8MinRows && rows <= RX && d.valid() && d.rot == 128u &&
+               (d.w.k % 128u) == 0 && d.w.k <= dq_kmax && sc.dq_a8q[0].valid() &&
+               dq.has_kernel(dq_nax_a8_kernel(d.w.bits)) && dq_use_nax(strict, false, d, rows);
+    }
+    DqA8Act dq_a8_view(uint32_t slot, uint32_t rows, uint32_t kk) const {
+        return DqA8Act{sc.dq_a8q[slot].view(0, uint64_t(rows) * kk), sc.dq_a8sx[slot].view(0, uint64_t(rows) * (kk / 128u) * 4u),
+                       kk};
+    }
+    void dq_seed_a8_cache(uint32_t slot, const BufferView& x, const DqLin& d, uint32_t rows) noexcept {
+        dq_a8_rot[slot] = DqRot{true, x.gpu_addr, d.act_group_id, d.sign_mode, d.sign_seed, d.rot, d.w.k, rows, 2u};
+        dq_a8_next = slot ^ 1u;
+    }
+    // A8 activations of x for d's act group (cache hit, else DqKernels::wht_i8s_prefill into the next slot).
+    Status dq_a8_act(const BufferView& x, const DqLin& d, uint32_t rows, DqA8Act* act) {
+        const uint32_t K = d.w.k;
+        if (K > dq_kmax || rows > RX || !sc.dq_a8q[0].valid()) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4 dynamoq: A8 activation workspace");
+        }
+        for (uint32_t i = 0; i < 2; ++i) {
+            const DqRot& r = dq_a8_rot[i];
+            if (r.valid && r.x_addr == x.gpu_addr && r.group == d.act_group_id && r.mode == d.sign_mode &&
+                r.seed == d.sign_seed && r.rot == d.rot && r.k == K && r.rows == rows) {
+                *act = dq_a8_view(i, rows, K);
+                return Status::Ok();
+            }
+        }
+        const uint32_t i = !dq_a8_rot[0].valid ? 0u : (!dq_a8_rot[1].valid ? 1u : dq_a8_next);
+        if (dq_a8_rot[i].valid) barrier();  // a GEMM of the evicted group may still read this slot
+        DqI8sArgs a{};
+        a.x = x; a.signs = d.signs(); a.act = dq_a8_view(i, rows, K); a.rows = rows; a.cols = K; a.x_stride = K;
+        a.x_f32 = false;
+        Q4_TRY(dq.wht_i8s_prefill(*stream, a));
+        barrier();
+        dq_seed_a8_cache(i, x, d, rows);
+        *act = a.act;
+        return Status::Ok();
+    }
+
     // NAX GEMM available for this weight (INT2 needs the metal4.1 kernel and DYNAMO_NO_P6C_DQ_I2_NAX unset).
     bool dq_nax_ok(const DqLin& d) {
         if (!nax_ready || no_nax || !dq.opts().nax || !dq.has_kernel(dq_nax_kernel(d.w.bits))) return false;
@@ -2370,10 +2481,19 @@ struct Qwen4Engine::Impl {
         const uint32_t K = d.w.k, N = d.w.n;
         const uint32_t esz = out_f32 ? 4u : 2u;
         const bool nax = dq_use_nax(strict, batch_nax, d, rows);
+        if (nax && strict && p6q_fv_frame) p6q_fv_hit = true;  // P6Q fast verify: a BM=16 NAX projection ran
         // NAX prefill uses standalone coalesced qw4_hc_write (fusing HcWrite inside NAX GEMM adds register
         // pressure and strided RMWs: measured -117 ms regression on 4K prefill); GEMV decodes fuse HcWrite in-kernel.
         const bool fused_hc = hc_fuse && !nax && !no_p6e_dq_hc_fuse && !out_f32;
-        if (nax && (no_dq_shared_rot || dq.opts().a8_prefill) && sc.dq_lin_ws.valid()) {
+        if (dq_use_a8(strict, d, rows)) {
+            // P6Q A8 prefill: int8 x~ (cached per act group; hc_read_nax(a8) seeds it) x int{8,4,2} -> int32, FP32 epi.
+            DqA8Act act{};
+            Q4_TRY(dq_a8_act(x, d, rows, &act));
+            DqGemmNaxA8Args g{};
+            g.w = d.w; g.act = act; g.y = y; g.rows = rows; g.y_stride = N; g.out_f32 = out_f32;
+            Q4_TRY(dq.gemm_nax_a8(*stream, g));
+            c_p6q_a8_dense.fetch_add(1, std::memory_order_relaxed);
+        } else if (nax && (no_dq_shared_rot || dq.opts().a8_prefill) && sc.dq_lin_ws.valid()) {
             DqLinearArgs a{};
             a.w = d.w; a.x = x; a.signs = d.signs(); a.rot = d.rot; a.y = y; a.workspace = sc.dq_lin_ws.view();
             a.rows = rows; a.x_stride = K; a.y_stride = N; a.out_f32 = out_f32;
@@ -2468,6 +2588,7 @@ struct Qwen4Engine::Impl {
                sc.logits.size >= dq_nax_bm16_argmax_scratch_bytes(rows, V);
     }
     Status head_nax_argmax_greedy(const BufferView& x, uint32_t rows) {
+        if (p6q_fv_frame) p6q_fv_hit = true;  // P6Q fast verify: BM=16 NAX lm_head argmax
         fq_reset();
         BufferView xt;
         Q4_TRY(dq_rotate(x, w->dq_lm_head, rows, 1u, &xt));
@@ -2528,6 +2649,40 @@ struct Qwen4Engine::Impl {
             return s;
         }
         return gemv(x, w->lm_head, out, rows, V, D, false, /*out_f32=*/true);
+    }
+
+    // ---- P6Q Fast-Verify ----------------------------------------------------------------------------------------
+    // Verify frames of R >= 6 rows (spec_step / p6_verify_step / p6_verify_tree16_step) take decode_batch's P6i BM=16
+    // NAX tile for the DynamoQ dense projections (Fwd::batch_nax: tolerance-equal, NOT rows-exact), the T16x64 NAX
+    // mixer HcRead and the BM=16 lm_head (greedy fused argmax / logits). The routed MoE stays on moe_str (batch_moe_nax
+    // is Batch-mode only). Exactly decode_batch's gate + R >= 6; off under strict_rows_exact /
+    // DYNAMO_NO_P6Q_FAST_VERIFY=1 / DYNAMO_NO_P6I_BATCH_NAX=1 (the verify then stays 0-bit == R = 1 decode).
+    bool p6q_fast_verify_on(uint32_t rows) const noexcept {
+        return dynamoq && !no_p6q_fast_verify && !no_nax && !no_p6i_batch_nax && !dq.opts().strict_rows_exact &&
+               dq.opts().nax && dq.opts().p6f_dq_nax_bm16 && !no_dq_shared_rot && !dq.opts().a8_prefill &&
+               rows >= kP6qFastVerifyMinRows && rows <= kMaxDecodeBatch;
+    }
+    bool verify_mixer_nax(bool batch_nax, uint32_t rows) const noexcept {
+        return batch_nax && rows >= hc_batch_min() && nax_ready && !no_p6l_hc_batch_nax && !no_m4_nax_all;
+    }
+    // F32 verify logits: the BM=16 NAX lm_head under fast verify (decode_batch's P6j route), else head_logits.
+    Status verify_head_logits(bool batch_nax, const BufferView& x, const BufferView& out, uint32_t rows) {
+        if (batch_nax && !no_p6j_batch_lm_nax && w->dq_lm_head.valid()) {
+            fq_reset();
+            const Status s = dq_linear(true, x, w->dq_lm_head, out, rows, false, /*out_f32=*/true, /*batch_nax=*/true);
+            fq_reset();
+            return s;
+        }
+        return head_logits(x, out, rows);
+    }
+    void p6q_fv_begin(bool on) noexcept {
+        p6q_fv_frame = on;
+        p6q_fv_hit = false;
+    }
+    void p6q_fv_end() noexcept {
+        if (p6q_fv_frame && p6q_fv_hit) c_p6q_fast_verify.fetch_add(1, std::memory_order_relaxed);
+        p6q_fv_frame = false;
+        p6q_fv_hit = false;
     }
 
     // FITQ routed MoE (STRICT, <= 8-row chunks, any pass size): router -> route -> shared expert -> fused gate_up
@@ -2711,12 +2866,32 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // P6Q A8 routed-MoE NAX prefill (DqMoeNaxArgs::a8): prompt NAX passes of >= kDqA8MinRows rows (same 64-grid rule as
+    // the dense A8 tier) when the native A8 kernels serve this (D, I) shape.
+    bool moe_use_a8(const Fwd& f, const DqMoeWeights& X, uint32_t rows) {
+        return p6q_a8_moe && f.nax && rows >= kDqA8MinRows && rows <= RX && !X.gate.empty() && X.gate[0].valid() &&
+               X.gate[0].rot == 128u && X.gate[0].w.k == D && (D % 128u) == 0 && D <= dq_kmax && sc.dq_a8q[0].valid() &&
+               k.dq_moe_nax_uses_a8(D, mc.moe_inter);
+    }
+
     Status encode_moe_dq_nax(const Fwd& f, const LayerWeights& L) {
         const DqMoeWeights& X = L.moe.dq_experts;
         const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Iff = mc.moe_inter;
+        const bool a8 = moe_use_a8(f, X, rows);
         BufferView xt;
-        Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 1, &xt));
+        DqA8Act act{};
+        if (a8) {
+            // P6Q A8 routed experts: int8 x~ of x_in in σ_gu's basis (cached: the MLP HcRead or the shared expert may
+            // have produced it). xt is not read on the A8 route (dq_moe_nax_uses_a8 holds) but must be a valid view.
+            Q4_TRY(dq_a8_act(sc.x_in.view(), X.gate[0], rows, &act));
+            xt = dq_xt_view(0u, 1u, rows, D);
+        } else {
+            Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 1, &xt));
+        }
         DqMoeNaxArgs a{};
+        if (a8) {
+            a.a8 = true; a.x_q = act.q; a.x_sx = act.s_x; a.xq_stride = D;
+        }
         a.refs = X.refs; a.ids = sc.m_ids.view(); a.weights = sc.m_w.view(); a.xt = xt;
         a.sign_bits = X.refs; a.workspace = sc.nax_ws.view();
         a.tokens = rows; a.top_k = K; a.d_model = D; a.d_ff = Iff; a.x_stride = D; a.n_experts = E;
@@ -2727,6 +2902,7 @@ struct Qwen4Engine::Impl {
         BufferView y_sorted, inv;
         Q4_TRY(k.dq_moe_nax(*stream, a, &y_sorted, &inv));
         c_dq_moe_nax.fetch_add(1, std::memory_order_relaxed);
+        if (a8) c_p6q_a8_moe.fetch_add(1, std::memory_order_relaxed);
         if (k.dq_moe_nax_uses_p6o_scan(E)) c_p6o_moe_scan.fetch_add(1, std::memory_order_relaxed);
         if (!f.nax) c_p6o_batch_moe_nax.fetch_add(1, std::memory_order_relaxed);  // P6o opt-in decode_batch entry
         barrier();
@@ -2880,8 +3056,10 @@ struct Qwen4Engine::Impl {
                                   Mw.dq_sh_down.valid() && (rows <= kMaxDecodeBatch || use_nax_moe);
         if (use_nax_moe) {
             if (overlap_shdn) {
-                BufferView xt_in;
-                Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 1, &xt_in));  // keep slot 0 warm for moe_nax
+                if (!moe_use_a8(f, X, rows)) {
+                    BufferView xt_in;
+                    Q4_TRY(dq_rotate(sc.x_in.view(), X.gate[0], rows, 1, &xt_in));  // keep slot 0 warm for moe_nax
+                }
                 Q4_TRY(lin(fs, sc.m_shh.view(), Mw.fq_sh_down, Mw.dq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
                 Q4_TRY(encode_moe_dq_nax(f, L));
             } else {
@@ -3339,9 +3517,10 @@ struct Qwen4Engine::Impl {
         }
         barrier();
         Q4_TRY(prof_split("gdn_core"));
+        // P6Q A8: the fused gated-norm + WHT never materialises sc.gnorm, which the A8 quantizer reads -> unfused.
         const bool fuse_gdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                   G.dq_out.valid() && G.dq_out.rot == 128u && G.dq_out.w.k == Hv * 128u &&
-                                  G.dq_out.sign_mode != 1u;
+                                  G.dq_out.sign_mode != 1u && !dq_use_a8(!f.nax, G.dq_out, rows);
         if (fuse_gdn_wht) {
             fq_reset();
             const bool out_nax = dq_use_nax(!f.nax, f.batch_nax, G.dq_out, rows);  // == dq_linear's pick below
@@ -4790,9 +4969,12 @@ struct Qwen4Engine::Impl {
     // unfused Frame 1 would find them) and caches the top-16 on the slot: the next DFlash2 step then skips its draft
     // frame (3 GPU syncs per step -> 2). Greedy only; any other step on the slot clears the cache.
     struct SpecFuse;
+    // `restore_mtail` (P6Q Tree-MTP): MTP drafting ran in this step's draft frames and overwrote MTP QSA tail slots; the
+    // committed tail [0, S - 1) saved in sc.mtail_keep is restored before the commit frame's MTP rows S - 1...
     Status p6_verify_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams* sp, uint64_t seed,
                           const int32_t* drafts, uint32_t kk, const DraftQ* q, SpecOut* out, bool ingest,
-                          std::vector<float>* dbg_logits = nullptr, const SpecFuse* fz = nullptr) {
+                          std::vector<float>* dbg_logits = nullptr, const SpecFuse* fz = nullptr,
+                          bool restore_mtail = false) {
         out->toks.clear();
         const uint32_t S = kv->seq_len, Rv = kk + 1u, fm = mc.num_full();
         const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
@@ -4832,15 +5014,23 @@ struct Qwen4Engine::Impl {
         f.mode = Mode::Verify; f.rows = Rv; f.kv = kv; f.st = st; f.pos0 = S; f.positions = sc.pos.view();
         f.taps = ingest && p6_taps_on();
         f.capture_pre_mixer = f.taps && tap_pre_mixer;
+        f.batch_nax = p6q_fast_verify_on(Rv);  // P6Q Fast-Verify (DynamoQ, !strict_rows_exact, R >= 6)
+        p6q_fv_begin(f.batch_nax);
         Q4_TRY(encode_trunk(f, E));
-        Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view()));
+        {
+            const bool mn = verify_mixer_nax(f.batch_nax, Rv);
+            Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view(), mn, nullptr, 0,
+                           mn ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
+        }
         barrier();
         if (vscr) {
             Q4_TRY(batch_screen(Rv));
         } else if (greedy && dbg_logits == nullptr && can_dq_lm_head_argmax(Rv)) {
             Q4_TRY(head_argmax_greedy(sc.h.view(), Rv));
+        } else if (greedy && dbg_logits == nullptr && f.batch_nax && can_dq_nax_lm_head_argmax(Rv)) {
+            Q4_TRY(head_nax_argmax_greedy(sc.h.view(), Rv));
         } else {
-            Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), Rv));
+            Q4_TRY(verify_head_logits(f.batch_nax, sc.h.view(), sc.logits.view(), Rv));
             barrier();
             if (greedy) {
                 ArgmaxArgs am{};
@@ -4849,6 +5039,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.argmax(*stream, am));
             }
         }
+        p6q_fv_end();
         auto tg = Clock::now();
         Q4_TRY(commit_wait());
         record_gpu_time(tg);
@@ -4967,6 +5158,10 @@ struct Qwen4Engine::Impl {
         }
         if (with_mtp) {
             barrier();
+            if (restore_mtail) {
+                encode_small_copy(sc.mtail_keep.view(), tail_view(*st, fm), uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u,
+                                  /*pre_barrier=*/false);
+            }
             MtpReq r{};
             r.kv = kv; r.st = st; r.c0 = S - 1u; r.n = m; r.from_last_x = true; r.x_row0 = 0;
             r.save_row = static_cast<int32_t>(m - 1u); r.ids = sc.mids.view(); r.positions = sc.mpos.view();
@@ -5019,9 +5214,14 @@ struct Qwen4Engine::Impl {
     // Phase D Stage D-3: R <= 16 branched/linear verify for NAX-Draft-16 (T = 0 greedy & T > 0 Mode B RRS).
     // Delegates unbranched greedy R <= 8 to p6_verify_step (identical M5 path); handles branched <=16 or 9..16 or T > 0
     // through tree16 verify/replay/compaction kernels.
+    // P6Q Tree-MTP reuses this verify (Pitfalls (i)/(ii)): every trunk kernel of the frame takes plan.parent[] (PLE
+    // n-gram (prev2, prev1, tok) from the ancestor chain, PLE / GDN conv over ancestor rows, GDN recurrence from the
+    // parent's state, QSA compress / score / attention over the ancestor mask), and the commit frame replays ONLY the
+    // accepted root path (chain) from gdn_state[cur] into gdn_state[cur ^ 1] (or flips when it is the trunk leaf).
+    // `restore_mtail`: see p6_verify_step (MTP drafting overwrote the MTP QSA tail).
     Status p6_verify_tree16_step(SequenceKVState* kv, Qwen4SlotState* st, const TreePlan& plan,
                                  const SamplingParams* sp, uint64_t seed, const DraftQ* q_nodes, SpecOut* out,
-                                 std::vector<float>* dbg_logits = nullptr) {
+                                 std::vector<float>* dbg_logits = nullptr, bool restore_mtail = false) {
         Q4_TRY(validate_tree_plan(plan));
         const uint32_t Rv = plan.R, kk = Rv - 1u;
         const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
@@ -5029,7 +5229,7 @@ struct Qwen4Engine::Impl {
             int32_t lin[kMaxTreeRows] = {};
             for (uint32_t i = 0; i < kk; ++i) lin[i] = plan.token_ids[i + 1u];
             return p6_verify_step(kv, st, plan.token_ids[0], nullptr, 0, lin, kk, nullptr, out, /*ingest=*/true,
-                                  dbg_logits);
+                                  dbg_logits, nullptr, restore_mtail);
         }
         out->toks.clear();
         const uint32_t S = kv->seq_len, fm = mc.num_full(), bg = mc.budget_groups();
@@ -5074,13 +5274,21 @@ struct Qwen4Engine::Impl {
         Fwd f{};
         f.mode = Mode::Verify; f.rows = Rv; f.kv = kv; f.st = st; f.pos0 = S; f.positions = sc.pos.view();
         f.taps = p6_taps_on(); f.capture_pre_mixer = f.taps && tap_pre_mixer; f.tree = &plan;
+        f.batch_nax = p6q_fast_verify_on(Rv);  // P6Q Fast-Verify (row-independent dense projections only)
+        p6q_fv_begin(f.batch_nax);
         Q4_TRY(encode_trunk(f, E));
-        Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view()));
+        {
+            const bool mn = verify_mixer_nax(f.batch_nax, Rv);
+            Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view(), mn, nullptr, 0,
+                           mn ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
+        }
         barrier();
         if (greedy && dbg_logits == nullptr && can_dq_lm_head_argmax(Rv)) {
             Q4_TRY(head_argmax_greedy(sc.h.view(), Rv));
+        } else if (greedy && dbg_logits == nullptr && f.batch_nax && can_dq_nax_lm_head_argmax(Rv)) {
+            Q4_TRY(head_nax_argmax_greedy(sc.h.view(), Rv));
         } else {
-            Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), Rv));
+            Q4_TRY(verify_head_logits(f.batch_nax, sc.h.view(), sc.logits.view(), Rv));
             barrier();
             if (greedy) {
                 ArgmaxArgs am{};
@@ -5089,6 +5297,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.argmax(*stream, am));
             }
         }
+        p6q_fv_end();
         auto tg = Clock::now();
         Q4_TRY(commit_wait());
         record_gpu_time(tg);
@@ -5130,6 +5339,7 @@ struct Qwen4Engine::Impl {
             chain[i] = static_cast<uint8_t>(tvo.accepted_nodes[i]);
             if (tvo.accepted_nodes[i] != i) chain_cont = false;
         }
+        if (restore_mtail && !chain_cont) c_p6q_tree_noncontig.fetch_add(1, std::memory_order_relaxed);  // P6Q Tree-MTP
 
         Q4_TRY(stream->begin_frame());
         const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, Hkv = mc.num_kv_heads;
@@ -5220,6 +5430,10 @@ struct Qwen4Engine::Impl {
                 barrier(StageBarrier::DispatchToBlit);
                 stream->copy_buffer(sc.normed.view(), sc.X.view(), uint64_t(m) * W * 2u);
                 barrier(StageBarrier::BlitToDispatch);
+            }
+            if (restore_mtail) {
+                encode_small_copy(sc.mtail_keep.view(), tail_view(*st, fm), uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u,
+                                  /*pre_barrier=*/false);
             }
             MtpReq r{};
             r.kv = kv; r.st = st; r.c0 = S - 1u; r.n = m; r.from_last_x = true; r.x_row0 = 0;
@@ -5624,6 +5838,7 @@ struct Qwen4Engine::Impl {
         const int32_t* oracle = nullptr; // expected tokens after t0 (test draft injection)
         uint32_t       oracle_n = 0;
         uint32_t       force_accept = UINT32_MAX;
+        uint32_t       tree_oracle = 0;  // DebugForwardOptions::tree_oracle (0: the oracle drives the linear chain)
         std::vector<float>* logits = nullptr;            // verify logits of the emitted rows
         std::vector<int32_t>* chain_ids = nullptr;       // MTP draft ids of this step
         std::vector<float>* chain_logits = nullptr;      // MTP step logits [k, V]
@@ -5728,6 +5943,187 @@ struct Qwen4Engine::Impl {
         return k.argmax(*stream, am);
     }
 
+    // =========================================================================================================
+    // P6Q Tree-MTP (B == 1, !strict_rows_exact, !DYNAMO_NO_P6Q_MTP_TREE): Qwen4MtpTree grows a confidence-pruned
+    // multi-branch tree level by level; each level is ONE draft frame: per evaluated node an n = 1 MTP layer pass
+    // (MTP cache row S - 1 + depth, RoPE S + depth; input stream = the parent's MTP output Y, level 0 = mtp_last_x),
+    // its mixer row staged, then the fused top-B head qw4_head_q1_rr_topk_p6q over the level's rows -> add_level.
+    // The validated DFS-preorder plan is verified by p6_verify_tree16_step (exact target: greedy tree walk / Mode B
+    // recursive rejection sampling against the drafter's retained q), whose commit frame replays only the accepted
+    // root path (GDN / conv / PLE rings / KV / QSA) and re-runs the MTP rows S - 1.. of that path on the restored
+    // committed MTP tail.
+    // Draft-side note: siblings share a position and the MTP layer's paged KV / QSA tail are last-writer-wins per
+    // position, so each level runs its rows in REVERSE order: row 0 (the trunk, Qwen4MtpTree level order) is the last
+    // writer, so trunk nodes always see exact ancestry and a node whose ancestors are all trunk nodes does too; deeper
+    // off-trunk nodes may attend to a cousin's MTP KV at the diverging positions. That only changes draft proposals —
+    // never an emitted token (T = 0) or the Mode B distribution (q is exactly what the children were drawn from).
+    // =========================================================================================================
+    bool p6q_tree_usable(const SpecDebug* dbg) const noexcept {
+        if (!p6q_tree_ready || p6q_tree == nullptr) return false;
+        // A pinned draft length (--cut k >= 1 / set_runtime_ab_flags cut_override >= 1) asks for the k-draft chain.
+        const float cut = rt_cut.load(std::memory_order_relaxed);
+        if (std::isfinite(cut) && cut >= 1.0f) return false;
+        // Test hooks that inspect / inject the LINEAR chain (oracle drafts, first-step chain capture) keep spec_step;
+        // a tree oracle (DebugForwardOptions::tree_oracle) relabels the Tree-MTP plan instead (p6q_apply_tree_oracle).
+        return dbg == nullptr || ((dbg->oracle == nullptr || dbg->tree_oracle != 0u) &&
+                                  (dbg->chain_ids == nullptr || !dbg->chain_ids->empty()));
+    }
+
+    // Test hook (greedy): relabels the drafted plan from the oracle along the trunk (mode 1) or through an off-trunk child
+    // of the shallowest branch point (mode 2). Depth j of the path gets oracle[j - 1] for j <= force_accept, else a
+    // wrong id; a sibling already holding the new id takes the old one (sibling ids stay unique). Topology, depth and
+    // ancestry are untouched (validate_tree_plan still holds). False: mode 2 on an unbranched plan (left unchanged).
+    bool p6q_apply_tree_oracle(TreePlan& plan, const SpecDebug& dbg) const noexcept {
+        uint32_t path[kMaxTreeRows];
+        uint32_t n = 0, u = 0;
+        auto first_child_chain = [&](uint32_t from) {
+            u = from;
+            while (plan.child_count[u] > 0u && n < kMaxTreeRows) {
+                u = plan.children[u][0];
+                path[n++] = u;
+            }
+        };
+        if (dbg.tree_oracle == 1u) {
+            first_child_chain(0u);
+        } else {
+            uint32_t b = 0;  // shallowest branch point on the trunk
+            while (plan.child_count[b] == 1u) b = plan.children[b][0];
+            if (plan.child_count[b] < 2u) return false;
+            for (uint32_t t = 0; t != b;) {  // trunk prefix 1..b
+                t = plan.children[t][0];
+                path[n++] = t;
+            }
+            path[n++] = plan.children[b][1];
+            first_child_chain(plan.children[b][1]);
+        }
+        for (uint32_t j = 1; j <= n; ++j) {
+            const uint32_t node = path[j - 1u];
+            const int32_t want = (j - 1u) < dbg.oracle_n ? dbg.oracle[j - 1u] : 0;
+            const int32_t tok = j <= dbg.force_accept ? want : static_cast<int32_t>((uint32_t(want) + 1u) % V);
+            const int32_t old = plan.token_ids[node];
+            const int8_t par = plan.parent[node];
+            if (par >= 0) {
+                const uint32_t p = static_cast<uint32_t>(par);
+                for (uint32_t c = 0; c < plan.child_count[p]; ++c) {
+                    const uint32_t s = plan.children[p][c];
+                    if (s != node && plan.token_ids[s] == tok) plan.token_ids[s] = old;
+                }
+            }
+            plan.token_ids[node] = tok;
+        }
+        return true;
+    }
+
+    // `*done` false (nothing emitted, MTP tail restored) when the planner produced no draft: the caller runs the linear
+    // chain instead.
+    Status p6q_tree_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams* sp, uint64_t seed,
+                         SpecOut* out, const SpecDebug* dbg, bool* done) {
+        *done = false;
+        out->toks.clear();
+        const uint32_t S = kv->seq_len, fm = mc.num_full();
+        const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
+        Q4_TRY(check_ids(&t0, 1));
+        if (S == 0 || S + 2u > cfg.max_model_len) return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad tree MTP step");
+        st->cached_mtp_valid = false;
+        st->cached_df_valid = false;
+        const uint32_t room = cfg.max_model_len - S - 1u;  // deepest node that still fits (S + depth + 1 <= max)
+        const uint32_t budget = std::min<uint32_t>(kMaxTreeRows, room + 1u);
+        const uint32_t max_depth = std::min<uint32_t>(room, p6q_tree_cfg.max_depth);
+        Q4_TRY(ensure_cap(*kv, S + max_depth + 1u, S - 1u));
+        refresh_kv_views(*kv);
+        Qwen4MtpTree& tree = *p6q_tree;
+        Q4_TRY(tree.begin(t0, S, budget, greedy ? 0.0f : sp->temperature, seed));
+        const uint64_t tail_bytes = uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
+        const uint64_t yb = uint64_t(W) * 2u, hb = uint64_t(D) * 2u;
+        auto* mi = static_cast<int32_t*>(sc.mids.host_ptr);
+        auto* mp = static_cast<int32_t*>(sc.mpos.host_ptr);
+        MtpTreeLevel prev{};
+        uint32_t passes = 0;
+        bool first = true;
+        ProfScope pscope_d(this, "mtp_tree_draft");
+        while (const MtpTreeLevel* nl = tree.next_level()) {
+            const MtpTreeLevel lv = *nl;  // add_level() rewrites the planner's current level
+            if (lv.rows == 0u || lv.rows > kMtpTreeMaxLevelRows || lv.depth > max_depth) {
+                return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad Tree-MTP level");
+            }
+            for (uint32_t r = 0; r < lv.rows; ++r) {
+                mi[r] = lv.token[r];
+                for (uint32_t a = 0; a < 3; ++a) mp[size_t(a) * RX + r] = static_cast<int32_t>(S + lv.depth);
+            }
+            Q4_TRY(check_ids(mi, lv.rows));
+            Q4_TRY(stream->begin_frame());
+            if (first) {
+                // Committed MTP tail [0, S - 1): the draft rows overwrite its slots; the verify commit restores it.
+                encode_small_copy(tail_view(*st, fm), sc.mtail_keep.view(), tail_bytes, /*pre_barrier=*/false);
+                first = false;
+            }
+            for (uint32_t rr = lv.rows; rr-- > 0u;) {  // reverse: the trunk row 0 writes MTP row S - 1 + depth last
+                const uint32_t node = lv.node[rr];
+                if (node >= kMaxTreeRows) return Status::Err(ErrorCode::InvalidArgument, "qwen4: Tree-MTP node id");
+                if (lv.depth > 0u) {
+                    const int32_t sr = lv.src_row[rr];
+                    if (sr < 0 || static_cast<uint32_t>(sr) >= prev.rows) {
+                        return Status::Err(ErrorCode::InvalidArgument, "qwen4: Tree-MTP parent row");
+                    }
+                    const uint32_t pn = prev.node[sr];
+                    encode_small_copy(sc.mtree_y.view(uint64_t(pn) * yb, yb), sc.X.view(0, yb), yb, /*pre_barrier=*/true);
+                }
+                MtpReq r{};
+                r.kv = kv; r.st = st; r.c0 = S - 1u + lv.depth; r.n = 1; r.from_last_x = lv.depth == 0u; r.x_row0 = 0;
+                r.ids = sc.mids.view(uint64_t(rr) * 4u, 4u); r.positions = sc.mpos.view(uint64_t(rr) * 4u);
+                r.mode = Mode::Decode; r.mixer = true;  // save_row = -1: mtp_last_x stays X[S - 1] for the commit
+                Q4_TRY(encode_mtp(r));
+                barrier();
+                encode_small_copy(sc.X.view(0, yb), sc.mtree_y.view(uint64_t(node) * yb, yb), yb, /*pre_barrier=*/false);
+                encode_small_copy(sc.mh.view(0, hb), sc.mtree_h.view(uint64_t(rr) * hb, hb), hb, /*pre_barrier=*/false);
+                ++passes;
+            }
+            BufferView hx = sc.mtree_h.view(0, uint64_t(lv.rows) * hb);
+            if (q1_rotated) Q4_TRY(dq_head_rotate(hx, lv.rows, &hx));  // DynamoQ: Q1 + Q4 heads in the σ_lm basis
+            MtpTopkArgs ta{};
+            ta.x = hx; ta.q1 = sc.head_q1.view(); ta.q1_row_scales = sc.p6o_q1_srow.view();
+            ta.q4 = sc.head_q4.view(); ta.q4_scales = sc.head_q4_scale.view();
+            ta.xq = sc.mtree_xq.view(); ta.blk_val = sc.mtree_bval.view(); ta.blk_id = sc.mtree_bid.view();
+            ta.blk_lse = sc.mtree_lse.view(); ta.out = sc.mtree_out.view(); ta.vocab = V; ta.rows = lv.rows;
+            Q4_TRY(k.head_q1_rr_topk_p6q(*stream, ta));
+            const auto tg = Clock::now();
+            Q4_TRY(commit_wait());
+            record_gpu_time(tg);
+            MtpTopkRow rows_out[kMtpTreeMaxLevelRows];
+            std::memcpy(rows_out, sc.mtree_out.host_ptr, size_t(lv.rows) * sizeof(MtpTopkRow));
+            Q4_TRY(tree.add_level(rows_out, lv.rows));
+            prev = lv;
+        }
+        MtpTreeResult& res = p6q_tree_res;
+        Q4_TRY(tree.finalize(&res));
+        if (greedy && dbg != nullptr && dbg->oracle != nullptr && dbg->tree_oracle != 0u && res.plan.R >= 2u) {
+            (void)p6q_apply_tree_oracle(res.plan, *dbg);  // test hook: relabel the plan from the oracle
+        }
+        const TreePlan& plan = res.plan;
+        if (plan.R < 2u) {
+            // No draft (e.g. every top-B candidate pruned): restore the committed tail, let the linear chain run.
+            if (!first) {
+                Q4_TRY(stream->begin_frame());
+                encode_small_copy(sc.mtail_keep.view(), tail_view(*st, fm), tail_bytes, /*pre_barrier=*/false);
+                Q4_TRY(commit_wait());
+            }
+            return Status::Ok();
+        }
+        Q4_TRY(check_ids(plan.token_ids, plan.R));
+        if (dbg != nullptr && dbg->drafts != nullptr) {
+            dbg->drafts->insert(dbg->drafts->end(), plan.token_ids + 1, plan.token_ids + plan.R);
+        }
+        Q4_TRY(p6_verify_tree16_step(kv, st, plan, sp, seed, greedy ? nullptr : res.q_nodes, out,
+                                     dbg != nullptr ? dbg->logits : nullptr, /*restore_mtail=*/true));
+        c_p6q_tree_steps.fetch_add(1, std::memory_order_relaxed);
+        c_p6q_tree_nodes.fetch_add(plan.R - 1u, std::memory_order_relaxed);
+        c_p6q_tree_accepted.fetch_add(out->accepted, std::memory_order_relaxed);
+        c_p6q_tree_passes.fetch_add(passes, std::memory_order_relaxed);
+        if (plan.is_tree != 0u) c_p6q_tree_branched.fetch_add(1, std::memory_order_relaxed);
+        *done = true;
+        return Status::Ok();
+    }
+
     // Spec step at S = seq_len with last emitted token t0:
     //   1. draft frame (skipped when the previous commit frame already drafted exactly (S, t0, kk): M4 cache)
     //   2. verify frame (trunk rows [t0, d1..dk])
@@ -5746,6 +6142,12 @@ struct Qwen4Engine::Impl {
         if (kk < 1 || kk > kMaxSpecK || S == 0 || S + Rv > cfg.max_model_len) {
             st->cached_mtp_valid = false;
             return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad spec step");
+        }
+        if (p6q_tree_usable(dbg)) {
+            // P6Q Tree-MTP (never under strict_rows_exact / DYNAMO_NO_P6Q_MTP_TREE=1: p6q_tree_ready is false there).
+            bool done = false;
+            Q4_TRY(p6q_tree_step(kv, st, t0, sp, seed, out, dbg, &done));
+            if (done) return Status::Ok();
         }
         const uint64_t tail_bytes = uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
         const bool want_chain = dbg != nullptr && dbg->chain_ids != nullptr && dbg->chain_ids->empty();
@@ -5864,16 +6266,25 @@ struct Qwen4Engine::Impl {
         Q4_TRY(stream->begin_frame());
         Fwd f{};
         f.mode = Mode::Verify; f.rows = Rv; f.kv = kv; f.st = st; f.pos0 = S; f.positions = sc.pos.view();
+        f.batch_nax = p6q_fast_verify_on(Rv);  // P6Q Fast-Verify (DynamoQ, !strict_rows_exact, R >= 6)
+        p6q_fv_begin(f.batch_nax);
         Q4_TRY(encode_trunk(f, E));
-        Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view()));
+        {
+            const bool mn = verify_mixer_nax(f.batch_nax, Rv);
+            Q4_TRY(hc_read(w->mixer, 0, Rv, false, sc.h.view(), mn, nullptr, 0,
+                           mn ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
+        }
         barrier();
         Q4_TRY(prof_split("mixer"));
+        const bool want_vlogits = dbg != nullptr && dbg->logits != nullptr;
         if (vscr) {
             Q4_TRY(batch_screen(Rv)); // greedy ids -> sc.am_ids
-        } else if (greedy && (dbg == nullptr || dbg->logits == nullptr) && can_dq_lm_head_argmax(Rv)) {
+        } else if (greedy && !want_vlogits && can_dq_lm_head_argmax(Rv)) {
             Q4_TRY(head_argmax_greedy(sc.h.view(), Rv));
+        } else if (greedy && !want_vlogits && f.batch_nax && can_dq_nax_lm_head_argmax(Rv)) {
+            Q4_TRY(head_nax_argmax_greedy(sc.h.view(), Rv));
         } else {
-            Q4_TRY(head_logits(sc.h.view(), sc.logits.view(), Rv));
+            Q4_TRY(verify_head_logits(f.batch_nax, sc.h.view(), sc.logits.view(), Rv));
             barrier();
             if (greedy) {
                 ArgmaxArgs am{};
@@ -5888,6 +6299,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(k.spec_verify_mode_b(*stream, mb));
             }
         }
+        p6q_fv_end();
         Q4_TRY(prof_finish_frame("lm_head", vkey, t_ver_begin, ple_ms));
         (void)tg;
         uint32_t m = 0; // committed trunk rows (t0 + accepted drafts)
@@ -6754,6 +7166,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6p_moe_gu = env_flag("DYNAMO_NO_P6P_MOE_GU");
     I.no_p6p_moe_dc = env_flag("DYNAMO_NO_P6P_MOE_DC");
     I.no_p6p_gdn_prefill = env_flag("DYNAMO_NO_P6P_GDN_PREFILL");  // also parsed by Qwen4NaxKernels::init
+    I.no_p6q_fast_verify = env_flag("DYNAMO_NO_P6Q_FAST_VERIFY");
+    I.no_p6q_mtp_tree = env_flag("DYNAMO_NO_P6Q_MTP_TREE");
+    I.p6q_a8_optin = env_flag("DYNAMO_P6Q_A8_PREFILL");
+    I.no_p6q_a8_prefill = env_flag("DYNAMO_NO_P6Q_A8_PREFILL");
+    I.no_p6q_a8_dense = env_flag("DYNAMO_NO_P6Q_A8_DENSE_PREFILL");
+    I.no_p6q_a8_moe = env_flag("DYNAMO_NO_P6Q_A8_MOE_PREFILL");
     if (const char* ev = std::getenv("DYNAMO_P6O_HC_BATCH_MIN"); ev != nullptr && ev[0] != '\0') {
         const long v = std::atol(ev);
         I.p6o_hc_batch_min = static_cast<uint32_t>(std::clamp<long>(v, 1L, 64L));
@@ -6902,6 +7320,17 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
         // into build_fp via dq_no_nax).
         I.dq_moe_nax_ready = I.nax_ready && I.dq.opts().nax && I.k.init_dq_nax(*I.dev).ok();
+        // P6Q A8 prefill (lossy, salted into build_fp): opt-in DYNAMO_P6Q_A8_PREFILL=1 on DynamoQ when !strict_rows_exact
+        // (default OFF: lossy prompt numerics break the non-strict-vs-strict / rollback engine bit / cos>=0.9999
+        // contracts of the shipped P6i / P6k DynamoQ suites). The rollback flags override the opt-in. The legacy
+        // DYNAMO_P6_A8_PREFILL route (DqKernels::linear) and DYNAMO_NO_P6C_DQ_SHARED_ROT keep their own paths.
+        const bool a8_base = I.p6q_a8_optin && !I.cfg.strict_rows_exact && !I.no_p6q_a8_prefill && I.nax_ready && !I.no_nax &&
+                             !I.no_m4_nax_all && I.dq.opts().nax && !I.dq.opts().a8_prefill && !I.no_dq_shared_rot &&
+                             (I.dq.has_kernel(DqKernel::Wht128Q8Rows) || I.dq.has_kernel(DqKernel::Wht128I8sPrefill));
+        I.p6q_a8_dense = a8_base && !I.no_p6q_a8_dense &&
+                         (I.dq.has_kernel(DqKernel::NaxA8I8) || I.dq.has_kernel(DqKernel::NaxA8I4));
+        I.p6q_a8_moe = a8_base && !I.no_p6q_a8_moe && I.dq_moe_nax_ready &&
+                       I.k.dq_moe_nax_uses_a8(mc.hidden, mc.moe_inter);
     }
 
     WeightLoadOptions wo{};
@@ -6921,6 +7350,14 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // P6 DFlash2 drafter (standalone; paired with this target's config.json).
     Q4_TRY(I.p6_load_drafter());
     I.cfg.spec.mode = I.p6_mode;
+    // P6Q Tree-MTP infrastructure (16-row GDN tape / kept keys / tree K-V stash + the tree16 kernels): decided here,
+    // before RX, the slot states and the scratch are sized. The fused top-B head supports d in {512, 1024, 2048}; the
+    // Q1 / Q4 draft tables it reads are checked after init_p6o_q1 (p6q_tree_ready).
+    I.p6q_tree_infra = I.mtp_active && !I.cfg.strict_rows_exact && !I.no_p6q_mtp_tree && !is_fitq &&
+                       (mc.hidden == 512u || mc.hidden == 1024u || mc.hidden == 2048u);
+    if (I.p6q_tree_infra && !I.k.tree16_ready()) {
+        if (!I.k.init_tree16(*I.dev).ok()) I.p6q_tree_infra = false;  // optional: the linear chain stays
+    }
     if (mc.ple.present && !is_fitq && !I.dynamoq) {
         // M5 PLE LUT: bf16(e4m3(b) * scale), bit-identical to the per-element FP32 multiply + RNE it replaces.
         for (uint32_t b = 0; b < 256; ++b) I.ple_bf16_lut[b] = f32_to_bf16_rne(I.e4m3_lut[b] * I.w->ple.scale);
@@ -7002,6 +7439,32 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     Q4_TRY(I.init_scratch());
     Q4_TRY(I.init_head_screen());
     Q4_TRY(I.init_p6o_q1());
+    if (I.p6q_tree_infra) {
+        // Tree-MTP drafts through qw4_head_q1_rr_topk_p6q on the P6O Q1 (per-row scale) + Q4 tables; any miss keeps the
+        // linear chain (the 16-row tree infra stays allocated: storage only, numerics unchanged).
+        const bool tables = I.q1_draft_ok && I.use_q4() && I.p6o_q1_on && I.sc.head_q1.valid() &&
+                            I.sc.p6o_q1_srow.valid() && I.sc.head_q4.valid() && I.sc.head_q4_scale.valid() &&
+                            I.sc.mtree_out.valid() && I.sc.mids.valid();
+        const bool pipes = tables && I.k.init_mtp_topk(*I.dev, mc.hidden, kMtpTreeMaxB).ok() && I.k.mtp_topk_ready();
+        I.p6q_tree_ready = pipes && I.k.tree16_ready();
+        if (I.p6q_tree_ready) {
+            MtpTreeConfig tc = MtpTreeConfig::from_env();
+            // DYNAMO_P6Q_MTP_TREE_MIN_PROB (draft-side tuning / tests): overrides both pruning floors (min_child_prob,
+            // min_path_prob; default 0.02 / 0.01) so a flat MTP head can still branch. Proposals only: every node is
+            // verified by the exact target, so no emitted token (T = 0) or the Mode B distribution changes.
+            if (const char* ev = std::getenv("DYNAMO_P6Q_MTP_TREE_MIN_PROB"); ev != nullptr && ev[0] != '\0') {
+                char* end = nullptr;
+                const float v = std::strtof(ev, &end);
+                if (end != ev && std::isfinite(v)) tc.min_child_prob = tc.min_path_prob = v;
+            }
+            // Trunk depth <= max_draft_k (<= 7): the commit's MTP replay of the accepted path stays <= 8 rows.
+            tc.max_depth = std::min<uint32_t>(tc.max_depth, std::min<uint32_t>(I.kmax, kMaxSpecK));
+            tc.chain_k = std::min<uint32_t>(tc.chain_k, kMaxSpecK);
+            tc.clamp();
+            I.p6q_tree_cfg = tc;
+            I.p6q_tree = std::make_unique<Qwen4MtpTree>(tc);
+        }
+    }
     Q4_TRY(I.wire_runtime());
     if (mc.ple.present && !I.no_m5_ple_opt) I.pool_start(); // joined in ~Impl (also on any later create failure)
 
@@ -7427,6 +7890,7 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
                     sd.oracle = g < o.oracle.size() ? o.oracle.data() + g : nullptr;
                     sd.oracle_n = g < o.oracle.size() ? static_cast<uint32_t>(o.oracle.size()) - g : 0u;
                     sd.force_accept = o.force_accept;
+                    sd.tree_oracle = o.tree_oracle;
                 }
                 const uint32_t k0 = o.spec_k != 0 ? o.spec_k : 4u;
                 const uint32_t kk = I.spec_k(k0, *kv);
@@ -7736,6 +8200,40 @@ void Qwen4Engine::debug_reset_p6p_counters() noexcept {
     I.c_p6p_moe_gu = 0;
     I.c_p6p_moe_dc = 0;
     I.c_p6p_gdn_conv_norm = 0;
+}
+
+Qwen4Engine::P6qCounters Qwen4Engine::debug_p6q_counters() const noexcept {
+    const Impl& I = *impl_;
+    P6qCounters c;
+    c.fast_verify_steps = I.c_p6q_fast_verify.load();
+    c.tree_mtp_steps = I.c_p6q_tree_steps.load();
+    c.tree_mtp_nodes = I.c_p6q_tree_nodes.load();
+    c.tree_mtp_accepted = I.c_p6q_tree_accepted.load();
+    c.tree_mtp_branched = I.c_p6q_tree_branched.load();
+    c.tree_mtp_passes = I.c_p6q_tree_passes.load();
+    c.tree_mtp_noncontig = I.c_p6q_tree_noncontig.load();
+    c.a8_dense_calls = I.c_p6q_a8_dense.load();
+    c.a8_hc_fused = I.c_p6q_a8_hc.load();
+    c.a8_moe_calls = I.c_p6q_a8_moe.load();
+    c.fast_verify_on = I.p6q_fast_verify_on(kMaxDecodeBatch);
+    c.tree_mtp_on = I.p6q_tree_ready;
+    c.a8_dense_on = I.p6q_a8_dense;
+    c.a8_moe_on = I.p6q_a8_moe;
+    return c;
+}
+
+void Qwen4Engine::debug_reset_p6q_counters() noexcept {
+    Impl& I = *impl_;
+    I.c_p6q_fast_verify = 0;
+    I.c_p6q_tree_steps = 0;
+    I.c_p6q_tree_nodes = 0;
+    I.c_p6q_tree_accepted = 0;
+    I.c_p6q_tree_branched = 0;
+    I.c_p6q_tree_passes = 0;
+    I.c_p6q_tree_noncontig = 0;
+    I.c_p6q_a8_dense = 0;
+    I.c_p6q_a8_hc = 0;
+    I.c_p6q_a8_moe = 0;
 }
 
 Qwen4Engine::DrafterFacts Qwen4Engine::debug_drafter_facts(uint32_t slot) const {

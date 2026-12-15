@@ -2468,6 +2468,8 @@ void test_m4_lifetime_random(const fs::path& fx) {
 // 21. (b) Randomized Commit + Next-Draft fusion / cached drafts / HeadScreen drafts: T = 0 Off == Mtp tokens + finish.
 void test_m4_fusion_random(const fs::path& fx) {
     std::printf("[TEST] 21. (b) randomized Commit+Draft fusion: Off == Mtp tokens + finish (D = 128 argmax / D = 512 HeadScreen)\n");
+    // P6Q: this section pins the LINEAR MTP chain machinery (fused commit / cached drafts); Tree-MTP is test_p6q_*.
+    ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");
     const bool no_fast = env_on("DYNAMO_NO_M4_FAST_MTP");
     for (const char* bundle : {"tiny.dynamo", "tiny-d512.dynamo"}) {
         const bool d512 = std::strcmp(bundle, "tiny-d512.dynamo") == 0;
@@ -2812,6 +2814,7 @@ void test_m4_nax_mtp(const fs::path& fx) {
 // accepts drive multi-row (m > 1) fused commits.
 void test_m4_draft_equivalence(const fs::path& fx) {
     std::printf("[TEST] 24. fast MTP drafts (fused commit / cached / HeadScreen) == M3 drafts, every spec step\n");
+    ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");  // P6Q: linear-chain draft ids are compared
     const bool no_fast = env_on("DYNAMO_NO_M4_FAST_MTP");
     for (const char* bundle : {"tiny.dynamo", "tiny-d512.dynamo"}) {
         const bool d512 = std::strcmp(bundle, "tiny-d512.dynamo") == 0;
@@ -3006,6 +3009,7 @@ M5Run m5_workload(Qwen4Engine& e, const std::vector<int32_t>& long_ids, uint32_t
 // opened with each 0-bit rollback flag (NAX QSA: tolerance; Q4 head: tokens / logits 0-bit, drafts may differ).
 void test_m5_engagement(const fs::path& fx) {
     std::printf("[TEST] 25. M5 fast paths engaged (counters) + 0-bit vs each DYNAMO_NO_M5_* rollback engine (D = 512 MTP)\n");
+    ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");  // P6Q: the M5 Q4 draft-head counters are linear-chain picks
     const fs::path bundle = fx / "tiny-d512.dynamo";
     const auto long_ids = read_bin<int32_t>(fx / "golden" / "long_ids.i32");
     std::unique_ptr<Qwen4Engine> e;
@@ -3145,6 +3149,7 @@ void test_m5_batch_screen(const fs::path& fx) {
 // debug spec runs (oracle-forced accepts, resumed) == Off on every generated logit.
 void test_m5_mtp_full(const fs::path& fx) {
     std::printf("[TEST] 27. full M5 MTP (Q4 drafts, batched / 1-row HeadScreen, replay_all, --cut): T = 0 Off == Mtp 0-bit\n");
+    ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");  // P6Q: Q4 draft / fused-commit counters of the linear chain
     const fs::path bundle = fx / "tiny-d512.dynamo";
     std::unique_ptr<Qwen4Engine> off, mtp, cut2, cut1, half;
     CHECK_OK(open_engine(make_cfg(bundle, 64, true), &off));
@@ -4868,6 +4873,7 @@ void test_p6n_wiring_flags(const fs::path& fx) {
     const fs::path d512 = fx / "tiny-d512.dynamo";
     CHECK(fs::exists(d512));
     if (fs::exists(d512)) {
+        ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");  // P6Q: q1_drafts / fc counters of the linear MTP chain
         auto cfg = [&](SpecMode sm) {
             EngineConfig c = make_cfg(d512, 64, false);
             c.max_model_len = 256;
@@ -6392,6 +6398,8 @@ void test_p6o_mtp_q1_wiring(const fs::path& fx) {
     const fs::path d512 = fx / "tiny-d512.dynamo";
     CHECK(fs::exists(d512));
     if (!fs::exists(d512)) return;
+    // P6Q: the mtp_q1_p6o / shadow counters and draft-id identity below are LINEAR-chain picks (Tree-MTP: test_p6q_*).
+    ScopedEnv linear_mtp("DYNAMO_NO_P6Q_MTP_TREE", "1");
     auto cfg = [&](SpecMode sm) {
         EngineConfig c = make_cfg(d512, 64, false);
         c.max_model_len = 256;
@@ -6654,6 +6662,623 @@ void test_p6o_mtp_quant(const fs::path& repo, const fs::path& fx) {
     std::printf("  [P6o MTP quant] done\n");
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6Q / Stage 2 (qwen4-v2.0.0) wiring: Tree-MTP, Fast-Verify NAX, A8 DynamoQ prefill. Every P6Q path requires
+// !strict_rows_exact and has its rollback flag(s):
+//   (a) strict_rows_exact = true: spec off == mtp == suffix+mtp 0-bit (tokens + generated logits), every P6Q counter 0;
+//   (b) Tree-MTP (tiny-d512, DYNAMO_NO_P6Q_FAST_VERIFY=1): greedy T = 0 tokens + logits 0-bit == linear decode (spec off)
+//       and == the linear MTP chain (DYNAMO_NO_P6Q_MTP_TREE=1), debug + serving, mtp and suffix+mtp; Mode B (T > 0)
+//       tree verify engaged + seed-deterministic;
+//   (c) Fast-Verify (tiny-dq / tiny-dq8): verify frames R >= 6 engage the fast route (counter > 0, tolerance-equal),
+//       R = 5 never; DYNAMO_NO_P6Q_FAST_VERIFY=1 keeps verify 0-bit == spec off;
+//   (d) A8 prefill (opt-in DYNAMO_P6Q_A8_PREFILL=1, tiny-dq / tiny-dq8): fused hc_read_nax(a8) + gemm_nax_a8 + A8 routed
+//       MoE engaged, finite logits close to the BF16-activation prefill; each rollback disables exactly its path and all
+//       three (or strict_rows_exact) restore 0-bit logits + the same build fingerprint.
+// Coverage note: Fast-Verify needs a DynamoQ bundle and the fused top-B MTP head needs D in {512, 1024, 2048}; no tiny
+// fixture is both, so Tree-MTP + Fast-Verify together is exercised only on real bundles.
+// ---------------------------------------------------------------------------------------------------------
+using P6qC = Qwen4Engine::P6qCounters;
+
+void print_p6q(const char* tag, const P6qC& c) {
+    std::printf("  [P6q %s] on: fv=%d tree=%d a8d=%d a8m=%d | fast_verify=%llu tree steps=%llu nodes=%llu acc=%llu "
+                "branched=%llu passes=%llu noncontig=%llu | a8 dense=%llu hc=%llu moe=%llu\n",
+                tag, int(c.fast_verify_on), int(c.tree_mtp_on), int(c.a8_dense_on), int(c.a8_moe_on),
+                (unsigned long long)c.fast_verify_steps, (unsigned long long)c.tree_mtp_steps,
+                (unsigned long long)c.tree_mtp_nodes, (unsigned long long)c.tree_mtp_accepted,
+                (unsigned long long)c.tree_mtp_branched, (unsigned long long)c.tree_mtp_passes,
+                (unsigned long long)c.tree_mtp_noncontig, (unsigned long long)c.a8_dense_calls,
+                (unsigned long long)c.a8_hc_fused, (unsigned long long)c.a8_moe_calls);
+}
+
+bool p6q_all_zero(const P6qC& c) {
+    return c.fast_verify_steps == 0 && c.tree_mtp_steps == 0 && c.tree_mtp_nodes == 0 && c.tree_mtp_accepted == 0 &&
+           c.tree_mtp_branched == 0 && c.tree_mtp_passes == 0 && c.tree_mtp_noncontig == 0 && c.a8_dense_calls == 0 &&
+           c.a8_hc_fused == 0 && c.a8_moe_calls == 0;
+}
+
+bool p6q_all_off(const P6qC& c) { return !c.fast_verify_on && !c.tree_mtp_on && !c.a8_dense_on && !c.a8_moe_on; }
+
+// Row-wise closeness of [rows, V] logits: min cosine, max rel L2, top-1 agreement count, all finite.
+struct P6qClose {
+    double   cos = 1.0, rel = 0.0;
+    uint32_t rows = 0, top1 = 0;
+    bool     finite = true;
+};
+void p6q_close_row(const float* a, const float* b, uint32_t V, P6qClose* o) {
+    double ab = 0.0, aa = 0.0, bb = 0.0, d2 = 0.0;
+    for (uint32_t v = 0; v < V; ++v) {
+        if (!std::isfinite(b[v])) o->finite = false;
+        ab += double(a[v]) * b[v];
+        aa += double(a[v]) * a[v];
+        bb += double(b[v]) * b[v];
+        d2 += (double(a[v]) - b[v]) * (double(a[v]) - b[v]);
+    }
+    o->cos = std::min(o->cos, (aa > 0.0 && bb > 0.0) ? ab / std::sqrt(aa * bb) : (aa == bb ? 1.0 : 0.0));
+    o->rel = std::max(o->rel, aa > 0.0 ? std::sqrt(d2 / aa) : std::sqrt(d2));
+    o->top1 += argmax_row(a, V) == argmax_row(b, V) ? 1u : 0u;
+    o->rows += 1;
+}
+P6qClose p6q_rows_close(const std::vector<float>& ref, const std::vector<float>& x, uint32_t V) {
+    P6qClose o;
+    if (ref.size() != x.size() || ref.empty() || V == 0) {
+        o.finite = false;
+        o.cos = -1.0;
+        return o;
+    }
+    for (size_t r = 0; r < ref.size() / V; ++r) p6q_close_row(ref.data() + r * V, x.data() + r * V, V, &o);
+    return o;
+}
+// Generated-step logits compared only over the steps fed IDENTICAL inputs (gen_tokens[0..s] agree).
+P6qClose p6q_gen_close(const DebugForwardResult& ref, const DebugForwardResult& x, uint32_t V) {
+    P6qClose o;
+    const size_t n = std::min(ref.gen_logits.size(), x.gen_logits.size()) / V;
+    for (size_t s = 0; s < n && s < ref.gen_tokens.size() && s < x.gen_tokens.size(); ++s) {
+        if (ref.gen_tokens[s] != x.gen_tokens[s]) break;
+        p6q_close_row(ref.gen_logits.data() + s * V, x.gen_logits.data() + s * V, V, &o);
+    }
+    return o;
+}
+
+// (a) strict_rows_exact = true: spec off == mtp == suffix+mtp, 0-bit, on the Tree-MTP fixture (tiny-d512) and the
+//     Fast-Verify / A8 fixture (tiny-dq), with every P6Q opt-in env set (strict must still win).
+void test_p6q_strict_parity(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6q (a) strict_rows_exact: spec off == mtp == suffix+mtp 0-bit, every P6Q path off\n");
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 24;
+    sp0.ignore_eos = true;
+    for (const char* name : {"tiny-d512.dynamo", "tiny-dq.dynamo"}) {
+        const fs::path b = fx / name;
+        if (!fs::exists(b)) {
+            CHECK(false);
+            continue;
+        }
+        auto cfg = [&](SpecMode sm) {
+            EngineConfig c = make_cfg(b, 64, false);
+            c.max_model_len = 512;
+            c.strict_rows_exact = true;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 7;
+            return c;
+        };
+        const EnvList optin = {{"DYNAMO_P6Q_A8_PREFILL", "1"}};
+        auto e_off = open_p6o(cfg(SpecMode::Off), optin);
+        auto e_mtp = open_p6o(cfg(SpecMode::Mtp), optin);
+        auto e_smtp = open_p6o(cfg(SpecMode::SuffixMtp), optin);
+        if (!e_off || !e_mtp || !e_smtp) continue;
+        CHECK(e_mtp->mtp_active() && e_smtp->mtp_active() && e_smtp->effective_spec_mode() == SpecMode::SuffixMtp);
+        const int32_t eos = e_off->config().eos_id;
+        // suffix_accept_prompt plants the model's own greedy continuation: the suffix tier of suffix+mtp drafts + accepts.
+        bool deep = false;
+        const std::vector<int32_t> sfx = suffix_accept_prompt(*e_off, make_ids(96, 9813, eos, {}), &deep);
+        for (const std::vector<int32_t>& p : {make_ids(100, 9811, eos, {}), sfx}) {
+            DebugForwardOptions o;
+            o.all_logits = true;
+            o.greedy_tokens = 32;
+            o.spec = true;
+            o.spec_k = 7;
+            DebugForwardResult r_off, r_mtp, r_smtp;
+            CHECK_OK(e_off->debug_forward(p, o, &r_off));
+            CHECK_OK(e_mtp->debug_forward(p, o, &r_mtp));
+            CHECK_OK(e_smtp->debug_forward(p, o, &r_smtp));
+            CHECK(r_off.gen_tokens.size() == 33u);
+            const bool m_same = p6o_same_fwd(r_mtp, r_off), s_same = p6o_same_fwd(r_smtp, r_off);
+            std::printf("  [P6q strict %s P=%zu] mtp %s off (%u spec steps), suffix+mtp %s off (%u spec steps)\n", name,
+                        p.size(), m_same ? "0-bit ==" : "DIFF", r_mtp.spec_steps, s_same ? "0-bit ==" : "DIFF",
+                        r_smtp.spec_steps);
+            CHECK(m_same && s_same && r_mtp.spec_steps > 0 && r_smtp.spec_steps > 0);
+        }
+        // Serving (suffix+mtp runs the P6 cascade: suffix tier verify + MTP tier spec_step).
+        CHECK_OK(e_off->start());
+        const auto t_off = run_submit(*e_off, sfx, sp0, 1);
+        e_off->stop();
+        for (Qwen4Engine* e : {e_mtp.get(), e_smtp.get()}) {
+            CHECK_OK(e->start());
+            RequestMetrics m;
+            const auto t = run_submit(*e, sfx, sp0, 2, &m);
+            e->stop();
+            CHECK(t_off.size() == 24u && t == t_off && m.spec_steps > 0);
+        }
+        const Qwen4Engine::P6Counters pc = e_smtp->debug_p6_counters();
+        std::printf("  [P6q strict %s] suffix+mtp suffix tier: %llu steps, %llu / %llu accepted (planted fixed point %s)\n",
+                    name, (unsigned long long)pc.suffix_steps, (unsigned long long)pc.suffix_accepted,
+                    (unsigned long long)pc.suffix_drafted, deep ? "yes" : "no");
+        CHECK(pc.suffix_steps > 0 && pc.suffix_drafted > 0);
+        for (Qwen4Engine* e : {e_off.get(), e_mtp.get(), e_smtp.get()}) {
+            const P6qC c = e->debug_p6q_counters();
+            print_p6q(name, c);
+            CHECK(p6q_all_off(c) && p6q_all_zero(c));
+        }
+    }
+    std::printf("  [P6q strict parity] done\n");
+}
+
+// (b) Tree-MTP on tiny-d512 (D = 512: fused top-B MTP head + P6O Q1 / Q4 draft tables), Fast-Verify rolled back.
+void test_p6q_tree_mtp(const fs::path& fx) {
+    std::printf("[TEST] P6q (b) Tree-MTP: T=0 == linear decode == linear MTP chain 0-bit, Mode B, rollback\n");
+    const fs::path d512 = fx / "tiny-d512.dynamo";
+    CHECK(fs::exists(d512));
+    if (!fs::exists(d512)) return;
+    ScopedEnv no_fv("DYNAMO_NO_P6Q_FAST_VERIFY", "1");  // pitfall (iv): exact verify (also a no-op on a non-DynamoQ bundle)
+    auto cfg = [&](SpecMode sm) {
+        EngineConfig c = make_cfg(d512, 64, false);
+        c.max_model_len = 512;
+        c.strict_rows_exact = false;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 7;
+        c.spec.sampled_spec = true;  // Mode B (T > 0) speculation
+        return c;
+    };
+    const EnvList lin = {{"DYNAMO_NO_P6Q_MTP_TREE", "1"}};
+    // The tiny MTP head is near-uniform (V = 640): its siblings fall below the default pruning floors, so the default
+    // planner emits the trunk chain only (is_tree = 0 -> the R <= 8 p6_verify_step). The "branched" engines drop the
+    // floors and the thresholds so plans branch (is_tree = 1, R <= 16): every trunk kernel then runs the parent-indexed
+    // tree route (PLE n-gram / PLE conv / GDN conv / GDN recurrence / QSA / attention ancestor mask) and the commit
+    // compacts + replays the accepted root path.
+    const EnvList br = {{"DYNAMO_P6Q_MTP_TREE_MIN_PROB", "0"}, {"DYNAMO_P6Q_MTP_TREE_T2", "1"},
+                        {"DYNAMO_P6Q_MTP_TREE_T3", "1"}};
+    auto e_off = open_p6o(cfg(SpecMode::Off), {});
+    auto e_tree = open_p6o(cfg(SpecMode::Mtp), {});
+    auto e_stree = open_p6o(cfg(SpecMode::SuffixMtp), {});
+    auto e_lin = open_p6o(cfg(SpecMode::Mtp), lin);
+    auto e_slin = open_p6o(cfg(SpecMode::SuffixMtp), lin);
+    auto e_br = open_p6o(cfg(SpecMode::Mtp), br);
+    auto e_sbr = open_p6o(cfg(SpecMode::SuffixMtp), br);
+    if (!e_off || !e_tree || !e_stree || !e_lin || !e_slin || !e_br || !e_sbr) return;
+    const P6qC c0 = e_tree->debug_p6q_counters();
+    print_p6q("d512 mtp (create)", c0);
+    CHECK(c0.tree_mtp_on && e_stree->debug_p6q_counters().tree_mtp_on);
+    CHECK(!e_lin->debug_p6q_counters().tree_mtp_on && !e_slin->debug_p6q_counters().tree_mtp_on);
+    CHECK(!c0.fast_verify_on && !e_off->debug_p6q_counters().tree_mtp_on);
+    // Linear-chain engine's build fingerprint is unchanged by the rollback (Tree-MTP is exact: never salted).
+    CHECK(e_lin->debug_build_fp() == e_tree->debug_build_fp());
+    const int32_t eos = e_off->config().eos_id;
+    bool deep = false;  // prompts[2]: planted greedy continuation -> the suffix tier of suffix+mtp engages
+    const std::vector<std::vector<int32_t>> prompts = {make_ids(48, 9931, eos, {}), make_ids(130, 9933, eos, {}),
+                                                       suffix_accept_prompt(*e_off, make_ids(96, 9935, eos, {}), &deep)};
+    // 1. debug_forward (step 1 = linear chain capture; Tree-MTP from step 2 on): tokens + generated logits 0-bit.
+    for (const std::vector<int32_t>& p : prompts) {
+        DebugForwardOptions o;
+        o.greedy_tokens = 40;
+        o.spec = true;
+        DebugForwardResult r_off, r_tree, r_stree, r_lin, r_slin, r_br, r_sbr;
+        CHECK_OK(e_off->debug_forward(p, o, &r_off));
+        CHECK_OK(e_tree->debug_forward(p, o, &r_tree));
+        CHECK_OK(e_stree->debug_forward(p, o, &r_stree));
+        CHECK_OK(e_lin->debug_forward(p, o, &r_lin));
+        CHECK_OK(e_slin->debug_forward(p, o, &r_slin));
+        CHECK_OK(e_br->debug_forward(p, o, &r_br));
+        CHECK_OK(e_sbr->debug_forward(p, o, &r_sbr));
+        CHECK(r_off.gen_tokens.size() == 41u);
+        struct A {
+            const char* tag;
+            const DebugForwardResult* r;
+        };
+        for (const A& a : {A{"tree", &r_tree}, A{"suffix+tree", &r_stree}, A{"linear", &r_lin}, A{"suffix+linear", &r_slin},
+                           A{"tree branched", &r_br}, A{"suffix+tree branched", &r_sbr}}) {
+            const bool same = p6o_same_fwd(*a.r, r_off);
+            std::printf("  [P6q tree P=%zu %s] vs spec off: tokens %s, logits %zu-bit diff (%u spec steps, %u / %u acc)\n",
+                        p.size(), a.tag, a.r->gen_tokens == r_off.gen_tokens ? "==" : "!=",
+                        bit_diff(a.r->gen_logits, r_off.gen_logits), a.r->spec_steps, a.r->spec_accepted,
+                        a.r->spec_proposed);
+            CHECK(same && a.r->spec_steps > 0);
+        }
+    }
+    const P6qC c1 = e_tree->debug_p6q_counters(), cs1 = e_stree->debug_p6q_counters();
+    print_p6q("d512 tree debug", c1);
+    print_p6q("d512 suffix+tree debug", cs1);
+    CHECK(c1.tree_mtp_steps > 0 && c1.tree_mtp_nodes >= c1.tree_mtp_steps && c1.tree_mtp_passes > 0);
+    CHECK(c1.tree_mtp_accepted <= c1.tree_mtp_nodes && c1.tree_mtp_branched <= c1.tree_mtp_steps);
+    CHECK(cs1.tree_mtp_steps > 0);
+    CHECK(p6q_all_zero(e_lin->debug_p6q_counters()) && p6q_all_zero(e_slin->debug_p6q_counters()));
+    CHECK(c1.fast_verify_steps == 0);
+    const P6qC cb1 = e_br->debug_p6q_counters(), csb1 = e_sbr->debug_p6q_counters();
+    print_p6q("d512 tree branched debug", cb1);
+    print_p6q("d512 suffix+tree branched debug", csb1);
+    // Branched plans ran (R up to 16 > the 8-row chain): the parent-indexed tree verify + chain commit were exercised.
+    CHECK(cb1.tree_mtp_steps > 0 && cb1.tree_mtp_branched > 0 && cb1.tree_mtp_nodes > c1.tree_mtp_nodes);
+    CHECK(csb1.tree_mtp_branched > 0 && cb1.fast_verify_steps == 0);
+    for (Qwen4Engine* e : {e_stree.get(), e_slin.get(), e_sbr.get()}) {  // suffix tier of suffix+mtp engaged (prompts[2])
+        const Qwen4Engine::P6Counters pc = e->debug_p6_counters();
+        std::printf("  [P6q tree suffix+mtp] suffix tier %llu steps, %llu / %llu accepted (planted fixed point %s)\n",
+                    (unsigned long long)pc.suffix_steps, (unsigned long long)pc.suffix_accepted,
+                    (unsigned long long)pc.suffix_drafted, deep ? "yes" : "no");
+        CHECK(pc.suffix_steps > 0);
+    }
+
+    // 2. Serving (Tree-MTP from the first spec step, adaptive k), T = 0: tokens == spec off == linear chain.
+    SamplingParams sp0;
+    sp0.temperature = 0.0f;
+    sp0.max_tokens = 32;
+    sp0.ignore_eos = true;
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        CHECK_OK(e_off->start());
+        const auto t_off = run_submit(*e_off, prompts[pi], sp0, 10u + pi);
+        e_off->stop();
+        CHECK(t_off.size() == 32u);
+        struct S {
+            const char* tag;
+            Qwen4Engine* e;
+            bool tree, must_engage;
+        };
+        for (const S& s : {S{"tree", e_tree.get(), true, true}, S{"suffix+tree", e_stree.get(), true, false},
+                           S{"linear", e_lin.get(), false, false}, S{"suffix+linear", e_slin.get(), false, false},
+                           S{"tree branched", e_br.get(), true, true}, S{"suffix+tree branched", e_sbr.get(), true, false}}) {
+            const P6qC before = s.e->debug_p6q_counters();
+            CHECK_OK(s.e->start());
+            RequestMetrics m;
+            const auto t = run_submit(*s.e, prompts[pi], sp0, 20u + pi, &m);
+            s.e->stop();
+            const P6qC after = s.e->debug_p6q_counters();
+            const uint64_t steps = after.tree_mtp_steps - before.tree_mtp_steps;
+            std::printf("  [P6q tree serve P=%zu %s] tokens %s off, spec steps %u, tree steps %llu (branched %llu)\n",
+                        prompts[pi].size(), s.tag, t == t_off ? "==" : "!=", m.spec_steps, (unsigned long long)steps,
+                        (unsigned long long)(after.tree_mtp_branched - before.tree_mtp_branched));
+            CHECK(t == t_off && m.spec_steps > 0);
+            if (s.must_engage) CHECK(steps > 0);
+            if (!s.tree) CHECK(steps == 0);
+        }
+    }
+
+    // 3. Mode B (T > 0) tree verify: engaged, seed-deterministic, valid ids; the linear chain runs the same request.
+    // (sampled_spec on; temperature only: top-p / top-k / min-p / bias would need the CPU pick and disable speculation.)
+    SamplingParams sp1;
+    sp1.temperature = 0.8f;
+    sp1.seed = 4242;
+    sp1.has_seed = true;
+    sp1.max_tokens = 32;
+    sp1.ignore_eos = true;
+    const uint32_t V = e_tree->config().vocab;
+    struct B {
+        const char* tag;
+        Qwen4Engine* e;
+        bool tree, branched;
+    };
+    for (const B& s : {B{"tree", e_tree.get(), true, false}, B{"tree branched", e_br.get(), true, true},
+                       B{"linear", e_lin.get(), false, false}}) {
+        const P6qC before = s.e->debug_p6q_counters();
+        CHECK_OK(s.e->start());
+        RequestMetrics m1, m2;
+        const auto t1 = run_submit(*s.e, prompts[1], sp1, 40, &m1);
+        const auto t2 = run_submit(*s.e, prompts[1], sp1, 41, &m2);
+        s.e->stop();
+        const P6qC after = s.e->debug_p6q_counters();
+        const uint64_t steps = after.tree_mtp_steps - before.tree_mtp_steps;
+        const uint64_t brs = after.tree_mtp_branched - before.tree_mtp_branched;
+        bool ids_ok = t1.size() == 32u;
+        for (int32_t t : t1) ids_ok = ids_ok && t >= 0 && static_cast<uint32_t>(t) < V;
+        std::printf("  [P6q tree Mode B %s] T=0.8 seeded: %zu tokens, rerun %s, spec steps %u (%u / %u acc), tree steps "
+                    "%llu (branched %llu)\n", s.tag, t1.size(), t1 == t2 ? "identical" : "DIFF", m1.spec_steps,
+                    m1.spec_accepted, m1.spec_proposed, (unsigned long long)steps, (unsigned long long)brs);
+        CHECK(ids_ok && t1 == t2 && m1.spec_steps > 0);
+        CHECK(s.tree ? steps > 0 : steps == 0);
+        if (s.branched) CHECK(brs > 0);
+    }
+
+    // 4. Tree oracle (greedy, DebugForwardOptions::tree_oracle): accepted DEEP tree nodes. The tiny MTP head almost never
+    //    proposes the target's pick, so the oracle (= spec-off tokens) relabels each drafted plan's chosen root path:
+    //    the full trunk (branched: trunk-leaf fast flip; unbranched: the R <= 8 p6_verify_step), a partial trunk
+    //    (contiguous GDN / ring replay of force_accept + 1 rows from gdn_state[cur]) and an OFF-trunk branch (non-contiguous
+    //    chain: gathered X / ring_commit_tree / gdn_replay_tree / kv_append_tree + QSA along the chain, then MTP replay on
+    //    the restored committed tail). Every emitted logit row is an accepted node's parent-indexed tree-verify row and
+    //    every later step reads the committed state -> tokens + logits 0-bit == spec off (pitfalls (i) + (ii)).
+    {
+        struct O {
+            const char* tag;
+            Qwen4Engine* e;
+            uint32_t mode, fa;
+            int noncontig;  // 1: > 0 required, 0: == 0 required
+        };
+        for (size_t pi = 0; pi < 2u; ++pi) {
+            const std::vector<int32_t>& p = prompts[pi];
+            DebugForwardOptions o;
+            o.greedy_tokens = 40;
+            o.spec = true;
+            DebugForwardResult r_off;
+            CHECK_OK(e_off->debug_forward(p, o, &r_off));
+            for (const O& x : {O{"trunk all", e_tree.get(), 1u, UINT32_MAX, 0}, O{"trunk fa=3", e_tree.get(), 1u, 3u, 0},
+                               O{"branched trunk all", e_br.get(), 1u, UINT32_MAX, 0},
+                               O{"branched trunk fa=2", e_br.get(), 1u, 2u, 0},
+                               O{"branched off-trunk", e_br.get(), 2u, UINT32_MAX, 1},
+                               O{"suffix+branched off-trunk", e_sbr.get(), 2u, UINT32_MAX, 1}}) {
+                DebugForwardOptions oo = o;
+                oo.oracle = r_off.gen_tokens;
+                oo.force_accept = x.fa;
+                oo.tree_oracle = x.mode;
+                const P6qC before = x.e->debug_p6q_counters();
+                DebugForwardResult r;
+                CHECK_OK(x.e->debug_forward(p, oo, &r));
+                const P6qC after = x.e->debug_p6q_counters();
+                const uint64_t steps = after.tree_mtp_steps - before.tree_mtp_steps;
+                const uint64_t acc = after.tree_mtp_accepted - before.tree_mtp_accepted;
+                const uint64_t nc = after.tree_mtp_noncontig - before.tree_mtp_noncontig;
+                const uint64_t brs = after.tree_mtp_branched - before.tree_mtp_branched;
+                const bool same = p6o_same_fwd(r, r_off);
+                std::printf("  [P6q tree oracle P=%zu %s] vs spec off: %s (%zu-bit) | spec steps %u, tree steps %llu "
+                            "(branched %llu), tree accepted %llu, non-contiguous commits %llu\n", p.size(), x.tag,
+                            same ? "0-bit" : "DIFF", bit_diff(r.gen_logits, r_off.gen_logits), r.spec_steps,
+                            (unsigned long long)steps, (unsigned long long)brs, (unsigned long long)acc,
+                            (unsigned long long)nc);
+                CHECK(same && steps > 0 && acc > 0);
+                CHECK(x.noncontig != 0 ? nc > 0 : nc == 0);
+                if (x.e == e_br.get() || x.e == e_sbr.get()) CHECK(brs > 0);
+            }
+        }
+    }
+    print_p6q("d512 tree final", e_tree->debug_p6q_counters());
+    std::printf("  [P6q Tree-MTP] done\n");
+}
+
+// (c) Fast-Verify NAX on DynamoQ (tiny-dq: INT4 routed / tiny-dq8: INT8 routed), Tree-MTP absent (D = 128).
+//     The frame gate is R >= 6, but each route keeps its own crossover: the BM=16 DynamoQ tile needs
+//     dq_nax_bm16_min_rows (INT4: 6; INT8: 6 at n >= 4096, else 14) and the T16x64 HcRead hc_batch_min() (12). On the
+//     tiny dims (INT8 dense, n < 4096, V = 640) nothing crosses at R <= 8, so the default arm only pins the rollback
+//     contract; the "hc6" arm (DYNAMO_P6O_HC_BATCH_MIN=6, the P6o HcRead crossover knob) makes the fast HcRead route
+//     engage at R >= 6 (the 35B INT4 / n >= 4096 / V = 248320 projections cross at 6 by default).
+void test_p6q_fast_verify(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6q (c) Fast-Verify: R >= 6 verify engaged (tolerance), R = 5 / rollback 0-bit\n");
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    for (const char* hc_min : {static_cast<const char*>(nullptr), "6"})
+    for (const char* fx_name : {"tiny-dq.dynamo", "tiny-dq8.dynamo"}) {
+        const fs::path b = fx / fx_name;
+        if (!fs::exists(b)) {
+            CHECK(false);
+            continue;
+        }
+        char name[64];
+        std::snprintf(name, sizeof name, "%s%s", fx_name, hc_min != nullptr ? " hc6" : "");
+        auto cfg = [&](SpecMode sm) {
+            EngineConfig c = make_cfg(b, 64, false);
+            c.max_model_len = 512;
+            c.strict_rows_exact = false;
+            c.spec.mode = sm;
+            c.spec.max_draft_k = 7;
+            return c;
+        };
+        EnvList env, env_rb = {{"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}};
+        if (hc_min != nullptr) {
+            env.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
+            env_rb.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
+        }
+        auto e_off = open_p6o(cfg(SpecMode::Off), env);
+        auto e_fv = open_p6o(cfg(SpecMode::Mtp), env);
+        auto e_nofv = open_p6o(cfg(SpecMode::Mtp), env_rb);
+        if (!e_off || !e_fv || !e_nofv) continue;
+        const P6qC c0 = e_fv->debug_p6q_counters();
+        const bool must_engage = hc_min != nullptr && c0.fast_verify_on;
+        print_p6q(name, c0);
+        CHECK(e_fv->mtp_active() && !c0.tree_mtp_on);
+        CHECK(!e_nofv->debug_p6q_counters().fast_verify_on);
+        if (e_fv->nax_available()) CHECK(c0.fast_verify_on);
+        const uint32_t V = e_fv->config().vocab;
+        const std::vector<int32_t> p = make_ids(90, 9601, e_off->config().eos_id, {});
+        DebugForwardOptions o;
+        o.greedy_tokens = 32;
+        o.spec = true;
+        DebugForwardResult r_off;
+        CHECK_OK(e_off->debug_forward(p, o, &r_off));
+        for (const uint32_t kk : {4u, 5u, 7u}) {
+            o.spec_k = kk;
+            e_fv->debug_reset_p6q_counters();
+            e_nofv->debug_reset_p6q_counters();
+            DebugForwardResult r_fv, r_nofv;
+            CHECK_OK(e_fv->debug_forward(p, o, &r_fv));
+            CHECK_OK(e_nofv->debug_forward(p, o, &r_nofv));
+            const P6qC cf = e_fv->debug_p6q_counters(), cn = e_nofv->debug_p6q_counters();
+            const P6qClose cl = p6q_gen_close(r_off, r_fv, V);
+            std::printf("  [P6q fv %s R=%u] fast_verify=%llu (rollback %llu) | fv vs off: tokens %s, %zu-bit, %u steps "
+                        "cos %.6f top1 %u/%u | rollback vs off %s\n", name, kk + 1u,
+                        (unsigned long long)cf.fast_verify_steps, (unsigned long long)cn.fast_verify_steps,
+                        r_fv.gen_tokens == r_off.gen_tokens ? "==" : "!=", bit_diff(r_fv.gen_logits, r_off.gen_logits),
+                        cl.rows, cl.cos, cl.top1, cl.rows, p6o_same_fwd(r_nofv, r_off) ? "0-bit" : "DIFF");
+            CHECK(p6o_same_fwd(r_nofv, r_off) && cn.fast_verify_steps == 0 && r_nofv.spec_steps > 0);
+            CHECK(r_fv.spec_steps > 0 && r_fv.gen_tokens.size() == r_off.gen_tokens.size());
+            if (kk + 1u < 6u) {
+                CHECK(cf.fast_verify_steps == 0 && p6o_same_fwd(r_fv, r_off));
+            } else {
+                if (must_engage) CHECK(cf.fast_verify_steps > 0);
+                // Fast route ran -> tolerance-equal; it did not -> still the exact verify (0-bit).
+                if (cf.fast_verify_steps > 0) {
+                    CHECK(cl.finite && cl.rows > 0 && cl.cos >= 0.999 && cl.top1 == cl.rows);
+                } else {
+                    CHECK(p6o_same_fwd(r_fv, r_off));
+                }
+            }
+            CHECK(p6q_all_zero(cn) && cf.tree_mtp_steps == 0 && cf.a8_dense_calls == 0 && cf.a8_moe_calls == 0);
+        }
+        // Serving (adaptive k up to 7): the rollback engine's tokens == spec off; the fast engine stays well-formed.
+        SamplingParams sp0;
+        sp0.temperature = 0.0f;
+        sp0.max_tokens = 32;
+        sp0.ignore_eos = true;
+        CHECK_OK(e_off->start());
+        const auto t_off = run_submit(*e_off, p, sp0, 1);
+        e_off->stop();
+        CHECK_OK(e_nofv->start());
+        RequestMetrics mn;
+        const auto t_nofv = run_submit(*e_nofv, p, sp0, 2, &mn);
+        e_nofv->stop();
+        CHECK_OK(e_fv->start());
+        RequestMetrics mf;
+        const auto t_fv = run_submit(*e_fv, p, sp0, 3, &mf);
+        e_fv->stop();
+        std::printf("  [P6q fv %s serve] rollback %s off, fast %s off (spec steps %u / %u)\n", name,
+                    t_nofv == t_off ? "==" : "!=", t_fv == t_off ? "==" : "!=", mn.spec_steps, mf.spec_steps);
+        CHECK(t_off.size() == 32u && t_nofv == t_off && t_fv.size() == 32u && mn.spec_steps > 0 && mf.spec_steps > 0);
+        // suffix+mtp: the suffix-tier verify (p6_verify_step, R = 8 on the planted continuation) takes the same gate.
+        {
+            auto e_sfv = open_p6o(cfg(SpecMode::SuffixMtp), env);
+            auto e_snofv = open_p6o(cfg(SpecMode::SuffixMtp), env_rb);
+            if (e_sfv && e_snofv) {
+                bool deep = false;
+                const std::vector<int32_t> q = suffix_accept_prompt(*e_off, make_ids(96, 9611, e_off->config().eos_id, {}),
+                                                                    &deep);
+                DebugForwardOptions os;
+                os.greedy_tokens = 32;
+                os.spec = true;
+                os.spec_k = 7;
+                DebugForwardResult rq_off, rq_fv, rq_nofv;
+                CHECK_OK(e_off->debug_forward(q, os, &rq_off));
+                CHECK_OK(e_sfv->debug_forward(q, os, &rq_fv));
+                CHECK_OK(e_snofv->debug_forward(q, os, &rq_nofv));
+                const P6qC cf = e_sfv->debug_p6q_counters(), cn = e_snofv->debug_p6q_counters();
+                const Qwen4Engine::P6Counters pf = e_sfv->debug_p6_counters();
+                const P6qClose cl = p6q_gen_close(rq_off, rq_fv, V);
+                std::printf("  [P6q fv %s suffix+mtp] suffix %llu steps %llu / %llu acc | fast_verify=%llu (rollback %llu) | "
+                            "fv vs off %s cos %.6f top1 %u/%u | rollback vs off %s\n", name,
+                            (unsigned long long)pf.suffix_steps, (unsigned long long)pf.suffix_accepted,
+                            (unsigned long long)pf.suffix_drafted, (unsigned long long)cf.fast_verify_steps,
+                            (unsigned long long)cn.fast_verify_steps, p6o_same_fwd(rq_fv, rq_off) ? "0-bit" : "DIFF",
+                            cl.cos, cl.top1, cl.rows, p6o_same_fwd(rq_nofv, rq_off) ? "0-bit" : "DIFF");
+                CHECK(pf.suffix_steps > 0 && p6o_same_fwd(rq_nofv, rq_off) && cn.fast_verify_steps == 0);
+                if (must_engage) CHECK(cf.fast_verify_steps > 0);
+                if (cf.fast_verify_steps > 0) {
+                    CHECK(cl.finite && cl.rows > 0 && cl.cos >= 0.999 && cl.top1 == cl.rows);
+                } else {
+                    CHECK(p6o_same_fwd(rq_fv, rq_off));
+                }
+            }
+        }
+    }
+    std::printf("  [P6q Fast-Verify] done\n");
+}
+
+// (d) A8 DynamoQ prefill: opt-in DYNAMO_P6Q_A8_PREFILL=1, prompt NAX passes of >= 64 rows (prefill_chunk 128).
+void test_p6q_a8_prefill(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6q (d) A8 prefill: engaged, finite + close to BF16, rollbacks / strict 0-bit + same fingerprint\n");
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    const char* kOpt = "DYNAMO_P6Q_A8_PREFILL";
+    for (const char* name : {"tiny-dq.dynamo", "tiny-dq8.dynamo"}) {
+        const fs::path b = fx / name;
+        if (!fs::exists(b)) {
+            CHECK(false);
+            continue;
+        }
+        auto cfg = [&](bool strict) {
+            EngineConfig c = make_cfg(b, 128, false);
+            c.max_model_len = 512;
+            c.strict_rows_exact = strict;
+            return c;
+        };
+        struct Arm {
+            const char* tag;
+            bool strict;
+            EnvList env;
+            std::unique_ptr<Qwen4Engine> e;
+            DebugForwardResult r;
+            P6qC c;
+        };
+        std::vector<Arm> arms;
+        arms.push_back({"base", false, {}, nullptr, {}, {}});
+        arms.push_back({"a8", false, {{kOpt, "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 NO_DENSE", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 NO_MOE", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_MOE_PREFILL", "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 NO_A8_PREFILL", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_PREFILL", "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 all-3 rollbacks", false,
+                        {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_PREFILL", "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                         {"DYNAMO_NO_P6Q_A8_MOE_PREFILL", "1"}},
+                        nullptr, {}, {}});
+        arms.push_back({"base strict", true, {}, nullptr, {}, {}});
+        arms.push_back({"a8 strict", true, {{kOpt, "1"}}, nullptr, {}, {}});
+        bool ok = true;
+        for (Arm& a : arms) {
+            a.e = open_p6o(cfg(a.strict), a.env);
+            ok = ok && a.e != nullptr;
+        }
+        if (!ok) continue;
+        const uint32_t V = arms[0].e->config().vocab;
+        const std::vector<int32_t> p = make_ids(150, 9701, arms[0].e->config().eos_id, {});
+        DebugForwardOptions o;
+        o.all_logits = true;
+        o.greedy_tokens = 8;
+        for (Arm& a : arms) {
+            a.e->debug_reset_p6q_counters();
+            CHECK_OK(a.e->debug_forward(p, o, &a.r));
+            a.c = a.e->debug_p6q_counters();
+            char tag[96];
+            std::snprintf(tag, sizeof tag, "%s %s", name, a.tag);
+            print_p6q(tag, a.c);
+        }
+        const Arm& base = arms[0];
+        const Arm& a8 = arms[1];
+        const Arm& nd = arms[2];
+        const Arm& nm = arms[3];
+        const bool nax = a8.e->nax_available();
+        CHECK(!base.c.a8_dense_on && !base.c.a8_moe_on && p6q_all_zero(base.c) && !base.r.logits.empty());
+        // 1. A8 engaged: fused hc_read_nax(a8) producer + gemm_nax_a8 consumers (+ A8 routed MoE where served).
+        if (nax) CHECK(a8.c.a8_dense_on);
+        if (a8.c.a8_dense_on) CHECK(a8.c.a8_dense_calls > 0 && a8.c.a8_hc_fused > 0);
+        if (a8.c.a8_moe_on) CHECK(a8.c.a8_moe_calls > 0);
+        CHECK(a8.c.a8_moe_on || a8.c.a8_moe_calls == 0);
+        const bool any = a8.c.a8_dense_on || a8.c.a8_moe_on;
+        CHECK(any == !(a8.e->debug_build_fp() == base.e->debug_build_fp()));
+        // 2. Lossy but close: every prompt row finite, cosine >= 0.99, top-1 mostly kept (vs the BF16-activation pass).
+        for (const Arm* a : {&a8, &nd, &nm}) {
+            const P6qClose cl = p6q_rows_close(base.r.logits, a->r.logits, V);
+            std::printf("  [P6q a8 %s %s] prompt logits vs base: %u rows, finite %d, min cos %.6f, max rel %.4f, top1 %u/%u, "
+                        "%zu-bit diff\n", name, a->tag, cl.rows, int(cl.finite), cl.cos, cl.rel, cl.top1, cl.rows,
+                        bit_diff(a->r.logits, base.r.logits));
+            CHECK(cl.finite && cl.rows == static_cast<uint32_t>(p.size()) && cl.cos >= 0.99 && cl.rel <= 0.15);
+            CHECK(cl.top1 * 10u >= cl.rows * 9u);
+            for (float x : a->r.gen_logits) {
+                if (!std::isfinite(x)) {
+                    CHECK(false);
+                    break;
+                }
+            }
+        }
+        if (any) CHECK(bit_diff(a8.r.logits, base.r.logits) > 0);  // the A8 numerics demonstrably ran
+        // 3. Per-path rollbacks disable exactly their path.
+        CHECK(!nd.c.a8_dense_on && nd.c.a8_dense_calls == 0 && nd.c.a8_hc_fused == 0);
+        CHECK(nd.c.a8_moe_on == a8.c.a8_moe_on && (!nd.c.a8_moe_on || nd.c.a8_moe_calls > 0));
+        CHECK(!nm.c.a8_moe_on && nm.c.a8_moe_calls == 0);
+        CHECK(nm.c.a8_dense_on == a8.c.a8_dense_on && (!nm.c.a8_dense_on || nm.c.a8_dense_calls > 0));
+        // 4. NO_A8_PREFILL / all three rollbacks: 0-bit == base + identical fingerprint; strict: 0-bit == strict base.
+        for (size_t i : {size_t(4), size_t(5)}) {
+            const Arm& r = arms[i];
+            std::printf("  [P6q a8 %s %s] vs base: %s, build fp %s\n", name, r.tag, p6o_same_fwd(r.r, base.r) ? "0-bit" : "DIFF",
+                        r.e->debug_build_fp() == base.e->debug_build_fp() ? "==" : "!=");
+            CHECK(p6o_same_fwd(r.r, base.r) && r.e->debug_build_fp() == base.e->debug_build_fp());
+            CHECK(!r.c.a8_dense_on && !r.c.a8_moe_on && p6q_all_zero(r.c));
+        }
+        const Arm& bs = arms[6];
+        const Arm& as = arms[7];
+        std::printf("  [P6q a8 %s strict] opt-in vs strict base: %s, build fp %s\n", name,
+                    p6o_same_fwd(as.r, bs.r) ? "0-bit" : "DIFF", as.e->debug_build_fp() == bs.e->debug_build_fp() ? "==" : "!=");
+        CHECK(p6o_same_fwd(as.r, bs.r) && as.e->debug_build_fp() == bs.e->debug_build_fp());
+        CHECK(p6q_all_off(as.c) && p6q_all_zero(as.c));
+    }
+    std::printf("  [P6q A8 prefill] done\n");
+}
+
+void test_p6q(const fs::path& repo, const fs::path& fx) {
+    test_p6q_strict_parity(repo, fx);
+    test_p6q_tree_mtp(fx);
+    test_p6q_fast_verify(repo, fx);
+    test_p6q_a8_prefill(repo, fx);
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -6679,6 +7304,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6o_q1_kernels();
     test_p6o_mtp_q1_wiring(fx);
     test_p6o_mtp_quant(repo, fx);
+    test_p6q(repo, fx);
 }
 
 } // namespace
@@ -6744,6 +7370,11 @@ int main(int argc, char** argv) {
         test_p6p_wiring_flags(repo, scratch);  // fast iteration on the P6P sections (all sections still run by default)
         test_e2e_p6p_wiring(scratch);
         std::printf("%s: qwen4_forward(P6P only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6Q"); only != nullptr && only[0] == '1') {
+        test_p6q(repo, scratch);  // fast iteration on the P6Q / Stage 2 sections (all sections still run by default)
+        std::printf("%s: qwen4_forward(P6Q only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
         return g_fail ? 1 : 0;
     }
     if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6"); only != nullptr && only[0] == '1') {

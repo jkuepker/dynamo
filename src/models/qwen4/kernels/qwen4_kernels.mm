@@ -5,6 +5,8 @@
 
 #include "qwen4_kernels.hpp"
 
+#include "models/qwen4/qwen4_mtp_tree.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -4032,6 +4034,32 @@ Status Qwen4Kernels::router_gemm_bf16_p6n(MetalCommandStream& s, const Bf16GemvA
     // 8 x 16 output tile per 128-thread threadgroup (4 simdgroups of 8 rows x 4 outputs).
     encode(s, pipeline(Kernel::RouterGemmBf16P6n), ceil_div(a.n, 16u), ceil_div(a.rows, 8u), 1u, 128u, bufs, p);
     return Status::Ok();
+}
+
+// ---- P6Q Tree-MTP fused top-B MTP draft head (glue over qwen4_mtp_tree.cpp's encode_mtp_topk) ---------------------
+Status Qwen4Kernels::init_mtp_topk(MetalDevice& dev, uint32_t d_model, uint32_t topb) {
+    mtp_topk_ready_ = false;
+    MtpTopkPipelines p{};
+    const Status st = p.init(dev, d_model, topb);
+    if (!st.ok()) return st;
+    mtp_topk_pipes_ = {p.prep, p.stage2, p.stage1[0], p.stage1[1]};
+    mtp_topk_d_ = p.d;
+    mtp_topk_b_ = p.B;
+    mtp_topk_ready_ = p.ok;
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::head_q1_rr_topk_p6q(MetalCommandStream& s, const MtpTopkArgs& a) const {
+    QW4_REQUIRE(mtp_topk_ready_, "head_q1_rr_topk_p6q: pipelines not initialised (call init_mtp_topk)");
+    MtpTopkPipelines p{};
+    p.prep = mtp_topk_pipes_[0];
+    p.stage2 = mtp_topk_pipes_[1];
+    p.stage1[0] = mtp_topk_pipes_[2];
+    p.stage1[1] = mtp_topk_pipes_[3];
+    p.d = mtp_topk_d_;
+    p.B = mtp_topk_b_;
+    p.ok = true;
+    return encode_mtp_topk(s, p, a);
 }
 
 } // namespace dynamo::qwen4

@@ -1929,6 +1929,8 @@ struct DqMoeDownCombineArgs {
     uint32_t   inj_stride    = 0;
 };
 
+struct MtpTopkArgs;  // P6Q fused top-B MTP draft head args (models/qwen4/qwen4_mtp_tree.hpp)
+
 // ---------------------------------------------------------------------------------------------------------
 // Pipeline cache + dispatchers
 // ---------------------------------------------------------------------------------------------------------
@@ -2193,6 +2195,15 @@ public:
     Status kv_append_tree(MetalCommandStream& s, const KvAppendTreeArgs& a) const;
     Status gather_rows_bf16(MetalCommandStream& s, const GatherRowsArgs& a) const;
 
+    // ---- P6Q Tree-MTP fused top-B MTP draft head (qw4_head_q1_rr_topk_p6q, shaders/qwen4/qw4_head_screen.metal) ----
+    // Thin dispatcher over qwen4_mtp_tree.hpp's MtpTopkPipelines / encode_mtp_topk (prep x | Q1 block screen + exact
+    // Q4 rerank top-B | stage 2). Optional: a missing pipeline / unsupported d leaves mtp_topk_ready() false and the
+    // graph keeps the linear MTP chain. d_model in {512, 1024, 2048}, topb in {2, 4}.
+    Status init_mtp_topk(MetalDevice& dev, uint32_t d_model, uint32_t topb);
+    bool   mtp_topk_ready() const noexcept { return mtp_topk_ready_; }
+    uint32_t mtp_topk_b() const noexcept { return mtp_topk_b_; }
+    Status head_q1_rr_topk_p6q(MetalCommandStream& s, const MtpTopkArgs& a) const;
+
 private:
     Status dq_moe_check(const DqMoeArgs& a) const;
     Status attn_common(MetalCommandStream& s, const AttnArgs& a, Kernel k, const AttnWhtArgs* w = nullptr) const;
@@ -2236,6 +2247,9 @@ private:
     bool          p6p_attn_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
+    std::array<MetalPipeline, 4> mtp_topk_pipes_{};  // P6Q: prep, stage 2, stage 1 (nr = 1), stage 1 (nr = 2)
+    uint32_t mtp_topk_d_ = 0, mtp_topk_b_ = 0;
+    bool     mtp_topk_ready_ = false;
     Qwen4KernelOpts opts_{};
     // Internal 2-slot scratch rings (adjacent un-barriered calls never share a slot).
     MetalBuffer attn_part_[2];      // split-KV partials: o F32 [16, 16, 64, 256] + (m, l) F32 [16, 16, 64, 2]

@@ -11,6 +11,11 @@
 // Prompt passes of >= 16 rows use the Metal 4 NAX kernels (dense GEMM / grouped MoE / chunked GDN / attention).
 // Decode: B <= 16 slots in one rows-exact frame (0-bit identical to B = 1); B == 1 with MTP active runs the
 // speculative path (MTP draft chain -> R = k + 1 verify -> commit-by-replay), 0-bit identical to Off at T = 0.
+// P6Q (qwen4-v2.0.0, !strict_rows_exact only): Tree-MTP (level-batched MTP tree drafting -> R <= 16 tree verify ->
+// commit of the accepted root path; DYNAMO_NO_P6Q_MTP_TREE=1 = the linear chain above), Fast-Verify (DynamoQ verify
+// rows R >= 6 on the BM=16 NAX tile; DYNAMO_NO_P6Q_FAST_VERIFY=1) and A8 DynamoQ prefill (fused hc_read_nax A8 ->
+// gemm_nax_a8 + A8 routed-MoE NAX; opt-in DYNAMO_P6Q_A8_PREFILL=1 (lossy), rollbacks DYNAMO_NO_P6Q_A8_PREFILL /
+// _A8_DENSE_PREFILL / _A8_MOE_PREFILL=1).
 //
 // Hot-path rules (AGENTS.md §2.1): no virtual calls, std::function, per-layer heap allocation or string lookups
 // inside a pass (weights resolved to POD views at load, scratch preallocated, KV views cached per pass).
@@ -40,6 +45,11 @@ struct DebugForwardOptions {
     uint32_t spec_k           = 0;     // draft length per spec step (0 = 4; clamped to 1..7)
     std::vector<int32_t> oracle;       // test draft injection: expected generated tokens after the first one
     uint32_t force_accept     = 0xFFFFFFFFu; // with oracle: drafts 1..force_accept follow it, later drafts are wrong
+    // P6Q Tree-MTP oracle (greedy, with oracle): 0 = the oracle drives the LINEAR chain (Tree-MTP skipped); 1 = Tree-MTP
+    // plan, the trunk (first-child chain) is relabelled from the oracle (depths 1..force_accept follow it, deeper trunk
+    // nodes are wrong); 2 = the oracle path runs through an OFF-trunk child of the shallowest branch point (the trunk
+    // sibling there is wrong) -> a non-contiguous accepted chain. Sibling tokens stay unique (swap).
+    uint32_t tree_oracle      = 0;
     bool     collect_mtp      = false; // MTP logits of every prompt warm row (mtp_logits)
     bool     head_screen      = false; // non-spec steps take the HeadScreen greedy path (gen_logits then empty);
                                        // M5: the prompt-end pick too (logits then empty unless all_logits)
@@ -149,6 +159,9 @@ struct BuildFpInputs {
     bool        p6_no_tree_branch = false; // "P6NB": DYNAMO_NO_P6D_TREE_BRANCH=1
     // ---- P6o (salted ONLY when != 0: every earlier fingerprint is unchanged) ----
     uint32_t    p6o_mtp_quant     = 0;     // "P6OQ" + applied MTP weight-compression mask (1 fc Q8 | 2 attn q/o Q4)
+    // ---- P6Q (salted ONLY when active: DynamoQ, !strict_rows_exact, not rolled back; every earlier fp unchanged) ----
+    bool        p6q_a8_dense      = false; // "P6QD": A8 dense prefill (hc_read_nax a8 -> DqKernels::gemm_nax_a8)
+    bool        p6q_a8_moe        = false; // "P6QM": A8 routed-MoE NAX prefill (DqMoeNaxArgs::a8)
 };
 Hash256 compute_build_fp(const BuildFpInputs& in);
 
@@ -337,6 +350,30 @@ public:
     };
     P6pCounters        debug_p6p_counters() const noexcept;
     void               debug_reset_p6p_counters() noexcept;
+    // P6Q / Stage 2 (qwen4-v2.0.0) engagement (tests). Every P6Q path requires !strict_rows_exact; each counter stays 0
+    // under its rollback.
+    //   fast_verify_steps : verify frames (R >= 6) where a fast-verify route ran (BM=16 NAX DynamoQ projection / lm_head,
+    //                       T16x64 NAX HcRead)                                          DYNAMO_NO_P6Q_FAST_VERIFY
+    //   tree_mtp_steps    : Tree-MTP spec steps (level-batched MTP drafting + p6_verify_tree16_step)
+    //   tree_mtp_nodes    : drafted tree nodes (R - 1 per step); tree_mtp_branched: steps whose plan branched
+    //   tree_mtp_accepted : accepted drafts                                               DYNAMO_NO_P6Q_MTP_TREE
+    //   tree_mtp_passes   : MTP draft passes of the tree steps (one n = 1 MTP layer pass per evaluated node)
+    //   tree_mtp_noncontig: tree commits whose accepted root path is NOT plan rows 0..m-1 (off-trunk: gathered chain)
+    //   (A8 is opt-in: DYNAMO_P6Q_A8_PREFILL=1; the A8 counters stay 0 without it)
+    //   a8_dense_calls    : DynamoQ dense prefill projections on DqKernels::gemm_nax_a8   DYNAMO_NO_P6Q_A8_DENSE_PREFILL
+    //   a8_hc_fused       : hc_read_nax(a8 = true) calls producing the A8 activations in the up-mix epilogue
+    //   a8_moe_calls      : routed-MoE NAX prefill calls on the native A8 kernels       DYNAMO_NO_P6Q_A8_MOE_PREFILL
+    //                       (DYNAMO_NO_P6Q_A8_PREFILL=1 disables both A8 paths)
+    //   *_on              : effective switches (env flags + strict_rows_exact + bundle / pipeline availability)
+    struct P6qCounters {
+        uint64_t fast_verify_steps = 0;
+        uint64_t tree_mtp_steps = 0, tree_mtp_nodes = 0, tree_mtp_accepted = 0, tree_mtp_branched = 0;
+        uint64_t tree_mtp_passes = 0, tree_mtp_noncontig = 0;
+        uint64_t a8_dense_calls = 0, a8_hc_fused = 0, a8_moe_calls = 0;
+        bool     fast_verify_on = false, tree_mtp_on = false, a8_dense_on = false, a8_moe_on = false;
+    };
+    P6qCounters        debug_p6q_counters() const noexcept;
+    void               debug_reset_p6q_counters() noexcept;
     // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
     struct DrafterFacts {
         bool        loaded = false;
