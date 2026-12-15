@@ -586,13 +586,16 @@ struct Qwen4Engine::Impl {
     bool p6p_gdn_on() const noexcept { return nax_ready && !no_p6p_gdn_prefill && nax.opts().p6p_gdn_prefill; }
     // ---- P6Q / Stage 2 (qwen4-v2.0.0) wiring: every path requires !strict_rows_exact --------------------------------
     //   no_p6q_fast_verify : DYNAMO_NO_P6Q_FAST_VERIFY=1     -> verify frames keep the rows-exact GEMV (0-bit == R = 1)
-    //   no_p6q_mtp_tree    : DYNAMO_NO_P6Q_MTP_TREE=1        -> the linear MTP chain (spec_step, unchanged)
-    //   p6q_a8_optin       : DYNAMO_P6Q_A8_PREFILL=1         -> A8 DynamoQ prefill ON (lossy; default OFF, see create)
+    //   p6q_tree_optin     : DYNAMO_P6Q_MTP_TREE=1           -> opt-in Tree-MTP (demoted default-OFF in Stage 2)
+    //   no_p6q_mtp_tree    : DYNAMO_NO_P6Q_MTP_TREE=1        -> force linear MTP chain (overrides opt-in)
+    //   p6q_a8_optin       : DYNAMO_P6Q_A8_PREFILL=1         -> opt-in A8 routed-MoE prefill (also keeps Dense ON)
+    //   p6q_a8_moe_optin   : DYNAMO_P6Q_A8_MOE_PREFILL=1     -> opt-in A8 routed-MoE prefill
     //   no_p6q_a8_prefill  : DYNAMO_NO_P6Q_A8_PREFILL=1      -> both A8 prefill paths off (== _DENSE + _MOE)
     //   no_p6q_a8_dense    : DYNAMO_NO_P6Q_A8_DENSE_PREFILL=1 -> dense DynamoQ prefill projections stay on BF16 NAX
     //   no_p6q_a8_moe      : DYNAMO_NO_P6Q_A8_MOE_PREFILL=1   -> routed-MoE NAX prefill stays on the BF16 x~ route
-    bool no_p6q_fast_verify = false, no_p6q_mtp_tree = false;
-    bool p6q_a8_optin = false, no_p6q_a8_prefill = false, no_p6q_a8_dense = false, no_p6q_a8_moe = false;
+    bool no_p6q_fast_verify = false, p6q_tree_optin = false, no_p6q_mtp_tree = false;
+    bool p6q_a8_optin = false, p6q_a8_moe_optin = false;
+    bool no_p6q_a8_prefill = false, no_p6q_a8_dense = false, no_p6q_a8_moe = false;
     bool p6q_a8_dense = false, p6q_a8_moe = false;   // effective A8 switches (create; salted into build_fp)
     bool p6q_tree_infra = false;  // R <= 16 tree verify buffers / kernels sized for Tree-MTP (create, before slots)
     bool p6q_tree_ready = false;  // Tree-MTP usable: infra + qw4_head_q1_rr_topk_p6q + P6O Q1 / Q4 draft tables
@@ -7167,8 +7170,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6p_moe_dc = env_flag("DYNAMO_NO_P6P_MOE_DC");
     I.no_p6p_gdn_prefill = env_flag("DYNAMO_NO_P6P_GDN_PREFILL");  // also parsed by Qwen4NaxKernels::init
     I.no_p6q_fast_verify = env_flag("DYNAMO_NO_P6Q_FAST_VERIFY");
+    I.p6q_tree_optin = env_flag("DYNAMO_P6Q_MTP_TREE");
     I.no_p6q_mtp_tree = env_flag("DYNAMO_NO_P6Q_MTP_TREE");
     I.p6q_a8_optin = env_flag("DYNAMO_P6Q_A8_PREFILL");
+    I.p6q_a8_moe_optin = env_flag("DYNAMO_P6Q_A8_MOE_PREFILL");
     I.no_p6q_a8_prefill = env_flag("DYNAMO_NO_P6Q_A8_PREFILL");
     I.no_p6q_a8_dense = env_flag("DYNAMO_NO_P6Q_A8_DENSE_PREFILL");
     I.no_p6q_a8_moe = env_flag("DYNAMO_NO_P6Q_A8_MOE_PREFILL");
@@ -7320,16 +7325,14 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         // FAST grouped MoE prefill pipelines: optional (a miss routes every MoE layer through STRICT and is folded
         // into build_fp via dq_no_nax).
         I.dq_moe_nax_ready = I.nax_ready && I.dq.opts().nax && I.k.init_dq_nax(*I.dev).ok();
-        // P6Q A8 prefill (lossy, salted into build_fp): opt-in DYNAMO_P6Q_A8_PREFILL=1 on DynamoQ when !strict_rows_exact
-        // (default OFF: lossy prompt numerics break the non-strict-vs-strict / rollback engine bit / cos>=0.9999
-        // contracts of the shipped P6i / P6k DynamoQ suites). The rollback flags override the opt-in. The legacy
-        // DYNAMO_P6_A8_PREFILL route (DqKernels::linear) and DYNAMO_NO_P6C_DQ_SHARED_ROT keep their own paths.
-        const bool a8_base = I.p6q_a8_optin && !I.cfg.strict_rows_exact && !I.no_p6q_a8_prefill && I.nax_ready && !I.no_nax &&
+        // P6Q A8 prefill (salted into build_fp): A8 Dense is default-ON on DynamoQ when !strict_rows_exact (Stage 2 A2:
+        // GSM8K-25 96.0%, long KL21 improved, +7–10% prefill), while A8 routed-MoE stays opt-in OFF (dropped GSM8K 92%).
+        const bool a8_base = !I.cfg.strict_rows_exact && !I.no_p6q_a8_prefill && I.nax_ready && !I.no_nax &&
                              !I.no_m4_nax_all && I.dq.opts().nax && !I.dq.opts().a8_prefill && !I.no_dq_shared_rot &&
                              (I.dq.has_kernel(DqKernel::Wht128Q8Rows) || I.dq.has_kernel(DqKernel::Wht128I8sPrefill));
         I.p6q_a8_dense = a8_base && !I.no_p6q_a8_dense &&
                          (I.dq.has_kernel(DqKernel::NaxA8I8) || I.dq.has_kernel(DqKernel::NaxA8I4));
-        I.p6q_a8_moe = a8_base && !I.no_p6q_a8_moe && I.dq_moe_nax_ready &&
+        I.p6q_a8_moe = a8_base && (I.p6q_a8_optin || I.p6q_a8_moe_optin) && !I.no_p6q_a8_moe && I.dq_moe_nax_ready &&
                        I.k.dq_moe_nax_uses_a8(mc.hidden, mc.moe_inter);
     }
 
@@ -7350,10 +7353,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // P6 DFlash2 drafter (standalone; paired with this target's config.json).
     Q4_TRY(I.p6_load_drafter());
     I.cfg.spec.mode = I.p6_mode;
-    // P6Q Tree-MTP infrastructure (16-row GDN tape / kept keys / tree K-V stash + the tree16 kernels): decided here,
-    // before RX, the slot states and the scratch are sized. The fused top-B head supports d in {512, 1024, 2048}; the
-    // Q1 / Q4 draft tables it reads are checked after init_p6o_q1 (p6q_tree_ready).
-    I.p6q_tree_infra = I.mtp_active && !I.cfg.strict_rows_exact && !I.no_p6q_mtp_tree && !is_fitq &&
+    // P6Q Tree-MTP infrastructure: opt-in DYNAMO_P6Q_MTP_TREE=1 (demoted default-OFF in Stage 2; linear chain is default).
+    I.p6q_tree_infra = I.mtp_active && !I.cfg.strict_rows_exact && I.p6q_tree_optin && !I.no_p6q_mtp_tree && !is_fitq &&
                        (mc.hidden == 512u || mc.hidden == 1024u || mc.hidden == 2048u);
     if (I.p6q_tree_infra && !I.k.tree16_ready()) {
         if (!I.k.init_tree16(*I.dev).ok()) I.p6q_tree_infra = false;  // optional: the linear chain stays

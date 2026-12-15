@@ -11,11 +11,11 @@
 // Prompt passes of >= 16 rows use the Metal 4 NAX kernels (dense GEMM / grouped MoE / chunked GDN / attention).
 // Decode: B <= 16 slots in one rows-exact frame (0-bit identical to B = 1); B == 1 with MTP active runs the
 // speculative path (MTP draft chain -> R = k + 1 verify -> commit-by-replay), 0-bit identical to Off at T = 0.
-// P6Q (qwen4-v2.0.0, !strict_rows_exact only): Tree-MTP (level-batched MTP tree drafting -> R <= 16 tree verify ->
-// commit of the accepted root path; DYNAMO_NO_P6Q_MTP_TREE=1 = the linear chain above), Fast-Verify (DynamoQ verify
-// rows R >= 6 on the BM=16 NAX tile; DYNAMO_NO_P6Q_FAST_VERIFY=1) and A8 DynamoQ prefill (fused hc_read_nax A8 ->
-// gemm_nax_a8 + A8 routed-MoE NAX; opt-in DYNAMO_P6Q_A8_PREFILL=1 (lossy), rollbacks DYNAMO_NO_P6Q_A8_PREFILL /
-// _A8_DENSE_PREFILL / _A8_MOE_PREFILL=1).
+// P6Q (qwen4-v2.0.0, !strict_rows_exact only): A8 Dense DynamoQ prefill is default-ON (fused hc_read_nax A8 ->
+// gemm_nax_a8; rollbacks DYNAMO_NO_P6Q_A8_PREFILL / _A8_DENSE_PREFILL=1), A8 routed-MoE prefill is opt-in
+// DYNAMO_P6Q_A8_MOE_PREFILL=1 / DYNAMO_P6Q_A8_PREFILL=1 (dropped GSM8K-25 96% -> 92% in Stage 2; rollback _MOE=1),
+// Fast-Verify (DynamoQ verify rows R >= 6 on the BM=16 NAX tile; DYNAMO_NO_P6Q_FAST_VERIFY=1), and Tree-MTP is opt-in
+// DYNAMO_P6Q_MTP_TREE=1 (demoted default-OFF after Stage 2 ABBA; linear chain is default, DYNAMO_NO_P6Q_MTP_TREE=1).
 //
 // Hot-path rules (AGENTS.md §2.1): no virtual calls, std::function, per-layer heap allocation or string lookups
 // inside a pass (weights resolved to POD views at load, scratch preallocated, KV views cached per pass).

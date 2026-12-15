@@ -5429,6 +5429,8 @@ void test_p6o_wiring_flags(const fs::path& repo, const fs::path& fx) {
             P6oC c{};
             Qwen4Engine::DynamoQFacts facts{};
         };
+        // P6O hc_read_nax vs 6-dispatch rollback 0-bit contract assumes BF16 prefill (fused wht128_a8 differs by 1 ULP from IEEE Wht128Q8Rows).
+        ScopedEnv no_a8_for_p6o("DYNAMO_NO_P6Q_A8_PREFILL", "1");
         std::vector<Run> runs = {
             {"all-on", {}, {}, {}, {}, {}, {}},
             {"NO_HC_NAX", {{"DYNAMO_NO_P6O_HC_NAX", "1"}}, {}, {}, {}, {}, {}},
@@ -6762,7 +6764,7 @@ void test_p6q_strict_parity(const fs::path& repo, const fs::path& fx) {
             c.spec.max_draft_k = 7;
             return c;
         };
-        const EnvList optin = {{"DYNAMO_P6Q_A8_PREFILL", "1"}};
+        const EnvList optin = {{"DYNAMO_P6Q_A8_PREFILL", "1"}, {"DYNAMO_P6Q_MTP_TREE", "1"}};
         auto e_off = open_p6o(cfg(SpecMode::Off), optin);
         auto e_mtp = open_p6o(cfg(SpecMode::Mtp), optin);
         auto e_smtp = open_p6o(cfg(SpecMode::SuffixMtp), optin);
@@ -6821,6 +6823,16 @@ void test_p6q_tree_mtp(const fs::path& fx) {
     CHECK(fs::exists(d512));
     if (!fs::exists(d512)) return;
     ScopedEnv no_fv("DYNAMO_NO_P6Q_FAST_VERIFY", "1");  // pitfall (iv): exact verify (also a no-op on a non-DynamoQ bundle)
+    {
+        EngineConfig c0 = make_cfg(d512, 64, false);
+        c0.max_model_len = 512;
+        c0.strict_rows_exact = false;
+        c0.spec.mode = SpecMode::Mtp;
+        c0.spec.max_draft_k = 7;
+        auto e_def = open_p6o(c0, {});
+        CHECK(e_def != nullptr && !e_def->debug_p6q_counters().tree_mtp_on);  // demoted default-OFF in Stage 2
+    }
+    ScopedEnv tree_opt("DYNAMO_P6Q_MTP_TREE", "1");
     auto cfg = [&](SpecMode sm) {
         EngineConfig c = make_cfg(d512, 64, false);
         c.max_model_len = 512;
@@ -7056,7 +7068,8 @@ void test_p6q_fast_verify(const fs::path& repo, const fs::path& fx) {
             c.spec.max_draft_k = 7;
             return c;
         };
-        EnvList env, env_rb = {{"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}};
+        EnvList env = {{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}};
+        EnvList env_rb = {{"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}};
         if (hc_min != nullptr) {
             env.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
             env_rb.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
@@ -7190,11 +7203,11 @@ void test_p6q_a8_prefill(const fs::path& repo, const fs::path& fx) {
             P6qC c;
         };
         std::vector<Arm> arms;
-        arms.push_back({"base", false, {}, nullptr, {}, {}});
-        arms.push_back({"a8", false, {{kOpt, "1"}}, nullptr, {}, {}});
+        arms.push_back({"base (NO_A8_PREFILL)", false, {{"DYNAMO_NO_P6Q_A8_PREFILL", "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 all (optin)", false, {{kOpt, "1"}}, nullptr, {}, {}});
         arms.push_back({"a8 NO_DENSE", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}}, nullptr, {}, {}});
-        arms.push_back({"a8 NO_MOE", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_MOE_PREFILL", "1"}}, nullptr, {}, {}});
-        arms.push_back({"a8 NO_A8_PREFILL", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_PREFILL", "1"}}, nullptr, {}, {}});
+        arms.push_back({"a8 default (dense only)", false, {}, nullptr, {}, {}});
+        arms.push_back({"a8 NO_MOE (optin+NO_MOE)", false, {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_MOE_PREFILL", "1"}}, nullptr, {}, {}});
         arms.push_back({"a8 all-3 rollbacks", false,
                         {{kOpt, "1"}, {"DYNAMO_NO_P6Q_A8_PREFILL", "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
                          {"DYNAMO_NO_P6Q_A8_MOE_PREFILL", "1"}},
@@ -7223,18 +7236,21 @@ void test_p6q_a8_prefill(const fs::path& repo, const fs::path& fx) {
         const Arm& base = arms[0];
         const Arm& a8 = arms[1];
         const Arm& nd = arms[2];
-        const Arm& nm = arms[3];
+        const Arm& def = arms[3];
+        const Arm& nm = arms[4];
         const bool nax = a8.e->nax_available();
         CHECK(!base.c.a8_dense_on && !base.c.a8_moe_on && p6q_all_zero(base.c) && !base.r.logits.empty());
-        // 1. A8 engaged: fused hc_read_nax(a8) producer + gemm_nax_a8 consumers (+ A8 routed MoE where served).
-        if (nax) CHECK(a8.c.a8_dense_on);
+        // 1. A8 engaged: Dense default-ON (`def`), routed MoE opt-in (`a8`).
+        if (nax) CHECK(a8.c.a8_dense_on && def.c.a8_dense_on && !def.c.a8_moe_on);
         if (a8.c.a8_dense_on) CHECK(a8.c.a8_dense_calls > 0 && a8.c.a8_hc_fused > 0);
+        if (def.c.a8_dense_on) CHECK(def.c.a8_dense_calls > 0 && def.c.a8_hc_fused > 0 && def.c.a8_moe_calls == 0);
         if (a8.c.a8_moe_on) CHECK(a8.c.a8_moe_calls > 0);
         CHECK(a8.c.a8_moe_on || a8.c.a8_moe_calls == 0);
         const bool any = a8.c.a8_dense_on || a8.c.a8_moe_on;
         CHECK(any == !(a8.e->debug_build_fp() == base.e->debug_build_fp()));
+        CHECK(def.c.a8_dense_on == !(def.e->debug_build_fp() == base.e->debug_build_fp()));
         // 2. Lossy but close: every prompt row finite, cosine >= 0.99, top-1 mostly kept (vs the BF16-activation pass).
-        for (const Arm* a : {&a8, &nd, &nm}) {
+        for (const Arm* a : {&a8, &nd, &def, &nm}) {
             const P6qClose cl = p6q_rows_close(base.r.logits, a->r.logits, V);
             std::printf("  [P6q a8 %s %s] prompt logits vs base: %u rows, finite %d, min cos %.6f, max rel %.4f, top1 %u/%u, "
                         "%zu-bit diff\n", name, a->tag, cl.rows, int(cl.finite), cl.cos, cl.rel, cl.top1, cl.rows,
@@ -7254,8 +7270,8 @@ void test_p6q_a8_prefill(const fs::path& repo, const fs::path& fx) {
         CHECK(nd.c.a8_moe_on == a8.c.a8_moe_on && (!nd.c.a8_moe_on || nd.c.a8_moe_calls > 0));
         CHECK(!nm.c.a8_moe_on && nm.c.a8_moe_calls == 0);
         CHECK(nm.c.a8_dense_on == a8.c.a8_dense_on && (!nm.c.a8_dense_on || nm.c.a8_dense_calls > 0));
-        // 4. NO_A8_PREFILL / all three rollbacks: 0-bit == base + identical fingerprint; strict: 0-bit == strict base.
-        for (size_t i : {size_t(4), size_t(5)}) {
+        // 4. all-3 rollbacks: 0-bit == base (NO_A8_PREFILL) + identical fingerprint; strict: 0-bit == strict base.
+        for (size_t i : {size_t(5)}) {
             const Arm& r = arms[i];
             std::printf("  [P6q a8 %s %s] vs base: %s, build fp %s\n", name, r.tag, p6o_same_fwd(r.r, base.r) ? "0-bit" : "DIFF",
                         r.e->debug_build_fp() == base.e->debug_build_fp() ? "==" : "!=");
