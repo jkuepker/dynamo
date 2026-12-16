@@ -182,7 +182,9 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6q_a8_nax = !env_flag("DYNAMO_NO_P6Q_A8_NAX");
     opts_.p6q_hc_opt = !env_flag("DYNAMO_NO_P6Q_HC_OPT");
     opts_.p6r_qsa16k = !env_flag("DYNAMO_NO_P6R_QSA16K");
-    opts_.p6r_gdn_mixed = !env_flag("DYNAMO_NO_P6R_GDN_MIXED");
+    // Opt-in DYNAMO_P6R_GDN_MIXED=1: FP16 intra-chunk NAX regressed tiny long330 max_abs (1.56e-2 > 1.398e-2); test live
+    // before promoting.
+    opts_.p6r_gdn_mixed = env_flag("DYNAMO_P6R_GDN_MIXED") && !env_flag("DYNAMO_NO_P6R_GDN_MIXED");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) {

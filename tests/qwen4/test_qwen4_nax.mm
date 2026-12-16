@@ -7028,9 +7028,9 @@ void test_p6r_gdn() {
     std::printf("\n== P6R: qw4_gdn_prefill_nax_prep_p6r + _scan_p6r (guarded FP16 single pass, FP32 L / T / U / S, "
                 "split-BF16 K'^T V_new): FP64 oracle (state {5e-3, 3e-4}), drift / range stress, resume, rollback, ABBA ==\n");
     OptsGuard og;
-    const bool env_off = env_set("DYNAMO_NO_P6R_GDN_MIXED");
-    report(N().opts().p6r_gdn_mixed == !env_off,
-           "Qwen4NaxKernels::init parsed DYNAMO_NO_P6R_GDN_MIXED (%s -> p6r_gdn_mixed=%d)", env_off ? "set" : "unset",
+    const bool env_on = env_set("DYNAMO_P6R_GDN_MIXED") && !env_set("DYNAMO_NO_P6R_GDN_MIXED");
+    report(N().opts().p6r_gdn_mixed == env_on,
+           "Qwen4NaxKernels::init parsed DYNAMO_P6R_GDN_MIXED (p6r_gdn_mixed=%d)",
            int(N().opts().p6r_gdn_mixed));
     const Tol tol_out{2e-2, 8e-3}, tol_state{5e-3, 3e-4}, tol_state_g0{5e-4, 1e-4};
 

@@ -230,31 +230,7 @@ void compute_draft_qprobs_host(const float* logits, uint32_t rows, uint32_t V, f
     dispatch_apply_f(rows, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, &draft_qprobs_row);
 }
 
-// ---- P6R Fast-Verify A8 BM=16 hook (compile-time probe of DqKernels; Lane 4 owns dq_kernels.hpp) ----------------------
-// The hook activates only once DqKernels exposes `uint32_t fv_a8_bm16_min_rows(uint32_t bits, uint32_t n) const`: the
-// verify-row count from which the A8 BM=16 NAX tile (dyn_dq_gemm_nax_a8_bm16_*) beats the BF16 BM=16 tile for a weight
-// (0 = never). Until then it is inert (the P6Q measurement in dq_kernels.hpp: A8 BM=16 ~parity with BF16 BM=16,
-// weight-bound), compiles standalone, and DYNAMO_NO_P6R_FV_A8=1 disables it regardless.
-template <class DQ>
-concept DqHasFvA8Bm16 = requires(const DQ& d, uint32_t bits, uint32_t n) { d.fv_a8_bm16_min_rows(bits, n); };
-
-template <class DQ>
-uint32_t dq_fv_a8_bm16_min_rows(const DQ& d, uint32_t bits, uint32_t n) noexcept {
-    if constexpr (DqHasFvA8Bm16<DQ>) {
-        return static_cast<uint32_t>(d.fv_a8_bm16_min_rows(bits, n));
-    } else {
-        (void)d;
-        (void)bits;
-        (void)n;
-        return 0u;
-    }
-}
-
-template <class DQ>
-constexpr bool dq_exposes_fv_a8_bm16() noexcept {
-    return DqHasFvA8Bm16<DQ>;
-}
-
+// P6R Fast-Verify A8 BM=16 uses DqKernels::bm16_plan() / nax_a8_bm16_beneficial() directly (when !DYNAMO_NO_P6R_FV_A8).
 } // namespace
 
 uint32_t filter_sampling_logits(float* l, uint32_t V, const SamplingParams& sp, SamplingFilterScratch* s) {
@@ -1525,11 +1501,13 @@ struct Qwen4Engine::Impl {
             dq_lin_ws_bytes = 0;
             const bool lin_ws = nax_ready && !no_nax && dq.opts().nax && (no_dq_shared_rot || dq.opts().a8_prefill);
             const uint64_t gemv_rows_cap = dq.max_gemv_rows();
+            const uint64_t part_rows_cap = std::max<uint64_t>(gemv_rows_cap, kDqNaxBm16MaxRows);
             auto size_lin = [&](const DqLin& q) {
                 dq_kmax = std::max(dq_kmax, q.w.k);
                 dq_nmax = std::max(dq_nmax, q.w.n);
-                const uint64_t sk = dq_gemv_split_k(q.w.n, q.w.k, q.w.bits);
-                if (sk > 1u) dq_part_bytes = std::max<uint64_t>(dq_part_bytes, sk * gemv_rows_cap * q.w.n * 4u);
+                const uint64_t sk = std::max<uint64_t>(dq_gemv_split_k(q.w.n, q.w.k, q.w.bits),
+                                                       dq_p6r_max_split(q.w.bits, q.w.n, q.w.k));
+                if (sk > 1u) dq_part_bytes = std::max<uint64_t>(dq_part_bytes, sk * part_rows_cap * q.w.n * 4u);
                 if (lin_ws) {
                     dq_lin_ws_bytes = std::max(dq_lin_ws_bytes, DqKernels::workspace_bytes(RX, q.w.k, q.w.n, q.w.bits));
                 }
@@ -1544,7 +1522,7 @@ struct Qwen4Engine::Impl {
                 Q4_TRY(alloc_rt(r * dq_kmax * 2u, &sc.dq_xb[i]));
                 Q4_TRY(alloc_rt(dq_part_bytes, &sc.dq_part[i]));
             }
-            if (p6q_a8_dense || p6q_a8_moe) {
+            if (p6q_a8_dense || p6q_a8_moe || p6r_fv_a8_hook()) {
                 // P6Q A8: int8 q [RX, Kmax] + F32 s_x [RX, Kmax / 128] per slot (DqKernels::wht_i8s_prefill layout).
                 for (uint32_t i = 0; i < 2; ++i) {
                     Q4_TRY(alloc_rt(r * dq_kmax, &sc.dq_a8q[i]));
@@ -2551,6 +2529,11 @@ struct Qwen4Engine::Impl {
                (d.w.k % 128u) == 0 && d.w.k <= dq_kmax && sc.dq_a8q[0].valid() &&
                dq.has_kernel(dq_nax_a8_kernel(d.w.bits)) && dq_use_nax(strict, false, d, rows);
     }
+    // True whenever dq_linear(strict, ..., batch_nax) will read raw x (via dq_a8_act) rather than BF16 rotated x~.
+    bool dq_will_use_a8(bool strict, bool batch_nax, const DqLin& d, uint32_t rows) {
+        return dq_use_a8(strict, d, rows) ||
+               (strict && batch_nax && dq_use_nax(strict, batch_nax, d, rows) && p6r_fv_a8_ok(d, rows));
+    }
     DqA8Act dq_a8_view(uint32_t slot, uint32_t rows, uint32_t kk) const {
         return DqA8Act{sc.dq_a8q[slot].view(0, uint64_t(rows) * kk), sc.dq_a8sx[slot].view(0, uint64_t(rows) * (kk / 128u) * 4u),
                        kk};
@@ -2596,8 +2579,14 @@ struct Qwen4Engine::Impl {
     // own per-call route (fused WHT / prerot / A8). hc_fuse: HcWrite of y into sc.X afterwards.
     // P6i: decode_batch BM=16 NAX tile for this weight / row count (mirrors DqKernels::route's !strict_rows_exact arm).
     bool dq_batch_nax_ok(const DqLin& d, uint32_t rows) {
-        return (d.w.bits == 4u || d.w.bits == 8u) && rows >= dq_nax_bm16_min_rows(d.w.bits, d.w.n) &&
-               rows <= kMaxDecodeBatch && dq_nax_ok(d) && dq.nax_tile(rows, d.w.bits) == DqKernels::NaxTile::Bm16;
+        if (rows > kMaxDecodeBatch || !dq_nax_ok(d)) return false;
+        const DqBm16Plan pl = dq.bm16_plan(d.w.bits, rows, d.w.n, d.w.k);
+        if (pl.kind == DqBm16Kind::Gemv) return false;
+        if (pl.kind == DqBm16Kind::A8 && no_p6r_fv_a8) {
+            return (d.w.bits == 4u || d.w.bits == 8u) && rows >= dq_nax_bm16_min_rows(d.w.bits, d.w.n) &&
+                   dq.nax_tile(rows, d.w.bits) == DqKernels::NaxTile::Bm16;
+        }
+        return true;
     }
     // The ONE NAX decision of a DynamoQ projection: dq_linear's kernel pick AND every producer that writes the
     // rotated activation in the consumer's format (tier 1 BF16 vs tier 0 FP32) must call this with the same inputs.
@@ -2614,15 +2603,19 @@ struct Qwen4Engine::Impl {
         // NAX prefill uses standalone coalesced qw4_hc_write (fusing HcWrite inside NAX GEMM adds register
         // pressure and strided RMWs: measured -117 ms regression on 4K prefill); GEMV decodes fuse HcWrite in-kernel.
         const bool fused_hc = hc_fuse && !nax && !no_p6e_dq_hc_fuse && !out_f32;
-        // P6R Fast-Verify A8 BM=16 hook (strict call site + batch_nax == a Fast-Verify frame; inert until DqKernels
-        // exposes its A8 BM=16 crossover). Exclusive with the A8 prefill route (that one requires !strict).
+        // P6R Fast-Verify A8 BM=16 (strict call site + batch_nax == a Fast-Verify frame -> DqKernels::bm16_plan).
         const bool fv_a8 = nax && strict && batch_nax && p6r_fv_a8_ok(d, rows);
+        const bool fv_split = nax && strict && batch_nax && dq.nax_bm16_split(fv_a8, d.w.bits, rows, N, K) > 1u;
         if (dq_use_a8(strict, d, rows) || fv_a8) {
             // P6Q A8 prefill: int8 x~ (cached per act group; hc_read_nax(a8) seeds it) x int{8,4,2} -> int32, FP32 epi.
             DqA8Act act{};
             Q4_TRY(dq_a8_act(x, d, rows, &act));
             DqGemmNaxA8Args g{};
             g.w = d.w; g.act = act; g.y = y; g.rows = rows; g.y_stride = N; g.out_f32 = out_f32;
+            if (fv_split) {
+                g.part = sc.dq_part[dq_part_next].view();
+                dq_part_next ^= 1u;
+            }
             Q4_TRY(dq.gemm_nax_a8(*stream, g));
             (fv_a8 ? c_p6r_fv_a8 : c_p6q_a8_dense).fetch_add(1, std::memory_order_relaxed);
         } else if (nax && (no_dq_shared_rot || dq.opts().a8_prefill) && sc.dq_lin_ws.valid()) {
@@ -2643,6 +2636,10 @@ struct Qwen4Engine::Impl {
             g.hc_fuse = fused_hc;
             if (fused_hc) {
                 g.hc_x = sc.X.view(); g.hc_inj = sc.inj.view(); g.hc_count = HC; g.hc_row_stride = W; g.inj_stride = HC;
+            }
+            if (fv_split) {
+                g.part = sc.dq_part[dq_part_next].view();
+                dq_part_next ^= 1u;
             }
             Q4_TRY(dq.gemm_nax(*stream, g));
         } else {
@@ -2800,19 +2797,16 @@ struct Qwen4Engine::Impl {
     bool verify_mixer_nax(bool batch_nax, uint32_t rows) const noexcept {
         return batch_nax && rows >= hc_batch_min_eff() && nax_ready && !no_p6l_hc_batch_nax && !no_m4_nax_all;
     }
-    // P6R Fast-Verify A8 BM=16 hook (inert until DqKernels exposes fv_a8_bm16_min_rows, see dq_fv_a8_bm16_min_rows):
-    // a Fast-Verify DynamoQ projection (strict GEMV call site with batch_nax) takes int8 x~ (dq_a8_act) x the A8 BM=16
-    // NAX tile when that tile beats the BF16 BM=16 tile for this weight / row count. Tolerance-equal like every
-    // Fast-Verify route; never under strict_rows_exact (Fast-Verify is off there) or DYNAMO_NO_P6R_FV_A8=1.
-    bool p6r_fv_a8_hook() const noexcept { return !no_p6r_fv_a8 && dq_exposes_fv_a8_bm16<DqKernels>(); }
+    // P6R Fast-Verify A8 BM=16 (wired to DqKernels::bm16_plan / nax_a8_bm16_beneficial):
+    // a Fast-Verify DynamoQ projection takes int8 x~ (dq_a8_act) x A8 BM=16 (+ split-K) when A8 beats BF16/GEMV.
+    // Disabled under strict_rows_exact (Fast-Verify is off there) or DYNAMO_NO_P6R_FV_A8=1.
+    bool p6r_fv_a8_hook() const noexcept { return !no_p6r_fv_a8 && dq.p6r_bm16_active(); }
     bool p6r_fv_a8_ok(const DqLin& d, uint32_t rows) {
         if (!p6r_fv_a8_hook() || !p6q_fv_frame || !sc.dq_a8q[0].valid() || !d.valid() || d.rot != 128u ||
-            (d.w.k % 128u) != 0 || d.w.k > dq_kmax || rows > RX || (d.w.bits != 8u && d.w.bits != 4u) ||
-            !dq.has_kernel(dq_nax_a8_bm16_kernel(d.w.bits)) || dq.nax_a8_tile(rows, d.w.bits) != DqKernels::NaxTile::Bm16) {
+            (d.w.k % 128u) != 0 || d.w.k > dq_kmax || rows > kDqNaxBm16MaxRows) {
             return false;
         }
-        const uint32_t lo = dq_fv_a8_bm16_min_rows(dq, d.w.bits, d.w.n);
-        return lo != 0u && rows >= lo;
+        return dq.nax_a8_bm16_beneficial(d.w.bits, rows, d.w.n, d.w.k);
     }
     // F32 verify logits: the BM=16 NAX lm_head under fast verify (decode_batch's P6j route), else head_logits.
     Status verify_head_logits(bool batch_nax, const BufferView& x, const BufferView& out, uint32_t rows) {
@@ -3666,10 +3660,10 @@ struct Qwen4Engine::Impl {
         }
         barrier();
         Q4_TRY(prof_split("gdn_core"));
-        // P6Q A8: the fused gated-norm + WHT never materialises sc.gnorm, which the A8 quantizer reads -> unfused.
+        // P6Q A8 / P6R Fast-Verify A8: fused gated-norm + WHT never materialises sc.gnorm, which dq_a8_act reads -> unfused.
         const bool fuse_gdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                   G.dq_out.valid() && G.dq_out.rot == 128u && G.dq_out.w.k == Hv * 128u &&
-                                  G.dq_out.sign_mode != 1u && !dq_use_a8(!f.nax, G.dq_out, rows);
+                                  G.dq_out.sign_mode != 1u && !dq_will_use_a8(!f.nax, f.batch_nax, G.dq_out, rows);
         if (fuse_gdn_wht) {
             fq_reset();
             const bool out_nax = dq_use_nax(!f.nax, f.batch_nax, G.dq_out, rows);  // == dq_linear's pick below
@@ -6075,7 +6069,21 @@ struct Qwen4Engine::Impl {
     // over V) had no split after it, so DYNAMO_QW4_PROFILE=2 charged it to the NEXT MTP row's first stage,
     // "mtp_emb_fc" (T = 0.7: 203.2 us/call vs 72.8 us at T = 0, where the HeadScreen pick has its own "mtp_pick"
     // split). qw4_mtp_fc_hc_write itself is gated on rows / shapes only (never on T / logits), so T > 0 already runs it.
-    Status mtp_sample_draft(uint32_t j, uint32_t S, uint64_t seed, float temperature, const BufferView& logits) {
+    Status mtp_sample_draft(uint32_t j, uint32_t S, uint64_t seed, float temperature, const BufferView& logits,
+                            bool compute_qprobs = false) {
+        if (compute_qprobs && k.sample_and_probs_ready() && j < kSampleProbsMaxRows) {
+            SampleAndProbsArgs sap{};
+            sap.logits = logits;
+            sap.ids = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u);
+            sap.q_probs = sc.qprobs.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
+            sap.rows = 1;
+            sap.vocab = V;
+            sap.seed = seed ^ kDraftSeedSalt;
+            sap.pos0 = S + j + 1u;
+            sap.temperature = temperature;
+            Q4_TRY(k.sample_and_probs(*stream, sap));
+            return prof_split("mtp_sample");
+        }
         SampleArgs sa{};
         sa.logits = logits; sa.ids = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u); sa.rows = 1; sa.vocab = V;
         sa.seed = seed ^ kDraftSeedSalt; sa.pos0 = S + j + 1u; sa.temperature = temperature;
@@ -6414,7 +6422,7 @@ struct Qwen4Engine::Impl {
                 if (greedy) {
                     Q4_TRY(mtp_pick(j, scr, r.logits));
                 } else {
-                    Q4_TRY(mtp_sample_draft(j, S, seed, sp->temperature, r.logits));
+                    Q4_TRY(mtp_sample_draft(j, S, seed, sp->temperature, r.logits, kk <= kSampleProbsMaxRows));
                 }
                 barrier();
             }
@@ -6437,9 +6445,12 @@ struct Qwen4Engine::Impl {
             }
         }
         if (!greedy && !use_cached) {
-            // Draft distributions q_j = softmax(l_j / T) (F32) for the exact Mode B acceptance test (a cache hit already
-            // holds them: computed from the fused frame's logits right after the previous commit).
-            draft_qprobs(kk, sp->temperature);
+            if (k.sample_and_probs_ready() && kk <= kSampleProbsMaxRows) {
+                qprobs_owner = nullptr;  // Frame 1 already wrote sc.qprobs[0..kk-1] on GPU
+            } else {
+                // Draft distributions q_j = softmax(l_j / T) (F32) for the exact Mode B acceptance test (fallback).
+                draft_qprobs(kk, sp->temperature);
+            }
         }
 
         // ---- 2. verify frame: trunk rows [t0, d1..dk] at S..S+k into the ping-pong state halves ------------------
@@ -6660,9 +6671,10 @@ struct Qwen4Engine::Impl {
             r.mode = Mode::Decode; r.mixer = true; r.mixer_last = true;
             if (!fscr) r.logits = sc.mlogits.view(0, uint64_t(V) * 4u);
             Q4_TRY(encode_mtp(r));
-            // Greedy: HeadScreen / argmax pick. P6R T > 0: the unfused draft frame's sample rule at S = S_next.
+            // Greedy: HeadScreen / argmax pick. P6R T > 0: GPU sample_and_probs (ids + q_probs) at S = S_next.
             auto pick_next = [&](uint32_t j, const BufferView& lg) -> Status {
-                return greedy ? mtp_pick(j, fscr, lg) : mtp_sample_draft(j, S_next, seed, sp->temperature, lg);
+                return greedy ? mtp_pick(j, fscr, lg)
+                              : mtp_sample_draft(j, S_next, seed, sp->temperature, lg, next_k <= kSampleProbsMaxRows);
             };
             Q4_TRY(pick_next(0, r.logits));
             barrier();
@@ -6699,9 +6711,11 @@ struct Qwen4Engine::Impl {
             st->cached_temp = greedy ? 0.0f : sp->temperature;
             st->cached_seed = greedy ? 0u : seed;
             if (!greedy) {
-                // P6R: the next step's q rows from this frame's chain logits (sc.mlogits rows 0..next_k-1; this step's
-                // Mode B verify already consumed sc.qprobs). Same helper + same logits as the unfused draft frame.
-                draft_qprobs(next_k, sp->temperature);
+                // P6R: when sample_and_probs_ready(), Frame 3 already wrote sc.qprobs rows 0..next_k-1 on GPU;
+                // else fall back to host softmax.
+                if (!k.sample_and_probs_ready() || next_k > kSampleProbsMaxRows) {
+                    draft_qprobs(next_k, sp->temperature);
+                }
                 qprobs_owner = st;
                 c_p6r_sampled_fused.fetch_add(1, std::memory_order_relaxed);
             }

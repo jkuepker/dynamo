@@ -5437,8 +5437,10 @@ void test_p6o_wiring_flags(const fs::path& repo, const fs::path& fx) {
             P6oC c{};
             Qwen4Engine::DynamoQFacts facts{};
         };
-        // P6O hc_read_nax vs 6-dispatch rollback 0-bit contract assumes BF16 prefill (fused wht128_a8 differs by 1 ULP from IEEE Wht128Q8Rows).
+        // P6O hc_read_nax vs 6-dispatch rollback 0-bit contract assumes BF16 prefill and pre-P6Q/P6R verify routing.
         ScopedEnv no_a8_for_p6o("DYNAMO_NO_P6Q_A8_PREFILL", "1");
+        ScopedEnv no_fv_for_p6o("DYNAMO_NO_P6Q_FAST_VERIFY", "1");
+        ScopedEnv no_bm16_for_p6o("DYNAMO_NO_P6R_BM16_OPT", "1");
         std::vector<Run> runs = {
             {"all-on", {}, {}, {}, {}, {}, {}},
             {"NO_HC_NAX", {{"DYNAMO_NO_P6O_HC_NAX", "1"}}, {}, {}, {}, {}, {}},
@@ -5950,6 +5952,9 @@ void test_p6p_wiring_flags(const fs::path& repo, const fs::path& fx) {
         {"tiny-dq-i512.dynamo", true, true, {64u}},
         {"tiny-dq8-i512.dynamo", true, false, {64u}},
     };
+    // Pre-P6Q/P6R 0-bit contract: isolate Fast-Verify and P6R BM=16 plan from P6P verify/batch checks.
+    ScopedEnv no_fv_for_p6p("DYNAMO_NO_P6Q_FAST_VERIFY", "1");
+    ScopedEnv no_bm16_for_p6p("DYNAMO_NO_P6R_BM16_OPT", "1");
     for (const Fx& x : fixtures) {
         const fs::path b = fx / x.name;
         if (!fs::exists(b)) {
@@ -6030,6 +6035,8 @@ void test_p6p_wiring_flags(const fs::path& repo, const fs::path& fx) {
 // on the I = 256 and I = 512 DynamoQ fixtures + FP8 tiny.dynamo, and 8 concurrent requests (decode_batch) all-on == all-off.
 void test_e2e_p6p_wiring(const fs::path& fx) {
     std::printf("[TEST] P6p e2e serving: MTP verify / R=1 decode / 8 concurrent requests, all-on == all-off\n");
+    ScopedEnv no_fv_for_p6p_e2e("DYNAMO_NO_P6Q_FAST_VERIFY", "1");
+    ScopedEnv no_bm16_for_p6p_e2e("DYNAMO_NO_P6R_BM16_OPT", "1");
     SamplingParams sp0;
     sp0.temperature = 0.0f;
     sp0.max_tokens = 24;
@@ -7802,6 +7809,7 @@ void test_p6r_dynamoq(const fs::path& repo, const fs::path& fx) {
             CHECK(r_fv.spec_steps > 0 && cf.r16_steps > 0 && r_fv.gen_tokens.size() == want.gen_tokens.size());
             if (qf.fast_verify_steps > 0) {
                 CHECK(cl.finite && cl.rows > 0 && cl.cos >= 0.995 && cl.top1 == cl.rows);
+                if (c0.fv_a8_hook_on) CHECK(cf.fv_a8_calls > 0);
             } else {
                 CHECK(p6o_same_fwd(r_fv, want));
             }
