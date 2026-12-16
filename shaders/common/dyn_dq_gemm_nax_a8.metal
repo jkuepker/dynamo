@@ -1,6 +1,7 @@
 // shaders/common/dyn_dq_gemm_nax_a8.metal — FAST (-ffast-math: "nax"/"prefill" in the names), metal4.0. Opt-in A8
-// prefill route (DYNAMO_P6_A8_PREFILL=1; spec §1.6, §3.2, §3.4). Lossy (activation quantization) => FAST-only,
-// prefill rows M >= 64 only, never decode / verify / lm_head; salted "P6A8".
+// prefill route (DYNAMO_P6_A8_PREFILL=1; spec §1.6, §3.2, §3.4). Lossy (activation quantization) => FAST-only, never
+// under strict_rows_exact; salted "P6A8". Prefill rows M >= 64, plus (P6R, !strict_rows_exact, DqKernels::bm16_plan;
+// rollback DYNAMO_NO_P6R_BM16_OPT=1) the measured small-M verify / batched-decode cells R = 4..16 on the BM16 tiles.
 //
 //   dyn_dq_wht128_i8s_prefill : x~ = H_128(σ ⊙ x) (register WHT, unnormalized) per 128-block b of row m:
 //                               s_x[m, b] = max|x~| / 127 (FP32; 0 => q = 0),
@@ -8,9 +9,11 @@
 //   dyn_dq_gemm_nax_a8_{i8,i4}: int8_t x {int8_t, int4b_format} -> int32 per K-chunk (tilek = G <= 128 => one s_x and
 //                               one s[n, g] per chunk; |acc32| <= 127 * 128 * 128 < 2^22, exact), FP32 epilogue
 //                               y += (s_x[m, ⌊g·G/128⌋] · s[n, g]) · float(acc32_g), g ascending. 64 x 64 tile.
-//   dyn_dq_gemm_nax_a8_bm16_{i8,i4}: P6Q 16 x 64 tile (M <= 16), same numerics (rows bitwise == the 64 x 64 rows).
-//   (dyn_dq_gemm_nax_a8_i2 lives in dyn_dq_gemm_nax_i2.metal, metal4.1. The P6Q STRICT quantizer twin of the prefill
-//   kernel, dyn_dq_wht128_q8_rows, lives in dyn_dq_rot.metal.)
+//   dyn_dq_gemm_nax_a8_bm16_{i8,i4}: P6Q 16 x 64 tile (M <= 16), same numerics (rows bitwise == the 64 x 64 rows);
+//                               P6R: register-hoisted 16 x 64 epilogue (bitwise == scalar).
+//   dyn_dq_gemm_nax_a8_bm16_sk_{i8,i4}: P6R split-K 16 x 64 tile (FP32 partials [S, M, N] + dyn_dq_gemv_reduce).
+//   (dyn_dq_gemm_nax_a8{,_bm16,_bm16_sk}_i2 live in dyn_dq_gemm_nax_i2.metal, metal4.1. The P6Q STRICT quantizer twin
+//   of the prefill kernel, dyn_dq_wht128_q8_rows, lives in dyn_dq_rot.metal.)
 //
 // Buffers (prefill): 0 x (BF16 | FP32 via DQ_ROT_IN_F32) | 1 sign bits | 2 q (char [rows, out_stride])
 //                    3 s_x (FP32 [rows, cols/128]) | 4 DqRotParams.  Grid ceil(rows * cols / 128 / 8) x 256.
@@ -66,8 +69,29 @@ kernel void dyn_dq_wht128_i8s_prefill(device const void* x [[buffer(0)]], device
 DQ_NAX_A8_KERNEL(gemm_nax_a8_i8, int8_t, 64u, DQ_A8V_W16 | DQ_A8V_SXD)
 DQ_NAX_A8_KERNEL(gemm_nax_a8_i4, int4b_format, 64u, DQ_A8V_W16 | DQ_A8V_SXD)
 // P6Q BM = 16 x BN = 64 small-M tile (Fast-Verify / batched decode M = 6..16; never the legacy tile): s + s_x TG tables.
+// P6R: the 16 x 64 int32 layout takes the register-hoisted epilogue (dq_a8_check_hoist16; bitwise == scalar).
 DQ_NAX_A8_KERNEL(gemm_nax_a8_bm16_i8, int8_t, 16u, 0u)
 DQ_NAX_A8_KERNEL(gemm_nax_a8_bm16_i4, int4b_format, 16u, 0u)
+
+// P6R split-K BM = 16 A8 tile: DqNaxParams::pad0 = S K-splits (grid.y = ceil(M/16) * S); each split writes its FP32
+// partial tile to y + ks * M * y_stride (host: y = part [S, M, N], y_stride = N, DQ_MODE_OUT_F32), then
+// dyn_dq_gemv_reduce (ascending splits) applies the epilogue. (K / 128) % S == 0.
+#define DQ_NAX_A8_SK_KERNEL(SUF, TB)                                                                                \
+    kernel void dyn_dq_##SUF(device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],              \
+                             device const char* q [[buffer(2)]], device const float* s_x [[buffer(3)]],              \
+                             device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]],                        \
+                             device const ushort* hc_inj [[buffer(6)]], constant DqNaxParams& p [[buffer(7)]],        \
+                             threadgroup float* stage [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]], \
+                             uint tid [[thread_index_in_threadgroup]]) {                                             \
+        dq_nax_gemm_a8_p6q_dispatch<TB, 16u, 0u, true>(w, s, q, s_x, y, hc_x, hc_inj, p, tg, tid, stage);           \
+    }
+
+DQ_NAX_A8_SK_KERNEL(gemm_nax_a8_bm16_sk_i8, int8_t)
+DQ_NAX_A8_SK_KERNEL(gemm_nax_a8_bm16_sk_i4, int4b_format)
+
+// P6R test probe (dq_a8_hoist_probe in dyn_dq.h): hoist decisions of the 64 x 64 / 16 x 64 A8 epilogues for int8 x TB.
+DQ_A8_HOIST_PROBE(i8, int8_t)
+DQ_A8_HOIST_PROBE(i4, int4b_format)
 
 // P6Q test probe: the int32 destination cooperative-tensor layout of the int8 x int8 64 x 64 (BMT = 64) and 16 x 64
 // (BMT = 16) tiles, 128 threads, one threadgroup. out[tid * 40 + {0..39}] for 64 x 64 =

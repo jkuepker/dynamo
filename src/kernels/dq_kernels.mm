@@ -44,14 +44,34 @@ constexpr std::array<const char*, kDqKernelCount> kNames = {{
     "dyn_dq_gemv_xrnu2_r2_i8",
     "dyn_dq_gemm_nax_a8_bm16_i8", "dyn_dq_gemm_nax_a8_bm16_i4",
     "dyn_dq_wht128_q8_rows",
+    "dyn_dq_gemm_nax_bm16_sk_i8", "dyn_dq_gemm_nax_bm16_sk_i4",
+    "dyn_dq_gemm_nax_a8_bm16_sk_i8", "dyn_dq_gemm_nax_a8_bm16_sk_i4",
+    "dyn_dq_gemm_nax_a8_bm16_i2", "dyn_dq_gemm_nax_a8_bm16_sk_i2",
 }};
 static_assert(kNames[kDqKernelCount - 1] != nullptr, "kernel name table must cover every DqKernel");
 static_assert(static_cast<size_t>(DqKernel::GemvTgxR3I8) == 33 && static_cast<size_t>(DqKernel::GemvXrR3I8) == 45 &&
                   static_cast<size_t>(DqKernel::GemvXrnR3I8) == 57 && static_cast<size_t>(DqKernel::NaxBm128I8) == 69 &&
                   static_cast<size_t>(DqKernel::GemvXrR1I8) == 71 && static_cast<size_t>(DqKernel::NaxA8Bm16I8) == 79 &&
-                  kDqKernelCount == 82,
+                  static_cast<size_t>(DqKernel::NaxBm16SkI8) == 82 && static_cast<size_t>(DqKernel::NaxA8Bm16I2) == 86 &&
+                  kDqKernelCount == 88,
               "P6O TGX / XR / XRN kernels follow ArgmaxBlocks, then the P6P bm128 pair and P6P GEMV winners, then the P6Q "
-              "A8 bm16 pair and q8 quantizer, in kNames order");
+              "A8 bm16 pair and q8 quantizer, then the P6R split-K / int2 BM16 kernels, in kNames order");
+static_assert(dq_p6r_shape_class(2048, 2048) == 0 && dq_p6r_shape_class(2048, 4096) == 1 &&
+                  dq_p6r_shape_class(4096, 2048) == 2 && dq_p6r_shape_class(6144, 2048) == 3 &&
+                  dq_p6r_shape_class(8192, 2048) == 4 && dq_p6r_shape_class(12288, 2048) == 5 &&
+                  dq_p6r_shape_class(248320, 2048) == 6 && dq_p6r_row_class(4) == 0 && dq_p6r_row_class(7) == 2 &&
+                  dq_p6r_row_class(8) == 3 && dq_p6r_row_class(12) == 4 && dq_p6r_row_class(16) == 5,
+              "P6R plan cells: the measured Qwen4 dense shapes x R = 4, 5, 6, 8, 12, 16");
+static_assert(dq_p6r_split_ok(2, 2048) == 2 && dq_p6r_split_ok(4, 2048) == 4 && dq_p6r_split_ok(4, 384) == 1 &&
+                  dq_p6r_split_ok(2, 200) == 1 && dq_p6r_bm16_plan(8, 3, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_bm16_plan(2, 16, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_max_split(8, 2048, 2048) <= kDqNaxBm16MaxSplit && dq_p6r_max_split(2, 248320, 2048) == 1 &&
+                  dq_p6r_bm16_plan(8, 8, 2048, 2048).kind == DqBm16Kind::A8 &&
+                  dq_p6r_bm16_plan(8, 8, 2048, 2048).split_k == 4 &&
+                  dq_p6r_bm16_plan(8, 5, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_bm16_plan(8, 16, 4096, 2048).kind == DqBm16Kind::Bf16 &&
+                  dq_p6r_bm16_split(true, 2, 16, 2048, 2048) == 2 && dq_p6r_bm16_split(true, 2, 16, 8192, 2048) == 1,
+              "P6R splits divide the 128-column blocks; rows < 4 / int2 never leave the plan's GEMV");
 static_assert(dq_nax_a8_tg_bytes(64, 16, 128) == 2048 && dq_nax_a8_tg_bytes(64, 32, 128) == 2048 &&
                   dq_nax_a8_tg_bytes(16, 16, 128) == 3072 && dq_nax_a8_tg_bytes(16, 32, 128) == 6144 &&
                   dq_nax_a8_tg_bytes(64, 64, 64) == 2048,
@@ -151,6 +171,11 @@ LinearWs carve_linear(const BufferView& ws, uint32_t rows, uint32_t k, uint32_t 
     return w;
 }
 
+// Splits the `part` scratch of linear() holds: the STRICT GEMV split and every P6R BM = 16 split share it.
+uint32_t linear_part_splits(uint32_t gemv_s, uint32_t bits, uint32_t n, uint32_t k) {
+    return std::max({gemv_s, dq_p6r_max_split(bits, n, k), 1u});
+}
+
 }  // namespace
 
 // =====================================================================================================================
@@ -170,6 +195,8 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6p_dq_nax_bm128 = !env_on("DYNAMO_NO_P6P_DQ_NAX_BM128");
     o.p6p_gdn_out = !env_on("DYNAMO_NO_P6P_GDN_OUT");
     o.p6q_a8_nax = !env_on("DYNAMO_NO_P6Q_A8_NAX");
+    o.p6r_bm16_opt = !env_on("DYNAMO_NO_P6R_BM16_OPT");
+    o.p6r_i2_a8 = !env_on("DYNAMO_NO_P6R_I2_A8");
     o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
     if (const char* v = std::getenv("DYNAMO_P6P_DQ_NAX_BM128_MIN_M"); v != nullptr && v[0] != '\0') {
         char* end = nullptr;
@@ -207,7 +234,13 @@ DqKernel dq_nax_a8_kernel(uint32_t bits) noexcept {
     return bits == 8 ? DqKernel::NaxA8I8 : bits == 4 ? DqKernel::NaxA8I4 : DqKernel::NaxA8I2;
 }
 DqKernel dq_nax_a8_bm16_kernel(uint32_t bits) noexcept {
-    return bits == 8 ? DqKernel::NaxA8Bm16I8 : bits == 4 ? DqKernel::NaxA8Bm16I4 : DqKernel::NaxA8I2;
+    return bits == 8 ? DqKernel::NaxA8Bm16I8 : bits == 4 ? DqKernel::NaxA8Bm16I4 : DqKernel::NaxA8Bm16I2;
+}
+DqKernel dq_nax_a8_bm16_sk_kernel(uint32_t bits) noexcept {
+    return bits == 8 ? DqKernel::NaxA8Bm16SkI8 : bits == 4 ? DqKernel::NaxA8Bm16SkI4 : DqKernel::NaxA8Bm16SkI2;
+}
+DqKernel dq_nax_bm16_sk_kernel(uint32_t bits) noexcept {
+    return bits == 8 ? DqKernel::NaxBm16SkI8 : bits == 4 ? DqKernel::NaxBm16SkI4 : DqKernel::NaxI2;
 }
 
 DqKernel dq_nax_bm16_kernel(uint32_t bits) noexcept {
@@ -274,7 +307,7 @@ void dq_expand_sign_seed(uint64_t seed, uint32_t k, uint32_t* bits) noexcept {
 
 uint64_t DqKernels::workspace_bytes(uint32_t rows, uint32_t k, uint32_t n, uint32_t bits, uint32_t split_k) noexcept {
     const uint64_t M = rows, K = k;
-    const uint32_t S = std::max(split_k == 0 ? dq_gemv_split_k(n, k, bits) : split_k, 1u);
+    const uint32_t S = linear_part_splits(split_k == 0 ? dq_gemv_split_k(n, k, bits) : split_k, bits, n, k);
     auto a = [](uint64_t b) { return align256(std::max<uint64_t>(b, 16)); };
     return a(M * K * 4) + a(M * K * 2) + a(uint64_t(S) * std::min<uint64_t>(std::max<uint64_t>(M, 1), kDqGemvMaxRows) * n * 4) + a(M * K) +
            a(M * (K / kDqA8Block + 1) * 4);
@@ -587,6 +620,8 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
         g.hc_count = a.hc_count;
         g.hc_row_stride = a.hc_row_stride;
         g.inj_stride = a.inj_stride;
+        g.part = a.part;
+        g.split_k = a.split_k;
         return gemm_nax_a8(s, g);
     }
     const bool staged = a.amode != DqAMode::Bf16;
@@ -623,6 +658,22 @@ Status DqKernels::gemm_nax(MetalCommandStream& s, const DqGemmNaxArgs& a) {
                         kDqNaxBm128Threads, b, 7, &p, sizeof p, dq_nax_bm128_tg_bytes(kg));
     }
     const bool bm16 = tile == NaxTile::Bm16;
+    uint32_t S = 1;
+    st = resolve_split(false, a.split_k, bm16, a.w.bits, a.rows, a.w.n, a.w.k, a.part, &S);
+    if (!st.ok()) return st;
+    if (S > 1) {
+        // P6R split-K BM = 16: S FP32 partial tiles [S, rows, n] (pad0 = S), then dyn_dq_gemv_reduce applies the epilogue.
+        DqNaxParams ps = p;
+        ps.mode = kDqModeOutF32 | (a.w.scale_bf16 ? kDqScaleBf16 : 0u) | (p.mode & (kDqModeNoP6hOpt | kDqModeNoP6kOpt));
+        ps.y_stride = a.w.n;
+        ps.hc_count = ps.hc_row_stride = ps.inj_stride = 0;
+        ps.pad0 = S;
+        const BufferView bs[7] = {a.w.q, a.w.scales, a.x, pick(a.signs.bits, a.x), a.part, a.part, a.part};
+        st = dispatch(s, dq_nax_bm16_sk_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBm16) * S,
+                      kDqNaxThreads, bs, 7, &ps, sizeof ps, dq_nax_tg_bytes(staged, kDqNaxBm16, kg / S, opts_.p6h_dq_nax_opt));
+        if (!st.ok()) return st;
+        return reduce_split(s, a, S);
+    }
     const uint32_t bm = bm16 ? kDqNaxBm16 : kDqNaxBM;
     // staged: BM x 128 bfloat A tile + 512 B tg_s0 / tg_s1; Bf16: KG * 256 B for KG <= 32, else 512 B; legacy 8 KiB.
     const uint32_t tg_bytes = dq_nax_tg_bytes(staged, bm, kg, opts_.p6h_dq_nax_opt);
@@ -746,15 +797,15 @@ Status DqKernels::wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a) {
 }
 
 DqKernels::NaxTile DqKernels::nax_a8_tile(uint32_t rows, uint32_t bits) {
-    if (opts_.p6q_a8_nax && (bits == 8 || bits == 4) && rows <= kDqNaxBm16MaxRows &&
-        has_kernel(dq_nax_a8_bm16_kernel(bits))) {
+    const bool fmt_ok = bits == 8 || bits == 4 || (bits == 2 && opts_.p6r_i2_a8);
+    if (opts_.p6q_a8_nax && fmt_ok && rows <= kDqNaxBm16MaxRows && has_kernel(dq_nax_a8_bm16_kernel(bits))) {
         return NaxTile::Bm16;
     }
     return NaxTile::T64x64;
 }
 
 Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
-    const Status st = check_weight(a.w, "gemm_nax_a8");
+    Status st = check_weight(a.w, "gemm_nax_a8");
     if (!st.ok()) return st;
     if (a.rows == 0 || a.w.k % 128 != 0) return bad("gemm_nax_a8: k % 128 == 0 required");
     if (!a.act.q.valid() || !a.act.s_x.valid() || a.act.s_x.size < uint64_t(a.rows) * (a.w.k / 128) * 4) {
@@ -772,24 +823,141 @@ Status DqKernels::gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a) {
     if (!hst.ok()) return hst;
     const BufferView b[7] = {a.w.q, a.w.scales, a.act.q, a.act.s_x, a.y,
                              a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
-    if (a.w.bits == 2) {  // dyn_dq_gemm_nax_a8_i2 (metal4.1 TU): the legacy tile, no threadgroup memory
-        return dispatch(s, DqKernel::NaxA8I2, div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b, 7,
-                        &p, sizeof p);
-    }
     const uint32_t kg = a.w.k / a.w.group_size;
     const uint32_t tg_bytes = dq_nax_a8_tg_bytes(kDqNaxBM, kg, a.w.group_size);  // >= the bm16 table; legacy: unused
-    if (nax_a8_tile(a.rows, a.w.bits) == NaxTile::Bm16) {
+    const bool bm16 = nax_a8_tile(a.rows, a.w.bits) == NaxTile::Bm16;
+    uint32_t S = 1;
+    st = resolve_split(true, a.split_k, bm16, a.w.bits, a.rows, a.w.n, a.w.k, a.part, &S);
+    if (!st.ok()) return st;
+    if (S > 1) {
+        // P6R split-K BM = 16 A8: S FP32 partial tiles [S, rows, n] (pad0 = S), then dyn_dq_gemv_reduce (epilogue).
+        DqNaxParams ps = p;
+        ps.mode = kDqModeOutF32 | (a.w.scale_bf16 ? kDqScaleBf16 : 0u);
+        ps.y_stride = a.w.n;
+        ps.hc_count = ps.hc_row_stride = ps.inj_stride = 0;
+        ps.pad0 = S;
+        const BufferView bs[7] = {a.w.q, a.w.scales, a.act.q, a.act.s_x, a.part, a.part, a.part};
+        st = dispatch(s, dq_nax_a8_bm16_sk_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBm16) * S,
+                      kDqNaxThreads, bs, 7, &ps, sizeof ps, dq_nax_a8_tg_bytes(kDqNaxBm16, kg / S, a.w.group_size));
+        if (!st.ok()) return st;
+        return reduce_split(s, a, S);
+    }
+    if (bm16) {
         return dispatch(s, dq_nax_a8_bm16_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBm16),
                         kDqNaxThreads, b, 7, &p, sizeof p, dq_nax_a8_tg_bytes(kDqNaxBm16, kg, a.w.group_size));
     }
-    if (!opts_.p6q_a8_nax) p.mode |= kDqModeNoP6qA8;
+    // 64 x 64: the P6Q tile, or the legacy tile (same kernel, DQ_MODE_NO_P6Q_A8) when P6Q is rolled back — for INT2
+    // (dyn_dq_gemm_nax_a8_i2, metal4.1 TU) also under DYNAMO_NO_P6R_I2_A8.
+    if (!opts_.p6q_a8_nax || (a.w.bits == 2 && !opts_.p6r_i2_a8)) p.mode |= kDqModeNoP6qA8;
     return dispatch(s, dq_nax_a8_kernel(a.w.bits), div_up(a.w.n, kDqNaxBN), div_up(a.rows, kDqNaxBM), kDqNaxThreads, b,
                     7, &p, sizeof p, tg_bytes);
 }
 
 // ---------------------------------------------------------------- routed linear
-DqRoute DqKernels::route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n) {
+// ---------------------------------------------------------------- P6R small-M plan
+bool DqKernels::p6r_bm16_active() const noexcept {
+    return opts_.p6r_bm16_opt && !opts_.strict_rows_exact && opts_.nax && opts_.p6f_dq_nax_bm16;
+}
+
+DqBm16Plan DqKernels::bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) {
+    const uint32_t kk = k == 0 ? 2048u : k;
+    if (rows == 0 || rows > kDqNaxBm16MaxRows) return {};
+    if (p6r_bm16_active() && (bits == 8 || bits == 4) && nax_tile(rows, bits) == NaxTile::Bm16) {
+        DqBm16Plan pl = dq_p6r_bm16_plan(bits, rows, n, kk);
+        if (pl.kind == DqBm16Kind::A8) {
+            const bool a8_ok = opts_.p6q_a8_nax && kk % 128u == 0 && has_kernel(DqKernel::Wht128Q8Rows) &&
+                               nax_a8_tile(rows, bits) == NaxTile::Bm16;
+            if (!a8_ok) {
+                pl.kind = DqBm16Kind::Bf16;
+                pl.split_k = dq_p6r_bm16_split(false, bits, rows, n, kk);
+            }
+        }
+        if (pl.split_k > 1 && !has_kernel(pl.kind == DqBm16Kind::A8 ? dq_nax_a8_bm16_sk_kernel(bits)
+                                                                    : dq_nax_bm16_sk_kernel(bits))) {
+            pl.split_k = 1;
+        }
+        return pl;
+    }
+    // Pre-P6R choice (rollback / strict_rows_exact / BM16 off / int2): route()'s NAX-vs-GEMV decision, never split.
+    if (!opts_.nax) return {};
+    if (rows < kDqNaxMinRows) {
+        const bool bm16 = !opts_.strict_rows_exact && rows >= dq_nax_bm16_min_rows(bits, n) &&
+                          nax_tile(rows, bits) == NaxTile::Bm16;
+        if (!bm16) return {};
+    }
+    if (bits == 2 && (!opts_.i2_nax || !has_kernel(DqKernel::NaxI2))) return {};
+    return {DqBm16Kind::Bf16, 1u};
+}
+
+uint32_t DqKernels::bm16_min_rows(uint32_t bits, uint32_t n, uint32_t k) {
+    for (uint32_t r = 1; r <= kDqNaxBm16MaxRows; ++r) {
+        if (bm16_plan(bits, r, n, k).kind != DqBm16Kind::Gemv) return r;
+    }
+    return kDqNaxBm16MaxRows + 1;
+}
+
+bool DqKernels::nax_a8_bm16_beneficial(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) {
+    return bm16_plan(bits, rows, n, k).kind == DqBm16Kind::A8;
+}
+
+uint32_t DqKernels::nax_bm16_split(bool a8, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) {
+    const bool fmt_ok = bits == 8 || bits == 4 || (bits == 2 && a8 && opts_.p6r_i2_a8);
+    if (!p6r_bm16_active() || !fmt_ok || rows == 0 || rows > kDqNaxBm16MaxRows) return 1u;
+    const uint32_t sk = dq_p6r_bm16_split(a8, bits, rows, n, k);
+    if (sk <= 1) return 1u;
+    return has_kernel(a8 ? dq_nax_a8_bm16_sk_kernel(bits) : dq_nax_bm16_sk_kernel(bits)) ? sk : 1u;
+}
+
+Status DqKernels::resolve_split(bool a8, uint32_t req, bool bm16, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k,
+                                const BufferView& part, uint32_t* S) {
+    *S = 1;
+    if (req == 1) return Status::Ok();
+    if (req == 0) {  // auto: only with a large-enough scratch on the BM = 16 tile
+        if (!bm16 || !part.valid()) return Status::Ok();
+        const uint32_t s = nax_bm16_split(a8, bits, rows, n, k);
+        if (s > 1 && part.size >= uint64_t(s) * rows * n * 4) *S = s;
+        return Status::Ok();
+    }
+    if (req != 2 && req != 4) return bad("split_k must be 0 (auto) | 1 | 2 | 4");
+    if (!bm16) return bad("split_k > 1 needs the BM = 16 tile (rows <= 16, bits 8 | 4" + std::string(a8 ? " | 2)" : ")"));
+    if (k % 128 != 0 || (k / 128) % req != 0) return bad("split_k must divide the 128-column K blocks");
+    if (!part.valid() || part.size < uint64_t(req) * rows * n * 4) return bad("split_k > 1 needs part [split_k, rows, n] FP32");
+    const DqKernel kern = a8 ? dq_nax_a8_bm16_sk_kernel(bits) : dq_nax_bm16_sk_kernel(bits);
+    if (!has_kernel(kern)) return Status::Err(ErrorCode::Unsupported, std::string("dq: ") + dq_kernel_name(kern) + " unavailable");
+    *S = req;
+    return Status::Ok();
+}
+
+template <typename Args>
+Status DqKernels::reduce_split(MetalCommandStream& s, const Args& a, uint32_t S) {
+    DqGemvParams q;
+    q.N = a.w.n;
+    q.K = a.w.k;
+    q.G = a.w.group_size;
+    q.R = a.rows;
+    q.y_stride = a.y_stride ? a.y_stride : a.w.n;
+    q.split_k = S;
+    q.mode = out_mode(a.out_f32, a.residual, a.w.scale_bf16, a.hc_fuse);
+    const Status st = fill_hc(a, &q, "nax split-K reduce");
+    if (!st.ok()) return st;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    const BufferView c[4] = {a.part, a.y, a.hc_fuse ? a.hc_x : a.y, a.hc_fuse ? a.hc_inj : a.y};
+    return dispatch(s, DqKernel::GemvReduce, div_up(a.w.n, 256), a.rows, 256, c, 4, &q, sizeof q);
+}
+
+DqRoute DqKernels::route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n, uint32_t k) {
     if (!opts_.nax) return DqRoute::StrictGemv;
+    if (rows <= kDqNaxBm16MaxRows && (bits == 8 || bits == 4) && p6r_bm16_active() &&
+        nax_tile(rows, bits) == NaxTile::Bm16) {
+        // P6R plan (measured GEMV | BF16 BM16 | A8 BM16 per shape and R); strict_rows_exact never gets here. BF16 cells
+        // take the standalone BF16 rotation + device-direct BM16 tile: at M <= 16 the fused-WHT staging is the slower A
+        // path (bench_p6r #19104, i8 [2048 -> 2048] R = 4: Fused S1 50.9 / S2 30.1 us vs rotation 1.5 + Bf16-A S1 31.9 /
+        // S4 17.6 us).
+        const DqBm16Plan pl = bm16_plan(bits, rows, n, k);
+        if (pl.kind == DqBm16Kind::Gemv) return DqRoute::StrictGemv;
+        if (pl.kind == DqBm16Kind::A8 && rot == 128) return DqRoute::NaxA8;
+        return DqRoute::NaxPrerot;
+    }
     if (rows < kDqNaxMinRows) {
         // rows <= 8 stay on the rows-exact GEMV unless the caller waived G0 (!strict_rows_exact) and the BM=16 tile
         // is on / present for this width and past its measured crossover vs the GEMV.
@@ -814,11 +982,11 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
     const uint32_t M = a.rows, K = a.w.k, N = a.w.n;
     const uint32_t S = a.split_k == 0 ? dq_gemv_split_k(N, K, a.w.bits) : a.split_k;
     if (a.workspace.size < workspace_bytes(M, K, N, a.w.bits, S)) return bad("linear: workspace too small");
-    const LinearWs ws = carve_linear(a.workspace, M, K, N, S);
+    const LinearWs ws = carve_linear(a.workspace, M, K, N, linear_part_splits(S, a.w.bits, N, K));
     const uint32_t xs = a.x_stride ? a.x_stride : K;
     const uint32_t ys = a.y_stride ? a.y_stride : N;
     const uint64_t esz = a.out_f32 ? 4 : 2;
-    const DqRoute r = route(M, a.w.bits, a.rot, N);
+    const DqRoute r = route(M, a.w.bits, a.rot, N, K);
 
     DqWhtArgs wa;
     wa.x = a.x;
@@ -891,6 +1059,7 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
         g.hc_count = a.hc_count;
         g.hc_row_stride = a.hc_row_stride;
         g.inj_stride = a.inj_stride;
+        g.part = ws.part;  // P6R: auto split-K of the BM = 16 A8 tile (rows <= 16, p6r_bm16_active)
         return gemm_nax_a8(s, g);
     }
     DqGemmNaxArgs g;
@@ -906,6 +1075,7 @@ Status DqKernels::linear(MetalCommandStream& s, const DqLinearArgs& a) {
     g.hc_count = a.hc_count;
     g.hc_row_stride = a.hc_row_stride;
     g.inj_stride = a.inj_stride;
+    g.part = ws.part;  // P6R: auto split-K of the BM = 16 BF16 tile (rows <= 16, p6r_bm16_active; else never split)
     if (r == DqRoute::NaxFused) {
         g.x = a.x;
         g.signs = a.signs;

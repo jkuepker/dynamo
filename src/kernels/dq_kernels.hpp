@@ -44,6 +44,20 @@
 //                                   64 x 64 A8 tile (DQ_MODE_NO_P6Q_A8), no BM = 16 A8 tile. P6Q (default) = STRICT
 //                                   bit-exact dyn_dq_wht128_q8_rows + the TG-scale-table / hoisted-epilogue / swizzled
 //                                   dyn_dq_gemm_nax_a8_{i8,i4} (bitwise == legacy) + dyn_dq_gemm_nax_a8_bm16_{i8,i4}.
+//   DYNAMO_NO_P6R_BM16_OPT=1      : P6R small-M (rows <= 16, !strict_rows_exact) routing off: route() / linear() /
+//                                   bm16_plan() / bm16_min_rows() fall back to the pre-P6R choice (rows-exact GEMV below
+//                                   dq_nax_bm16_min_rows, else the BF16 BM16 tile, never split-K, never A8 below 64 rows)
+//                                   and gemm_nax() / gemm_nax_a8() never split K automatically (split_k == 0 => 1).
+//                                   strict_rows_exact == true is unaffected either way (0-bit identical routes / kernels).
+//                                   NOTE: with P6R on (default) and !strict_rows_exact, the measured plan routes rows
+//                                   4..16 to the lossy A8 BM16 tile where it wins (independent of DYNAMO_P6_A8_PREFILL).
+//                                   Callers must use the opts-aware members (bm16_plan / bm16_min_rows /
+//                                   nax_a8_bm16_beneficial / nax_bm16_split); the constexpr dq_p6r_* / dq_nax_a8_bm16_
+//                                   beneficial helpers are the raw measured table and ignore the rollback flag.
+//   DYNAMO_NO_P6R_I2_A8=1         : INT2 A8 (gemm_nax_a8 / DqAMode::Int8 with bits == 2) runs the legacy 64 x 64 A8 tile
+//                                   (DQ_MODE_NO_P6Q_A8 in dyn_dq_gemm_nax_a8_i2) instead of the P6Q-port 64 x 64 tile and
+//                                   the P6R 16 x 64 dyn_dq_gemm_nax_a8_bm16_i2 (rows <= 16). Also implied by
+//                                   DYNAMO_NO_P6Q_A8_NAX=1.
 
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
@@ -112,6 +126,11 @@ struct DqOpts {
     //   note   : the STRICT bit-exact q8 quantizer takes 1.13-1.17x the time of the legacy FAST i8s quantizer it replaces
     //            (#18949; kept for exactness: q / s_x == the CPU reference, 0 tie flips).
     bool     p6q_a8_nax = true;
+    // !DYNAMO_NO_P6R_BM16_OPT: P6R small-M plan (dq_p6r_bm16_plan: GEMV | BF16 BM16 | A8 BM16, +- split-K) for rows <= 16
+    // when !strict_rows_exact; gemm_nax / gemm_nax_a8 auto split-K (split_k == 0 with a `part` buffer).
+    bool     p6r_bm16_opt = true;
+    // !DYNAMO_NO_P6R_I2_A8: INT2 A8 on the P6Q-port 64 x 64 tile + the 16 x 64 A8 tile (else the legacy A8 tile).
+    bool     p6r_i2_a8 = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -125,6 +144,114 @@ inline constexpr uint32_t kDqNaxBm16MaxRows = 16;                 // BM=16 NAX t
 // conservative narrow-N value.
 constexpr uint32_t dq_nax_bm16_min_rows(uint32_t bits, uint32_t n) noexcept {
     return bits == 4 ? 6u : (n >= 4096 ? 6u : 14u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P6R small-M plan (rows <= 16; verify R = 4..16 / batched decode; !strict_rows_exact only — DqKernels::bm16_plan()
+// applies the opts / rollback DYNAMO_NO_P6R_BM16_OPT / kernel availability on top of this measured table).
+//   Gemv : rows-exact STRICT GEMV (DqKernels::gemv, P6O / P6P exact-R kernels)
+//   Bf16 : BF16-A BM = 16 NAX tile (dyn_dq_gemm_nax_bm16_*), split_k > 1 => dyn_dq_gemm_nax_bm16_sk_* + reduce
+//   A8   : q8 activations (dyn_dq_wht128_q8_rows) x the P6Q BM = 16 A8 tile (dyn_dq_gemm_nax_a8_bm16{,_sk}_*) (lossy)
+// split_k S in {1, 2, 4}: K-splits of the BM = 16 tile (grid N/64 x S) for narrow N, where N / 64 threadgroups
+// under-fill the 40-core M5 Max; FP32 partials [S, rows, N] + dyn_dq_gemv_reduce (ascending S).
+// ---------------------------------------------------------------------------------------------------------------------
+enum class DqBm16Kind : uint32_t { Gemv = 0, Bf16 = 1, A8 = 2 };
+struct DqBm16Plan {
+    DqBm16Kind kind = DqBm16Kind::Gemv;
+    uint32_t   split_k = 1;
+};
+inline constexpr uint32_t kDqNaxBm16MaxSplit = 4;  // largest split_k of the *_bm16_sk_* kernels / the plan tables
+// Table cells: kind | (split_k << 2).
+inline constexpr uint8_t kDqP6rG = 0u | (1u << 2);  // Gemv
+inline constexpr uint8_t kDqP6rB1 = 1u | (1u << 2), kDqP6rB2 = 1u | (2u << 2), kDqP6rB4 = 1u | (4u << 2);
+inline constexpr uint8_t kDqP6rA1 = 2u | (1u << 2), kDqP6rA2 = 2u | (2u << 2), kDqP6rA4 = 2u | (4u << 2);
+// Shape class of a Qwen4 dense [N, K] (K = 2048 except [2048, 4096]):
+//   0 N <= 2048, K <= 2048 | 1 N <= 2048, K > 2048 | 2 N <= 4096 | 3 N <= 6144 | 4 N <= 8192 | 5 N <= 65536 | 6 vocab
+constexpr uint32_t dq_p6r_shape_class(uint32_t n, uint32_t k) noexcept {
+    if (n <= 2048u) return k > 2048u ? 1u : 0u;
+    return n <= 4096u ? 2u : n <= 6144u ? 3u : n <= 8192u ? 4u : n <= 65536u ? 5u : 6u;
+}
+// Row class: the measured R in {4, 5, 6, 8, 12, 16}; rows in between take the next lower measured R.
+constexpr uint32_t dq_p6r_row_class(uint32_t rows) noexcept {
+    return rows <= 4u ? 0u : rows == 5u ? 1u : rows <= 7u ? 2u : rows <= 11u ? 3u : rows <= 15u ? 4u : 5u;
+}
+// Measured: M5 Max, `test_kernels_dq bench_p6r 7` (fleetq #19104), within-process paired ABBA x7 (cycle 0 dropped), COLD
+// weights (1 GiB ring), kernel-only per route (each route's pre-pass — FP32 rotation / BF16 rotation / q8 quantizer,
+// 1.5..3.5 us — is shared per activation group in the graph and is within 0.3 us across routes).
+// Rule (applied to #19104 and to the replicate run #19109; a cell whose decision differs between the two runs takes the
+// conservative choice — GEMV over NAX, non-lossy over A8, the smaller split), per (bits, shape, R) cell, on the medians:
+//   family split: S = 2 iff t(S1) / t(S2) >= 1.05, then S = 4 iff t(S) / t(S4) >= 1.03 (kDqP6rBf16Split / kDqP6rA8Split);
+//   non-lossy NL = BF16 BM16 (its split) iff t(GEMV) / t(BF16) >= 1.03, else GEMV;
+//   A8 BM16 (its split, lossy) iff t(NL) / t(A8) >= 1.03, else NL.
+// Highlights (us, cold): i8 [2048 -> 2048] R = 8: GEMV 18.7 | BF16 S1 32.6 S4 17.7 | A8 S1 26.2 S4 16.4 (1.14x GEMV);
+// R = 16: GEMV 29.9 | BF16 S1 31.0 | A8 S4 16.9 (1.76x GEMV, 1.83x BF16 S1). i4 [2048 -> 2048] R = 4: GEMV 15.5 | A8 S4 13.5.
+// GEMV keeps i8 R <= 5 everywhere (R <= 6 for N <= 6144): it is bandwidth-optimal there and exact. Run-disagreement
+// cells: i4 [2048 <- 4096] R4 (A8 1.071x / 1.020x => GEMV), i4 [12288] (A8 split 2 / 1 => 1; R4 then B1), i4 [8192] R5 / R16
+// splits, i8 [4096 <- 2048] R16 (BF16 S4 vs A8 S4 1.015x / 1.045x => B4), BF16 splits of i8 [12288].
+// [bits == 8 ? 0 : 1][shape class][row class].
+inline constexpr uint8_t kDqP6rPlan[2][7][6] = {
+    // R:   4        5        6        8        12       16
+    {{kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4},     // i8 [2048 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4},     // i8 [2048 <- 4096]
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rB4},     // i8 [4096 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4},     // i8 [6144 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},    // i8 [8192 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},    // i8 [12288 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1}},   // i8 [248320 <- 2048]
+    {{kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},  // i4 [2048 <- 2048]
+     {kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},   // i4 [2048 <- 4096]
+     {kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA2},  // i4 [4096 <- 2048]
+     {kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2},  // i4 [6144 <- 2048]
+     {kDqP6rA4, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA1},  // i4 [8192 <- 2048]
+     {kDqP6rB1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1},  // i4 [12288 <- 2048]
+     {kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1}}, // i4 [248320 <- 2048]
+};
+// Best split_k of each NAX family on its own (gemm_nax / gemm_nax_a8 auto split, same rule): [bits][shape][row class].
+inline constexpr uint8_t kDqP6rBf16Split[2][7][6] = {
+    {{4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {2, 2, 2, 2, 2, 2},
+     {2, 2, 2, 4, 2, 4}, {1, 1, 1, 1, 1, 1}},
+    {{4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {2, 2, 2, 2, 2, 2}, {1, 1, 1, 1, 2, 1},
+     {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}},
+};
+inline constexpr uint8_t kDqP6rA8Split[2][7][6] = {
+    {{4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4},
+     {4, 4, 4, 4, 4, 4}, {1, 1, 1, 1, 1, 1}},
+    {{4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 4}, {4, 4, 4, 4, 4, 2}, {2, 2, 2, 2, 2, 2}, {4, 2, 2, 2, 2, 1},
+     {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}},
+};
+// INT2 A8 BM16 (rows <= 16): split 2 for N <= 4096 (bench_p6r_i2, #19104: BM16-S2 0.59..0.79x the S1 time at N = 2048 /
+// 4096, 0.90..1.18x at N >= 6144).
+inline constexpr uint32_t kDqP6rI2SplitMaxN = 4096;
+// Splits must divide the 128-column blocks: (k / 128) % S == 0 (else 1).
+constexpr uint32_t dq_p6r_split_ok(uint32_t s, uint32_t k) noexcept {
+    return (s > 1u && k % 128u == 0u && (k / 128u) % s == 0u) ? s : 1u;
+}
+// The measured plan for bits 8 | 4, rows 1..16 (rows < 4 and other bits: Gemv; the caller applies the opts).
+constexpr DqBm16Plan dq_p6r_bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
+    if ((bits != 8u && bits != 4u) || rows < 4u || rows > kDqNaxBm16MaxRows) return {};
+    const uint8_t c = kDqP6rPlan[bits == 8u ? 0 : 1][dq_p6r_shape_class(n, k)][dq_p6r_row_class(rows)];
+    return {static_cast<DqBm16Kind>(c & 3u), dq_p6r_split_ok(c >> 2, k)};
+}
+constexpr uint32_t dq_p6r_bm16_split(bool a8, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
+    if (rows == 0u || rows > kDqNaxBm16MaxRows) return 1u;
+    if (bits == 2u) return a8 && n <= kDqP6rI2SplitMaxN ? dq_p6r_split_ok(2u, k) : 1u;
+    if (bits != 8u && bits != 4u) return 1u;
+    const uint32_t b = bits == 8u ? 0u : 1u, sc = dq_p6r_shape_class(n, k), rc = dq_p6r_row_class(rows);
+    return dq_p6r_split_ok(a8 ? kDqP6rA8Split[b][sc][rc] : kDqP6rBf16Split[b][sc][rc], k);
+}
+// Largest split_k any rows <= 16 may use on [n, k] (sizes the `part` scratch of DqKernels::linear()).
+constexpr uint32_t dq_p6r_max_split(uint32_t bits, uint32_t n, uint32_t k) noexcept {
+    uint32_t s = 1u;
+    for (uint32_t r = 1u; r <= kDqNaxBm16MaxRows; ++r) {
+        const uint32_t a = dq_p6r_bm16_split(true, bits, r, n, k), b = dq_p6r_bm16_split(false, bits, r, n, k);
+        s = a > s ? a : s;
+        s = b > s ? b : s;
+    }
+    return s;
+}
+// The A8 BM = 16 tile is the measured winner for (bits, rows, n, k) (opts not applied; see DqKernels::bm16_plan()).
+constexpr bool dq_nax_a8_bm16_beneficial(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
+    return dq_p6r_bm16_plan(bits, rows, n, k).kind == DqBm16Kind::A8;
 }
 inline constexpr uint32_t kDqA8MinRows  = 64;                     // spec §1.6 rule 2
 inline constexpr uint32_t kDqA8Block    = 128;                    // activation-scale block b_x (DynamoQ)
@@ -166,6 +293,9 @@ enum class DqKernel : uint32_t {
     GemvXrnu2R2I8,                             //                 ... 2x-chunk unroll, i8 NR = 2
     NaxA8Bm16I8, NaxA8Bm16I4,               // dyn_dq_gemm_nax_a8.metal: P6Q BM=16 x BN=64 A8 tile (FAST)
     Wht128Q8Rows,                           // dyn_dq_rot.metal: P6Q STRICT WHT-128 -> int8 q + FP32 s_x
+    NaxBm16SkI8, NaxBm16SkI4,               // dyn_dq_gemm_nax.metal: P6R split-K BM=16 BF16-A tile (FAST)
+    NaxA8Bm16SkI8, NaxA8Bm16SkI4,           // dyn_dq_gemm_nax_a8.metal: P6R split-K BM=16 A8 tile (FAST)
+    NaxA8Bm16I2, NaxA8Bm16SkI2,             // dyn_dq_gemm_nax_i2.metal: P6R BM=16 A8 int2 tile (+ split-K) (metal4.1)
     Count
 };
 inline constexpr size_t kDqKernelCount = static_cast<size_t>(DqKernel::Count);
@@ -175,7 +305,9 @@ DqKernel    dq_gemv_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2 (R <= 8)
 DqKernel    dq_gemv_mono_kernel(uint32_t bits, uint32_t rmax) noexcept;  // monomorphic RMAX 6 | 8 | 10 | 12 | 16
 DqKernel    dq_nax_kernel(uint32_t bits) noexcept;
 DqKernel    dq_nax_a8_kernel(uint32_t bits) noexcept;
-DqKernel    dq_nax_a8_bm16_kernel(uint32_t bits) noexcept;  // 8 | 4 (no 2-bit variant => NaxA8I2)
+DqKernel    dq_nax_a8_bm16_kernel(uint32_t bits) noexcept;     // 8 | 4 | 2 (P6R: NaxA8Bm16I2)
+DqKernel    dq_nax_a8_bm16_sk_kernel(uint32_t bits) noexcept;  // 8 | 4 | 2 (P6R split-K)
+DqKernel    dq_nax_bm16_sk_kernel(uint32_t bits) noexcept;     // 8 | 4 (P6R split-K; no 2-bit variant => NaxI2)
 DqKernel    dq_nax_bm16_kernel(uint32_t bits) noexcept;   // 8 | 4 (no 2-bit variant => NaxI2)
 DqKernel    dq_nax_bm128_kernel(uint32_t bits) noexcept;  // 8 | 4 (no 2-bit variant => NaxI2)
 // P6O exact-R kernels (bits 8 | 4, rows 3..8); variant kDqGemvP6oTgx | kDqGemvP6oXr | kDqGemvP6oXrn.
@@ -198,6 +330,7 @@ struct DqGemvParams {  // DqGemvParams (spec §3.4 + P6E hc_fuse)
 
 struct DqNaxParams {  // DqNaxParams
     uint32_t M = 0, N = 0, K = 0, G = 0, x_stride = 0, y_stride = 0, mode = 0, amode = 0;
+    // pad0: P6R split-K count S of the *_bm16_sk_* kernels (0 | 1 = one split; ignored by every other kernel).
     uint32_t sign_mode = 0, seed_lo = 0, seed_hi = 0, pad0 = 0;
     uint32_t hc_count = 0, hc_row_stride = 0, inj_stride = 0, pad1 = 0;
 };
@@ -491,6 +624,10 @@ struct DqGemmNaxArgs {
     DqAMode    amode = DqAMode::Fused;
     bool       out_f32 = false, residual = false, hc_fuse = false;
     uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
+    // P6R split-K of the BM = 16 tile (rows <= 16, bits 8 | 4): part = FP32 [split_k, rows, n] scratch. split_k:
+    // 0 = auto (DqKernels::nax_bm16_split when `part` is valid and large enough, else 1) | 1 = off | 2 | 4 = forced.
+    BufferView part;
+    uint32_t   split_k = 0;
 };
 
 // Fused BM=16 INT8 LM-head argmax (P6J): out_id[r] / out_val[r] = lowest-id argmax_n of y[r, n] = Σ_g s[n,g] · Σ_k rA(x~[r,k]) · q[n,k]
@@ -528,6 +665,8 @@ struct DqGemmNaxA8Args {
     uint32_t   rows = 0, y_stride = 0;
     bool       out_f32 = false, residual = false, hc_fuse = false;
     uint32_t   hc_count = 0, hc_row_stride = 0, inj_stride = 0;
+    BufferView part;         // P6R split-K scratch FP32 [split_k, rows, n] (as DqGemmNaxArgs::part)
+    uint32_t   split_k = 0;  // 0 auto | 1 off | 2 | 4 forced (BM = 16 tile only)
 };
 
 // y[rows, n] = W'' · H_rot(σ ⊙ x) for BF16 x — the routed entry point (see DqKernels::route()).
@@ -617,17 +756,38 @@ public:
     // A8 activation quantizer: P6Q STRICT dyn_dq_wht128_q8_rows (bit-exact vs CPU) when p6q_a8_nax and present, else the
     // legacy FAST dyn_dq_wht128_i8s_prefill (same buffers / outputs up to RNE tie flips).
     Status wht_i8s_prefill(MetalCommandStream& s, const DqI8sArgs& a);
-    // A8 GEMM: tile = nax_a8_tile(rows, bits); 64 x 64 runs the P6Q tile, or the legacy tile when !p6q_a8_nax.
+    // A8 GEMM: tile = nax_a8_tile(rows, bits); 64 x 64 runs the P6Q tile, or the legacy tile when !p6q_a8_nax (INT2:
+    // also when !p6r_i2_a8). BM = 16 + split_k > 1 (a.part) => dyn_dq_gemm_nax_a8_bm16_sk_* + dyn_dq_gemv_reduce.
     Status gemm_nax_a8(MetalCommandStream& s, const DqGemmNaxA8Args& a);
-    // Bm16 (p6q_a8_nax && bits 8 | 4 && rows <= 16 && dyn_dq_gemm_nax_a8_bm16_* present) | T64x64.
+    // Bm16 (p6q_a8_nax && rows <= 16 && (bits 8 | 4 || (bits 2 && p6r_i2_a8)) && dyn_dq_gemm_nax_a8_bm16_* present) | T64x64.
     NaxTile nax_a8_tile(uint32_t rows, uint32_t bits);
 
+    // ---------------- P6R small-M plan (rows <= 16) ----------------
+    // true <=> the P6R plan applies: p6r_bm16_opt && !strict_rows_exact && nax && p6f_dq_nax_bm16.
+    bool p6r_bm16_active() const noexcept;
+    // GEMV | BF16 BM16 | A8 BM16 (+ split_k) for `rows` rows of [n, k] at `bits` (k == 0 => 2048). Active: the measured
+    // dq_p6r_bm16_plan degraded by availability (A8 needs p6q_a8_nax + q8 quantizer + A8 BM16 kernel, else BF16 at its own
+    // best split; a split needs the *_sk_* kernel, else 1). Inactive (rollback / strict / no BM16): the pre-P6R choice —
+    // rows <= 8: Bf16 iff !strict_rows_exact && rows >= dq_nax_bm16_min_rows(bits, n) && BM16 tile present, else Gemv;
+    // rows 9..16: Bf16 (split 1) when nax, else Gemv. bits 2: the pre-P6R choice.
+    DqBm16Plan bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k = 0);
+    // First rows (1..16) at which bm16_plan() leaves the GEMV; 17 if never (opts-aware twin of dq_nax_bm16_min_rows).
+    uint32_t bm16_min_rows(uint32_t bits, uint32_t n, uint32_t k = 0);
+    // bm16_plan(bits, rows, n, k).kind == A8.
+    bool nax_a8_bm16_beneficial(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k = 0);
+    // Auto split_k of gemm_nax (a8 = false, BF16 A) / gemm_nax_a8 (a8 = true) on the BM = 16 tile: the family's measured
+    // best split when p6r_bm16_active() and its split kernel is present, else 1.
+    uint32_t nax_bm16_split(bool a8, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k);
+
     // ---------------- Routed composite (honors DqOpts) ----------------
-    // `n` (output width) refines the !strict_rows_exact BM=16 crossover (dq_nax_bm16_min_rows); 0 = unknown.
-    DqRoute route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n = 0);
+    // `n` (output width) refines the !strict_rows_exact BM=16 crossover (dq_nax_bm16_min_rows); 0 = unknown. `k` (input
+    // width, 0 = unknown => 2048) selects the P6R plan cell for rows <= 16 (bm16_plan: Gemv => StrictGemv, A8 => NaxA8 with
+    // rot 128, Bf16 => NaxPrerot: BF16 rotation + device-direct BM16, faster than the fused-WHT staging at M <= 16).
+    DqRoute route(uint32_t rows, uint32_t bits, uint32_t rot, uint32_t n = 0, uint32_t k = 0);
     Status  linear(MetalCommandStream& s, const DqLinearArgs& a);
 
-    // Scratch for linear(): x~ FP32 + x~ BF16 + split-K partials + A8 q / s_x (each 256-B aligned).
+    // Scratch for linear(): x~ FP32 + x~ BF16 + split-K partials + A8 q / s_x (each 256-B aligned). The partials hold
+    // max(GEMV split_k, dq_p6r_max_split(bits, n, k)) x min(rows, 16) x n FP32.
     static uint64_t workspace_bytes(uint32_t rows, uint32_t k, uint32_t n, uint32_t bits,
                                     uint32_t split_k = 0) noexcept;
 
@@ -635,6 +795,12 @@ private:
     Status dispatch(MetalCommandStream& s, DqKernel k, uint32_t gx, uint32_t gy, uint32_t threads,
                     const BufferView* bufs, uint32_t nbufs, const void* params, uint32_t param_bytes,
                     uint32_t tg_mem = 0);
+    // split_k request (0 auto | 1 | 2 | 4) -> the S the BM = 16 dispatch uses (validates part / k / tile / kernel).
+    Status resolve_split(bool a8, uint32_t req, bool bm16, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k,
+                         const BufferView& part, uint32_t* S);
+    // dyn_dq_gemv_reduce over FP32 part [S, rows, n] -> y with the caller's epilogue (BF16 | FP32 | residual | hc_fuse).
+    template <typename Args>
+    Status reduce_split(MetalCommandStream& s, const Args& a, uint32_t S);
 
     MetalDevice*                              dev_ = nullptr;
     DqOpts                                    opts_{};

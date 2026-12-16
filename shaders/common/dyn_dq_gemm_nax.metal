@@ -56,6 +56,25 @@ DQ_NAX_BF_KERNEL(i4, int4b_format)
 DQ_NAX_BM16_KERNEL(i8, int8_t)
 DQ_NAX_BM16_KERNEL(i4, int4b_format)
 
+// P6R split-K BM = 16 tile (verify / batched decode M <= 16 on narrow N: N = 2048 => 32 x 1 tiles under-fill the 40-core
+// M5 Max). Same buffers / A modes as dyn_dq_gemm_nax_bm16_*, but DqNaxParams::pad0 = S K-splits (grid.y = ceil(M/16) * S),
+// each writing its FP32 partial tile to y + ks * M * y_stride (host: y = part [S, M, N], y_stride = N, DQ_MODE_OUT_F32);
+// dyn_dq_gemv_reduce sums the S partials in ascending order and applies the epilogue. (K / 128) % S == 0.
+#define DQ_NAX_BM16_SK_KERNEL(SUF, TB)                                                                              \
+    kernel void dyn_dq_gemm_nax_bm16_sk_##SUF(                                                                      \
+        device const uchar* w [[buffer(0)]], device const ushort* s [[buffer(1)]],                                  \
+        device const void* x [[buffer(2)]], device const uint* sign_bits [[buffer(3)]],                             \
+        device void* y [[buffer(4)]], device ushort* hc_x [[buffer(5)]], device const ushort* hc_inj [[buffer(6)]], \
+        constant DqNaxParams& p [[buffer(7)]], threadgroup bfloat* stage [[threadgroup(0)]],                        \
+        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                      \
+        uint lane [[thread_index_in_simdgroup]]) {                                                                  \
+        dq_nax_gemm_bf_dispatch<TB, 16u, false, true>(w, s, x, sign_bits, y, hc_x, hc_inj, p, tg, sg, lane, stage, \
+                                                      nullptr, nullptr);                                            \
+    }
+
+DQ_NAX_BM16_SK_KERNEL(i8, int8_t)
+DQ_NAX_BM16_SK_KERNEL(i4, int4b_format)
+
 // P6P BM = 128 x BN = 64 tile, 8 simdgroups (256 threads), DQ_A_BF16 only (DYNAMO_NO_P6P_DQ_NAX_BM128=1 rolls back to
 // the 64 x 64 tile). Same buffers / epilogues as dyn_dq_gemm_nax_{i8,i4}; p.amode is ignored (always device-direct
 // BF16 x~). Grid (ceil(N/64), ceil(M/128)) x 256 threads; threadgroup(0) >= KG * 128 B (16-bit scale table, KG <= 32).
