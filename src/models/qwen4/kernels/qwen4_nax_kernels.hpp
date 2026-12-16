@@ -72,6 +72,10 @@ enum class NaxKernel : uint32_t {
     HcUpMix16x64WhtA8,
     HcUpMix64x64TapWhtA8,
     HcUpMix16x64TapWhtA8,
+    HcUpMix16x64Sp2,      // P6Q p6q_hc_opt: small-pass up-mix, SP = 2 streams per stage (0-bit == HcUpMix16x64*)
+    HcUpMix16x64Sp2Tap,
+    HcUpMix16x64Sp2Wht,
+    HcUpMix16x64Sp2TapWht,
     Count
 };
 
@@ -120,6 +124,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_hc_up_mix_nax_16x64_wht128_a8",
     "qw4_hc_up_mix_nax_64x64_tap_wht128_a8",
     "qw4_hc_up_mix_nax_16x64_tap_wht128_a8",
+    "qw4_hc_up_mix_nax_16x64_sp2",
+    "qw4_hc_up_mix_nax_16x64_sp2_tap",
+    "qw4_hc_up_mix_nax_16x64_sp2_wht128",
+    "qw4_hc_up_mix_nax_16x64_sp2_tap_wht128",
 };
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
@@ -141,6 +149,7 @@ struct Qwen4NaxOpts {
     bool     p6p_gdn_prefill    = true;  // !DYNAMO_NO_P6P_GDN_PREFILL: P6P GDN scan_p6p (gdn_chunk) + Stage-2 caller gate for gdn_prefill_conv_norm()
     bool     p6q_hc_a8          = true;  // !DYNAMO_NO_P6Q_HC_A8: hc_read_nax() a8 epilogue in the up-mix (off: + wht_i8s)
     bool     p6q_a8_nax         = true;  // !DYNAMO_NO_P6Q_A8_NAX: match DqKernels::wht_i8s_prefill IEEE-strict Wht128Q8Rows
+    bool     p6q_hc_opt         = true;  // !DYNAMO_NO_P6Q_HC_OPT: hc_read_nax <= 16-row passes use the SP = 2 up-mix (0-bit)
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -215,6 +224,11 @@ inline constexpr uint32_t kHcNaxInjRows = 8; // == kQw4HcInjRT (qw4_hc_inj_act_n
 // (2 producer + 4 consumer simdgroups).
 inline constexpr uint32_t kHcNaxUpBm64 = 32, kHcNaxUpThreads64 = 256;
 inline constexpr uint32_t kHcNaxUpBm16 = 16, kHcNaxUpThreads16 = 192;
+// P6Q p6q_hc_opt (!DYNAMO_NO_P6Q_HC_OPT) small-pass up-mix: SP = 2 streams per stage => 4 producer + 4 consumer
+// simdgroups, routed for passes of <= kHcNaxSp2MaxRows rows (0-bit == the SP = 1 16-row up-mix; cold-weight ABBA of
+// hc_read_nax 1.10..1.24x at M = 1..16; M = 64 measured only 1.02..1.03x, so 17..64-row passes keep SP = 1).
+inline constexpr uint32_t kHcNaxUpThreads16Sp2 = 256;
+inline constexpr uint32_t kHcNaxSp2MaxRows = 16;
 // Passes of <= kHcNaxSmallRows rows use the 16-row up-mix and the 1-row inj variant regardless of the pinned tile
 // (up-mix / inj bits are tile-independent: same NAX accumulation, same GEMV chain), only the down follows the tile.
 inline constexpr uint32_t kHcNaxSmallRows = 64;

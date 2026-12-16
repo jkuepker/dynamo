@@ -562,6 +562,21 @@ template [[host_name("qw4_hc_up_mix_nax_64x64_wht128")]] kernel void qw4_hc_up_m
 template [[host_name("qw4_hc_up_mix_nax_16x64_wht128")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16, false, true>(QW4_HC_UP_MIX_NAX_SIG);
 template [[host_name("qw4_hc_up_mix_nax_64x64_tap_wht128")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP64, true, true>(QW4_HC_UP_MIX_NAX_SIG);
 template [[host_name("qw4_hc_up_mix_nax_16x64_tap_wht128")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16, true, true>(QW4_HC_UP_MIX_NAX_SIG);
+// P6Q (p6q_hc_opt, DYNAMO_NO_P6Q_HC_OPT=1 reverts): <= 16-row passes run the up-mix with SP = 2 streams per stage —
+// 2 x (16 x 128 / 2 SG) producer ops in flight (4 producer + 4 consumer simdgroups, 256 threads, 2 x 8 KiB stages).
+// The <= 16-row grid is only D / 128 = 16 threadgroups, so the per-stream W_up stream (64 KiB / threadgroup) was a
+// 4-deep serial latency chain; SP = 2 halves it. Same u bits (K accumulation tile-independent), same consumer order
+// (ascending s from 0.0f) => 0-bit. hc_read_nax(T16x64) cold-weight paired ABBA vs SP = 1 (plain | tap | tap+wht128):
+// M = 1 1.23 / 1.22 / 1.20x, 4 1.24 / 1.21 / 1.22x, 8 1.21 / 1.21 / 1.19x, 16 1.14 / 1.10 / 1.10x (every min > 1.08);
+// M = 64 only 1.02..1.03x (not routed). Reverted losers: SP = 4 (16 x 128 / 2 SG; 16 x 64 / 1 SG; 16 x 32 / 1 SG):
+// 1.09..1.31x at M <= 8 but 0.92..0.98x at M = 16 and 0.94..0.96x at M = 64; prefill (T64x64, plain) 32-row SP = 2:
+// 0.85 / 0.90 / 0.90x and 16-row SP = 2: 0.90 / 0.88 / 0.84x at M = 256 / 1024 / 2048.
+#define QW4_HC_UP16S2 16, 2, 16, 128, 2
+template [[host_name("qw4_hc_up_mix_nax_16x64_sp2")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16S2, false, false>(QW4_HC_UP_MIX_NAX_SIG);
+template [[host_name("qw4_hc_up_mix_nax_16x64_sp2_tap")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16S2, true, false>(QW4_HC_UP_MIX_NAX_SIG);
+template [[host_name("qw4_hc_up_mix_nax_16x64_sp2_wht128")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16S2, false, true>(QW4_HC_UP_MIX_NAX_SIG);
+template [[host_name("qw4_hc_up_mix_nax_16x64_sp2_tap_wht128")]] kernel void qw4_hc_up_mix_nax<QW4_HC_UP16S2, true, true>(QW4_HC_UP_MIX_NAX_SIG);
+#undef QW4_HC_UP16S2
 #undef QW4_HC_UP16
 #undef QW4_HC_UP64
 #undef QW4_HC_UP_MIX_NAX_SIG

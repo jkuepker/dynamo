@@ -5475,7 +5475,7 @@ void test_p6o_hc_profile() {
     const P6oHcW w = p6o_make_weights();
     std::printf("  %6s | %8s %8s %8s %8s %8s %8s %8s | %8s %8s %8s %8s %8s %8s\n", "M", "B norm", "B down", "B inj",
                 "B act", "B up", "B mix", "B mixW", "A down", "A dnSK16", "A inj", "A dn+inj", "A up", "A upW");
-    for (uint32_t M : {16u, 64u, 1024u, 2048u}) {
+    for (uint32_t M : {4u, 8u, 16u, 64u, 1024u, 2048u}) {
         const NaxDenseTile tile = M <= 16 ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
         const bool t16 = tile == NaxDenseTile::T16x64;
         const uint32_t bm = t16 ? 16u : 64u, tm = (M + bm - 1) / bm;
@@ -6116,6 +6116,158 @@ void test_p6p_gdn() {
 }
 
 // =========================================================================================================
+// P6Q HcRead crossover (test `p6q_hc_xover`, on demand): hc_read_nax(T16x64, split-K ws) {plain, wht128, a8} vs the
+// rows-exact decode Qwen4Kernels::hc_read (p6o exact-R kernels for R <= 8; R > 8 = 2 x bf16_gemv + hc_up_mix) at
+// D = 2048, hc = 4, rank = 256, has_inj. COLD weights: kP6qXoverSets distinct copies (8.3 MB each) rotated one per call,
+// kP6qXoverSets calls (barrier-separated) per timed command buffer, cycle 0 dropped, ratio = B / A (> 1 => NAX faster).
+// Also: p6q_hc_opt (DYNAMO_NO_P6Q_HC_OPT, SP = 2 up-mix for <= 16-row passes) on vs off — 0-bit (plain / tap /
+// tap + wht128, incl. guard rows) and cold-weight ABBA at M = 1 / 4 / 8 / 16 (+ M = 64: not routed, must be equal).
+// NOTE: T16x64 rows are NOT bit-identical to the rows-exact p6o decode (NAX accumulation order, split-K down), so a
+// lower DYNAMO_P6O_HC_BATCH_MIN only applies where strict rows-exact verify is not required.
+// =========================================================================================================
+constexpr uint32_t kP6qXoverSets = 32;
+
+const char* p6q_kind_name(int kind) { return kind == 0 ? "plain" : (kind == 1 ? "tap" : "tap+wht128"); }
+
+P6oHcCase p6q_opt_case(uint32_t M, int kind) {
+    const NaxDenseTile tile = M <= 16u ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64;
+    return P6oHcCase{M, true, kind >= 1 ? 2048u + 64u : 0u, kind == 2, 1u, true, tile};
+}
+
+// p6q_hc_opt on vs off: every output of hc_read_nax (x_in, a, inj, tap, xt incl. guard rows) bitwise equal.
+void p6q_opt_check(const P6oHcW& w, const Buf& x, uint32_t M, int kind) {
+    OptsGuard og;
+    const P6oHcCase c = p6q_opt_case(M, kind);
+    P6oHcOut oon = p6o_alloc_out(w, M, c.tap_stride), oof = p6o_alloc_out(w, M, c.tap_stride);
+    Qwen4NaxOpts on = og.saved, off = og.saved;
+    on.p6q_hc_opt = true;
+    off.p6q_hc_opt = false;
+    N().set_opts(off);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return N().hc_read_nax(s, K(), p6o_args(w, x, oof, c)); }));
+    N().set_opts(on);
+    REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return N().hc_read_nax(s, K(), p6o_args(w, x, oon, c)); }));
+    const size_t gr = M + kP6oGuardRows;
+    const bool same = same_bytes(oon.x_in.as<uint16_t>(), oof.x_in.as<uint16_t>(), gr * w.D * 2u) &&
+                      same_bytes(oon.a.as<uint16_t>(), oof.a.as<uint16_t>(), gr * w.RANK * 2u) &&
+                      same_bytes(oon.inj.as<uint16_t>(), oof.inj.as<uint16_t>(), gr * w.HC * 2u) &&
+                      same_bytes(oon.tap.as<uint16_t>(), oof.tap.as<uint16_t>(), size_t(oon.tap.bytes())) &&
+                      same_bytes(oon.xt.as<uint16_t>(), oof.xt.as<uint16_t>(), size_t(oon.xt.bytes()));
+    report(same, "p6q_hc_opt M=%u %s %s: x_in / a / inj / tap / xt (incl. guard rows) 0-bit on == off", M,
+           p6o_tile_name(c.tile), p6q_kind_name(kind));
+}
+
+// G0 (`p6q_hc_opt`): env parse + 0-bit on == off at M = 1 / 3 / 8 / 16 (SP = 2 routed) and 17 / 64 (not routed).
+void test_p6q_hc_opt() {
+    std::printf("\n== P6Q: p6q_hc_opt (SP = 2 small-pass up-mix in hc_read_nax): env, 0-bit on == off ==\n");
+    const bool env_off = env_set("DYNAMO_NO_P6Q_HC_OPT");
+    report(N().opts().p6q_hc_opt == !env_off, "Qwen4NaxKernels::init parsed DYNAMO_NO_P6Q_HC_OPT (%s -> p6q_hc_opt=%d)",
+           env_off ? "set" : "unset", int(N().opts().p6q_hc_opt));
+    const P6oHcW w = p6o_make_weights();
+    for (const uint32_t M : {1u, 3u, 8u, 16u, 17u, 64u}) {
+        Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+        for (const int kind : {0, 1, 2}) p6q_opt_check(w, x, M, kind);
+    }
+}
+
+void test_p6q_hc_xover() {
+    std::printf("\n== P6Q: HcRead decode / verify crossover, hc_read_nax(T16x64) vs Qwen4Kernels::hc_read (p6o R <= 8), "
+                "cold weights (%u copies) ==\n", kP6qXoverSets);
+    OptsGuard og;
+    const P6oHcW w = p6o_make_weights();
+    struct Set {
+        Buf w_norm, w_down, w_up, w_inj;
+    };
+    auto clone = [](const Buf& b) {
+        Buf c = make_buf(b.bytes());
+        std::memcpy(c.mb.host_ptr, b.mb.host_ptr, size_t(b.bytes()));
+        return c;
+    };
+    std::vector<Set> sets(kP6qXoverSets);
+    for (Set& s : sets) {
+        s.w_norm = clone(w.w_norm);
+        s.w_down = clone(w.w_down);
+        s.w_up = clone(w.w_up);
+        s.w_inj = clone(w.w_inj);
+    }
+    const Qwen4NaxOpts base = N().opts();
+    const uint32_t D = w.D, nb = D / 128u;
+    std::printf("  %4s %-12s %10s | %10s %8s %17s | %10s %8s %17s | %10s %8s %17s\n", "M", "B route", "B us", "A plain",
+                "B/A", "[min, max]", "A wht128", "B/A", "[min, max]", "A a8", "B/A", "[min, max]");
+    for (const uint32_t M : {1u, 2u, 4u, 6u, 8u, 9u, 10u, 11u, 12u, 16u}) {
+        Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+        P6oHcOut o = p6o_alloc_out(w, M, 0u);
+        Buf q = make_buf(size_t(M + kP6oGuardRows) * D), sx = make_buf(size_t(M + kP6oGuardRows) * nb * 4u);
+        uint32_t ib = 0, ia = 0;
+        auto enc_b = [&](MetalCommandStream& s) {
+            const Set& ws = sets[ib++ % kP6qXoverSets];
+            HcReadArgs a{};
+            a.x = x.view(); a.w_norm = ws.w_norm.view(); a.w_down = ws.w_down.view(); a.w_up = ws.w_up.view();
+            a.w_inj = ws.w_inj.view(); a.normed = o.normed.view(); a.d = o.d.view(); a.a = o.a.view(); a.u = o.u.view();
+            a.inj_raw = o.inj_raw.view(); a.x_in = o.x_in.view(); a.inj = o.inj.view();
+            a.rows = M; a.d_model = D; a.hc_count = w.HC; a.rank = w.RANK; a.has_inj = true;
+            return K().hc_read(s, a);
+        };
+        auto enc_a = [&](MetalCommandStream& s, int kind) {
+            const Set& ws = sets[ia++ % kP6qXoverSets];
+            const P6oHcCase c{M, true, 0u, kind == 1, 2u, true, NaxDenseTile::T16x64};
+            NaxHcReadArgs a = p6o_args(w, x, o, c);
+            a.w_norm = ws.w_norm.view(); a.w_down = ws.w_down.view(); a.w_up = ws.w_up.view(); a.w_inj = ws.w_inj.view();
+            if (kind == 2) {
+                a.a8 = true; a.q = q.view(); a.s_x = sx.view(); a.sign_mode = 2u; a.seed = kP6oSeed;
+            }
+            return N().hc_read_nax(s, K(), a);
+        };
+        AbbaResult r[4];
+        for (int kind = 0; kind < 4; ++kind) {
+            Qwen4NaxOpts ok = base;
+            ok.p6q_hc_opt = kind != 3; // kind 3: plain with the P6Q small-pass up-mix rolled back (pre-P6Q baseline)
+            r[kind] = abba(
+                [&](MetalCommandStream& s) {
+                    N().set_opts(ok);
+                    return enc_a(s, kind == 3 ? 0 : kind);
+                },
+                enc_b, 8, kP6qXoverSets);
+        }
+        N().set_opts(base);
+        std::printf("  %4u %-12s %10.2f | %10.2f %7.3fx [%6.3f, %6.3f] | %10.2f %7.3fx [%6.3f, %6.3f] | %10.2f %7.3fx "
+                    "[%6.3f, %6.3f] | opt-off plain %8.2f %7.3fx [%6.3f, %6.3f]%s\n", M,
+                    M <= 8u ? "p6o exact-R" : "gemv+up_mix", r[0].b_us, r[0].a_us, r[0].speedup, r[0].r_min, r[0].r_max,
+                    r[1].a_us, r[1].speedup, r[1].r_min, r[1].r_max, r[2].a_us, r[2].speedup, r[2].r_min, r[2].r_max,
+                    r[3].a_us, r[3].speedup, r[3].r_min, r[3].r_max, r[0].r_min > 1.0 ? "  <- T16x64 plain CLEAN WIN" : "");
+        report(std::isfinite(r[0].a_us) && std::isfinite(r[0].b_us), "p6q hc xover M=%u ran", M);
+    }
+
+    // p6q_hc_opt (SP = 2 small-pass up-mix) on vs off: 0-bit and cold-weight ABBA of the full hc_read_nax.
+    std::printf("\n  -- p6q_hc_opt (SP = 2 small-pass up-mix) on vs off, hc_read_nax, cold weights; ratio = off / on --\n");
+    for (const uint32_t M : {1u, 4u, 8u, 16u, 64u}) {
+        Buf x = make_buf_from(rand_bf16(size_t(M + kP6oGuardRows) * w.W, -2.0f, 2.0f));
+        for (const int kind : {0, 1, 2}) { // plain | tap | tap + wht128
+            p6q_opt_check(w, x, M, kind);
+            const P6oHcCase c = p6q_opt_case(M, kind);
+            P6oHcOut oon = p6o_alloc_out(w, M, c.tap_stride);
+            Qwen4NaxOpts on = base, off = base;
+            on.p6q_hc_opt = true;
+            off.p6q_hc_opt = false;
+            uint32_t ia = 0, ib = 0;
+            auto enc = [&](MetalCommandStream& s, bool opt, uint32_t& ctr) {
+                const Set& ws = sets[ctr++ % kP6qXoverSets];
+                N().set_opts(opt ? on : off);
+                NaxHcReadArgs a = p6o_args(w, x, oon, c);
+                a.w_norm = ws.w_norm.view(); a.w_down = ws.w_down.view(); a.w_up = ws.w_up.view();
+                a.w_inj = ws.w_inj.view();
+                return N().hc_read_nax(s, K(), a);
+            };
+            const AbbaResult r = abba([&](MetalCommandStream& s) { return enc(s, true, ia); },
+                                      [&](MetalCommandStream& s) { return enc(s, false, ib); }, 8, kP6qXoverSets);
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "hc_read_nax %s M=%u %s", p6o_tile_name(c.tile), M, p6q_kind_name(kind));
+            print_abba(nm, "p6q_on", "p6q_off", r);
+        }
+    }
+    N().set_opts(base);
+}
+
+// =========================================================================================================
 // P6Q (tests `p6q_hc` (G0) and `p6q_bench` (on demand, paired ABBA)):
 //   * A8 epilogue hc_read_nax(a8) (qw4_hc_up_mix_nax_*_wht128_a8) vs hc_read_nax | DqKernels::wht_i8s_prefill(x_in):
 //     s_x / x_in / tap 0-bit, q 0-bit up to +-1 flips at rounding ties (both quantizers are -ffast-math TUs with the
@@ -6438,6 +6590,8 @@ int main(int argc, char** argv) {
             {"p6p_gdn", test_p6p_gdn, false},
             {"p6q_hc", test_p6q_hc, false},
             {"p6q_bench", test_p6q_bench, true},
+            {"p6q_hc_opt", test_p6q_hc_opt, false},
+            {"p6q_hc_xover", test_p6q_hc_xover, true},
         };
         int ran = 0;
         for (const T& t : tests) {
