@@ -2132,6 +2132,7 @@ int run_gen_dump(dynamo::Engine& engine, const BenchCli& cli) {
     dynamo::SamplingParams sp;
     sp.temperature = cli.temperature;
     sp.seed = cli.seed;
+    sp.has_seed = true;
     sp.max_tokens = cli.gen_tokens;
     sp.min_tokens = cli.gen_tokens;
     const size_t max_prompts = cli.max_prompt_count > 0 ? cli.max_prompt_count : SIZE_MAX;

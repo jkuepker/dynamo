@@ -172,7 +172,7 @@ struct Qwen4NaxOpts {
     //   p6r_qsa16k: attention() sparse rows with t < p6r_qsa_bq32_cutoff -> bq32, the rest -> bq8g8_p6r
     //               (off: the P6L / P6M dispatch, bq32 < p6m_qsa_bq32_cutoff <= [bq4g8 < 6144 <=] bq2g8).
     //   p6r_gdn_mixed: gdn_chunk() prep_p6r + scan_p6r (off: prep / prep_p6m + scan_p6p / scan).
-    bool     p6r_qsa16k         = true;  // !DYNAMO_NO_P6R_QSA16K
+    bool     p6r_qsa16k         = false; // DYNAMO_P6R_QSA16K=1 (opt-in; bq8g8 regressed 16K prefill on live 35B)
     uint32_t p6r_qsa_bq32_cutoff = kP6rQsaBq32Cutoff; // DYNAMO_P6M_QSA_CUTOFF overrides it too (multiple of 64)
     bool     p6r_gdn_mixed      = true;  // !DYNAMO_NO_P6R_GDN_MIXED
 };

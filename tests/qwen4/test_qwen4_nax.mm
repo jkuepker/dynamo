@@ -6774,9 +6774,10 @@ void test_p6r_qsa() {
     std::printf("\n== P6R: qw4_attn_prefill_nax_sparse_bq8g8_p6r (BQ=8 x G<=8, BK=32, TG bitmap union, 29064 B TG) + "
                 "attention() cutoff policy: FP64 oracle, controls, 64-grid parity, rollback, paired GPU ABBA ==\n");
     OptsGuard og;
-    const bool env_off = env_set("DYNAMO_NO_P6R_QSA16K");
-    report(N().opts().p6r_qsa16k == !env_off, "Qwen4NaxKernels::init parsed DYNAMO_NO_P6R_QSA16K (%s -> p6r_qsa16k=%d)",
-           env_off ? "set" : "unset", int(N().opts().p6r_qsa16k));
+    const bool env_on = env_set("DYNAMO_P6R_QSA16K") && !env_set("DYNAMO_NO_P6R_QSA16K");
+    report(N().opts().p6r_qsa16k == env_on,
+           "Qwen4NaxKernels::init parsed DYNAMO_P6R_QSA16K/DYNAMO_NO_P6R_QSA16K (p6r_qsa16k=%d)",
+           int(N().opts().p6r_qsa16k));
     {
         const MetalPipeline& pl = N().pipeline(NaxKernel::AttnSparseBq8G8P6r);
         report(pl.max_threads_per_threadgroup >= 256u, "bq8g8_p6r max_threads_per_threadgroup = %u >= 256",

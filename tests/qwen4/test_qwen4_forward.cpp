@@ -1643,8 +1643,11 @@ void test_mtp_parity(const fs::path& fx) {
         const Qwen4Engine::P6rCounters pr = e->debug_p6r_counters();
         CHECK(e->server_info().spec_mode == "mtp" && e->server_info().spec_max_k == pr.kmax_linear);
         CHECK(pr.r16_on ? (pr.kmax_linear > 7u && pr.kmax_linear <= 15u) : pr.kmax_linear <= 7u);
+        const char* opt = std::getenv("DYNAMO_P6R_SPEC_R16");
         const char* rb = std::getenv("DYNAMO_NO_P6R_SPEC_R16");
-        if (rb == nullptr || rb[0] == '\0' || std::strcmp(rb, "0") == 0) CHECK(pr.fast_ramp_on);
+        const bool r16_on = (opt != nullptr && std::strcmp(opt, "1") == 0) &&
+                            (rb == nullptr || rb[0] == '\0' || std::strcmp(rb, "0") == 0);
+        CHECK(pr.fast_ramp_on == r16_on);
     }
     const uint32_t V = e->config().vocab;
     for (const char* name : {"main", "long"}) {
@@ -7343,9 +7346,10 @@ void print_p6r(const char* tag, const P6rC& c) {
 // Every knob this section depends on, pinned to its default (a caller may export a rollback for the whole binary);
 // `over` replaces entries by name (never duplicated: ScopedEnv restores in destruction order).
 EnvList p6r_env(const EnvList& over = {}) {
-    EnvList e = {{"DYNAMO_NO_P6R_SPEC_R16", "0"}, {"DYNAMO_NO_P6R_SAMPLED_FUSE", "0"}, {"DYNAMO_NO_P6R_FV_A8", "0"},
-                 {"DYNAMO_P6R_MAX_K", "15"},       {"DYNAMO_P6R_K_STEP_UP", "2"},       {"DYNAMO_P6R_FV_MIN_ROWS", "4"},
-                 {"DYNAMO_NO_M4_FAST_MTP", "0"},   {"DYNAMO_P6Q_MTP_TREE", "0"},        {"DYNAMO_NO_P6Q_MTP_TREE", "1"}};
+    EnvList e = {{"DYNAMO_P6R_SPEC_R16", "1"},   {"DYNAMO_NO_P6R_SPEC_R16", "0"}, {"DYNAMO_NO_P6R_SAMPLED_FUSE", "0"},
+                 {"DYNAMO_NO_P6R_FV_A8", "0"},  {"DYNAMO_P6R_MAX_K", "15"},       {"DYNAMO_P6R_K_STEP_UP", "2"},
+                 {"DYNAMO_P6R_FV_MIN_ROWS", "4"}, {"DYNAMO_NO_M4_FAST_MTP", "0"},  {"DYNAMO_P6Q_MTP_TREE", "0"},
+                 {"DYNAMO_NO_P6Q_MTP_TREE", "1"}};
     for (const auto& kv : over) {
         bool found = false;
         for (auto& x : e) {

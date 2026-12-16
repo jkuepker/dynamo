@@ -201,18 +201,20 @@ static_assert(kMaxSpecRowsLinearR16 <= kMaxDecodeBatch, "P6R Fast-Verify BM=16 t
 // kMaxSpecKLinearR16 once the Mode B verify / Lane 2 sample_and_probs serve R <= 16.
 inline constexpr uint32_t kMaxSpecKSampled = kMaxSpecK;
 static_assert(kMaxSpecKSampled <= kMaxSpecKLinearR16, "sampled bound must stay inside the linear bound");
-// Fast-Verify default frame gate (verify rows R >= this; each route keeps its own crossover). P6Q shipped 6.
-inline constexpr uint32_t kP6rFastVerifyMinRows = 4;
+// Fast-Verify default frame gate (verify rows R >= this; each route keeps its own crossover). P6Q shipped 6;
+// 4 regressed live 35B Rust decode (-12.6% in Stage 2 ablation #19210), so keep default 6 (DYNAMO_P6R_FV_MIN_ROWS=4 opt-in).
+inline constexpr uint32_t kP6rFastVerifyMinRows = 6;
 // T16x64 NAX HcRead crossover inside R = 9..16 linear verify frames (Phase Q: SP=2 small-pass up-mix 1.873x at M = 9).
 inline constexpr uint32_t kP6rR16HcBatchMin = 9;
 // Adaptive-k ramp step on a fully accepted step (linear R16 rule; DYNAMO_P6R_K_STEP_UP, clamped 1..4).
 inline constexpr uint32_t kP6rKStepUp = 2;
 
-// Rollback / tuning flags owned by this lane (AGENTS.md §7).
+// Rollback / opt-in / tuning flags owned by this lane (AGENTS.md §7).
+inline constexpr const char* kEnvP6rSpecR16       = "DYNAMO_P6R_SPEC_R16";         // opt-in linear k <= 15 (R <= 16), fast ramp
 inline constexpr const char* kEnvNoP6rSpecR16     = "DYNAMO_NO_P6R_SPEC_R16";      // linear k <= 7 (R <= 8), legacy ramp
 inline constexpr const char* kEnvP6rMaxK          = "DYNAMO_P6R_MAX_K";            // 1..15 (default 15)
 inline constexpr const char* kEnvP6rKStepUp       = "DYNAMO_P6R_K_STEP_UP";        // 1..4 (default 2)
-inline constexpr const char* kEnvP6rFvMinRows     = "DYNAMO_P6R_FV_MIN_ROWS";      // 2..16 (default 4)
+inline constexpr const char* kEnvP6rFvMinRows     = "DYNAMO_P6R_FV_MIN_ROWS";      // 2..16 (default 6)
 inline constexpr const char* kEnvNoP6rFvA8        = "DYNAMO_NO_P6R_FV_A8";         // Fast-Verify A8 BM=16 hook off
 inline constexpr const char* kEnvNoP6rSampledFuse = "DYNAMO_NO_P6R_SAMPLED_FUSE";  // T > 0 Commit + Next-Draft off
 

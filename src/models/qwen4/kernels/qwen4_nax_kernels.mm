@@ -181,7 +181,8 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6q_hc_a8 = !env_flag("DYNAMO_NO_P6Q_HC_A8");
     opts_.p6q_a8_nax = !env_flag("DYNAMO_NO_P6Q_A8_NAX");
     opts_.p6q_hc_opt = !env_flag("DYNAMO_NO_P6Q_HC_OPT");
-    opts_.p6r_qsa16k = !env_flag("DYNAMO_NO_P6R_QSA16K");
+    // Opt-in DYNAMO_P6R_QSA16K=1: bq8g8_p6r regressed 16K Q4 prefill in cooled Stage 2 ABBA (4105/4019 vs 4205/4155).
+    opts_.p6r_qsa16k = env_flag("DYNAMO_P6R_QSA16K") && !env_flag("DYNAMO_NO_P6R_QSA16K");
     // Opt-in DYNAMO_P6R_GDN_MIXED=1: FP16 intra-chunk NAX regressed tiny long330 max_abs (1.56e-2 > 1.398e-2); test live
     // before promoting.
     opts_.p6r_gdn_mixed = env_flag("DYNAMO_P6R_GDN_MIXED") && !env_flag("DYNAMO_NO_P6R_GDN_MIXED");

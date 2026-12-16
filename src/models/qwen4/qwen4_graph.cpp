@@ -7648,7 +7648,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // GDN tape, 16-row kept indexer keys and the tree KV stash all follow tree16_infra()). An explicit
     // spec.max_draft_k < 7 is honoured (the R16 extension applies to the default / maximal legacy bound 7 only).
     // FITQ bundles keep the legacy bound (the tree16 verify route is unexercised there).
-    I.p6r_on = I.mtp_active && !I.cfg.strict_rows_exact && !I.no_p6r_spec_r16;
+    // P6R R16 linear chain extension (k <= 15) + fast ramp regressed live 35B Rust/Essay greedy decode & GSM8K-25 throughput
+    // in Stage 2 (#19202, #19210), so keep it opt-in via DYNAMO_P6R_SPEC_R16=1 (rollback DYNAMO_NO_P6R_SPEC_R16=1).
+    I.p6r_on = I.mtp_active && !I.cfg.strict_rows_exact && env_flag(kEnvP6rSpecR16) && !I.no_p6r_spec_r16;
     I.p6r_sampled_fuse = I.mtp_active && !I.cfg.strict_rows_exact && !I.no_p6r_sampled_fuse && !I.no_m4_fast_mtp;
     I.kmax_lin = I.kmax;
     if (I.p6r_on) {
