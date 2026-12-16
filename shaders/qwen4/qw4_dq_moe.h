@@ -94,6 +94,8 @@ struct Qw4DqMoeParams {
 #ifndef DQ_MODE_NO_P6K_OPT
 #define DQ_MODE_NO_P6K_OPT (1u << 8)
 #endif
+// P6R uniform-INT2 NAX prefill: scan_p6o maps bits_{gu,dn} == 2u into bucket 1 (tiles_gu[1] / tiles_dn[1]).
+#define QW4_DQ_P6R_I2_BUCKET (1u << 24)
 
 struct Qw4DqMoeNaxParams {
     qw4_u32 n_assign;    // tokens * top_k
@@ -189,6 +191,7 @@ static_assert(sizeof(Qw4DqExpertRef) == 72, "Qw4DqExpertRef must be 72 B on host
 static_assert(QW4_DQ_NAX_DN_BM <= QW4_DQ_NAX_BM, "QW4_DQ_NAX_DN_BM must be <= QW4_DQ_NAX_BM for max_tiles");
 static_assert(QW4_DQ_NAX_GU_BM_16 == 16u, "QW4_DQ_NAX_GU_BM_16 must be 16");
 static_assert((DQ_MODE_NO_P6K_OPT & 0xFFu) == 0u, "DQ_MODE_NO_P6K_OPT must not collide with bucket/mode low bits");
+static_assert((QW4_DQ_P6R_I2_BUCKET & 0xFFFFFFu) == 0u, "QW4_DQ_P6R_I2_BUCKET must not collide with P6O bucket flags");
 static_assert(offsetof(Qw4DqExpertRef, bits_gu) == 48 && offsetof(Qw4DqExpertRef, scale_flags) == 64,
               "Qw4DqExpertRef layout");
 static_assert(sizeof(Qw4DqMoeParams) == 48, "Qw4DqMoeParams size");

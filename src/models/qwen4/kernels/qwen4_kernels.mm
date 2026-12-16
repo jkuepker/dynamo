@@ -286,6 +286,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6r_sh_a8            = !env_flag("DYNAMO_NO_P6R_SH_A8");
     opts_.p6r_moe_i2_opt       = !env_flag("DYNAMO_NO_P6R_MOE_I2_OPT");
     opts_.p6r_fast_sampler     = !env_flag("DYNAMO_NO_P6R_FAST_SAMPLER");
+    opts_.p6r_moe_nax_i2       = !env_flag("DYNAMO_NO_P6R_MOE_NAX_I2");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -3218,6 +3219,13 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
                  &dq_nax_p6r_a8_gu16_) &&
         p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i8", "qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i4",
                  &dq_nax_p6r_a8_gu32_);
+    // P6r uniform-INT2 NAX prefill (metal4.1 int2b_format): optional, all-or-nothing (a miss keeps the STRICT path).
+    dq_nax_p6r_i2_ok_ =
+        dev.get_pipeline("qw4_dq_moe_nax_gate_up_gather_bm16_p6p_i2", &dq_nax_p6r_i2_gu_).ok() &&
+        dev.get_pipeline("qw4_dq_moe_nax_down_bm32_bn128_p6p_i2", &dq_nax_p6r_i2_dn_).ok() &&
+        dq_nax_p6r_i2_gu_.valid() && dq_nax_p6r_i2_dn_.valid() &&
+        dq_nax_p6r_i2_gu_.max_threads_per_threadgroup >= 128u &&
+        dq_nax_p6r_i2_dn_.max_threads_per_threadgroup >= 128u;
     dq_nax_ready_ = true;
     return Status::Ok();
 }
@@ -3242,6 +3250,11 @@ bool Qwen4Kernels::dq_moe_nax_uses_p6p_gate_up() const noexcept {
 bool Qwen4Kernels::dq_moe_nax_uses_p6p_down() const noexcept {
     return dq_nax_ready_ && dq_nax_p6p_dn_ok_ && opts_.p6p_moe_nax && opts_.p6j_dq_moe_prefill &&
            opts_.p6m_moe_nax_down;
+}
+
+bool Qwen4Kernels::dq_moe_nax_i2_ready() const noexcept {
+    return dq_nax_ready_ && dq_nax_p6r_i2_ok_ && dq_nax_p6o_ready_ && opts_.p6r_moe_nax_i2 && opts_.p6p_moe_nax &&
+           opts_.p6o_moe_scan;
 }
 
 bool Qwen4Kernels::dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept {
@@ -3341,9 +3354,15 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     QW4_REQUIRE(a.n_experts > 0 && a.n_experts <= 1024u && a.sign_mode <= 2u, "dq_moe_nax: bad n_experts / sign_mode");
     const uint32_t mgu = a.bucket_mask_gu != 0u ? a.bucket_mask_gu : a.bucket_mask;
     const uint32_t mdn = a.bucket_mask_dn != 0u ? a.bucket_mask_dn : a.bucket_mask;
-    QW4_REQUIRE((mgu & kDqBucketMaskI2) == 0u && (mgu & ~3u) == 0u && mgu != 0u &&
-                    (mdn & kDqBucketMaskI2) == 0u && (mdn & ~3u) == 0u && mdn != 0u,
-                "dq_moe_nax: INT2 experts must take the STRICT path");
+    const bool has_i2 = ((mgu | mdn) & kDqBucketMaskI2) != 0u;
+    const bool uniform_i2 = (mgu == kDqBucketMaskI2 && mdn == kDqBucketMaskI2);
+    if (has_i2) {
+        QW4_REQUIRE(uniform_i2 && !a.a8 && dq_moe_nax_i2_ready(),
+                    "dq_moe_nax: INT2 experts require uniform I2 layer, BF16 activation, and p6p_i2 ready");
+    } else {
+        QW4_REQUIRE((mgu & ~3u) == 0u && mgu != 0u && (mdn & ~3u) == 0u && mdn != 0u,
+                    "dq_moe_nax: invalid bit-width bucket mask");
+    }
     const uint32_t xs = or_default(a.x_stride, a.d_model);
     QW4_REQUIRE(xs >= a.d_model && (xs % 8u) == 0, "dq_moe_nax: x_stride must be >= d_model and a multiple of 8");
     const uint64_t n = uint64_t(a.tokens) * a.top_k;
@@ -3406,11 +3425,11 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     // variant bypasses the p6o scan (which reproduces the BM 16 lists only).
     const uint32_t a8_v2_bm = use_a8 ? dq_moe_nax_a8_v2_bm(p.n_assign, a.n_experts) : 0u;
     const bool scan_gu32 = a8_v2_bm == 32u;
-    const bool use_p6o_scan = use_p6k_gu && !scan_gu32 && dq_moe_nax_uses_p6o_scan(a.n_experts);
+    const bool use_p6o_scan = uniform_i2 || (use_p6k_gu && !scan_gu32 && dq_moe_nax_uses_p6o_scan(a.n_experts));
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
         Qw4DqMoeNaxParams ps = p;
-        ps.bucket = scan_gu32 ? DQ_MODE_NO_P6K_OPT : 0u;
+        ps.bucket = (scan_gu32 ? DQ_MODE_NO_P6K_OPT : 0u) | (uniform_i2 ? QW4_DQ_P6R_I2_BUCKET : 0u);
         encode(s, use_p6o_scan ? dq_nax_p6o_scan_ : dq_nax_pipes_[scan_idx], 1, 1, 1, 1024, bufs, ps);
     }
     barrier(s);
@@ -3454,7 +3473,15 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         *inv = invv;
         return Status::Ok();
     }
-    if (use_p6k_gu) {
+    if (uniform_i2) {
+        // Uniform INT2 P6R route: scan_p6o placed bits_{gu,dn} == 2 into bucket 1.
+        p.bucket = 1u;
+        const std::array<BufferView, 6> bufs = {
+            a.refs, a.xt, tiles_gu.slice(uint64_t(L.max_tiles) * 16u, uint64_t(L.max_tiles) * 16u),
+            sorted, hs, sb};
+        s.dispatch_threadgroups_indirect(dq_nax_p6r_i2_gu_, ind_gu.gpu_addr + 12u, 128, 1, 1,
+                                         bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+    } else if (use_p6k_gu) {
         // P6p: same ABI / tiles / grid as the P6K BM 16 gate_up (0-bit), raw scale table + p0 + compile-time KG = 16.
         const bool use_p6p_gu = dq_moe_nax_uses_p6p_gate_up();
         for (uint32_t b = 0; b < 2u; ++b) {
@@ -3494,7 +3521,14 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     barrier(s);
     // P6p: same ABI / tiles / grid as the P6M down (0-bit), raw scale table + compile-time KG = 4.
     const bool use_p6p_dn = dq_moe_nax_uses_p6p_down();
-    for (uint32_t b = 0; b < 2u; ++b) {
+    if (uniform_i2) {
+        p.bucket = 1u;
+        const std::array<BufferView, 6> bufs = {
+            a.refs, hs, tiles_dn.slice(uint64_t(L.max_tiles) * 16u, uint64_t(L.max_tiles) * 16u),
+            sorted, a.weights, ys};
+        s.dispatch_threadgroups_indirect(dq_nax_p6r_i2_dn_, ind_dn.gpu_addr + 12u, 128, 1, 1,
+                                         bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
+    } else for (uint32_t b = 0; b < 2u; ++b) {
         if (((mdn & 3u) & (1u << b)) == 0u) continue;
         p.bucket = b;
         const std::array<BufferView, 6> bufs = {

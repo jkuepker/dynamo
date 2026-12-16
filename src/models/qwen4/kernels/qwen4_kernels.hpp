@@ -581,6 +581,8 @@ struct Qwen4KernelOpts {
     // (64 vocab chunks per row) IEEE-strict route when the caller passes a big enough `scratch` (see
     // Qwen4Kernels::sampler_mtg_eligible). Off / no scratch => the 1-TG qw4_sample_and_probs / qw4_spec_verify_mode_b.
     bool     p6r_fast_sampler   = true;
+    // P6R uniform-INT2 grouped NAX MoE prefill (!DYNAMO_NO_P6R_MOE_NAX_I2 -> bfloat x int2b_format on P6P BM16/BM32).
+    bool     p6r_moe_nax_i2     = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1680,9 +1682,9 @@ struct DqMoeArgs {
     uint32_t   flags     = 0;  // QW4_DQ_MOE_FLAG_* (tests only)
 };
 
-// DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal, metal4.0). INT8 / INT4 experts only (G = 128);
-// a layer with any INT2 expert must take the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32
-// [n_assign] (views into `workspace`) for Qwen4NaxKernels::moe_combine_inv.
+// DynamoQ FAST grouped NAX MoE prefill (qw4_dq_moe_prefill_nax.metal for INT8/INT4, -std=metal4.0;
+// qw4_dq_moe_prefill_nax_i2.metal for uniform INT2, -std=metal4.1; G = 128). Mixed INT2 + INT4/8 layers still take
+// the STRICT dq_moe path. Outputs y_sorted BF16 [n_assign, D] + inv U32 [n_assign] (views into `workspace`).
 inline constexpr uint32_t kDqMoeNaxKernelCount = 17;
 inline constexpr std::array<const char*, kDqMoeNaxKernelCount> kDqMoeNaxKernelNames = {
     "qw4_dq_moe_nax_scan",           "qw4_dq_moe_nax_bucket",         "qw4_dq_moe_nax_gather",
@@ -1708,7 +1710,7 @@ struct DqMoeNaxArgs {
     uint32_t   n_experts   = 0;
     uint32_t   sign_mode   = 2;
     uint64_t   seed        = 0;
-    uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4;  // must not contain kDqBucketMaskI2
+    uint32_t   bucket_mask = kDqBucketMaskI8 | kDqBucketMaskI4;  // or uniform kDqBucketMaskI2 (BF16 only)
     uint32_t   bucket_mask_gu = 0;  // 0 => use bucket_mask
     uint32_t   bucket_mask_dn = 0;  // 0 => use bucket_mask
     // P6q native A8 (int8 activations; LOSSY, FAST tier). Used only when dq_moe_nax_uses_a8(d_model, d_ff); otherwise
@@ -2202,8 +2204,10 @@ public:
     bool dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept;
     // dq_moe_nax runs the P6P gate_up qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (0-bit == the P6K BM 16 gate_up).
     bool dq_moe_nax_uses_p6p_gate_up() const noexcept;
-    // dq_moe_nax runs the P6P routed down qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (0-bit == the P6M down).
+    // P6p: dq_moe_nax runs the P6P routed down qw4_dq_moe_nax_down_bm32_bn128_p6p_{i8,i4} (0-bit == the P6M down).
     bool dq_moe_nax_uses_p6p_down() const noexcept;
+    // P6r: uniform-INT2 grouped NAX MoE prefill (qw4_dq_moe_prefill_nax_i2.metal, metal4.1 int2b_format).
+    bool dq_moe_nax_i2_ready() const noexcept;
     // P6q: dq_moe_nax(a.a8 = true) runs the native A8 gate_up + A8 down on the P6K BM 16 gate_up + P6J BM 32 down tile
     // route (d_model <= 2048, d_ff <= 1024).
     bool dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
@@ -2354,6 +2358,8 @@ private:
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu16_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8v2_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu32_{};  // qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_{i8,i4} (init_dq_nax)
     bool                         dq_nax_p6r_a8_ok_ = false;
+    MetalPipeline                dq_nax_p6r_i2_gu_{}, dq_nax_p6r_i2_dn_{}; // qw4_dq_moe_nax_{gate_up_gather_bm16,down_bm32_bn128}_p6p_i2
+    bool                         dq_nax_p6r_i2_ok_ = false;
     std::array<MetalPipeline, 2> p6r_gu_i2_{};  // qw4_dq_moe_gu_p6r_i2_n1 (NRO 1), qw4_dq_moe_gu_p6r_i2 (NRO 2) (init)
     std::array<MetalPipeline, 6> p6r_dc_i2_{};  // qw4_dq_moe_dc_p6r_i2{,_n2,_sh4,_sh4_n2,_sh8,_sh8_n2} (init)
     MetalPipeline                p6r_wht128_{}; // qw4_dq_moe_wht128 (init)

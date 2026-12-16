@@ -8381,7 +8381,7 @@ bool p6q_make_case(Gpu& g, P6qNaxCase* c, const ExpertSet& es, uint32_t T, uint6
     a.n_experts = es.E;
     a.sign_mode = 2;
     a.seed = 0x5EEDA8ull;
-    a.bucket_mask = es.bucket_mask & 3u;
+    a.bucket_mask = es.bucket_mask & 7u;
     a.x_q = c->bxq.view();
     a.x_sx = c->bsx.view();
     a.xq_stride = es.D;
@@ -9210,6 +9210,151 @@ void test_dq_moe_p6r_i2(Gpu& g) {
                 gu_ok, gu_tot, gu_exact ? "OK" : "FAILED", dc_ok, dc_tot);
 }
 
+void test_dq_moe_nax_p6r_i2(Gpu& g) {
+    if (!g.dq.has_kernel(DqKernel::NaxI8) || !g.k.init_dq_nax(*g.dev).ok() || !g.k.dq_moe_nax_i2_ready()) {
+        std::printf("[p6r_i2_nax] uniform-INT2 NAX prefill pipelines unavailable\n");
+        CHECK(false);
+        return;
+    }
+    struct Shape {
+        uint32_t E, D, I, T;
+        bool     neg1;
+    };
+    const Shape shapes[] = {
+        {16u, 2048u, 512u, 64u, false},
+        {16u, 2048u, 512u, 256u, false},
+        {16u, 2048u, 512u, 37u, true},
+        {16u, 384u, 384u, 64u, false},
+    };
+    // Rollback check under DYNAMO_NO_P6R_MOE_NAX_I2=1 + mixed-bucket rejection.
+    {
+        ExpertSet es_rb;
+        if (!make_experts(g, &es_rb, 16u, 256u, 256u, 0x72A1ull, [](uint32_t) { return 2u; },
+                          [](uint32_t) { return 128u; }, false, 0)) {
+            CHECK(false);
+            return;
+        }
+        P6qNaxCase c_rb;
+        if (!p6q_make_case(g, &c_rb, es_rb, 16u, 0x72A2ull)) {
+            CHECK(false);
+            return;
+        }
+        {
+            ScopedEnv env("DYNAMO_NO_P6R_MOE_NAX_I2", "1");
+            Qwen4Kernels kk;
+            CHECK_OK(kk.init(*g.dev));
+            CHECK_OK(kk.init_dq_nax(*g.dev));
+            CHECK(!kk.opts().p6r_moe_nax_i2 && !kk.dq_moe_nax_i2_ready());
+            BufferView ys_rb, inv_rb;
+            const Status st = run_frame(g, [&] { return kk.dq_moe_nax(*g.s, c_rb.a, &ys_rb, &inv_rb); });
+            CHECK(!st.ok());
+        }
+        {
+            DqMoeNaxArgs bad = c_rb.a;
+            bad.bucket_mask = kDqBucketMaskI2 | kDqBucketMaskI4;
+            BufferView ys_bad, inv_bad;
+            const Status st = run_frame(g, [&] { return g.k.dq_moe_nax(*g.s, bad, &ys_bad, &inv_bad); });
+            CHECK(!st.ok());
+        }
+    }
+
+    double worst_ra = 0.0, worst_unr = 0.0;
+    size_t cases = 0;
+    for (int sm : {0, 1}) {
+        const char* smn = sm == 0 ? "fp16" : "bf16";
+        for (const Shape& sh : shapes) {
+            ExpertSet es;
+            if (!make_experts(g, &es, sh.E, sh.D, sh.I, 0x72B0ull + sh.D * 3u + sh.T + uint64_t(sm),
+                              [](uint32_t) { return 2u; }, [](uint32_t) { return 128u; }, true, sm)) {
+                CHECK(false);
+                return;
+            }
+            P6qNaxCase c;
+            if (!p6q_make_case(g, &c, es, sh.T, 0x72C0ull + sh.T + sh.D + uint64_t(sm))) {
+                CHECK(false);
+                return;
+            }
+            if (sh.neg1) {
+                const uint32_t n = c.T * c.K;
+                auto* idp = static_cast<int32_t*>(c.bids.host_ptr);
+                auto* wp = static_cast<uint16_t*>(c.bw.host_ptr);
+                for (uint32_t s = 5u; s < n; s += 11u) {
+                    c.ids[s] = -1;
+                    idp[s] = -1;
+                    wp[s] = 0u;
+                }
+            }
+            c.a.bucket_mask = kDqBucketMaskI2;
+            c.a.bucket_mask_gu = kDqBucketMaskI2;
+            c.a.bucket_mask_dn = kDqBucketMaskI2;
+            P6qNaxOut out;
+            p6q_run_nax(g, g.k, c, false, &out);
+
+            // Check valid mapped rows are finite (unrouted -1 ids leave out.inv[a] == UINT32_MAX), then check both
+            // rA-matched FP64 oracle (oracle_pair, <= 4e-3) and unrounded FP64 oracle (p6r_oracle_y, <= 6e-3).
+            const uint32_t n = c.T * c.K;
+            bool finite = true;
+            std::vector<uint8_t> seen(n, 0);
+            for (uint32_t a = 0; a < n; ++a) {
+                const bool valid_id = c.ids[a] >= 0 && uint32_t(c.ids[a]) < c.E;
+                const uint32_t sidx = out.inv[a];
+                if (!valid_id) {
+                    if (sidx != 0xFFFFFFFFu) finite = false;
+                } else if (sidx >= n || seen[sidx]) {
+                    finite = false;
+                } else {
+                    seen[sidx] = 1u;
+                    for (uint32_t d = 0; d < c.D; ++d) {
+                        if (!std::isfinite(bf2f(out.ys[size_t(sidx) * c.D + d]))) finite = false;
+                    }
+                }
+            }
+            CHECK(finite);
+            const auto* xt = static_cast<const uint16_t*>(c.bx.host_ptr);
+            const auto* wts = static_cast<const uint16_t*>(c.bw.host_ptr);
+            std::vector<float> xrow(c.D), ye_ref;
+            std::vector<double> ht_ref, yref;
+            std::vector<uint32_t> valid_a;
+            valid_a.reserve(n);
+            for (uint32_t a = 0; a < n; ++a) {
+                if (c.ids[a] >= 0 && uint32_t(c.ids[a]) < c.E) valid_a.push_back(a);
+            }
+            const uint32_t step = std::max(1u, uint32_t(valid_a.size()) / 96u);
+            double err2_ra = 0.0, den2_ra = 0.0, err2_unr = 0.0, den2_unr = 0.0;
+            uint32_t tested = 0;
+            for (size_t vi = 0; vi < valid_a.size(); vi += step) {
+                const uint32_t a = valid_a[vi];
+                const uint32_t e = uint32_t(c.ids[a]);
+                const uint32_t sidx = out.inv[a];
+                if (sidx >= n) continue;
+                const uint32_t t = a / c.K;
+                for (uint32_t k = 0; k < c.D; ++k) xrow[k] = bf2f(xt[size_t(t) * c.D + k]);
+                oracle_pair(es, e, xrow.data(), bf2f(wts[a]), c.a.seed, &ht_ref, &ye_ref);
+                p6r_oracle_y(es.host[e], es.host[e], c.D, c.I, xrow.data(), double(bf2f(wts[a])), c.a.seed, &yref);
+                for (uint32_t d = 0; d < c.D; ++d) {
+                    const double gv = bf2f(out.ys[size_t(sidx) * c.D + d]);
+                    const double yr = double(ye_ref[d]);
+                    err2_ra += (gv - yr) * (gv - yr);
+                    den2_ra += yr * yr;
+                    err2_unr += (gv - yref[d]) * (gv - yref[d]);
+                    den2_unr += yref[d] * yref[d];
+                }
+                ++tested;
+            }
+            const double rel_ra = std::sqrt(err2_ra / std::max(den2_ra, 1e-300));
+            const double rel_unr = std::sqrt(err2_unr / std::max(den2_unr, 1e-300));
+            worst_ra = std::max(worst_ra, rel_ra);
+            worst_unr = std::max(worst_unr, rel_unr);
+            ++cases;
+            CHECK(finite && tested >= 64u && rel_ra <= 4e-3 && rel_unr <= 6e-3);
+            std::printf("  [p6r_i2_nax] %s D=%u I=%u T=%u%s: %u samples, rel_ra=%.3e, rel_unr=%.3e\n", smn, sh.D, sh.I,
+                        sh.T, sh.neg1 ? " -1ids" : "", tested, rel_ra, rel_unr);
+        }
+    }
+    std::printf("[p6r_i2_nax] uniform INT2 NAX prefill PASS (%zu cases, worst rel_ra=%.3e <= 4e-3, rel_unr=%.3e <= 6e-3, rollback & mixed-reject OK)\n",
+                cases, worst_ra, worst_unr);
+}
+
 // Paired ABBA (--p6r-bench).
 void bench_dq_moe_p6r(Gpu& g) {
     auto gmean = [](const std::vector<double>& v) {
@@ -9500,6 +9645,42 @@ void bench_dq_moe_p6r(Gpu& g) {
         std::printf("  [p6r-i2] dc_p6r_i2 NRD=%u vs down_i2 + moe_combine  : %.3fx (%.3f..%.3f)\n", v + 1u,
                     gmean(dc_r[v]), lo, hi);
     }
+    if (g.dq.has_kernel(DqKernel::NaxI8) && g.k.init_dq_nax(*g.dev).ok() && g.k.dq_moe_nax_i2_ready()) {
+        constexpr uint32_t Tp = 512u, Rc = 16u;
+        P6qNaxCase cp;
+        MoeIo io_s;
+        if (p6q_make_case(g, &cp, es, Tp, 0x7F88ull) && make_io(g, &io_s, es, Rc, K)) {
+            std::vector<float> xt_f(size_t(Tp) * D);
+            const auto* xb = static_cast<const uint16_t*>(cp.bx.host_ptr);
+            for (size_t i = 0; i < xt_f.size(); ++i) xt_f[i] = bf2f(xb[i]);
+            MetalBuffer bxt_f = alloc(g, uint64_t(Tp) * D * 4u);
+            if (bxt_f.valid()) {
+                std::memcpy(bxt_f.host_ptr, xt_f.data(), xt_f.size() * 4u);
+                for (const MetalBuffer* b : {&cp.bids, &cp.bw, &cp.bx, &cp.ws, &io_s.slab, &bxt_f})
+                    CHECK_OK(g.dev->add_to_residency_shard(kBenchShard, *b));
+                CHECK_OK(g.dev->commit_residency_shards());
+                const double sp = dq_abba_pair(
+                    g, "T=512 uniform-INT2 NAX prefill vs chunked strict dq_moe", 1u, 1u,
+                    [&]() -> Status {
+                        for (uint32_t off = 0u; off < Tp; off += Rc) {
+                            if (off) g.s->stage_barrier(StageBarrier::DispatchToDispatch);
+                            DqMoeArgs ma = moe_args(es, io_s, Rc, cp.a.seed);
+                            ma.ids = cp.bids.view(uint64_t(off) * K * 4u, uint64_t(Rc) * K * 4u);
+                            ma.weights = cp.bw.view(uint64_t(off) * K * 2u, uint64_t(Rc) * K * 2u);
+                            ma.xt = bxt_f.view(uint64_t(off) * D * 4u, uint64_t(Rc) * D * 4u);
+                            const Status st = g.k.dq_moe(*g.s, ma);
+                            if (!st.ok()) return st;
+                        }
+                        return Status::Ok();
+                    },
+                    [&]() -> Status {
+                        BufferView ys_p, inv_p;
+                        return g.k.dq_moe_nax(*g.s, cp.a, &ys_p, &inv_p);
+                    });
+                std::printf("  [p6r-i2-nax] T=%u uniform-INT2 NAX prefill vs strict dq_moe: %.3fx\n", Tp, sp);
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -9577,6 +9758,7 @@ int main(int argc, char** argv) {
             test_dq_moe_nax_p6r_a8(g);
             test_dq_shared_nax_p6r(g);
             test_dq_moe_p6r_i2(g);
+            test_dq_moe_nax_p6r_i2(g);
             bench_dq_moe_p6r(g);
         }
         if (kernels) {
@@ -9596,6 +9778,7 @@ int main(int argc, char** argv) {
             test_dq_moe_nax_p6r_a8(g);
             test_dq_shared_nax_p6r(g);
             test_dq_moe_p6r_i2(g);
+            test_dq_moe_nax_p6r_i2(g);
             test_dq_fused_wht(g);
             test_dq_moe_down_combine(g);
             test_dq_head_q4(g);

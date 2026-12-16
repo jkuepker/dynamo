@@ -2955,7 +2955,13 @@ struct Qwen4Engine::Impl {
     bool dq_moe_nax_ok(const DqMoeWeights& X, uint32_t rows) const noexcept {
         if (!dq_moe_nax_ready || !nax_ready || no_nax || !dq.opts().nax || !sc.nax_ws.valid()) return false;
         if (rows < kDqNaxMinRows || rows > RX || mc.num_experts > 1024u || mc.top_k > 16u) return false;
-        if ((X.bits_mask & kDqBucketMaskI2) != 0u || !X.uniform_group128) return false;  // INT2 => STRICT
+        if (!X.uniform_group128) return false;
+        if ((X.bits_mask & kDqBucketMaskI2) != 0u) {
+            if (X.bits_mask != kDqBucketMaskI2 || X.bits_mask_gu != kDqBucketMaskI2 || X.bits_mask_dn != kDqBucketMaskI2 ||
+                !dq.opts().i2_nax || !k.dq_moe_nax_i2_ready()) {
+                return false;
+            }
+        }
         if ((D % 128u) != 0u || (mc.moe_inter % 128u) != 0u || X.gate.empty()) return false;
         return sc.nax_ws.size >= dq_moe_nax_workspace_bytes(rows, mc.top_k, mc.num_experts, D, mc.moe_inter);
     }
@@ -3013,7 +3019,8 @@ struct Qwen4Engine::Impl {
     // P6Q A8 routed-MoE NAX prefill (DqMoeNaxArgs::a8): prompt NAX passes of >= kDqA8MinRows rows (same 64-grid rule as
     // the dense A8 tier) when the native A8 kernels serve this (D, I) shape.
     bool moe_use_a8(const Fwd& f, const DqMoeWeights& X, uint32_t rows) {
-        return p6q_a8_moe && f.nax && rows >= kDqA8MinRows && rows <= RX && !X.gate.empty() && X.gate[0].valid() &&
+        return p6q_a8_moe && (X.bits_mask & kDqBucketMaskI2) == 0u && f.nax && rows >= kDqA8MinRows && rows <= RX &&
+               !X.gate.empty() && X.gate[0].valid() &&
                X.gate[0].rot == 128u && X.gate[0].w.k == D && (D % 128u) == 0 && D <= dq_kmax && sc.dq_a8q[0].valid() &&
                k.dq_moe_nax_uses_a8(D, mc.moe_inter);
     }
@@ -3040,9 +3047,9 @@ struct Qwen4Engine::Impl {
         a.sign_bits = X.refs; a.workspace = sc.nax_ws.view();
         a.tokens = rows; a.top_k = K; a.d_model = D; a.d_ff = Iff; a.x_stride = D; a.n_experts = E;
         a.sign_mode = X.sign_mode_dn; a.seed = X.sign_seed_dn;
-        a.bucket_mask = X.bits_mask & 3u;
-        a.bucket_mask_gu = no_p6e_schedule ? 0u : (X.bits_mask_gu & 3u);
-        a.bucket_mask_dn = no_p6e_schedule ? 0u : (X.bits_mask_dn & 3u);
+        a.bucket_mask = X.bits_mask & 7u;
+        a.bucket_mask_gu = no_p6e_schedule ? 0u : (X.bits_mask_gu & 7u);
+        a.bucket_mask_dn = no_p6e_schedule ? 0u : (X.bits_mask_dn & 7u);
         BufferView y_sorted, inv;
         Q4_TRY(k.dq_moe_nax(*stream, a, &y_sorted, &inv));
         c_dq_moe_nax.fetch_add(1, std::memory_order_relaxed);
