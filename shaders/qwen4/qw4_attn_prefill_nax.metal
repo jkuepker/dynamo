@@ -19,6 +19,8 @@
 // qw4_attn_prefill_nax_sparse — one threadgroup per (sparse query row, KV head): the G = H / Hk query heads of
 //   that token share the token's QSA visible set. Visible keys are gathered 16 at a time (selected groups
 //   ascending, then the incomplete-group tail) into threadgroup K / V tiles; S = Q K^T and O += P V on the NAX.
+// Batched sparse variants: _bq32 (Phase L2), _bq2g8 (Phase L2), _bq4g8 (Phase M), _bq8g8_p6r (Phase R: 8 tokens
+//   x 8 heads, threadgroup bitmap union instead of a serial device-load merge; see its block comment).
 //
 // Buffers (both kernels): 0 q BF16 | 1 gate BF16 | 2 k_pool BF16 | 3 v_pool BF16 | 4 page_table I32
 //   5 sel I32 [rows, sel_stride] | 6 sel_count U32 [rows] | 7 out BF16 | 8 params (Qw4NaxAttnParams)
@@ -1370,5 +1372,389 @@ kernel void qw4_attn_prefill_nax_sparse_bq4g8(
         const ulong r    = ulong(r0 + q_idx);
         const float gv   = qw4_rA(qw4_nax_sigmoid(qw4_bf2f(gate[r * p.g_row_stride + ulong(h) * p.g_head_stride + d])));
         out[r * p.o_row_stride + ulong(h) * p.o_head_stride + d] = qw4_f2bf(ov * gv);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Phase R (P6R_QSA16K, rollback DYNAMO_NO_P6R_QSA16K=1): qw4_attn_prefill_nax_sparse_bq8g8_p6r.
+//
+// (BQ = 8 queries) x (G = H / Hk <= 8 heads) = 64 rows per threadgroup, BK = 32 gathered keys (8 QSA groups) per
+// step, 256 threads (8 simdgroups). Tiles are aligned to absolute (pos / 8) blocks, so every 64-grid chunk
+// decomposition is 0-bit identical, and the Phase B tail [tail0_min, t_last] spans <= 11 keys (one step).
+//
+// Why: the earlier batched kernels merge the BQ sorted `sel` rows with a SERIAL cursor walk in one thread /
+// simdgroup — every union group costs one dependent device load (~8 per 32-key step), so a step is latency bound.
+// Here the union of the tile's selections is built ONCE per window as a threadgroup bitmap (one byte per group,
+// bit q = query q selected it; 256 threads, independent coalesced loads + TG atomic_or), and each step's next
+// 8 union groups come from a 32-wide ballot / popcount scan of that bitmap in simdgroup 0 (no device loads,
+// overlapped with the in-flight gather). With realistic QSA selections (consecutive tokens share most groups)
+// the union of 8 tokens stays far below 8 x 512, so K / V gather traffic per token drops ~2-4x vs bq2g8 while the
+// NAX tiles grow to 64 rows.
+//
+// Per step (4 threadgroup barriers; the K / V rows of step k + 1 are loaded into registers during O += P V of
+// step k, and simdgroup 0 runs the bitmap merge of step k + 1 at the top of step k):
+//   S = Q K^T : simdgroup g = query head kvh * G + g, rows = the BQ tokens (Q straight from device, ragged
+//               dextents => rows >= nq never read), 16 x 32 x 256 NAX, FP32 -> s_tg[g * 8 + q][key].
+//   softmax   : 4 threads per row, 8 keys each, finite -1e30 masks with explicit selects (fast-math safe);
+//               running max / sum live in the registers of the row's threads; P (BF16) overwrites the S row
+//               in place (same simdgroup, after a simdgroup barrier).
+//   O += P V  : simdgroup s owns O[16 rows (heads 2 (s & 3), 2 (s & 3) + 1)][128 dims (s >> 2)], 2 x 16x64x32.
+// Threadgroup memory: kv_tg 16384 + s_tg / P 8192 + bitmap 4096 + row_f 256 + merge slots 136 = 29064 B.
+// Union windows of 4096 groups (contexts <= 16K tokens: one window); longer contexts loop over windows in
+// ascending group order, so the step sequence (and every output bit) is independent of the window count.
+// Grid: (((pos0 + row_hi - 1) >> 3) - ((pos0 + row_lo) >> 3) + 1, Hk, 1) x 256 threads.
+// ---------------------------------------------------------------------------------------------------------
+constant constexpr uint kQw4P6rBQ  = 8u;     // queries per tile
+constant constexpr uint kQw4P6rBK  = 32u;    // keys per step (8 QSA groups)
+constant constexpr uint kQw4P6rWin = 4096u;  // groups per union-bitmap window
+
+kernel void qw4_attn_prefill_nax_sparse_bq8g8_p6r(
+    device bfloat*             q          [[buffer(0)]],
+    device const ushort*       gate       [[buffer(1)]],
+    device const ushort*       k_pool     [[buffer(2)]],
+    device const ushort*       v_pool     [[buffer(3)]],
+    device const int*          page_table [[buffer(4)]],
+    device const int*          sel        [[buffer(5)]],
+    device const uint*         sel_count  [[buffer(6)]],
+    device ushort*             out        [[buffer(7)]],
+    constant Qw4NaxAttnParams& p          [[buffer(8)]],
+    uint2                      tg         [[threadgroup_position_in_grid]],
+    uint2                      grid       [[threadgroups_per_grid]],
+    uint                       tid        [[thread_index_in_threadgroup]],
+    uint                       sg         [[simdgroup_index_in_threadgroup]],
+    uint                       lane       [[thread_index_in_simdgroup]])
+{
+    constexpr uint BQ   = kQw4P6rBQ;
+    constexpr uint BK   = kQw4P6rBK;
+    constexpr uint ROWS = 8u * BQ;                 // 64
+    constexpr uint NGB  = BK / QW4_QSA_RATIO;      // 8 groups per step
+    constexpr uint WG   = kQw4P6rWin;
+    constexpr uint PST  = 2u * BK;                 // P row stride (BF16 elements) == one S row (FP32)
+    threadgroup bfloat      kv_tg[BK][kQw4AttnD];
+    threadgroup float       s_tg[ROWS][BK];
+    threadgroup atomic_uint bm[WG / 4u];
+    threadgroup float       row_f[ROWS];
+    threadgroup uint        tg_g[2][NGB];
+    threadgroup uint        tg_mask[2][NGB];
+    threadgroup uint        tg_ng[2];
+
+    const uint qb      = grid.x - 1u - tg.x;
+    const uint kvh     = tg.y;
+    const uint G       = max(p.heads / p.hk, 1u);
+    const uint t_start = p.pos0 + p.row_lo;
+    const uint t_end   = p.pos0 + p.row_hi;
+    const uint tblk    = (t_start / BQ + qb) * BQ;
+    const uint t_a     = max(t_start, tblk);
+    const uint t_b     = min(t_end, tblk + BQ);
+    if (t_a >= t_b || G > 8u) {
+        return;
+    }
+    const uint r0     = t_a - p.pos0;
+    const uint nq     = t_b - t_a;
+    const uint t_last = t_b - 1u;
+    const float c     = p.scale * kQw4NaxLog2e;
+
+    // Softmax role: row lr = g * 8 + q (query head kvh * G + g, token t_a + q), 4 threads x 8 keys.
+    const uint lr      = tid >> 2;
+    const uint sub     = tid & 3u;
+    const uint rg      = lr >> 3;
+    const uint rq      = lr & 7u;
+    const bool rvalid  = rg < G && rq < nq;
+    const uint tq      = t_a + rq;
+    const uint tail0_q = ((tq + 1u) / QW4_QSA_RATIO) * QW4_QSA_RATIO;
+    float m_run = kQw4NaxNegBig;
+    float l_run = 0.0f;
+
+    // Gather role: key kk (0..31), 32 dims (64 B of K and of V) per thread.
+    const uint kk = tid >> 3;
+    const uint d0 = (tid & 7u) * 32u;
+
+    // S = Q K^T geometry (simdgroup = query head).
+    const bool qk_live = sg < G;
+    device bfloat* qg_ptr = q + ulong(r0) * p.q_row_stride + ulong(kvh * G + min(sg, G - 1u)) * p.q_head_stride;
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ(qg_ptr, dextents<int, 2>(int(kQw4AttnD), int(nq)),
+                                                              array<int, 2>{1, int(p.q_row_stride)});
+    using ten_kt = tensor<threadgroup bfloat, extents<int, 256, 32>, tensor_inline>;
+    ten_kt tK(&kv_tg[0][0], extents<int, 256, 32>(), array<int, 2>{1, int(kQw4AttnD)});
+    constexpr auto qk_desc = matmul2d_descriptor(16, int(BK), int(kQw4AttnD), false, true, false,
+                                                 matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+
+    // O += P V geometry.
+    const uint rb      = sg & 3u;                  // rows [16 rb, 16 rb + 16) = heads 2 rb, 2 rb + 1
+    const uint dh      = sg >> 2;                  // dims [128 dh, 128 dh + 128)
+    const bool pv_live = 2u * rb < G;
+    threadgroup bfloat* p_base = reinterpret_cast<threadgroup bfloat*>(&s_tg[0][0]);
+    using ten_p  = tensor<threadgroup bfloat, extents<int, 32, 16>, tensor_inline>;
+    using ten_vt = tensor<threadgroup bfloat, extents<int, 64, 32>, tensor_inline>;
+    ten_p  tP(p_base + rb * 16u * PST, extents<int, 32, 16>(), array<int, 2>{1, int(PST)});
+    ten_vt tV0(&kv_tg[0][dh * 128u], extents<int, 64, 32>(), array<int, 2>{1, int(kQw4AttnD)});
+    ten_vt tV1(&kv_tg[0][dh * 128u + 64u], extents<int, 64, 32>(), array<int, 2>{1, int(kQw4AttnD)});
+    constexpr auto pv_desc = matmul2d_descriptor(16, 64, int(BK), false, false, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto o0 = pv_op.template get_destination_cooperative_tensor<ten_p, ten_vt, float>();
+    auto o1 = pv_op.template get_destination_cooperative_tensor<ten_p, ten_vt, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+        if (o0.is_valid_element(i)) {
+            o0[i] = 0.0f;
+            o1[i] = 0.0f;
+        }
+    }
+
+    // K / V rows of the next step, held in registers between the issue and the threadgroup stores.
+    uint4 kr[4];
+    uint4 vr[4];
+    auto issue_at = [&](const bool vkey, const uint pos) {
+        const ulong a = vkey ? (qw4_nax_kv_addr(page_table, pos, p.page_tokens, p.hk, kvh) + d0) : 0ul;
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < 4u; ++u) {
+            kr[u] = vkey ? *reinterpret_cast<device const uint4*>(k_pool + a + u * 8u) : uint4(0u);
+            vr[u] = vkey ? *reinterpret_cast<device const uint4*>(v_pool + a + u * 8u) : uint4(0u);
+        }
+    };
+    auto issue_union = [&](const uint b) {
+        const bool vkey = kk < tg_ng[b] * QW4_QSA_RATIO;
+        issue_at(vkey, vkey ? (tg_g[b][kk >> 2] * QW4_QSA_RATIO + (kk & 3u)) : 0u);
+    };
+
+    // Simdgroup 0: next <= 8 union groups of the current window from the bitmap (ballot / popcount scan).
+    uint w0  = 0u;   // window base group
+    uint wn  = 0u;   // groups in the window
+    uint cur = 0u;   // scan cursor (window relative)
+    auto merge = [&](const uint nb) {
+        uint filled = 0u;
+        while (filled < NGB && cur < wn) {
+            const uint gi = cur + lane;
+            uint m = 0u;
+            if (gi < wn) {
+                m = (atomic_load_explicit(&bm[gi >> 2], memory_order_relaxed) >> ((gi & 3u) * 8u)) & 0xFFu;
+            }
+            const uint bal   = uint(static_cast<simd_vote::vote_t>(simd_ballot(m != 0u)));
+            const uint below = popcount(bal & ((1u << lane) - 1u));
+            const uint need  = NGB - filled;
+            if (m != 0u && below < need) {
+                tg_g[nb][filled + below]    = w0 + gi;
+                tg_mask[nb][filled + below] = m;
+            }
+            const uint cnt = popcount(bal);
+            if (cnt <= need) {
+                filled += cnt;
+                cur += 32u;
+            } else {
+                uint bb = bal;
+                for (uint i = 1u; i < need; ++i) {
+                    bb &= bb - 1u;           // clear the lowest need - 1 set bits
+                }
+                cur += ctz(bb) + 1u;         // one past the need-th selected group
+                filled = NGB;
+            }
+        }
+        if (lane == 0u) {
+            tg_ng[nb] = filled;
+        }
+    };
+
+    // S = Q K^T (K in kv_tg) -> s_tg rows g * 8 + q.
+    auto qk = [&]() {
+        if (qk_live) {
+            auto s_ct = qk_op.template get_destination_cooperative_tensor<decltype(tQ), ten_kt, float>();
+            qk_op.run(tQ, tK, s_ct);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < s_ct.get_capacity(); ++i) {
+                if (s_ct.is_valid_element(i)) {
+                    const auto cc = s_ct.get_multidimensional_index(i);
+                    const uint row = uint(cc[1]);
+                    if (row < BQ) {
+                        s_tg[sg * BQ + row][uint(cc[0])] = s_ct[i];
+                    }
+                }
+            }
+        }
+    };
+
+    // Online softmax of one step. phase_b = false: key kj sits in union slot kj >> 2 of buffer b (visible iff
+    // the row's query bit is set); phase_b = true: key kj sits at kp0 + kj (visible iff tail0_q <= pos <= t_q).
+    auto softmax = [&](const bool phase_b, const uint nk, const uint kp0, const uint b) {
+        float sv[8];
+        float tmax = kQw4NaxNegBig;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint kj = sub * 8u + j;
+            bool vis;
+            if (phase_b) {
+                const uint pos = kp0 + kj;
+                vis = rvalid && pos >= tail0_q && pos <= tq;
+            } else {
+                const uint slot = kj >> 2;
+                vis = rvalid && kj < nk && ((tg_mask[b][slot] >> rq) & 1u) != 0u &&
+                      (tg_g[b][slot] * QW4_QSA_RATIO + (kj & 3u)) <= tq;
+            }
+            const float s = s_tg[lr][kj] * c;
+            sv[j] = vis ? s : kQw4NaxNegBig;
+            tmax  = max(tmax, sv[j]);
+        }
+        tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
+        tmax = max(tmax, simd_shuffle_xor(tmax, ushort(2)));
+        const bool any_vis = tmax > -1.0e29f;
+        const float m_new  = any_vis ? max(m_run, tmax) : m_run;
+        const float fac    = any_vis ? exp2(m_run - m_new) : 1.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup); // every S read of this row precedes the in-place P writes
+        float lsum = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 8u; ++j) {
+            const float pe  = (any_vis && (sv[j] > -1.0e29f)) ? exp2(sv[j] - m_new) : 0.0f;
+            const ushort pb = qw4_f2bf(pe);
+            p_base[lr * PST + sub * 8u + j] = as_type<bfloat>(pb);
+            lsum += qw4_bf2f(pb);
+        }
+        lsum += simd_shuffle_xor(lsum, ushort(1));
+        lsum += simd_shuffle_xor(lsum, ushort(2));
+        m_run = m_new;
+        l_run = fma(l_run, fac, lsum);
+        if (sub == 0u) {
+            row_f[lr] = fac;
+        }
+    };
+
+    // Front half of a step: K -> kv_tg | S = Q K^T | V -> kv_tg + softmax. Ends after the barrier that publishes
+    // P / row_f (the caller then issues the next step's loads and runs pv()).
+    auto front = [&](const bool phase_b, const uint nk, const uint kp0, const uint b) {
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < 4u; ++u) {
+            *reinterpret_cast<threadgroup uint4*>(&kv_tg[kk][d0 + u * 8u]) = kr[u];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qk();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < 4u; ++u) {
+            *reinterpret_cast<threadgroup uint4*>(&kv_tg[kk][d0 + u * 8u]) = vr[u];
+        }
+        softmax(phase_b, nk, kp0, b);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    auto pv = [&]() {
+        if (pv_live) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                if (o0.is_valid_element(i)) {
+                    const float f = row_f[rb * 16u + uint(o0.get_multidimensional_index(i)[1])];
+                    o0[i] *= f;
+                    o1[i] *= f;
+                }
+            }
+            pv_op.run(tP, tV0, o0);
+            pv_op.run(tP, tV1, o1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+
+    // Phase A: the selected groups of the tile, ascending, window by window.
+    const uint cg_last = (t_last + 1u) / QW4_QSA_RATIO;
+    uint cnt_q[BQ];
+    uint cmax = 0u;
+    _Pragma("clang loop unroll(full)")
+    for (uint qi = 0u; qi < BQ; ++qi) {
+        const uint cq = sel_count[r0 + min(qi, nq - 1u)];   // clamped: never addresses rows past the tile
+        cnt_q[qi] = qi < nq ? cq : 0u;
+        cmax = max(cmax, cnt_q[qi]);
+    }
+    for (w0 = 0u; w0 < cg_last; w0 += WG) {
+        wn  = min(WG, cg_last - w0);
+        cur = 0u;
+        for (uint i = tid; i < (wn + 3u) / 4u; i += 256u) {
+            atomic_store_explicit(&bm[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint base = 0u; base < cmax; base += 512u) {
+            uint gv[2][BQ];
+            _Pragma("clang loop unroll(full)")
+            for (uint qi = 0u; qi < BQ; ++qi) {
+                device const int* srow = sel + ulong(r0 + min(qi, nq - 1u)) * p.sel_stride;
+                _Pragma("clang loop unroll(full)")
+                for (uint h2 = 0u; h2 < 2u; ++h2) {
+                    const uint idx = base + tid + 256u * h2;
+                    gv[h2][qi] = idx < cnt_q[qi] ? uint(srow[idx]) : 0xFFFFFFFFu;
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint qi = 0u; qi < BQ; ++qi) {
+                _Pragma("clang loop unroll(full)")
+                for (uint h2 = 0u; h2 < 2u; ++h2) {
+                    const uint gl = gv[h2][qi] - w0;  // wraps for groups below the window
+                    if (gv[h2][qi] >= w0 && gl < wn) {
+                        atomic_fetch_or_explicit(&bm[gl >> 2], (1u << qi) << ((gl & 3u) * 8u), memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            merge(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint b = 0u;
+        if (tg_ng[0] == 0u) {
+            continue;
+        }
+        issue_union(0u);
+        for (;;) {
+            if (sg == 0u) {
+                merge(b ^ 1u);
+            }
+            front(false, tg_ng[b] * QW4_QSA_RATIO, 0u, b);
+            const uint nn = tg_ng[b ^ 1u];
+            if (nn != 0u) {
+                issue_union(b ^ 1u);
+            }
+            pv();
+            b ^= 1u;
+            if (nn == 0u) {
+                break;
+            }
+        }
+    }
+
+    // Phase B: trailing ungrouped / partial-group keys [tail0_min, t_last] (<= 11 keys: one step).
+    const uint tail0_min = ((t_a + 1u) / QW4_QSA_RATIO) * QW4_QSA_RATIO;
+    for (uint kp0 = tail0_min; kp0 <= t_last; kp0 += BK) {
+        const uint kpos = kp0 + kk;
+        issue_at(kpos <= t_last, kpos);
+        front(true, 0u, kp0, 0u);
+        pv();
+    }
+
+    if (sub == 0u) {
+        row_f[lr] = l_run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!pv_live) {
+        return;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+        if (!o0.is_valid_element(i)) {
+            continue;
+        }
+        const auto cc  = o0.get_multidimensional_index(i);
+        const uint row = rb * 16u + uint(cc[1]);
+        const uint g   = row >> 3;
+        const uint qi  = row & 7u;
+        if (g >= G || qi >= nq) {
+            continue;
+        }
+        const uint h     = kvh * G + g;
+        const float lsum = row_f[row];
+        const ulong r    = ulong(r0 + qi);
+        const uint dA    = dh * 128u + uint(cc[0]);
+        const uint dB    = dA + 64u;
+        const ulong gb   = r * p.g_row_stride + ulong(h) * p.g_head_stride;
+        const ulong ob   = r * p.o_row_stride + ulong(h) * p.o_head_stride;
+        const float oa   = qw4_rA(precise::divide(o0[i], lsum));
+        const float obv  = qw4_rA(precise::divide(o1[i], lsum));
+        out[ob + dA] = qw4_f2bf(oa * qw4_rA(qw4_nax_sigmoid(qw4_bf2f(gate[gb + dA]))));
+        out[ob + dB] = qw4_f2bf(obv * qw4_rA(qw4_nax_sigmoid(qw4_bf2f(gate[gb + dB]))));
     }
 }

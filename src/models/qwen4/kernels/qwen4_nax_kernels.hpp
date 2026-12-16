@@ -76,6 +76,9 @@ enum class NaxKernel : uint32_t {
     HcUpMix16x64Sp2Tap,
     HcUpMix16x64Sp2Wht,
     HcUpMix16x64Sp2TapWht,
+    AttnSparseBq8G8P6r,   // P6R p6r_qsa16k: QSA sparse BQ = 8 x G <= 8, BK = 32, threadgroup bitmap union (256T)
+    GdnPrepP6r,           // P6R p6r_gdn_mixed: guarded-FP16 single-pass prep (FP32 L / T / U / gamma)
+    GdnScanP6r,           // P6R p6r_gdn_mixed: guarded-FP16 W S / Q' S / Aqk V_new + split-BF16 K'^T V_new scan
     Count
 };
 
@@ -128,7 +131,21 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_hc_up_mix_nax_16x64_sp2_tap",
     "qw4_hc_up_mix_nax_16x64_sp2_wht128",
     "qw4_hc_up_mix_nax_16x64_sp2_tap_wht128",
+    "qw4_attn_prefill_nax_sparse_bq8g8_p6r",
+    "qw4_gdn_prefill_nax_prep_p6r",
+    "qw4_gdn_prefill_nax_scan_p6r",
 };
+
+// P6R QSA sparse dispatch: absolute positions t < kP6rQsaBq32Cutoff use bq32, later ones bq8g8_p6r (8-token
+// tiles on the absolute pos / 8 grid). Multiple of 64 (64-grid chunk invariance). Paired GPU ABBA of
+// `test_qwen4_nax p6r_qsa_bench` (M5 Max, H = 16, Hk = 2, D = 256, budget 512, rows = 2048), bq32 / bq8g8:
+// pos0 2048: 1.10x correlated selections, 0.99x (tie) independent; 4096: 1.33x / 1.02x; 8192-14336: 1.53-1.62x /
+// 1.17-1.48x. bq8g8 is never slower than bq32 for sparse rows, so every sparse row (t > 2050) takes bq8g8 and bq32
+// keeps no range; the cutoff stays as a tunable (DYNAMO_P6M_QSA_CUTOFF). bq4g8 / bq2g8 are not used under P6R:
+// bq8g8 beats bq2g8 by 1.20-1.54x on correlated selections at every measured pos0 (see the report for the
+// independent-selection caveat at >= 8K).
+inline constexpr uint32_t kP6rQsaBq32Cutoff = 2048u;
+inline constexpr uint32_t kP6rQsaBq = 8u;
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
 //   m5_gather : per-tile MoE gather, BF16 copy only for Path B tiles   (off: M4 per-row BF16 + half gather)
@@ -150,6 +167,14 @@ struct Qwen4NaxOpts {
     bool     p6q_hc_a8          = true;  // !DYNAMO_NO_P6Q_HC_A8: hc_read_nax() a8 epilogue in the up-mix (off: + wht_i8s)
     bool     p6q_a8_nax         = true;  // !DYNAMO_NO_P6Q_A8_NAX: match DqKernels::wht_i8s_prefill IEEE-strict Wht128Q8Rows
     bool     p6q_hc_opt         = true;  // !DYNAMO_NO_P6Q_HC_OPT: hc_read_nax <= 16-row passes use the SP = 2 up-mix (0-bit)
+    // P6R (AGENTS.md §7 rollback flags). Both new paths engage only while every older QSA / GDN switch is at its
+    // production default, so any older rollback flag (or a test pinning one) still gets exactly its old dispatch.
+    //   p6r_qsa16k: attention() sparse rows with t < p6r_qsa_bq32_cutoff -> bq32, the rest -> bq8g8_p6r
+    //               (off: the P6L / P6M dispatch, bq32 < p6m_qsa_bq32_cutoff <= [bq4g8 < 6144 <=] bq2g8).
+    //   p6r_gdn_mixed: gdn_chunk() prep_p6r + scan_p6r (off: prep / prep_p6m + scan_p6p / scan).
+    bool     p6r_qsa16k         = true;  // !DYNAMO_NO_P6R_QSA16K
+    uint32_t p6r_qsa_bq32_cutoff = kP6rQsaBq32Cutoff; // DYNAMO_P6M_QSA_CUTOFF overrides it too (multiple of 64)
+    bool     p6r_gdn_mixed      = true;  // !DYNAMO_NO_P6R_GDN_MIXED
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -439,6 +464,9 @@ public:
     Status moe_combine_inv(MetalCommandStream& s, const NaxMoeCombineInvArgs& a) const;
 
     // GatedDeltaNet chunked prefill (absolute 64-grid; cold == resumed bitwise at every multiple of 64).
+    // P6R (opts().p6r_gdn_mixed with p6p_gdn_prefill on and p6m_gdn_split off): prep_p6r + scan_p6r, guarded
+    // single-pass FP16 NAX products with FP32 L / T / U / S and a split-BF16 state update (state vs FP64 oracle
+    // <= 3e-4 rel_l2 contract); otherwise prep / prep_p6m + scan_p6p / scan (full split precision).
     Status gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) const;
 
     // P6P fused pre-conv + SiLU + conv_state_out + l2norm + split-precision plane populate (0-bit == conv + norm).
@@ -452,6 +480,9 @@ public:
     //   a.sparse = true : rows with t <= 4 * budget_groups + 2 are dense causal (contract §6.5 dense regime),
     //                     later rows attend the QSA-selected groups + the incomplete-group tail (sel / sel_count
     //                     from Qwen4Kernels::qsa_topk). Requires head_dim == 256 and page_tokens % 32 == 0.
+    //   Sparse kernel choice (by ABSOLUTE position, so 64-grid chunking is bit-neutral): P6R (opts().p6r_qsa16k,
+    //   H / Hk <= 8) bq32 below p6r_qsa_bq32_cutoff and qw4_attn_prefill_nax_sparse_bq8g8_p6r above; otherwise
+    //   the P6L / P6M bq32 / [bq4g8] / bq2g8 split.
     Status attention(MetalCommandStream& s, const AttnArgs& a, uint32_t budget_groups = kQsaBudgetGroups) const;
 
     // P6o fused HcRead (see NaxHcReadArgs). `k` encodes the shared qw4_rmsnorm (and the rollback chain's IEEE

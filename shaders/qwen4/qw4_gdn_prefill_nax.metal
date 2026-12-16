@@ -26,6 +26,8 @@
 //   qw4_gdn_prefill_nax_prep_p6m  drop-in prep variant: single BF16 hi pass for KK / QK / U / W (6 vs 16 NAX
 //                             passes), everything feeding the FP32 state path otherwise as in _prep
 //   qw4_gdn_prefill_nax_prep_p6n / _scan_p6n  P6N 16 KiB drop-ins, 0-bit identical to _prep / _scan
+//   qw4_gdn_prefill_nax_prep_p6r / _scan_p6r  P6R guarded-FP16 mixed precision (own record layout; see the P6R
+//                             block at the end of this file): prep 11 -> 5 NAX passes, scan 12 -> 6
 // Workspace (bytes): khi | klo | qhi | qlo [t_pad, Hk, 128] BF16 | vpad [t_pad, Hv, 128] BF16
 //                    | records [n_chunks, Hv] x QW4_NAX_GDN_REC_BYTES (256-B aligned)
 
@@ -1626,6 +1628,564 @@ kernel void qw4_gdn_prefill_nax_scan_p6p(
         }
 
         // (d) S <- e^gamma_63 S + K'^T V_new.
+        const float sdec = precise::exp(glast);
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < S.get_capacity(); ++i) {
+            S[i] *= sdec;
+        }
+        op_s.run(tKh, tNhi, S);
+        op_s.run(tKh, tNlo, S);
+        op_s.run(tKl, tNhi, S);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    tensor<device float, extents<int, SW, 128>, tensor_inline> tS1(state_out + sbase, extents<int, SW, 128>(),
+                                                                   array<int, 2>{1, int(QW4_GDN_DV)});
+    S.store(tS1);
+}
+
+// =========================================================================================================
+// P6R (p6r_gdn_mixed; rollback DYNAMO_NO_P6R_GDN_MIXED=1): guarded-FP16 mixed-precision prep + scan.
+//
+// Kept FP32 / exact (no drift source): gamma / e^gamma / Gamma, L, T = (I - L)^-1 (FP32 forward substitution),
+// U = T diag(beta) V (2-pass split BF16, V exact BF16), the recurrent state S (FP32 cooperative tensor for the
+// whole call), every accumulation (NAX FP32 accumulate), and the state update S <- e^gamma_63 S + K'^T V_new
+// (3-pass split BF16 exactly as _scan_p6p: the one product whose rounding is integrated into S every chunk).
+// Single-pass FP16 x FP16 NAX (FP32 accumulate; FP16 carries 11 significant bits vs BF16's 8) with exact
+// power-of-two guards so no operand can leave the FP16 range (|x| <= 65504) or sink into its subnormals:
+//   prep:  KK = Khat Khat^T, QK = (2^8 Qhat) Khat^T (|khat| <= 1, |qhat| <= 128^-0.5: fixed scale only),
+//          W = T' Khat with T' = T diag(beta e^gamma) scaled per ROW by 2^-e_i (row amax -> [2^7, 2^8), so
+//          |W16| <= 64 * 2^8 = 2^14); the record keeps 2^e_i.
+//   scan:  W S and (2^8 Qhat) S with S16 = S * 2^-eS (per threadgroup and chunk, amax -> [2^14, 2^15));
+//          Aqk V_new with A16 = 2^8 Aqk and V16 = V_new * 2^-eV (same rule). e^gamma_i and 2^e_i are applied
+//          to the FP32 accumulator rows; the shifts are exact, so only the FP16 operand roundings remain.
+// Every scale depends only on (this chunk's inputs, incoming FP32 state): [0, 128) == [0, 64) + [64, 128) bitwise.
+// NAX passes per (chunk, head): prep 11 -> 5 (KK 1, QK 1, U 2, W 1); scan 12 -> 6 (W S 1, Q S 1, A V 1, K'^T V 3).
+//
+// Record (inside QW4_NAX_GDN_REC_BYTES; FP16 planes reuse the 2-byte *_HI slots):
+//   W16   @ W_HI   half [64][128]  W_i * 2^-e_i              AUX @ W_LO  float [64] 2^e_i | float [64] e^gamma_i
+//   QH16  @ QP_HI  half [64][128]  2^8 Qhat                  KP_HI | KP_LO  bf16 split K' (as _prep)
+//   A16   @ A_HI   half [64][64]   2^8 Aqk                   U @ U float [64][128], gamma @ GAM float [64]
+// =========================================================================================================
+constant constexpr uint  kQw4P6rRecAux = QW4_NAX_GDN_W_LO;
+constant constexpr float kQw4P6rQs     = 256.0f;      // fixed 2^8 prescale of qhat / Aqk
+constant constexpr float kQw4P6rQsInv  = 0.00390625f; // 2^-8
+
+// 2^e as an FP32 bit pattern (exact; e in [-126, 127]).
+static inline float qw4_p6r_pow2(int e) {
+    return as_type<float>(uint(127 + e) << 23);
+}
+
+// Shift e such that amax * 2^-e lies in [2^(top-1), 2^top) (0 for a zero / subnormal amax), clamped to +-lim.
+// Pure integer exponent arithmetic on the bit pattern (fast-math safe).
+static inline int qw4_p6r_shift(float amax, int top, int lim) {
+    const uint bits = as_type<uint>(amax) & 0x7FFFFFFFu;
+    if (bits < 0x00800000u) {
+        return 0;
+    }
+    return clamp(int(bits >> 23) - 127 + 1 - top, -lim, lim);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_gdn_prefill_nax_prep_p6r. Buffers / grid as qw4_gdn_prefill_nax_prep: (n_chunks, Hv) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_gdn_prefill_nax_prep_p6r(
+    device const float*       beta [[buffer(0)]],
+    device const float*       g    [[buffer(1)]],
+    device uchar*             ws   [[buffer(2)]],
+    constant Qw4NaxGdnParams& p    [[buffer(3)]],
+    uint2                     tg   [[threadgroup_position_in_grid]],
+    uint                      tid  [[thread_index_in_threadgroup]],
+    uint                      sg   [[simdgroup_index_in_threadgroup]],
+    uint                      lane [[thread_index_in_simdgroup]])
+{
+    static_assert(QW4_NAX_GDN_PREP_THREADS == 256u, "prep_p6r row ownership assumes 256 threads");
+    threadgroup float tg_L[kQw4GdnC * kQw4GdnC];   // L -> T (FP32); aliased: FP16 / BF16 operand tiles
+    threadgroup float tg_X[3u * 16u * 16u];
+    threadgroup float tg_beta[kQw4GdnC];
+    threadgroup float tg_gam[kQw4GdnC];
+    threadgroup float tg_eq[kQw4GdnC];
+    threadgroup float tg_ek[kQw4GdnC];
+    threadgroup float tg_rmax[kQw4GdnC][2];
+
+    const uint c  = tg.x;
+    const uint j  = tg.y;
+    const uint hk = j / max(p.hv / p.hk, 1u);
+    const Qw4GdnPlanes P = qw4_gdn_planes(ws, p);
+    device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
+    device float* gam_out = reinterpret_cast<device float*>(rec + QW4_NAX_GDN_GAM);
+    device float* aux = reinterpret_cast<device float*>(rec + kQw4P6rRecAux);
+
+    // 1. beta, gamma (identical to _prep); e^gamma also into the record for the scan.
+    if (tid < kQw4GdnC) {
+        const uint t = c * kQw4GdnC + tid;
+        tg_beta[tid] = (t < p.tokens) ? beta[ulong(t) * p.hv + j] : 0.0f;
+        tg_gam[tid]  = (t < p.tokens) ? g[ulong(t) * p.hv + j] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float acc = 0.0f;
+        for (uint i = 0u; i < kQw4GdnC; ++i) {
+            acc += tg_gam[i];
+            tg_gam[i] = acc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < kQw4GdnC) {
+        gam_out[tid] = tg_gam[tid];
+        tg_eq[tid] = precise::exp(tg_gam[tid]);
+        tg_ek[tid] = precise::exp(tg_gam[kQw4GdnC - 1u] - tg_gam[tid]);
+        aux[kQw4GdnC + tid] = tg_eq[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong kq_row = ulong(p.hk) * QW4_GDN_DK;
+    const ulong kq0    = (ulong(c) * kQw4GdnC * p.hk + hk) * QW4_GDN_DK;
+    threadgroup half* h_a = reinterpret_cast<threadgroup half*>(tg_L);   // [64][64] FP16 tile
+    threadgroup half* h_b = h_a + kQw4GdnC * kQw4GdnC;                  // [64][64] FP16 tile
+    using tsh = tensor<threadgroup half, extents<int, 64, 64>, tensor_inline>;
+    tsh tHa(h_a, extents<int, 64, 64>(), array<int, 2>{1, 64});
+    tsh tHb(h_b, extents<int, 64, 64>(), array<int, 2>{1, 64});
+
+    // 2 + 3. Per 64-dim half: Khat / 2^8 Qhat -> FP16 tiles (+ the QH16 and split K' record planes), then
+    //        KK += Khat Khat^T and QK += (2^8 Qhat) Khat^T (single-pass FP16 NAX, FP32 accumulate).
+    constexpr auto desc_t = matmul2d_descriptor(64, 64, 64, false, true, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_t, execution_simdgroups<kQw4PrepSG>> op_t;
+    auto kk = op_t.template get_destination_cooperative_tensor<tsh, tsh, float>();
+    auto qk = op_t.template get_destination_cooperative_tensor<tsh, tsh, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < kk.get_capacity(); ++i) {
+        if (kk.is_valid_element(i)) {
+            kk[i] = 0.0f;
+            qk[i] = 0.0f;
+        }
+    }
+    {
+        device ushort* qh16  = reinterpret_cast<device ushort*>(rec + QW4_NAX_GDN_QP_HI);
+        device ushort* kp_hi = reinterpret_cast<device ushort*>(rec + QW4_NAX_GDN_KP_HI);
+        device ushort* kp_lo = reinterpret_cast<device ushort*>(rec + QW4_NAX_GDN_KP_LO);
+        for (uint dh = 0u; dh < 2u; ++dh) {
+            for (uint e4 = tid; e4 < kQw4GdnC * 64u / 4u; e4 += kQw4PrepT) {
+                const uint i   = e4 >> 4;
+                const uint col = (e4 & 15u) * 4u;
+                const uint d   = dh * 64u + col;
+                const ulong pi = kq0 + ulong(i) * kq_row + d;
+                float qh[4];
+                float ql[4];
+                float kh[4];
+                float kl[4];
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.qhi + pi), qh);
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.qlo + pi), ql);
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.khi + pi), kh);
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.klo + pi), kl);
+                const float ek = tg_ek[i];
+                ushort qa[4];
+                ushort ka[4];
+                ushort kb[4];
+                for (uint q = 0u; q < 4u; ++q) {
+                    const half hq = half((qh[q] + ql[q]) * kQw4P6rQs);
+                    const float kv = kh[q] + kl[q];
+                    h_a[i * 64u + col + q] = hq;
+                    h_b[i * 64u + col + q] = half(kv);
+                    qa[q] = as_type<ushort>(hq);
+                    bfloat a;
+                    bfloat b;
+                    qw4_nax_split(kv * ek, a, b);
+                    ka[q] = as_type<ushort>(a);
+                    kb[q] = as_type<ushort>(b);
+                }
+                const uint e = i * QW4_GDN_DK + d;
+                *reinterpret_cast<device uint2*>(qh16 + e)  = uint2(uint(qa[0]) | (uint(qa[1]) << 16), uint(qa[2]) | (uint(qa[3]) << 16));
+                *reinterpret_cast<device uint2*>(kp_hi + e) = uint2(uint(ka[0]) | (uint(ka[1]) << 16), uint(ka[2]) | (uint(ka[3]) << 16));
+                *reinterpret_cast<device uint2*>(kp_lo + e) = uint2(uint(kb[0]) | (uint(kb[1]) << 16), uint(kb[2]) | (uint(kb[3]) << 16));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op_t.run(tHb, tHb, kk);
+            op_t.run(tHa, tHb, qk);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // L (FP32, TG) and A16 = 2^8 Aqk (record); masks applied before exp as in _prep.
+    {
+        auto ah = op_t.template get_destination_cooperative_tensor<tsh, tsh, half>();
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < kk.get_capacity(); ++i) {
+            if (!kk.is_valid_element(i)) {
+                continue;
+            }
+            const auto cc = kk.get_multidimensional_index(i);
+            const uint jj = uint(cc[0]);
+            const uint ii = uint(cc[1]);
+            const bool low = jj <= ii;
+            const float dec = low ? precise::exp(tg_gam[ii] - tg_gam[jj]) : 0.0f;
+            tg_L[ii * kQw4GdnC + jj] = (jj < ii) ? -((kk[i] * tg_beta[ii]) * dec) : 0.0f;
+            ah[i] = half(low ? qk[i] * dec : 0.0f);
+        }
+        tensor<device half, extents<int, 64, 64>, tensor_inline> tA(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_A_HI),
+                                                                    extents<int, 64, 64>(), array<int, 2>{1, 64});
+        ah.store(tA);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. T = (I - L)^-1 in place (identical to _prep: fixed FP32 order).
+    if ((tid >> 5) < 4u) {
+        const uint b = tid >> 5;
+        const uint l = tid & 31u;
+        threadgroup const float* Lb = tg_L + (16u * b) * kQw4GdnC + 16u * b;
+        float col[16];
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < 16u; ++r) {
+            float acc = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (uint m = 0u; m < r; ++m) {
+                acc = fma(Lb[r * kQw4GdnC + m], col[m], acc);
+            }
+            col[r] = (r > l) ? acc : ((r == l) ? 1.0f : 0.0f);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (l < 16u) {
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < 16u; ++r) {
+                tg_L[(16u * b + r) * kQw4GdnC + 16u * b + l] = col[r];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint a = 1u; a < 4u; ++a) {
+        for (uint e = tid; e < a * 256u; e += kQw4PrepT) {
+            const uint b   = e >> 8;
+            const uint row = 16u * a + ((e >> 4) & 15u);
+            const uint cj  = 16u * b + (e & 15u);
+            float acc = 0.0f;
+            for (uint m = 16u * b; m < 16u * a; ++m) {
+                acc = fma(tg_L[row * kQw4GdnC + m], tg_L[m * kQw4GdnC + cj], acc);
+            }
+            tg_X[e] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < a * 256u; e += kQw4PrepT) {
+            const uint b = e >> 8;
+            const uint r = (e >> 4) & 15u;
+            const uint q = e & 15u;
+            const uint row = 16u * a + r;
+            float acc = 0.0f;
+            for (uint m = 0u; m <= r; ++m) {
+                acc = fma(tg_L[row * kQw4GdnC + 16u * a + m], tg_X[(b << 8) + (m << 4) + q], acc);
+            }
+            tg_L[row * kQw4GdnC + 16u * b + q] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 5. T = L + I into registers (thread owns elements e = tid + 256 s: row (tid >> 6) + 4 s, column tid & 63).
+    float Treg[kQw4PrepTr];
+    for (uint s = 0u; s < kQw4PrepTr; ++s) {
+        const uint e = tid + kQw4PrepT * s;
+        const uint i = e >> 6;
+        const uint jj = e & 63u;
+        Treg[s] = (i == jj) ? 1.0f : ((jj < i) ? tg_L[e] : 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. U = (T diag(beta)) V (V exact BF16: 2-pass split BF16, identical to _prep).
+    {
+        threadgroup bfloat* t_hi = reinterpret_cast<threadgroup bfloat*>(tg_L);
+        threadgroup bfloat* t_lo = t_hi + kQw4GdnC * kQw4GdnC;
+        using ttg = tensor<threadgroup bfloat, extents<int, 64, 64>, tensor_inline>;
+        ttg tThi(t_hi, extents<int, 64, 64>(), array<int, 2>{1, 64});
+        ttg tTlo(t_lo, extents<int, 64, 64>(), array<int, 2>{1, 64});
+        constexpr auto desc_n = matmul2d_descriptor(64, 64, 64, false, false, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_n, execution_simdgroups<kQw4PrepSG>> op_n;
+        using tdev_n = tensor<device bfloat, extents<int, 64, 64>, tensor_inline>;
+        for (uint s = 0u; s < kQw4PrepTr; ++s) {
+            const uint e = tid + kQw4PrepT * s;
+            bfloat a;
+            bfloat b;
+            qw4_nax_split(Treg[s] * tg_beta[e & 63u], a, b);
+            t_hi[e] = a;
+            t_lo[e] = b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong v_row = ulong(p.hv) * QW4_GDN_DV;
+        device bfloat* v0 = P.vpad + (ulong(c) * kQw4GdnC * p.hv + j) * QW4_GDN_DV;
+        device float* U = reinterpret_cast<device float*>(rec + QW4_NAX_GDN_U);
+        for (uint nh = 0u; nh < 2u; ++nh) {
+            tdev_n tV(v0 + nh * 64u, extents<int, 64, 64>(), array<int, 2>{1, int(v_row)});
+            auto ct = op_n.template get_destination_cooperative_tensor<ttg, tdev_n, float>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+                if (ct.is_valid_element(i)) {
+                    ct[i] = 0.0f;
+                }
+            }
+            op_n.run(tThi, tV, ct);
+            op_n.run(tTlo, tV, ct);
+            tensor<device float, extents<int, 64, 64>, tensor_inline> tU(U + nh * 64u, extents<int, 64, 64>(),
+                                                                         array<int, 2>{1, int(QW4_GDN_DV)});
+            ct.store(tU);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 7. W = T' Khat, T' = T diag(beta e^gamma) row-scaled by 2^-e_i (row amax -> [2^7, 2^8)): single-pass FP16.
+    {
+        const uint jj = tid & 63u;
+        const float cj = tg_beta[jj] * tg_eq[jj];
+        float tv[kQw4PrepTr];
+        for (uint s = 0u; s < kQw4PrepTr; ++s) {
+            tv[s] = Treg[s] * cj;
+            const float rm = simd_max(abs(tv[s]));
+            if (lane == 0u) {
+                tg_rmax[(tid >> 6) + 4u * s][sg & 1u] = rm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0u; s < kQw4PrepTr; ++s) {
+            const uint i = (tid >> 6) + 4u * s;
+            const int ei = qw4_p6r_shift(max(tg_rmax[i][0], tg_rmax[i][1]), 8, 60);
+            h_a[tid + kQw4PrepT * s] = half(tv[s] * qw4_p6r_pow2(-ei));
+            if (jj == 0u) {
+                aux[i] = qw4_p6r_pow2(ei);
+            }
+        }
+    }
+    {
+        constexpr auto desc_w = matmul2d_descriptor(64, 64, 64, false, false, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_w, execution_simdgroups<kQw4PrepSG>> op_w;
+        device half* w16 = reinterpret_cast<device half*>(rec + QW4_NAX_GDN_W_HI);
+        for (uint nh = 0u; nh < 2u; ++nh) {
+            for (uint e4 = tid; e4 < kQw4GdnC * 64u / 4u; e4 += kQw4PrepT) {
+                const uint i   = e4 >> 4;
+                const uint col = (e4 & 15u) * 4u;
+                const ulong pi = kq0 + ulong(i) * kq_row + nh * 64u + col;
+                float kh[4];
+                float kl[4];
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.khi + pi), kh);
+                qw4_unpack4(*reinterpret_cast<device const uint2*>(P.klo + pi), kl);
+                for (uint q = 0u; q < 4u; ++q) {
+                    h_b[i * 64u + col + q] = half(kh[q] + kl[q]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto ct = op_w.template get_destination_cooperative_tensor<tsh, tsh, float>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+                if (ct.is_valid_element(i)) {
+                    ct[i] = 0.0f;
+                }
+            }
+            op_w.run(tHa, tHb, ct);
+            auto ch = op_w.template get_destination_cooperative_tensor<tsh, tsh, half>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+                if (ct.is_valid_element(i)) {
+                    ch[i] = half(ct[i]);
+                }
+            }
+            tensor<device half, extents<int, 64, 64>, tensor_inline> tW(w16 + nh * 64u, extents<int, 64, 64>(),
+                                                                        array<int, 2>{1, int(QW4_GDN_DK)});
+            ch.store(tW);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_gdn_prefill_nax_scan_p6r. Buffers / grid as qw4_gdn_prefill_nax_scan_p6p: (128 / SW, Hv) x 128.
+// Per chunk: (a) S16 = S * 2^-eS | (b) d = W16 S16, o = QH16 S16 (1 pass each); V_new = U - 2^(eS + e_i) d
+// | (c) o = e^gamma_i 2^(eS - 8) o + 2^(eV - 8) (A16 V16) | (d) S <- e^gamma_63 S + K'^T V_new (3-pass split
+// BF16). Threadgroup memory 12 KiB + 32 B (V_new hi | lo alias S16).
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_gdn_prefill_nax_scan_p6r(
+    device uchar*             ws        [[buffer(0)]],
+    device float*             state_in  [[buffer(1)]],
+    device float*             state_out [[buffer(2)]],
+    device ushort*            out       [[buffer(3)]],
+    constant Qw4NaxGdnParams& p         [[buffer(4)]],
+    uint2                     tg        [[threadgroup_position_in_grid]],
+    uint                      sg        [[simdgroup_index_in_threadgroup]],
+    uint                      lane      [[thread_index_in_simdgroup]])
+{
+    constexpr int SW  = int(QW4_NAX_GDN_SW); // 32
+    constexpr int NSG = kQw4ScanSG;          // 4
+    threadgroup half  s16[QW4_GDN_DK * SW];  // S * 2^-eS; V_new hi | lo (BF16 [64][SW] each) alias it
+    threadgroup half  n16[kQw4GdnC * SW];    // V_new * 2^-eV
+    threadgroup float red_s[NSG];
+    threadgroup float red_v[NSG];
+    threadgroup bfloat* n_hi = reinterpret_cast<threadgroup bfloat*>(s16);
+    threadgroup bfloat* n_lo = n_hi + kQw4GdnC * SW;
+
+    const uint slice = tg.x;
+    const uint j     = tg.y;
+    const Qw4GdnPlanes P = qw4_gdn_planes(ws, p);
+    const ulong sbase = ulong(j) * QW4_GDN_DK * QW4_GDN_DV + slice * uint(SW);
+
+    using t_s16  = tensor<threadgroup half, extents<int, SW, 128>, tensor_inline>;
+    using t_n    = tensor<threadgroup bfloat, extents<int, SW, 64>, tensor_inline>;
+    using t_n16  = tensor<threadgroup half, extents<int, SW, 64>, tensor_inline>;
+    using t_r128 = tensor<device bfloat, extents<int, 128, 64>, tensor_inline>;
+    using t_h128 = tensor<device half, extents<int, 128, 64>, tensor_inline>;
+    using t_h64  = tensor<device half, extents<int, 64, 64>, tensor_inline>;
+    t_s16 tS16(s16, extents<int, SW, 128>(), array<int, 2>{1, SW});
+    t_n   tNhi(n_hi, extents<int, SW, 64>(), array<int, 2>{1, SW});
+    t_n   tNlo(n_lo, extents<int, SW, 64>(), array<int, 2>{1, SW});
+    t_n16 tN16(n16, extents<int, SW, 64>(), array<int, 2>{1, SW});
+
+    constexpr auto desc_s = matmul2d_descriptor(128, SW, 64, true, false, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_s, execution_simdgroups<NSG>> op_s;
+    constexpr auto desc_o128 = matmul2d_descriptor(64, SW, 128, false, false, false,
+                                                   matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_o128, execution_simdgroups<NSG>> op_o128;
+    constexpr auto desc_o64 = matmul2d_descriptor(64, SW, 64, false, false, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_o64, execution_simdgroups<NSG>> op_o64;
+
+    auto S = op_s.template get_destination_cooperative_tensor<t_r128, t_n, float>();
+    {
+        tensor<device float, extents<int, SW, 128>, tensor_inline> tS0(state_in + sbase, extents<int, SW, 128>(),
+                                                                       array<int, 2>{1, int(QW4_GDN_DV)});
+        S.load(tS0);
+    }
+
+    for (uint c = 0u; c < p.n_chunks; ++c) {
+        device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
+        t_h128 tW16(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_W_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
+        t_h128 tQ16(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_QP_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
+        t_r128 tKh(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_KP_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
+        t_r128 tKl(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_KP_LO), extents<int, 128, 64>(), array<int, 2>{1, 128});
+        t_h64  tA16(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_A_HI), extents<int, 64, 64>(), array<int, 2>{1, 64});
+        device float* U = reinterpret_cast<device float*>(rec + QW4_NAX_GDN_U);
+        device const float* aux = reinterpret_cast<device const float*>(rec + kQw4P6rRecAux);
+        const float glast = reinterpret_cast<device const float*>(rec + QW4_NAX_GDN_GAM)[kQw4GdnC - 1u];
+
+        // (a) S16 = S * 2^-eS (threadgroup-wide amax of this slice -> [2^14, 2^15)).
+        float lm = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < S.get_capacity(); ++i) {
+            if (S.is_valid_element(i)) {
+                lm = max(lm, abs(S[i]));
+            }
+        }
+        lm = simd_max(lm);
+        if (lane == 0u) {
+            red_s[sg] = lm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int eS = qw4_p6r_shift(max(max(red_s[0], red_s[1]), max(red_s[2], red_s[3])), 15, 64);
+        const float invS = qw4_p6r_pow2(eS);
+        {
+            const float scS = qw4_p6r_pow2(-eS);
+            auto Sh = op_s.template get_destination_cooperative_tensor<t_r128, t_n, half>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < S.get_capacity(); ++i) {
+                if (S.is_valid_element(i)) {
+                    Sh[i] = half(S[i] * scS);
+                }
+            }
+            Sh.store(tS16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // (b) W S and (2^8 Qhat) S (single-pass FP16) -> V_new = U - W S (FP32); O rows -> 2^8 e^gamma_i Qhat S.
+        auto d1 = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, float>();
+        auto o  = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, float>();
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < d1.get_capacity(); ++i) {
+            d1[i] = 0.0f;
+            o[i]  = 0.0f;
+        }
+        op_o128.run(tW16, tS16, d1);
+        op_o128.run(tQ16, tS16, o);
+        lm = 0.0f;
+        {
+            auto ct_u = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, float>();
+            tensor<device float, extents<int, SW, 64>, tensor_inline> tU(
+                U + slice * uint(SW), extents<int, SW, 64>(), array<int, 2>{1, int(QW4_GDN_DV)});
+            ct_u.load(tU);
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < d1.get_capacity(); ++i) {
+                if (d1.is_valid_element(i)) {
+                    const uint r   = uint(d1.get_multidimensional_index(i)[1]);
+                    const float vn = ct_u[i] - d1[i] * (invS * aux[r]);
+                    d1[i] = vn;
+                    lm = max(lm, abs(vn));
+                    o[i] *= invS * aux[kQw4GdnC + r];
+                }
+            }
+        }
+        lm = simd_max(lm);
+        if (lane == 0u) {
+            red_v[sg] = lm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // all S16 reads done (aliased below); red_v published
+        const int eV = qw4_p6r_shift(max(max(red_v[0], red_v[1]), max(red_v[2], red_v[3])), 15, 64);
+        const float scV = qw4_p6r_pow2(-eV);
+        {
+            auto nh = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, bfloat>();
+            auto nl = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, bfloat>();
+            auto n6 = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, half>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < d1.get_capacity(); ++i) {
+                if (d1.is_valid_element(i)) {
+                    bfloat a;
+                    bfloat b;
+                    qw4_nax_split(d1[i], a, b);
+                    nh[i] = a;
+                    nl[i] = b;
+                    n6[i] = half(d1[i] * scV);
+                }
+            }
+            nh.store(tNhi);
+            nl.store(tNlo);
+            n6.store(tN16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // (c) O = 2^(eV - 8) ( 2^-eV (2^8 Q' S) + A16 V16 ) -> out (valid rows only).
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+            o[i] *= scV;
+        }
+        op_o64.run(tA16, tN16, o);
+        {
+            const float post = qw4_p6r_pow2(eV) * kQw4P6rQsInv;
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+                o[i] *= post;
+            }
+        }
+        if ((c + 1u) * kQw4GdnC <= p.tokens) {
+            auto ob = op_o128.template get_destination_cooperative_tensor<t_h128, t_s16, bfloat>();
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+                if (o.is_valid_element(i)) {
+                    ob[i] = qw4_nax_bf(o[i]);
+                }
+            }
+            tensor<device bfloat, extents<int, SW, 64>, tensor_inline> tO(
+                reinterpret_cast<device bfloat*>(out) + (ulong(c) * kQw4GdnC * p.hv + j) * QW4_GDN_DV + slice * uint(SW),
+                extents<int, SW, 64>(), array<int, 2>{1, int(p.hv * QW4_GDN_DV)});
+            ob.store(tO);
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < o.get_capacity(); ++i) {
+                if (!o.is_valid_element(i)) {
+                    continue;
+                }
+                const auto cc = o.get_multidimensional_index(i);
+                const uint t = c * kQw4GdnC + uint(cc[1]);
+                if (t < p.tokens) {
+                    out[(ulong(t) * p.hv + j) * QW4_GDN_DV + slice * uint(SW) + uint(cc[0])] = qw4_f2bf(o[i]);
+                }
+            }
+        }
+
+        // (d) S <- e^gamma_63 S + K'^T V_new (3-pass split BF16, as _scan_p6p).
         const float sdec = precise::exp(glast);
         _Pragma("clang loop unroll(full)")
         for (uint16_t i = 0; i < S.get_capacity(); ++i) {

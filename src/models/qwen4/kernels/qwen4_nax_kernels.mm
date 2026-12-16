@@ -78,6 +78,16 @@ inline bool env_flag(const char* name) {
     return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
 }
 
+// P6R paths engage only with every older QSA / GDN switch at its production default (see Qwen4NaxOpts).
+inline bool p6r_qsa_on(const Qwen4NaxOpts& o, uint32_t gqa) noexcept {
+    return o.p6r_qsa16k && gqa <= 8u && o.p6l_qsa_bq32 && o.p6l_qsa_bq2g8 && !o.p6l_qsa_force_bq32 &&
+           !o.p6m_qsa_bq4g8;
+}
+
+inline bool p6r_gdn_on(const Qwen4NaxOpts& o) noexcept {
+    return o.p6r_gdn_mixed && o.p6p_gdn_prefill && !o.p6m_gdn_split;
+}
+
 using MoeWs = NaxMoeWorkspaceLayout;
 
 MoeWs moe_ws(uint32_t tokens, uint32_t top_k, uint32_t n_experts, uint32_t d_model, uint32_t d_ff) {
@@ -171,9 +181,14 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6q_hc_a8 = !env_flag("DYNAMO_NO_P6Q_HC_A8");
     opts_.p6q_a8_nax = !env_flag("DYNAMO_NO_P6Q_A8_NAX");
     opts_.p6q_hc_opt = !env_flag("DYNAMO_NO_P6Q_HC_OPT");
+    opts_.p6r_qsa16k = !env_flag("DYNAMO_NO_P6R_QSA16K");
+    opts_.p6r_gdn_mixed = !env_flag("DYNAMO_NO_P6R_GDN_MIXED");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
-        if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
+        if (v >= 0 && v <= 1048576 && (v % 64) == 0) {
+            opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
+            opts_.p6r_qsa_bq32_cutoff = static_cast<uint32_t>(v);
+        }
     }
     ready_ = true;
     return Status::Ok();
@@ -474,15 +489,18 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
         encode(s, pipeline(NaxKernel::GdnNorm), ceil_div(w.t_pad * (2u * a.hk + a.hv), 4u), 1, 1, 128, b, p);
         barrier(s);
     }
+    const bool mixed = p6r_gdn_on(opts_);
     {
         const std::array<BufferView, 3> b = {a.beta, a.g, a.workspace};
-        encode(s, pipeline(opts_.p6m_gdn_split ? NaxKernel::GdnPrepP6m : NaxKernel::GdnPrep),
-               w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
+        const NaxKernel pk = mixed ? NaxKernel::GdnPrepP6r
+                                   : (opts_.p6m_gdn_split ? NaxKernel::GdnPrepP6m : NaxKernel::GdnPrep);
+        encode(s, pipeline(pk), w.n_chunks, a.hv, 1, QW4_NAX_GDN_PREP_THREADS, b, p);
     }
     barrier(s);
     {
         const std::array<BufferView, 4> b = {a.workspace, a.state_in, a.state_out, a.out};
-        const NaxKernel sk = opts_.p6p_gdn_prefill ? NaxKernel::GdnScanP6p : NaxKernel::GdnScan;
+        const NaxKernel sk = mixed ? NaxKernel::GdnScanP6r
+                                   : (opts_.p6p_gdn_prefill ? NaxKernel::GdnScanP6p : NaxKernel::GdnScan);
         encode(s, pipeline(sk), QW4_GDN_DV / QW4_NAX_GDN_SW, a.hv, 1, QW4_NAX_GDN_SCAN_THREADS, b, p);
     }
     return Status::Ok();
@@ -577,7 +595,39 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         p.row_hi = n_dense;
         encode(s, pipeline(NaxKernel::AttnDense), ceil_div(n_dense, QW4_NAX_ATTN_BQ), a.heads, 1, 256, bufs, p);
     }
-    if (sp) {
+    if (sp && p6r_qsa_on(opts_, a.heads / a.hk)) {
+        // P6R: bq32 below the cutoff (needs >= 16 rows in its span, as in the P6L dispatch), bq8g8_p6r above.
+        // Both kernels tile on the absolute position grid and the split point is an absolute multiple of 64, so
+        // every 64-grid chunk decomposition gives the same bits as one call.
+        const uint32_t cut = opts_.p6r_qsa_bq32_cutoff;
+        auto enc_bq8 = [&](uint32_t r_lo, uint32_t r_hi) {
+            p.row_lo = r_lo;
+            p.row_hi = r_hi;
+            const uint32_t t_lo = a.pos0 + r_lo, t_hi = a.pos0 + r_hi - 1u;
+            const uint32_t n_tiles = t_hi / kP6rQsaBq - t_lo / kP6rQsaBq + 1u;
+            encode(s, pipeline(NaxKernel::AttnSparseBq8G8P6r), n_tiles, a.hk, 1, 256, bufs, p);
+        };
+        auto enc_bq32 = [&](uint32_t r_lo, uint32_t r_hi) {
+            p.row_lo = r_lo;
+            p.row_hi = r_hi;
+            const uint32_t t_lo = a.pos0 + r_lo, t_hi = a.pos0 + r_hi - 1u;
+            const uint32_t n_tiles = (t_hi / QW4_NAX_ATTN_BQ) - (t_lo / QW4_NAX_ATTN_BQ) + 1u;
+            encode(s, pipeline(NaxKernel::AttnSparseBq32), n_tiles, a.heads, 1, 256, bufs, p);
+        };
+        const uint32_t abs_lo = a.pos0 + n_dense;
+        const uint32_t abs_hi = a.pos0 + a.rows;
+        const uint32_t r_mid = abs_lo >= cut ? n_dense : (abs_hi <= cut ? a.rows : cut - a.pos0);
+        if (r_mid > n_dense) {
+            if (r_mid - n_dense >= 16u) {
+                enc_bq32(n_dense, r_mid);
+            } else {
+                enc_bq8(n_dense, r_mid); // short span below the cutoff: bq32 needs >= 16 rows (P6L rule)
+            }
+        }
+        if (r_mid < a.rows) {
+            enc_bq8(r_mid, a.rows);
+        }
+    } else if (sp) {
         // Hybrid QSA sparse dispatch (64-grid invariant: split boundaries are multiples of 64).
         const uint32_t bq32_cutoff = opts_.p6m_qsa_bq32_cutoff;
         const uint32_t gqa = a.heads / a.hk;
