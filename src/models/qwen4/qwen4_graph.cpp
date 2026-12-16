@@ -677,7 +677,7 @@ struct Qwen4Engine::Impl {
     //   p6r_fv_min_rows     : DYNAMO_P6R_FV_MIN_ROWS (2..16, default 4) -> Fast-Verify frame gate
     //   no_p6r_fv_a8        : DYNAMO_NO_P6R_FV_A8=1        -> Fast-Verify never takes the A8 BM=16 tile (hook)
     //   no_p6r_sampled_fuse : DYNAMO_NO_P6R_SAMPLED_FUSE=1 -> T > 0 spec steps never fuse the next draft chain
-    bool no_p6r_spec_r16 = false, no_p6r_fv_a8 = false, no_p6r_sampled_fuse = false;
+    bool no_p6r_spec_r16 = false, no_p6r_fv_a8 = false, no_p6r_sampled_fuse = false, no_p6r_sampled_q4_draft = false;
     uint32_t p6r_max_k = kMaxSpecKLinearR16, p6r_k_step_up = kP6rKStepUp, p6r_fv_min_rows = kP6rFastVerifyMinRows;
     bool p6r_on = false;          // P6R linear rules live (!strict_rows_exact, MTP active, not rolled back; create)
     bool p6r_sampled_fuse = false; // T > 0 Commit + Next-Draft (!strict_rows_exact, MTP, M4 fusion, not rolled back)
@@ -739,7 +739,7 @@ struct Qwen4Engine::Impl {
         MetalBuffer nax_ws;                                  // shared NAX workspace (MoE / GDN)
         MetalBuffer gdn_slots, attn_slots;                   // batched-decode GPU descriptors
         MetalBuffer gdn_conv_slots, gdn_conv_rec_slots, ple_conv_slots, kv_append_slots; // M4/P6i batched conv / KV descriptors
-        MetalBuffer ikeep, qprobs, mb_tokens, mb_count;      // spec verify
+        MetalBuffer ikeep, qprobs, samp_scratch, mb_tokens, mb_count;      // spec verify
         MetalBuffer me, men, mehat, mn, mids, mpos, mh, mlogits, mdraft, ones, mtail_keep; // MTP
         MetalBuffer mtail_next;                              // M4 fused commit: committed MTP tail [0, S_next)
         MetalBuffer mtree_y, mtree_h, mtree_xq, mtree_bval, mtree_bid, mtree_lse, mtree_out; // P6Q Tree-MTP drafting
@@ -1592,6 +1592,7 @@ struct Qwen4Engine::Impl {
             static_assert(kLogitRowBlock >= kMaxSpecKLinearR16, "sc.mlogits rows cover the linear R16 draft chain");
             static_assert(64u >= kMaxSpecRowsLinearR16, "sc.mdraft (256 B) / am_ids cover R16 ids");
             Q4_TRY(alloc_rt(uint64_t(kMaxSpecKSampled) * V * 4, &sc.qprobs));
+            Q4_TRY(alloc_rt(Qwen4Kernels::sample_scratch_bytes(kSampleProbsMaxRows, 1u), &sc.samp_scratch));
             Q4_TRY(alloc_rt(256, &sc.mb_tokens));
             Q4_TRY(alloc_rt(256, &sc.mb_count));
         }
@@ -4299,6 +4300,7 @@ struct Qwen4Engine::Impl {
         Mode       mode = Mode::Prompt; // Prompt: attn_ref blocks (any n) | Decode: attn_decode (n <= 8)
         bool       mixer = false;       // MTP mixer over the n rows -> sc.mh
         bool       mixer_last = false;  // M4: mixer (+ logits) over row n - 1 only -> sc.mh row 0
+        bool       use_q4_head = false; // P6R T > 0: compute logits via rotated Q4-g64 draft head
         BufferView logits;              // valid: + lm_head -> F32 [n, V] (n <= 64)
     };
 
@@ -4405,7 +4407,21 @@ struct Qwen4Engine::Impl {
             barrier();
             Q4_TRY(prof_split("mtp_mixer"));
             if (r.logits.valid()) {
-                Q4_TRY(head_logits(sc.mh.view(), r.logits, hn));
+                if (r.use_q4_head) {
+                    BufferView hx;
+                    Q4_TRY(dq_head_rotate(sc.mh.view(), hn, &hx));
+                    HeadQ4GemvArgs ga{};
+                    ga.x = hx;
+                    ga.q4 = sc.head_q4.view();
+                    ga.scales = sc.head_q4_scale.view();
+                    ga.logits = r.logits;
+                    ga.rows = hn;
+                    ga.vocab = V;
+                    ga.d = D;
+                    Q4_TRY(k.head_q4_gemv(*stream, ga));
+                } else {
+                    Q4_TRY(head_logits(sc.mh.view(), r.logits, hn));
+                }
                 barrier();
                 Q4_TRY(prof_split("mtp_logits"));
             }
@@ -6076,6 +6092,7 @@ struct Qwen4Engine::Impl {
             sap.logits = logits;
             sap.ids = sc.mdraft.view(uint64_t(j + 1u) * 4u, 4u);
             sap.q_probs = sc.qprobs.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
+            sap.scratch = sc.samp_scratch.view();
             sap.rows = 1;
             sap.vocab = V;
             sap.seed = seed ^ kDraftSeedSalt;
@@ -6389,6 +6406,9 @@ struct Qwen4Engine::Impl {
         // HeadScreen draft picks: greedy, screen kernels available, and no full draft logits requested.
         // DynamoQ (no FP8 HeadScreen operand): greedy picks run the rotated Q4-g64 draft head instead.
         const bool screen = greedy && !no_m4_fast_mtp && (screen_allowed() || dq_q4_draft());
+        // P6R T > 0 sampled Q4 drafting: exact Mode B target logits stay INT8, while MTP draft logits use 2x smaller Q4-g64 head.
+        const bool q4_s_draft = !greedy && !cfg.strict_rows_exact && dq_q4_draft() && !no_p6r_sampled_q4_draft &&
+                                (dbg == nullptr || dbg->chain_logits == nullptr);
         Q4_TRY(ensure_cap(*kv, S + Rv, S - 1u));
         refresh_kv_views(*kv);
 
@@ -6412,7 +6432,7 @@ struct Qwen4Engine::Impl {
                 MtpReq r{};
                 r.kv = kv; r.st = st; r.c0 = S - 1u + j; r.n = 1; r.from_last_x = j == 0; r.x_row0 = 0;
                 r.ids = sc.mdraft.view(uint64_t(j) * 4u, 4u); r.positions = sc.mpos.view(uint64_t(j) * 4u);
-                r.mode = Mode::Decode; r.mixer = true;
+                r.mode = Mode::Decode; r.mixer = true; r.use_q4_head = q4_s_draft;
                 if (!scr) r.logits = sc.mlogits.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
                 Q4_TRY(encode_mtp(r));
                 if (j == 0) {
@@ -6528,6 +6548,7 @@ struct Qwen4Engine::Impl {
                 mb.logits = sc.logits.view(); mb.q_probs = sc.qprobs.view(); mb.drafts = sc.mdraft.view(4u);
                 mb.tokens = sc.mb_tokens.view(); mb.count = sc.mb_count.view(); mb.rows = Rv; mb.vocab = V;
                 mb.seed = seed; mb.pos0 = S; mb.temperature = sp->temperature; mb.n_seq = 1;
+                mb.scratch = sc.samp_scratch.view();
                 Q4_TRY(k.spec_verify_mode_b(*stream, mb));
             }
         }
@@ -6668,7 +6689,7 @@ struct Qwen4Engine::Impl {
             MtpReq r{};
             r.kv = kv; r.st = st; r.c0 = S; r.n = m; r.from_last_x = false; r.x_row0 = 0;
             r.save_row = static_cast<int32_t>(m - 1u); r.ids = sc.mids.view(); r.positions = sc.mpos.view();
-            r.mode = Mode::Decode; r.mixer = true; r.mixer_last = true;
+            r.mode = Mode::Decode; r.mixer = true; r.mixer_last = true; r.use_q4_head = q4_s_draft;
             if (!fscr) r.logits = sc.mlogits.view(0, uint64_t(V) * 4u);
             Q4_TRY(encode_mtp(r));
             // Greedy: HeadScreen / argmax pick. P6R T > 0: GPU sample_and_probs (ids + q_probs) at S = S_next.
@@ -6685,7 +6706,7 @@ struct Qwen4Engine::Impl {
                 rj.kv = kv; rj.st = st; rj.c0 = S_next - 1u + j; rj.n = 1; rj.from_last_x = false;
                 rj.x_row0 = j == 1u ? m - 1u : 0u; // the fused row's MTP stream sits at sc.X row m - 1
                 rj.ids = sc.mdraft.view(uint64_t(j) * 4u, 4u); rj.positions = sc.mpos.view(uint64_t(m - 1u + j) * 4u);
-                rj.mode = Mode::Decode; rj.mixer = true;
+                rj.mode = Mode::Decode; rj.mixer = true; rj.use_q4_head = q4_s_draft;
                 if (!fscr) rj.logits = sc.mlogits.view(uint64_t(j) * V * 4u, uint64_t(V) * 4u);
                 Q4_TRY(encode_mtp(rj));
                 Q4_TRY(pick_next(j, rj.logits));
@@ -7449,6 +7470,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6r_spec_r16 = env_flag(kEnvNoP6rSpecR16);
     I.no_p6r_fv_a8 = env_flag(kEnvNoP6rFvA8);
     I.no_p6r_sampled_fuse = env_flag(kEnvNoP6rSampledFuse);
+    I.no_p6r_sampled_q4_draft = env_flag(kEnvNoP6rSampledQ4Draft);
     {
         auto env_clamped = [](const char* n, long lo, long hi, uint32_t def) -> uint32_t {
             const char* ev = std::getenv(n);

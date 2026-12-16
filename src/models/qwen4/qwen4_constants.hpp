@@ -217,5 +217,6 @@ inline constexpr const char* kEnvP6rKStepUp       = "DYNAMO_P6R_K_STEP_UP";     
 inline constexpr const char* kEnvP6rFvMinRows     = "DYNAMO_P6R_FV_MIN_ROWS";      // 2..16 (default 6)
 inline constexpr const char* kEnvNoP6rFvA8        = "DYNAMO_NO_P6R_FV_A8";         // Fast-Verify A8 BM=16 hook off
 inline constexpr const char* kEnvNoP6rSampledFuse = "DYNAMO_NO_P6R_SAMPLED_FUSE";  // T > 0 Commit + Next-Draft off
+inline constexpr const char* kEnvNoP6rSampledQ4Draft = "DYNAMO_NO_P6R_SAMPLED_Q4_DRAFT"; // T > 0 MTP Q4-g64 draft logits off
 
 } // namespace dynamo::qwen4
