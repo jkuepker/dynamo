@@ -79,6 +79,7 @@ enum class NaxKernel : uint32_t {
     AttnSparseBq8G8P6r,   // P6R p6r_qsa16k: QSA sparse BQ = 8 x G <= 8, BK = 32, threadgroup bitmap union (256T)
     GdnPrepP6r,           // P6R p6r_gdn_mixed: guarded-FP16 single-pass prep (FP32 L / T / U / gamma)
     GdnScanP6r,           // P6R p6r_gdn_mixed: guarded-FP16 W S / Q' S / Aqk V_new + split-BF16 K'^T V_new scan
+    AttnSparseBq2G8P6r,   // P6R p6r_qsa16k_v2: 0-bit bq2g8 with a parallel rank-merge union + prefetched gather (256T)
     Count
 };
 
@@ -134,6 +135,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
     "qw4_attn_prefill_nax_sparse_bq8g8_p6r",
     "qw4_gdn_prefill_nax_prep_p6r",
     "qw4_gdn_prefill_nax_scan_p6r",
+    "qw4_attn_prefill_nax_sparse_bq2g8_p6r",
 };
 
 // P6R QSA sparse dispatch: absolute positions t < kP6rQsaBq32Cutoff use bq32, later ones bq8g8_p6r (8-token
@@ -146,6 +148,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(NaxKernel::Count)> 
 // independent-selection caveat at >= 8K).
 inline constexpr uint32_t kP6rQsaBq32Cutoff = 2048u;
 inline constexpr uint32_t kP6rQsaBq = 8u;
+// P6R wave 2 (p6r_qsa16k_v2): qw4_attn_prefill_nax_sparse_bq2g8_p6r takes every row bq2g8 would take (0-bit equal
+// outputs). It holds the tile union in a 1024-entry ushort list: sel_count <= 512 per row and group ids < 65536.
+inline constexpr uint32_t kP6rQsaV2MaxSel = 512u;
+inline constexpr uint32_t kP6rQsaV2MaxGroups = 65536u;
 
 // M5 switches (AGENTS.md §7 rollback): DYNAMO_NO_QW4_M5_NAX_OPT=1 clears every field in init().
 //   m5_gather : per-tile MoE gather, BF16 copy only for Path B tiles   (off: M4 per-row BF16 + half gather)
@@ -175,6 +181,10 @@ struct Qwen4NaxOpts {
     bool     p6r_qsa16k         = false; // DYNAMO_P6R_QSA16K=1 (opt-in; bq8g8 regressed 16K prefill on live 35B)
     uint32_t p6r_qsa_bq32_cutoff = kP6rQsaBq32Cutoff; // DYNAMO_P6M_QSA_CUTOFF overrides it too (multiple of 64)
     bool     p6r_gdn_mixed      = true;  // !DYNAMO_NO_P6R_GDN_MIXED
+    //   p6r_qsa16k_v2: (p6r_qsa16k off, every P6L / P6M QSA switch at its default) the rows the P6L dispatch sends
+    //               to bq2g8 run qw4_attn_prefill_nax_sparse_bq2g8_p6r instead — bit-identical outputs, parallel
+    //               union + prefetched gather (off: bq2g8).
+    bool     p6r_qsa16k_v2      = true;  // !DYNAMO_NO_P6R_QSA16K_V2
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -482,7 +492,8 @@ public:
     //                     from Qwen4Kernels::qsa_topk). Requires head_dim == 256 and page_tokens % 32 == 0.
     //   Sparse kernel choice (by ABSOLUTE position, so 64-grid chunking is bit-neutral): P6R (opts().p6r_qsa16k,
     //   H / Hk <= 8) bq32 below p6r_qsa_bq32_cutoff and qw4_attn_prefill_nax_sparse_bq8g8_p6r above; otherwise
-    //   the P6L / P6M bq32 / [bq4g8] / bq2g8 split.
+    //   the P6L / P6M bq32 / [bq4g8] / bq2g8 split, where opts().p6r_qsa16k_v2 (default) runs the bq2g8 spans on
+    //   the 0-bit-equal qw4_attn_prefill_nax_sparse_bq2g8_p6r (budget_groups <= 512, groups < 65536).
     Status attention(MetalCommandStream& s, const AttnArgs& a, uint32_t budget_groups = kQsaBudgetGroups) const;
 
     // P6o fused HcRead (see NaxHcReadArgs). `k` encodes the shared qw4_rmsnorm (and the rollback chain's IEEE
