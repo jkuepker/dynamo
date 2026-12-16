@@ -73,6 +73,13 @@ static inline float qw4_softcap(float x, float cap) {
     return (cap > 0.0f) ? cap * precise::tanh(precise::divide(x, cap)) : x;
 }
 
+// Gumbel-max score of token i of row position `pos` (qw4_sample's draw; shared VERBATIM by qw4_sample and
+// qw4_sample_and_probs so both kernels compile the identical expression => 0-bit identical ids).
+static inline float qw4_sample_score(float l, uint i, uint pos, uint2 key, float softcap, float inv_temp) {
+    const uint x = qw4_philox4x32_10(uint4(i, pos, 0u, kQw4TagSample), key).x;
+    return qw4_softcap(l, softcap) * inv_temp + qw4_gumbel(x);
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // qw4_argmax. Buffers: 0 logits F32 [R, stride] | 1 ids I32 [R] | 2 max F32 [R] | 3 params. Grid R x 1024.
 // ---------------------------------------------------------------------------------------------------------
@@ -129,8 +136,7 @@ kernel void qw4_sample(
         if (isnan(l) || l == -INFINITY) {
             continue;
         }
-        const uint x = qw4_philox4x32_10(uint4(i, p.pos0 + r, 0u, kQw4TagSample), key).x;
-        const float v = qw4_softcap(l, p.softcap) * p.inv_temp + qw4_gumbel(x);
+        const float v = qw4_sample_score(l, i, p.pos0 + r, key, p.softcap, p.inv_temp);
         if (qw4_better(v, i, bv, bi)) {
             bv = v;
             bi = i;
@@ -139,6 +145,142 @@ kernel void qw4_sample(
     qw4_tg_argmax(bv, bi, tv, ti, tid, sg, lane);
     if (tid == 0u) {
         ids[r] = int(bi);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P6R qw4_sample_and_probs: ONE dispatch per MTP draft step (rows = 1..16 draft rows) that produces BOTH
+//   * ids[r]  : the Gumbel-max categorical draw of qw4_sample (same Philox4x32-10 counter (i, pos0 + r, 0, 'SAMP'),
+//               same key, same NaN / -inf skip, same qw4_sample_score expression, same qw4_better total order and
+//               deterministic argmax) => 0-bit identical to qw4_sample for every row;
+//   * q[r, :] : the exact draft distribution q = softmax(softcap(l) * inv_temp) in FP32 that Mode B needs, replacing
+//               the single-threaded CPU std::exp loop over [rows, V] (qwen4_graph.cpp T > 0 MTP path).
+// q semantics == that CPU loop: NaN / +-inf logits get q = 0; a row with ANY +inf logit (CPU: max = +inf) or with no
+// finite logit is all zeros (sum 0 => q = 0).
+// Accuracy (vs FP64 softmax, |dq| <= 1e-6): the exponent is formed as (c_i - c_max) * inv_temp with c = softcap(l)
+// (NOT c_i * inv_temp - m: at |z| ~ 40 rounding z alone costs ~2e-6 on the large probabilities), exp is precise::exp,
+// the per-thread sums are TwoSum-compensated (hi + lo, exact error terms survive -fno-fast-math), the cross-lane /
+// cross-simdgroup reduction combines (hi, lo) pairs with TwoSum in a fixed order, and q = precise::divide(e, S).
+// Three passes over the row (max + draw | exp + sum, e stored in q | q /= S); pass 2 / 3 touch only the indices the
+// thread itself wrote (no barrier needed between them).
+// Buffers: 0 logits F32 [rows, logit_stride] | 1 ids I32 [rows] | 2 q F32 [rows, q_stride] | 3 Qw4ModeBParams (rows,
+// vocab, logit_stride, q_stride, seed, pos0, inv_temp, softcap; n_seq unused). Grid rows x 1024.
+// ---------------------------------------------------------------------------------------------------------
+static inline void qw4_two_sum(float a, float b, thread float& s, thread float& e) {
+    s = a + b;
+    const float z = s - a;
+    e = (a - (s - z)) + (b - z);
+}
+
+// (hi, lo) += (bh, bl): exact TwoSum of the high parts, low parts summed (commutative in (a, b) => every lane of a
+// butterfly ends with identical bits).
+static inline void qw4_dd_add(thread float& hi, thread float& lo, float bh, float bl) {
+    float s, e;
+    qw4_two_sum(hi, bh, s, e);
+    const float l = (lo + bl) + e;
+    qw4_two_sum(s, l, hi, lo);
+}
+
+kernel void qw4_sample_and_probs(
+    device const float*      logits [[buffer(0)]],
+    device int*              ids    [[buffer(1)]],
+    device float*            q      [[buffer(2)]],
+    constant Qw4ModeBParams& p      [[buffer(3)]],
+    uint                     r      [[threadgroup_position_in_grid]],
+    uint                     tid    [[thread_index_in_threadgroup]],
+    uint                     sg     [[simdgroup_index_in_threadgroup]],
+    uint                     lane   [[thread_index_in_simdgroup]])
+{
+    threadgroup float tv[33];
+    threadgroup uint  ti[33];
+    threadgroup float red_hi[32];
+    threadgroup float red_lo[32];
+    threadgroup uint  red_inf[32];
+    if (r >= p.rows) {
+        return;  // threadgroup-uniform
+    }
+    const uint2 key = uint2(p.seed_lo, p.seed_hi);
+    device const float* row = logits + ulong(r) * p.logit_stride;
+    device float* qrow = q + ulong(r) * p.q_stride;
+
+    // Pass 1: qw4_sample's draw (verbatim loop) + max of c = softcap(l) over finite logits + any(+inf).
+    float bv = -INFINITY;
+    uint  bi = 0xFFFFFFFFu;
+    float cmax = -INFINITY;
+    uint  pinf = 0u;
+    for (uint i = tid; i < p.vocab; i += 1024u) {
+        const float l = row[i];
+        if (l == INFINITY) {
+            pinf = 1u;
+        } else if (isfinite(l)) {
+            cmax = max(cmax, qw4_softcap(l, p.softcap));
+        }
+        if (isnan(l) || l == -INFINITY) {
+            continue;
+        }
+        const float v = qw4_sample_score(l, i, p.pos0 + r, key, p.softcap, p.inv_temp);
+        if (qw4_better(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    qw4_tg_argmax(bv, bi, tv, ti, tid, sg, lane);
+    if (tid == 0u) {
+        ids[r] = int(bi);
+    }
+    cmax = qw4_simd_max(cmax);
+    pinf = simd_max(pinf);
+    if (lane == 0u) {
+        red_hi[sg] = cmax;
+        red_inf[sg] = pinf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gm = red_hi[0];
+    uint  ginf = red_inf[0];
+    for (uint i = 1u; i < 32u; ++i) {
+        gm = max(gm, red_hi[i]);
+        ginf = max(ginf, red_inf[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool live = ginf == 0u && gm != -INFINITY;  // threadgroup-uniform
+
+    // Pass 2: e_i = exp((c_i - c_max) * inv_temp) into q (0 for non-finite logits / dead rows), compensated sum.
+    float hi = 0.0f;
+    float lo = 0.0f;
+    for (uint i = tid; i < p.vocab; i += 1024u) {
+        const float l = row[i];
+        float e = 0.0f;
+        if (live && isfinite(l)) {
+            e = precise::exp((qw4_softcap(l, p.softcap) - gm) * p.inv_temp);
+            float s, err;
+            qw4_two_sum(hi, e, s, err);
+            hi = s;
+            lo += err;
+        }
+        qrow[i] = e;
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float oh = simd_shuffle_xor(hi, ushort(off));
+        const float ol = simd_shuffle_xor(lo, ushort(off));
+        qw4_dd_add(hi, lo, oh, ol);
+    }
+    if (lane == 0u) {
+        red_hi[sg] = hi;
+        red_lo[sg] = lo;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float th = red_hi[0];
+    float tl = red_lo[0];
+    for (uint i = 1u; i < 32u; ++i) {
+        qw4_dd_add(th, tl, red_hi[i], red_lo[i]);
+    }
+    const float S = th + tl;
+
+    // Pass 3: q_i = e_i / S (same indices this thread wrote in pass 2).
+    if (live && S > 0.0f) {
+        for (uint i = tid; i < p.vocab; i += 1024u) {
+            qrow[i] = precise::divide(qrow[i], S);
+        }
     }
 }
 

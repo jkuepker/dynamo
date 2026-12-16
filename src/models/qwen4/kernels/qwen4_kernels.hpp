@@ -559,6 +559,24 @@ struct Qwen4KernelOpts {
     //                    Off / unavailable => the BF16 route on DqMoeNaxArgs::xt (bit-identical to a8 = false).
     //   (P6q fast-verify R = 5..16 MoE was a measured loser vs moe_str and is not shipped; see the shader header.)
     bool     p6q_a8_moe_nax     = true;
+    // P6r (pipelines resolve OPTIONALLY; a miss keeps the previous route, which is also what each rollback selects):
+    //   p6r_a8_moe_v2  : !DYNAMO_NO_P6R_A8_MOE_V2 -> the A8 dq_moe_nax gate_up runs the single-K-pass
+    //                    qw4_dq_moe_nax_gate_up_gather_bm{16,32}_a8v2_{i8,i4} (hs_q / hs_sx / y 0-bit == P6Q: same
+    //                    epilogue chain, exact int32 K-groups). Accuracy is P6Q's (~1.24e-2 vs BF16 on Gaussian x~:
+    //                    the floor of two per-128 int8 stages, see the shader header) — still opt-in for the engine.
+    //   p6r_a8_gu_bm   : V2 gate_up tile rows: 0 = auto (BM 32 when n_assign >= 32 x n_experts, else BM 16), 16 | 32
+    //                    forced (ABBA knob). BM 32 runs scan_p6k with DQ_MODE_NO_P6K_OPT (BM 32 gate_up tiles).
+    //   p6r_sh_a8      : !DYNAMO_NO_P6R_SH_A8 -> dq_shared_nax(a8 = true) takes the A8 route (else BF16 x~ route).
+    //   p6r_moe_i2_opt : !DYNAMO_NO_P6R_MOE_I2_OPT -> INT2 stream MoE: dq_moe_gate_up_p6r_i2 (qw4_dq_moe_gu_p6r_i2*) and
+    //                    dq_moe_down_combine(bits = 2) (qw4_dq_moe_dc_p6r_i2*), 0-bit == the INT2 R = 1 chain.
+    //   p6r_gu_i2_nro  : output rows per LG-lane slot of qw4_dq_moe_gu_p6r_i2 (2 = default, 1 = the gu_p6p twin).
+    //   p6r_dc_i2_nrd  : output rows per LG-lane slot of qw4_dq_moe_dc_p6r_i2* (1 = default, 2 = `_n2`).
+    bool     p6r_a8_moe_v2      = true;
+    uint32_t p6r_a8_gu_bm       = 0;
+    bool     p6r_sh_a8          = true;
+    bool     p6r_moe_i2_opt     = true;
+    uint32_t p6r_gu_i2_nro      = 2;
+    uint32_t p6r_dc_i2_nrd      = 1;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1198,6 +1216,24 @@ struct SampleArgs {
     float      softcap     = 0.0f; // Qwen4: no final softcap
 };
 
+// P6R qw4_sample_and_probs (IEEE-strict, one dispatch, rows x 1024 threads): ids == Qwen4Kernels::sample (0-bit, same
+// Philox / softcap / inv_temp = 1 / temperature) AND the draft distribution q = softmax(softcap(l) / temperature) in
+// FP32 (|q - FP64 softmax| <= 1e-6; NaN / +-inf logits -> 0, a row with any +inf or no finite logit -> all 0).
+inline constexpr uint32_t kSampleProbsMaxRows = 16;
+struct SampleAndProbsArgs {
+    BufferView logits;       // F32 [rows, logit_stride]
+    BufferView ids;          // I32 [rows]
+    BufferView q_probs;      // F32 [rows, q_stride] (must not overlap logits)
+    uint32_t   rows         = 1;  // 1..kSampleProbsMaxRows
+    uint32_t   vocab        = 0;
+    uint32_t   logit_stride = 0;  // 0 => vocab
+    uint32_t   q_stride     = 0;  // 0 => vocab
+    uint64_t   seed         = 0;
+    uint32_t   pos0         = 0;
+    float      temperature  = 1.0f;
+    float      softcap      = 0.0f;
+};
+
 struct ModeBArgs {
     BufferView logits;     // F32 [n_seq, rows, logit_stride] target logits (K + 1 rows)
     BufferView q_probs;    // F32 [n_seq, rows - 1, q_stride] draft distributions
@@ -1673,6 +1709,39 @@ inline uint64_t dq_moe_nax_workspace_bytes(uint32_t tokens, uint32_t top_k, uint
     return dq_moe_nax_layout(tokens, top_k, n_experts, d_model, d_ff).total;
 }
 
+// P6R shared expert on the grouped NAX MoE prefill kernels (one "expert", top_k = 1, identity routing, weight 1.0):
+// y[t] = rA(W_dn h~[t]) (BF16 [tokens, d_model], token order) == the UN-gated shared-expert output m_sho (the combine
+// applies rA(sigmoid(gate)) * y). a8 (and opts().p6r_sh_a8, dq_shared_nax_uses_a8) => the A8 kernels on x_q / x_sx
+// (the routed experts' int8 x~: same moe_in act group), h~ quantized in the gate_up epilogue with σ = the shared down's
+// signs (sign_mode / seed below); else the BF16 route on xt. Lossy like every A8 tier (see Qwen4KernelOpts::p6r_*).
+struct DqSharedNaxArgs {
+    BufferView ref;            // Qw4DqExpertRef [1]: gate / up [d_ff, d_model], down [d_model, d_ff], G = 128
+    BufferView consts;         // >= dq_shared_nax_consts_bytes(tokens), filled once by dq_shared_nax_fill_consts
+    BufferView xt;             // BF16 [tokens, x_stride] x~ (BF16 route / rollback; REQUIRED)
+    BufferView x_q;            // INT8 [tokens, xq_stride] (a8)
+    BufferView x_sx;           // F32 [tokens, d_model / 128] (a8)
+    BufferView sign_bits;      // σ of the shared down act group (sign_mode 1 only)
+    BufferView workspace;      // >= dq_moe_nax_workspace_bytes(tokens, 1, 1, d_model, d_ff)
+    uint32_t   tokens    = 0;
+    uint32_t   d_model   = 0;
+    uint32_t   d_ff      = 0;
+    uint32_t   x_stride  = 0;  // 0 => d_model
+    uint32_t   xq_stride = 0;  // 0 => d_model
+    uint32_t   bits_gu   = 8;  // 8 | 4 (the ref's bits_gu)
+    uint32_t   bits_dn   = 8;  // 8 | 4 (the ref's bits_dn)
+    uint32_t   sign_mode = 2;
+    uint64_t   seed      = 0;
+    bool       a8        = false;
+};
+// consts = I32 zeros [tokens] (expert ids) at 0, BF16 1.0 [tokens] (weights) at dq_shared_nax_weights_off(tokens).
+inline uint64_t dq_shared_nax_weights_off(uint32_t tokens) noexcept {
+    return (uint64_t(tokens) * 4u + 255u) & ~uint64_t(255u);
+}
+inline uint64_t dq_shared_nax_consts_bytes(uint32_t tokens) noexcept {
+    return dq_shared_nax_weights_off(tokens) + uint64_t(tokens) * 2u;
+}
+void dq_shared_nax_fill_consts(void* host_ptr, uint32_t tokens) noexcept;
+
 // DynamoQ WHT-INT8 lm_head -> Q4-g64 draft / HeadScreen operand (rotated basis).
 struct DqHeadQ4QuantArgs {
     BufferView q;              // INT8 [vocab, d]
@@ -1919,6 +1988,7 @@ struct DqMoeDownCombineArgs {
     uint32_t   gate_stride   = 1;
     uint32_t   sh_d_ff       = 0;
     uint32_t   sh_group      = 128;
+    uint32_t   sh_bits       = 0;      // has_shared_dq: shared down bits (0 => bits; may differ only when bits == 2)
     bool       sh_bf16       = false;
     bool       has_shared_buf = false;
     bool       has_shared_dq  = false;
@@ -1988,6 +2058,10 @@ public:
     // Sampling
     Status argmax(MetalCommandStream& s, const ArgmaxArgs& a) const;
     Status sample(MetalCommandStream& s, const SampleArgs& a) const;
+    // P6R: fused draw + exact draft probabilities (see SampleAndProbsArgs). Optional pipeline resolved in init(): when
+    // sample_and_probs_ready() is false the call fails (callers keep qw4_sample + the CPU softmax).
+    Status sample_and_probs(MetalCommandStream& s, const SampleAndProbsArgs& a) const;
+    bool   sample_and_probs_ready() const noexcept { return p6r_sample_probs_ok_; }
     Status spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& a) const;
     Status philox_fill(MetalCommandStream& s, const PhiloxArgs& a) const;
 
@@ -2101,6 +2175,20 @@ public:
     // P6q: dq_moe_nax(a.a8 = true) runs the native A8 gate_up + A8 down on the P6K BM 16 gate_up + P6J BM 32 down tile
     // route (d_model <= 2048, d_ff <= 1024).
     bool dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
+    // P6r: tile rows of the V2 A8 gate_up dq_moe_nax(a8) runs for this routing size (16 | 32), 0 = P6Q gate_up (V2
+    // rolled back / unavailable).
+    uint32_t dq_moe_nax_a8_v2_bm(uint32_t n_assign, uint32_t n_experts) const noexcept;
+    // P6r shared expert on the NAX MoE prefill kernels (see DqSharedNaxArgs). y = the workspace's y_sorted view.
+    Status dq_shared_nax(MetalCommandStream& s, const DqSharedNaxArgs& a, BufferView* y) const;
+    bool   dq_shared_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
+    // P6r INT2 stream MoE (DynamoQ-Q3 decode / verify; rollback DYNAMO_NO_P6R_MOE_I2_OPT=1):
+    //   dq_moe_gate_up_p6r_i2: uniform-INT2 gate_up layer (bucket_mask_gu == INT2) -> qw4_dq_moe_gu_p6r_i2{,_n1} into
+    //     BF16 h [P, d_ff] | barrier | qw4_dq_moe_wht128 -> a.ht (FP32 h~) — 0-bit == qw4_dq_moe_gu_nowht_q1_i2 +
+    //     qw4_dq_moe_wht128 (== qw4_dq_moe_gate_up_i2). `h` must not overlap x~ / h~.
+    //   dq_moe_down_combine(bits = 2) -> qw4_dq_moe_dc_p6r_i2{,_sh4,_sh8}{,_n2} (0-bit == qw4_dq_moe_down_i2 +
+    //     qw4_moe_combine with SHARED_BUF; SHARED_DQ with sh_bits 2 | 4 | 8, LG of the shared row == routed LG).
+    bool   dq_moe_i2_uses_p6r() const noexcept;
+    Status dq_moe_gate_up_p6r_i2(MetalCommandStream& s, const DqMoeArgs& a, const BufferView& h) const;
     // dq_lm_head_argmax(rows) runs the exact-R qw4_dq_lm_head_argmax_i8_p6o_r<rows> body (rows 5..8).
     bool dq_lm_head_argmax_uses_p6o(uint32_t rows) const noexcept;
     // qw4_dq_moe_gu_wht128_p6o_i8 (INT8 only; i4 / R >= 2 measured losers are never exposed): == qw4_dq_moe_gu_nowht_q1_i8
@@ -2231,6 +2319,13 @@ private:
     std::array<MetalPipeline, 2> dq_nax_p6q_a8_gu_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6q_a8_dn_{};  // qw4_dq_moe_nax_down_bm32_bn128_a8_{i8,i4} (init_dq_nax)
     bool                         dq_nax_p6q_a8_ok_ = false;
+    std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu16_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8v2_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu32_{};  // qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_{i8,i4} (init_dq_nax)
+    bool                         dq_nax_p6r_a8_ok_ = false;
+    std::array<MetalPipeline, 2> p6r_gu_i2_{};  // qw4_dq_moe_gu_p6r_i2_n1 (NRO 1), qw4_dq_moe_gu_p6r_i2 (NRO 2) (init)
+    std::array<MetalPipeline, 6> p6r_dc_i2_{};  // qw4_dq_moe_dc_p6r_i2{,_n2,_sh4,_sh4_n2,_sh8,_sh8_n2} (init)
+    MetalPipeline                p6r_wht128_{}; // qw4_dq_moe_wht128 (init)
+    bool                         p6r_i2_ok_ = false;
     std::array<MetalPipeline, 4> p6o_lm_pipes_{};            // qw4_dq_lm_head_argmax_i8_p6o_r{5,6,7,8} (init)
     std::array<bool, 4>          p6o_lm_ok_{};
     MetalPipeline p6o_gu_wht_i8_{};                          // qw4_dq_moe_gu_wht128_p6o_i8 (init)
@@ -2245,6 +2340,9 @@ private:
     MetalPipeline                           p6p_attn_mr_{};   // qw4_attn_split_mr_p6p (BR = 2)
     MetalPipeline                           p6p_attn_swz_{};  // qw4_attn_split_swz_p6p
     bool          p6p_attn_ok_ = false;
+    // P6R optional pipelines (init; a miss only disables that route).
+    MetalPipeline p6r_sample_probs_{};                        // qw4_sample_and_probs
+    bool          p6r_sample_probs_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
     std::array<MetalPipeline, 4> mtp_topk_pipes_{};  // P6Q: prep, stage 2, stage 1 (nr = 1), stage 1 (nr = 2)

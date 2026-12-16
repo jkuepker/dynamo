@@ -22,6 +22,7 @@
 #include "dynamo/metal_ctx.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
@@ -2886,6 +2887,179 @@ void test_sampling() {
         report(bad == 0 && same_bytes(t.as<int>(), tt.as<int>(), size_t(M) * R4 * 4) &&
                    same_bytes(c.as<uint32_t>(), cc.as<uint32_t>(), M * 4),
                "K = 3 draft chain: accepted prefix == drafts, 1 <= emitted <= 4, tail == -1, deterministic");
+    }
+}
+
+// =========================================================================================================
+// P6R qw4_sample_and_probs: fused Gumbel-max draw + exact FP32 draft distribution (one dispatch per MTP draft step).
+//   (a) ids == qw4_sample (Qwen4Kernels::sample) BIT-IDENTICAL for rows = 1..16 at V = 248320 and a small V, T = 0.7 /
+//       1.0, softcap 0 and 30, several pos0 / seeds, including rows with NaN / -inf / +inf logits;
+//   (b) q vs an FP64 softmax of (l - l_max) * inv_temp (inv_temp = the FP32 1 / T the kernel receives): max |dq|
+//       <= 1e-6 (softcap 0: Qwen4), NaN / +-inf -> exactly 0, a row with any +inf or without a finite logit -> all 0
+//       (== the CPU loop in qwen4_graph.cpp it replaces), sum(q) == 1 within 2e-6 on live rows;
+//   (c) timing: GPU sample_and_probs vs sample alone and vs the single-threaded CPU FP64 softmax loop it replaces.
+// =========================================================================================================
+// FP64 reference of the kernel's contract (softcap applied in FP64 from the FP32 logit).
+std::vector<double> p6r_ref_probs(const float* l, uint32_t V, float inv_temp, float softcap) {
+    std::vector<double> q(V, 0.0);
+    bool pinf = false;
+    double cmax = -INFINITY;
+    auto cap = [&](double x) { return softcap > 0.0f ? double(softcap) * std::tanh(x / double(softcap)) : x; };
+    for (uint32_t i = 0; i < V; ++i) {
+        if (l[i] == INFINITY) pinf = true;
+        else if (std::isfinite(l[i])) cmax = std::max(cmax, cap(double(l[i])));
+    }
+    if (pinf || !std::isfinite(cmax)) return q;
+    double s = 0.0;
+    for (uint32_t i = 0; i < V; ++i) {
+        if (!std::isfinite(l[i])) continue;
+        q[i] = std::exp((cap(double(l[i])) - cmax) * double(inv_temp));
+        s += q[i];
+    }
+    for (uint32_t i = 0; i < V; ++i) q[i] /= s;
+    return q;
+}
+
+void test_p6r_sample_probs() {
+    std::printf("\n== P6R qw4_sample_and_probs (fused Gumbel-max draw + exact FP32 draft probabilities) ==\n");
+    if (!K().sample_and_probs_ready()) {
+        report(false, "qw4_sample_and_probs pipeline unavailable");
+        return;
+    }
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    size_t id_cases = 0, id_bad = 0, q_rows = 0, q_bad = 0, special_bad = 0;
+    double worst_dq = 0.0, worst_sum = 0.0;
+    for (uint32_t V : {248320u, 1000u}) {
+        for (float T : {0.7f, 1.0f}) {
+            for (float cap : {0.0f, 30.0f}) {
+                const uint32_t RM = kSampleProbsMaxRows;
+                const uint32_t ls = V + (V == 1000u ? 24u : 0u), qs = V + (V == 1000u ? 8u : 0u);
+                std::vector<float> lg(size_t(RM) * ls, 0.0f);
+                for (uint32_t r = 0; r < RM; ++r) {
+                    // Rows of very different sharpness: logit scale 0.5 .. 12 plus an offset up to +-30 (|z| ~ 40+ at
+                    // T = 0.7 stresses the exponent formation), a few planted near-ties.
+                    const float sc = 0.5f + 0.75f * float(r), off = float(int(r % 5) - 2) * 15.0f;
+                    for (uint32_t i = 0; i < V; ++i) lg[size_t(r) * ls + i] = off + sc * nd(g_rng);
+                    lg[size_t(r) * ls + (r * 37u) % V] = off + sc * 4.5f;
+                    lg[size_t(r) * ls + (r * 37u + 11u) % V] = off + sc * 4.5f;
+                }
+                // Special rows: 3 = NaN / -inf sprinkled (finite rest), 6 = one +inf, 9 = all NaN, 12 = all -inf.
+                for (uint32_t i = 0; i < V; i += 97u) lg[size_t(3) * ls + i] = NAN;
+                for (uint32_t i = 5u; i < V; i += 101u) lg[size_t(3) * ls + i] = -INFINITY;
+                lg[size_t(6) * ls + V / 3u] = INFINITY;
+                for (uint32_t i = 0; i < V; ++i) lg[size_t(9) * ls + i] = NAN;
+                for (uint32_t i = 0; i < V; ++i) lg[size_t(12) * ls + i] = -INFINITY;
+                Buf bl = make_buf_from(lg), bid0 = make_buf(RM * 4), bid1 = make_buf(RM * 4),
+                    bq = make_buf(size_t(RM) * qs * 4);
+                const float inv_temp = 1.0f / T;
+                for (uint32_t R : {1u, 2u, 3u, 5u, 8u, 13u, 15u, 16u}) {
+                    for (uint32_t trial = 0; trial < 2u; ++trial) {
+                        const uint64_t seed = 0xABCD0000ULL + R * 7u + trial;
+                        const uint32_t pos0 = 1000u * trial + R;
+                        fill_sentinel(bid0);
+                        fill_sentinel(bid1);
+                        fill_sentinel(bq);
+                        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                            SampleArgs sa{bl.view(), bid0.view(), R, V, ls, seed, pos0, T, cap};
+                            TRY_ST(K().sample(s, sa));
+                            SampleAndProbsArgs pa;
+                            pa.logits = bl.view(); pa.ids = bid1.view(); pa.q_probs = bq.view();
+                            pa.rows = R; pa.vocab = V; pa.logit_stride = ls; pa.q_stride = qs;
+                            pa.seed = seed; pa.pos0 = pos0; pa.temperature = T; pa.softcap = cap;
+                            return K().sample_and_probs(s, pa);
+                        }));
+                        ++id_cases;
+                        if (!same_bytes(bid0.as<int>(), bid1.as<int>(), size_t(R) * 4u)) {
+                            ++id_bad;
+                            std::printf("  [p6r sample] V=%u T=%.1f cap=%.0f R=%u trial=%u: ids != qw4_sample\n", V, T, cap,
+                                        R, trial);
+                        }
+                        if (trial != 0u) continue;
+                        for (uint32_t r = 0; r < R; ++r) {
+                            const float* lr = &lg[size_t(r) * ls];
+                            const float* qr = bq.as<float>() + size_t(r) * qs;
+                            const std::vector<double> ref = p6r_ref_probs(lr, V, inv_temp, cap);
+                            double md = 0.0, sum = 0.0, rsum = 0.0;
+                            for (uint32_t i = 0; i < V; ++i) {
+                                md = std::max(md, std::fabs(double(qr[i]) - ref[i]));
+                                sum += double(qr[i]);
+                                rsum += ref[i];
+                                if (!std::isfinite(lr[i]) && qr[i] != 0.0f) ++special_bad;
+                                if (!std::isfinite(qr[i])) ++special_bad;
+                            }
+                            if (rsum == 0.0 && sum != 0.0) ++special_bad;  // dead rows: exactly all zeros
+                            // softcap 0 (Qwen4): the 1e-6 contract; softcap 30 runs precise::tanh in FP32 (~1 ulp of c),
+                            // so it is held to 2e-5.
+                            const double tol = cap > 0.0f ? 2e-5 : 1e-6;
+                            ++q_rows;
+                            if (md > tol || (rsum > 0.0 && std::fabs(sum - 1.0) > 2e-6)) {
+                                ++q_bad;
+                                std::printf("  [p6r sample] V=%u T=%.1f cap=%.0f R=%u row %u: max|dq| %.3e sum %.9f\n", V,
+                                            T, cap, R, r, md, sum);
+                            }
+                            if (cap == 0.0f) worst_dq = std::max(worst_dq, md);
+                            if (rsum > 0.0) worst_sum = std::max(worst_sum, std::fabs(sum - 1.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    report(id_bad == 0, "ids == qw4_sample bit-identical: %zu/%zu cases (rows 1..16, V 248320 / 1000, T 0.7 / 1.0, "
+                        "softcap 0 / 30, NaN / -inf / +inf rows)", id_cases - id_bad, id_cases);
+    report(q_bad == 0, "q vs FP64 softmax: %zu/%zu rows within tol (worst max|dq| %.3e at softcap 0, <= 1e-6), worst "
+                       "|sum - 1| %.3e", q_rows - q_bad, q_rows, worst_dq, worst_sum);
+    report(special_bad == 0, "NaN / +-inf logits -> q = 0, +inf / all-NaN / all--inf rows -> all-zero q, no non-finite q "
+                             "(%zu violations)", special_bad);
+
+    // (c) Timing at the 35B vocab: GPU fused vs qw4_sample alone and vs the CPU FP64 loop (qwen4_graph.cpp T > 0 MTP).
+    {
+        const uint32_t V = 248320u, RM = 15u;
+        std::vector<float> lg(size_t(RM) * V);
+        for (auto& v : lg) v = 3.0f * nd(g_rng);
+        Buf bl = make_buf_from(lg), bid = make_buf(RM * 4), bq = make_buf(size_t(RM) * V * 4);
+        for (uint32_t R : {1u, 4u, 15u}) {
+            auto gpu_us = [&](bool probs) {
+                double best = 1e30;
+                for (int rep = 0; rep < 5; ++rep) {
+                    const Status st = run_frame([&](MetalCommandStream& s) {
+                        if (!probs) return K().sample(s, SampleArgs{bl.view(), bid.view(), R, V, V, 7ULL, 3u, 0.7f, 0.0f});
+                        SampleAndProbsArgs pa;
+                        pa.logits = bl.view(); pa.ids = bid.view(); pa.q_probs = bq.view();
+                        pa.rows = R; pa.vocab = V; pa.seed = 7ULL; pa.pos0 = 3u; pa.temperature = 0.7f;
+                        return K().sample_and_probs(s, pa);
+                    });
+                    if (!st.ok()) return std::nan("");
+                    best = std::min(best, g_gpu->stream->last_gpu_duration_us());
+                }
+                return best;
+            };
+            const double us_s = gpu_us(false), us_p = gpu_us(true);
+            // The CPU loop being replaced (double exp over [R, V], single-threaded).
+            std::vector<float> qcpu(V), tmp(V);
+            const auto t0 = std::chrono::steady_clock::now();
+            const double inv_t = 1.0 / 0.7;
+            for (uint32_t j = 0; j < R; ++j) {
+                const float* l = &lg[size_t(j) * V];
+                double mx = -INFINITY;
+                for (uint32_t i = 0; i < V; ++i) mx = std::max(mx, double(l[i]) * inv_t);
+                double s = 0.0;
+                for (uint32_t i = 0; i < V; ++i) {
+                    const double e = std::exp(double(l[i]) * inv_t - mx);
+                    tmp[i] = float(e);
+                    s += e;
+                }
+                for (uint32_t i = 0; i < V; ++i) qcpu[i] = float(double(tmp[i]) / s);
+            }
+            const double cpu_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            double chk = 0.0;  // keeps the CPU loop observable
+            for (uint32_t i = 0; i < V; i += 4096u) chk += double(qcpu[i]);
+            report(std::isfinite(us_p) && us_p < cpu_us,
+                   "timing R=%2u V=%u: sample_and_probs %.1f us (qw4_sample alone %.1f us, +%.1f us for q) vs CPU FP64 "
+                   "softmax loop %.1f us -> %.1fx (cpu chk %.3e)", R, V, us_p, us_s, us_p - us_s, cpu_us, cpu_us / us_p,
+                   chk);
+        }
     }
 }
 
@@ -12055,6 +12229,7 @@ int main(int argc, char** argv) {
             {"argmax", test_argmax},
             {"philox", test_philox},
             {"sampling", test_sampling},
+            {"p6r_sample", test_p6r_sample_probs},
             {"m3_gemv", test_m3_gemv},
             {"m3_moe", test_m3_moe},
             {"m3_qsa", test_m3_qsa},
