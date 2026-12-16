@@ -3,7 +3,8 @@
   * Quantises (or consumes pre-quantised layer shards from `capture_hessians --quantize-inline`) every tensor
     according to `allocate.py` (hard precision floor stays BF16/FP32/U64 verbatim).  `--profile v1` (default) is the
     spec §3.3 reference; `--profile q4` (DynamoQ-Q4) makes every quantizable linear but lm_head WHT-INT4-g128;
-    `--lm-head-bits 8|4` picks the lm_head width in either profile.
+    `--profile q3` / `q3-lite` (DynamoQ-Q3) is `q4` with WHT-INT2-g128 trunk routed experts in the middle layers
+    (`--q3-int2-range LO:HI`, default 4:35 / 8:31); `--lm-head-bits 8|4` picks the lm_head width in every profile.
   * WHT tensors:  `quant_kind` 13/14/15, `dtype` I8 / I4_PACKED / I2_PACKED, `shape = [N, K]` *logical*,
     `aux = scales [N, K/G]` (F16 | BF16), `layout_flags = kLayoutNaxNativePacked`, `reserved[40] = DynamoQMeta`.
   * PLE: one unwired `DynamoQ_Row_Int4` tensor `[padded_rows, d]` quantised in `65,536`-row chunks straight from the
@@ -697,7 +698,10 @@ class PackReport:
 
 
 def _blob_len(x: Any) -> int:
-    return 0 if x is None else len(x)
+    """Payload bytes of a blob (`len()` of a 2-D packed `ndarray` would be its row count, not its size)."""
+    if x is None:
+        return 0
+    return int(x.nbytes) if isinstance(x, np.ndarray) else len(x)
 
 
 def build_dynamoq_tensors(
@@ -719,8 +723,9 @@ def build_dynamoq_tensors(
     progress: bool = False,
     profile: str = "v1",
     lm_head_bits: int = 8,
+    int2_layers: Sequence[int] | None = None,
 ) -> tuple[list[DqTensor], pq.Checkpoint, PackReport, dict[str, Any]]:
-    al.check_profile(profile, lm_head_bits, routed_bits)
+    al.check_profile(profile, lm_head_bits, routed_bits, int2_layers)
     ck = pq.scan_checkpoint(source_dir)
     reader = SourceReader(ck, allow_fp8_source=allow_fp8_source)
     tc = ck.text_config
@@ -732,7 +737,8 @@ def build_dynamoq_tensors(
             for t in load_shard(shards_dir, tag):
                 prepared[t.name] = t
     fmts = al.plan_formats({n: s for n, s in shapes.items() if not ple_pack.PLE_SHARD_RE.match(n)},
-                           routed_bits=routed_bits, overrides=formats, profile=profile, lm_head_bits=lm_head_bits)
+                           routed_bits=routed_bits, overrides=formats, profile=profile, lm_head_bits=lm_head_bits,
+                           int2_layers=int2_layers)
     rep = PackReport()
     out: list[DqTensor] = []
     mtp_meta: dict[str, Any] = {"included": False, "source": None}
@@ -756,7 +762,9 @@ def build_dynamoq_tensors(
             if (profile != "v1" or lm_head_bits != 8) and t.stats.get("fmt") and al.FORMATS[t.stats["fmt"]] != fmt:
                 # capture_hessians plans v1 formats: never let a shard silently contradict the requested preset.
                 raise ValueError(f"{n}: pre-quantised shard is {t.stats['fmt']} but profile={profile!r} / "
-                                 f"lm_head_bits={lm_head_bits} plans {fmt.name}; re-quantise the shards or drop --shards")
+                                 f"lm_head_bits={lm_head_bits} / int2_layers="
+                                 f"{al.resolve_int2_layers(profile, int2_layers)} plans {fmt.name}; "
+                                 f"re-quantise the shards or drop --shards")
             t.tensor_flags |= tflags
             out.append(t)
             rep.add(al.FORMATS[t.stats["fmt"]].name if t.stats.get("fmt") else "prepared",
@@ -770,7 +778,7 @@ def build_dynamoq_tensors(
             t = dq_tensor_for(n, ql, role, base_seed=base_seed, tensor_flags=tflags,
                               num_layers=int(tc["num_hidden_layers"]))
             out.append(t)
-            rep.add(fmt.name, len(t.data) + len(t.aux))
+            rep.add(fmt.name, _blob_len(t.data) + _blob_len(t.aux))
             if ql.h_error:
                 rep.h_error_sum += ql.h_error
             if progress and len(out) % 500 == 0:
@@ -878,10 +886,11 @@ def build_metadata(ck: pq.Checkpoint, rep: PackReport, extra: Mapping[str, Any],
                    calib_sha256: str | None = None, solver: Mapping[str, Any] | None = None,
                    source_name: str = "Qwen/Qwen4-35B-A3B", revision: str | None = None,
                    served_model_name: str = "qwen4-35b-a3b-dynamoq", profile: str = "v1",
-                   lm_head_bits: int = 8) -> dict[str, Any]:
+                   lm_head_bits: int = 8, int2_layers: Sequence[int] | None = None) -> dict[str, Any]:
     """Bundle JSON.  The default preset (`v1`, `lm_head_bits = 8`) is byte-identical to the pre-profile packer;
-    anything else additionally records `quant.profile` / `quant.lm_head_bits` (`quant.scheme` is unchanged: the C++
-    loader never reads it, every tensor's format is self-described by its descriptor + `DynamoQMeta`)."""
+    anything else additionally records `quant.profile` / `quant.lm_head_bits` (and, for `q3` / `q3-lite`, the
+    resolved inclusive `quant.int2_layers = [lo, hi]`).  `quant.scheme` is unchanged: the C++ loader never reads it,
+    every tensor's format is self-described by its descriptor + `DynamoQMeta`."""
     tc = ck.text_config
     dims = {k: tc[k] for k in pq._DIM_KEYS if k in tc}
     dims.setdefault("norm_topk_prob", True)
@@ -906,6 +915,9 @@ def build_metadata(ck: pq.Checkpoint, rep: PackReport, extra: Mapping[str, Any],
     if profile != "v1" or lm_head_bits != 8:
         meta["quant"]["profile"] = profile
         meta["quant"]["lm_head_bits"] = int(lm_head_bits)
+    rng = al.resolve_int2_layers(profile, int2_layers)
+    if rng is not None:
+        meta["quant"]["int2_layers"] = [int(rng[0]), int(rng[1])]
     return meta
 
 
@@ -921,13 +933,16 @@ def pack_dynamoq(
     fingerprint: bool | None = None,
     profile: str = "v1",
     lm_head_bits: int = 8,
+    int2_layers: Sequence[int] | None = None,
     **kw: Any,
 ) -> tuple[df.DynamoHeader, PackReport]:
     """Quantise/pack `source_dir` into `output_path`; extra kwargs go to `build_dynamoq_tensors`."""
     base_seed = int(kw.get("base_seed", DEFAULT_BASE_SEED))
-    tensors, ck, rep, extra = build_dynamoq_tensors(source_dir, profile=profile, lm_head_bits=lm_head_bits, **kw)
+    tensors, ck, rep, extra = build_dynamoq_tensors(source_dir, profile=profile, lm_head_bits=lm_head_bits,
+                                                    int2_layers=int2_layers, **kw)
     meta = build_metadata(ck, rep, extra, base_seed=base_seed, calib_sha256=calib_sha256, solver=solver,
-                          revision=revision, source_name=source_name, profile=profile, lm_head_bits=lm_head_bits)
+                          revision=revision, source_name=source_name, profile=profile, lm_head_bits=lm_head_bits,
+                          int2_layers=int2_layers)
     header = write_dynamoq_bundle(output_path, tensors, metadata_json=meta, source_sha256=ck.source_sha256,
                                   checksums=checksums, fingerprint=fingerprint)
     rep.header = header
@@ -949,6 +964,7 @@ def pack_tiny_dynamoq_bundle(
     fingerprint: bool | None = False,
     profile: str = "v1",
     lm_head_bits: int = 8,
+    int2_layers: Sequence[int] | None = None,
 ) -> tuple[df.DynamoHeader, PackReport]:
     """Pack the synthetic `qwen4_tiny` fixture (`tools.eval.qwen4_tiny.write_tiny_fixture(dir, golden=False)`).
 
@@ -959,12 +975,19 @@ def pack_tiny_dynamoq_bundle(
         tiny_dir, output_path, allow_fp8_source=True, hessians=hessians, base_seed=base_seed, routed_bits=routed_bits,
         include_mtp=include_mtp, backend=backend, formats=formats, ple_format=ple_format,
         solver={"method": "tiny-reference"}, source_name="qwen4_tiny", checksums=checksums, fingerprint=fingerprint,
-        profile=profile, lm_head_bits=lm_head_bits)
+        profile=profile, lm_head_bits=lm_head_bits, int2_layers=int2_layers)
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def _int2_range_arg(spec: str) -> tuple[int, int]:
+    try:
+        return al.parse_int2_range(spec)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Pack Qwen/Qwen4-35B-A3B (BF16) into a DynamoQ .dynamo v2 bundle")
     ap.add_argument("source_pos", nargs="?", metavar="source", help="BF16 HF checkpoint dir (or --source-dir)")
@@ -973,8 +996,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--output", "-o", dest="output_opt", metavar="PATH", help="output .dynamo path")
     ap.add_argument("--profile", default="v1", choices=al.PROFILES,
                     help="v1: spec §3.3 reference (INT4 routed, INT8 dense); q4: DynamoQ-Q4 (WHT-INT4-g128 everywhere "
-                         "but lm_head and the BF16 hard floor)")
+                         "but lm_head and the BF16 hard floor); q3 / q3-lite: DynamoQ-Q3 (q4 with WHT-INT2-g128 trunk "
+                         "routed experts in the middle layers, see --q3-int2-range)")
     ap.add_argument("--lm-head-bits", type=int, default=8, choices=al.LM_HEAD_BITS)
+    ap.add_argument("--q3-int2-range", type=_int2_range_arg, default=None, metavar="LO:HI",
+                    help="q3 / q3-lite only: inclusive trunk layers whose routed experts are WHT-INT2-g128 "
+                         f"(default {al.Q3_INT2_LAYERS['q3'][0]}:{al.Q3_INT2_LAYERS['q3'][1]} for q3, "
+                         f"{al.Q3_INT2_LAYERS['q3-lite'][0]}:{al.Q3_INT2_LAYERS['q3-lite'][1]} for q3-lite)")
     ap.add_argument("--shards", help="capture_hessians --quantize-inline shard dir (pre-quantised layers)")
     ap.add_argument("--hessians", help="dir of rotated Hessians (<key>.npy) for on-the-fly LDLQ; omit -> RTN+clip")
     ap.add_argument("--mtp-sidecar", help="FP8 checkpoint dir whose mtp.* tensors are copied verbatim")
@@ -997,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"missing {what} (positional or {flag})")
     source, output = args.source_pos or args.source_opt, args.output_pos or args.output_opt
     try:
-        al.check_profile(args.profile, args.lm_head_bits, args.routed_bits)
+        al.check_profile(args.profile, args.lm_head_bits, args.routed_bits, args.q3_int2_range)
     except ValueError as e:
         ap.error(str(e))
     formats = None
@@ -1008,7 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
         shards_dir=args.shards, hessians=NpyHessianDir(args.hessians) if args.hessians else None,
         allow_fp8_source=args.allow_fp8_source, include_mtp=not args.no_mtp, mtp_sidecar_dir=args.mtp_sidecar,
         routed_bits=args.routed_bits, ple_format=args.ple_format, base_seed=args.base_seed, backend=args.backend,
-        device=args.device, progress=True, profile=args.profile, lm_head_bits=args.lm_head_bits)
+        device=args.device, progress=True, profile=args.profile, lm_head_bits=args.lm_head_bits,
+        int2_layers=args.q3_int2_range)
     print(f"wrote {output}: {header.total_file_bytes:,} B  wired {header.data_bytes:,}  "
           f"unwired {header.unwired_data_bytes:,}  tensors {header.num_tensors}")
     for k in sorted(rep.counts):

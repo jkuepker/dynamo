@@ -1150,7 +1150,8 @@ def test_lm_head_bits_select_lm_head_format_in_every_profile(profile, lm_head_bi
     assert al.default_format(ple, profile=profile, lm_head_bits=lm_head_bits) == al.FMT_ROW_INT4
 
 
-@pytest.mark.parametrize("profile,lm_head_bits", [("v1", 8), ("v1", 4), ("q4", 8), ("q4", 4)])
+@pytest.mark.parametrize("profile,lm_head_bits", [("v1", 8), ("v1", 4), ("q4", 8), ("q4", 4), ("q3", 8), ("q3", 4),
+                                                   ("q3-lite", 8), ("q3-lite", 4)])
 @pytest.mark.parametrize("name", FLOOR_NAMES)
 def test_hard_precision_floor_stays_bf16_in_every_profile(name, profile, lm_head_bits):
     r = al.classify(name)
@@ -1182,7 +1183,7 @@ def test_v1_profile_is_the_unchanged_default_allocation(tiny_dir):
     # v1 + lm_head_bits=4 changes lm_head only
     v1l4 = al.plan_formats(shapes, profile="v1", lm_head_bits=4)
     assert {n for n in shapes if v1[n] != v1l4[n]} == {n for n in shapes if al.classify(n).role == "lm_head"}
-    assert al.PROFILES == ("v1", "q4")
+    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite")
 
 
 def test_q4_unaligned_k_still_falls_back_and_overrides_win():
@@ -1195,7 +1196,11 @@ def test_q4_unaligned_k_still_falls_back_and_overrides_win():
 def test_bad_profile_or_lm_head_bits_raise_value_error(tmp_path):
     r = al.classify(LM + "layers.0.linear_attn.in_proj_z.weight")
     for kw in ({"profile": "q8"}, {"profile": ""}, {"lm_head_bits": 2}, {"lm_head_bits": 16},
-               {"profile": "q4", "routed_bits": 8}, {"profile": "q4", "routed_bits": 2}):
+               {"profile": "q4", "routed_bits": 8}, {"profile": "q4", "routed_bits": 2},
+               {"profile": "q3", "routed_bits": 2}, {"profile": "q3-lite", "routed_bits": 8},
+               {"profile": "q3", "lm_head_bits": 2}, {"profile": "v1", "int2_layers": (4, 35)},
+               {"profile": "q4", "int2_layers": (4, 35)}, {"profile": "q3", "int2_layers": (9, 3)},
+               {"profile": "q3", "int2_layers": (-1, 3)}, {"profile": "q3-lite", "int2_layers": (1,)}):
         with pytest.raises(ValueError):
             al.default_format(r, **kw)
         with pytest.raises(ValueError):
@@ -1271,7 +1276,7 @@ def _assert_loader_invariants(out: Path, num_layers: int = 4) -> None:
             assert qkv[1]["act_group_id"] == z[1]["act_group_id"] and qkv[1]["sign_seed"] == z[1]["sign_seed"], lp
 
 
-def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int) -> dict[str, int]:
+def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int, int2_layers=None) -> dict[str, int]:
     """Every descriptor carries exactly the profile's format; floor tensors are BF16/U64 verbatim (`quant_kind == 0`)."""
     kinds: dict[str, int] = {}
     for d, m in pd.read_dynamoq_table(out):
@@ -1280,18 +1285,24 @@ def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int) -> dict[
             assert d.name.endswith("ple.ple_embedding.ngram_embedding.weight") and d.tensor_flags & df.TensorFlags.UNWIRED
             continue
         r = al.classify(d.name)
-        want = _QK_OF[al.default_format(r, profile=profile, lm_head_bits=lm_head_bits)]
+        want = _QK_OF[al.default_format(r, profile=profile, lm_head_bits=lm_head_bits, int2_layers=int2_layers)]
         assert d.quant_kind == want, (d.name, d.quant_kind, want)
         if want == 0:
             assert m is None and r.floor and d.dtype in (int(df.DTypeId.BF16), int(df.DTypeId.U64)), d.name
         else:
-            assert d.group_size == 128 and m["bits"] == {13: 8, 14: 4}[want]
+            bits = {13: 8, 14: 4, 15: 2}[want]
+            assert d.group_size == 128 and m["bits"] == bits and d.dtype == {8: 4, 4: 14, 2: 15}[bits]
     assert kinds["lm_head.weight"] == {8: 13, 4: 14}[lm_head_bits]
-    if profile == "q4":
+    if profile in ("q4", "q3", "q3-lite"):
         assert {n for n, k in kinds.items() if k == 13} <= {"lm_head.weight"}
+        rng = al.resolve_int2_layers(profile, int2_layers)
         for n, k in kinds.items():
-            if al.classify(n).role in Q4_ROLES:
-                assert k == 14, n
+            r = al.classify(n)
+            if r.role in Q4_ROLES:
+                mid = rng is not None and r.role.startswith("routed_") and not r.is_mtp and rng[0] <= r.layer <= rng[1]
+                assert k == (15 if mid else 14), n
+    else:
+        assert 15 not in kinds.values()
     return kinds
 
 
@@ -1304,6 +1315,7 @@ def _assert_dequant_close(out: Path, reader: pd.SourceReader) -> dict[int, list[
         Wq = pd.dequantize_bundle_tensor(out, d.name)
         errs.setdefault(m["bits"], []).append(float(np.linalg.norm(Wq - W) / np.linalg.norm(W)))
     assert max(errs.get(8, [0.0])) < 0.02 and errs[4] and max(errs[4]) < 0.2
+    assert max(errs.get(2, [0.0])) < 0.8                    # WHT-INT2-g128: coarse but correlated
     return errs
 
 
@@ -1548,6 +1560,15 @@ def test_cli_default_profile_matches_api_v1(bf16_stacked_dir, tmp_path):
     (lambda s, o: [s, o, "--profile", "q8"], "invalid choice"),
     (lambda s, o: [s, o, "--lm-head-bits", "2"], "invalid choice"),
     (lambda s, o: [s, o, "--profile", "q4", "--routed-bits", "8"], "routed_bits=8 conflicts"),
+    (lambda s, o: [s, o, "--profile", "q3", "--routed-bits", "2"], "routed_bits=2 conflicts"),
+    (lambda s, o: [s, o, "--profile", "q3-lite", "--routed-bits", "8"], "routed_bits=8 conflicts"),
+    (lambda s, o: [s, o, "--q3-int2-range", "4:35"], "only applies to profiles"),
+    (lambda s, o: [s, o, "--profile", "q4", "--q3-int2-range", "4:35"], "only applies to profiles"),
+    (lambda s, o: [s, o, "--profile", "q3", "--q3-int2-range", "35:4"], "0 <= lo <= hi"),
+    (lambda s, o: [s, o, "--profile", "q3", "--q3-int2-range", "4-35"], "must be LO:HI"),
+    (lambda s, o: [s, o, "--profile", "q3", "--q3-int2-range", "a:b"], "two decimal integers"),
+    (lambda s, o: [s, o, "--profile", "q3", "--q3-int2-range=-1:3"], "0 <= lo <= hi"),
+    (lambda s, o: [s, o, "--profile", "q5"], "invalid choice"),
 ])
 def test_cli_argument_errors(tmp_path, capsys, argv_fn, msg):
     src, out = str(tmp_path / "src"), str(tmp_path / "o.dynamo")
@@ -1555,3 +1576,458 @@ def test_cli_argument_errors(tmp_path, capsys, argv_fn, msg):
         pd.main(argv_fn(src, out))
     assert ei.value.code == 2 and msg in capsys.readouterr().err
     assert not Path(out).exists()
+
+
+# ---------------------------------------------------------------------------
+# DynamoQ-Q3 profiles (`--profile q3` / `q3-lite`, `--q3-int2-range LO:HI`): INT2 middle-layer routed experts
+# ---------------------------------------------------------------------------
+Q3_DEFAULTS = {"q3": (4, 35), "q3-lite": (8, 31)}
+DENSE_ROLES_NAMES = [n for n in Q4_NAMES if not al.classify(n).role.startswith("routed_")]
+_EXPERT_PROJ = ("gate_proj", "up_proj", "down_proj")
+
+# 35B geometry
+D35, L35, E35, I35, IS35, V35 = 2048, 40, 256, 512, 512, 248320
+PER_LAYER_ROUTED_PARAMS = E35 * 3 * I35 * D35                      # 805,306,368
+INT2_LAYER_BYTES = PER_LAYER_ROUTED_PARAMS // 4 + PER_LAYER_ROUTED_PARAMS // 128 * 2   # 213,909,504
+INT4_LAYER_BYTES = PER_LAYER_ROUTED_PARAMS // 2 + PER_LAYER_ROUTED_PARAMS // 128 * 2   # 415,236,096
+FLOOR_35B = 9_841_920 + 68_172_800 + 42_106_880 + 686_047_232 + 1_017_118_720 + 42_058_010
+
+
+def _routed(layer: int, e: int, proj: str, mtp: bool = False) -> str:
+    return f"{'mtp.' if mtp else LM}layers.{layer}.mlp.experts.{e}.{proj}.weight"
+
+
+def test_q3_profiles_registered_with_default_int2_ranges():
+    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite")
+    assert al.Q3_INT2_LAYERS == Q3_DEFAULTS and al.Q3_PROFILES == ("q3", "q3-lite")
+    assert al.resolve_int2_layers("v1") is None and al.resolve_int2_layers("q4") is None
+    for p, rng in Q3_DEFAULTS.items():
+        assert al.resolve_int2_layers(p) == rng
+        assert al.resolve_int2_layers(p, (2, 9)) == (2, 9) and al.resolve_int2_layers(p, [3, 3]) == (3, 3)
+
+
+@pytest.mark.parametrize("profile", ["q3", "q3-lite"])
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_q3_check_profile_valid_and_conflicting_routed_bits(profile, lm_head_bits):
+    al.check_profile(profile, lm_head_bits)                         # defaults are valid
+    al.check_profile(profile, lm_head_bits, 4, (0, 39))
+    al.check_profile(profile, lm_head_bits, 4, (100, 200))          # beyond the trunk: legal, simply no INT2 layer
+    for rb in (2, 8):
+        with pytest.raises(ValueError, match=f"routed_bits={rb} conflicts"):
+            al.check_profile(profile, lm_head_bits, rb)
+    for bad in ((5, 4), (-1, 3), (1,), (1, 2, 3), (1.0, 2), (True, 3), "4:35", 7):
+        with pytest.raises(ValueError):
+            al.check_profile(profile, lm_head_bits, 4, bad)
+    for other in ("v1", "q4"):
+        with pytest.raises(ValueError, match="only applies to profiles"):
+            al.check_profile(other, lm_head_bits, 4, Q3_DEFAULTS[profile])
+
+
+def test_parse_int2_range():
+    assert al.parse_int2_range("4:35") == (4, 35) and al.parse_int2_range("0:0") == (0, 0)
+    assert al.parse_int2_range(" 8: 31") == (8, 31)
+    for bad in ("4-35", "4", "4:35:1", "a:b", "35:4", "-1:3", "", "0x4:8"):
+        with pytest.raises(ValueError):
+            al.parse_int2_range(bad)
+
+
+@pytest.mark.parametrize("profile", ["q3", "q3-lite"])
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_q3_default_format_layer_grid(profile, lm_head_bits):
+    lo, hi = Q3_DEFAULTS[profile]
+    for layer in range(L35):
+        mid = lo <= layer <= hi
+        for e in (0, 17, 255):
+            for p in _EXPERT_PROJ:
+                f = al.default_format(al.classify(_routed(layer, e, p)), profile=profile, lm_head_bits=lm_head_bits)
+                assert f == (al.FMT_INT2 if mid else al.FMT_INT4), (layer, p)
+                assert f.name == ("WHT-INT2-g128" if mid else "WHT-INT4-g128")
+        for n in (f"{LM}layers.{layer}.mlp.shared_expert.{p}.weight" for p in _EXPERT_PROJ):
+            assert al.default_format(al.classify(n), profile=profile, lm_head_bits=lm_head_bits) == al.FMT_INT4
+    for n in DENSE_ROLES_NAMES:                                     # shared / GDN / attention, trunk and MTP
+        assert al.default_format(al.classify(n), profile=profile, lm_head_bits=lm_head_bits) == al.FMT_INT4, n
+    for mtp_layer in (0, 4, 10, 35):                                # MTP experts never INT2, whatever their index
+        for p in _EXPERT_PROJ:
+            r = al.classify(_routed(mtp_layer, 3, p, mtp=True))
+            assert r.is_mtp and al.default_format(r, profile=profile, lm_head_bits=lm_head_bits) == al.FMT_INT4
+            assert al.default_format(r, profile=profile, int2_layers=(0, 39)) == al.FMT_INT4
+    lm = al.default_format(al.classify("lm_head.weight"), profile=profile, lm_head_bits=lm_head_bits)
+    assert lm == {8: al.FMT_INT8, 4: al.FMT_INT4}[lm_head_bits]
+    assert al.default_format(al.classify("lm_head.weight"), profile=profile).name == "WHT-INT8-g128"
+    ple = al.classify(LM + "layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight")
+    assert al.default_format(ple, profile=profile) == al.FMT_ROW_INT4
+
+
+@pytest.mark.parametrize("profile,layer,fmt", [
+    ("q3", 0, al.FMT_INT4), ("q3", 3, al.FMT_INT4), ("q3", 4, al.FMT_INT2), ("q3", 20, al.FMT_INT2),
+    ("q3", 35, al.FMT_INT2), ("q3", 36, al.FMT_INT4), ("q3", 39, al.FMT_INT4),
+    ("q3-lite", 0, al.FMT_INT4), ("q3-lite", 4, al.FMT_INT4), ("q3-lite", 7, al.FMT_INT4),
+    ("q3-lite", 8, al.FMT_INT2), ("q3-lite", 31, al.FMT_INT2), ("q3-lite", 32, al.FMT_INT4),
+    ("q3-lite", 35, al.FMT_INT4), ("q3-lite", 39, al.FMT_INT4),
+])
+def test_q3_boundary_vs_middle_layer_expert_formats(profile, layer, fmt):
+    shapes = {_routed(layer, 9, "gate_proj"): (I35, D35), _routed(layer, 9, "up_proj"): (I35, D35),
+              _routed(layer, 9, "down_proj"): (D35, I35)}
+    plan = al.plan_formats(shapes, profile=profile)
+    assert set(plan.values()) == {fmt}                    # gate / up / down of one expert always agree
+
+
+def test_q3_custom_int2_range_and_overrides():
+    names = {_routed(li, 0, p): ((I35, D35) if p != "down_proj" else (D35, I35)) for li in range(L35) for p in _EXPERT_PROJ}
+    names.update({_routed(0, 0, p, mtp=True): (I35, D35) if p != "down_proj" else (D35, I35) for p in _EXPERT_PROJ})
+
+    def int2_layers(plan):
+        return sorted({al.classify(n).layer for n, f in plan.items() if f == al.FMT_INT2})
+
+    for profile in ("q3", "q3-lite"):
+        assert int2_layers(al.plan_formats(names, profile=profile)) == list(range(*Q3_DEFAULTS[profile][:1],
+                                                                                    Q3_DEFAULTS[profile][1] + 1))
+        assert int2_layers(al.plan_formats(names, profile=profile, int2_layers=(10, 12))) == [10, 11, 12]
+        assert int2_layers(al.plan_formats(names, profile=profile, int2_layers=(0, 39))) == list(range(40))
+        assert int2_layers(al.plan_formats(names, profile=profile, int2_layers=(39, 39))) == [39]
+        assert int2_layers(al.plan_formats(names, profile=profile, int2_layers=(40, 99))) == []
+        all_i2 = al.plan_formats(names, profile=profile, int2_layers=(0, 39))
+        assert all(all_i2[_routed(0, 0, p, mtp=True)] == al.FMT_INT4 for p in _EXPERT_PROJ)  # MTP stays INT4
+        # an empty INT2 range is exactly q4
+        assert al.plan_formats(names, profile=profile, int2_layers=(40, 99)) == al.plan_formats(names, profile="q4")
+        # explicit overrides still win, and K % 128 != 0 still falls back to BF16
+        n = _routed(20, 0, "gate_proj")
+        assert al.plan_formats(names, profile=profile, overrides={n: al.FMT_INT8})[n] == al.FMT_INT8
+        assert al.plan_formats({n: (64, 100)}, profile=profile)[n] == al.FMT_BF16
+
+
+def test_q3_reference_allocation_35b_exact_bytes():
+    assert INT2_LAYER_BYTES == 213_909_504 and INT4_LAYER_BYTES == 415_236_096
+    dense4 = {"gdn_qkv_z_out": 519_045_120, "attn_q_o": 129_761_280, "shared_experts": 64_880_640}
+    # v1 (spec §3.3) is unchanged, with or without the explicit keyword
+    assert al.reference_allocation() == al.reference_allocation(profile="v1", lm_head_bits=8)
+    assert al.reference_allocation()["wired_trunk"] == 20_397_042_202
+    assert "routed_experts_int2" not in al.reference_allocation(profile="q4")
+    assert al.reference_allocation(profile="q4")["wired_trunk"] == 19_704_982_042
+    expect = {
+        ("q3", 8): (32, 6_845_104_128, 3_321_888_768, 10_166_992_896, 13_262_531_098),
+        ("q3", 4): (32, 6_845_104_128, 3_321_888_768, 10_166_992_896, 13_008_251_418),
+        ("q3-lite", 8): (24, 5_133_828_096, 6_643_777_536, 11_777_605_632, 14_873_143_834),
+        ("q3-lite", 4): (24, 5_133_828_096, 6_643_777_536, 11_777_605_632, 14_618_864_154),
+    }
+    for (profile, lmb), (n2, b2, b4, routed, wired) in expect.items():
+        t = al.reference_allocation(profile=profile, lm_head_bits=lmb)
+        assert t["int2_layers"] == n2
+        assert t["routed_experts_int2"] == b2 == n2 * INT2_LAYER_BYTES
+        assert t["routed_experts_int4"] == b4 == (L35 - n2) * INT4_LAYER_BYTES
+        assert t["routed_experts"] == routed == b2 + b4
+        assert {k: t[k] for k in dense4} == dense4
+        assert t["lm_head"] == {8: 516_505_600, 4: 262_225_920}[lmb]
+        # wired_trunk excludes the informational split rows and the unwired PLE table
+        assert t["wired_trunk"] == wired == routed + sum(dense4.values()) + t["lm_head"] + FLOOR_35B
+        assert t["ple_unwired_row_int4"] == 10_560_236_544
+    q3, q3l = (al.reference_allocation(profile=p)["wired_trunk"] for p in ("q3", "q3-lite"))
+    assert q3l - q3 == 8 * (INT4_LAYER_BYTES - INT2_LAYER_BYTES) == 1_610_612_736      # exactly 1.5 GiB
+    assert q3 < q3l < al.reference_allocation(profile="q4")["wired_trunk"] < al.reference_allocation()["wired_trunk"]
+    assert abs(q3 / 2 ** 30 - 12.3517) < 1e-4 and abs(q3l / 2 ** 30 - 13.8517) < 1e-4
+    # custom ranges: clipped to the trunk; empty -> q4 pricing
+    assert al.reference_allocation(profile="q3", int2_layers=(0, 39))["routed_experts"] == 40 * INT2_LAYER_BYTES
+    assert al.reference_allocation(profile="q3", int2_layers=(36, 99))["int2_layers"] == 4
+    assert al.reference_allocation(profile="q3", int2_layers=(40, 99))["wired_trunk"] == 19_704_982_042
+    with pytest.raises(ValueError):
+        al.reference_allocation(profile="v1", int2_layers=(4, 35))
+
+
+@pytest.mark.parametrize("profile", ["q3", "q3-lite"])
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_q3_plan_formats_byte_count_matches_reference_table_35b(profile, lm_head_bits):
+    """Per-tensor accounting of the full 35B routed / shared / lm_head name set equals the reference rows."""
+    shapes: dict[str, tuple[int, int]] = {}
+    for li in range(L35):
+        for e in range(E35):
+            shapes[_routed(li, e, "gate_proj")] = (I35, D35)
+            shapes[_routed(li, e, "up_proj")] = (I35, D35)
+            shapes[_routed(li, e, "down_proj")] = (D35, I35)
+        for p, shp in (("gate_proj", (IS35, D35)), ("up_proj", (IS35, D35)), ("down_proj", (D35, IS35))):
+            shapes[f"{LM}layers.{li}.mlp.shared_expert.{p}.weight"] = shp
+    shapes["lm_head.weight"] = (V35, D35)
+    plan = al.plan_formats(shapes, profile=profile, lm_head_bits=lm_head_bits)
+    t = al.reference_allocation(profile=profile, lm_head_bits=lm_head_bits)
+    by: dict[str, int] = {}
+    for n, f in plan.items():
+        role = al.classify(n).role
+        key = ("routed_experts_int2" if f == al.FMT_INT2 else "routed_experts_int4") if role.startswith("routed_") \
+            else ("shared_experts" if role.startswith("shared_") else "lm_head")
+        by[key] = by.get(key, 0) + al.tensor_bytes(f, shapes[n])
+    assert by == {k: t[k] for k in by}
+    assert by["routed_experts_int2"] + by["routed_experts_int4"] == t["routed_experts"]
+    assert sum(f == al.FMT_INT2 for f in plan.values()) == t["int2_layers"] * E35 * 3
+
+
+def test_q3_default_ranges_on_the_4_layer_tiny_trunk_equal_q4(tiny_dir):
+    shapes = {n: tuple(s.shape) for n, s in pq.scan_checkpoint(tiny_dir).tensors.items()}
+    q4 = al.plan_formats(shapes, profile="q4")
+    for profile in ("q3", "q3-lite"):              # tiny has trunk layers 0..3: below both default INT2 ranges
+        assert al.plan_formats(shapes, profile=profile) == q4
+    q3 = al.plan_formats(shapes, profile="q3", int2_layers=(1, 2))
+    diff = {n for n in shapes if q3[n] != q4[n]}
+    assert diff and all(al.classify(n).role.startswith("routed_") and al.classify(n).layer in (1, 2)
+                        and not al.classify(n).is_mtp and q3[n] == al.FMT_INT2 for n in diff)
+
+
+# --- end-to-end tiny bundles ---------------------------------------------------------------------------------------
+Q3_TINY_CASES = [("q3", (1, 2), 8), ("q3-lite", (1, 1), 4), ("q3", (0, 3), 8)]
+
+
+@pytest.fixture(scope="module", params=Q3_TINY_CASES, ids=["q3-1:2-lm8", "q3lite-1:1-lm4", "q3-0:3-lm8"])
+def tiny_q3_bundle(request, tiny_dir, tmp_path_factory):
+    profile, rng, lmb = request.param
+    d = tmp_path_factory.mktemp(f"{profile}_{rng[0]}_{rng[1]}_lm{lmb}")
+    out, header, rep = _tiny_pack(tiny_dir, d, "tiny-q3.dynamo", profile=profile, lm_head_bits=lmb, int2_layers=rng)
+    return out, profile, rng, lmb, rep
+
+
+def test_tiny_q3_bundle_formats_layers_and_metadata(tiny_dir, tiny_q3_bundle):
+    out, profile, (lo, hi), lmb, rep = tiny_q3_bundle
+    tc = pq.scan_checkpoint(tiny_dir).text_config
+    L, E = tc["num_hidden_layers"], tc["num_experts"]
+    h = df.read_bundle_header(out)
+    assert h.format_version == 2 and h.weight_tier == 2 and h.flags == 1 << 4 and h.unwired_data_bytes > 0
+    kinds = _assert_profile_formats(out, profile, lmb, (lo, hi))
+    tab = {d.name: (d, m) for d, m in pd.read_dynamoq_table(out)}
+    n_int2 = 0
+    for li in range(L):
+        for e in range(E):
+            for p in _EXPERT_PROJ:
+                d, m = tab[_routed(li, e, p)]
+                if lo <= li <= hi:
+                    n_int2 += 1
+                    N, K = d.shape
+                    assert (d.quant_kind, d.dtype, d.group_size, m["bits"]) == (15, 15, 128, 2)
+                    assert d.byte_length == N * K // 4 and d.aux_bytes == N * (K // 128) * 2
+                    assert d.layout_flags & pd.LAYOUT_NAX_NATIVE_PACKED and m["rot_in_log2"] == 7
+                else:
+                    assert (d.quant_kind, d.dtype, m["bits"]) == (14, 14, 4)
+        for p in _EXPERT_PROJ:
+            assert kinds[f"{LM}layers.{li}.mlp.shared_expert.{p}.weight"] == 14
+    for e in range(E):
+        for p in _EXPERT_PROJ:
+            assert kinds[_routed(0, e, p, mtp=True)] == 14            # MTP experts are never INT2
+    assert n_int2 == (hi - lo + 1) * E * 3 == sum(k == 15 for k in kinds.values())
+    # every WHT descriptor's payload + scales equal the allocator's byte formula
+    plan = al.plan_formats({n: d.shape for n, (d, _) in tab.items() if d.quant_kind in (13, 14, 15)},
+                           profile=profile, lm_head_bits=lmb, int2_layers=(lo, hi))
+    for n, f in plan.items():
+        d, _ = tab[n]
+        assert d.byte_length + d.aux_bytes == al.tensor_bytes(f, d.shape), n
+    # PackReport byte accounting is in bytes (not rows) and matches the descriptors
+    assert rep.counts["WHT-INT2-g128"] == n_int2
+    assert rep.bytes["WHT-INT2-g128"] == sum(d.byte_length + d.aux_bytes for d, _ in tab.values() if d.quant_kind == 15)
+    assert rep.bytes["WHT-INT4-g128"] == sum(d.byte_length + d.aux_bytes for d, _ in tab.values() if d.quant_kind == 14)
+    meta = df.read_json_meta(out, h)
+    q = meta["quant"]
+    assert q["profile"] == profile and q["lm_head_bits"] == lmb and q["int2_layers"] == [lo, hi]
+    assert q["scheme"] == "dynamoq-wht128-v1" and q["weight_has_1_over_b"] is True
+    assert meta["bytes"]["by_format"]["WHT-INT2-g128"] == rep.bytes["WHT-INT2-g128"]
+    assert meta["mtp"]["included"] is True and meta["ple"]["format"] == "dynamoq_row_int4"
+
+
+def test_tiny_q3_bundle_passes_validator_and_loader_invariants(tiny_q3_bundle):
+    out = tiny_q3_bundle[0]
+    assert _assert_validator_rules(out) > 20
+    _assert_loader_invariants(out)
+    tab = {d.name: m for d, m in pd.read_dynamoq_table(out) if m is not None}
+    lo, hi = tiny_q3_bundle[2]
+    for li in range(lo, hi + 1):   # INT2 routed gate/up and the INT4 shared gate/up ride one σ_gu ("moe_in")
+        g = tab[_routed(li, 0, "gate_proj")]
+        s = tab[f"{LM}layers.{li}.mlp.shared_expert.gate_proj.weight"]
+        assert g["bits"] == 2 and s["bits"] == 4 and g["sign_seed"] == s["sign_seed"]
+        assert g["act_group_id"] == s["act_group_id"] == li * 16 + al.ACT_GROUP_CODE["moe_in"]
+        assert g["flags"] & pd.META_FLAG_SHARED_ACT
+
+
+def test_tiny_q3_bundle_dequantization_and_floor_bytes(tiny_dir, tiny_q3_bundle):
+    out = tiny_q3_bundle[0]
+    ck = pq.scan_checkpoint(tiny_dir)
+    reader = pd.SourceReader(ck, allow_fp8_source=True)
+    errs = _assert_dequant_close(out, reader)
+    assert errs[2] and errs[4]
+    for d, m in pd.read_dynamoq_table(out):
+        if d.quant_kind == 15:
+            W = reader.linear_f32(d.name).astype(np.float64)
+            Wq = pd.dequantize_bundle_tensor(out, d.name)
+            assert np.all(np.isfinite(Wq)) and np.sum(Wq * W) / (np.linalg.norm(Wq) * np.linalg.norm(W)) > 0.8
+    h = df.read_bundle_header(out)
+    for d, _ in pd.read_dynamoq_table(out):        # floor tensors are bit-identical copies of the source bytes
+        if d.quant_kind == 0 and d.name in ck.tensors and ck.tensors[d.name].dtype in ("BF16", "F32"):
+            assert df.read_tensor_payload(out, h, d) == pd.SourceReader(ck).raw(d.name), d.name
+
+
+def test_tiny_q3_bundle_is_smaller_than_q4_and_v1(tiny_dir, tiny_bundle, tiny_q3_bundle, tmp_path):
+    out, profile, rng, lmb, _ = tiny_q3_bundle
+    q4, _, _ = _tiny_pack(tiny_dir, tmp_path, "q4-ref.dynamo", profile="q4", lm_head_bits=lmb)
+    a, b, c = (df.read_bundle_header(x) for x in (tiny_bundle[0], q4, out))
+    assert c.data_bytes < b.data_bytes < a.data_bytes
+    assert c.unwired_data_bytes == b.unwired_data_bytes == a.unwired_data_bytes
+    # non-INT2 tensors are bit-identical to the q4 pack (same seed, same formats, same quantiser)
+    A = {d.name: d for d, _ in pd.read_dynamoq_table(q4)}
+    hq, hc = df.read_bundle_header(q4), c
+    for d, _ in pd.read_dynamoq_table(out):
+        if d.quant_kind != 15:
+            ad = A[d.name]
+            assert (ad.quant_kind, ad.dtype, tuple(ad.shape)) == (d.quant_kind, d.dtype, tuple(d.shape)), d.name
+            assert df.read_tensor_payload(q4, hq, ad) == df.read_tensor_payload(out, hc, d), d.name
+
+
+def test_tiny_q3_default_range_bundle_has_no_int2_and_records_range(tiny_dir, tmp_path):
+    out, _, rep = _tiny_pack(tiny_dir, tmp_path, "q3-default.dynamo", profile="q3")
+    kinds = _assert_profile_formats(out, "q3", 8)
+    assert 15 not in kinds.values() and "WHT-INT2-g128" not in rep.counts
+    assert df.read_json_meta(out)["quant"]["int2_layers"] == [4, 35]
+
+
+class _ShapeHessians:
+    """Hessian provider keyed on tensor shape: `kind="zero"` (all-dead inputs) or `"psd"` (random SPD)."""
+
+    def __init__(self, tiny_dir: Path, kind: str):
+        self.shapes = {n: tuple(s.shape) for n, s in pq.scan_checkpoint(tiny_dir).tensors.items()}
+        self.kind = kind
+        self.calls: list[str] = []
+
+    def get(self, role):
+        K = int(self.shapes[role.name][1])
+        self.calls.append(role.name)
+        if self.kind == "zero":
+            return np.zeros((K, K))
+        rng = np.random.default_rng(K)
+        A = rng.standard_normal((K, 2 * K))
+        return A @ A.T / (2 * K) + 0.1 * np.eye(K)
+
+
+def test_q3_int2_ldlq_and_zero_hessian_paths(tiny_dir, tmp_path):
+    rng = (1, 1)
+    # random SPD Hessians: LDLQ at 2 bits, finite h_error recorded in calib_dkl
+    hp = _ShapeHessians(tiny_dir, "psd")
+    out, _, rep = _tiny_pack(tiny_dir, tmp_path, "q3-ldlq.dynamo", profile="q3", int2_layers=rng, hessians=hp,
+                             backend="numpy")
+    assert hp.calls and rep.h_error_sum > 0 and np.isfinite(rep.h_error_sum)
+    _assert_profile_formats(out, "q3", 8, rng)
+    assert _assert_validator_rules(out) > 20
+    _assert_loader_invariants(out)
+    i2 = [(d, m) for d, m in pd.read_dynamoq_table(out) if d.quant_kind == 15]
+    assert i2 and all(m["calib_dkl"] > 0 and np.isfinite(m["calib_dkl"]) for _, m in i2)
+    # all-zero Hessians: every input column is dead -> all-zero codes, finite scales, h_error 0, still a valid bundle
+    hz = _ShapeHessians(tiny_dir, "zero")
+    outz, _, repz = _tiny_pack(tiny_dir, tmp_path, "q3-zero.dynamo", profile="q3", int2_layers=rng, hessians=hz,
+                               backend="numpy")
+    assert repz.h_error_sum == 0.0
+    _assert_profile_formats(outz, "q3", 8, rng)
+    assert _assert_validator_rules(outz) > 20
+    _assert_loader_invariants(outz)
+    h = df.read_bundle_header(outz)
+    for d, m in pd.read_dynamoq_table(outz):
+        if d.quant_kind == 15:
+            codes = wht.unpack_i2_lsb(np.frombuffer(df.read_tensor_payload(outz, h, d), np.uint8).reshape(d.shape[0], -1))
+            assert codes.shape == tuple(d.shape) and np.all(codes == 0) and m["calib_dkl"] == 0
+            assert np.all(np.isfinite(pd.dequantize_bundle_tensor(outz, d.name)))
+
+
+def test_q3_quantize_linear_int2_vectorised_and_row_batch_invariant():
+    rng = np.random.default_rng(11)
+    W = rng.standard_normal((96, 512)).astype(np.float32)
+    whole = pd.quantize_linear(W, W.shape, al.FMT_INT2, seed=3)
+    batched = pd.quantize_linear(W, W.shape, al.FMT_INT2, seed=3, row_batch=32)
+    assert whole.data.dtype == np.uint8 and whole.data.shape == (96, 512 // 4) and whole.data.nbytes == 96 * 128
+    assert whole.scales.shape == (96, 4)
+    assert np.array_equal(whole.data, batched.data) and np.array_equal(whole.scales, batched.scales)
+    codes = wht.unpack_i2_lsb(whole.data)
+    assert codes.min() >= -2 and codes.max() <= 1 and set(np.unique(codes)) == {-2, -1, 0, 1}
+    t = pd.dq_tensor_for("x", whole, al.classify(_routed(5, 0, "gate_proj")), base_seed=pd.DEFAULT_BASE_SEED)
+    assert (t.quant_kind, t.dtype, t.group_size) == (15, 15, 128) and pd.unpack_meta(t.meta)["bits"] == 2
+    assert pd._blob_len(t.data) == 96 * 128 and pd._blob_len(t.aux) == 96 * 4 * 2
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_q3_int2_routed_gate_up_scale_dtype_harmonized(tmp_path, seed):
+    """Under q3 (layer 0 INT2) gate/up whose scale dtypes disagree end up with one (BF16) scale dtype."""
+    from tools.eval import qwen4_tiny as qt
+
+    cfg = qt.make_tiny_config(vocab_size=640, eos_token_id=273, qsa_budget=8, qsa_ratio=4, mtp=False)
+    T = qt.make_tiny_tensors(cfg, seed=seed)
+    lm = pq.LM + "layers.0.mlp.experts."
+    T[f"{lm}0.gate_proj.weight_scale_inv"].data.fill(10.0)
+    T[f"{lm}0.up_proj.weight_scale_inv"].data.fill(1e-7)
+    ck_dir = tmp_path / f"ck_{seed}"
+    qt.write_checkpoint(ck_dir, cfg, T)
+    reader = pd.SourceReader(pq.scan_checkpoint(ck_dir), allow_fp8_source=True)
+    sd = {p: pd.quantize_linear(reader.linear_f32(f"{lm}0.{p}.weight"), reader.t[f"{lm}0.{p}.weight"].shape,
+                                al.FMT_INT2, seed=pd.seed_for(al.classify(f"{lm}0.{p}.weight"),
+                                                              pd.DEFAULT_BASE_SEED)).scale_dtype
+          for p in ("gate_proj", "up_proj")}
+    assert sd["gate_proj"] != sd["up_proj"], sd     # precondition: independently quantised at 2 bits they disagree
+    out_bundle = tmp_path / f"q3_harmonized_{seed}.dynamo"
+    pd.pack_dynamoq(ck_dir, out_bundle, profile="q3", int2_layers=(0, 0), allow_fp8_source=True, include_mtp=False,
+                    backend="numpy", checksums=False, fingerprint=False)
+    by_name = {d.name: (d, m) for d, m in pd.read_dynamoq_table(out_bundle)}
+    for e in range(cfg["text_config"]["num_experts"]):
+        (gd, gm), (ud, um) = by_name[f"{lm}{e}.gate_proj.weight"], by_name[f"{lm}{e}.up_proj.weight"]
+        assert gm["bits"] == um["bits"] == 2 and gd.quant_kind == ud.quant_kind == 15
+        assert gm["scale_dtype"] == um["scale_dtype"]
+        if e == 0:
+            assert gm["scale_dtype"] == int(df.DTypeId.BF16)
+            for d in (gd, ud):
+                Wq = pd.dequantize_bundle_tensor(out_bundle, d.name)
+                W = reader.linear_f32(d.name).astype(np.float64)
+                assert np.all(np.isfinite(Wq)) and np.linalg.norm(Wq - W) / np.linalg.norm(W) < 0.8
+    _assert_loader_invariants(out_bundle)
+    _assert_validator_rules(out_bundle)
+
+
+def test_q3_streams_from_bf16_stacked_checkpoint_rtn_lazy_rows(bf16_stacked_dir, tmp_path, monkeypatch):
+    """`--profile q3` from a BF16 HF dir, no Hessians: per-row-batch reads, never a whole 3D expert stack."""
+    ck = pq.scan_checkpoint(bf16_stacked_dir)
+    stacked = [s for n, s in ck.tensors.items() if n.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))]
+    min_stack = min(s.nbytes for s in stacked)
+    reads: list[int] = []
+    real = pd.read_extent
+    monkeypatch.setattr(pd, "read_extent", lambda p, off, n: (reads.append(n), real(p, off, n))[1])
+    monkeypatch.setattr(pd.SourceReader, "f32", lambda self, name: (_ for _ in ()).throw(AssertionError(name)))
+    out = tmp_path / "bf16-q3.dynamo"
+    row_batch = 32
+    hdr, rep = pd.pack_dynamoq(bf16_stacked_dir, out, profile="q3", int2_layers=(1, 2), hessians=None,
+                               row_batch=row_batch, ple_chunk_rows=64, checksums=False, fingerprint=False)
+    monkeypatch.undo()
+    tc = ck.text_config
+    geom = ple_pack.PleGeometry.from_text_config(tc)
+    max_k = max(tc["hidden_size"], tc["moe_intermediate_size"])
+    assert reads and max(reads) <= max(row_batch * max_k * 2, 64 * geom.head_dim * 2) < min_stack
+    assert rep.h_error_sum == 0.0 and rep.counts["WHT-INT2-g128"] == 2 * tc["num_experts"] * 3
+    _assert_profile_formats(out, "q3", 8, (1, 2))
+    assert _assert_validator_rules(out) > 20
+    _assert_loader_invariants(out)
+    errs = _assert_dequant_close(out, pd.SourceReader(ck))
+    assert errs[2]
+
+
+def test_cli_q3_and_q3_lite_int2_range(bf16_stacked_dir, tmp_path, capsys):
+    a, b, c, d = (tmp_path / f"{x}.dynamo" for x in ("cli-q3", "api-q3", "cli-q3lite", "cli-q3-default"))
+    assert pd.main([str(bf16_stacked_dir), str(a), "--profile", "q3", "--q3-int2-range", "1:2"]) == 0
+    pd.pack_dynamoq(bf16_stacked_dir, b, profile="q3", int2_layers=(1, 2))
+    assert a.read_bytes() == b.read_bytes()                          # CLI == API
+    assert pd.main(["--source-dir", str(bf16_stacked_dir), "-o", str(c), "--profile", "q3-lite",
+                    "--q3-int2-range=0:3", "--lm-head-bits", "4"]) == 0
+    assert pd.main([str(bf16_stacked_dir), str(d), "--profile", "q3"]) == 0
+    printed = capsys.readouterr().out
+    assert "wrote" in printed and "WHT-INT2-g128" in printed
+    ka = _assert_profile_formats(a, "q3", 8, (1, 2))
+    kc = _assert_profile_formats(c, "q3-lite", 4, (0, 3))
+    kd = _assert_profile_formats(d, "q3", 8)
+    assert sum(k == 15 for k in ka.values()) < sum(k == 15 for k in kc.values()) and 15 not in kd.values()
+    for out in (a, c, d):
+        assert _assert_validator_rules(out) > 20
+        _assert_loader_invariants(out)
+    assert df.read_json_meta(a)["quant"]["int2_layers"] == [1, 2]
+    qc = df.read_json_meta(c)["quant"]
+    assert (qc["profile"], qc["lm_head_bits"], qc["int2_layers"]) == ("q3-lite", 4, [0, 3])
+    assert df.read_json_meta(d)["quant"]["int2_layers"] == [4, 35]
+    assert df.read_bundle_header(c).data_bytes < df.read_bundle_header(a).data_bytes
+
+
+def test_v1_and_q4_metadata_never_record_int2_layers(tiny_bundle, tiny_q4_bundle):
+    for out in (tiny_bundle[0], tiny_q4_bundle[0]):
+        assert "int2_layers" not in df.read_json_meta(out)["quant"]
