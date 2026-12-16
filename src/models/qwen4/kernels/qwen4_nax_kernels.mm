@@ -84,6 +84,13 @@ inline bool p6r_qsa_on(const Qwen4NaxOpts& o, uint32_t gqa) noexcept {
            !o.p6m_qsa_bq4g8;
 }
 
+// P6R wave 2: the 0-bit bq2g8 replacement, only while the opt-in bq8g8 path is off and every P6L / P6M QSA switch
+// is at its production default (so any older rollback flag still gets exactly its old dispatch).
+inline bool p6r_qsa_v2_on(const Qwen4NaxOpts& o, uint32_t gqa) noexcept {
+    return o.p6r_qsa16k_v2 && !o.p6r_qsa16k && gqa <= 8u && o.p6l_qsa_bq32 && o.p6l_qsa_bq2g8 &&
+           !o.p6l_qsa_force_bq32 && !o.p6m_qsa_bq4g8;
+}
+
 inline bool p6r_gdn_on(const Qwen4NaxOpts& o) noexcept {
     return o.p6r_gdn_mixed && o.p6p_gdn_prefill && !o.p6m_gdn_split;
 }
@@ -183,6 +190,8 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6q_hc_opt = !env_flag("DYNAMO_NO_P6Q_HC_OPT");
     // Opt-in DYNAMO_P6R_QSA16K=1: bq8g8_p6r regressed 16K Q4 prefill in cooled Stage 2 ABBA (4105/4019 vs 4205/4155).
     opts_.p6r_qsa16k = env_flag("DYNAMO_P6R_QSA16K") && !env_flag("DYNAMO_NO_P6R_QSA16K");
+    // Default on (0-bit == bq2g8, faster at every measured overlap); rollback DYNAMO_NO_P6R_QSA16K_V2=1.
+    opts_.p6r_qsa16k_v2 = !env_flag("DYNAMO_NO_P6R_QSA16K_V2");
     // Opt-in DYNAMO_P6R_GDN_MIXED=1: FP16 intra-chunk NAX regressed tiny long330 max_abs (1.56e-2 > 1.398e-2); test live
     // before promoting.
     opts_.p6r_gdn_mixed = env_flag("DYNAMO_P6R_GDN_MIXED") && !env_flag("DYNAMO_NO_P6R_GDN_MIXED");
@@ -634,6 +643,9 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
         // Hybrid QSA sparse dispatch (64-grid invariant: split boundaries are multiples of 64).
         const uint32_t bq32_cutoff = opts_.p6m_qsa_bq32_cutoff;
         const uint32_t gqa = a.heads / a.hk;
+        // P6R wave 2: bq2g8 spans -> qw4_attn_prefill_nax_sparse_bq2g8_p6r (0-bit equal) within its union limits.
+        const bool use_v2 = p6r_qsa_v2_on(opts_, gqa) && budget_groups <= kP6rQsaV2MaxSel &&
+                            (uint64_t(a.pos0) + a.rows) / QW4_QSA_RATIO <= kP6rQsaV2MaxGroups;
         auto encode_sparse_span = [&](uint32_t r_lo, uint32_t r_hi) {
             const uint32_t nr = r_hi - r_lo;
             const uint32_t t_lo = a.pos0 + r_lo;
@@ -652,6 +664,9 @@ Status Qwen4NaxKernels::attention(MetalCommandStream& s, const AttnArgs& a, uint
             } else if (want_bq4) {
                 const uint32_t n_tiles = (t_hi >> 2) - (t_lo >> 2) + 1u;
                 encode(s, pipeline(NaxKernel::AttnSparseBq4G8), n_tiles, a.hk, 1, 256, bufs, p);
+            } else if (want_bq2 && use_v2) {
+                const uint32_t n_tiles = (t_hi >> 1) - (t_lo >> 1) + 1u;
+                encode(s, pipeline(NaxKernel::AttnSparseBq2G8P6r), n_tiles, a.hk, 1, 256, bufs, p);
             } else if (want_bq2) {
                 const uint32_t n_tiles = (t_hi >> 1) - (t_lo >> 1) + 1u;
                 encode(s, pipeline(NaxKernel::AttnSparseBq2G8), n_tiles, a.hk, 1, 128, bufs, p);
