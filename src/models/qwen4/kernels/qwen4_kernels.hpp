@@ -577,6 +577,10 @@ struct Qwen4KernelOpts {
     bool     p6r_moe_i2_opt     = true;
     uint32_t p6r_gu_i2_nro      = 2;
     uint32_t p6r_dc_i2_nrd      = 1;
+    // Wave 2 / Lane 2B: !DYNAMO_NO_P6R_FAST_SAMPLER -> sample_and_probs / spec_verify_mode_b take the multi-threadgroup
+    // (64 vocab chunks per row) IEEE-strict route when the caller passes a big enough `scratch` (see
+    // Qwen4Kernels::sampler_mtg_eligible). Off / no scratch => the 1-TG qw4_sample_and_probs / qw4_spec_verify_mode_b.
+    bool     p6r_fast_sampler   = true;
 };
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
@@ -1219,7 +1223,17 @@ struct SampleArgs {
 // P6R qw4_sample_and_probs (IEEE-strict, one dispatch, rows x 1024 threads): ids == Qwen4Kernels::sample (0-bit, same
 // Philox / softcap / inv_temp = 1 / temperature) AND the draft distribution q = softmax(softcap(l) / temperature) in
 // FP32 (|q - FP64 softmax| <= 1e-6; NaN / +-inf logits -> 0, a row with any +inf or no finite logit -> all 0).
+// Wave 2 multi-TG route (`scratch` >= Qwen4Kernels::sample_scratch_bytes(rows), vocab >= kSampleMtgMinVocab, opts
+// p6r_fast_sampler): same q contract (|dq| <= 1e-6; q = fl(exp((c - m_chunk) / T) * g_chunk), not bit-identical to
+// the 1-TG q), and ids are an exact CDF-inversion draw from that q (48-bit Philox uniform, double-float prefix scans),
+// NOT bit-identical to qw4_sample. A dead row (any +inf / no finite logit) draws the lowest +inf index, else -1.
+// Chunk statistics | barrier | {q write, draw} (3 dispatches); the scratch must not be shared with un-barriered
+// concurrent calls.
 inline constexpr uint32_t kSampleProbsMaxRows = 16;
+inline constexpr uint32_t kSampleMtgChunks    = 64;    // vocab chunks (threadgroups) per row
+inline constexpr uint32_t kSampleMtgMinVocab  = 4096;  // smaller vocabularies keep the 1-TG kernels
+// Scratch bytes per (sequence, row): 64 chunk-stat records + 64 chunk-mass records (16 B each) + 2 selection records.
+inline constexpr uint64_t kSampleMtgBytesPerRow = uint64_t(kSampleMtgChunks) * 16u * 2u + 32u;
 struct SampleAndProbsArgs {
     BufferView logits;       // F32 [rows, logit_stride]
     BufferView ids;          // I32 [rows]
@@ -1232,8 +1246,14 @@ struct SampleAndProbsArgs {
     uint32_t   pos0         = 0;
     float      temperature  = 1.0f;
     float      softcap      = 0.0f;
+    BufferView scratch{};         // optional multi-TG scratch (>= Qwen4Kernels::sample_scratch_bytes(rows)); {} => 1-TG
 };
 
+// qw4_spec_verify_mode_b: rows = K + 1 (1..kSampleProbsMaxRows). Wave 2 multi-TG route when `scratch` >=
+// Qwen4Kernels::sample_scratch_bytes(rows, n_seq) (+ vocab >= kSampleMtgMinVocab, opts p6r_fast_sampler): the accept /
+// reject chain uses the 1-TG Philox counters and rule (decisions equal except within FP32 rounding of the boundary);
+// the residual / bonus token is an exact CDF-inversion draw (not the 1-TG Gumbel-max id). Three dispatches (two when
+// rows == 1).
 struct ModeBArgs {
     BufferView logits;     // F32 [n_seq, rows, logit_stride] target logits (K + 1 rows)
     BufferView q_probs;    // F32 [n_seq, rows - 1, q_stride] draft distributions
@@ -1249,6 +1269,7 @@ struct ModeBArgs {
     float      temperature  = 1.0f;
     float      softcap      = 0.0f;
     uint32_t   n_seq        = 1;
+    BufferView scratch{};   // optional multi-TG scratch (>= Qwen4Kernels::sample_scratch_bytes(rows, n_seq)); {} => 1-TG
 };
 
 struct PhiloxArgs {
@@ -2063,6 +2084,17 @@ public:
     Status sample_and_probs(MetalCommandStream& s, const SampleAndProbsArgs& a) const;
     bool   sample_and_probs_ready() const noexcept { return p6r_sample_probs_ok_; }
     Status spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& a) const;
+    // Wave 2 multi-TG sampler scratch: rows (K + 1 for Mode B) x n_seq x kSampleMtgBytesPerRow. The default covers
+    // sample_and_probs at 16 rows and a 1-sequence Mode B with K <= 15 (33,280 B).
+    static constexpr uint64_t sample_scratch_bytes(uint32_t max_rows = kSampleProbsMaxRows,
+                                                   uint32_t max_seqs = 1) noexcept {
+        return uint64_t(max_rows > 0u ? max_rows : 1u) * uint64_t(max_seqs > 0u ? max_seqs : 1u) *
+               kSampleMtgBytesPerRow;
+    }
+    bool sampler_mtg_ready() const noexcept { return p6r_mtg_ok_; }
+    // True when a call with this shape and scratch takes the multi-TG route (pipelines resolved, opts
+    // p6r_fast_sampler, rows 1..16, vocab >= kSampleMtgMinVocab, scratch valid / 16-B aligned / large enough).
+    bool sampler_mtg_eligible(uint32_t rows, uint32_t vocab, uint32_t n_seq, const BufferView& scratch) const noexcept;
     Status philox_fill(MetalCommandStream& s, const PhiloxArgs& a) const;
 
     // ---- M3 decode optimisation ----
@@ -2343,6 +2375,9 @@ private:
     // P6R optional pipelines (init; a miss only disables that route).
     MetalPipeline p6r_sample_probs_{};                        // qw4_sample_and_probs
     bool          p6r_sample_probs_ok_ = false;
+    // Wave 2 multi-TG sampler: chunk_stats, sample q, sample pick, Mode B chain + mass, Mode B pick (all-or-nothing).
+    std::array<MetalPipeline, 5> p6r_mtg_{};
+    bool                         p6r_mtg_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
     std::array<MetalPipeline, 4> mtp_topk_pipes_{};  // P6Q: prep, stage 2, stage 1 (nr = 1), stage 1 (nr = 2)
@@ -2355,5 +2390,8 @@ private:
     mutable uint32_t attn_ring_ = 0;
     mutable uint32_t qsa_ring_  = 0;
 };
+
+static_assert(Qwen4Kernels::sample_scratch_bytes() == 33280u && Qwen4Kernels::sample_scratch_bytes(16) <= 64u * 1024u,
+              "default multi-TG sampler scratch fits 64 KiB");
 
 } // namespace dynamo::qwen4

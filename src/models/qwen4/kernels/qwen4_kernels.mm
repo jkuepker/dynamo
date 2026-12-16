@@ -285,6 +285,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6r_a8_moe_v2        = !env_flag("DYNAMO_NO_P6R_A8_MOE_V2");
     opts_.p6r_sh_a8            = !env_flag("DYNAMO_NO_P6R_SH_A8");
     opts_.p6r_moe_i2_opt       = !env_flag("DYNAMO_NO_P6R_MOE_I2_OPT");
+    opts_.p6r_fast_sampler     = !env_flag("DYNAMO_NO_P6R_FAST_SAMPLER");
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -326,6 +327,11 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
         p6p_attn_ok_ = p6p_ok;
         // P6R optional pipelines.
         p6r_sample_probs_ok_ = get_p6p("qw4_sample_and_probs", &p6r_sample_probs_, 1024u);
+        p6r_mtg_ok_ = get_p6p("qw4_sp_chunk_stats", &p6r_mtg_[0], 256u) &&
+                      get_p6p("qw4_sample_and_probs_mtg_q", &p6r_mtg_[1], 256u) &&
+                      get_p6p("qw4_sample_and_probs_mtg_pick", &p6r_mtg_[2], 1024u) &&
+                      get_p6p("qw4_spec_verify_mode_b_mtg_mass", &p6r_mtg_[3], 256u) &&
+                      get_p6p("qw4_spec_verify_mode_b_mtg_pick", &p6r_mtg_[4], 1024u);
         static constexpr std::array<const char*, 6> kDcI2 = {
             "qw4_dq_moe_dc_p6r_i2",     "qw4_dq_moe_dc_p6r_i2_n2",     "qw4_dq_moe_dc_p6r_i2_sh4",
             "qw4_dq_moe_dc_p6r_i2_sh4_n2", "qw4_dq_moe_dc_p6r_i2_sh8", "qw4_dq_moe_dc_p6r_i2_sh8_n2"};
@@ -2044,9 +2050,29 @@ Status Qwen4Kernels::sample(MetalCommandStream& s, const SampleArgs& a) const {
     return Status::Ok();
 }
 
+// Wave 2 multi-TG sampler scratch layout for G = rows x n_seq: chunk stats U32x4 [G, 64] | Mode B residual chunk
+// masses F32x4 [n_seq, 64] (block sized G x 64) | Mode B selection records U32x4 [n_seq] (block sized 2 G).
+bool Qwen4Kernels::sampler_mtg_eligible(uint32_t rows, uint32_t vocab, uint32_t n_seq,
+                                        const BufferView& scratch) const noexcept {
+    return p6r_mtg_ok_ && opts_.p6r_fast_sampler && rows >= 1u && rows <= kSampleProbsMaxRows && n_seq >= 1u &&
+           vocab >= kSampleMtgMinVocab && has(scratch, sample_scratch_bytes(rows, n_seq)) && a16(scratch);
+}
+
+namespace {
+struct MtgScratch {
+    BufferView stats, mass, rec;
+};
+MtgScratch mtg_scratch(const BufferView& sc, uint32_t rows, uint32_t n_seq) noexcept {
+    const uint64_t g = uint64_t(rows) * n_seq;
+    const uint64_t blk = g * kSampleMtgChunks * 16u;
+    return MtgScratch{sc.slice(0, blk), sc.slice(blk, blk), sc.slice(2u * blk, g * 32u)};
+}
+} // namespace
+
 Status Qwen4Kernels::sample_and_probs(MetalCommandStream& s, const SampleAndProbsArgs& a) const {
     QW4_REQUIRE(ready_, "sample_and_probs: kernels not initialised");
-    QW4_REQUIRE(p6r_sample_probs_ok_, "sample_and_probs: qw4_sample_and_probs pipeline unavailable");
+    const bool mtg = sampler_mtg_eligible(a.rows, a.vocab, 1u, a.scratch);
+    QW4_REQUIRE(mtg || p6r_sample_probs_ok_, "sample_and_probs: qw4_sample_and_probs pipeline unavailable");
     const uint32_t ls = or_default(a.logit_stride, a.vocab), qs = or_default(a.q_stride, a.vocab);
     QW4_REQUIRE(a.rows >= 1u && a.rows <= kSampleProbsMaxRows && a.vocab > 0 && a.temperature > 0.0f,
                 "sample_and_probs: rows must be 1..16, vocab > 0, temperature > 0");
@@ -2061,6 +2087,20 @@ Status Qwen4Kernels::sample_and_probs(MetalCommandStream& s, const SampleAndProb
     // inv_temp exactly as Qwen4Kernels::sample computes it (the ids must match qw4_sample bit for bit).
     Qw4ModeBParams p{a.rows, a.vocab, ls, qs, uint32_t(a.seed), uint32_t(a.seed >> 32), a.pos0,
                      1.0f / a.temperature, a.softcap, 1u, 0, 0};
+    if (mtg) {
+        QW4_REQUIRE(!overlaps(a.scratch, a.logits) && !overlaps(a.scratch, a.q_probs) && !overlaps(a.scratch, a.ids),
+                    "sample_and_probs: scratch must not overlap the logits / outputs");
+        const MtgScratch sc = mtg_scratch(a.scratch, a.rows, 1u);
+        const std::array<BufferView, 2> b1 = {a.logits, sc.stats};
+        encode(s, p6r_mtg_[0], kSampleMtgChunks, a.rows, 1, 256, b1, p);
+        barrier(s);
+        // q write and the draw only read pass 1's chunk statistics: no barrier between them.
+        const std::array<BufferView, 3> b2 = {a.logits, a.q_probs, sc.stats};
+        encode(s, p6r_mtg_[1], kSampleMtgChunks, a.rows, 1, 256, b2, p);
+        const std::array<BufferView, 3> b3 = {a.logits, a.ids, sc.stats};
+        encode(s, p6r_mtg_[2], a.rows, 1, 1, 1024, b3, p);
+        return Status::Ok();
+    }
     const std::array<BufferView, 3> bufs = {a.logits, a.ids, a.q_probs};
     encode(s, p6r_sample_probs_, a.rows, 1, 1, 1024, bufs, p);
     return Status::Ok();
@@ -2069,7 +2109,7 @@ Status Qwen4Kernels::sample_and_probs(MetalCommandStream& s, const SampleAndProb
 Status Qwen4Kernels::spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& a) const {
     QW4_REQUIRE(ready_, "spec_verify_mode_b: kernels not initialised");
     const uint32_t ls = or_default(a.logit_stride, a.vocab), qs = or_default(a.q_stride, a.vocab);
-    QW4_REQUIRE(a.rows >= 1 && a.rows <= QW4_MAX_ROWS && a.vocab > 0 && a.n_seq > 0 && a.temperature > 0.0f,
+    QW4_REQUIRE(a.rows >= 1 && a.rows <= kSampleProbsMaxRows && a.vocab > 0 && a.n_seq > 0 && a.temperature > 0.0f,
                 "spec_verify_mode_b: bad shape / temperature");
     const uint32_t K = a.rows - 1;
     QW4_REQUIRE(has(a.logits, uint64_t(a.n_seq) * a.rows * ls * 4u), "spec_verify_mode_b: logits too small");
@@ -2081,8 +2121,25 @@ Status Qwen4Kernels::spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& 
                 "spec_verify_mode_b: output views too small");
     Qw4ModeBParams p{a.rows, a.vocab, ls, qs, uint32_t(a.seed), uint32_t(a.seed >> 32), a.pos0,
                      1.0f / a.temperature, a.softcap, a.n_seq, 0, 0};
-    const std::array<BufferView, 5> bufs = {a.logits, K > 0 ? a.q_probs : BufferView{},
-                                            K > 0 ? a.drafts : BufferView{}, a.tokens, a.count};
+    const BufferView qv = K > 0 ? a.q_probs : BufferView{}, dv = K > 0 ? a.drafts : BufferView{};
+    if (sampler_mtg_eligible(a.rows, a.vocab, a.n_seq, a.scratch)) {
+        QW4_REQUIRE(!overlaps(a.scratch, a.logits) && !overlaps(a.scratch, a.tokens) && !overlaps(a.scratch, a.count) &&
+                        (K == 0 || (!overlaps(a.scratch, a.q_probs) && !overlaps(a.scratch, a.drafts))),
+                    "spec_verify_mode_b: scratch must not overlap the inputs / outputs");
+        const MtgScratch sc = mtg_scratch(a.scratch, a.rows, a.n_seq);
+        const std::array<BufferView, 2> b1 = {a.logits, sc.stats};
+        encode(s, p6r_mtg_[0], kSampleMtgChunks, a.rows * a.n_seq, 1, 256, b1, p);
+        barrier(s);
+        if (K > 0) { // rows == 1: no chain, no residual (the pick writes count = 1 and the bonus token)
+            const std::array<BufferView, 8> b2 = {a.logits, qv, dv, a.tokens, a.count, sc.stats, sc.rec, sc.mass};
+            encode(s, p6r_mtg_[3], kSampleMtgChunks, a.n_seq, 1, 256, b2, p);
+            barrier(s);
+        }
+        const std::array<BufferView, 7> b3 = {a.logits, qv, a.tokens, a.count, sc.stats, sc.rec, sc.mass};
+        encode(s, p6r_mtg_[4], a.n_seq, 1, 1, 1024, b3, p);
+        return Status::Ok();
+    }
+    const std::array<BufferView, 5> bufs = {a.logits, qv, dv, a.tokens, a.count};
     encode(s, pipeline(Kernel::SpecVerifyModeB), a.n_seq, 1, 1, 1024, bufs, p);
     return Status::Ok();
 }

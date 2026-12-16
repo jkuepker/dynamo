@@ -2765,7 +2765,7 @@ void test_sampling() {
     fill_sentinel(bt2);
     fill_sentinel(bc2);
     REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
-        ModeBArgs a{bl.view(), bq.view(), bd.view(), bt.view(), bc.view(), R, V, 0, 0, 0xC0FFEEULL, 1000, 1.0f, 0.0f, N};
+        ModeBArgs a{bl.view(), bq.view(), bd.view(), bt.view(), bc.view(), R, V, 0, 0, 0xC0FFEEULL, 1000, 1.0f, 0.0f, N, {}};
         TRY_ST(K().spec_verify_mode_b(s, a));
         a.tokens = bt2.view(); a.count = bc2.view();
         return K().spec_verify_mode_b(s, a);
@@ -2847,7 +2847,7 @@ void test_sampling() {
         Buf b0 = make_buf_from(d0), b2 = make_buf_from(d2), t0 = make_buf(size_t(M) * R * 4), c0 = make_buf(M * 4);
         Buf t2 = make_buf(size_t(M) * R * 4), c2 = make_buf(M * 4);
         REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
-            ModeBArgs a{bl.view(), bq.view(), b0.view(), t0.view(), c0.view(), R, V, 0, 0, 0xABCULL, 0, 1.0f, 0.0f, M};
+            ModeBArgs a{bl.view(), bq.view(), b0.view(), t0.view(), c0.view(), R, V, 0, 0, 0xABCULL, 0, 1.0f, 0.0f, M, {}};
             TRY_ST(K().spec_verify_mode_b(s, a));
             a.drafts = b2.view(); a.tokens = t2.view(); a.count = c2.view();
             return K().spec_verify_mode_b(s, a);
@@ -2872,7 +2872,7 @@ void test_sampling() {
         fill_sentinel(t);
         fill_sentinel(tt);
         REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
-            ModeBArgs a{bl4.view(), bq4.view(), bd4.view(), t.view(), c.view(), R4, V, 0, 0, 0x77ULL, 50, 1.0f, 0.0f, M};
+            ModeBArgs a{bl4.view(), bq4.view(), bd4.view(), t.view(), c.view(), R4, V, 0, 0, 0x77ULL, 50, 1.0f, 0.0f, M, {}};
             TRY_ST(K().spec_verify_mode_b(s, a));
             a.tokens = tt.view(); a.count = cc.view();
             return K().spec_verify_mode_b(s, a);
@@ -3019,18 +3019,28 @@ void test_p6r_sample_probs() {
         for (auto& v : lg) v = 3.0f * nd(g_rng);
         Buf bl = make_buf_from(lg), bid = make_buf(RM * 4), bq = make_buf(size_t(RM) * V * 4);
         for (uint32_t R : {1u, 4u, 15u}) {
+            // Steady-state GPU time per op: 8 barrier-separated ops per frame (a lone single-threadgroup dispatch per
+            // frame never lets the GPU clock ramp and made this check flaky), best of 5 frames.
             auto gpu_us = [&](bool probs) {
+                constexpr int kOps = 8;
                 double best = 1e30;
                 for (int rep = 0; rep < 5; ++rep) {
                     const Status st = run_frame([&](MetalCommandStream& s) {
-                        if (!probs) return K().sample(s, SampleArgs{bl.view(), bid.view(), R, V, V, 7ULL, 3u, 0.7f, 0.0f});
-                        SampleAndProbsArgs pa;
-                        pa.logits = bl.view(); pa.ids = bid.view(); pa.q_probs = bq.view();
-                        pa.rows = R; pa.vocab = V; pa.seed = 7ULL; pa.pos0 = 3u; pa.temperature = 0.7f;
-                        return K().sample_and_probs(s, pa);
+                        for (int i = 0; i < kOps; ++i) {
+                            if (i) bar(s);
+                            if (!probs) {
+                                TRY_ST(K().sample(s, SampleArgs{bl.view(), bid.view(), R, V, V, 7ULL, 3u, 0.7f, 0.0f}));
+                                continue;
+                            }
+                            SampleAndProbsArgs pa;
+                            pa.logits = bl.view(); pa.ids = bid.view(); pa.q_probs = bq.view();
+                            pa.rows = R; pa.vocab = V; pa.seed = 7ULL; pa.pos0 = 3u; pa.temperature = 0.7f;
+                            TRY_ST(K().sample_and_probs(s, pa));
+                        }
+                        return Status::Ok();
                     });
                     if (!st.ok()) return std::nan("");
-                    best = std::min(best, g_gpu->stream->last_gpu_duration_us());
+                    best = std::min(best, g_gpu->stream->last_gpu_duration_us() / kOps);
                 }
                 return best;
             };
@@ -4187,6 +4197,629 @@ void abba_opts(const char* name, double bytes, int reps, const Qwen4KernelOpts& 
                F&& enc) {
     abba_pair(name, bytes, reps, [&](MetalCommandStream& s) { K().set_opts(base_o); return enc(s); },
               [&](MetalCommandStream& s) { K().set_opts(cand_o); return enc(s); });
+}
+
+// =========================================================================================================
+// Wave 2 / Lane 2B: multi-threadgroup (64 vocab chunks / row) IEEE-strict sample_and_probs + spec_verify_mode_b.
+//   (0) routing: scratch size helper, eligibility (scratch / vocab / rows / opts), legacy fallbacks bit-identical;
+//   (a) sample_and_probs q vs FP64 softmax (<= 1e-6 at softcap 0), ids == a CPU FP64 replica of the CDF draw over the
+//       stored q (same 48-bit Philox uniform; draws within 1e-8 of an interval edge are not judged), dead rows (+inf ->
+//       lowest +inf id, all NaN / -inf -> -1), deterministic;
+//   (b) statistics: planted support on chunk boundaries / partial last chunk (chi^2 vs exact p) and a flat row binned
+//       by chunk and by position inside the chunk;
+//   (c) Mode B vs the 1-TG kernel: accept chains equal (boundary-ambiguous decisions excluded), forced r* = 0 / mid /
+//       K, residual / bonus tokens consistent with FP64 CDF inversion, dead rows, zero-residual fallback, n_seq > 1,
+//       deterministic; emitted-token / bonus / acceptance statistics under an adversarial q.
+// =========================================================================================================
+constexpr uint32_t kTagCdfCpu = 0x43444653u; // 'CDFS'
+
+double u48_cpu(uint32_t c0, uint32_t c1, uint32_t c2, uint64_t seed) {
+    const auto x = philox_cpu({c0, c1, c2, kTagCdfCpu}, {uint32_t(seed), uint32_t(seed >> 32)});
+    return double(x[0] >> 8) * std::ldexp(1.0, -24) + double((x[1] >> 8) | 1u) * std::ldexp(1.0, -48);
+}
+
+inline void neumaier(double& s, double& c, double x) {
+    const double t = s + x;
+    c += (std::fabs(s) >= std::fabs(x)) ? (s - t) + x : (x - t) + s;
+    s = t;
+}
+
+// FP64 inverse CDF of non-negative weights at u: first index whose inclusive prefix > u * total (-1 if no mass);
+// margin = distance of the target to the nearest edge of that index's interval, relative to the total.
+struct CdfRef {
+    int    id;
+    double lo, hi, t, total, margin;
+};
+CdfRef cdf_ref(const std::vector<double>& w, double u) {
+    double s = 0.0, c = 0.0;
+    for (double x : w) if (x > 0.0) neumaier(s, c, x);
+    const double total = s + c;
+    if (!(total > 0.0)) return {-1, 0, 0, 0, 0, 1.0};
+    const double t = u * total;
+    s = c = 0.0;
+    int last = -1;
+    double llo = 0.0, lhi = 0.0;
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (!(w[i] > 0.0)) continue;
+        const double lo = s + c;
+        neumaier(s, c, w[i]);
+        const double hi = s + c;
+        last = int(i);
+        llo = lo;
+        lhi = hi;
+        if (hi > t) return {int(i), lo, hi, t, total, std::min(t - lo, hi - t) / total};
+    }
+    return {last, llo, lhi, t, total, 0.0};
+}
+
+// Weights of one Mode B selected row in FP64: residual max(0, p - max(q, 0)) or p.
+std::vector<double> mb_weights(const std::vector<double>& p, const float* q, bool residual) {
+    std::vector<double> w(p);
+    if (residual) {
+        for (size_t i = 0; i < w.size(); ++i) w[i] = std::max(0.0, p[i] - std::max(double(q[i]), 0.0));
+    }
+    return w;
+}
+
+// Lowest +inf index of a row, else -1 (the multi-TG dead-row draw).
+int dead_row_id(const float* l, uint32_t V) {
+    for (uint32_t i = 0; i < V; ++i)
+        if (l[i] == INFINITY) return int(i);
+    return -1;
+}
+
+Qwen4KernelOpts fast_sampler_opts(bool on) {
+    Qwen4KernelOpts o = K().opts();
+    o.p6r_fast_sampler = on;
+    return o;
+}
+
+void test_p6r_fast_sampler() {
+    std::printf("\n== Wave 2 / Lane 2B: multi-TG IEEE-strict sample_and_probs + spec_verify_mode_b (64 chunks / row) ==\n");
+    if (!K().sampler_mtg_ready()) {
+        report(false, "multi-TG sampler pipelines unavailable (qw4_sp_chunk_stats / *_mtg_*)");
+        return;
+    }
+    OptsGuard og(fast_sampler_opts(true));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const uint64_t SB = Qwen4Kernels::sample_scratch_bytes();
+    Buf sc = make_buf(Qwen4Kernels::sample_scratch_bytes(16, 4));
+
+    // (0) Routing.
+    {
+        const BufferView s1 = sc.at(0, SB);
+        bool ok = SB == 33280u && Qwen4Kernels::sample_scratch_bytes(16) == SB && SB <= 65536u &&
+                  Qwen4Kernels::sample_scratch_bytes(16, 3) == 3u * SB && Qwen4Kernels::sample_scratch_bytes(0, 0) == 2080u;
+        ok = ok && K().sampler_mtg_eligible(16, 248320, 1, s1) && K().sampler_mtg_eligible(1, 4096, 1, s1) &&
+             K().sampler_mtg_eligible(8, 248320, 2, s1) && !K().sampler_mtg_eligible(16, 248320, 2, s1) &&
+             !K().sampler_mtg_eligible(17, 248320, 1, sc.view()) && !K().sampler_mtg_eligible(4, 4095, 1, s1) &&
+             !K().sampler_mtg_eligible(4, 248320, 1, BufferView{}) &&
+             !K().sampler_mtg_eligible(16, 248320, 1, sc.at(0, SB - 16)) &&
+             !K().sampler_mtg_eligible(1, 248320, 1, sc.at(4, 4096));
+        {
+            OptsGuard off(fast_sampler_opts(false));
+            ok = ok && !K().sampler_mtg_eligible(16, 248320, 1, s1);
+        }
+        report(ok, "scratch: sample_scratch_bytes() = sample_scratch_bytes(16) = %llu B <= 64 KiB; eligibility gates "
+                   "(rows <= 16, n_seq x rows fits, vocab >= 4096, valid 16-B aligned scratch, p6r_fast_sampler)",
+               (unsigned long long)SB);
+        // Fallbacks: no / short scratch, small vocab, opts off => the 1-TG kernel (ids == qw4_sample bit for bit).
+        size_t bad = 0, cases = 0;
+        for (uint32_t V : {248320u, 4095u}) {
+            const uint32_t R = 4;
+            std::vector<float> lg(size_t(R) * V);
+            for (auto& v : lg) v = 2.0f * nd(g_rng);
+            Buf bl = make_buf_from(lg), b0 = make_buf(R * 4), b1 = make_buf(R * 4), bq = make_buf(size_t(R) * V * 4);
+            for (int mode = 0; mode < 3; ++mode) {
+                if (V == 4095u ? mode != 0 : mode == 0) continue; // V = 4095: full scratch; V = 248320: short / off
+                OptsGuard g(fast_sampler_opts(mode != 2));
+                fill_sentinel(b1);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    TRY_ST(K().sample(s, SampleArgs{bl.view(), b0.view(), R, V, V, 99ULL, 7u, 0.8f, 0.0f}));
+                    SampleAndProbsArgs pa;
+                    pa.logits = bl.view(); pa.ids = b1.view(); pa.q_probs = bq.view();
+                    pa.rows = R; pa.vocab = V; pa.seed = 99ULL; pa.pos0 = 7u; pa.temperature = 0.8f;
+                    pa.scratch = mode == 1 ? sc.at(0, Qwen4Kernels::sample_scratch_bytes(R) - 16) : sc.at(0, SB);
+                    return K().sample_and_probs(s, pa);
+                }));
+                ++cases;
+                bad += !same_bytes(b0.as<int>(), b1.as<int>(), R * 4);
+            }
+        }
+        report(bad == 0, "fallbacks (V = 4095 with scratch, short scratch, DYNAMO_NO_P6R_FAST_SAMPLER opts) take the 1-TG "
+                         "kernel: ids == qw4_sample bit-identical (%zu/%zu)", cases - bad, cases);
+    }
+
+    // (a) sample_and_probs: q accuracy, exact CDF draw vs CPU replica, dead rows, determinism.
+    {
+        size_t q_rows = 0, q_bad = 0, special_bad = 0, id_rows = 0, id_bad = 0, id_amb = 0, det_bad = 0, dead_bad = 0;
+        double worst_dq = 0.0, worst_leg = 0.0, worst_sum = 0.0;
+        for (uint32_t V : {248320u, 4133u}) {
+            const uint32_t RM = kSampleProbsMaxRows;
+            const uint32_t ls = V + (V == 4133u ? 27u : 0u), qs = V + (V == 4133u ? 5u : 0u);
+            for (float T : {0.7f, 1.0f}) {
+                for (float cap : {0.0f, 30.0f}) {
+                    std::vector<float> lg(size_t(RM) * ls, 0.0f);
+                    for (uint32_t r = 0; r < RM; ++r) {
+                        const float scl = 0.5f + 0.75f * float(r), off = float(int(r % 5) - 2) * 15.0f;
+                        for (uint32_t i = 0; i < V; ++i) lg[size_t(r) * ls + i] = off + scl * nd(g_rng);
+                        lg[size_t(r) * ls + (r * 37u) % V] = off + scl * 4.5f;
+                        lg[size_t(r) * ls + (r * 37u + 11u) % V] = off + scl * 4.5f;
+                    }
+                    // Special rows: 3 = NaN / -inf sprinkled, 6 = two +inf, 9 = all NaN, 12 = all -inf.
+                    for (uint32_t i = 0; i < V; i += 97u) lg[size_t(3) * ls + i] = NAN;
+                    for (uint32_t i = 5u; i < V; i += 101u) lg[size_t(3) * ls + i] = -INFINITY;
+                    lg[size_t(6) * ls + V / 3u] = INFINITY;
+                    lg[size_t(6) * ls + V - 1u] = INFINITY;
+                    for (uint32_t i = 0; i < V; ++i) lg[size_t(9) * ls + i] = NAN;
+                    for (uint32_t i = 0; i < V; ++i) lg[size_t(12) * ls + i] = -INFINITY;
+                    Buf bl = make_buf_from(lg), bid0 = make_buf(RM * 4), bid1 = make_buf(RM * 4), bid2 = make_buf(RM * 4);
+                    Buf bq0 = make_buf(size_t(RM) * qs * 4), bq1 = make_buf(size_t(RM) * qs * 4),
+                        bq2 = make_buf(size_t(RM) * qs * 4);
+                    for (uint32_t R : {1u, 2u, 5u, 8u, 13u, 16u}) {
+                        const uint64_t seed = 0x5EED0000ULL + R * 13u + uint64_t(T * 10.0f) + uint64_t(cap);
+                        const uint32_t pos0 = 100u * R + 1u;
+                        fill_sentinel(bid0); fill_sentinel(bid1); fill_sentinel(bid2);
+                        fill_sentinel(bq0); fill_sentinel(bq1); fill_sentinel(bq2);
+                        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                            SampleAndProbsArgs pa;
+                            pa.logits = bl.view(); pa.rows = R; pa.vocab = V; pa.logit_stride = ls; pa.q_stride = qs;
+                            pa.seed = seed; pa.pos0 = pos0; pa.temperature = T; pa.softcap = cap;
+                            pa.ids = bid0.view(); pa.q_probs = bq0.view();
+                            if (K().sample_and_probs_ready()) TRY_ST(K().sample_and_probs(s, pa)); // legacy 1-TG
+                            pa.scratch = sc.at(0, SB);
+                            pa.ids = bid1.view(); pa.q_probs = bq1.view();
+                            TRY_ST(K().sample_and_probs(s, pa));
+                            bar(s);
+                            pa.ids = bid2.view(); pa.q_probs = bq2.view();
+                            return K().sample_and_probs(s, pa);
+                        }));
+                        det_bad += !same_bytes(bid1.as<int>(), bid2.as<int>(), R * 4) ||
+                                   !same_bytes(bq1.as<float>(), bq2.as<float>(), (size_t(R - 1) * qs + V) * 4);
+                        const float inv_temp = 1.0f / T;
+                        for (uint32_t r = 0; r < R; ++r) {
+                            const float* lr = &lg[size_t(r) * ls];
+                            const float* qr = bq1.as<float>() + size_t(r) * qs;
+                            const float* ql = bq0.as<float>() + size_t(r) * qs;
+                            const std::vector<double> ref = p6r_ref_probs(lr, V, inv_temp, cap);
+                            double md = 0.0, sum = 0.0, rsum = 0.0, ml = 0.0;
+                            std::vector<double> w(V);
+                            for (uint32_t i = 0; i < V; ++i) {
+                                md = std::max(md, std::fabs(double(qr[i]) - ref[i]));
+                                if (K().sample_and_probs_ready()) ml = std::max(ml, std::fabs(double(qr[i]) - double(ql[i])));
+                                sum += double(qr[i]);
+                                rsum += ref[i];
+                                w[i] = double(qr[i]);
+                                if (!std::isfinite(lr[i]) && qr[i] != 0.0f) ++special_bad;
+                                if (!std::isfinite(qr[i]) || qr[i] < 0.0f) ++special_bad;
+                            }
+                            if (rsum == 0.0 && sum != 0.0) ++special_bad;
+                            const double tol = cap > 0.0f ? 2e-5 : 1e-6;
+                            ++q_rows;
+                            if (md > tol || (rsum > 0.0 && std::fabs(sum - 1.0) > 2e-6)) {
+                                ++q_bad;
+                                std::printf("  [mtg sample] V=%u T=%.1f cap=%.0f R=%u row %u: max|dq| %.3e sum %.9f\n", V, T,
+                                            cap, R, r, md, sum);
+                            }
+                            if (cap == 0.0f) worst_dq = std::max(worst_dq, md);
+                            worst_leg = std::max(worst_leg, ml);
+                            if (rsum > 0.0) worst_sum = std::max(worst_sum, std::fabs(sum - 1.0));
+                            const int got = bid1.as<int>()[r];
+                            if (rsum == 0.0) {
+                                const int want = dead_row_id(lr, V);
+                                if (got != want) {
+                                    ++dead_bad;
+                                    std::printf("  [mtg sample] dead row V=%u R=%u r=%u: id %d want %d\n", V, R, r, got, want);
+                                }
+                                // softcap 0: the 1-TG Gumbel-max id of a dead row is the same (lowest +inf / -1).
+                                if (cap == 0.0f && K().sample_and_probs_ready() && bid0.as<int>()[r] != want) ++dead_bad;
+                                continue;
+                            }
+                            const CdfRef cr = cdf_ref(w, u48_cpu(pos0 + r, 0u, 0u, seed));
+                            ++id_rows;
+                            if (cr.margin < 1e-8) { // chunk masses se_c g_c vs the stored q: ~1e-9 relative
+                                ++id_amb;
+                                continue;
+                            }
+                            if (got != cr.id) {
+                                ++id_bad;
+                                std::printf("  [mtg sample] V=%u T=%.1f cap=%.0f R=%u row %u: id %d, CPU CDF %d (margin %.2e)\n",
+                                            V, T, cap, R, r, got, cr.id, cr.margin);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        report(q_bad == 0, "MTG q vs FP64 softmax: %zu/%zu rows within tol (worst max|dq| %.3e at softcap 0, <= 1e-6), "
+                           "worst |sum - 1| %.3e, max |q_mtg - q_1TG| %.3e", q_rows - q_bad, q_rows, worst_dq, worst_sum,
+               worst_leg);
+        report(special_bad == 0, "MTG NaN / +-inf logits -> q = 0, dead rows all-zero q, no negative / non-finite q (%zu)",
+               special_bad);
+        report(id_bad == 0, "MTG ids == CPU FP64 CDF inversion of the stored q at the 48-bit Philox u: %zu/%zu live rows "
+                            "(%zu within 1e-8 of an edge skipped)", id_rows - id_bad - id_amb, id_rows - id_amb, id_amb);
+        report(dead_bad == 0, "MTG dead rows: two +inf -> lowest +inf id, all NaN / all -inf -> -1 (== 1-TG at softcap 0)");
+        report(det_bad == 0, "MTG sample_and_probs deterministic (repeat ids + q bit-identical)");
+    }
+
+    // (b) Statistics of the draw: planted support on chunk edges / partial last chunk; flat row binned per chunk / offset.
+    {
+        auto draw_many = [&](const std::vector<float>& row, uint32_t V, float T, uint32_t frames, std::vector<int>* out) {
+            const uint32_t R = 16, calls = 64;
+            std::vector<float> lg(size_t(R) * V);
+            for (uint32_t r = 0; r < R; ++r) std::memcpy(&lg[size_t(r) * V], row.data(), size_t(V) * 4);
+            Buf bl = make_buf_from(lg), bq = make_buf(size_t(R) * V * 4), bid = make_buf(size_t(R) * calls * 4);
+            out->clear();
+            for (uint32_t f = 0; f < frames; ++f) {
+                const Status st = run_frame([&](MetalCommandStream& s) {
+                    for (uint32_t c = 0; c < calls; ++c) {
+                        if (c) bar(s);
+                        SampleAndProbsArgs pa;
+                        pa.logits = bl.view(); pa.q_probs = bq.view(); pa.ids = bid.at(uint64_t(c) * R * 4, R * 4);
+                        pa.rows = R; pa.vocab = V; pa.seed = 0xD1CEULL; pa.pos0 = (f * calls + c) * R;
+                        pa.temperature = T; pa.scratch = sc.at(0, SB);
+                        TRY_ST(K().sample_and_probs(s, pa));
+                    }
+                    return Status::Ok();
+                });
+                if (!st.ok()) return st;
+                out->insert(out->end(), bid.as<int>(), bid.as<int>() + size_t(R) * calls);
+            }
+            return Status::Ok();
+        };
+        for (uint32_t V : {248320u, 4133u}) {
+            const uint32_t CS = (V + 63u) / 64u;
+            std::vector<uint32_t> sup = {0u, CS - 1u, CS, 7u * CS + 5u, 31u * CS - 1u, 31u * CS, 40u * CS + 17u,
+                                         63u * CS - 1u, 63u * CS, V - 2u, V - 1u, 13u * CS + 3u};
+            std::sort(sup.begin(), sup.end());
+            sup.erase(std::unique(sup.begin(), sup.end()), sup.end());
+            const std::vector<double> wt = {3, 1, 4, 1.5, 5, 9, 2, 6, 0.25, 3.5, 8, 0.05};
+            const float T = 0.8f;
+            std::vector<float> row(V, -INFINITY);
+            std::vector<double> p(sup.size());
+            double z = 0.0;
+            for (size_t k = 0; k < sup.size(); ++k) {
+                row[sup[k]] = float(std::log(wt[k]) * double(T));
+                z += (p[k] = std::exp(double(row[sup[k]]) / double(T)));
+            }
+            for (auto& v : p) v /= z;
+            std::vector<int> ids;
+            REQUIRE_OK(draw_many(row, V, T, 24, &ids));
+            std::vector<double> cnt(sup.size(), 0.0);
+            size_t off = 0;
+            for (int id : ids) {
+                const auto it = std::find(sup.begin(), sup.end(), uint32_t(id));
+                if (id < 0 || it == sup.end()) { ++off; continue; }
+                cnt[size_t(it - sup.begin())] += 1.0;
+            }
+            const double n = double(ids.size()), x2 = chi2(cnt, p, n);
+            const double crit = sup.size() == 12 ? 31.26 : 29.59; // chi^2_{0.999}, 11 / 10 dof
+            report(off == 0 && x2 < crit, "MTG planted V=%u (%zu tokens on chunk edges / last chunk, CS=%u): chi^2 = %.2f < "
+                                          "%.2f, N = %.0f, %zu off-support draws", V, sup.size(), CS, x2, crit, n, off);
+        }
+        {
+            const uint32_t V = 248320u, CS = (V + 63u) / 64u;
+            std::vector<float> row(V, 0.0f); // uniform
+            std::vector<int> ids;
+            REQUIRE_OK(draw_many(row, V, 1.0f, 24, &ids));
+            std::vector<double> byc(64, 0.0), byo(64, 0.0), p(64, 1.0 / 64.0);
+            size_t bad = 0;
+            for (int id : ids) {
+                if (id < 0 || uint32_t(id) >= V) { ++bad; continue; }
+                byc[size_t(uint32_t(id) / CS)] += 1.0;
+                byo[size_t(uint64_t(uint32_t(id) % CS) * 64u / CS)] += 1.0;
+            }
+            const double n = double(ids.size()), xc = chi2(byc, p, n), xo = chi2(byo, p, n);
+            report(bad == 0 && xc < 103.4 && xo < 103.4,
+                   "MTG flat V=248320: per-chunk chi^2 = %.1f, within-chunk-offset chi^2 = %.1f (< 103.4, 63 dof), N = %.0f",
+                   xc, xo, n);
+        }
+    }
+
+    // (c) Mode B.
+    auto run_mb = [&](MetalCommandStream& s, const Buf& bl, const Buf* bq, const Buf* bd, const Buf& bt, const Buf& bc,
+                      uint32_t R, uint32_t V, uint32_t ns, uint64_t seed, uint32_t pos0, float T, float cap, bool mtg) {
+        ModeBArgs a{bl.view(), bq ? bq->view() : BufferView{}, bd ? bd->view() : BufferView{}, bt.view(), bc.view(),
+                    R, V, 0, 0, seed, pos0, T, cap, ns,
+                    mtg ? sc.at(0, Qwen4Kernels::sample_scratch_bytes(R, ns)) : BufferView{}};
+        return K().spec_verify_mode_b(s, a);
+    };
+    {
+        struct Cfg {
+            uint32_t V, R, ns;
+            float T, cap;
+        };
+        std::vector<Cfg> cfgs = {{248320u, 1u, 1u, 0.7f, 0.0f},  {248320u, 4u, 3u, 1.0f, 0.0f},
+                                 {248320u, 8u, 1u, 0.7f, 0.0f},  {248320u, 16u, 2u, 0.7f, 0.0f},
+                                 {248320u, 4u, 1u, 0.7f, 30.0f}};
+        for (uint32_t R : {1u, 2u, 4u, 8u, 16u})
+            for (uint32_t ns : {1u, 3u})
+                for (float T : {0.7f, 1.0f}) cfgs.push_back({4133u, R, ns, T, 0.0f});
+        size_t seqs = 0, chain_bad = 0, chain_amb = 0, form_bad = 0, tok_bad = 0, det_bad = 0, rej_rows = 0, bonus_rows = 0;
+        for (const Cfg& cf : cfgs) {
+            const uint32_t V = cf.V, R = cf.R, ns = cf.ns, Kd = R - 1u;
+            const float inv_temp = 1.0f / cf.T;
+            std::vector<float> lg(size_t(ns) * R * V), qv(size_t(ns) * std::max(Kd, 1u) * V, 0.0f);
+            std::vector<int> dr(size_t(ns) * std::max(Kd, 1u), 0);
+            std::vector<std::vector<double>> pr(size_t(ns) * R);
+            for (uint32_t b = 0; b < ns; ++b) {
+                for (uint32_t r = 0; r < R; ++r) {
+                    float* l = &lg[(size_t(b) * R + r) * V];
+                    for (uint32_t i = 0; i < V; ++i) l[i] = 2.5f * nd(g_rng);
+                    if ((b + r) % 5u == 2u) for (uint32_t i = 3u; i < V; i += 89u) l[i] = (i % 2u) ? NAN : -INFINITY;
+                    pr[size_t(b) * R + r] = p6r_ref_probs(l, V, inv_temp, cf.cap);
+                    if (r >= Kd) continue;
+                    // Draft distribution: softmax of the target logits + noise (high but imperfect acceptance).
+                    std::vector<float> ql(V);
+                    for (uint32_t i = 0; i < V; ++i) ql[i] = std::isfinite(l[i]) ? l[i] + 0.6f * nd(g_rng) : -INFINITY;
+                    const std::vector<double> qd = p6r_ref_probs(ql.data(), V, inv_temp, cf.cap);
+                    float* qrow = &qv[(size_t(b) * Kd + r) * V];
+                    for (uint32_t i = 0; i < V; ++i) qrow[i] = float(qd[i]);
+                    std::discrete_distribution<int> dd(qd.begin(), qd.end());
+                    dr[size_t(b) * Kd + r] = dd(g_rng);
+                }
+            }
+            Buf bl = make_buf_from(lg), bq = make_buf_from(qv), bd = make_buf_from(dr);
+            Buf t0 = make_buf(size_t(ns) * R * 4), c0 = make_buf(ns * 4), t1 = make_buf(size_t(ns) * R * 4),
+                c1 = make_buf(ns * 4), t2 = make_buf(size_t(ns) * R * 4), c2 = make_buf(ns * 4);
+            fill_sentinel(t0); fill_sentinel(t1); fill_sentinel(t2);
+            const uint64_t seed = 0xB0B0ULL + R * 31u + ns + uint64_t(cf.T * 10.0f);
+            const uint32_t pos0 = 4000u + R;
+            const Buf* pq = Kd ? &bq : nullptr;
+            const Buf* pd = Kd ? &bd : nullptr;
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                TRY_ST(run_mb(s, bl, pq, pd, t0, c0, R, V, ns, seed, pos0, cf.T, cf.cap, false));
+                TRY_ST(run_mb(s, bl, pq, pd, t1, c1, R, V, ns, seed, pos0, cf.T, cf.cap, true));
+                bar(s);
+                return run_mb(s, bl, pq, pd, t2, c2, R, V, ns, seed, pos0, cf.T, cf.cap, true);
+            }));
+            det_bad += !same_bytes(t1.as<int>(), t2.as<int>(), size_t(ns) * R * 4) ||
+                       !same_bytes(c1.as<uint32_t>(), c2.as<uint32_t>(), ns * 4);
+            for (uint32_t b = 0; b < ns; ++b) {
+                ++seqs;
+                const uint32_t n0 = c0.as<uint32_t>()[b], n1 = c1.as<uint32_t>()[b];
+                const int* tk = t1.as<int>() + size_t(b) * R;
+                if (n1 < 1u || n1 > R) { ++form_bad; continue; }
+                const uint32_t rs = n1 - 1u;
+                for (uint32_t i = 0; i < rs; ++i) form_bad += tk[i] != dr[size_t(b) * Kd + i];
+                for (uint32_t i = n1; i < R; ++i) form_bad += tk[i] != -1;
+                // Chain vs 1-TG: the first differing decision must be boundary-ambiguous (|u q - p| <= 1e-5 p).
+                if (n0 != n1) {
+                    const uint32_t r = std::min(n0, n1) - 1u;
+                    const int d = dr[size_t(b) * Kd + r];
+                    const auto x = philox_cpu({pos0 + r, b, 0u, 0x41434350u}, {uint32_t(seed), uint32_t(seed >> 32)})[0];
+                    const double u = double(x >> 8) * std::ldexp(1.0, -24) + std::ldexp(1.0, -25);
+                    const double p = pr[size_t(b) * R + r][size_t(d)], q = double(qv[(size_t(b) * Kd + r) * V + d]);
+                    if (std::fabs(u * q - p) <= (cf.cap > 0.0f ? 1e-4 : 1e-5) * p) ++chain_amb;
+                    else {
+                        ++chain_bad;
+                        std::printf("  [mtg mode b] V=%u R=%u ns=%u b=%u: count %u vs 1-TG %u\n", V, R, ns, b, n1, n0);
+                    }
+                }
+                // tokens[r*]: FP64 CDF inversion of the residual (r* < K, p if the residual is empty) / p_K at the
+                // MTG Philox u; the GPU token's interval must contain the target within 1e-6 of p's unit mass (FP32 p
+                // rounding; 5e-5 with softcap 30, whose FP32 tanh is held to 2e-5 above).
+                const std::vector<double>& p = pr[size_t(b) * R + rs];
+                const bool res = rs < Kd;
+                std::vector<double> w = mb_weights(p, res ? &qv[(size_t(b) * Kd + rs) * V] : nullptr, res);
+                double tw = 0.0;
+                for (double x : w) tw += x;
+                if (!(tw > 0.0)) w = p;
+                const CdfRef cr = cdf_ref(w, u48_cpu(pos0 + rs, b, res ? 1u : 2u, seed));
+                const int got = tk[rs];
+                (res ? rej_rows : bonus_rows) += 1;
+                bool ok = got >= 0 && uint32_t(got) < V && cr.id >= 0;
+                if (ok && got != cr.id) {
+                    double lo = 0.0;
+                    for (int i = 0; i < got; ++i) lo += w[size_t(i)];
+                    const double hi = lo + w[size_t(got)], tol = cf.cap > 0.0f ? 5e-5 : 1e-6;
+                    ok = w[size_t(got)] > -1e-7 && lo <= cr.t + tol && hi >= cr.t - tol;
+                }
+                if (!ok) {
+                    ++tok_bad;
+                    std::printf("  [mtg mode b] V=%u R=%u ns=%u b=%u r*=%u: token %d, FP64 CDF %d (margin %.2e)\n", V, R, ns,
+                                b, rs, got, cr.id, cr.margin);
+                }
+            }
+        }
+        report(chain_bad == 0, "MTG Mode B accept chains == 1-TG kernel: %zu sequences (V 248320 / 4133, R 1..16, n_seq 1 / 3, "
+                               "T 0.7 / 1.0, softcap 0 / 30), %zu mismatches, %zu boundary-ambiguous", seqs, chain_bad,
+               chain_amb);
+        report(form_bad == 0, "MTG Mode B well-formed: 1 <= count <= R, accepted prefix == drafts, tail == -1 (%zu)", form_bad);
+        report(tok_bad == 0, "MTG residual (%zu) / bonus (%zu) tokens == FP64 CDF inversion at the 48-bit Philox u "
+                             "(within 1e-6 of unit mass; %zu violations)", rej_rows, bonus_rows, tok_bad);
+        report(det_bad == 0, "MTG Mode B deterministic (repeat tokens + counts bit-identical)");
+    }
+    // Forced r* (0 / mid / K-1 / K), dead rows, zero-residual fallback, n_seq = 6, V % 64 != 0.
+    {
+        const uint32_t V = 5001u, R = 8u, Kd = 7u, ns = 7u;
+        const float T = 0.9f;
+        const uint32_t want_rs[ns] = {0u, 3u, 6u, 7u, 0u, 2u, 1u};
+        std::vector<float> lg(size_t(ns) * R * V), qv(size_t(ns) * Kd * V, 0.0f);
+        std::vector<int> dr(size_t(ns) * Kd, 0);
+        for (auto& v : lg) v = 2.0f * nd(g_rng);
+        for (uint32_t b = 0; b < ns; ++b) {
+            for (uint32_t r = 0; r < Kd; ++r) {
+                float* l = &lg[(size_t(b) * R + r) * V];
+                float* q = &qv[(size_t(b) * Kd + r) * V];
+                if (r < want_rs[b]) { // p(d) >= q(d): always accepted
+                    const int d = int((b * 977u + r * 131u) % V);
+                    l[d] = 20.0f;
+                    q[d] = 1e-6f;
+                    dr[size_t(b) * Kd + r] = d;
+                } else if (r == want_rs[b]) { // p(d) = 0 < q(d): always rejected
+                    const int d = int((b * 577u + 11u) % V);
+                    l[d] = -INFINITY;
+                    q[d] = 0.5f;
+                    dr[size_t(b) * Kd + r] = d;
+                    if (b == 5u) { // zero residual: q >= p everywhere -> the p fallback
+                        const std::vector<double> p = p6r_ref_probs(l, V, 1.0f / T, 0.0f);
+                        for (uint32_t i = 0; i < V; ++i) q[i] = std::max(q[i], float(2.0 * p[i]) + 1e-12f);
+                    }
+                }
+            }
+        }
+        // Seq 4: r* = 0 on an all -inf target row -> token -1; seq 3 bonus row K carries two +inf -> lowest id.
+        for (uint32_t i = 0; i < V; ++i) lg[(size_t(4) * R + 0) * V + i] = -INFINITY;
+        lg[(size_t(3) * R + Kd) * V + 4321u] = INFINITY;
+        lg[(size_t(3) * R + Kd) * V + 999u] = INFINITY;
+        // Seq 6: r* = 1 on a target row with +inf logits and q(d) == 0 (dead rows always reject) -> lowest +inf id.
+        lg[(size_t(6) * R + 1) * V + 4567u] = INFINITY;
+        lg[(size_t(6) * R + 1) * V + 123u] = INFINITY;
+        qv[(size_t(6) * Kd + 1) * V + size_t(dr[size_t(6) * Kd + 1])] = 0.0f;
+        Buf bl = make_buf_from(lg), bq = make_buf_from(qv), bd = make_buf_from(dr);
+        Buf t0 = make_buf(size_t(ns) * R * 4), c0 = make_buf(ns * 4), t1 = make_buf(size_t(ns) * R * 4), c1 = make_buf(ns * 4);
+        fill_sentinel(t1);
+        REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+            TRY_ST(run_mb(s, bl, &bq, &bd, t0, c0, R, V, ns, 0x1234ULL, 77u, T, 0.0f, false));
+            return run_mb(s, bl, &bq, &bd, t1, c1, R, V, ns, 0x1234ULL, 77u, T, 0.0f, true);
+        }));
+        size_t bad = 0;
+        for (uint32_t b = 0; b < ns; ++b) {
+            const uint32_t n = c1.as<uint32_t>()[b];
+            const int* tk = t1.as<int>() + size_t(b) * R;
+            bad += n != want_rs[b] + 1u || c0.as<uint32_t>()[b] != n;
+            for (uint32_t i = 0; i + 1u < n; ++i) bad += tk[i] != dr[size_t(b) * Kd + i];
+            for (uint32_t i = n; i < R; ++i) bad += tk[i] != -1;
+            const uint32_t rs = want_rs[b];
+            const int tok = tk[rs];
+            const float* l = &lg[(size_t(b) * R + rs) * V];
+            if (b == 4u) bad += tok != -1;
+            else if (b == 3u) bad += tok != 999;
+            else if (b == 6u) bad += tok != 123;
+            else {
+                bad += tok < 0 || uint32_t(tok) >= V || !std::isfinite(l[tok]);
+                if (b != 5u && rs < Kd) bad += tok == dr[size_t(b) * Kd + rs]; // residual excludes the rejected draft
+            }
+            if (bad) std::printf("  [mtg mode b forced] b=%u count %u (1-TG %u) want r*=%u token %d\n", b, n,
+                                 c0.as<uint32_t>()[b], rs, tok);
+        }
+        report(bad == 0, "MTG Mode B forced r* = 0 / 3 / 6 / K / 0 / 2 / 1 (n_seq = 7, V = 5001): counts == 1-TG, prefix, "
+                         "tail -1, all -inf r* row -> -1, +inf bonus row -> lowest +inf id, zero-residual -> p fallback, "
+                         "dead row with q(d) = 0 rejects -> lowest +inf id");
+    }
+    // Statistics under an adversarial q (planted support on chunk edges, V = 248320): emitted ~ p, bonus ~ p_K,
+    // acceptance == sum_d q min(1, p / q); second run with q = 2p (residual always empty -> the p fallback).
+    for (int variant = 0; variant < 2; ++variant) {
+        const uint32_t V = 248320u, CS = (V + 63u) / 64u, R = 2u, ns = 16u, calls = 125u, frames = 16u;
+        const std::vector<uint32_t> sup = {0u, CS - 1u, CS, 20u * CS + 7u, 41u * CS - 1u, 41u * CS, 63u * CS, V - 1u};
+        const std::vector<double> p = {0.30, 0.25, 0.15, 0.10, 0.08, 0.06, 0.04, 0.02};
+        std::vector<double> q = {0.02, 0.04, 0.06, 0.08, 0.10, 0.15, 0.25, 0.30};
+        if (variant == 1) q = p;
+        const size_t S = sup.size();
+        std::vector<float> row(V, -INFINITY), qrow(V, 0.0f);
+        for (size_t k = 0; k < S; ++k) {
+            row[sup[k]] = float(std::log(p[k]));
+            qrow[sup[k]] = float(variant == 1 ? 2.0 * p[k] : q[k]);
+        }
+        std::vector<float> lg(size_t(ns) * R * V), qv(size_t(ns) * V);
+        for (uint32_t b = 0; b < ns; ++b) {
+            for (uint32_t r = 0; r < R; ++r) std::memcpy(&lg[(size_t(b) * R + r) * V], row.data(), size_t(V) * 4);
+            std::memcpy(&qv[size_t(b) * V], qrow.data(), size_t(V) * 4);
+        }
+        std::discrete_distribution<int> qd(q.begin(), q.end());
+        const uint32_t N = ns * calls * frames;
+        std::vector<int> drafts(N);
+        for (auto& d : drafts) d = int(sup[size_t(qd(g_rng))]);
+        Buf bl = make_buf_from(lg), bq = make_buf_from(qv), bd = make_buf_from(drafts);
+        Buf bt = make_buf(size_t(N) * R * 4), bc = make_buf(size_t(N) * 4);
+        for (uint32_t f = 0; f < frames; ++f) {
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                for (uint32_t c = 0; c < calls; ++c) {
+                    if (c) bar(s);
+                    const uint64_t j = uint64_t(f) * calls + c;
+                    ModeBArgs a{bl.view(), bq.view(), bd.at(j * ns * 4, ns * 4), bt.at(j * ns * R * 4, ns * R * 4),
+                                bc.at(j * ns * 4, ns * 4), R, V, 0, 0, 0xFACEULL + uint64_t(variant), uint32_t(j * R), 1.0f,
+                                0.0f, ns, sc.at(0, Qwen4Kernels::sample_scratch_bytes(R, ns))};
+                    TRY_ST(K().spec_verify_mode_b(s, a));
+                }
+                return Status::Ok();
+            }));
+        }
+        auto idx = [&](int t) {
+            const auto it = std::find(sup.begin(), sup.end(), uint32_t(t));
+            return it == sup.end() ? -1 : int(it - sup.begin());
+        };
+        std::vector<double> cnt(S, 0.0), bonus(S, 0.0);
+        size_t accepted = 0, bad = 0;
+        for (uint32_t i = 0; i < N; ++i) {
+            const uint32_t c = bc.as<uint32_t>()[i];
+            const int k0 = idx(bt.as<int>()[size_t(i) * R]);
+            if ((c != 1u && c != 2u) || k0 < 0) { ++bad; continue; }
+            cnt[size_t(k0)] += 1.0;
+            if (c == 2u) {
+                ++accepted;
+                const int kb = idx(bt.as<int>()[size_t(i) * R + 1]);
+                bad += bt.as<int>()[size_t(i) * R] != drafts[i] || kb < 0;
+                if (kb >= 0) bonus[size_t(kb)] += 1.0;
+            } else {
+                bad += bt.as<int>()[size_t(i) * R + 1] != -1;
+            }
+        }
+        const double crit = 24.32; // chi^2_{0.999}, 7 dof
+        const double x2 = chi2(cnt, p, N);
+        double nb = 0.0;
+        for (double v : bonus) nb += v;
+        const double xb = chi2(bonus, p, nb);
+        double acc_exp = 0.0;
+        for (size_t k = 0; k < S; ++k) acc_exp += q[k] * std::min(1.0, p[k] / (variant == 1 ? 2.0 * q[k] : q[k]));
+        const double sd = std::sqrt(N * acc_exp * (1.0 - acc_exp));
+        report(bad == 0 && x2 < crit && xb < crit && std::fabs(double(accepted) - N * acc_exp) < 5.0 * sd,
+               "MTG Mode B %s (V = 248320, support on chunk edges, N = %u): emitted chi^2 = %.2f, bonus chi^2 = %.2f "
+               "(< %.2f), acceptance %.4f vs %.4f (+-5 sd), %zu malformed", variant == 0 ? "adversarial q" : "q = 2p (zero "
+               "residual -> p)", N, x2, xb, crit, double(accepted) / N, acc_exp, bad);
+    }
+}
+
+
+// Paired GPU ABBA at the 35B vocab: legacy 1-TG kernels (base: p6r_fast_sampler off) vs multi-TG (cand).
+void test_p6r_fast_sampler_bench() {
+    std::printf("\n== Wave 2 / Lane 2B ABBA: 1-TG vs multi-TG sample_and_probs / spec_verify_mode_b (V = 248320) ==\n");
+    if (!K().sampler_mtg_ready() || !K().sample_and_probs_ready()) {
+        report(false, "multi-TG / 1-TG sampler pipelines unavailable");
+        return;
+    }
+    const uint32_t V = 248320u, RM = 8u;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> lg(size_t(RM) * V);
+    for (auto& v : lg) v = 3.0f * nd(g_rng);
+    // Draft distributions: softmax of the target logits + noise; drafts drawn from them (realistic acceptance).
+    std::vector<float> qv(size_t(RM) * V);
+    std::vector<int> dr(RM);
+    for (uint32_t r = 0; r < RM; ++r) {
+        std::vector<float> ql(V);
+        for (uint32_t i = 0; i < V; ++i) ql[i] = lg[size_t(r) * V + i] + 0.5f * nd(g_rng);
+        const std::vector<double> qd = p6r_ref_probs(ql.data(), V, 1.0f / 0.8f, 0.0f);
+        for (uint32_t i = 0; i < V; ++i) qv[size_t(r) * V + i] = float(qd[i]);
+        std::discrete_distribution<int> dd(qd.begin(), qd.end());
+        dr[r] = dd(g_rng);
+    }
+    Buf bl = make_buf_from(lg), bq = make_buf_from(qv), bd = make_buf_from(dr), bid = make_buf(RM * 4),
+        bqo = make_buf(size_t(RM) * V * 4), bt = make_buf(RM * 4), bc = make_buf(16), sc = make_buf(Qwen4Kernels::sample_scratch_bytes());
+    const Qwen4KernelOpts on = fast_sampler_opts(true), off = fast_sampler_opts(false);
+    char lbl[128];
+    for (uint32_t R : {1u, 4u, 8u}) {
+        std::snprintf(lbl, sizeof lbl, "P6R W2 sample_and_probs R=%u 1-TG vs MTG", R);
+        abba_opts(lbl, double(R) * V * 8.0, 5, off, on, [&](MetalCommandStream& s) {
+            SampleAndProbsArgs pa;
+            pa.logits = bl.view(); pa.ids = bid.view(); pa.q_probs = bqo.view(); pa.rows = R; pa.vocab = V;
+            pa.seed = 11ULL; pa.pos0 = 5u; pa.temperature = 0.8f; pa.scratch = sc.view();
+            return K().sample_and_probs(s, pa);
+        });
+        const double sp_s = g_abba4.back().speedup;
+        std::snprintf(lbl, sizeof lbl, "P6R W2 spec_verify_mode_b R=%u 1-TG vs MTG", R);
+        abba_opts(lbl, double(R) * V * 4.0, 5, off, on, [&](MetalCommandStream& s) {
+            ModeBArgs a{bl.view(), R > 1u ? bq.view() : BufferView{}, R > 1u ? bd.view() : BufferView{}, bt.view(), bc.view(),
+                        R, V, 0, 0, 0xABCDULL, 9u, 0.8f, 0.0f, 1u, sc.view()};
+            return K().spec_verify_mode_b(s, a);
+        });
+        const double sp_m = g_abba4.back().speedup;
+        std::printf("  [P6R W2] R=%u: sample_and_probs %.2fx (target >= 10x: %s), spec_verify_mode_b %.2fx (target >= 8x: "
+                    "%s), accepted %u/%u drafts\n", R, sp_s, sp_s >= 10.0 ? "MET" : "NOT MET", sp_m,
+                    sp_m >= 8.0 ? "MET" : "NOT MET", bc.as<uint32_t>()[0] - 1u, R - 1u);
+        report(sp_s > 1.0 && sp_m > 1.0, "P6R W2 R=%u: multi-TG faster than 1-TG (sample_and_probs %.2fx, Mode B %.2fx)", R,
+               sp_s, sp_m);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -12230,6 +12863,8 @@ int main(int argc, char** argv) {
             {"philox", test_philox},
             {"sampling", test_sampling},
             {"p6r_sample", test_p6r_sample_probs},
+            {"p6r_fast_sampler", test_p6r_fast_sampler},
+            {"p6r_fast_sampler_bench", test_p6r_fast_sampler_bench},
             {"m3_gemv", test_m3_gemv},
             {"m3_moe", test_m3_moe},
             {"m3_qsa", test_m3_qsa},
