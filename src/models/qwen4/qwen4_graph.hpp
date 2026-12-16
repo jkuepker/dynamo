@@ -14,8 +14,14 @@
 // P6Q (qwen4-v2.0.0, !strict_rows_exact only): A8 Dense DynamoQ prefill is default-ON (fused hc_read_nax A8 ->
 // gemm_nax_a8; rollbacks DYNAMO_NO_P6Q_A8_PREFILL / _A8_DENSE_PREFILL=1), A8 routed-MoE prefill is opt-in
 // DYNAMO_P6Q_A8_MOE_PREFILL=1 / DYNAMO_P6Q_A8_PREFILL=1 (dropped GSM8K-25 96% -> 92% in Stage 2; rollback _MOE=1),
-// Fast-Verify (DynamoQ verify rows R >= 6 on the BM=16 NAX tile; DYNAMO_NO_P6Q_FAST_VERIFY=1), and Tree-MTP is opt-in
+// Fast-Verify (DynamoQ verify frames R >= 4 (P6R; DYNAMO_P6R_FV_MIN_ROWS, P6Q shipped 6) on the BM=16 NAX tile, each
+// route keeping its own crossover; DYNAMO_NO_P6Q_FAST_VERIFY=1), and Tree-MTP is opt-in
 // DYNAMO_P6Q_MTP_TREE=1 (demoted default-OFF after Stage 2 ABBA; linear chain is default, DYNAMO_NO_P6Q_MTP_TREE=1).
+// P6R (!strict_rows_exact only): the linear MTP chain drafts k <= 15 (DYNAMO_P6R_MAX_K; rollback
+// DYNAMO_NO_P6R_SPEC_R16=1 -> k <= 7). R = 9..16 verify frames run the Phase D tree16 route on a LINEAR plan (causal)
+// with Fast-Verify + full Commit + Next-Draft fusion; T > 0 (exact Mode B, k <= 7) gets Commit + Next-Draft fusion too
+// (cached drafts + draft distributions keyed on (S, t0, k, T, seed); DYNAMO_NO_P6R_SAMPLED_FUSE=1 -> unfused, 0-bit
+// identical tokens).
 //
 // Hot-path rules (AGENTS.md §2.1): no virtual calls, std::function, per-layer heap allocation or string lookups
 // inside a pass (weights resolved to POD views at load, scratch preallocated, KV views cached per pass).
@@ -42,7 +48,7 @@ struct DebugForwardOptions {
     bool     collect_layers   = false; // per-layer X (after the MoE HcWrite) + final mixer output for prompt rows
     uint32_t greedy_tokens    = 0;     // greedy tokens generated after the prompt (logits of each recorded)
     bool     spec             = false; // greedy MTP speculative steps (when MTP is active) instead of R = 1 steps
-    uint32_t spec_k           = 0;     // draft length per spec step (0 = 4; clamped to 1..7)
+    uint32_t spec_k           = 0;     // draft length per spec step (0 = 4; clamped to 1..kmax: 7, or <= 15 with P6R)
     std::vector<int32_t> oracle;       // test draft injection: expected generated tokens after the first one
     uint32_t force_accept     = 0xFFFFFFFFu; // with oracle: drafts 1..force_accept follow it, later drafts are wrong
     // P6Q Tree-MTP oracle (greedy, with oracle): 0 = the oracle drives the LINEAR chain (Tree-MTP skipped); 1 = Tree-MTP
@@ -182,6 +188,17 @@ SpecResolution resolve_spec_mode(const SpecResolveInputs& in);
 
 // CLI / server_info name of a speculative mode ("off", "suffix", "mtp", "dflash2", "suffix+dflash2", "suffix+mtp", ...).
 const char* qwen4_spec_mode_name(SpecMode m) noexcept;
+
+// Adaptive MTP draft length after a spec step that proposed `proposed` drafts at adaptive length `cur` and accepted
+// `accepted` of them. Result in [1, kmax] (kmax >= 1).
+//   legacy (fast_ramp = false; strict_rows_exact / DYNAMO_NO_P6R_SPEC_R16=1): +1 on a full accept, -1 when fewer than
+//          half of the drafts survive, else unchanged (the M3..P6Q rule, verbatim).
+//   P6R   (fast_ramp = true): full accept -> min(cur + step_up, kmax) (easy code / math / copied spans climb to
+//          k = 10..15 within a few steps); fewer than half accepted -> min(cur - 1, max(accepted + 2, cur / 2)) (zero
+//          accepted halves: 15 -> 7 -> 3 -> 2 -> 1; hard prose settles around k = 2..4 instead of paying R = 16 verify
+//          rows for 1-2 accepted drafts); otherwise unchanged. Monotone non-decreasing in `accepted`.
+uint32_t qwen4_next_adaptive_k(uint32_t cur, uint32_t proposed, uint32_t accepted, uint32_t kmax, bool fast_ramp,
+                               uint32_t step_up = 2) noexcept;
 
 struct EngineMemoryReport {
     uint64_t slot_wired_bytes    = 0; // one Qwen4SlotState (wired part)
@@ -352,7 +369,8 @@ public:
     void               debug_reset_p6p_counters() noexcept;
     // P6Q / Stage 2 (qwen4-v2.0.0) engagement (tests). Every P6Q path requires !strict_rows_exact; each counter stays 0
     // under its rollback.
-    //   fast_verify_steps : verify frames (R >= 6) where a fast-verify route ran (BM=16 NAX DynamoQ projection / lm_head,
+    //   fast_verify_steps : verify frames (R >= the P6R frame gate, default 4; P6Q: 6) where a fast-verify route ran
+    //                       (BM=16 NAX DynamoQ projection / lm_head,
     //                       T16x64 NAX HcRead)                                          DYNAMO_NO_P6Q_FAST_VERIFY
     //   tree_mtp_steps    : Tree-MTP spec steps (level-batched MTP drafting + p6_verify_tree16_step)
     //   tree_mtp_nodes    : drafted tree nodes (R - 1 per step); tree_mtp_branched: steps whose plan branched
@@ -374,6 +392,27 @@ public:
     };
     P6qCounters        debug_p6q_counters() const noexcept;
     void               debug_reset_p6q_counters() noexcept;
+    // P6R (Phase R Wave 1 Lane 1) engagement (tests). Every P6R path requires !strict_rows_exact; counters stay 0 under
+    // their rollback.
+    //   r16_steps / r16_rows : linear MTP spec steps verified with R = 9..16 rows (tree16 linear route) / their rows
+    //   r16_fused            : R = 9..16 spec steps whose commit frame also drafted the next chain (Commit + Next-Draft)
+    //   r16_max_rows         : largest linear verify R seen (spec_step, any R)
+    //   sampled_fused        : T > 0 spec steps whose commit frame sampled the next chain (+ cached its distributions)
+    //   sampled_hits / _misses: T > 0 spec steps that consumed / discarded such a cache
+    //   kmax_linear          : effective linear MTP bound (7 strict / rolled back / DYNAMO_P6R_MAX_K <= 7, else <= 15)
+    //   fv_min_rows          : Fast-Verify frame gate (DYNAMO_P6R_FV_MIN_ROWS; default 4)
+    //   fv_a8_calls          : Fast-Verify DynamoQ projections on the A8 BM=16 NAX tile (hook; DYNAMO_NO_P6R_FV_A8=1)
+    //   *_on                 : effective switches (env + strict_rows_exact + availability)
+    struct P6rCounters {
+        uint64_t r16_steps = 0, r16_rows = 0, r16_fused = 0;
+        uint32_t r16_max_rows = 0;
+        uint64_t sampled_fused = 0, sampled_hits = 0, sampled_misses = 0;
+        uint64_t fv_a8_calls = 0;
+        uint32_t kmax_linear = 0, fv_min_rows = 0;
+        bool     r16_on = false, fast_ramp_on = false, sampled_fuse_on = false, fv_a8_hook_on = false;
+    };
+    P6rCounters        debug_p6r_counters() const noexcept;
+    void               debug_reset_p6r_counters() noexcept;
     // DFlash2 drafter state of one ring slot (tests): identity + a BLAKE3 of the ring rows visible to the next anchor.
     struct DrafterFacts {
         bool        loaded = false;

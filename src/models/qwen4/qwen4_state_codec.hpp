@@ -5,7 +5,8 @@
 // Qwen4SlotState (roadmap §6.2), one per KV-manager slot, bound through `SequenceKVState::family`:
 //   gdn_state[2]  F32  [L_gdn, Hv, 128, 128]  (index `gdn_cur` = committed; the other half is the M3 verify buffer)
 //   gdn_conv[2]   BF16 [L_gdn, 3, C_gdn]      (ping-pong: gdn_conv requires state_out != state_in)
-//   gdn_tape      U8   [7, L_gdn, tape_row]   (M3 commit-by-replay; reserved so the wired budget matches §8.1)
+//   gdn_tape      U8   [7, L_gdn, tape_row]   (M3 commit-by-replay; reserved so the wired budget matches §8.1;
+//                                              16 rows whenever the engine's R <= 16 tree / P6R linear infra is on)
 //   ple_ring[2]   BF16 [9, hc * D]            (ping-pong: ple_conv requires ring_out != ring_in)
 //   ple_ctx       I32  [2]                    (last two ids; [EOS, EOS] at sequence start)
 //   qsa_tail      BF16 [L_full, 4, 128]       (raw indexer k of the incomplete group, slot = pos % 4)
@@ -57,11 +58,18 @@ struct Qwen4SlotState final : FamilySlotState {
     // M4 fused Commit + Next-Draft (greedy MTP): drafts for the NEXT spec step, computed in the previous step's
     // commit frame. Valid only for the exact (seq_len, last token, k) they were drafted for. Host-only (not wired,
     // never snapshotted); consumed / cleared by every spec step, plain decode, prompt pass, reset and restore.
-    bool                           cached_mtp_valid = false;
-    uint32_t                       cached_S         = 0;
-    int32_t                        cached_t0        = -1;
-    uint32_t                       cached_k         = 0;
-    std::array<int32_t, kMaxSpecK> cached_drafts{};
+    // P6R: sized for the linear R <= 16 chain (k <= kMaxSpecKLinearR16); T > 0 fusion (cached_sampled) additionally
+    // keys the cache on the exact temperature + request seed the chain was sampled with (the engine-side qprobs cache
+    // carries the matching draft distributions). Every field below cached_mtp_valid is meaningful only while it is
+    // true (Qwen4SlotState::reset / Qwen4StateCodec::restore clear cached_mtp_valid).
+    bool                                    cached_mtp_valid = false;
+    uint32_t                                cached_S         = 0;
+    int32_t                                 cached_t0        = -1;
+    uint32_t                                cached_k         = 0;
+    std::array<int32_t, kMaxSpecKLinearR16> cached_drafts{};
+    bool                                    cached_sampled   = false; // P6R: drafts sampled at T > 0 (else greedy)
+    float                                   cached_temp      = 0.0f;  // P6R: temperature of the sampled chain
+    uint64_t                                cached_seed      = 0;     // P6R: request seed (Philox key ^ draft salt)
     // P6i fused Commit + Next-DFlash2-Draft (greedy): the drafter's block pass + target top-16 for the NEXT DFlash2
     // step, computed in the previous verify step's commit frame (rows 1..k of the block: k * kDfTopK candidates).
     // Valid only for the exact (seq_len, last token, k) they were drafted for. Host-only (not wired, never

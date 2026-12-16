@@ -1637,7 +1637,15 @@ void test_mtp_parity(const fs::path& fx) {
     CHECK_OK(open_engine(make_mtp_cfg(fx / "tiny.dynamo", 64, false), &e));
     if (!e) return;
     CHECK(e->mtp_active());
-    CHECK(e->server_info().spec_mode == "mtp" && e->server_info().spec_max_k == 7);
+    // P6R: !strict_rows_exact MTP engines draft the linear chain up to k = 15 (DYNAMO_NO_P6R_SPEC_R16=1 / R16 infra
+    // unavailable -> 7); server_info reports the effective linear bound.
+    {
+        const Qwen4Engine::P6rCounters pr = e->debug_p6r_counters();
+        CHECK(e->server_info().spec_mode == "mtp" && e->server_info().spec_max_k == pr.kmax_linear);
+        CHECK(pr.r16_on ? (pr.kmax_linear > 7u && pr.kmax_linear <= 15u) : pr.kmax_linear <= 7u);
+        const char* rb = std::getenv("DYNAMO_NO_P6R_SPEC_R16");
+        if (rb == nullptr || rb[0] == '\0' || std::strcmp(rb, "0") == 0) CHECK(pr.fast_ramp_on);
+    }
     const uint32_t V = e->config().vocab;
     for (const char* name : {"main", "long"}) {
         const auto ids = read_bin<int32_t>(fx / "golden" / (std::string(name) + "_ids.i32"));
@@ -7068,8 +7076,11 @@ void test_p6q_fast_verify(const fs::path& repo, const fs::path& fx) {
             c.spec.max_draft_k = 7;
             return c;
         };
-        EnvList env = {{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}};
-        EnvList env_rb = {{"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}};
+        // P6R: the Fast-Verify A8 BM=16 hook is pinned off here (this section's bar is the BF16-activation tile); the
+        // frame gate is pinned to P6R's default 4 (R = 5 frames open, but no route crosses below 6 on these dims).
+        EnvList env = {{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}, {"DYNAMO_NO_P6R_FV_A8", "1"}, {"DYNAMO_P6R_FV_MIN_ROWS", "4"}};
+        EnvList env_rb = {{"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}, {"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                          {"DYNAMO_NO_P6R_FV_A8", "1"}, {"DYNAMO_P6R_FV_MIN_ROWS", "4"}};
         if (hc_min != nullptr) {
             env.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
             env_rb.push_back({"DYNAMO_P6O_HC_BATCH_MIN", hc_min});
@@ -7108,6 +7119,8 @@ void test_p6q_fast_verify(const fs::path& repo, const fs::path& fx) {
             CHECK(p6o_same_fwd(r_nofv, r_off) && cn.fast_verify_steps == 0 && r_nofv.spec_steps > 0);
             CHECK(r_fv.spec_steps > 0 && r_fv.gen_tokens.size() == r_off.gen_tokens.size());
             if (kk + 1u < 6u) {
+                // P6R frame gate 4: the R = 5 frame is "fast", but every route's own crossover (BM=16 tile >= 6 rows,
+                // HcRead >= hc_batch_min, BM=16 lm_head >= 6) keeps it on the exact kernels -> still 0-bit.
                 CHECK(cf.fast_verify_steps == 0 && p6o_same_fwd(r_fv, r_off));
             } else {
                 if (must_engage) CHECK(cf.fast_verify_steps > 0);
@@ -7295,6 +7308,515 @@ void test_p6q(const fs::path& repo, const fs::path& fx) {
     test_p6q_a8_prefill(repo, fx);
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6R (Phase R Wave 1 Lane 1): adaptive linear MTP up to k <= 15 (R <= 16), Fast-Verify frame gate + A8 hook, T > 0
+// Commit + Next-Draft fusion.
+//   (a) adaptive-k rule (pure qwen4_next_adaptive_k): legacy rule verbatim, fast ramp to kmax = 15, quick drop, bounds /
+//       monotonicity / direction over the whole grid, the strict bound 7;
+//   (b) T = 0 linear R = 9..16 (tiny.dynamo, exact kernels): oracle-forced m = 1..16 (partial replay, fast flip, MTP commit
+//       / fused MTP rows n > 8) tokens + logits 0-bit == spec off; drafts == the unfused M3 chain; strict_rows_exact /
+//       DYNAMO_NO_P6R_SPEC_R16=1 clamp k to 7 (R <= 8, 0-bit); DYNAMO_P6R_MAX_K=10 caps R at 11;
+//   (c) serving T = 0 adaptive ramp (full-accept oracle) reaches R = 16 (fused + cached), tokens == off; rollback R <= 8;
+//   (d) T > 0 fused sampled MTP == DYNAMO_NO_P6R_SAMPLED_FUSE=1: 0-bit tokens across seeds x temperatures, fusion engaged
+//       (fused frames + cache hits), sampled steps stay R <= 8 (GPU Mode B verify), strict: no sampled fusion;
+//   (e) DynamoQ (tiny-dq): R = 9..16 under Fast-Verify (T16x64 HcRead crossover 9 in those frames) tolerance-equal and
+//       0-bit under DYNAMO_NO_P6Q_FAST_VERIFY=1; DYNAMO_P6R_FV_MIN_ROWS clamping; the A8 hook inert / rolled back.
+// ---------------------------------------------------------------------------------------------------------
+using P6rC = Qwen4Engine::P6rCounters;
+
+void print_p6r(const char* tag, const P6rC& c) {
+    std::printf("  [P6r %s] on: r16=%d ramp=%d sfuse=%d fv_a8=%d kmax=%u fv_min=%u | r16 steps=%llu rows=%llu fused=%llu "
+                "max_rows=%u | sampled fused=%llu hits=%llu misses=%llu | fv_a8 calls=%llu\n",
+                tag, int(c.r16_on), int(c.fast_ramp_on), int(c.sampled_fuse_on), int(c.fv_a8_hook_on), c.kmax_linear,
+                c.fv_min_rows, (unsigned long long)c.r16_steps, (unsigned long long)c.r16_rows,
+                (unsigned long long)c.r16_fused, c.r16_max_rows, (unsigned long long)c.sampled_fused,
+                (unsigned long long)c.sampled_hits, (unsigned long long)c.sampled_misses, (unsigned long long)c.fv_a8_calls);
+}
+
+// Every knob this section depends on, pinned to its default (a caller may export a rollback for the whole binary);
+// `over` replaces entries by name (never duplicated: ScopedEnv restores in destruction order).
+EnvList p6r_env(const EnvList& over = {}) {
+    EnvList e = {{"DYNAMO_NO_P6R_SPEC_R16", "0"}, {"DYNAMO_NO_P6R_SAMPLED_FUSE", "0"}, {"DYNAMO_NO_P6R_FV_A8", "0"},
+                 {"DYNAMO_P6R_MAX_K", "15"},       {"DYNAMO_P6R_K_STEP_UP", "2"},       {"DYNAMO_P6R_FV_MIN_ROWS", "4"},
+                 {"DYNAMO_NO_M4_FAST_MTP", "0"},   {"DYNAMO_P6Q_MTP_TREE", "0"},        {"DYNAMO_NO_P6Q_MTP_TREE", "1"}};
+    for (const auto& kv : over) {
+        bool found = false;
+        for (auto& x : e) {
+            if (std::strcmp(x.first, kv.first) == 0) {
+                x.second = kv.second;
+                found = true;
+            }
+        }
+        if (!found) e.push_back(kv);
+    }
+    return e;
+}
+
+// M3..P6Q adaptive rule (reference for the legacy arm).
+uint32_t p6r_legacy_k(uint32_t cur, uint32_t proposed, uint32_t accepted, uint32_t kmax) {
+    if (accepted == proposed) return std::min<uint32_t>(cur + 1u, kmax);
+    if (2u * accepted < proposed) return std::max<uint32_t>(cur - 1u, 1u);
+    return cur;
+}
+
+// (a) Pure adaptive-k properties.
+void test_p6r_adaptive_k() {
+    std::printf("[TEST] P6r (a) adaptive k: legacy verbatim, fast ramp to 15, quick drop, bounds + monotone\n");
+    // 1. Legacy arm (strict_rows_exact / DYNAMO_NO_P6R_SPEC_R16=1) == the M3..P6Q rule over its whole domain.
+    uint32_t bad = 0, n = 0;
+    for (uint32_t km = 1; km <= 7; ++km) {
+        for (uint32_t cur = 1; cur <= km; ++cur) {
+            for (uint32_t p = 1; p <= cur; ++p) {
+                for (uint32_t a = 0; a <= p; ++a) {
+                    ++n;
+                    bad += qwen4_next_adaptive_k(cur, p, a, km, false) != p6r_legacy_k(cur, p, a, km) ? 1u : 0u;
+                }
+            }
+        }
+    }
+    CHECK(bad == 0 && n > 0);
+    // 2. Both arms, kmax 1..15, any proposed 1..15: result in [1, kmax]; non-decreasing in `accepted`; a full accept never
+    //    shrinks k and a partial accept never grows it.
+    uint32_t oob = 0, nonmono = 0, dir = 0;
+    for (const bool fast : {false, true}) {
+        for (uint32_t km = 1; km <= 15; ++km) {
+            for (uint32_t cur = 1; cur <= km; ++cur) {
+                for (uint32_t p = 1; p <= 15; ++p) {
+                    uint32_t prev = 0;
+                    for (uint32_t a = 0; a <= p; ++a) {
+                        const uint32_t r = qwen4_next_adaptive_k(cur, p, a, km, fast);
+                        oob += (r < 1u || r > km) ? 1u : 0u;
+                        nonmono += r < prev ? 1u : 0u;
+                        prev = r;
+                        dir += (a == p ? r < cur : r > cur) ? 1u : 0u;
+                    }
+                }
+            }
+        }
+    }
+    CHECK(oob == 0 && nonmono == 0 && dir == 0);
+    // 3. Fast ramp from the serving start k = 4 on full accepts: 4 -> 6 -> ... -> 14 -> 15 (kmax) and stays; every start
+    //    reaches 15 within 7 full-accept steps; DYNAMO_P6R_K_STEP_UP 1 / 4; the strict bound 7 caps the fast arm too.
+    {
+        std::vector<uint32_t> seq = {4u};
+        for (int i = 0; i < 7; ++i) seq.push_back(qwen4_next_adaptive_k(seq.back(), seq.back(), seq.back(), 15u, true));
+        CHECK((seq == std::vector<uint32_t>{4u, 6u, 8u, 10u, 12u, 14u, 15u, 15u}));
+        for (uint32_t start = 1; start <= 15; ++start) {
+            uint32_t k = start, steps = 0;
+            while (k < 15u && steps < 16u) {
+                k = qwen4_next_adaptive_k(k, k, k, 15u, true);
+                ++steps;
+            }
+            CHECK(k == 15u && steps <= 7u);
+        }
+        CHECK(qwen4_next_adaptive_k(4, 4, 4, 15, true, 1) == 5u && qwen4_next_adaptive_k(4, 4, 4, 15, true, 4) == 8u);
+        CHECK(qwen4_next_adaptive_k(6, 6, 6, 7, true) == 7u && qwen4_next_adaptive_k(7, 7, 7, 7, true) == 7u);
+        CHECK(qwen4_next_adaptive_k(7, 7, 7, 7, false) == 7u);
+    }
+    // 4. Quick drop: zero accepted halves (15 -> 7 -> 3 -> 2 -> 1); low acceptance -> max(accepted + 2, cur / 2);
+    //    at least half accepted holds k.
+    {
+        std::vector<uint32_t> seq = {15u};
+        for (int i = 0; i < 5; ++i) seq.push_back(qwen4_next_adaptive_k(seq.back(), seq.back(), 0u, 15u, true));
+        CHECK((seq == std::vector<uint32_t>{15u, 7u, 3u, 2u, 1u, 1u}));
+        CHECK(qwen4_next_adaptive_k(15, 15, 2, 15, true) == 7u);
+        CHECK(qwen4_next_adaptive_k(15, 15, 6, 15, true) == 8u);
+        CHECK(qwen4_next_adaptive_k(15, 15, 8, 15, true) == 15u);
+        CHECK(qwen4_next_adaptive_k(4, 4, 1, 15, true) == 3u && qwen4_next_adaptive_k(3, 3, 1, 15, true) == 2u);
+    }
+    // 5. A prose-like acceptance stream from k = 15 settles at k <= 4 (never re-pays R = 16 verifies), while the legacy
+    //    arm on the same stream never exceeds 7.
+    {
+        const uint32_t acc[] = {1, 0, 2, 1, 0, 1, 2, 0, 1, 1, 0, 2};
+        uint32_t k = 15u, k_leg = 7u, hi = 0, hi_leg = 0;
+        for (int it = 0; it < 4; ++it) {
+            for (const uint32_t a : acc) {
+                k = qwen4_next_adaptive_k(k, k, std::min(a, k), 15u, true);
+                k_leg = qwen4_next_adaptive_k(k_leg, k_leg, std::min(a, k_leg), 7u, false);
+                if (it > 0) hi = std::max(hi, k);
+                hi_leg = std::max(hi_leg, k_leg);
+            }
+        }
+        CHECK(hi <= 4u && hi_leg <= 7u);
+        std::printf("  [P6r adaptive k] legacy arm %u cases verbatim; grid bounds / monotone / direction OK; prose-like "
+                    "stream settles at k <= %u\n", n, hi);
+    }
+}
+
+// (b) T = 0 linear R = 9..16 through debug_forward (fixed k): exactness, draft identity, clamps.
+void test_p6r_linear_r16(const fs::path& fx) {
+    std::printf("[TEST] P6r (b) T=0 linear R = 9..16: oracle m = 1..16 0-bit == spec off, drafts == M3, strict / rollback "
+                "clamp k to 7\n");
+    const fs::path b = fx / "tiny.dynamo";
+    CHECK(fs::exists(b));
+    if (!fs::exists(b)) return;
+    auto cfg = [&](SpecMode sm, bool strict) {
+        EngineConfig c = make_cfg(b, 64, false);
+        c.max_num_seqs = 2;
+        c.strict_rows_exact = strict;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 7;
+        return c;
+    };
+    auto e_off = open_p6o(cfg(SpecMode::Off, false), p6r_env());
+    auto e_off_s = open_p6o(cfg(SpecMode::Off, true), p6r_env());
+    auto e_r16 = open_p6o(cfg(SpecMode::Mtp, false), p6r_env());
+    // Draft-identity pair: exact draft picks (the approximate M5 Q4 head off) fused + cached vs the unfused M3 chain.
+    auto e_x = open_p6o(cfg(SpecMode::Mtp, false), p6r_env({{"DYNAMO_NO_M5_MTP_Q4_HEAD", "1"}}));
+    auto e_m3 = open_p6o(cfg(SpecMode::Mtp, false), p6r_env({{"DYNAMO_NO_M4_FAST_MTP", "1"}}));
+    auto e_strict = open_p6o(cfg(SpecMode::Mtp, true), p6r_env());
+    auto e_rb = open_p6o(cfg(SpecMode::Mtp, false), p6r_env({{"DYNAMO_NO_P6R_SPEC_R16", "1"}}));
+    auto e_k10 = open_p6o(cfg(SpecMode::Mtp, false), p6r_env({{"DYNAMO_P6R_MAX_K", "10"}}));
+    if (!e_off || !e_off_s || !e_r16 || !e_x || !e_m3 || !e_strict || !e_rb || !e_k10) return;
+    const P6rC c_r16 = e_r16->debug_p6r_counters(), c_st = e_strict->debug_p6r_counters();
+    const P6rC c_rb = e_rb->debug_p6r_counters(), c_k10 = e_k10->debug_p6r_counters();
+    print_p6r("tiny r16 (create)", c_r16);
+    print_p6r("tiny strict (create)", c_st);
+    print_p6r("tiny NO_P6R_SPEC_R16 (create)", c_rb);
+    print_p6r("tiny MAX_K=10 (create)", c_k10);
+    CHECK(c_r16.r16_on && c_r16.kmax_linear == 15u && c_r16.fast_ramp_on && c_r16.sampled_fuse_on);
+    CHECK(!c_st.r16_on && c_st.kmax_linear == 7u && !c_st.fast_ramp_on && !c_st.sampled_fuse_on);
+    CHECK(!c_rb.r16_on && c_rb.kmax_linear == 7u && !c_rb.fast_ramp_on);
+    CHECK(c_k10.r16_on && c_k10.kmax_linear == 10u);
+    CHECK(e_r16->server_info().spec_max_k == 15u && e_strict->server_info().spec_max_k == 7u &&
+          e_rb->server_info().spec_max_k == 7u && e_k10->server_info().spec_max_k == 10u);
+    // R16 is exact: never salted into the build fingerprint.
+    CHECK(e_r16->debug_build_fp() == e_rb->debug_build_fp());
+    const int32_t eos = e_off->config().eos_id;
+    const uint32_t V = e_off->config().vocab, G = 40;
+    struct Orc {
+        const char* tag;
+        bool on;
+        uint32_t fa;
+    };
+    const Orc orcs[] = {{"no oracle", false, 0u}, {"fa=0", true, 0u},  {"fa=3", true, 3u},
+                        {"fa=8", true, 8u},        {"fa=12", true, 12u}, {"all", true, 0xFFFFFFFFu}};
+    auto trunc = [&](const DebugForwardResult& rf) {
+        DebugForwardResult w = rf;
+        if (w.gen_tokens.size() > G + 1u) w.gen_tokens.resize(G + 1u);
+        if (w.gen_logits.size() > size_t(G) * V) w.gen_logits.resize(size_t(G) * V);
+        return w;
+    };
+    for (const std::vector<int32_t>& p : {make_ids(70, 9971, eos, {}), make_ids(150, 9973, eos, {75})}) {
+        DebugForwardOptions ro;
+        ro.greedy_tokens = G + 18u;  // the oracle never runs out (k <= 15)
+        DebugForwardResult rf, rfs;
+        CHECK_OK(e_off->debug_forward(p, ro, &rf));
+        CHECK_OK(e_off_s->debug_forward(p, ro, &rfs));
+        const DebugForwardResult want = trunc(rf), want_s = trunc(rfs);
+        // 1. R = 9 / 12 / 16 with every oracle shape: m = min(fa, k) + 1 on every step, 0-bit == spec off.
+        for (const uint32_t kk : {8u, 11u, 15u}) {
+            for (const Orc& oc : orcs) {
+                DebugForwardOptions o;
+                o.greedy_tokens = G;
+                o.spec = true;
+                o.spec_k = kk;
+                if (oc.on) {
+                    o.oracle = rf.gen_tokens;
+                    o.force_accept = oc.fa;
+                }
+                e_r16->debug_reset_p6r_counters();
+                DebugForwardResult r;
+                CHECK_OK(e_r16->debug_forward(p, o, &r));
+                const P6rC c = e_r16->debug_p6r_counters();
+                bool m_ok = !r.spec_m.empty();
+                if (oc.on) {
+                    for (const uint32_t mm : r.spec_m) m_ok = m_ok && mm == std::min(oc.fa, kk) + 1u;
+                }
+                const bool same = p6o_same_fwd(r, want);
+                std::printf("  [P6r r16 P=%zu R=%u %s] vs spec off: %s (%zu-bit) | spec steps %u (%u / %u acc), r16 steps "
+                            "%llu fused %llu, max rows %u, every m %s\n", p.size(), kk + 1u, oc.tag, same ? "0-bit" : "DIFF",
+                            bit_diff(r.gen_logits, want.gen_logits), r.spec_steps, r.spec_accepted, r.spec_proposed,
+                            (unsigned long long)c.r16_steps, (unsigned long long)c.r16_fused, c.r16_max_rows,
+                            m_ok ? "ok" : "WRONG");
+                CHECK(same && m_ok && r.spec_steps > 0 && c.r16_steps == r.spec_steps && c.r16_max_rows == kk + 1u);
+                if (r.spec_steps >= 2u) CHECK(c.r16_fused > 0);
+            }
+        }
+        // 2. Fused + cached R16 drafts (MTP commit rows n up to 16) == the unfused M3 chain, step for step.
+        for (const uint32_t kk : {9u, 15u}) {
+            for (const Orc& oc : {orcs[0], orcs[3], orcs[5]}) {
+                DebugForwardOptions o;
+                o.greedy_tokens = G;
+                o.spec = true;
+                o.spec_k = kk;
+                if (oc.on) {
+                    o.oracle = rf.gen_tokens;
+                    o.force_accept = oc.fa;
+                }
+                DebugForwardResult ra, rb;
+                CHECK_OK(e_x->debug_forward(p, o, &ra));
+                CHECK_OK(e_m3->debug_forward(p, o, &rb));
+                const bool ok = !ra.spec_drafts.empty() && ra.spec_drafts == rb.spec_drafts && ra.spec_m == rb.spec_m &&
+                                p6o_same_fwd(ra, rb) && p6o_same_fwd(ra, want);
+                std::printf("  [P6r r16 drafts P=%zu R=%u %s] fused/cached == M3: %s (%zu draft ids)\n", p.size(), kk + 1u,
+                            oc.tag, ok ? "yes" : "NO", ra.spec_drafts.size());
+                CHECK(ok);
+            }
+        }
+        // 3. Clamps: strict_rows_exact / DYNAMO_NO_P6R_SPEC_R16=1 -> k = 7 (R = 8), DYNAMO_P6R_MAX_K=10 -> R = 11.
+        struct Cl {
+            const char* tag;
+            Qwen4Engine* e;
+            uint32_t rows;
+            const DebugForwardResult* ref;
+        };
+        for (const Cl& cl : {Cl{"strict", e_strict.get(), 8u, &want_s}, Cl{"NO_P6R_SPEC_R16", e_rb.get(), 8u, &want},
+                             Cl{"MAX_K=10", e_k10.get(), 11u, &want}}) {
+            DebugForwardOptions o;
+            o.greedy_tokens = G;
+            o.spec = true;
+            o.spec_k = 15;
+            o.oracle = cl.e == e_strict.get() ? rfs.gen_tokens : rf.gen_tokens;
+            o.force_accept = 0xFFFFFFFFu;
+            cl.e->debug_reset_p6r_counters();
+            DebugForwardResult r;
+            CHECK_OK(cl.e->debug_forward(p, o, &r));
+            const P6rC c = cl.e->debug_p6r_counters();
+            bool m_ok = !r.spec_m.empty();
+            for (const uint32_t mm : r.spec_m) m_ok = m_ok && mm == cl.rows;
+            const bool same = p6o_same_fwd(r, *cl.ref);
+            std::printf("  [P6r clamp P=%zu %s] spec_k 15 -> R %u: every m %s, %s spec off, r16 steps %llu, max rows %u\n",
+                        p.size(), cl.tag, cl.rows, m_ok ? "ok" : "WRONG", same ? "0-bit ==" : "DIFF",
+                        (unsigned long long)c.r16_steps, c.r16_max_rows);
+            CHECK(same && m_ok && c.r16_max_rows == cl.rows && (cl.rows <= 8u ? c.r16_steps == 0 : c.r16_steps > 0));
+        }
+    }
+
+    // 4. Serving (adaptive k, full-accept oracle): the fast ramp reaches R = 16 with fused + cached chains, tokens == off;
+    //    the rollback ramps +1 to R = 8, MAX_K=10 to R = 11.
+    SamplingParams sp_long;
+    sp_long.temperature = 0.0f;
+    sp_long.max_tokens = 112;
+    sp_long.ignore_eos = true;
+    const std::vector<int32_t> ps = make_ids(80, 9977, eos, {});
+    CHECK_OK(e_off->start());
+    const auto t_long = run_submit(*e_off, ps, sp_long, 1);
+    e_off->stop();
+    SamplingParams sp = sp_long;
+    sp.max_tokens = 96;
+    const std::vector<int32_t> t_want(t_long.begin(), t_long.begin() + std::min<size_t>(96u, t_long.size()));
+    struct Sv {
+        const char* tag;
+        Qwen4Engine* e;
+        uint32_t rows;
+    };
+    uint64_t id = 10;
+    for (const Sv& s : {Sv{"r16", e_r16.get(), 16u}, Sv{"NO_P6R_SPEC_R16", e_rb.get(), 8u}, Sv{"MAX_K=10", e_k10.get(), 11u}}) {
+        s.e->debug_reset_p6r_counters();
+        s.e->debug_reset_m4_counters();
+        s.e->debug_set_spec_oracle(t_long, 0xFFFFFFFFu);
+        CHECK_OK(s.e->start());
+        RequestMetrics m;
+        const auto t = run_submit(*s.e, ps, sp, id++, &m);
+        s.e->stop();
+        s.e->debug_set_spec_oracle({}, 0xFFFFFFFFu);
+        const P6rC c = s.e->debug_p6r_counters();
+        const M4DebugCounters k4 = s.e->debug_m4_counters();
+        std::printf("  [P6r serve ramp %s] tokens %s off | spec steps %u (%u / %u acc) | max rows %u, r16 steps %llu fused "
+                    "%llu | fused frames %llu cached hits %llu\n", s.tag, t == t_want ? "==" : "!=", m.spec_steps,
+                    m.spec_accepted, m.spec_proposed, c.r16_max_rows, (unsigned long long)c.r16_steps,
+                    (unsigned long long)c.r16_fused, (unsigned long long)k4.fused_frames,
+                    (unsigned long long)k4.cached_hits);
+        CHECK(t_want.size() == 96u && t == t_want && m.spec_steps > 0 && c.r16_max_rows == s.rows);
+        CHECK(k4.fused_frames > 0 && k4.cached_hits > 0);
+        if (s.rows > 8u) {
+            CHECK(c.r16_steps > 0 && c.r16_fused > 0);
+        } else {
+            CHECK(c.r16_steps == 0);
+        }
+    }
+    std::printf("  [P6r linear R16] done\n");
+}
+
+// (d) T > 0: fused sampled MTP (Commit + Next-Draft, cached q) == DYNAMO_NO_P6R_SAMPLED_FUSE=1, 0-bit tokens.
+void test_p6r_sampled_fuse(const fs::path& fx) {
+    std::printf("[TEST] P6r (d) T>0 fused sampled MTP == DYNAMO_NO_P6R_SAMPLED_FUSE=1 (0-bit tokens, seeds x temps)\n");
+    const fs::path b = fx / "tiny.dynamo";
+    CHECK(fs::exists(b));
+    if (!fs::exists(b)) return;
+    auto cfg = [&](bool strict) {
+        EngineConfig c = make_cfg(b, 64, false);
+        c.max_num_seqs = 2;
+        c.strict_rows_exact = strict;
+        c.spec.mode = SpecMode::Mtp;
+        c.spec.max_draft_k = 7;
+        c.spec.sampled_spec = true;  // exact Mode B (temperature only: filters would need the CPU pick)
+        return c;
+    };
+    auto e_f = open_p6o(cfg(false), p6r_env());
+    auto e_u = open_p6o(cfg(false), p6r_env({{"DYNAMO_NO_P6R_SAMPLED_FUSE", "1"}}));
+    auto e_s = open_p6o(cfg(true), p6r_env());
+    if (!e_f || !e_u || !e_s) return;
+    CHECK(e_f->debug_p6r_counters().sampled_fuse_on && !e_u->debug_p6r_counters().sampled_fuse_on &&
+          !e_s->debug_p6r_counters().sampled_fuse_on);
+    for (Qwen4Engine* e : {e_f.get(), e_u.get(), e_s.get()}) {
+        e->debug_reset_p6r_counters();
+        e->debug_reset_m4_counters();
+        CHECK_OK(e->start());
+    }
+    const int32_t eos = e_f->config().eos_id;
+    const uint32_t V = e_f->config().vocab;
+    uint64_t id = 100;
+    uint32_t cases = 0, same_n = 0;
+    const std::vector<std::vector<int32_t>> prompts = {make_ids(60, 9981, eos, {}), make_ids(140, 9983, eos, {70})};
+    for (const std::vector<int32_t>& p : prompts) {
+        for (const uint64_t seed : {7ull, 4242ull, 90001ull}) {
+            for (const float temp : {0.6f, 0.9f, 1.3f}) {
+                SamplingParams sp;
+                sp.temperature = temp;
+                sp.seed = seed;
+                sp.has_seed = true;
+                sp.max_tokens = 40;
+                sp.ignore_eos = true;
+                RequestMetrics mf, mu;
+                const auto tf = run_submit(*e_f, p, sp, id++, &mf);
+                const auto tu = run_submit(*e_u, p, sp, id++, &mu);
+                bool ids_ok = tf.size() == 40u;
+                for (const int32_t t : tf) ids_ok = ids_ok && t >= 0 && static_cast<uint32_t>(t) < V;
+                const bool same = tf == tu && mf.spec_steps == mu.spec_steps && mf.spec_accepted == mu.spec_accepted &&
+                                  mf.spec_proposed == mu.spec_proposed;
+                if (!same) {
+                    size_t first = 0;
+                    while (first < tf.size() && first < tu.size() && tf[first] == tu[first]) ++first;
+                    std::fprintf(stderr, "  [P6r sampled P=%zu seed=%llu T=%.1f] fused vs unfused DIFF at token %zu "
+                                 "(steps %u/%u acc %u/%u)\n", p.size(), (unsigned long long)seed, double(temp), first,
+                                 mf.spec_steps, mu.spec_steps, mf.spec_accepted, mu.spec_accepted);
+                }
+                CHECK(same && ids_ok && mf.spec_steps > 0);
+                ++cases;
+                same_n += same ? 1u : 0u;
+            }
+        }
+    }
+    // Only sampled requests ran so far: every sampled spec step stayed on the R <= 8 GPU Mode B verify.
+    const P6rC cf = e_f->debug_p6r_counters(), cu = e_u->debug_p6r_counters(), cs = e_s->debug_p6r_counters();
+    const M4DebugCounters kf = e_f->debug_m4_counters();
+    CHECK(cf.r16_steps == 0 && cf.r16_max_rows <= 8u && cf.r16_max_rows >= 2u && cu.r16_steps == 0 && cu.r16_max_rows <= 8u);
+    for (const std::vector<int32_t>& p : prompts) {
+        // Seed determinism of the fused engine + a strict engine runs the same request (unfused, R <= 8).
+        SamplingParams sp;
+        sp.temperature = 0.9f;
+        sp.seed = 4242;
+        sp.has_seed = true;
+        sp.max_tokens = 40;
+        sp.ignore_eos = true;
+        const auto t1 = run_submit(*e_f, p, sp, id++);
+        const auto t2 = run_submit(*e_f, p, sp, id++);
+        RequestMetrics ms;
+        const auto ts = run_submit(*e_s, p, sp, id++, &ms);
+        CHECK(t1 == t2 && ts.size() == 40u && ms.spec_steps > 0);
+        // Interleaved greedy request on both engines: a greedy chain never consumes a sampled cache (and vice versa).
+        SamplingParams g = sp;
+        g.temperature = 0.0f;
+        const auto gf = run_submit(*e_f, p, g, id++);
+        const auto gu = run_submit(*e_u, p, g, id++);
+        CHECK(gf == gu && gf.size() == 40u);
+        const auto t3 = run_submit(*e_f, p, sp, id++);
+        CHECK(t3 == t1);
+    }
+    for (Qwen4Engine* e : {e_f.get(), e_u.get(), e_s.get()}) e->stop();
+    const P6rC cs_end = e_s->debug_p6r_counters();
+    print_p6r("tiny sampled fused (sampled cases)", cf);
+    print_p6r("tiny sampled NO_P6R_SAMPLED_FUSE (sampled cases)", cu);
+    print_p6r("tiny sampled strict (end)", cs_end);
+    std::printf("  [P6r sampled] %u / %u cases fused == unfused (tokens + spec metrics); fused frames %llu cached hits %llu\n",
+                same_n, cases, (unsigned long long)kf.fused_frames, (unsigned long long)kf.cached_hits);
+    CHECK(cf.sampled_fused > 0 && cf.sampled_hits > 0 && kf.cached_hits > 0);
+    CHECK(cf.sampled_hits <= cf.sampled_fused);
+    CHECK(cu.sampled_fused == 0 && cu.sampled_hits == 0 && cu.sampled_misses == 0);
+    CHECK(cs.sampled_fused == 0 && cs_end.sampled_fused == 0 && cs_end.sampled_hits == 0 && cs_end.r16_steps == 0);
+    CHECK(cs_end.r16_max_rows <= 8u);
+    std::printf("  [P6r sampled fuse] done\n");
+}
+
+// (e) DynamoQ: R = 9..16 under Fast-Verify, gate clamping, A8 hook.
+void test_p6r_dynamoq(const fs::path& repo, const fs::path& fx) {
+    std::printf("[TEST] P6r (e) DynamoQ R = 9..16 Fast-Verify (tolerance) / rollback 0-bit, FV gate env, A8 hook\n");
+    CHECK(generate_p6o_dq_fixture(repo, fx));
+    const fs::path b = fx / "tiny-dq.dynamo";
+    if (!fs::exists(b)) {
+        CHECK(false);
+        return;
+    }
+    auto cfg = [&](SpecMode sm) {
+        EngineConfig c = make_cfg(b, 64, false);
+        c.max_num_seqs = 2;
+        c.max_model_len = 512;
+        c.strict_rows_exact = false;
+        c.spec.mode = sm;
+        c.spec.max_draft_k = 7;
+        return c;
+    };
+    const EnvList base = p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}});
+    auto e_off = open_p6o(cfg(SpecMode::Off), base);
+    auto e_fv = open_p6o(cfg(SpecMode::Mtp), base);
+    auto e_nofv = open_p6o(cfg(SpecMode::Mtp), p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                                                        {"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}}));
+    auto e_noa8 = open_p6o(cfg(SpecMode::Mtp), p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                                                        {"DYNAMO_NO_P6R_FV_A8", "1"}}));
+    if (!e_off || !e_fv || !e_nofv || !e_noa8) return;
+    const P6rC c0 = e_fv->debug_p6r_counters();
+    print_p6r("tiny-dq (create)", c0);
+    print_p6q("tiny-dq (create)", e_fv->debug_p6q_counters());
+    CHECK(c0.r16_on && c0.kmax_linear == 15u && c0.fv_min_rows == 4u);
+    CHECK(!e_noa8->debug_p6r_counters().fv_a8_hook_on);
+    if (!c0.fv_a8_hook_on) CHECK(c0.fv_a8_calls == 0);
+    // DYNAMO_P6R_FV_MIN_ROWS clamps to [2, 16].
+    const std::pair<const char*, uint32_t> gates[] = {{"6", 6u}, {"1", 2u}, {"99", 16u}};
+    for (const auto& [v, want_rows] : gates) {
+        auto e = open_p6o(cfg(SpecMode::Mtp), p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}, {"DYNAMO_P6R_FV_MIN_ROWS", v}}));
+        if (e) CHECK(e->debug_p6r_counters().fv_min_rows == want_rows);
+    }
+    const uint32_t V = e_off->config().vocab, G = 32;
+    const std::vector<int32_t> p = make_ids(90, 9991, e_off->config().eos_id, {});
+    DebugForwardOptions ro;
+    ro.greedy_tokens = G + 18u;
+    DebugForwardResult rf;
+    CHECK_OK(e_off->debug_forward(p, ro, &rf));
+    DebugForwardResult want = rf;
+    if (want.gen_tokens.size() > G + 1u) want.gen_tokens.resize(G + 1u);
+    if (want.gen_logits.size() > size_t(G) * V) want.gen_logits.resize(size_t(G) * V);
+    for (const uint32_t kk : {8u, 15u}) {
+        for (const uint32_t fa : {4u, 0xFFFFFFFFu}) {
+            DebugForwardOptions o;
+            o.greedy_tokens = G;
+            o.spec = true;
+            o.spec_k = kk;
+            o.oracle = rf.gen_tokens;
+            o.force_accept = fa;
+            e_fv->debug_reset_p6q_counters();
+            e_fv->debug_reset_p6r_counters();
+            e_nofv->debug_reset_p6q_counters();
+            DebugForwardResult r_fv, r_no;
+            CHECK_OK(e_fv->debug_forward(p, o, &r_fv));
+            CHECK_OK(e_nofv->debug_forward(p, o, &r_no));
+            const P6qC qf = e_fv->debug_p6q_counters(), qn = e_nofv->debug_p6q_counters();
+            const P6rC cf = e_fv->debug_p6r_counters();
+            const P6qClose cl = p6q_gen_close(want, r_fv, V);
+            std::printf("  [P6r dq R=%u fa=%d] fast_verify=%llu r16 steps %llu | fv vs off: tokens %s cos %.6f top1 %u/%u | "
+                        "rollback vs off %s\n", kk + 1u, int(fa), (unsigned long long)qf.fast_verify_steps,
+                        (unsigned long long)cf.r16_steps, r_fv.gen_tokens == want.gen_tokens ? "==" : "!=", cl.cos, cl.top1,
+                        cl.rows, p6o_same_fwd(r_no, want) ? "0-bit" : "DIFF");
+            CHECK(p6o_same_fwd(r_no, want) && qn.fast_verify_steps == 0 && r_no.spec_steps > 0);
+            CHECK(r_fv.spec_steps > 0 && cf.r16_steps > 0 && r_fv.gen_tokens.size() == want.gen_tokens.size());
+            if (qf.fast_verify_steps > 0) {
+                CHECK(cl.finite && cl.rows > 0 && cl.cos >= 0.995 && cl.top1 == cl.rows);
+            } else {
+                CHECK(p6o_same_fwd(r_fv, want));
+            }
+        }
+    }
+    std::printf("  [P6r DynamoQ] done\n");
+}
+
+void test_p6r(const fs::path& repo, const fs::path& fx) {
+    test_p6r_adaptive_k();
+    test_p6r_linear_r16(fx);
+    test_p6r_sampled_fuse(fx);
+    test_p6r_dynamoq(repo, fx);
+}
+
 void test_p6(const fs::path& repo, const fs::path& fx) {
     if (!generate_fitq_fixture(repo, fx)) {
         CHECK(false);
@@ -7321,6 +7843,7 @@ void test_p6(const fs::path& repo, const fs::path& fx) {
     test_p6o_mtp_q1_wiring(fx);
     test_p6o_mtp_quant(repo, fx);
     test_p6q(repo, fx);
+    test_p6r(repo, fx);
 }
 
 } // namespace
@@ -7391,6 +7914,11 @@ int main(int argc, char** argv) {
     if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6Q"); only != nullptr && only[0] == '1') {
         test_p6q(repo, scratch);  // fast iteration on the P6Q / Stage 2 sections (all sections still run by default)
         std::printf("%s: qwen4_forward(P6Q only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6R"); only != nullptr && only[0] == '1') {
+        test_p6r(repo, scratch);  // fast iteration on the P6R sections (all sections still run by default)
+        std::printf("%s: qwen4_forward(P6R only) %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
         return g_fail ? 1 : 0;
     }
     if (const char* only = std::getenv("DYNAMO_QWEN4_ONLY_P6"); only != nullptr && only[0] == '1') {

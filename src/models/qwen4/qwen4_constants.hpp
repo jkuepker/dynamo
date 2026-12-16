@@ -65,6 +65,7 @@ inline constexpr uint64_t kDefaultPleSeed = 1234ULL;
 // ---------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kMaxDecodeBatch       = 16;   // B <= 16 concurrent decode slots (one batched frame, M3)
 inline constexpr uint32_t kMaxSpecK             = 7;    // MTP draft chain length k in 1..7 (verify rows R = k + 1 <= 8)
+                                                        // (strict / legacy bound; P6R linear: kMaxSpecKLinearR16)
 inline constexpr uint32_t kNaxMinRows           = 16;   // prompt passes with >= 16 rows use the NAX prefill kernels
 inline constexpr uint32_t kMaxPassRows          = 2048; // activation scratch rows per prefill pass (multiple of 64, M5)
 inline constexpr uint32_t kMaxPassRowsM4        = 1024; // DYNAMO_NO_M5_PASS2048=1 rollback cap (M4 pass rows)
@@ -180,5 +181,39 @@ inline constexpr uint32_t kSaltP6dNoTree16      = 0x50364E54u; // "P6NT": DYNAMO
 inline constexpr uint32_t kSaltP6dNoTreeBranch  = 0x50364E42u; // "P6NB": DYNAMO_NO_P6D_TREE_BRANCH=1 linear R=16
 inline constexpr const char* kEnvNoTree16       = "DYNAMO_NO_P6D_TREE16";
 inline constexpr const char* kEnvNoTreeBranch   = "DYNAMO_NO_P6D_TREE_BRANCH";
+
+// ---------------------------------------------------------------------------------------------------------
+// P6 Phase R Wave 1 Lane 1: adaptive linear MTP up to K <= 15 (R <= 16), Fast-Verify threshold, T > 0 fusion
+// ---------------------------------------------------------------------------------------------------------
+// Linear MTP chain (`--spec mtp` / the MTP tier of `suffix+mtp`) draft length bound when !strict_rows_exact and not
+// rolled back: R = k + 1 <= 16 verify rows. R = 9..16 verify through the Phase D linear tree16 route (TreePlan with
+// parent[i] = i - 1, is_tree = 0: the ancestor mask == causal), so it needs the 16-row tree infra (GDN tape / kept
+// indexer keys / KV stash). kMaxSpecK (7) stays the strict / legacy bound (rows-exact R <= 8 contract, codecs and
+// every R <= 8 kernel / DraftQ array); the suffix tier itself stays <= kSuffixMaxCopyK (SuffixCascade clamps to 7).
+inline constexpr uint32_t kMaxSpecKLinearR16 = 15;
+inline constexpr uint32_t kMaxSpecRowsLinearR16 = kMaxSpecKLinearR16 + 1u;
+static_assert(kMaxSpecKLinearR16 >= kMaxSpecK, "P6R linear bound must contain the legacy bound");
+static_assert(kMaxSpecRowsLinearR16 <= kMaxTreeRows, "P6R linear R <= 16 verify rides the tree16 infra");
+static_assert(kMaxSpecRowsLinearR16 <= kGdnTreeTapeRows, "P6R R <= 16 verify needs a 16-row GDN replay tape");
+static_assert(kMaxSpecRowsLinearR16 <= kMaxDecodeBatch, "P6R Fast-Verify BM=16 tile serves R <= 16 rows");
+// T > 0 (exact Mode B) MTP draft bound: the GPU Mode B verify (Qwen4Kernels::spec_verify_mode_b) serves R <= 8 rows,
+// so sampled speculation keeps k <= 7 (sc.qprobs is sized for exactly this many draft rows). Stage 2 hook: raise to
+// kMaxSpecKLinearR16 once the Mode B verify / Lane 2 sample_and_probs serve R <= 16.
+inline constexpr uint32_t kMaxSpecKSampled = kMaxSpecK;
+static_assert(kMaxSpecKSampled <= kMaxSpecKLinearR16, "sampled bound must stay inside the linear bound");
+// Fast-Verify default frame gate (verify rows R >= this; each route keeps its own crossover). P6Q shipped 6.
+inline constexpr uint32_t kP6rFastVerifyMinRows = 4;
+// T16x64 NAX HcRead crossover inside R = 9..16 linear verify frames (Phase Q: SP=2 small-pass up-mix 1.873x at M = 9).
+inline constexpr uint32_t kP6rR16HcBatchMin = 9;
+// Adaptive-k ramp step on a fully accepted step (linear R16 rule; DYNAMO_P6R_K_STEP_UP, clamped 1..4).
+inline constexpr uint32_t kP6rKStepUp = 2;
+
+// Rollback / tuning flags owned by this lane (AGENTS.md §7).
+inline constexpr const char* kEnvNoP6rSpecR16     = "DYNAMO_NO_P6R_SPEC_R16";      // linear k <= 7 (R <= 8), legacy ramp
+inline constexpr const char* kEnvP6rMaxK          = "DYNAMO_P6R_MAX_K";            // 1..15 (default 15)
+inline constexpr const char* kEnvP6rKStepUp       = "DYNAMO_P6R_K_STEP_UP";        // 1..4 (default 2)
+inline constexpr const char* kEnvP6rFvMinRows     = "DYNAMO_P6R_FV_MIN_ROWS";      // 2..16 (default 4)
+inline constexpr const char* kEnvNoP6rFvA8        = "DYNAMO_NO_P6R_FV_A8";         // Fast-Verify A8 BM=16 hook off
+inline constexpr const char* kEnvNoP6rSampledFuse = "DYNAMO_NO_P6R_SAMPLED_FUSE";  // T > 0 Commit + Next-Draft off
 
 } // namespace dynamo::qwen4
