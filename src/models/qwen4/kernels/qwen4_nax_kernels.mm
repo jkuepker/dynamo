@@ -170,6 +170,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6p_gdn_prefill = !env_flag("DYNAMO_NO_P6P_GDN_PREFILL");
     opts_.p6q_hc_a8 = !env_flag("DYNAMO_NO_P6Q_HC_A8");
     opts_.p6q_a8_nax = !env_flag("DYNAMO_NO_P6Q_A8_NAX");
+    opts_.p6q_hc_opt = !env_flag("DYNAMO_NO_P6Q_HC_OPT");
     if (const char* ev = std::getenv("DYNAMO_P6M_QSA_CUTOFF"); ev != nullptr && ev[0] != '\0') {
         const int v = std::atoi(ev);
         if (v >= 0 && v <= 1048576 && (v % 64) == 0) opts_.p6m_qsa_bq32_cutoff = static_cast<uint32_t>(v);
@@ -854,7 +855,14 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
     const BufferView sb = (a.wht && a.sign_mode == 1u) ? a.sign_bits : a.normed;
     const std::array<BufferView, 8> b = {a.a, a.w_up, a.normed, a.x_in, tap ? a.tap : a.x_in, sb,
                                          a.wht ? a.xt : a.x_in, splitk ? a.ws : a.normed};
-    encode(s, pipeline(uk), D / 128u, utm, 1, u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64, b, p);
+    uint32_t uthr = u16 ? kHcNaxUpThreads16 : kHcNaxUpThreads64;
+    if (opts_.p6q_hc_opt && R <= kHcNaxSp2MaxRows) {
+        // P6Q: SP = 2 small-pass up-mix (0-bit == the SP = 1 16-row kernel; see qw4_hc_prefill_nax.metal).
+        uk = a.wht ? (tap ? NaxKernel::HcUpMix16x64Sp2TapWht : NaxKernel::HcUpMix16x64Sp2Wht)
+                   : (tap ? NaxKernel::HcUpMix16x64Sp2Tap : NaxKernel::HcUpMix16x64Sp2);
+        uthr = kHcNaxUpThreads16Sp2;
+    }
+    encode(s, pipeline(uk), D / 128u, utm, 1, uthr, b, p);
     if (a.a8) {
         enc_i8s(); // p6q_hc_a8 off: A8 activations from the stored x_in (rollback)
     }
