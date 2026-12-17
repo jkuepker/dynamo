@@ -60,6 +60,10 @@ def pack_nax_draft16_bundle(
     scale_dtype: str = "f16",
     rotate: bool = True,
     scales_override: Mapping[str, np.ndarray] | None = None,
+    litetree_weights: Mapping[str, np.ndarray] | None = None,
+    litetree_meta: Mapping[str, object] | None = None,
+    carry_topk: int | None = None,
+    carry_beta: float | None = None,
 ) -> tuple[df.DynamoHeader, dict[str, dict[str, object]]]:
     """Quantize linear layers to WHT-INT4-g128 and write a `.dynamo` v2 NAX-Draft-16 drafter bundle.
 
@@ -152,6 +156,34 @@ def pack_nax_draft16_bundle(
         )
     )
 
+    # SoloSpec (Phase T) extras: appended AFTER `shortlist_lut`, only when requested (bundles without them are byte-identical).
+    # LiteTree tensors are dense F32 (the C++ loader also accepts BF16), in the caller's (canonical C++ index) order, named
+    # `litetree.<name>`; `litetree_meta` is the `/litetree/` JSON object (`tools.train.solospec.litetree.litetree_json`).
+    lt_names: list[str] = []
+    if litetree_weights:
+        if not litetree_meta:
+            raise ValueError("litetree_weights requires litetree_meta (the /litetree/ JSON object)")
+        missing = [k for k in ("d_embed", "max_depth", "K", "r", "m_h", "mlp_hid") if k not in litetree_meta]
+        if missing:
+            raise ValueError(f"litetree_meta missing keys {missing}")
+        if int(litetree_meta["K"]) != 16:  # C++: /litetree/K must equal QW4_ND16_TOPK
+            raise ValueError(f"/litetree/K={litetree_meta['K']} must equal 16")
+        if int(litetree_meta["d_embed"]) != spec.hidden:
+            raise ValueError(f"/litetree/d_embed={litetree_meta['d_embed']} must equal drafter hidden={spec.hidden}")
+        for raw_name in litetree_weights:
+            name = raw_name if raw_name.startswith("litetree.") else "litetree." + raw_name
+            w = np.asarray(litetree_weights[raw_name], dtype=np.float32)
+            tensors.append(
+                df.TensorInput(
+                    name=name,
+                    dtype=int(df.DTypeId.F32),
+                    quant_kind=int(df.QuantKind.NONE),
+                    shape=tuple(int(x) for x in w.shape),
+                    data=np.ascontiguousarray(w, dtype="<f4").tobytes(),
+                )
+            )
+            lt_names.append(name)
+
     meta_json = {
         "schema": "dynamo.bundle/v2",
         "family": "qwen4",
@@ -190,6 +222,17 @@ def pack_nax_draft16_bundle(
                 "output_row_offset": int(spec.output_row_offset),
             }
         )
+
+    if carry_topk is not None:
+        if not 0 <= int(carry_topk) <= 8:  # C++: QW4_ND16_CARRY_MAX
+            raise ValueError(f"carry_topk={carry_topk} must be in [0, 8]")
+        meta_json["drafter"]["carry_topk"] = int(carry_topk)
+    if carry_beta is not None:
+        if not 0.0 <= float(carry_beta) <= 1.0:  # C++: carry_beta in [0, 1]
+            raise ValueError(f"carry_beta={carry_beta} must be in [0, 1]")
+        meta_json["drafter"]["carry_beta"] = float(carry_beta)
+    if lt_names:
+        meta_json["litetree"] = dict(litetree_meta)  # type: ignore[arg-type]
 
     h_obj = hashlib.blake2b(digest_size=32)
     h_obj.update(b"dynamo.nax_draft16.model_fp")
@@ -251,7 +294,14 @@ def make_synthetic_weights(spec: NaxDraft16Spec, rng: np.random.Generator) -> di
     return w
 
 
-def pack_from_checkpoint(ckpt_path: str | Path, out_path: str | Path):
+def pack_from_checkpoint(
+    ckpt_path: str | Path,
+    out_path: str | Path,
+    *,
+    litetree_path: str | Path | None = None,
+    carry_topk: int | None = None,
+    carry_beta: float | None = None,
+):
     """Pack a `train.py` checkpoint (`ckpt_best.pt` / `ckpt_last.pt`) into a `.dynamo` v2 drafter bundle."""
     import torch
 
@@ -268,8 +318,15 @@ def pack_from_checkpoint(ckpt_path: str | Path, out_path: str | Path):
     raw, scales = model.export_for_pack()
     lut = np.asarray(ck["shortlist_lut"].numpy(), dtype=np.uint32)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    lt_w = lt_meta = None
+    if litetree_path is not None:
+        from tools.train.solospec.litetree import import_litetree_full, litetree_bundle_tensors, litetree_json
+
+        lt_raw, lt_cfg, lt_pol = import_litetree_full(litetree_path)
+        lt_w, lt_meta = litetree_bundle_tensors(lt_raw, lt_cfg), litetree_json(lt_cfg, lt_pol)
     return pack_nax_draft16_bundle(
-        out_path, spec, raw, lut, scales_override=scales if bool(ck["qat_initialized"]) else None
+        out_path, spec, raw, lut, scales_override=scales if bool(ck["qat_initialized"]) else None,
+        litetree_weights=lt_w, litetree_meta=lt_meta, carry_topk=carry_topk, carry_beta=carry_beta,
     )
 
 
@@ -279,9 +336,14 @@ def main() -> None:
     ap.add_argument("--synthetic-tiny", action="store_true", help="Emit a synthetic tiny bundle for testing")
     ap.add_argument("--ckpt", type=str, default="", help="Pack a train.py checkpoint (ckpt_best.pt / ckpt_last.pt)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--litetree", type=str, default="", help="LiteTree `.safetensors` to embed (`litetree.*` tensors)")
+    ap.add_argument("--carry-topk", type=int, default=None, help="Prediction Carry top-k (<= 8 recommended)")
+    ap.add_argument("--carry-beta", type=float, default=None, help="Prediction Carry blend beta")
     args = ap.parse_args()
     if args.ckpt:
-        hdr, _ = pack_from_checkpoint(args.ckpt, args.out)
+        hdr, _ = pack_from_checkpoint(
+            args.ckpt, args.out, litetree_path=args.litetree or None, carry_topk=args.carry_topk, carry_beta=args.carry_beta
+        )
         print(f"Packed {args.ckpt} -> {args.out} ({int(hdr.total_file_bytes)} bytes)")
         return
     if not args.synthetic_tiny:
