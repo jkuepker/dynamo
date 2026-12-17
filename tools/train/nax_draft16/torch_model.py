@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tools.train.nax_draft16.model import NaxDraft16Spec
+from tools.train.nax_draft16.model import NaxDraft16Spec, nd16_seed_indices
 from tools.train.nax_draft16.qat import make_wht_int4_qat_linear
 
 DEFAULT_SIGN_SEED_BASE = 0x5157344E44313600
@@ -63,6 +63,47 @@ def _qk_rope_torch(
     return _apply(q_bf, heads, qn_w), _apply(k_bf, kv_heads, kn_w)
 
 
+def _k_rope_torch(
+    k_bf: torch.Tensor, kn_w: torch.Tensor, inv_freq: torch.Tensor, pos: torch.Tensor, kv_heads: int, hd: int, eps: float
+) -> torch.Tensor:
+    """K-only twin of `_qk_rope_torch` (direct KV ingest): `[B, T, kv*hd]` -> `[B, kv, T, hd]` BF16."""
+    B, T, _ = k_bf.shape
+    half = hd // 2
+    if pos.dim() == 1:
+        pos = pos[None, :].expand(B, T)
+    angles = pos.float()[:, :, None] * inv_freq[None, None, :]
+    cs = torch.cos(angles)[:, None, :, :]
+    sn = torch.sin(angles)[:, None, :, :]
+    x = k_bf.reshape(B, T, kv_heads, hd).permute(0, 2, 1, 3)
+    xn = _rmsnorm_torch(x, kn_w, eps).float()
+    x0, x1 = xn[..., :half], xn[..., half:]
+    return torch.cat((x0 * cs - x1 * sn, x1 * cs + x0 * sn), dim=-1).to(torch.bfloat16)
+
+
+def _dyn_conv_torch(
+    x: torch.Tensor,
+    dyn: torch.Tensor,
+    base: torch.Tensor,
+    branch: int,
+    res: torch.Tensor | None,
+    gsize: int,
+) -> torch.Tensor:
+    """Twin of `model._dyn_conv_np` / `qwen4_dflash.cpp::ref_conv` over `[B, T, H]` (conv axis = T, block-local)."""
+    B, T, H = x.shape
+    G = H // gsize
+    b = base.to(torch.bfloat16).float().reshape(4, H)
+    d = dyn.float().reshape(B, T, 4, G)
+    cur_w = b[2 * branch] + d[:, :, 2 * branch, :].repeat_interleave(gsize, dim=-1)
+    prv_w = b[2 * branch + 1] + d[:, :, 2 * branch + 1, :].repeat_interleave(gsize, dim=-1)
+    xf = x.float()
+    acc = cur_w * xf
+    if T > 1:
+        acc = acc + F.pad(prv_w[:, 1:] * xf[:, :-1], (0, 0, 1, 0))  # row 0 has no previous-tap term
+    if res is not None:
+        acc = acc + res.float()
+    return acc.to(torch.bfloat16)
+
+
 class _DrafterLayer(nn.Module):
     def __init__(
         self,
@@ -71,8 +112,12 @@ class _DrafterLayer(nn.Module):
         o_seed: int,
         gu_seed: int,
         down_seed: int,
+        attn_kp_seed: int = 0,
+        mlp_kp_seed: int = 0,
     ) -> None:
         super().__init__()
+        self.has_dyn_conv = bool(spec.has_dyn_conv)
+        self.conv_group_size = int(spec.conv_group_size)
         H, I = spec.hidden, spec.inter
         qd = spec.heads * spec.head_dim
         kvd = spec.kv_heads * spec.head_dim
@@ -93,6 +138,26 @@ class _DrafterLayer(nn.Module):
         self.gate_proj = make_wht_int4_qat_linear(H, I, sign_seed=gu_seed)
         self.up_proj = make_wht_int4_qat_linear(H, I, sign_seed=gu_seed)
         self.down_proj = make_wht_int4_qat_linear(I, H, sign_seed=down_seed)
+        if self.has_dyn_conv:
+            # Identity-like start: current tap 1, previous tap 0 ([branch][tap][ch] flat), small dynamic projection.
+            ident = torch.tensor([1.0, 0.0, 1.0, 0.0], dtype=torch.float32).repeat_interleave(H)
+            self.attn_conv_base = nn.Parameter(ident.clone())
+            self.mlp_conv_base = nn.Parameter(ident.clone())
+            self.attn_kp = make_wht_int4_qat_linear(H, spec.conv_kp_dim, sign_seed=attn_kp_seed)
+            self.mlp_kp = make_wht_int4_qat_linear(H, spec.conv_kp_dim, sign_seed=mlp_kp_seed)
+            nn.init.normal_(self.attn_kp.weight, std=0.002)
+            nn.init.normal_(self.mlp_kp.weight, std=0.002)
+
+    def ingest_kv(
+        self, hn: torch.Tensor, inv_freq: torch.Tensor, pos: torch.Tensor, *, qat_enabled: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """DFlash2 direct KV ingest: `hn` `[B, T, H]` -> `(k_rope [B, kv, T, hd], v [B, kv, T, hd])` (no layer stack)."""
+        B, T, _ = hn.shape
+        kl = self.k_proj(hn, qat_enabled=qat_enabled)
+        vl = self.v_proj(hn, qat_enabled=qat_enabled)
+        kr = _k_rope_torch(kl, self.k_norm_weight, inv_freq, pos, self.kv_heads, self.head_dim, self.rms_eps)
+        v_h = vl.reshape(B, T, self.kv_heads, self.head_dim).permute(0, 2, 1, 3)
+        return kr, v_h
 
     def forward(
         self,
@@ -116,6 +181,9 @@ class _DrafterLayer(nn.Module):
         B, T, _ = h.shape
         device = h.device
         xn = _rmsnorm_torch(h, self.input_layernorm_weight, self.rms_eps)
+        if self.has_dyn_conv:  # branch 0 (no residual) feeds q/k/v; `dyn_a` is reused by branch 1 after o_proj
+            dyn_a = self.attn_kp(xn, qat_enabled=qat_enabled)
+            xn = _dyn_conv_torch(xn, dyn_a, self.attn_conv_base, 0, None, self.conv_group_size)
         ql = self.q_proj(xn, qat_enabled=qat_enabled)
         kl = self.k_proj(xn, qat_enabled=qat_enabled)
         vl = self.v_proj(xn, qat_enabled=qat_enabled)
@@ -172,15 +240,24 @@ class _DrafterLayer(nn.Module):
         attn_bf = ao.to(torch.bfloat16)
 
         o_res = self.o_proj(attn_bf, qat_enabled=qat_enabled)
-        h = (h.float() + o_res.float()).to(torch.bfloat16)
+        if self.has_dyn_conv:
+            h = _dyn_conv_torch(o_res, dyn_a, self.attn_conv_base, 1, h, self.conv_group_size)
+        else:
+            h = (h.float() + o_res.float()).to(torch.bfloat16)
 
         pn = _rmsnorm_torch(h, self.post_attention_layernorm_weight, self.rms_eps)
+        if self.has_dyn_conv:
+            dyn_m = self.mlp_kp(pn, qat_enabled=qat_enabled)
+            pn = _dyn_conv_torch(pn, dyn_m, self.mlp_conv_base, 0, None, self.conv_group_size)
         g_bf = self.gate_proj(pn, qat_enabled=qat_enabled).float()
         u_bf = self.up_proj(pn, qat_enabled=qat_enabled).float()
         sg = (g_bf * torch.sigmoid(g_bf)).to(torch.bfloat16).float()
         sw = (sg * u_bf).to(torch.bfloat16)
         dn = self.down_proj(sw, qat_enabled=qat_enabled)
-        h = (h.float() + dn.float()).to(torch.bfloat16)
+        if self.has_dyn_conv:
+            h = _dyn_conv_torch(dn, dyn_m, self.mlp_conv_base, 1, h, self.conv_group_size)
+        else:
+            h = (h.float() + dn.float()).to(torch.bfloat16)
         return h, present_kv
 
 
@@ -195,26 +272,27 @@ class NaxDraft16TorchModel(nn.Module):
         def _seed(idx: int) -> int:
             return (sign_seed_base + idx * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
 
-        seed_i = 1
-        self.fc = make_wht_int4_qat_linear(spec.fusion_in, spec.hidden, sign_seed=_seed(seed_i))
-        seed_i += 1
+        plan = nd16_seed_indices(spec)  # shared with `pack_nd16.pack_nax_draft16_bundle`
+        self.fc = make_wht_int4_qat_linear(spec.fusion_in, spec.hidden, sign_seed=_seed(plan["fc"]))
         self.hidden_norm_weight = nn.Parameter(torch.ones(spec.hidden, dtype=torch.float32))
 
         layers: list[_DrafterLayer] = []
-        for _ in range(spec.layers):
-            qkv_seed = _seed(seed_i)
-            seed_i += 1
-            o_seed = _seed(seed_i)
-            seed_i += 1
-            gu_seed = _seed(seed_i)
-            seed_i += 1
-            down_seed = _seed(seed_i)
-            seed_i += 1
-            layers.append(_DrafterLayer(spec, qkv_seed, o_seed, gu_seed, down_seed))
+        for l in range(spec.layers):
+            layers.append(
+                _DrafterLayer(
+                    spec,
+                    _seed(plan[f"{l}.qkv"]),
+                    _seed(plan[f"{l}.o"]),
+                    _seed(plan[f"{l}.gu"]),
+                    _seed(plan[f"{l}.down"]),
+                    _seed(plan[f"{l}.attn_kp"]) if spec.has_dyn_conv else 0,
+                    _seed(plan[f"{l}.mlp_kp"]) if spec.has_dyn_conv else 0,
+                )
+            )
         self.layers = nn.ModuleList(layers)
 
         self.norm_weight = nn.Parameter(torch.ones(spec.hidden, dtype=torch.float32))
-        self.shortlist_head = make_wht_int4_qat_linear(spec.hidden, spec.shortlist_size, sign_seed=_seed(seed_i))
+        self.shortlist_head = make_wht_int4_qat_linear(spec.hidden, spec.shortlist_size, sign_seed=_seed(plan["head"]))
 
         half = spec.head_dim // 2
         inv_freq = (spec.rope_theta ** (-2.0 * np.arange(half, dtype=np.float32) / float(spec.head_dim))).astype(
@@ -237,8 +315,52 @@ class NaxDraft16TorchModel(nn.Module):
                     (p + "mlp.down_proj.weight", layer.down_proj),
                 ]
             )
+            if self.spec.has_dyn_conv:
+                out.extend(
+                    [
+                        (p + "attention_conv.kernel_projection.weight", layer.attn_kp),
+                        (p + "mlp_conv.kernel_projection.weight", layer.mlp_kp),
+                    ]
+                )
         out.append(("shortlist_head.weight", self.shortlist_head))
         return out
+
+    def _named_vec_params(self) -> list[tuple[str, nn.Parameter]]:
+        """Non-quantized (BF16 in the bundle) parameters keyed by their bundle tensor names."""
+        out: list[tuple[str, nn.Parameter]] = [("hidden_norm.weight", self.hidden_norm_weight)]
+        for l_idx, layer in enumerate(self.layers):
+            p = f"layers.{l_idx}."
+            out.extend(
+                [
+                    (p + "input_layernorm.weight", layer.input_layernorm_weight),
+                    (p + "self_attn.q_norm.weight", layer.q_norm_weight),
+                    (p + "self_attn.k_norm.weight", layer.k_norm_weight),
+                    (p + "post_attention_layernorm.weight", layer.post_attention_layernorm_weight),
+                ]
+            )
+            if self.spec.has_dyn_conv:
+                out.extend(
+                    [
+                        (p + "attention_conv.base_kernel", layer.attn_conv_base),
+                        (p + "mlp_conv.base_kernel", layer.mlp_conv_base),
+                    ]
+                )
+        out.append(("norm.weight", self.norm_weight))
+        return out
+
+    @torch.no_grad()
+    def import_raw(self, raw: dict[str, np.ndarray]) -> None:
+        """Inverse of `export_for_pack` (weights / norms / conv bases only; LSQ scales are left untouched)."""
+        for name, mod in self._named_q4_modules():
+            w = torch.from_numpy(np.ascontiguousarray(raw[name], dtype=np.float32))
+            if tuple(w.shape) != tuple(mod.weight.shape):
+                raise ValueError(f"{name}: expected {tuple(mod.weight.shape)}, got {tuple(w.shape)}")
+            mod.weight.copy_(w)
+        for name, par in self._named_vec_params():
+            w = torch.from_numpy(np.ascontiguousarray(raw[name], dtype=np.float32)).reshape(-1)
+            if w.numel() != par.numel():
+                raise ValueError(f"{name}: expected {par.numel()} elements, got {w.numel()}")
+            par.copy_(w.reshape(par.shape))
 
     @torch.no_grad()
     def init_qat_scales(self) -> None:
@@ -282,14 +404,22 @@ class NaxDraft16TorchModel(nn.Module):
             ctx_ok = (
                 ctx_valid.to(dev).bool() if ctx_valid is not None else torch.ones(B, L_ctx, dtype=torch.bool, device=dev)
             )
-            f_hat = _group_rms_torch(taps_ctx, self.spec.fusion_chunks, self.spec.target_hidden, self.spec.rms_eps)
+            if self.spec.use_group_rms:
+                f_hat = _group_rms_torch(taps_ctx, self.spec.fusion_chunks, self.spec.target_hidden, self.spec.rms_eps)
+            else:
+                f_hat = taps_ctx.to(torch.bfloat16)
             h_ctx = self.fc(f_hat, qat_enabled=qat_enabled)
             h_ctx = _rmsnorm_torch(h_ctx, self.hidden_norm_weight, self.spec.rms_eps)
-            for layer in self.layers:
-                h_ctx, kv = layer(
-                    h_ctx, self.inv_freq, ctx_pos, past_kv=None, self_valid=ctx_ok, qat_enabled=qat_enabled
-                )
-                past_kvs.append(kv)
+            if self.spec.direct_kv_ingest:
+                # DFlash2: hidden_norm(fc(taps)) -> every layer's K/V projection (no layer stack on the context).
+                for layer in self.layers:
+                    past_kvs.append(layer.ingest_kv(h_ctx, self.inv_freq, ctx_pos, qat_enabled=qat_enabled))
+            else:
+                for layer in self.layers:
+                    h_ctx, kv = layer(
+                        h_ctx, self.inv_freq, ctx_pos, past_kv=None, self_valid=ctx_ok, qat_enabled=qat_enabled
+                    )
+                    past_kvs.append(kv)
 
         blk_pos = _as_b(block_pos0, L_ctx)[:, None] + torch.arange(blk, device=dev, dtype=torch.long)[None, :]
         h = x0_block.to(torch.bfloat16)
@@ -315,12 +445,6 @@ class NaxDraft16TorchModel(nn.Module):
             raw[name] = mod.weight.detach().cpu().float().numpy()
             scales[name] = mod.scale.detach().cpu().float().squeeze(-1).numpy()
 
-        raw["hidden_norm.weight"] = self.hidden_norm_weight.detach().cpu().float().numpy()
-        for l_idx, layer in enumerate(self.layers):
-            p = f"layers.{l_idx}."
-            raw[p + "input_layernorm.weight"] = layer.input_layernorm_weight.detach().cpu().float().numpy()
-            raw[p + "self_attn.q_norm.weight"] = layer.q_norm_weight.detach().cpu().float().numpy()
-            raw[p + "self_attn.k_norm.weight"] = layer.k_norm_weight.detach().cpu().float().numpy()
-            raw[p + "post_attention_layernorm.weight"] = layer.post_attention_layernorm_weight.detach().cpu().float().numpy()
-        raw["norm.weight"] = self.norm_weight.detach().cpu().float().numpy()
+        for name, par in self._named_vec_params():
+            raw[name] = par.detach().cpu().float().numpy()
         return raw, scales

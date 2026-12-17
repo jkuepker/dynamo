@@ -110,42 +110,50 @@ def load_dynamo_embed_tokens(
     vocab, hidden = int(emb_desc.shape[0]), int(emb_desc.shape[1])
     base = hdr.unwired_data_offset if (emb_desc.tensor_flags & df.TensorFlags.UNWIRED) else hdr.data_offset
     data_start = base + emb_desc.data_offset
+    file_size = p.stat().st_size
 
+    ids: np.ndarray | None = None
+    if token_ids is not None:
+        ids = np.asarray(token_ids, dtype=np.int64).reshape(-1)
+        if ids.size and (int(ids.min()) < 0 or int(ids.max()) >= vocab):
+            bad = int(ids.min()) if int(ids.min()) < 0 else int(ids.max())
+            raise IndexError(f"token_id {bad} out of vocab range [0, {vocab})")
+
+    def _rows_memmap(dtype: Any, start: int) -> np.ndarray:
+        """Read-only `[vocab, hidden]` memmap (only the gathered rows are paged in: safe on a 40+ GB bundle)."""
+        itemsize = np.dtype(dtype).itemsize
+        if start + vocab * hidden * itemsize > file_size:
+            raise ValueError(f"{p}: embed_tokens payload exceeds file size (truncated bundle?)")
+        return np.memmap(p, dtype=dtype, mode="r", offset=start, shape=(vocab, hidden))
+
+    # BF16 (`quant_kind NONE`): the DynamoQ / BF16 "floor" layout of `qwen4-35b-a3b-dynamoq.dynamo`.
     if emb_desc.quant_kind == int(df.QuantKind.NONE) and emb_desc.dtype == int(df.DTypeId.BF16):
-        row_bytes = hidden * 2
-        with open(p, "rb") as f:
-            if token_ids is None:
-                f.seek(data_start)
-                raw = np.frombuffer(f.read(vocab * row_bytes), dtype=np.uint16).reshape(vocab, hidden)
-                return _bf16_u16_to_f32(raw)
-            ids = np.asarray(token_ids, dtype=np.int64)
-            out = np.empty((len(ids), hidden), dtype=np.float32)
-            for idx, tid in enumerate(ids.tolist()):
-                if tid < 0 or tid >= vocab:
-                    raise IndexError(f"token_id {tid} out of vocab range [0, {vocab})")
-                f.seek(data_start + tid * row_bytes)
-                row_u16 = np.frombuffer(f.read(row_bytes), dtype=np.uint16)
-                out[idx] = _bf16_u16_to_f32(row_u16)
-            return out
+        mm = _rows_memmap(np.uint16, data_start)
+        raw = np.asarray(mm if ids is None else mm[ids])
+        return _bf16_u16_to_f32(raw)
 
-    if emb_desc.quant_kind == int(df.QuantKind.Fitq_Int8Row) and emb_desc.dtype == int(df.DTypeId.I8):
+    if emb_desc.quant_kind == int(df.QuantKind.NONE) and emb_desc.dtype == int(df.DTypeId.F32):
+        mm = _rows_memmap(np.float32, data_start)
+        return np.array(mm if ids is None else mm[ids], dtype=np.float32)
+
+    # `Fitq_Int8Row`: per-row F16 scale in `aux`; payload is U8 biased by 128 (`fitq_to_dynamo` / `quantize_row_int8`:
+    # `u8 = q + 128`) -- signed I8 payloads (no bias) are accepted too.
+    if emb_desc.quant_kind == int(df.QuantKind.Fitq_Int8Row) and emb_desc.dtype in (
+        int(df.DTypeId.U8),
+        int(df.DTypeId.I8),
+    ):
         aux_start = base + emb_desc.aux_offset
-        with open(p, "rb") as f:
-            f.seek(aux_start)
-            scales = _f16_u16_to_f32(np.frombuffer(f.read(vocab * 2), dtype=np.uint16))
-            if token_ids is None:
-                f.seek(data_start)
-                raw_i8 = np.frombuffer(f.read(vocab * hidden), dtype=np.int8).reshape(vocab, hidden)
-                return raw_i8.astype(np.float32) * scales[:, None]
-            ids = np.asarray(token_ids, dtype=np.int64)
-            out = np.empty((len(ids), hidden), dtype=np.float32)
-            for idx, tid in enumerate(ids.tolist()):
-                if tid < 0 or tid >= vocab:
-                    raise IndexError(f"token_id {tid} out of vocab range [0, {vocab})")
-                f.seek(data_start + tid * hidden)
-                row_i8 = np.frombuffer(f.read(hidden), dtype=np.int8)
-                out[idx] = row_i8.astype(np.float32) * scales[tid]
-            return out
+        if aux_start + vocab * 2 > file_size:
+            raise ValueError(f"{p}: embed_tokens row scales exceed file size (truncated bundle?)")
+        scales = _f16_u16_to_f32(np.asarray(np.memmap(p, dtype=np.uint16, mode="r", offset=aux_start, shape=(vocab,))))
+        if emb_desc.dtype == int(df.DTypeId.U8):
+            mm = _rows_memmap(np.uint8, data_start)
+            q = np.asarray(mm if ids is None else mm[ids]).astype(np.int16) - 128
+        else:
+            mm = _rows_memmap(np.int8, data_start)
+            q = np.asarray(mm if ids is None else mm[ids]).astype(np.int16)
+        row_scales = scales if ids is None else scales[ids]
+        return q.astype(np.float32) * row_scales[:, None]
 
     raise ValueError(
         f"{p}: unsupported embed_tokens format dtype={emb_desc.dtype}, quant_kind={emb_desc.quant_kind}"
@@ -208,7 +216,12 @@ def load_tap_dumps(taps_dirs: Sequence[str | Path]) -> list[TapDumpShard]:
         files = manifest["files"]
 
         # Read-only memmaps: a 20K-50K prompt corpus must not be resident in RAM (OOM guard); only sampled rows page in.
-        prompt_ids = np.fromfile(d / files["prompt_ids"], dtype=np.int32)
+        for key, itemsize, cols in (("top_ids", 4, top_k), ("top_logits", 4, top_k), ("f_t", 2, fusion_in)):
+            want = n_tok * cols * itemsize
+            got = (d / files[key]).stat().st_size
+            if got < want:
+                raise ValueError(f"{d}: {files[key]} is {got} B, manifest needs {want} B (truncated tap dump?)")
+        prompt_ids = np.fromfile(d / files["prompt_ids"], dtype=np.int32, count=n_tok)
         top_ids = np.memmap(d / files["top_ids"], dtype=np.int32, mode="r", shape=(n_tok, top_k))
         top_logits = np.memmap(d / files["top_logits"], dtype=np.float32, mode="r", shape=(n_tok, top_k))
         f_t_u16 = np.memmap(d / files["f_t"], dtype=np.uint16, mode="r", shape=(n_tok, fusion_in))
@@ -370,6 +383,29 @@ def _select_device(pref: str) -> Any:
     return torch.device(pref)
 
 
+def _accumulate_token_counts(shards: Sequence[TapDumpShard], vocab: int, chunk_rows: int = 1 << 18) -> np.ndarray:
+    """Shortlist-ranking token counts (prompt id x1, teacher top-1 x4, other top-K x1) without ever materializing a
+    whole `[N, K]` memmap (OOM guard for multi-million-token corpora): rows are streamed in `chunk_rows` blocks."""
+    counts = np.zeros(vocab, dtype=np.int64)
+
+    def _add(ids: np.ndarray, weight: int) -> None:
+        flat = np.asarray(ids).reshape(-1)
+        if flat.size == 0:
+            return
+        if int(flat.min()) < 0 or int(flat.max()) >= vocab:
+            raise ValueError(f"token id outside [0, {vocab}) in tap dump")
+        counts[:] += weight * np.bincount(flat, minlength=vocab)
+
+    for sh in shards:
+        _add(sh.prompt_ids, 1)
+        for lo in range(0, sh.num_tokens, chunk_rows):
+            blk = np.asarray(sh.top_ids[lo : lo + chunk_rows])
+            _add(blk[:, 0], 4)
+            if blk.shape[1] > 1:
+                _add(blk[:, 1:], 1)
+    return counts
+
+
 def train_from_taps(
     taps_dirs: Sequence[str | Path],
     target_bundle_path: str | Path | None,
@@ -405,6 +441,10 @@ def train_from_taps(
     resume: str | Path | None = None,
     amp: bool = True,
     embed_npz: str | Path | None = None,
+    init_ckpt: str | Path | None = None,
+    compile: bool = False,
+    warmup_steps: int = 0,
+    head_lr_mult: float = 1.0,
 ) -> dict[str, Any]:
     """Train a `NaxDraft16TorchModel` from `tap-dump` fixtures with WHT-INT4 QAT and pack `.dynamo` v2.
 
@@ -412,6 +452,14 @@ def train_from_taps(
     `eval_every > 0` runs validation periodically (always once at the end when a validation split exists);
     `ckpt_dir` receives `ckpt_last.pt` (every `save_every` steps + end) and `ckpt_best.pt` (best val loss, or
     train loss without a validation split). `pack_nd16.py --ckpt` packs either file. CUDA runs use bf16 autocast.
+
+    `init_ckpt` warm-starts from a `nax_draft16_ckpt_v1` file (e.g. `convert_dflash2.py --save-ckpt`): the checkpoint
+    supplies the architecture / DFlash2 flags / shortlist LUT / mask token id (the `layers`/`hidden`/... arguments are
+    ignored) and only `block_size` may differ (no weight depends on it), so a `block_size=8` init trains at 16.
+    The optimizer / scheduler start fresh at step 0 (use `resume` to continue a run). `warmup_steps` adds a linear LR
+    warmup before the cosine decay; `head_lr_mult != 1` gives `shortlist_head.weight` its own LR group (older
+    checkpoints, saved with 2 param groups, resume only with `head_lr_mult == 1`). `compile` wraps the forward in
+    `torch.compile` (falls back to eager on failure).
     """
     import torch
     from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
@@ -429,69 +477,106 @@ def train_from_taps(
         if sh.vocab != vocab or sh.hidden != target_hidden or sh.fusion_in != shards[0].fusion_in:
             raise ValueError("inconsistent manifest geometry across tap-dump shards")
 
-    d_hidden = hidden if hidden is not None else target_hidden
-    d_inter = inter if inter is not None else (5632 if d_hidden == 2048 else 2 * d_hidden)
-    eff_shortlist = min(int(shortlist_size), vocab)
+    init_ck: dict[str, Any] | None = None
+    if init_ckpt is not None:
+        init_ck = torch.load(str(init_ckpt), map_location="cpu", weights_only=True)
+        if init_ck.get("format") != "nax_draft16_ckpt_v1":
+            raise ValueError(f"{init_ckpt}: not a nax_draft16 checkpoint (format={init_ck.get('format')!r})")
+        sd = dict(init_ck["spec"])
+        sd["tap_layers"] = tuple(int(x) for x in sd["tap_layers"])
+        sd["block_size"] = int(block_size)  # no weight shape depends on the block size: 8 -> 16 extension is free
+        if int(mask_token_id) != 0:
+            sd["mask_token_id"] = int(mask_token_id)
+        ck_sha = str(sd.get("target_config_sha256", "0" * 64)).lower()
+        if ck_sha != target_sha:
+            if set(ck_sha) <= {"0"}:  # un-paired checkpoint: adopt the tap corpus' target
+                sd["target_config_sha256"] = target_sha
+            else:
+                raise ValueError(
+                    f"{init_ckpt}: drafter was converted for target config sha256 {ck_sha} but the tap dump was "
+                    f"produced by target {target_sha}"
+                )
+        spec = NaxDraft16Spec(**sd)
+        if tuple(spec.tap_layers) != tap_layers or spec.fusion_in != shards[0].fusion_in:
+            raise ValueError(
+                f"{init_ckpt}: drafter taps {spec.tap_layers} / fusion_in {spec.fusion_in} != tap dump "
+                f"{tap_layers} / {shards[0].fusion_in}"
+            )
+        if spec.target_hidden != target_hidden:
+            raise ValueError(f"{init_ckpt}: target_hidden {spec.target_hidden} != tap dump hidden {target_hidden}")
+        d_hidden = spec.hidden
+        eff_shortlist = spec.shortlist_size
+        mask_token_id = spec.mask_token_id
+        ck_lut0 = np.asarray(init_ck["shortlist_lut"].cpu().numpy(), dtype=np.int64)
+        if ck_lut0.shape != (eff_shortlist,) or int(ck_lut0.min()) < 0 or int(ck_lut0.max()) >= vocab:
+            raise ValueError(f"{init_ckpt}: shortlist_lut invalid for shortlist={eff_shortlist} vocab={vocab}")
+        lut = ck_lut0.astype(np.uint32)  # head rows are tied to this LUT: never re-derive it from the shards
+    else:
+        d_hidden = hidden if hidden is not None else target_hidden
+        d_inter = inter if inter is not None else (5632 if d_hidden == 2048 else 2 * d_hidden)
+        eff_shortlist = min(int(shortlist_size), vocab)
 
-    spec = NaxDraft16Spec(
-        layers=layers,
-        hidden=d_hidden,
-        heads=heads,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        inter=d_inter,
-        block_size=block_size,
-        shortlist_size=eff_shortlist,
-        sliding_window=sliding_window,
-        rope_theta=rope_theta,
-        rms_eps=rms_eps,
-        tap_layers=tap_layers,
-        pre_mixer=pre_mixer,
-        target_hidden=target_hidden,
-        pre_mixer_streams=hc_count,
-        mask_token_id=mask_token_id,
-        target_config_sha256=target_sha,
-    )
-
-    counts = np.zeros(vocab, dtype=np.int64)
-    for sh in shards:
-        np.add.at(counts, sh.prompt_ids, 1)
-        np.add.at(counts, sh.top_ids[:, 0], 4)
-        if sh.top_ids.shape[1] > 1:
-            np.add.at(counts, sh.top_ids[:, 1:].reshape(-1), 1)
-    lut = build_shortlist_lut(counts, eff_shortlist)
+        spec = NaxDraft16Spec(
+            layers=layers,
+            hidden=d_hidden,
+            heads=heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            inter=d_inter,
+            block_size=block_size,
+            shortlist_size=eff_shortlist,
+            sliding_window=sliding_window,
+            rope_theta=rope_theta,
+            rms_eps=rms_eps,
+            tap_layers=tap_layers,
+            pre_mixer=pre_mixer,
+            target_hidden=target_hidden,
+            pre_mixer_streams=hc_count,
+            mask_token_id=mask_token_id,
+            target_config_sha256=target_sha,
+        )
+        lut = build_shortlist_lut(_accumulate_token_counts(shards, vocab), eff_shortlist)
     v2s = np.full(vocab, -1, dtype=np.int32)
     v2s[lut] = np.arange(eff_shortlist, dtype=np.int32)
 
-    anchors: list[tuple[int, int]] = []
+    # Anchors live in one int32 `[M, 2]` array (shard, position): a 50M-token corpus must not become 50M Python tuples.
+    anchor_parts: list[np.ndarray] = []
     for s_idx, sh in enumerate(shards):
         max_anchor = sh.num_tokens - (block_size - 1)
-        for s in range(1, max_anchor + 1):
-            if s + block_size - 1 <= sh.num_tokens:
-                anchors.append((s_idx, s))
-    if not anchors:
+        if max_anchor >= 1:
+            pos_arr = np.arange(1, max_anchor + 1, dtype=np.int32)
+            anchor_parts.append(np.stack((np.full(pos_arr.shape, s_idx, dtype=np.int32), pos_arr), axis=1))
+    if not anchor_parts:
         raise ValueError(f"tap-dump shards too short for block_size={block_size}")
+    anchors = np.concatenate(anchor_parts, axis=0)
+    del anchor_parts
+
+    def _as_picks(arr: np.ndarray) -> list[tuple[int, int]]:
+        return [(int(a), int(b)) for a, b in arr.tolist()]
 
     # Hold out a validation split: whole shards (prompts) when there are many, random anchors otherwise.
-    val_anchors: list[tuple[int, int]] = []
+    val_anchors = anchors[:0]
     n_val = int(round(len(anchors) * float(val_frac))) if val_frac > 0.0 else 0
     if n_val >= 1 and len(anchors) - n_val >= 1:
         split_rng = np.random.default_rng(seed + 1)
         if len(shards) >= 10:
             n_val_shards = max(1, int(round(len(shards) * float(val_frac))))
-            val_shards = set(split_rng.permutation(len(shards))[:n_val_shards].tolist())
-            val_anchors = [a for a in anchors if a[0] in val_shards]
-            anchors = [a for a in anchors if a[0] not in val_shards]
+            val_shards = split_rng.permutation(len(shards))[:n_val_shards].astype(np.int64)
+            is_val = np.isin(anchors[:, 0], val_shards)
+            val_anchors = anchors[is_val]
+            anchors = anchors[~is_val]
         else:
             order = split_rng.permutation(len(anchors))
-            val_set = set(order[:n_val].tolist())
-            val_anchors = [anchors[i] for i in sorted(val_set)]
-            anchors = [a for i, a in enumerate(anchors) if i not in val_set]
-        if not anchors:  # degenerate (e.g. a single huge validation shard): train on everything, validate on the split
-            anchors = list(val_anchors)
+            val_idx = np.sort(order[:n_val])
+            keep = np.ones(len(anchors), dtype=bool)
+            keep[val_idx] = False
+            val_anchors = anchors[val_idx]
+            anchors = anchors[keep]
+        if len(anchors) == 0:  # degenerate (e.g. a single huge validation shard): train on everything, validate on the split
+            anchors = val_anchors.copy()
         if len(val_anchors) > val_max_anchors:
             pick = split_rng.choice(len(val_anchors), size=val_max_anchors, replace=False)
-            val_anchors = [val_anchors[i] for i in sorted(pick.tolist())]
+            val_anchors = val_anchors[np.sort(pick)]
 
     needed_ids = np.unique(
         np.concatenate([sh.prompt_ids for sh in shards] + [np.array([mask_token_id], dtype=np.int32)])
@@ -527,21 +612,59 @@ def train_from_taps(
     model = NaxDraft16TorchModel(spec).to(dev)
     loss_fn = build_sparse_distill_loss_torch(gamma=gamma, lambda_acc=lambda_acc)
     scale_params = [p for n, p in model.named_parameters() if n.endswith(".scale")]
-    weight_params = [p for n, p in model.named_parameters() if not n.endswith(".scale")]
-    opt = torch.optim.AdamW(
-        [
-            {"params": weight_params, "lr": lr, "weight_decay": 0.01},
-            {"params": scale_params, "lr": lr * 0.01, "weight_decay": 0.0},
-        ]
+    use_head_group = float(head_lr_mult) != 1.0
+    head_params = (
+        [p for n, p in model.named_parameters() if n.startswith("shortlist_head.") and not n.endswith(".scale")]
+        if use_head_group
+        else []
     )
+    head_ids = {id(p) for p in head_params}
+    weight_params = [
+        p for n, p in model.named_parameters() if not n.endswith(".scale") and id(p) not in head_ids
+    ]
+    param_groups: list[dict[str, Any]] = [{"params": weight_params, "lr": lr, "weight_decay": 0.01}]
+    if use_head_group:  # 3 groups only when requested; the default keeps the 2-group layout of older checkpoints
+        param_groups.append({"params": head_params, "lr": lr * float(head_lr_mult), "weight_decay": 0.01})
+    param_groups.append({"params": scale_params, "lr": lr * 0.01, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(param_groups)
     t_max = max(steps, 1)
-    sched = torch.optim.lr_scheduler.LambdaLR(
-        opt,
-        lr_lambda=lambda s: 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(s, t_max) / t_max)),
-    )
+    warm = max(int(warmup_steps), 0)
+
+    def _lr_lambda(s: int) -> float:
+        """Linear warmup over `warm` steps, then cosine decay to 10% of the base LR (`warm == 0`: the original curve)."""
+        if warm > 0 and s < warm:
+            return float(s + 1) / float(warm)
+        span = max(t_max - warm, 1)
+        prog = min(max(s - warm, 0), span) / span
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     qat_step = int(math.floor(float(steps) * float(qat_start_frac)))
     qat_initialized = False
+
+    compiled_model: Any = None
+    if compile:
+        try:
+            compiled_model = torch.compile(model, dynamic=True)
+        except Exception as exc:  # noqa: BLE001 - torch.compile availability varies by platform/build
+            print(f"[train] torch.compile unavailable ({exc!r}); running eager", flush=True)
+
+    def _fwd(*args: Any, **kwargs: Any) -> Any:
+        """Forward through the compiled module when enabled (eager fallback on failure); `model` stays the raw module
+        for `state_dict` / `init_qat_scales` / export (compiled state-dict keys carry an `_orig_mod.` prefix)."""
+        nonlocal compiled_model
+        if compiled_model is not None:
+            try:
+                return compiled_model(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[train] torch.compile failed ({exc!r}); falling back to eager", flush=True)
+                compiled_model = None
+        return model(*args, **kwargs)
+
+    if init_ck is not None:
+        model.load_state_dict(init_ck["model"])
+        qat_initialized = bool(init_ck.get("qat_initialized", False))
 
     def _make_batch(picks: Sequence[tuple[int, int]]) -> tuple[Any, Any, Any, Any, Any, dict[str, Any]]:
         """Return `(taps, x0, top_sids[B,15,K] i64, top_probs[B,15,K] f32, valid[B,15], pos_kw)` on `dev`.
@@ -610,15 +733,27 @@ def train_from_taps(
         n_alpha = 0
         acc_len_sum = 0.0
         n_seq = 0
+        n_pos_eval = block_size - 1
+        pos_hits = np.zeros(n_pos_eval, dtype=np.float64)
+        pos_n = np.zeros(n_pos_eval, dtype=np.float64)
+        greedy_acc_sum = 0.0
         bs = max(batch_size, 1)
         model.eval()
         with torch.no_grad():
             for i in range(0, len(val_anchors), bs):
-                chunk = val_anchors[i : i + bs]
+                chunk = _as_picks(val_anchors[i : i + bs])
                 taps_b, x0_b, sid_b, pr_b, val_b, pos_kw = _make_batch(chunk)
                 with _autocast():
-                    logits = model(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
+                    logits = _fwd(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
                 logits = logits.float()
+                # Per-position top-1 vs the teacher argmax; the greedy chain (E[acc]) stops at the first miss, and a
+                # position whose teacher top-1 left the shortlist counts as a miss.
+                t1_b = sid_b[:, :, 0]
+                ok_b = t1_b >= 0
+                hit_b = (logits[:, :-1, :].argmax(dim=-1) == t1_b) & ok_b
+                pos_hits += hit_b.float().sum(dim=0).cpu().numpy().astype(np.float64)
+                pos_n += ok_b.float().sum(dim=0).cpu().numpy().astype(np.float64)
+                greedy_acc_sum += float(torch.cumprod(hit_b.float(), dim=-1).sum().item())
                 kl_pos, alpha_pos = sparse_distill_terms_torch(sid_b, pr_b, logits[:, :-1, :])
                 wm = _position_weights(kl_pos.shape[1], gamma, kl_pos.device, val_b)
                 per = ((kl_pos + lambda_acc * (1.0 - alpha_pos)) * wm).sum(dim=-1)
@@ -632,13 +767,17 @@ def train_from_taps(
                 acc_len_sum += float(torch.cumprod(alpha_pos * val_b, dim=-1).sum().item())
                 n_seq += len(chunk)
         model.train()
-        return {
+        out = {
             "val_loss": tot_loss / max(n_seq, 1),
             "val_top1": hits / max(n_top, 1),
             "val_accept_rate": alpha_sum / max(n_alpha, 1),
             "val_expected_accept_len": acc_len_sum / max(n_seq, 1),
+            "val_expected_accept_greedy": greedy_acc_sum / max(n_seq, 1),
             "val_anchors": float(n_seq),
         }
+        for d in range(n_pos_eval):  # scalar keys only: `_save_ckpt` stores metrics as floats
+            out[f"val_top1_d{d + 1}"] = float(pos_hits[d] / max(pos_n[d], 1.0))
+        return out
 
     ckpt_path_dir = Path(ckpt_dir) if ckpt_dir is not None else None
 
@@ -670,7 +809,8 @@ def train_from_taps(
             raise ValueError(f"{resume}: not a nax_draft16 checkpoint")
         ck_spec = ck.get("spec", {})
         for key in ("layers", "hidden", "heads", "kv_heads", "head_dim", "inter", "fusion_in", "shortlist_size",
-                    "block_size", "sliding_window"):
+                    "block_size", "sliding_window", "direct_kv_ingest", "use_group_rms", "has_dyn_conv",
+                    "conv_group_size", "conv_kp_dim"):
             if key in ck_spec and getattr(spec, key, ck_spec[key]) != ck_spec[key]:
                 raise ValueError(f"{resume}: spec.{key}={ck_spec[key]} != requested {getattr(spec, key)}")
         # The shortlist head rows are tied to the checkpoint's LUT; never re-derive it from (possibly changed) shards.
@@ -694,6 +834,11 @@ def train_from_taps(
             except Exception:
                 pass
         model.load_state_dict(ck["model"])
+        if len(ck["optimizer"]["param_groups"]) != len(opt.param_groups):
+            raise ValueError(
+                f"{resume}: checkpoint optimizer has {len(ck['optimizer']['param_groups'])} param groups but this run "
+                f"builds {len(opt.param_groups)} (head_lr_mult != 1 adds a group): resume with the same --head-lr-mult"
+            )
         opt.load_state_dict(ck["optimizer"])
         sched.load_state_dict(ck["scheduler"])
         qat_initialized = bool(ck["qat_initialized"])
@@ -718,11 +863,11 @@ def train_from_taps(
                 qat_steps_run += 1
 
             n_pick = min(batch_size, len(anchors))
-            picks = [anchors[i] for i in np_rng.integers(0, len(anchors), size=n_pick).tolist()]
+            picks = _as_picks(anchors[np_rng.integers(0, len(anchors), size=n_pick)])
             taps_b, x0_b, sid_b, pr_b, val_b, pos_kw = _make_batch(picks)
             opt.zero_grad(set_to_none=True)
             with _autocast():
-                logits = model(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
+                logits = _fwd(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
             logits = logits.float()
             loss = loss_fn(sid_b, pr_b, logits[:, :-1, :], valid_mask=val_b)  # float32 loss path (outside autocast)
             loss.backward()
@@ -750,18 +895,20 @@ def train_from_taps(
                     f"elapsed={el:.0f}s ({el / max(done - start_step, 1):.2f}s/step)",
                     flush=True,
                 )
-            do_eval = bool(val_anchors) and ((eval_every > 0 and done % eval_every == 0) or done == steps)
+            do_eval = len(val_anchors) > 0 and ((eval_every > 0 and done % eval_every == 0) or done == steps)
             if do_eval:
                 last_eval = _evaluate(use_qat)
                 history.append({"step": float(done), **last_eval})
+                pos_str = " ".join(f"{last_eval[f'val_top1_d{d + 1}']:.2f}" for d in range(block_size - 1))
                 print(
                     f"[eval] step={done} val_loss={last_eval['val_loss']:.4f} val_top1={last_eval['val_top1']:.3f} "
-                    f"accept_rate={last_eval['val_accept_rate']:.3f} exp_accept_len={last_eval['val_expected_accept_len']:.2f}",
+                    f"accept_rate={last_eval['val_accept_rate']:.3f} exp_accept_len={last_eval['val_expected_accept_len']:.2f} "
+                    f"E[acc]_greedy={last_eval['val_expected_accept_greedy']:.2f} top1_by_pos=[{pos_str}]",
                     flush=True,
                 )
             at_save_point = (save_every > 0 and done % save_every == 0) or done == steps
             # "best": validation loss whenever validated; without a validation split, train loss at save points.
-            if val_anchors:
+            if len(val_anchors) > 0:
                 cand = last_eval["val_loss"] if do_eval else math.inf
             else:
                 cand = lv if at_save_point else math.inf
@@ -799,6 +946,9 @@ def train_from_taps(
         "val": last_eval,
         "val_history": history,
         "ckpt_dir": str(ckpt_path_dir) if ckpt_path_dir is not None else "",
+        "init_ckpt": str(init_ckpt) if init_ckpt is not None else "",
+        "block_size": int(block_size),
+        "compiled": compiled_model is not None,
     }
 
 
@@ -828,7 +978,16 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=0, help="write ckpt_last.pt every N steps (and at the end)")
     ap.add_argument("--ckpt-dir", type=str, default="", help="dir for ckpt_best.pt / ckpt_last.pt (pack with pack_nd16.py --ckpt)")
     ap.add_argument("--resume", type=str, default="", help="resume model/optimizer/scheduler from a ckpt_*.pt")
-    ap.add_argument("--no-amp", action="store_true", help="disable CUDA bf16 autocast")
+    ap.add_argument("--amp-bf16", dest="amp", action="store_true", default=True,
+                    help="CUDA bf16 autocast via torch.amp.autocast('cuda', dtype=torch.bfloat16) (default on; no-op off CUDA)")
+    ap.add_argument("--no-amp", dest="amp", action="store_false", help="disable CUDA bf16 autocast")
+    ap.add_argument("--compile", action="store_true", help="torch.compile the forward (eager fallback on failure)")
+    ap.add_argument("--init-ckpt", type=str, default="",
+                    help="warm-start from a convert_dflash2.py --save-ckpt checkpoint (architecture + LUT come from it)")
+    ap.add_argument("--block-size", type=int, default=16, help="draft block size (an init ckpt trained at 8 may use 16)")
+    ap.add_argument("--mask-token-id", type=int, default=0, help="mask token id (0 => the init ckpt's / unset)")
+    ap.add_argument("--warmup-steps", type=int, default=0, help="linear LR warmup steps before the cosine decay")
+    ap.add_argument("--head-lr-mult", type=float, default=1.0, help="LR multiplier for shortlist_head.weight (e.g. 3.0)")
     ap.add_argument("--embed-npz", type=str, default="", help="small embed-rows .npz (replaces --target-bundle for training)")
     ap.add_argument("--extract-embed-npz", type=str, default="", help="write the embed-rows .npz from --target-bundle and exit")
     args = ap.parse_args()
@@ -872,7 +1031,13 @@ def main() -> None:
         save_every=args.save_every,
         ckpt_dir=(args.ckpt_dir or None),
         resume=(args.resume or None),
-        amp=not args.no_amp,
+        amp=bool(args.amp),
+        block_size=args.block_size,
+        mask_token_id=args.mask_token_id,
+        init_ckpt=(args.init_ckpt or None),
+        compile=bool(args.compile),
+        warmup_steps=args.warmup_steps,
+        head_lr_mult=args.head_lr_mult,
     )
     print(json.dumps(metrics, sort_keys=True))
 
