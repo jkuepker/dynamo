@@ -5239,6 +5239,7 @@ void test_p6r_bm16() {
     on.p6q_a8_nax = true;
     on.p6r_bm16_opt = true;
     on.strict_rows_exact = false;
+    on.p6u_bm16_fix = false;  // the P6R (kernel-only) table; the P6U table is covered by test_p6u_bm16
     DK().set_opts(on);
     // ---------------- (2) int32 destination layout probes: which A8 epilogues hoist ----------------
     for (uint32_t bits : {8u, 4u, 2u}) {
@@ -6223,6 +6224,778 @@ void test_bench_p6r_i2() {
     report(ok, "bench_p6r_i2 dispatches completed (timings are informational)");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// P6U: full-dispatch-chain small-M plan (kDqP6uPlan).
+// ---------------------------------------------------------------------------------------------------------------------
+// Chain variants: 0 GEMV | 1..3 BF16 BM16 S1 / S2 / S4 | 4..6 A8 BM16 S1 / S2 / S4.
+constexpr uint32_t kP6uNv = 7;
+uint32_t p6u_variant(DqBm16Plan pl) {
+    const uint32_t sl = pl.split_k >= 4 ? 2u : pl.split_k == 2 ? 1u : 0u;
+    return pl.kind == DqBm16Kind::Gemv ? 0u : (pl.kind == DqBm16Kind::Bf16 ? 1u : 4u) + sl;
+}
+DqBm16Plan p6u_variant_plan(uint32_t v) {
+    if (v == 0) return {};
+    return {v <= 3 ? DqBm16Kind::Bf16 : DqBm16Kind::A8, 1u << ((v - 1) % 3)};
+}
+std::string p6u_cell_name(DqBm16Plan pl) {
+    return pl.kind == DqBm16Kind::Gemv ? std::string("kDqP6rG")
+                                       : std::string(pl.kind == DqBm16Kind::A8 ? "kDqP6rA" : "kDqP6rB") + std::to_string(pl.split_k);
+}
+// The P6U rule (dq_kernels.hpp) on chain medians t[kP6uNv] (t <= 0: not measured) and the P6R cell `pr`:
+//   cand = the P6R rule on the chains (family split S2 iff >= 1.05, S4 iff >= 1.03; NL = BF16 iff GEMV / BF16 >= 1.03;
+//          A8 iff NL / A8 >= 1.03) — a NAX cand beats the fused GEMV chain by >= 3% by construction;
+//   P6R GEMV cell -> cand (promotion only at >= 3%);
+//   P6R NAX cell  -> cand if GEMV / P6R-chain < 1.03 (the cliff: demote) or P6R-chain / cand >= 1.03, else unchanged.
+DqBm16Plan p6u_rule(const double* t, DqBm16Plan pr) {
+    auto fam = [&](uint32_t v1) {  // v1 = the family's S1 variant
+        uint32_t v = v1;
+        if (t[v1 + 1] > 0 && t[v1] / t[v1 + 1] >= 1.05) v = v1 + 1;
+        if (t[v1 + 2] > 0 && t[v] / t[v1 + 2] >= 1.03) v = v1 + 2;
+        return v;
+    };
+    const uint32_t bf = fam(1), a8 = fam(4);
+    uint32_t cand = t[0] / t[bf] >= 1.03 ? bf : 0u;
+    if (t[cand] / t[a8] >= 1.03) cand = a8;
+    const uint32_t vr = p6u_variant(pr);
+    if (vr == 0 || t[vr] <= 0) return p6u_variant_plan(cand);
+    if (t[0] / t[vr] < 1.03 || t[vr] / t[cand] >= 1.03) return p6u_variant_plan(cand);
+    return pr;
+}
+
+// Buffers of one full-chain measurement (BF16 input x, every pre-pass output, y, split-K partials, HC streams).
+struct P6uChainBufs {
+    Buf dx, xt32, xtb, q, sx, y[2], part[2], hx, inj;
+    MetalPipeline hc;
+};
+// Pre-pass of a route (bit mask): 1 FP32 WHT rotation (GEMV) | 2 BF16 WHT rotation (BF16 BM16) | 4 q8 quantizer (A8 BM16).
+uint32_t p6u_pre_bit(uint32_t v) { return v == 0 ? 1u : v <= 3 ? 2u : 4u; }
+// Encodes the pre-passes in `mask` for an [M, K] activation (no barrier). A sibling group shares them (one per act group).
+Status p6u_pre(MetalCommandStream& s, P6uChainBufs& b, uint32_t mask, uint32_t M, uint32_t K) {
+    for (uint32_t bit : {1u, 2u}) {
+        if ((mask & bit) == 0) continue;
+        DqWhtArgs wa;
+        wa.x = b.dx.view();
+        wa.xt = bit == 1 ? b.xt32.view() : b.xtb.view();
+        wa.rows = M;
+        wa.cols = K;
+        wa.block = 128;
+        wa.x_stride = K;
+        wa.out_stride = K;
+        wa.out_bf16 = bit == 2;
+        const Status st = DK().wht_rows(s, wa);
+        if (!st.ok()) return st;
+    }
+    if (mask & 4u) {
+        DqI8sArgs ia;
+        ia.x = b.dx.view();
+        ia.act.q = b.q.view();
+        ia.act.s_x = b.sx.view();
+        ia.act.x_stride = K;
+        ia.rows = M;
+        ia.cols = K;
+        ia.x_stride = K;
+        return DK().wht_i8s_prefill(s, ia);
+    }
+    return Status::Ok();
+}
+// Encodes the projection of route v after its pre-pass (qwen4_graph dq_linear), output / partials in slot `slot`:
+//   v0      : gemv() (production split-K + its reduce; HcWrite fused when hc)
+//   v1..v3  : gemm_nax(Bf16, S) (+ barrier + reduce) [+ barrier + standalone HcWrite]
+//   v4..v6  : gemm_nax_a8(S) (+ barrier + reduce) [+ barrier + standalone HcWrite]
+// HcWrite: X_s <- rA(X_s + rA(y * inj_s)), hc_count = 4, d_model = N (the graph's standalone dispatch for NAX routes).
+Status p6u_body(MetalCommandStream& s, P6uChainBufs& b, uint32_t v, const DqWeight& wv, uint32_t M, bool hc,
+                uint32_t slot) {
+    const uint32_t N = wv.n, K = wv.k, HC = 4;
+    Status st = Status::Ok();
+    if (v == 0) {
+        DqGemvArgs g;
+        g.w = wv;
+        g.xt = b.xt32.view();
+        g.y = b.y[slot].view();
+        g.part = b.part[slot].view();
+        g.rows = M;
+        g.hc_fuse = hc;
+        if (hc) {
+            g.hc_x = b.hx.view();  // (only the slot-0 singleton chain carries an HcWrite)
+            g.hc_inj = b.inj.view();
+            g.hc_count = HC;
+            g.hc_row_stride = HC * N;
+            g.inj_stride = HC;
+        }
+        return DK().gemv(s, g);
+    }
+    if (v <= 3) {
+        DqGemmNaxArgs g;
+        g.w = wv;
+        g.x = b.xtb.view();
+        g.x_stride = K;
+        g.y = b.y[slot].view();
+        g.rows = M;
+        g.amode = DqAMode::Bf16;
+        g.part = b.part[slot].view();
+        g.split_k = 1u << (v - 1);
+        st = DK().gemm_nax(s, g);
+    } else {
+        DqGemmNaxA8Args g;
+        g.w = wv;
+        g.act.q = b.q.view();
+        g.act.s_x = b.sx.view();
+        g.act.x_stride = K;
+        g.y = b.y[slot].view();
+        g.rows = M;
+        g.part = b.part[slot].view();
+        g.split_k = 1u << (v - 4);
+        st = DK().gemm_nax_a8(s, g);
+    }
+    if (!st.ok() || !hc) return st;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    // Mirrors the Qwen4 HcWrite params POD (rows, d_model, hc_count, x_row_stride, y_stride, inj_stride, pad, pad).
+    const uint32_t p[8] = {M, N, HC, HC * N, N, HC, 0u, 0u};
+    const BufferView hb[3] = {b.hx.view(), b.y[slot].view(), b.inj.view()};
+    s.dispatch_threadgroups(b.hc, cdiv(N, 256u), M, 1u, 256u, 1u, 1u, hb, 3u, p, sizeof(p), 0u);
+    return Status::Ok();
+}
+// ONE full chain of route v: pre-pass + barrier + projection [+ HcWrite].
+Status p6u_chain(MetalCommandStream& s, P6uChainBufs& b, uint32_t v, const DqWeight& wv, uint32_t M, bool hc) {
+    const Status st = p6u_pre(s, b, p6u_pre_bit(v), M, wv.k);
+    if (!st.ok()) return st;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    return p6u_body(s, b, v, wv, M, hc, 0);
+}
+// A sibling pair reading the same x (GDN in_proj_qkv + in_proj_z, shared-expert gate + up): the pre-passes both routes
+// need + ONE barrier + both projections back to back with NO barrier between them (the graph's sibling encode; a split
+// route's own pre-reduce barrier still drains everything issued before it).
+Status p6u_pair(MetalCommandStream& s, P6uChainBufs& b, uint32_t v0, uint32_t v1, const DqWeight& w0, const DqWeight& w1,
+                uint32_t M) {
+    Status st = p6u_pre(s, b, p6u_pre_bit(v0) | p6u_pre_bit(v1), M, w0.k);
+    if (!st.ok()) return st;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    st = p6u_body(s, b, v0, w0, M, false, 0);
+    if (!st.ok()) return st;
+    return p6u_body(s, b, v1, w1, M, false, 1);
+}
+
+// P6U plan: DYNAMO_NO_P6U_BM16_FIX round trip, P6U on == kDqP6uPlan / off == kDqP6rPlan (every Qwen4 shape x R = 1..16),
+// rollback precedence (P6R off / strict / no NAX), A8-unavailable fallback, and linear(): every P6U GEMV cell == the
+// strict rows-exact linear() bitwise (0-bit), every P6U NAX cell within the P6R oracle bounds.
+void test_p6u_bm16() {
+    std::printf("\n-- p6u_bm16: P6U full-chain small-M plan (kDqP6uPlan) vs P6R (kDqP6rPlan), DYNAMO_NO_P6U_BM16_FIX --\n");
+    const DqOpts saved = DK().opts();
+    // ---------------- (1) env flag ----------------
+    {
+        const bool rt = env_flag_roundtrip("DYNAMO_NO_P6U_BM16_FIX", [](const DqOpts& o) { return o.p6u_bm16_fix; });
+        report(rt && DqOpts{}.p6u_bm16_fix && saved.p6u_bm16_fix == !env_set("DYNAMO_NO_P6U_BM16_FIX"),
+               "DYNAMO_NO_P6U_BM16_FIX: unset -> on, =1 -> off, =0 -> on; DqOpts default on; env-initialized DqKernels: "
+               "p6u_bm16_fix = %d", int(saved.p6u_bm16_fix));
+    }
+    // ---------------- (2) constexpr table invariants (mirrors the dq_kernels.mm static_asserts at run time) ----------------
+    {
+        bool ok = dq_p6u_splits_fit() && dq_p6u_row_class(7) == 3 && dq_p6u_row_class(16) == kDqP6uRowClasses - 1;
+        for (uint32_t b = 0; b < 2; ++b) {
+            for (uint32_t s = 0; s < kDqP6uShapeClasses; ++s) {
+                for (uint32_t r = 0; r < kDqP6uRowClasses; ++r) {
+                    const uint8_t c = kDqP6uPlan[b][s][r];
+                    const uint32_t kind = c & 3u, sk = c >> 2;
+                    ok &= kind <= 2u && (sk == 1u || sk == 2u || sk == 4u) && (kind != 0u || sk == 1u);
+                }
+            }
+        }
+        report(ok, "kDqP6uPlan cells well-formed (kind G | B | A, split 1 | 2 | 4, G split 1), splits fit dq_p6r_max_split, "
+               "row classes R = 4, 5, 6, 7, 8, 12, 16");
+    }
+    // ---------------- (2b) #19616 pins: the table is the P6U rule on both runs' chain medians ----------------
+    // Every measured cell where kDqP6uPlan != kDqP6rPlan, the three run-disagreement cells and the NAX cells next to the
+    // new GEMV cells, with the `P6U_CELL` medians of fleetq #19616 run 1 / run 2 (us; GEMV | BF16 S1 S2 S4 | A8 S1 S2 S4;
+    // -1 = split exceeds the part scratch). Properties: the P6U cell == the rule's cell where both runs agree, else the
+    // P6R cell; a NAX P6U cell beats the fused-GEMV chain by >= 3% in BOTH runs; a demoted P6R NAX cell did not clear 3%
+    // in either run; every measured cell that differs from kDqP6rPlan is pinned here.
+    {
+        struct Pin {
+            uint32_t bits, n, k, R;
+            double   t[2][kP6uNv];
+        };
+        static const Pin pins[] = {
+            // i8: promotions / demotions
+            {8, 2048, 2048, 7, {{22.55, 36.79, 26.27, 21.52, 30.57, 24.28, 20.61}, {22.58, 36.23, 26.10, 21.11, 30.37, 24.28, 20.14}}},
+            {8, 2048, 4096, 7, {{37.03, 64.66, 44.47, 34.78, 52.36, 41.11, 33.03}, {37.32, 65.03, 45.53, 35.83, 53.86, 41.72, 33.65}}},
+            {8, 248320, 2048, 6, {{1028.00, 1163.87, -1, -1, 1146.76, -1, -1}, {1033.07, 1171.33, -1, -1, 1157.04, -1, -1}}},
+            {8, 512, 2048, 8, {{12.72, 34.19, 21.62, 15.23, 26.35, 18.38, 13.42}, {12.79, 34.17, 21.76, 15.38, 26.60, 18.55, 13.50}}},
+            {8, 512, 2048, 12, {{13.85, 35.23, 22.02, 15.50, 27.46, 18.62, 13.95}, {13.85, 35.34, 22.34, 15.48, 27.72, 18.78, 14.05}}},
+            {8, 2048, 512, 8, {{10.37, 13.32, 11.91, 10.86, 11.24, 11.02, 10.58}, {10.41, 13.41, 11.85, 10.85, 11.37, 10.96, 10.58}}},
+            // i8: run disagreement (P6R GEMV stays) / kept NAX edge cells
+            {8, 4096, 2048, 7, {{30.38, 41.54, 33.00, 29.43, 36.65, 31.48, 28.68}, {30.28, 42.29, 33.27, 29.52, 36.90, 32.10, 28.55}}},
+            {8, 6144, 2048, 7, {{39.20, 48.98, 42.56, 39.69, 44.23, 41.43, 37.38}, {39.32, 50.85, 43.88, 40.89, 46.03, 42.36, 38.20}}},
+            {8, 512, 2048, 16, {{16.44, 31.68, 21.04, 14.53, 23.71, 17.02, 13.20}, {16.35, 31.94, 21.02, 14.46, 23.89, 17.11, 13.25}}},
+            {8, 2048, 512, 12, {{12.18, 14.36, 12.18, 11.12, 12.59, 11.38, 11.07}, {12.14, 14.38, 12.15, 11.17, 12.76, 11.38, 11.08}}},
+            // i4: promotion / NAX -> NAX / demotions
+            {4, 2048, 4096, 4, {{24.20, 57.99, 35.79, 24.65, 46.26, 29.49, 22.29}, {24.39, 57.85, 35.96, 24.68, 46.43, 29.69, 22.45}}},
+            {4, 8192, 2048, 5, {{41.41, 36.08, 35.57, 36.24, 34.33, 31.65, 30.53}, {41.70, 35.95, 35.33, 36.32, 34.27, 32.31, 31.00}}},
+            {4, 12288, 2048, 5, {{59.79, 43.44, -1, -1, 45.13, -1, -1}, {59.54, 43.82, -1, -1, 45.39, -1, -1}}},
+            {4, 12288, 2048, 6, {{63.77, 43.09, -1, -1, 44.70, -1, -1}, {64.17, 43.74, -1, -1, 45.16, -1, -1}}},
+            {4, 512, 2048, 4, {{8.79, 31.54, 20.30, 14.55, 24.80, 17.27, 12.60}, {8.79, 31.63, 20.40, 14.66, 24.85, 17.49, 12.61}}},
+            {4, 512, 2048, 5, {{9.58, 31.65, 20.33, 14.61, 24.87, 17.27, 12.60}, {9.67, 32.21, 20.62, 14.71, 24.87, 17.53, 12.67}}},
+            {4, 512, 2048, 6, {{10.24, 31.63, 20.53, 14.64, 25.06, 17.48, 12.46}, {10.28, 31.89, 20.58, 14.52, 25.16, 17.60, 12.67}}},
+            {4, 512, 2048, 7, {{11.39, 32.04, 20.69, 14.72, 25.30, 17.64, 12.55}, {11.32, 31.93, 20.58, 14.62, 25.30, 17.63, 12.69}}},
+            {4, 512, 2048, 8, {{12.48, 32.57, 21.11, 14.81, 25.39, 17.94, 12.66}, {12.39, 32.13, 21.00, 14.66, 25.45, 17.97, 12.74}}},
+            {4, 2048, 512, 4, {{7.56, 12.55, 11.54, 10.36, 11.07, 10.35, 10.03}, {7.53, 12.46, 11.59, 10.37, 11.03, 10.27, 10.02}}},
+            {4, 2048, 512, 5, {{8.37, 12.55, 11.57, 10.48, 11.12, 10.44, 10.07}, {8.35, 12.52, 11.51, 10.44, 11.04, 10.37, 10.05}}},
+            {4, 2048, 512, 6, {{9.07, 12.56, 11.53, 11.19, 11.12, 10.40, 10.10}, {9.05, 12.53, 11.53, 10.94, 11.06, 10.38, 10.06}}},
+            {4, 2048, 512, 7, {{10.05, 12.69, 11.61, 10.57, 11.20, 10.48, 10.13}, {9.97, 12.56, 11.53, 10.51, 11.16, 10.40, 10.04}}},
+            // i4: run disagreement (P6R A2 stays) / kept NAX edge cells
+            {4, 8192, 2048, 6, {{44.44, 35.61, 35.32, 35.96, 34.26, 31.27, 30.43}, {45.44, 36.77, 35.59, 36.29, 34.26, 31.68, 30.68}}},
+            {4, 512, 2048, 12, {{17.49, 33.84, 21.53, 15.32, 26.71, 18.32, 13.49}, {17.36, 33.35, 21.20, 15.19, 26.53, 18.31, 13.41}}},
+            {4, 2048, 512, 8, {{11.06, 12.65, 11.64, 10.60, 11.17, 10.45, 10.14}, {11.04, 12.63, 11.52, 10.52, 11.20, 10.40, 10.08}}},
+        };
+        bool ok_rule = true, ok_gain = true, ok_cover = true;
+        uint32_t n_agree = 0, n_disagree = 0, n_diff = 0;
+        std::string why;
+        auto at_of = [](uint32_t bits, uint32_t n, uint32_t k, uint32_t R) {
+            return std::string(bits_name(bits)) + "/N" + std::to_string(n) + "/K" + std::to_string(k) + "/R" + std::to_string(R);
+        };
+        for (const Pin& p : pins) {
+            const DqBm16Plan pr = dq_p6r_bm16_plan(p.bits, p.R, p.n, p.k), pu = dq_p6u_bm16_plan(p.bits, p.R, p.n, p.k);
+            const uint32_t v1 = p6u_variant(p6u_rule(p.t[0], pr)), v2 = p6u_variant(p6u_rule(p.t[1], pr));
+            const uint32_t vu = p6u_variant(pu), vr = p6u_variant(pr);
+            const bool rule = v1 == v2 ? vu == v1 : vu == vr;
+            ++(v1 == v2 ? n_agree : n_disagree);
+            bool gain = true;
+            for (uint32_t r = 0; r < 2; ++r) {
+                if (vu != 0) gain &= p.t[r][vu] > 0 && p.t[r][0] / p.t[r][vu] >= 1.03;
+                if (vu == 0 && vr != 0) gain &= p.t[r][vr] > 0 && p.t[r][0] / p.t[r][vr] < 1.03;
+            }
+            if (!rule) why += " rule:" + at_of(p.bits, p.n, p.k, p.R);
+            if (!gain) why += " gain:" + at_of(p.bits, p.n, p.k, p.R);
+            ok_rule &= rule;
+            ok_gain &= gain;
+        }
+        const uint32_t ns[9] = {2048, 2048, 4096, 6144, 8192, 12288, 248320, 512, 2048};
+        const uint32_t ks[9] = {2048, 4096, 2048, 2048, 2048, 2048, 2048, 2048, 512};
+        for (uint32_t bits : {8u, 4u}) {
+            for (uint32_t s = 0; s < 9; ++s) {
+                for (uint32_t R : {4u, 5u, 6u, 7u, 8u, 12u, 16u}) {
+                    const DqBm16Plan pu = dq_p6u_bm16_plan(bits, R, ns[s], ks[s]), pr = dq_p6r_bm16_plan(bits, R, ns[s], ks[s]);
+                    if (p6u_variant(pu) == p6u_variant(pr)) continue;
+                    ++n_diff;
+                    bool pinned = false;
+                    for (const Pin& p : pins) pinned |= p.bits == bits && p.n == ns[s] && p.k == ks[s] && p.R == R;
+                    if (!pinned) why += " unpinned:" + at_of(bits, ns[s], ks[s], R);
+                    ok_cover &= pinned;
+                }
+            }
+        }
+        ok_cover &= n_diff == 19u && n_disagree == 3u;
+        report(ok_rule && ok_gain && ok_cover,
+               "kDqP6uPlan == P6U rule on #19616 chain medians (%zu pinned cells): rule cell where both runs agree (%u), P6R "
+               "cell where they disagree (%u) %s | NAX cells >= 3%% over the fused GEMV in both runs, demoted P6R cells < 3%% "
+               "%s | %u measured cells differ from kDqP6rPlan, all pinned %s%s",
+               sizeof(pins) / sizeof(pins[0]), n_agree, n_disagree, ok_rule ? "ok" : "WRONG", ok_gain ? "ok" : "WRONG", n_diff,
+               ok_cover ? "ok" : "WRONG", why.c_str());
+    }
+    DqOpts on = saved;
+    on.nax = true;
+    on.p6f_dq_nax_bm16 = true;
+    on.p6q_a8_nax = true;
+    on.p6r_bm16_opt = true;
+    on.strict_rows_exact = false;
+    on.p6u_bm16_fix = true;
+    DqOpts off = on;
+    off.p6u_bm16_fix = false;
+    struct Shape {
+        uint32_t n, k;
+    };
+    const Shape shapes[] = {{2048, 2048}, {2048, 4096}, {4096, 2048}, {6144, 2048}, {8192, 2048}, {12288, 2048},
+                            {248320, 2048}, {512, 2048}, {2048, 512}};
+    // ---------------- (3) plan / route / split: P6U on == kDqP6uPlan, off == kDqP6rPlan, rollback precedence ----------------
+    {
+        bool ok_on = true, ok_off = true, ok_prec = true, ok_fb = true, ok_i2 = true;
+        uint32_t diff = 0, demoted = 0;
+        std::string why, tab;
+        auto route_of = [](DqBm16Plan pl) {
+            return pl.kind == DqBm16Kind::Gemv ? DqRoute::StrictGemv
+                   : pl.kind == DqBm16Kind::A8 ? DqRoute::NaxA8 : DqRoute::NaxPrerot;
+        };
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : shapes) {
+                tab += std::string("\n    ") + bits_name(bits) + " [" + std::to_string(sh.k) + "->" + std::to_string(sh.n) + "]:";
+                for (uint32_t R = 1; R <= 16; ++R) {
+                    const std::string at = std::string(bits_name(bits)) + "/N" + std::to_string(sh.n) + "/K" +
+                                           std::to_string(sh.k) + "/R" + std::to_string(R);
+                    DK().set_opts(on);
+                    const DqBm16Plan want_u = dq_p6u_bm16_plan(bits, R, sh.n, sh.k);
+                    const DqBm16Plan pu = DK().bm16_plan(bits, R, sh.n, sh.k);
+                    const bool g_on = pu.kind == want_u.kind && pu.split_k == want_u.split_k &&
+                                      DK().route(R, bits, 128, sh.n, sh.k) == route_of(pu) &&
+                                      DK().nax_a8_bm16_beneficial(bits, R, sh.n, sh.k) == (pu.kind == DqBm16Kind::A8) &&
+                                      DK().nax_bm16_split(false, bits, R, sh.n, sh.k) ==
+                                          dq_p6u_bm16_split(false, bits, R, sh.n, sh.k) &&
+                                      DK().nax_bm16_split(true, bits, R, sh.n, sh.k) ==
+                                          dq_p6u_bm16_split(true, bits, R, sh.n, sh.k) &&
+                                      (pu.kind == DqBm16Kind::Gemv ||
+                                       DK().nax_bm16_split(pu.kind == DqBm16Kind::A8, bits, R, sh.n, sh.k) == pu.split_k) &&
+                                      (R >= 4 || pu.kind == DqBm16Kind::Gemv);
+                    if (!g_on) why += " on:" + at;
+                    ok_on &= g_on;
+                    tab += std::string(" ") + (pu.kind == DqBm16Kind::Gemv ? "G" : pu.kind == DqBm16Kind::A8 ? "A" : "B") +
+                           (pu.kind == DqBm16Kind::Gemv ? "" : std::to_string(pu.split_k));
+                    // DYNAMO_NO_P6U_BM16_FIX: exactly the P6R plan / splits.
+                    DK().set_opts(off);
+                    const DqBm16Plan want_r = dq_p6r_bm16_plan(bits, R, sh.n, sh.k);
+                    const DqBm16Plan pr = DK().bm16_plan(bits, R, sh.n, sh.k);
+                    const bool g_off = pr.kind == want_r.kind && pr.split_k == want_r.split_k &&
+                                       DK().route(R, bits, 128, sh.n, sh.k) == route_of(pr) &&
+                                       DK().nax_bm16_split(false, bits, R, sh.n, sh.k) ==
+                                           dq_p6r_bm16_split(false, bits, R, sh.n, sh.k) &&
+                                       DK().nax_bm16_split(true, bits, R, sh.n, sh.k) ==
+                                           dq_p6r_bm16_split(true, bits, R, sh.n, sh.k);
+                    if (!g_off) why += " off:" + at;
+                    ok_off &= g_off;
+                    diff += (pu.kind != pr.kind || pu.split_k != pr.split_k) ? 1u : 0u;
+                    demoted += (pu.kind == DqBm16Kind::Gemv && pr.kind != DqBm16Kind::Gemv) ? 1u : 0u;
+                    // Rollback precedence: P6R off / strict_rows_exact / NAX off => P6U on == P6U off (route, plan, split).
+                    for (int c = 0; c < 3; ++c) {
+                        DqOpts a = on, b = off;
+                        if (c == 0) a.p6r_bm16_opt = b.p6r_bm16_opt = false;
+                        if (c == 1) a.strict_rows_exact = b.strict_rows_exact = true;
+                        if (c == 2) a.nax = b.nax = false;
+                        DK().set_opts(a);
+                        const DqBm16Plan qa = DK().bm16_plan(bits, R, sh.n, sh.k);
+                        const DqRoute ra = DK().route(R, bits, 128, sh.n, sh.k);
+                        const uint32_t sa = DK().nax_bm16_split(true, bits, R, sh.n, sh.k) * 8u +
+                                            DK().nax_bm16_split(false, bits, R, sh.n, sh.k);
+                        DK().set_opts(b);
+                        const DqBm16Plan qb = DK().bm16_plan(bits, R, sh.n, sh.k);
+                        const bool g = qa.kind == qb.kind && qa.split_k == qb.split_k &&
+                                       ra == DK().route(R, bits, 128, sh.n, sh.k) &&
+                                       sa == DK().nax_bm16_split(true, bits, R, sh.n, sh.k) * 8u +
+                                                 DK().nax_bm16_split(false, bits, R, sh.n, sh.k);
+                        if (!g) why += " prec" + std::to_string(c) + ":" + at;
+                        ok_prec &= g;
+                    }
+                    // A8 unavailable (DYNAMO_NO_P6Q_A8_NAX) with P6U: an A8 cell falls back to the BF16 BM16 tile at
+                    // the BF16 family's own split (as under P6R; route NaxPrerot); every other cell is unchanged.
+                    DqOpts nq = on;
+                    nq.p6q_a8_nax = false;
+                    DK().set_opts(nq);
+                    const DqBm16Plan pn = DK().bm16_plan(bits, R, sh.n, sh.k);
+                    const bool g_fb = want_u.kind == DqBm16Kind::A8
+                                          ? (pn.kind == DqBm16Kind::Bf16 &&
+                                             pn.split_k == DK().nax_bm16_split(false, bits, R, sh.n, sh.k) &&
+                                             DK().route(R, bits, 128, sh.n, sh.k) == DqRoute::NaxPrerot)
+                                          : (pn.kind == pu.kind && pn.split_k == pu.split_k);
+                    if (!g_fb) why += " fb:" + at;
+                    ok_fb &= g_fb;
+                }
+            }
+        }
+        // INT2: P6U never changes the int2 plan / A8 split.
+        for (const Shape& sh : shapes) {
+            for (uint32_t R = 1; R <= 16; ++R) {
+                DK().set_opts(on);
+                const DqBm16Plan a = DK().bm16_plan(2, R, sh.n, sh.k);
+                const uint32_t sa = DK().nax_bm16_split(true, 2, R, sh.n, sh.k);
+                DK().set_opts(off);
+                const DqBm16Plan b = DK().bm16_plan(2, R, sh.n, sh.k);
+                ok_i2 &= a.kind == b.kind && a.split_k == b.split_k && sa == DK().nax_bm16_split(true, 2, R, sh.n, sh.k);
+            }
+        }
+        DK().set_opts(on);
+        // With every split-K kernel present the runtime on/off diff is exactly the constexpr #19616 change list.
+        bool sk_all = true;
+        for (uint32_t bits : {8u, 4u}) {
+            sk_all &= DK().has_kernel(dq_nax_bm16_sk_kernel(bits)) && DK().has_kernel(dq_nax_a8_bm16_sk_kernel(bits));
+        }
+        const DqP6uDiff want_diff = dq_p6u_diff_count();
+        const bool ok_diff = !sk_all || (diff == want_diff.total && demoted == want_diff.demoted);
+        report(ok_on && ok_off && ok_prec && ok_fb && ok_i2 && ok_diff,
+               "P6U plan: on == kDqP6uPlan (bm16_plan / route / nax_a8_bm16_beneficial / nax_bm16_split) %s | "
+               "DYNAMO_NO_P6U_BM16_FIX == kDqP6rPlan %s | P6R off / strict / NAX off: P6U on == off %s | A8 off: A8 cells "
+               "-> BF16 BM16 at its own split %s | int2 unchanged %s | %u cells differ from P6R (%u demoted to GEMV; "
+               "constexpr %u / %u%s) %s%s",
+               ok_on ? "ok" : "WRONG", ok_off ? "ok" : "WRONG", ok_prec ? "ok" : "WRONG", ok_fb ? "ok" : "WRONG",
+               ok_i2 ? "ok" : "WRONG", diff, demoted, want_diff.total, want_diff.demoted,
+               sk_all ? "" : ", split-K kernels absent: not compared", ok_diff ? "ok" : "WRONG", why.c_str());
+        std::printf("  P6U plan (R = 1..16; G = GEMV, B<S> = BF16 BM16 split S, A<S> = A8 BM16 split S):%s\n", tab.c_str());
+    }
+    // ---------------- (4) linear(): P6U GEMV cells == strict rows-exact linear() 0-bit; NAX cells vs FP64 oracle ----------------
+    {
+        // [2048 <- 2048] / [2048 <- 4096]: the R7 / i4 R4 promotions; [512 <- 2048] / [2048 <- 512]: the demotions;
+        // [12288 <- 2048]: the i4 R5 / R6 A8 S1 -> BF16 S1 change.
+        const Shape lshapes[] = {{2048, 2048}, {2048, 4096}, {4096, 2048}, {512, 2048}, {2048, 512}, {12288, 2048}};
+        for (uint32_t bits : {8u, 4u}) {
+            for (const Shape& sh : lshapes) {
+                const uint32_t N = sh.n, K = sh.k, Mx = 16;
+                HostW w = make_w(N, K, bits, 128, 0x6A1 + bits + N + K);
+                DevW d = upload(w);
+                const std::vector<uint16_t> xb = to_bf(llm_act(Mx, K, 0x6A2 + K));
+                const std::vector<float> xr = from_bf(xb);
+                const HostSigns hs = make_signs(1, K, 0x6A3 + K);
+                Buf dbits = upload_vec(hs.bits), dx = upload_vec(xb);
+                std::vector<float> xt(size_t(Mx) * K);
+                for (uint32_t m = 0; m < Mx; ++m) cpu_rotate_row(xr.data() + size_t(m) * K, xt.data() + size_t(m) * K, K, 128, hs);
+                const std::vector<double> ref = oracle(w, xt, Mx, K, all_rows(N));
+                Buf ws = make_buf(DqKernels::workspace_bytes(Mx, K, N, bits));
+                bool ok = true;
+                uint32_t n_exact = 0, n_nax = 0;
+                double worst = 0;
+                std::string why;
+                for (uint32_t M = 1; M <= Mx; ++M) {
+                    Buf y[2] = {make_buf(uint64_t(M) * N * 2), make_buf(uint64_t(M) * N * 2)};
+                    Buf yf = make_buf(uint64_t(M) * N * 4);
+                    DqBm16Plan pl{};
+                    for (int v = 0; v < 3; ++v) {
+                        DqOpts o = on;
+                        // v0 P6U !strict | v1 strict rows-exact GEMV (NAX off: StrictGemv at every R <= 16) | v2 P6U FP32 y
+                        o.strict_rows_exact = v == 1;
+                        o.nax = v != 1;
+                        DK().set_opts(o);
+                        if (v == 0) pl = DK().bm16_plan(bits, M, N, K);
+                        RUN_OK("p6u linear", {
+                            DqLinearArgs a;
+                            a.w = d.w;
+                            a.x = dx.view();
+                            a.signs = dev_signs(hs, &dbits);
+                            a.y = v == 2 ? yf.view() : y[v].view();
+                            a.workspace = ws.view();
+                            a.rows = M;
+                            a.out_f32 = v == 2;
+                            return DK().linear(s, a);
+                        });
+                    }
+                    if (pl.kind == DqBm16Kind::Gemv) {
+                        // 0-bit GEMV fallback invariance: P6U's GEMV cells take the identical rows-exact strict path.
+                        const bool same = same_bytes(y[0], y[1], uint64_t(M) * N * 2);
+                        ++n_exact;
+                        if (!same) why += " R" + std::to_string(M);
+                        ok &= same;
+                    } else {
+                        const double e = compare(std::vector<double>(ref.begin(), ref.begin() + size_t(M) * N),
+                                                 std::vector<float>(yf.as<float>(), yf.as<float>() + size_t(M) * N)).rel_l2;
+                        worst = std::max(worst, e);
+                        ++n_nax;
+                        const double bound = pl.kind == DqBm16Kind::Bf16 ? 3e-3 : 1e-2;
+                        if (e > bound) why += " R" + std::to_string(M) + "(nax " + std::to_string(e) + ")";
+                        ok &= e <= bound;
+                    }
+                }
+                report(ok, "%s linear() !strict P6U [%u->%u] R = 1..16: %u GEMV cells == strict rows-exact linear() 0-bit | %u "
+                       "NAX cells worst rel L2 %.2e vs FP64 oracle (BF16 <= 3e-3, A8 <= 1e-2)%s",
+                       bits_name(bits), K, N, n_exact, n_nax, worst, why.c_str());
+            }
+        }
+    }
+    DK().set_opts(saved);
+}
+
+// On-demand (`test_kernels_dq bench_p6u [cycles]`): COMPLETE verify-graph chain per small-M route (p6u_chain), cold weights
+// (1 GiB ring), within-process paired ABBA (cycle 0 dropped), i8 / i4 x the 7 Qwen4 dense shape classes of P6R + the two
+// small P6U classes ([512 <- 2048] shared-expert gate / up, [2048 <- 512] down) x R = 4, 5, 6, 7, 8, 12, 16, fp16 scales.
+// HcWrite penalty on the residual writers [2048 <- 2048] / [2048 <- 4096]. Splits beyond dq_p6r_max_split (the graph's part
+// scratch) are not measured.
+//   Phase 1 : singleton chain medians of every route -> the P6U rule cell (machine-readable
+//             `P6U_CELL bits N K R t0..t6 p6u p6r`) and paste-ready kDqP6uPlan rows.
+//   Phase 1b: sibling pairs on one shared pre-pass, no barrier between the siblings (p6u_pair): GDN in_proj_qkv [8192 <- 2048]
+//             + in_proj_z [4096 <- 2048], shared-expert gate + up [512 <- 2048] x 2: GG | P6R cells | P6U rule cells |
+//             BF16 pair | A8 pair (each sibling at its family's best split) (`P6U_PAIR bits name R t0..t4`).
+//   Phase 2 : paired ABBA of the production plans (DqKernels::bm16_plan with p6u_bm16_fix on vs off) on every singleton cell
+//             and sibling pair where the compiled-in kDqP6uPlan differs from kDqP6rPlan (`P6U_AB bits N K R t_p6r t_p6u`).
+void test_bench_p6u() {
+    std::printf("\n-- bench_p6u: full-chain GEMV vs BF16 BM16 vs A8 BM16 (pre-pass + barriers + split-K reduce + HcWrite), "
+                "cold weights, paired ABBA x%u (cycle 0 dropped); log macmon alongside --\n", g_bench_cycles);
+    bool ok = true;
+    const DqOpts saved = DK().opts();
+    DqOpts on = saved;
+    on.nax = true;
+    on.p6f_dq_nax_bm16 = true;
+    on.p6q_a8_nax = true;
+    on.p6r_bm16_opt = true;
+    on.strict_rows_exact = false;
+    DK().set_opts(on);
+    struct Shape {
+        uint32_t n, k;
+        bool hc;
+    };
+    // Index = the P6U shape class (dq_p6u_shape_class).
+    const Shape shapes[kDqP6uShapeClasses] = {{2048, 2048, true},   {2048, 4096, true},  {4096, 2048, false},
+                                              {6144, 2048, false},  {8192, 2048, false}, {12288, 2048, false},
+                                              {248320, 2048, false}, {512, 2048, false},  {2048, 512, false}};
+    constexpr uint32_t kNs = kDqP6uShapeClasses, kNr = kDqP6uRowClasses;
+    const uint32_t Ms[kNr] = {4u, 5u, 6u, 7u, 8u, 12u, 16u};
+    constexpr uint32_t kMaxM = 16, kMaxK = 4096, kMaxN = 248320, HC = 4;
+    constexpr uint64_t kRing = 1ull << 30;
+    P6uChainBufs b;
+    b.dx = upload_vec(to_bf(llm_act(kMaxM, kMaxK, 0xB7)));
+    b.xt32 = make_buf(uint64_t(kMaxM) * kMaxK * 4);
+    b.xtb = make_buf(uint64_t(kMaxM) * kMaxK * 2);
+    b.q = make_buf(uint64_t(kMaxM) * kMaxK);
+    b.sx = make_buf(uint64_t(kMaxM) * (kMaxK / 128) * 4);
+    for (uint32_t i = 0; i < 2; ++i) {
+        b.y[i] = make_buf(uint64_t(kMaxM) * (i == 0 ? kMaxN : 8192u) * 2);
+        b.part[i] = make_buf(uint64_t(kDqNaxBm16MaxSplit) * kMaxM * (i == 0 ? kMaxN : 8192u) * 4);
+    }
+    b.hx = make_buf(uint64_t(kMaxM) * HC * 2048 * 2);
+    {
+        std::vector<uint16_t> inj(size_t(kMaxM) * HC, uint16_t(0x3F00));  // BF16 0.5
+        b.inj = upload_vec(inj);
+    }
+    if (!g_gpu->dev->get_pipeline("qw4_hc_write", &b.hc).ok()) {
+        report(false, "bench_p6u: HcWrite kernel absent from the metallib (standalone HcWrite penalty not measurable)");
+        DK().set_opts(saved);
+        return;
+    }
+    // Phase 1 results: [bits][shape class][row class] chain medians + derived cell.
+    double med[2][kNs][kNr][kP6uNv] = {};
+    DqBm16Plan cell[2][kNs][kNr] = {};
+    auto make_ring = [&](uint32_t bits, uint32_t N, uint32_t K, uint64_t* stride, uint32_t* copies) {
+        const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, 128);
+        *stride = align_up(wb, 16384) + align_up(sb, 16384);
+        *copies = uint32_t(std::max<uint64_t>(2, (kRing + *stride - 1) / *stride));
+        Buf big = make_buf(*stride * *copies);
+        std::memset(big.as<void>(), 0x5A, size_t(*stride * *copies));
+        for (uint32_t c = 0; c < *copies; ++c) {
+            uint16_t* sp = reinterpret_cast<uint16_t*>(big.as<uint8_t>() + c * *stride + align_up(wb, 16384));
+            for (uint64_t i = 0; i < sb / 2; ++i) sp[i] = uint16_t(0x2C00);
+        }
+        return big;
+    };
+    // Times `vs` (chain variants) on [N, K] at M rows with paired ABBA; returns medians / lo / hi in vs order.
+    auto measure = [&](uint32_t bits, const Shape& sh, uint32_t M, Buf& big, uint64_t stride, uint32_t copies,
+                       uint32_t& ring, const std::vector<uint32_t>& vs) {
+        const uint32_t N = sh.n, K = sh.k;
+        const uint64_t wb = dq_weight_bytes(N, K, bits), sb = dq_scale_bytes(N, K, 128);
+        const uint32_t iters = N > 100000u ? 3u : (N >= 8192u ? 16u : 32u);
+        auto run_v = [&](uint32_t i) -> double {
+            auto enc = [&](MetalCommandStream& s) -> Status {
+                for (uint32_t it = 0; it < iters; ++it) {
+                    const uint64_t off = uint64_t(ring++ % copies) * stride;
+                    const DqWeight wv{big.at(off, wb), big.at(off + align_up(wb, 16384), sb), N, K, bits, 128u, false};
+                    const Status st = p6u_chain(s, b, vs[i], wv, M, sh.hc);
+                    if (!st.ok()) return st;
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+            return time_frame(enc, iters, &ok);
+        };
+        for (uint32_t i = 0; i < vs.size(); ++i) run_v(i);  // warm-up (pipelines, residency)
+        return abba(uint32_t(vs.size()), g_bench_cycles, run_v);
+    };
+    // Sibling pairs (Phase 1b / 2): shape classes {a, b} reading the same x.
+    struct Pair {
+        const char* name;
+        uint32_t    a, b;
+    };
+    const Pair pairs[] = {{"gdn_in_qkv+z", 4u, 2u}, {"shared_gate+up", 7u, 7u}};
+    // Times sibling-pair combos `cs` ({v_a, v_b}) at M rows with paired ABBA (us per pair).
+    auto measure_pair = [&](uint32_t bits, const Pair& p, uint32_t M, const std::vector<std::array<uint32_t, 2>>& cs) {
+        const Shape& sa = shapes[p.a];
+        const Shape& sb = shapes[p.b];
+        uint64_t st_a = 0, st_b = 0;
+        uint32_t cp_a = 0, cp_b = 0, ring = 0;
+        Buf ra = make_ring(bits, sa.n, sa.k, &st_a, &cp_a);
+        Buf rb_own;
+        if (p.a != p.b) rb_own = make_ring(bits, sb.n, sb.k, &st_b, &cp_b);
+        const Buf& rb = p.a != p.b ? rb_own : ra;
+        if (p.a == p.b) {
+            st_b = st_a;
+            cp_b = cp_a;
+        }
+        const uint64_t wa = dq_weight_bytes(sa.n, sa.k, bits), sca = dq_scale_bytes(sa.n, sa.k, 128);
+        const uint64_t wb = dq_weight_bytes(sb.n, sb.k, bits), scb = dq_scale_bytes(sb.n, sb.k, 128);
+        const uint32_t iters = 16;
+        auto run_v = [&](uint32_t i) -> double {
+            auto enc = [&](MetalCommandStream& s) -> Status {
+                for (uint32_t it = 0; it < iters; ++it) {
+                    const uint32_t r0 = ring++, r1 = ring++;
+                    const uint64_t oa = uint64_t(r0 % cp_a) * st_a, ob = uint64_t(r1 % cp_b) * st_b;
+                    const DqWeight w0{ra.at(oa, wa), ra.at(oa + align_up(wa, 16384), sca), sa.n, sa.k, bits, 128u, false};
+                    const DqWeight w1{rb.at(ob, wb), rb.at(ob + align_up(wb, 16384), scb), sb.n, sb.k, bits, 128u, false};
+                    const Status st = p6u_pair(s, b, cs[i][0], cs[i][1], w0, w1, M);
+                    if (!st.ok()) return st;
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                return Status::Ok();
+            };
+            return time_frame(enc, iters, &ok);
+        };
+        for (uint32_t i = 0; i < cs.size(); ++i) run_v(i);
+        return abba(uint32_t(cs.size()), g_bench_cycles, run_v);
+    };
+    std::printf("  columns (us / full chain): GEMV | BF16 S1 S2 S4 | A8 S1 S2 S4 ('-' = split exceeds the part scratch) | "
+                "P6U rule cell | P6R cell | P6R chain / P6U chain\n");
+    for (uint32_t bi = 0; bi < 2; ++bi) {
+        const uint32_t bits = bi == 0 ? 8u : 4u;
+        double geo_lo = 0, geo_hi = 0;
+        int n_lo = 0, n_hi = 0;
+        for (uint32_t si = 0; si < kNs; ++si) {
+            const Shape& sh = shapes[si];
+            const uint32_t N = sh.n, K = sh.k;
+            const uint32_t cap = dq_p6r_max_split(bits, N, K);
+            uint64_t stride = 0;
+            uint32_t copies = 0, ring = 0;
+            Buf big = make_ring(bits, N, K, &stride, &copies);
+            for (uint32_t mi = 0; mi < kNr; ++mi) {
+                const uint32_t M = Ms[mi];
+                std::vector<uint32_t> vs;
+                for (uint32_t v = 0; v < kP6uNv; ++v) {
+                    if (p6u_variant_plan(v).split_k <= cap) vs.push_back(v);
+                }
+                const AbRes r = measure(bits, sh, M, big, stride, copies, ring, vs);
+                double* t = med[bi][si][mi];
+                for (uint32_t v = 0; v < kP6uNv; ++v) t[v] = -1.0;
+                for (uint32_t i = 0; i < vs.size(); ++i) t[vs[i]] = r.med[i];
+                const DqBm16Plan pr = dq_p6r_bm16_plan(bits, M, N, K);
+                const DqBm16Plan pu = p6u_rule(t, pr);
+                cell[bi][si][mi] = pu;
+                const double tr = t[p6u_variant(pr)], tu = t[p6u_variant(pu)];
+                const double ratio = tr > 0 && tu > 0 ? tr / tu : 0.0;
+                if (M <= 7) {
+                    geo_lo += std::log(ratio);
+                    ++n_lo;
+                } else {
+                    geo_hi += std::log(ratio);
+                    ++n_hi;
+                }
+                std::printf("  [P6U chain %s] [%4u->%6u]%s R=%2u | GEMV %8.1f | BF16", bits_name(bits), K, N, sh.hc ? " hc" : "   ", M,
+                            t[0]);
+                for (uint32_t v = 1; v < kP6uNv; ++v) {
+                    if (v == 4) std::printf(" | A8");
+                    if (t[v] > 0) {
+                        std::printf(" %8.1f", t[v]);
+                    } else {
+                        std::printf(" %8s", "-");
+                    }
+                }
+                std::printf(" | P6U %-8s | P6R %-8s | %.3fx\n", p6u_cell_name(pu).c_str(), p6u_cell_name(pr).c_str(), ratio);
+                std::printf("  P6U_CELL %u %u %u %u", bits, N, K, M);
+                for (uint32_t v = 0; v < kP6uNv; ++v) std::printf(" %.2f", t[v]);
+                std::printf(" %s %s\n", p6u_cell_name(pu).c_str(), p6u_cell_name(pr).c_str());
+            }
+        }
+        if (n_lo > 0 && n_hi > 0) {
+            std::printf("  [P6U GEOMEAN %s] P6R chain / P6U-rule chain: R = 4..7 %.4fx (%d cells) | R = 8..16 %.4fx (%d cells)\n",
+                        bits_name(bits), std::exp(geo_lo / n_lo), n_lo, std::exp(geo_hi / n_hi), n_hi);
+        }
+    }
+    std::printf("  kDqP6uPlan rows (P6U rule on this run's chain medians):\n");
+    for (uint32_t bi = 0; bi < 2; ++bi) {
+        for (uint32_t si = 0; si < kNs; ++si) {
+            std::printf("    %s{", si == 0 ? "{" : " ");
+            for (uint32_t mi = 0; mi < kNr; ++mi) std::printf("%s%s", mi ? ", " : "", p6u_cell_name(cell[bi][si][mi]).c_str());
+            std::printf("}%s  // %s [%u <- %u]\n", si == kNs - 1 ? "}," : ",", bi == 0 ? "i8" : "i4", shapes[si].n,
+                        shapes[si].k);
+        }
+    }
+    // ---------------- Phase 1b: sibling pairs (one shared pre-pass, no barrier between the siblings) ----------------
+    std::printf("  phase 1b: sibling pairs, us / pair: GG | P6R cells | P6U-rule cells | BF16 pair | A8 pair (family best split)\n");
+    for (uint32_t bi = 0; bi < 2; ++bi) {
+        const uint32_t bits = bi == 0 ? 8u : 4u;
+        for (const Pair& p : pairs) {
+            for (uint32_t mi = 0; mi < kNr; ++mi) {
+                const uint32_t M = Ms[mi];
+                auto fam_best = [&](uint32_t si, uint32_t v1) {  // the family's best split by the P6U split rule
+                    const double* t = med[bi][si][mi];
+                    uint32_t v = v1;
+                    if (t[v1 + 1] > 0 && t[v1] / t[v1 + 1] >= 1.05) v = v1 + 1;
+                    if (t[v1 + 2] > 0 && t[v] / t[v1 + 2] >= 1.03) v = v1 + 2;
+                    return v;
+                };
+                const std::vector<std::array<uint32_t, 2>> cs = {
+                    {0u, 0u},
+                    {p6u_variant(dq_p6r_bm16_plan(bits, M, shapes[p.a].n, shapes[p.a].k)),
+                     p6u_variant(dq_p6r_bm16_plan(bits, M, shapes[p.b].n, shapes[p.b].k))},
+                    {p6u_variant(cell[bi][p.a][mi]), p6u_variant(cell[bi][p.b][mi])},
+                    {fam_best(p.a, 1u), fam_best(p.b, 1u)},
+                    {fam_best(p.a, 4u), fam_best(p.b, 4u)}};
+                const AbRes r = measure_pair(bits, p, M, cs);
+                const double* t = r.med.data();
+                std::printf("  [P6U pair %s] %-14s R=%2u | GG %7.1f | P6R %s+%s %7.1f | P6U %s+%s %7.1f | BF16 %7.1f | A8 %7.1f | "
+                            "P6R/GG %.3f P6U/GG %.3f\n",
+                            bits_name(bits), p.name, M, t[0], p6u_cell_name(p6u_variant_plan(cs[1][0])).c_str(),
+                            p6u_cell_name(p6u_variant_plan(cs[1][1])).c_str(), t[1],
+                            p6u_cell_name(p6u_variant_plan(cs[2][0])).c_str(),
+                            p6u_cell_name(p6u_variant_plan(cs[2][1])).c_str(), t[2], t[3], t[4], t[1] / t[0], t[2] / t[0]);
+                std::printf("  P6U_PAIR %u %s %u %.2f %.2f %.2f %.2f %.2f\n", bits, p.name, M, t[0], t[1], t[2], t[3], t[4]);
+            }
+        }
+    }
+    // ---------------- Phase 2: production plans P6U (compiled-in kDqP6uPlan) vs P6R, paired ABBA ----------------
+    DqOpts on_u = on, on_r = on;
+    on_u.p6u_bm16_fix = true;
+    on_r.p6u_bm16_fix = false;
+    std::printf("  phase 2: production bm16_plan P6U (p6u_bm16_fix) vs P6R (DYNAMO_NO_P6U_BM16_FIX), cells that differ:\n");
+    for (uint32_t bi = 0; bi < 2; ++bi) {
+        const uint32_t bits = bi == 0 ? 8u : 4u;
+        double geo[2] = {0, 0};
+        int cnt[2] = {0, 0}, same = 0, worse_hi = 0;
+        for (uint32_t si = 0; si < kNs; ++si) {
+            const Shape& sh = shapes[si];
+            uint64_t stride = 0;
+            uint32_t copies = 0, ring = 0;
+            bool any = false;
+            for (uint32_t M : Ms) {
+                DK().set_opts(on_u);
+                const DqBm16Plan pu = DK().bm16_plan(bits, M, sh.n, sh.k);
+                DK().set_opts(on_r);
+                const DqBm16Plan pr = DK().bm16_plan(bits, M, sh.n, sh.k);
+                any |= p6u_variant(pu) != p6u_variant(pr);
+            }
+            DK().set_opts(on);
+            if (!any) {
+                same += int(kNr);
+                continue;
+            }
+            Buf big = make_ring(bits, sh.n, sh.k, &stride, &copies);
+            for (uint32_t M : Ms) {
+                DK().set_opts(on_u);
+                const DqBm16Plan pu = DK().bm16_plan(bits, M, sh.n, sh.k);
+                DK().set_opts(on_r);
+                const DqBm16Plan pr = DK().bm16_plan(bits, M, sh.n, sh.k);
+                DK().set_opts(on);
+                if (p6u_variant(pu) == p6u_variant(pr)) {
+                    ++same;
+                    continue;
+                }
+                const AbRes r = measure(bits, sh, M, big, stride, copies, ring, {p6u_variant(pr), p6u_variant(pu)});
+                const double sp = r.med[0] / r.med[1];
+                const int g = M <= 7 ? 0 : 1;
+                geo[g] += std::log(sp);
+                ++cnt[g];
+                if (g == 1 && sp < 1.0) ++worse_hi;
+                std::printf("  [P6U A/B %s] [%4u->%6u]%s R=%2u | P6R %-8s %8.1f | P6U %-8s %8.1f | %.3fx (spread %.3f..%.3f)\n",
+                            bits_name(bits), sh.k, sh.n, sh.hc ? " hc" : "   ", M, p6u_cell_name(pr).c_str(), r.med[0],
+                            p6u_cell_name(pu).c_str(), r.med[1], sp, r.lo[0] / r.hi[1], r.hi[0] / r.lo[1]);
+                std::printf("  P6U_AB %u %u %u %u %.2f %.2f\n", bits, sh.n, sh.k, M, r.med[0], r.med[1]);
+            }
+        }
+        std::printf("  [P6U A/B GEOMEAN %s] P6U vs P6R chain speedup: R = 4..7 %.4fx (%d cells) | R = 8..16 %.4fx (%d cells, %d "
+                    "slower) | %d identical cells\n", bits_name(bits), cnt[0] ? std::exp(geo[0] / cnt[0]) : 1.0, cnt[0],
+                    cnt[1] ? std::exp(geo[1] / cnt[1]) : 1.0, cnt[1], worse_hi, same);
+        for (const Pair& p : pairs) {
+            for (uint32_t M : Ms) {
+                std::array<uint32_t, 2> vu{}, vr{};
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const Shape& sh = shapes[j == 0 ? p.a : p.b];
+                    DK().set_opts(on_u);
+                    vu[j] = p6u_variant(DK().bm16_plan(bits, M, sh.n, sh.k));
+                    DK().set_opts(on_r);
+                    vr[j] = p6u_variant(DK().bm16_plan(bits, M, sh.n, sh.k));
+                }
+                DK().set_opts(on);
+                if (vu == vr) continue;
+                const AbRes r = measure_pair(bits, p, M, {vr, vu});
+                std::printf("  [P6U A/B pair %s] %-14s R=%2u | P6R %s+%s %7.1f | P6U %s+%s %7.1f | %.3fx (spread %.3f..%.3f)\n",
+                            bits_name(bits), p.name, M, p6u_cell_name(p6u_variant_plan(vr[0])).c_str(),
+                            p6u_cell_name(p6u_variant_plan(vr[1])).c_str(), r.med[0],
+                            p6u_cell_name(p6u_variant_plan(vu[0])).c_str(), p6u_cell_name(p6u_variant_plan(vu[1])).c_str(),
+                            r.med[1], r.med[0] / r.med[1], r.lo[0] / r.hi[1], r.hi[0] / r.lo[1]);
+                std::printf("  P6U_AB_PAIR %u %s %u %.2f %.2f\n", bits, p.name, M, r.med[0], r.med[1]);
+            }
+        }
+    }
+    DK().set_opts(saved);
+    report(ok, "bench_p6u dispatches completed (timings are informational)");
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -6246,7 +7019,8 @@ int main(int argc, char** argv) {
                 cfg.metallib_path = argv[i];
             } else if (only != nullptr && (std::strcmp(only, "bench_tgx") == 0 || std::strcmp(only, "bench_p6p") == 0 ||
                                            std::strcmp(only, "bench_p6p_gemv") == 0 || std::strcmp(only, "bench_p6q") == 0 ||
-                                           std::strcmp(only, "bench_p6r") == 0 || std::strcmp(only, "bench_p6r_i2") == 0) &&
+                                           std::strcmp(only, "bench_p6r") == 0 || std::strcmp(only, "bench_p6r_i2") == 0 ||
+                                           std::strcmp(only, "bench_p6u") == 0) &&
                        std::atoi(argv[i]) >= 2) {
                 g_bench_cycles = uint32_t(std::atoi(argv[i]));  // `bench_tgx <cycles>` | `bench_p6p <cycles>`
             } else {
@@ -6287,7 +7061,8 @@ int main(int argc, char** argv) {
                            {"bench_p6p_gemv", test_bench_p6p_gemv, true},
                            {"p6q_a8", test_p6q_a8},         {"bench_p6q", test_bench_p6q, true},
                            {"p6r_bm16", test_p6r_bm16},     {"p6r_i2", test_p6r_i2},
-                           {"bench_p6r", test_bench_p6r, true}, {"bench_p6r_i2", test_bench_p6r_i2, true}};
+                           {"bench_p6r", test_bench_p6r, true}, {"bench_p6r_i2", test_bench_p6r_i2, true},
+                           {"p6u_bm16", test_p6u_bm16},     {"bench_p6u", test_bench_p6u, true}};
         int ran = 0;
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
