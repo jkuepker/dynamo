@@ -72,7 +72,7 @@ void print_usage(const char* argv0) {
         "  --prefault-unwired          Pre-fault unwired slabs (e.g. Qwen4 PLE) at startup (env DYNAMO_PREFAULT_UNWIRED)\n"
         "\n"
         "Speculative Decoding:\n"
-        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16\n"
+        "  --spec <mode>               off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16|solospec\n"
         "                              (legacy Inkling2 aliases: dflash|dflash-tree|dflash-chain; default: family default;\n"
         "                              modes a family does not support are rejected at startup)\n"
         "  --draft-model <path>        Drafter checkpoint override: .fitq | safetensors dir | .dynamo (DFlash2 modes)\n"
@@ -161,6 +161,7 @@ const char* spec_mode_name(dynamo::SpecMode m) {
         case dynamo::SpecMode::SuffixDFlash2: return "suffix+dflash2";
         case dynamo::SpecMode::SuffixMtp:     return "suffix+mtp";
         case dynamo::SpecMode::NaxDraft16:    return "nax-draft-16";
+        case dynamo::SpecMode::SoloSpec:      return "solospec";
     }
     return "?";
 }
@@ -177,7 +178,7 @@ const char* kv_dtype_name(dynamo::KVDtype d) {
 
 std::string list_supported(uint32_t mask, bool spec) {
     std::string out;
-    for (uint32_t i = 0; i < 9; ++i) { // SpecMode 0..8 (NaxDraft16 = 8); KVDtype 0..3 (higher bits never set)
+    for (uint32_t i = 0; i < 10; ++i) { // SpecMode 0..9 (SoloSpec = 9); KVDtype 0..3 (higher bits never set)
         if ((mask & (1u << i)) == 0) continue;
         if (!out.empty()) out.append(", ");
         out.append(spec ? spec_mode_name(static_cast<dynamo::SpecMode>(i))
@@ -359,6 +360,9 @@ int main(int argc, char** argv) {
                 dflash_requested = false;
             } else if (val == "nax-draft-16") {
                 engine_cfg.spec.mode = dynamo::SpecMode::NaxDraft16;
+                dflash_requested = false;
+            } else if (val == "solospec") {
+                engine_cfg.spec.mode = dynamo::SpecMode::SoloSpec;
                 dflash_requested = false;
             } else if (val == "dflash" || val == "dflash-cascade") {
                 engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
