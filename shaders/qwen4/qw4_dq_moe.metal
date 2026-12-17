@@ -3270,3 +3270,13 @@ QW4_DQ_DC_P6R_KERNEL(i2_n2, 2u, 2u, 2u)
 QW4_DQ_DC_P6R_KERNEL(i2_sh4_n2, 2u, 4u, 2u)
 QW4_DQ_DC_P6R_KERNEL(i2_sh8_n2, 2u, 8u, 2u)
 #undef QW4_DQ_DC_P6R_KERNEL
+
+// =========================================================================================================
+// Phase U (P6U) strict verify MoE stream ABBA (test_qwen4_kernels p6u_moe_str_bench, fleetq #19603, M5 Max,
+// E = 256 top-8 D = 2048 I = Is = 512, cold expert rings, paired ABBA vs production p6p 64 t):
+//   * Measured losers (removed / not wired — do not retry):
+//     - qw4_dq_moe_gu_p6p_i4 at 128t (R >= 4): +2.5%..+3.1% micro (#19603), but live 35B A-B-B-A (#19639) regressed
+//       -0.97% (145.05 -> 143.65 tok/s on DynamoQ + nd16-v2); kept on 64t (2 simdgroups).
+//     - multi-row gu_p6u_i4_{nr2,nr4} (0.731x / 0.518x geomean), expert-pipelined dc_p6u_{i8,i4,i4_sh8}
+//       (0.898x / 0.906x / 0.869x) and dc_p6u_*_nr2 (0.678x / 0.641x / 0.608x).
+// =========================================================================================================

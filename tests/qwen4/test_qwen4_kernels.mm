@@ -13685,6 +13685,42 @@ void test_p6t_dq_moe_r16() {
     }
 }
 
+void test_p6u_gu_128t() {
+    std::printf("\n== P6U gu_p6p_i4 128t (4 simdgroups, R >= 4) == 64t == q1 0-bit G0 ==\n");
+    const MetalPipeline p_q1 = p6o_pipe("qw4_dq_moe_gu_nowht_q1_i4");
+    const MetalPipeline p_p6p = p6o_pipe("qw4_dq_moe_gu_p6p_i4");
+    constexpr uint32_t E = 16u, D = 2048u, I = 512u, K8 = kP6oTopK;
+    const uint32_t lg = p6o_lg((D * 4u / 8u) / 16u);
+    for (bool bf : {false, true}) {
+        std::mt19937 rng(bf ? 0x616263u : 0x646566u);
+        P6oExperts x = p6o_make_experts(E, D, I, 4u, bf);
+        const uint32_t xs = D + 16u;
+        for (uint32_t R : {1u, 4u, 8u, 16u}) {
+            const uint32_t PM = R * K8;
+            std::vector<int32_t> ids(PM);
+            Buf bx = make_buf(uint64_t(R) * xs * 4u);
+            p6o_fill_routing(rng, E, R, D, xs, ids.data(), bx.as<float>());
+            Buf bids = make_buf_from(ids);
+            Buf h64 = make_buf(uint64_t(PM) * I * 2u);
+            Buf h128 = make_buf(uint64_t(PM) * I * 2u);
+            Buf hq1 = make_buf(uint64_t(PM) * I * 2u);
+            fill_sentinel(h64); fill_sentinel(h128); fill_sentinel(hq1);
+            const Qw4DqMoeParams p = p6o_gu_params(x, R, xs, 2u, 0x9E3779B97F4A7C15ull, 0u);
+            auto enc = [&](MetalCommandStream& s, const MetalPipeline& pl, uint32_t nsg, const Buf& out) {
+                const uint32_t rtg = nsg * (32u / lg);
+                const BufferView b[4] = {x.refs.view(), bx.view(), bids.view(), out.view()};
+                s.dispatch_threadgroups(pl, (I + rtg - 1u) / rtg, PM, 1u, nsg * 32u, 1u, 1u, b, 4u, &p, sizeof p);
+            };
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { enc(s, p_q1, 2u, hq1); return Status::Ok(); }));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { enc(s, p_p6p, 2u, h64); return Status::Ok(); }));
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { enc(s, p_p6p, 4u, h128); return Status::Ok(); }));
+            const bool eq = same_bytes(hq1.as<uint8_t>(), h64.as<uint8_t>(), hq1.bytes()) &&
+                            same_bytes(h64.as<uint8_t>(), h128.as<uint8_t>(), h64.bytes());
+            report(eq, "p6u gu_p6p_i4 128t == 64t == q1 0-bit (bf=%d R=%u)", int(bf), R);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::printf("=== dynamo Qwen4 G0 kernel oracle suite (tests/qwen4/test_qwen4_kernels) ===\n");
@@ -13809,6 +13845,7 @@ int main(int argc, char** argv) {
             {"p6t_gdn_tree", test_p6t_gdn_tree},
             {"p6t_gdn_tree_bench", test_p6t_gdn_tree_bench},
             {"p6t_dq_moe_r16", test_p6t_dq_moe_r16},
+            {"p6u_gu_128t", test_p6u_gu_128t},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;
