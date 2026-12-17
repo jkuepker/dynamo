@@ -8,6 +8,7 @@
 #include "dynamo/types.hpp"
 #include "format/bundle_mmap.hpp"
 #include "qwen4_constants.hpp"
+#include "qwen4_litetree.hpp"
 #include "qwen4_tree_verify.hpp"
 
 #include <array>
@@ -46,6 +47,13 @@ struct NaxDraft16Config {
     uint32_t conv_group_size  = 16u;   // channels per dynamic-conv group (G = hidden / conv_group_size)
     uint32_t conv_kp_dim      = 512u;  // kernel_projection rows (== 4 * G)
     uint32_t output_row_offset = 0u;   // 0 = v1 rows [0..R-1]; 1 = DFlash2 masked diffusion rows [1..R-1] -> idx [0..R-2]
+
+    // Phase T / SoloSpec extensions (all optional; absent == exact v1 / v2 behaviour).
+    uint32_t carry_topk = 0u;          // /drafter/carry_topk: Prediction Carry candidates per row (0..8, 0 = off)
+    float    carry_beta = 0.0f;        // /drafter/carry_beta: blend weight in [0, 1] (0 = off)
+    bool     has_litetree = false;     // top-level /litetree object present (+ litetree.* tensors in the bundle)
+    LiteTreeConfig     litetree{};     // /litetree/{d_embed,max_depth,K,r,m_h,mlp_hid,rms_eps,ln_eps}
+    LiteTreePlanPolicy litetree_policy{}; // /litetree/{min_R,max_R,fixed_R,max_branch_points,fixed_ms,ver_ms[0..16]}
 
     uint32_t conv_groups() const noexcept { return conv_group_size ? hidden / conv_group_size : 0u; }
 
@@ -108,6 +116,53 @@ public:
     const float*    logits_host() const noexcept { return static_cast<const float*>(logits_.host_ptr); }
     const int32_t*  top_ids_host() const noexcept { return static_cast<const int32_t*>(top_ids_.host_ptr); }
     const float*    top_probs_host() const noexcept { return static_cast<const float*>(top_probs_.host_ptr); }
+
+    // Phase T / SoloSpec: drafter hidden rows, top-16 shortlist outputs and Prediction Carry staging.
+    // hfinal_host(): BF16 [rows, H] residual stream after the last layer (pre final norm) of the last encode_block;
+    // output row i (top_* row i) corresponds to hfinal row i + output_row_offset (`hfinal_out_host()`).
+    const uint16_t* hfinal_host() const noexcept { return static_cast<const uint16_t*>(hfinal_.host_ptr); }
+    const uint16_t* hfinal_out_host() const noexcept {
+        return hfinal_host() + size_t(cfg_.output_row_offset) * cfg_.hidden;
+    }
+    BufferView      top_k_ids_view() const noexcept { return top_k_ids_.view(); }
+    BufferView      top_k_lp_view() const noexcept { return top_k_lp_.view(); }
+    BufferView      none_lp_view() const noexcept { return none_lp_.view(); }
+    BufferView      carry_ids_view() const noexcept { return carry_ids_.view(); }
+    BufferView      carry_weights_view() const noexcept { return carry_w_.view(); }
+    const int32_t*  top_k_ids_host() const noexcept { return static_cast<const int32_t*>(top_k_ids_.host_ptr); } // I32 [B, 16]
+    const float*    top_k_lp_host() const noexcept { return static_cast<const float*>(top_k_lp_.host_ptr); }    // F32 [B, 16]
+    const float*    none_lp_host() const noexcept { return static_cast<const float*>(none_lp_.host_ptr); }      // F32 [B]
+    int32_t*        carry_ids_host() noexcept { return static_cast<int32_t*>(carry_ids_.host_ptr); }            // I32 [B, 8]
+    float*          carry_weights_host() noexcept { return static_cast<float*>(carry_w_.host_ptr); }            // F32 [B, 8]
+
+    // When enabled, encode_block dispatches qw4_nd16_shortlist_topk (top_ids / top_probs stay bit-identical to top2)
+    // instead of qw4_nd16_shortlist_top2. Default: on iff the bundle carries /litetree or carry_topk > 0
+    // (DYNAMO_NO_P6T_LITETREE=1 and DYNAMO_NO_P6T_PRED_CARRY=1 drop the respective reason). The top-16 / carry
+    // buffers exist only for such SoloSpec bundles: on legacy v1 / v2 bundles the top_k / carry host accessors return
+    // nullptr, set_shortlist_topk(true) is a no-op and encode_embed_carry returns Unsupported.
+    void set_shortlist_topk(bool on) noexcept { topk_enabled_ = on && top_k_ids_.valid(); }
+    bool shortlist_topk_enabled() const noexcept { return topk_enabled_; }
+
+    // Bundle LiteTree scorer (nullptr when the bundle has no /litetree or DYNAMO_NO_P6T_LITETREE=1).
+    Qwen4LiteTreeScorer*       litetree() noexcept { return litetree_enabled_ ? litetree_.get() : nullptr; }
+    const Qwen4LiteTreeScorer* litetree() const noexcept { return litetree_enabled_ ? litetree_.get() : nullptr; }
+    // Prediction Carry effective setting (false when carry_topk == 0, carry_beta == 0 or DYNAMO_NO_P6T_PRED_CARRY=1).
+    bool carry_enabled() const noexcept { return carry_enabled_; }
+
+    // Copies `n` rows of the current top-16 outputs (rows src_row0 .. src_row0 + n - 1) into carry rows
+    // 1 .. n (row 0 = anchor, untouched): the first `k_carry` (<= 8) candidates, weights = exp(lp) renormalised over
+    // those k_carry entries (invalid / -inf entries get id -1, weight 0). Returns the carry_rows to pass to
+    // encode_embed_carry (n), or 0 on invalid arguments.
+    uint32_t stage_carry_from_topk(uint32_t src_row0, uint32_t n, uint32_t k_carry) noexcept;
+
+    // Encodes qw4_nd16_embed_carry into `x0_out` (default x0_scratch()): row 0 = embed[anchor], rows 1..carry_rows
+    // blend carry rows (carry_ids_host / carry_weights_host) with embed[mask_token_id], remaining rows =
+    // embed[mask_token_id] (bit-identical to the legacy embed_rows path when carry_rows == 0 or beta == 0).
+    // `embed` BF16 [vocab, hidden]; rows in 1..block_size; carry_rows <= rows - 1; k_carry <= 8; beta in [0, 1].
+    // DYNAMO_NO_P6T_PRED_CARRY=1 forces carry_rows = 0.
+    Status encode_embed_carry(MetalCommandStream& s, const BufferView& embed, uint32_t vocab, int32_t anchor_tok,
+                              uint32_t rows, uint32_t carry_rows, uint32_t k_carry, float beta,
+                              const BufferView* x0_out = nullptr) const;
 
     // Encodes context tap ingest into `slot` starting at `pos0` (`rows <= kNd16MaxIngestRows`).
     // `taps` is BF16 [rows, fusion_in] (row stride `tap_row_stride_elems`, 0 = dense `fusion_in`).
@@ -202,6 +257,8 @@ private:
         PipeGemmNaxI4Sg128,
         PipeCopyStrided,
         PipeDynConv,
+        PipeShortlistTopK,
+        PipeEmbedCarry,
         PipeCount,
     };
 
@@ -267,7 +324,20 @@ private:
     MetalBuffer              dyn_buf_;   // BF16 [max_rows, conv_kp_dim]
     MetalBuffer              conv_buf_;  // BF16 [max_rows, H]
     MetalBuffer              tmp_out_;   // BF16 [max_rows, H]
+    // Phase T / SoloSpec (only for /litetree or carry_topk > 0 bundles, allocated after every v1 / v2 buffer).
+    MetalBuffer              top_k_ids_; // I32  [block_size, 16]
+    MetalBuffer              top_k_lp_;  // F32  [block_size, 16]
+    MetalBuffer              none_lp_;   // F32  [block_size]
+    MetalBuffer              carry_ids_; // I32  [block_size, 8]
+    MetalBuffer              carry_w_;   // F32  [block_size, 8]
     std::vector<MetalBuffer> all_runtime_bufs_;
+
+    std::unique_ptr<Qwen4LiteTreeScorer> litetree_;
+    bool topk_enabled_     = false;
+    bool litetree_enabled_ = false;
+    bool carry_enabled_    = false;
+    bool carry_env_off_    = false; // DYNAMO_NO_P6T_PRED_CARRY=1
+    void apply_p6t_flags() noexcept;
 };
 
 } // namespace dynamo::qwen4

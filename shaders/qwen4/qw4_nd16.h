@@ -147,6 +147,42 @@ struct Qw4Nd16ShortlistParams {
     qw4_nd16_u32 _pad0;
 };
 
+// qw4_nd16_shortlist_topk (Phase T / SoloSpec LiteTree): exact top-16 per row over the full V_s shortlist, using the
+// SAME Qw4Nd16ShortlistParams as top2. Order: logit descending, lowest shortlist index first on ties (NaN skipped).
+//   top_k_ids [rows, 16] = int(lut[idx]) (-1 pad when a row holds < 16 non-NaN logits)
+//   top_k_lp  [rows, 16] = (v - mx) - log(Z), Z = sum_c exp(v_c - mx) over the shortlist (-inf pad)
+//   none_lp   [rows]     = log(max(1e-7, 1 - sum_{c<16} exp(top_k_lp[r, c])))
+//   top_ids / top_probs [rows, 2]: bit-identical to qw4_nd16_shortlist_top2 (same mx, same strided sum + tree reduce)
+//   for every row with a finite max. Degenerate rows (V_s == 0, all NaN, max == +/-inf) are NaN-free: probs 0,
+//   top_k_lp -inf, none_lp 0, ids = lut of the non-NaN candidates (index order) or -1.
+#define QW4_ND16_TOPK 16u
+#define QW4_ND16_NONE_FLOOR 1e-7f
+
+// qw4_nd16_embed_carry (Phase T / SoloSpec Prediction Carry): builds x0 BF16 [rows, H] from BF16 embed [V, H]:
+//   row 0:                 embed[anchor_tok]                                       (exact copy)
+//   rows 1 .. carry_rows:  rA(fma(beta, acc, (1 - beta) * embed[mask_id]))       acc = fma-chain over c = 0..k_carry-1
+//                          of carry_w[r, c] * embed[carry_id[r, c]] (ids outside [0, V) skipped)
+//                          -> exact embed[mask_id] copy when beta == 0 or the sum of carry_w[r, c] over VALID
+//                             ids (0 <= id < V, in c order) == 0
+//   rows > carry_rows:     embed[mask_id]                                          (exact copy)
+// carry_id I32 / carry_w F32 are [rows, carry_stride] (row r indexed by x0 row; row 0 unused).
+// Grid (ceil(H / 256), rows) x 256.
+#define QW4_ND16_CARRY_MAX 8u
+struct Qw4Nd16EmbedCarryParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 H;
+    qw4_nd16_u32 V;
+    qw4_nd16_u32 anchor_tok;
+    qw4_nd16_u32 mask_id;
+    qw4_nd16_u32 carry_rows;   // <= rows - 1
+    qw4_nd16_u32 k_carry;      // <= QW4_ND16_CARRY_MAX
+    qw4_nd16_u32 carry_stride; // >= k_carry (runtime: QW4_ND16_CARRY_MAX)
+    qw4_nd16_f32 beta;
+    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 _pad1;
+    qw4_nd16_u32 _pad2;
+};
+
 // qw4_nd16_copy_strided: copies BF16 [rows, cols] from src(stride=src_stride) to dst(stride=dst_stride).
 struct Qw4Nd16CopyParams {
     qw4_nd16_u32 rows;
@@ -180,6 +216,7 @@ static_assert(sizeof(Qw4Nd16ShortlistParams) == 16, "Qw4Nd16ShortlistParams layo
 static_assert(sizeof(Qw4Nd16WhtParams) == 32, "Qw4Nd16WhtParams layout");
 static_assert(sizeof(Qw4Nd16CopyParams) == 16, "Qw4Nd16CopyParams layout");
 static_assert(sizeof(Qw4Nd16DynConvParams) == 32, "Qw4Nd16DynConvParams layout");
+static_assert(sizeof(Qw4Nd16EmbedCarryParams) == 48, "Qw4Nd16EmbedCarryParams layout");
 #endif
 
 QW4_ND16_NS_END
