@@ -1238,13 +1238,13 @@ void section_nd16_adaptive_k() {
 
     // Strict tie-break: if k=1 and k=2 have identical expected throughput rate (or rate(2) <= rate(1)), shorter k=1 wins.
     {
-        // With k=1 (denom = 2.0 + 12.6 = 14.6f) and k=2 (denom = 2.0 + 14.1 = 16.1f):
-        // At p0 = 1.0f, E[tok](1) = 2.0f -> rate(1) = 2.0f / 14.6f.
-        // Setting p1 so E[tok](2) = 2.0f * 16.1f / 14.6f makes rate(2) <= rate(1) in F32 (exact or 1 ULP below);
-        // either way strict '>' must return 1, whereas p1 = 0.25f gives 2.25f / 16.1f > 2.0f / 14.6f -> returns 2.
+        // With k=1 (denom = 2.0 + 12.4 = 14.4f) and k=2 (denom = 2.0 + 13.8 = 15.8f):
+        // At p0 = 1.0f, E[tok](1) = 2.0f -> rate(1) = 2.0f / 14.4f.
+        // Setting p1 so E[tok](2) = 2.0f * 15.8f / 14.4f makes rate(2) <= rate(1) in F32 (exact or 1 ULP below);
+        // either way strict '>' must return 1, whereas p1 = 0.25f gives 2.25f / 15.8f > 2.0f / 14.4f -> returns 2.
         float ptie[16 * 2]{};
-        const float d1 = 2.0f + 12.6f;
-        const float d2 = 2.0f + 14.1f;
+        const float d1 = 2.0f + 12.4f;
+        const float d2 = 2.0f + 13.8f;
         ptie[0] = 1.0f;
         ptie[2] = (2.0f * d2 / d1) - 2.0f;
         CHECK(2.0f + ptie[2] > 2.0f);
