@@ -72,6 +72,61 @@ static_assert(dq_p6r_split_ok(2, 2048) == 2 && dq_p6r_split_ok(4, 2048) == 4 && 
                   dq_p6r_bm16_plan(8, 16, 4096, 2048).kind == DqBm16Kind::Bf16 &&
                   dq_p6r_bm16_split(true, 2, 16, 2048, 2048) == 2 && dq_p6r_bm16_split(true, 2, 16, 8192, 2048) == 1,
               "P6R splits divide the 128-column blocks; rows < 4 / int2 never leave the plan's GEMV");
+static_assert(dq_p6u_row_class(1) == 0 && dq_p6u_row_class(4) == 0 && dq_p6u_row_class(5) == 1 &&
+                  dq_p6u_row_class(6) == 2 && dq_p6u_row_class(7) == 3 && dq_p6u_row_class(8) == 4 &&
+                  dq_p6u_row_class(11) == 4 && dq_p6u_row_class(12) == 5 && dq_p6u_row_class(15) == 5 &&
+                  dq_p6u_row_class(16) == kDqP6uRowClasses - 1,
+              "P6U row classes: the measured R = 4, 5, 6, 7, 8, 12, 16 (rows in between take the next lower R)");
+static_assert(dq_p6u_shape_class(512, 2048) == 7 && dq_p6u_shape_class(2048, 512) == 8 &&
+                  dq_p6u_shape_class(2048, 2048) == 0 && dq_p6u_shape_class(2048, 4096) == 1 &&
+                  dq_p6u_shape_class(8192, 2048) == 4 && dq_p6u_shape_class(248320, 2048) == 6 &&
+                  dq_p6r_shape_class(512, 2048) == 0 && dq_p6r_shape_class(2048, 512) == 0,
+              "P6U shape classes: P6R's 7 + narrow-N / short-K (both folded into P6R class 0)");
+static_assert(dq_p6u_splits_fit(), "P6U splits must fit the part scratch sized by dq_p6r_max_split (graph / linear())");
+static_assert(dq_p6u_bm16_plan(8, 3, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(4, 3, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(2, 16, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(8, 17, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_split(true, 2, 16, 2048, 2048) == dq_p6r_bm16_split(true, 2, 16, 2048, 2048),
+              "P6U: rows < 4 / rows > 16 / int2 never leave the GEMV; int2 splits unchanged");
+constexpr bool dq_p6u_is(DqBm16Plan p, DqBm16Kind kind, uint32_t split_k) noexcept {
+    return p.kind == kind && p.split_k == split_k;
+}
+static_assert(dq_p6u_is(dq_p6u_bm16_plan(8, 7, 2048, 2048), DqBm16Kind::A8, 4) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(8, 7, 2048, 4096), DqBm16Kind::A8, 4) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 4, 2048, 4096), DqBm16Kind::A8, 4) &&
+                  dq_p6r_bm16_plan(8, 7, 2048, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_bm16_plan(8, 7, 2048, 4096).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_bm16_plan(4, 4, 2048, 4096).kind == DqBm16Kind::Gemv,
+              "P6U #19616 promotions (>= 3% over the fused-GEMV chain in both runs): i8 [2048 <- 2048] / [2048 <- 4096] R7, "
+              "i4 [2048 <- 4096] R4 -> A8 S4; kDqP6rPlan untouched there (GEMV)");
+static_assert(dq_p6u_bm16_plan(8, 6, 248320, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6r_bm16_plan(8, 6, 248320, 2048).kind == DqBm16Kind::A8 &&
+                  dq_p6u_bm16_plan(8, 8, 512, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(8, 12, 512, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_is(dq_p6u_bm16_plan(8, 16, 512, 2048), DqBm16Kind::A8, 4) &&
+                  dq_p6u_bm16_plan(8, 11, 2048, 512).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_is(dq_p6u_bm16_plan(8, 12, 2048, 512), DqBm16Kind::A8, 4) &&
+                  dq_p6u_bm16_plan(4, 4, 512, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(4, 11, 512, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 12, 512, 2048), DqBm16Kind::A8, 4) &&
+                  dq_p6u_bm16_plan(4, 7, 2048, 512).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 8, 2048, 512), DqBm16Kind::A8, 4) &&
+                  dq_p6u_is(dq_p6r_bm16_plan(8, 8, 512, 2048), DqBm16Kind::A8, 4) &&
+                  dq_p6u_is(dq_p6r_bm16_plan(4, 4, 2048, 512), DqBm16Kind::A8, 4),
+              "P6U #19616 demotions to the exact GEMV: i8 vocab R6, i8 [512 <- 2048] R8..15, i8 [2048 <- 512] R8..11, "
+              "i4 [512 <- 2048] R4..11, i4 [2048 <- 512] R4..7 (P6R: A8 S4 / A8 S1 there)");
+static_assert(dq_p6u_is(dq_p6u_bm16_plan(4, 5, 8192, 2048), DqBm16Kind::A8, 4) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 6, 8192, 2048), DqBm16Kind::A8, 2) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 5, 12288, 2048), DqBm16Kind::Bf16, 1) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 6, 12288, 2048), DqBm16Kind::Bf16, 1) &&
+                  dq_p6u_is(dq_p6u_bm16_plan(4, 7, 12288, 2048), DqBm16Kind::A8, 1) &&
+                  dq_p6u_bm16_plan(8, 7, 4096, 2048).kind == DqBm16Kind::Gemv &&
+                  dq_p6u_bm16_plan(8, 7, 6144, 2048).kind == DqBm16Kind::Gemv,
+              "P6U #19616 NAX -> NAX (i4 [8192] R5 A2 -> A4, i4 [12288] R5 / R6 A1 -> B1) and the run-disagreement cells "
+              "that keep the P6R cell (i8 [4096] / [6144] R7 GEMV, i4 [8192] R6 A2)");
+static_assert(dq_p6u_diff_count().total == 31 && dq_p6u_diff_count().demoted == 25 && dq_p6u_diff_count().promoted == 3,
+              "kDqP6uPlan differs from kDqP6rPlan in exactly the 31 documented #19616 cells (25 demoted, 3 promoted, 3 NAX)");
 static_assert(dq_nax_a8_tg_bytes(64, 16, 128) == 2048 && dq_nax_a8_tg_bytes(64, 32, 128) == 2048 &&
                   dq_nax_a8_tg_bytes(16, 16, 128) == 3072 && dq_nax_a8_tg_bytes(16, 32, 128) == 6144 &&
                   dq_nax_a8_tg_bytes(64, 64, 64) == 2048,
@@ -197,6 +252,7 @@ DqOpts dq_opts_from_env() noexcept {
     o.p6q_a8_nax = !env_on("DYNAMO_NO_P6Q_A8_NAX");
     o.p6r_bm16_opt = !env_on("DYNAMO_NO_P6R_BM16_OPT");
     o.p6r_i2_a8 = !env_on("DYNAMO_NO_P6R_I2_A8");
+    o.p6u_bm16_fix = !env_on("DYNAMO_NO_P6U_BM16_FIX");
     o.p6p_dq_nax_bm128_min_m = kDqNaxBm128MinM;
     if (const char* v = std::getenv("DYNAMO_P6P_DQ_NAX_BM128_MIN_M"); v != nullptr && v[0] != '\0') {
         char* end = nullptr;
@@ -863,13 +919,16 @@ DqBm16Plan DqKernels::bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32
     const uint32_t kk = k == 0 ? 2048u : k;
     if (rows == 0 || rows > kDqNaxBm16MaxRows) return {};
     if (p6r_bm16_active() && (bits == 8 || bits == 4) && nax_tile(rows, bits) == NaxTile::Bm16) {
-        DqBm16Plan pl = dq_p6r_bm16_plan(bits, rows, n, kk);
+        const bool p6u = opts_.p6u_bm16_fix;
+        DqBm16Plan pl = p6u ? dq_p6u_bm16_plan(bits, rows, n, kk) : dq_p6r_bm16_plan(bits, rows, n, kk);
         if (pl.kind == DqBm16Kind::A8) {
             const bool a8_ok = opts_.p6q_a8_nax && kk % 128u == 0 && has_kernel(DqKernel::Wht128Q8Rows) &&
                                nax_a8_tile(rows, bits) == NaxTile::Bm16;
             if (!a8_ok) {
-                pl.kind = DqBm16Kind::Bf16;
-                pl.split_k = dq_p6r_bm16_split(false, bits, rows, n, kk);
+                // P6R and P6U: the BF16 BM16 tile at its own split (== route()'s rot != 128 NaxPrerot). Not the GEMV: on
+                // the P6U A8 cells (#19616) the BF16 chain costs at worst 1.10x the GEMV (i8 [12288 <- 2048] R6: GEMV 67.0
+                // / BF16 S2 73.9 us) but saves up to 4.4x (i4 [8192 <- 2048] R16: GEMV 151.9 / BF16 S1 34.7 us).
+                pl = {DqBm16Kind::Bf16, dq_p6r_bm16_split(false, bits, rows, n, kk)};
             }
         }
         if (pl.split_k > 1 && !has_kernel(pl.kind == DqBm16Kind::A8 ? dq_nax_a8_bm16_sk_kernel(bits)
@@ -903,7 +962,7 @@ bool DqKernels::nax_a8_bm16_beneficial(uint32_t bits, uint32_t rows, uint32_t n,
 uint32_t DqKernels::nax_bm16_split(bool a8, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) {
     const bool fmt_ok = bits == 8 || bits == 4 || (bits == 2 && a8 && opts_.p6r_i2_a8);
     if (!p6r_bm16_active() || !fmt_ok || rows == 0 || rows > kDqNaxBm16MaxRows) return 1u;
-    const uint32_t sk = dq_p6r_bm16_split(a8, bits, rows, n, k);
+    const uint32_t sk = opts_.p6u_bm16_fix ? dq_p6u_bm16_split(a8, bits, rows, n, k) : dq_p6r_bm16_split(a8, bits, rows, n, k);
     if (sk <= 1) return 1u;
     return has_kernel(a8 ? dq_nax_a8_bm16_sk_kernel(bits) : dq_nax_bm16_sk_kernel(bits)) ? sk : 1u;
 }

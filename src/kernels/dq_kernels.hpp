@@ -58,6 +58,9 @@
 //                                   (DQ_MODE_NO_P6Q_A8 in dyn_dq_gemm_nax_a8_i2) instead of the P6Q-port 64 x 64 tile and
 //                                   the P6R 16 x 64 dyn_dq_gemm_nax_a8_bm16_i2 (rows <= 16). Also implied by
 //                                   DYNAMO_NO_P6Q_A8_NAX=1.
+//   DYNAMO_NO_P6U_BM16_FIX=1      : the P6R small-M plan (rows 4..16, !strict_rows_exact) uses the kernel-only kDqP6rPlan
+//                                   again instead of the P6U full-dispatch-chain kDqP6uPlan (bm16_plan / bm16_min_rows /
+//                                   nax_a8_bm16_beneficial / nax_bm16_split). No effect when P6R is inactive.
 
 #include "dynamo/kernels.hpp"
 #include "dynamo/metal_ctx.hpp"
@@ -131,6 +134,9 @@ struct DqOpts {
     bool     p6r_bm16_opt = true;
     // !DYNAMO_NO_P6R_I2_A8: INT2 A8 on the P6Q-port 64 x 64 tile + the 16 x 64 A8 tile (else the legacy A8 tile).
     bool     p6r_i2_a8 = true;
+    // !DYNAMO_NO_P6U_BM16_FIX: the P6R small-M plan reads the full-dispatch-chain table kDqP6uPlan (dq_p6u_bm16_plan)
+    // instead of the kernel-only kDqP6rPlan (kept untouched for rollback). Only matters while p6r_bm16_active().
+    bool     p6u_bm16_fix = true;
 };
 
 DqOpts dq_opts_from_env() noexcept;
@@ -253,7 +259,143 @@ constexpr uint32_t dq_p6r_max_split(uint32_t bits, uint32_t n, uint32_t k) noexc
 constexpr bool dq_nax_a8_bm16_beneficial(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
     return dq_p6r_bm16_plan(bits, rows, n, k).kind == DqBm16Kind::A8;
 }
-inline constexpr uint32_t kDqA8MinRows  = 64;                     // spec §1.6 rule 2
+
+// ---------------------------------------------------------------------------------------------------------------------
+// P6U full-dispatch-chain small-M plan (DqOpts::p6u_bm16_fix, rollback DYNAMO_NO_P6U_BM16_FIX=1 => kDqP6rPlan above).
+// kDqP6rPlan was decided on kernel-only timings; in the Qwen4 verify graph each route pays its whole chain:
+//   Gemv : FP32 WHT rotation + barrier + rows-exact GEMV (+ its own split-K reduce) with HcWrite FUSED in the epilogue
+//   Bf16 : BF16 WHT rotation + barrier + BM16 tile [+ barrier + dyn_dq_gemv_reduce] [+ barrier + standalone HcWrite]
+//   A8   : dyn_dq_wht128_q8_rows + barrier + A8 BM16 tile [+ barrier + reduce] [+ barrier + standalone HcWrite]
+// (HcWrite on the residual-stream writers [2048 <- 2048] attn_o / [2048 <- 4096] gdn_out only; the NAX routes never fuse
+// it — qwen4_graph dq_linear: fused_hc = hc_fuse && !nax.) Rule, on the chain medians of `test_kernels_dq bench_p6u`:
+//   cand: per family the split S = 2 iff t(S1) / t(S2) >= 1.05, then S = 4 iff t(S) / t(S4) >= 1.03 (capped at
+//         dq_p6r_max_split, the graph's `part` scratch); NL = Bf16 iff t(Gemv) / t(Bf16) >= 1.03, else Gemv; A8 iff
+//         t(NL) / t(A8) >= 1.03, else NL (so a NAX cand beats the fused-GEMV chain by >= 3%);
+//   a P6R Gemv cell becomes cand; a P6R NAX cell becomes cand iff t(Gemv) / t(P6R cell) < 1.03 (demote: the chain no
+//   longer clears the 3% bar) or t(P6R cell) / t(cand) >= 1.03, else stays (no churn on sub-3% margins — tightened after
+//   the first run #19600, where re-deciding sub-3% NAX-vs-NAX cells from scratch cost up to 2.9% at R = 12).
+// A cell changes from kDqP6rPlan only where both runs agree on the change (else the P6R cell stays).
+// Measured: M5 Max, `test_kernels_dq bench_p6u` twice (fleetq #19616, run 1 / run 2), within-process paired ABBA x8 (cycle 0
+// dropped), COLD weights, chain medians in us. 31 (bits, shape, R = 1..16) cells differ from kDqP6rPlan: 3 GEMV -> NAX
+// promotions, 25 NAX -> GEMV demotions, 3 NAX -> NAX (dq_p6u_diff_count, static_assert'ed in dq_kernels.mm).
+//   promoted (every one clears the 3% bar over the fused-GEMV chain in BOTH runs):
+//     i8 [2048 <- 2048] hc R7 : GEMV 22.55 / 22.58  A4 20.61 / 20.14  (1.094x / 1.121x)
+//     i8 [2048 <- 4096] hc R7 : GEMV 37.03 / 37.32  A4 33.03 / 33.65  (1.121x / 1.109x)
+//     i4 [2048 <- 4096] hc R4 : GEMV 24.20 / 24.39  A4 22.29 / 22.45  (1.086x / 1.086x; the P6R G was itself the
+//                               #19104 / #19109 run-disagreement cell)
+//   demoted to the exact GEMV (the P6R NAX chain no longer clears 3%, mostly slower than the GEMV outright):
+//     i8 [248320 <- 2048] R6  : GEMV 1028.00 / 1033.07  A1 1146.76 / 1157.04
+//     i8 [512 <- 2048]  R8    : GEMV 12.72 / 12.79  A4 13.42 / 13.50 | R12: GEMV 13.85 / 13.85  A4 13.95 / 14.05
+//     i8 [2048 <- 512]  R8    : GEMV 10.37 / 10.41  A4 10.58 / 10.58
+//     i4 [512 <- 2048]  R4..8 : GEMV  8.79 /  8.79,  9.58 /  9.67, 10.24 / 10.28, 11.39 / 11.32, 12.48 / 12.39
+//                               A4   12.60 / 12.61, 12.60 / 12.67, 12.46 / 12.67, 12.55 / 12.69, 12.66 / 12.74
+//     i4 [2048 <- 512]  R4..7 : GEMV  7.56 /  7.53,  8.37 /  8.35,  9.07 /  9.05, 10.05 /  9.97
+//                               A4   10.03 / 10.02, 10.07 / 10.05, 10.10 / 10.06, 10.13 / 10.04
+//   NAX -> NAX (>= 3% in both runs):
+//     i4 [8192 <- 2048]  R5   : A2 31.65 / 32.31 -> A4 30.53 / 31.00 (1.037x / 1.042x; GEMV 41.41 / 41.70)
+//     i4 [12288 <- 2048] R5   : A1 45.13 / 45.39 -> B1 43.44 / 43.82 (1.039x / 1.036x; GEMV 59.79 / 59.54)
+//     i4 [12288 <- 2048] R6   : A1 44.70 / 45.16 -> B1 43.09 / 43.74 (1.037x / 1.032x; GEMV 63.77 / 64.17)
+//   run-disagreement cells (the P6R cell stays):
+//     i8 [4096 <- 2048] R7    : GEMV 30.38 / 30.28  B4 29.43 / 29.52 (1.032x / 1.026x)  A4 28.68 / 28.55 (1.059x / 1.061x)
+//                               -> rule B4 / A4 -> G
+//     i8 [6144 <- 2048] R7    : GEMV 39.20 / 39.32  A4 37.38 / 38.20 (1.049x / 1.029x) -> rule A4 / G -> G
+//     i4 [8192 <- 2048] R6    : A2 31.27 / 31.68  A4 30.43 / 30.68 (1.028x / 1.033x) -> rule A2 / A4 -> A2
+//   kept NAX at the edge of the new GEMV cells: i8 [512 <- 2048] R16 GEMV 16.44 / 16.35 vs A4 13.20 / 13.25;
+//   i8 [2048 <- 512] R12 GEMV 12.18 / 12.14 vs A4 11.07 / 11.08; i4 [2048 <- 512] R8 GEMV 11.06 / 11.04 vs A4 10.14 / 10.08;
+//   i4 [512 <- 2048] R12 GEMV 17.49 / 17.36 vs A4 13.49 / 13.41.
+// Rule-cell geomeans (P6R chain / P6U-rule chain, per run's own rule cells, NOT this table): i8 R4..7 1.0110x / 1.0109x,
+// R8..16 1.0030x / 1.0032x; i4 R4..7 1.0484x / 1.0501x, R8..16 1.0005x / 1.0010x. #19616 phase 2 (production A/B) ran
+// against the pre-#19616 placeholder table (== kDqP6rPlan, 63 identical cells), so this table has no production A/B yet.
+// Sibling pairs (phase 1b, not used by the singleton rule): i8 GDN in_proj_qkv [8192] + z [4096] at R6 / R7 runs A4 + G
+// 1.09..1.20x slower than G + G under both plans (a mixed pre-pass); a pair-aware rule is follow-up work.
+// Row classes: the measured R in {4, 5, 6, 7, 8, 12, 16}; rows in between take the next lower measured R.
+constexpr uint32_t dq_p6u_row_class(uint32_t rows) noexcept {
+    return rows <= 4u ? 0u : rows == 5u ? 1u : rows == 6u ? 2u : rows == 7u ? 3u : rows <= 11u ? 4u : rows <= 15u ? 5u : 6u;
+}
+inline constexpr uint32_t kDqP6uRowClasses = 7;
+// Shape classes: dq_p6r_shape_class's 7 plus the two small shapes P6R folded into class 0 ([2048 <- 2048]) unmeasured:
+//   7 narrow N (n <= 1024, k <= 4096; e.g. the Qwen4 shared-expert gate / up [512 <- 2048])
+//   8 short K  (k <= 1024, n <= 4096; e.g. the Qwen4 shared-expert down [2048 <- 512])
+constexpr uint32_t dq_p6u_shape_class(uint32_t n, uint32_t k) noexcept {
+    if (n <= 1024u && k <= 4096u) return 7u;
+    if (k <= 1024u && n <= 4096u) return 8u;
+    return dq_p6r_shape_class(n, k);
+}
+inline constexpr uint32_t kDqP6uShapeClasses = 9;
+// [bits == 8 ? 0 : 1][shape class (dq_p6u_shape_class)][row class (dq_p6u_row_class)].
+inline constexpr uint8_t kDqP6uPlan[2][kDqP6uShapeClasses][kDqP6uRowClasses] = {
+    // R:   4        5        6        7        8        12       16
+    {{kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},     // i8 [2048 <- 2048]   R7 G -> A4
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},     // i8 [2048 <- 4096]   R7 G -> A4
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rB4},      // i8 [4096 <- 2048]   (R7 disagree)
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4},      // i8 [6144 <- 2048]   (R7 disagree)
+     {kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},    // i8 [8192 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},    // i8 [12288 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1},     // i8 [248320 <- 2048] R6 A1 -> G
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4},        // i8 [512 <- 2048]    R8, R12 A4 -> G
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4}},      // i8 [2048 <- 512]    R8 A4 -> G
+    {{kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},  // i4 [2048 <- 2048]
+     {kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4},  // i4 [2048 <- 4096]   R4 G -> A4
+     {kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA4, kDqP6rA2},  // i4 [4096 <- 2048]
+     {kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2},  // i4 [6144 <- 2048]
+     {kDqP6rA4, kDqP6rA4, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA2, kDqP6rA1},  // i4 [8192 <- 2048]   R5 A2 -> A4 (R6 disagree)
+     {kDqP6rB1, kDqP6rB1, kDqP6rB1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1},  // i4 [12288 <- 2048]  R5, R6 A1 -> B1
+     {kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1, kDqP6rA1},  // i4 [248320 <- 2048]
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4},       // i4 [512 <- 2048]    R4..R8 A4 -> G
+     {kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rG, kDqP6rA4, kDqP6rA4, kDqP6rA4}},     // i4 [2048 <- 512]    R4..R7 A4 -> G
+};
+// The P6U plan for bits 8 | 4, rows 1..16 (rows < 4 and other bits: Gemv; the caller applies the opts).
+constexpr DqBm16Plan dq_p6u_bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
+    if ((bits != 8u && bits != 4u) || rows < 4u || rows > kDqNaxBm16MaxRows) return {};
+    const uint8_t c = kDqP6uPlan[bits == 8u ? 0 : 1][dq_p6u_shape_class(n, k)][dq_p6u_row_class(rows)];
+    return {static_cast<DqBm16Kind>(c & 3u), dq_p6r_split_ok(c >> 2, k)};
+}
+// Auto split of a family under P6U: the plan's (full-chain) split where the plan picked that family, else the family's
+// own kernel-only split (dq_p6r_bm16_split; int2 unchanged).
+constexpr uint32_t dq_p6u_bm16_split(bool a8, uint32_t bits, uint32_t rows, uint32_t n, uint32_t k) noexcept {
+    const DqBm16Plan pl = dq_p6u_bm16_plan(bits, rows, n, k);
+    if (pl.kind == (a8 ? DqBm16Kind::A8 : DqBm16Kind::Bf16)) return pl.split_k;
+    return dq_p6r_bm16_split(a8, bits, rows, n, k);
+}
+// Every P6U cell fits the `part` scratch sized by dq_p6r_max_split (DqKernels::workspace_bytes, the Qwen4 graph).
+constexpr bool dq_p6u_splits_fit() noexcept {
+    constexpr uint32_t ns[11] = {2048u, 2048u, 4096u, 6144u, 8192u, 12288u, 248320u, 512u, 2048u, 1024u, 4096u};
+    constexpr uint32_t ks[11] = {2048u, 4096u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 512u, 4096u, 1024u};
+    for (uint32_t b : {8u, 4u}) {
+        for (uint32_t s = 0; s < 11u; ++s) {
+            for (uint32_t r = 1; r <= kDqNaxBm16MaxRows; ++r) {
+                const uint32_t cap = dq_p6r_max_split(b, ns[s], ks[s]);
+                if (dq_p6u_bm16_plan(b, r, ns[s], ks[s]).split_k > cap) return false;
+                if (dq_p6u_bm16_split(true, b, r, ns[s], ks[s]) > cap) return false;
+                if (dq_p6u_bm16_split(false, b, r, ns[s], ks[s]) > cap) return false;
+            }
+        }
+    }
+    return true;
+}
+// (bits, shape, R = 1..16) cells over the 9 measured Qwen4 shapes where the P6U plan differs from the P6R plan (kind or
+// split): total / NAX -> GEMV demotions / GEMV -> NAX promotions (the #19616 change list above: 31 / 25 / 3).
+struct DqP6uDiff {
+    uint32_t total = 0, demoted = 0, promoted = 0;
+};
+constexpr DqP6uDiff dq_p6u_diff_count() noexcept {
+    constexpr uint32_t ns[9] = {2048u, 2048u, 4096u, 6144u, 8192u, 12288u, 248320u, 512u, 2048u};
+    constexpr uint32_t ks[9] = {2048u, 4096u, 2048u, 2048u, 2048u, 2048u, 2048u, 2048u, 512u};
+    DqP6uDiff d;
+    for (uint32_t b : {8u, 4u}) {
+        for (uint32_t s = 0; s < 9u; ++s) {
+            for (uint32_t r = 1; r <= kDqNaxBm16MaxRows; ++r) {
+                const DqBm16Plan u = dq_p6u_bm16_plan(b, r, ns[s], ks[s]), p = dq_p6r_bm16_plan(b, r, ns[s], ks[s]);
+                if (u.kind == p.kind && u.split_k == p.split_k) continue;
+                ++d.total;
+                d.demoted += u.kind == DqBm16Kind::Gemv ? 1u : 0u;
+                d.promoted += p.kind == DqBm16Kind::Gemv ? 1u : 0u;
+            }
+        }
+    }
+    return d;
+}
+inline constexpr uint32_t kDqA8MinRows  = 64;                    // spec §1.6 rule 2
 inline constexpr uint32_t kDqA8Block    = 128;                    // activation-scale block b_x (DynamoQ)
 
 // =====================================================================================================================
@@ -766,8 +908,9 @@ public:
     // true <=> the P6R plan applies: p6r_bm16_opt && !strict_rows_exact && nax && p6f_dq_nax_bm16.
     bool p6r_bm16_active() const noexcept;
     // GEMV | BF16 BM16 | A8 BM16 (+ split_k) for `rows` rows of [n, k] at `bits` (k == 0 => 2048). Active: the measured
-    // dq_p6r_bm16_plan degraded by availability (A8 needs p6q_a8_nax + q8 quantizer + A8 BM16 kernel, else BF16 at its own
-    // best split; a split needs the *_sk_* kernel, else 1). Inactive (rollback / strict / no BM16): the pre-P6R choice —
+    // dq_p6u_bm16_plan (p6u_bm16_fix, default) or dq_p6r_bm16_plan (DYNAMO_NO_P6U_BM16_FIX) degraded by availability (A8
+    // needs p6q_a8_nax + q8 quantizer + A8 BM16 kernel, else BF16 at its own best split; a split needs the *_sk_* kernel,
+    // else 1). Inactive (rollback / strict / no BM16): the pre-P6R choice —
     // rows <= 8: Bf16 iff !strict_rows_exact && rows >= dq_nax_bm16_min_rows(bits, n) && BM16 tile present, else Gemv;
     // rows 9..16: Bf16 (split 1) when nax, else Gemv. bits 2: the pre-P6R choice.
     DqBm16Plan bm16_plan(uint32_t bits, uint32_t rows, uint32_t n, uint32_t k = 0);
