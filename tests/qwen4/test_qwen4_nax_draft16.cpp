@@ -3472,6 +3472,31 @@ void test_p6t_litetree_cpu() {
         bool chain_ok = res.R == 16u && res.plan.is_tree == 0u;
         for (uint32_t i = 1; chain_ok && i < 16u; ++i) chain_ok = res.tokens_lo[i] == int32_t(500u + (i - 1u) * 16u);
         CHECK(chain_ok);
+
+        // Regression test for block=8 (depth=7): multi-branch LiteTree must expand past R=8 up to max_R (12, 16)
+        // when sibling candidates are strong, rather than clamping max_R to depth + 1.
+        for (uint32_t m_r : {12u, 16u}) {
+            std::vector<int32_t> ids7(7u * 16u);
+            for (uint32_t i = 0; i < ids7.size(); ++i) ids7[i] = int32_t(900u + i);
+            std::vector<float> sc7(size_t(7u) * 17u * 16u, std::log(1e-4f));
+            for (uint32_t row = 0; row < 7u * 17u; ++row) {
+                sc7[size_t(row) * 16u + 0u] = std::log(0.49f);
+                sc7[size_t(row) * 16u + 1u] = std::log(0.48f);
+            }
+            LiteTreePlanPolicy pol7;
+            pol7.min_R = 4u;
+            pol7.max_R = m_r;
+            pol7.max_branch_points = kMaxTreeBranchPoints;
+            pol7.fixed_ms = 3.2f;
+            for (uint32_t r = 1; r <= 16u; ++r) pol7.ver_ms[r] = 25.0f + 0.1f * float(r);
+            LiteTreePlanResult res7;
+            CHECK_OK(qwen4_litetree_build_plan(1, ids7.data(), 16u, 7u, 16u, sc7.data(), pol7, &res7));
+            CHECK_OK(validate_tree_plan(res7.plan));
+            uint32_t max_d = 0u;
+            for (uint32_t u = 0; u < res7.R; ++u) max_d = std::max(max_d, res7.plan.depth[u]);
+            CHECK(res7.R == m_r && res7.plan.is_tree == 1u && max_d <= 7u &&
+                  lt_branch_points(res7.plan) <= kMaxTreeBranchPoints);
+        }
         // Bad policies.
         pol = LiteTreePlanPolicy{};
         pol.min_R = 0u;

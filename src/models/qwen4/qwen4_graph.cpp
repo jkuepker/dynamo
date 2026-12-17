@@ -6480,7 +6480,9 @@ struct Qwen4Engine::Impl {
             TreePlan plan{};
             // P6T LiteTree (greedy only: T > 0 keeps the exact sampled Mode B tree below, so Mode B stays unbiased).
             const bool lt = lt_scorer != nullptr && nc.has_topk && nc.has_hfinal &&
-                            nd16_litetree_plan(t0, nc, eff_cap_k, &plan);
+                            nd16_litetree_plan(
+                                t0, nc, eff_cap_k,
+                                no_p6d_tree16 ? (kMaxSpecK + 1u) : std::min<uint32_t>(max_k + 1u, kMaxTreeRows), &plan);
             if (!lt) {
                 if (no_p6s_nd16_adaptive_k) {
                     Q4_TRY(nd16_build_legacy_plan(t0, tids, tprobs, B, cap_k, max_br, p6d_branch_thresh, &plan));
@@ -6641,15 +6643,16 @@ struct Qwen4Engine::Impl {
     }
 
     // P6T LiteTree greedy plan over this step's top-16 draft rows: the bundle /litetree policy with the R* objective's
-    // ver_ms from the bundle (calibrated) or the silicon table, up to kMaxTreeBranchPoints branch points, R in
-    // [max(2, min_R), min(max_k + 1, max_R)], fixed R from --cut (drafts) or DYNAMO_P6T_LITETREE_FIXED_R. Any scorer /
-    // planner failure (or R < 2) returns false and the caller keeps the top-2 planner (never fails the step).
-    bool nd16_litetree_plan(int32_t t0, const Nd16SlotCache& nc, uint32_t max_k, TreePlan* plan) {
+    // ver_ms from the bundle (calibrated) or the silicon table, up to kMaxTreeBranchPoints branch points across
+    // depths 1..max_depth, with R* node cap in [max(2, min_R), min(max_nodes, max_R)], fixed R from --cut (drafts)
+    // or DYNAMO_P6T_LITETREE_FIXED_R. Any scorer / planner failure (or R < 2) returns false and the caller keeps the
+    // top-2 planner (never fails the step).
+    bool nd16_litetree_plan(int32_t t0, const Nd16SlotCache& nc, uint32_t max_depth, uint32_t max_nodes, TreePlan* plan) {
         const LiteTreeConfig& lc = lt_scorer->config();
         const NaxDraft16Config& c = nd16->config();
         const uint32_t depth =
-            std::min<uint32_t>({max_k, c.block_size - 1u, nc.out_rows, lc.max_depth, kLiteTreeMaxDepth});
-        if (depth == 0u || max_k == 0u) return false;
+            std::min<uint32_t>({max_depth, c.block_size - 1u, nc.out_rows, lc.max_depth, kLiteTreeMaxDepth});
+        if (depth == 0u || max_depth == 0u || max_nodes < 2u) return false;
         LiteTreeInputs in{};
         in.root_tok = t0; in.depth = depth;
         in.cand_ids = nc.top_k_ids.data(); in.cand_lp = nc.top_k_lp.data(); in.cand_stride = kLiteTreeMaxK;
@@ -6662,7 +6665,7 @@ struct Qwen4Engine::Impl {
             for (uint32_t r = 0; r <= kMaxTreeRows; ++r) pol.ver_ms[r] = kNd16VerMs[r];
         }
         pol.max_branch_points = kMaxTreeBranchPoints;
-        const uint32_t r_cap = std::min<uint32_t>(max_k + 1u, kMaxTreeRows);
+        const uint32_t r_cap = std::clamp<uint32_t>(max_nodes, 2u, kMaxTreeRows);
         pol.max_R = std::clamp<uint32_t>(p6t_lt_max_r != 0u ? p6t_lt_max_r : pol.max_R, 2u, r_cap);
         pol.min_R = std::clamp<uint32_t>(p6t_lt_min_r != 0u ? p6t_lt_min_r : pol.min_R, 2u, pol.max_R);
         uint32_t fixed = p6t_lt_fixed_r != 0u ? p6t_lt_fixed_r : pol.fixed_R;
