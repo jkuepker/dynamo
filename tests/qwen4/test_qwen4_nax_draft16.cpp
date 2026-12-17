@@ -2687,7 +2687,7 @@ void nd16_expected_plan(int32_t anchor, uint32_t B, uint32_t max_branches, float
                         const float* tprobs, std::vector<int32_t>* toks, std::vector<int8_t>* pars) {
     toks->assign(1, anchor);
     pars->assign(1, int8_t(-1));
-    const uint32_t cap = std::min(max_branches, uint32_t(kMaxTreeBranchPoints));
+    const uint32_t cap = std::min(max_branches, uint32_t(kMaxTreeBranchPointsLegacy));
     std::vector<uint32_t> rows;
     if (cap != 0u && B > 2u) {
         for (uint32_t r = 0; r + 1u < B && rows.size() < cap; ++r) {
