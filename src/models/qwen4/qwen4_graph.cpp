@@ -432,6 +432,81 @@ uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_
     return best_k;
 }
 
+namespace {
+
+Status build_nd16_tree_with_branches(int32_t t0, const int32_t* tids, uint32_t R_budget,
+                                     const std::vector<uint32_t>& branch_rows, TreePlan* out_plan) {
+    if (branch_rows.empty()) {
+        int32_t lin[kMaxTreeRows] = {};
+        lin[0] = t0;
+        for (uint32_t d = 0u; d + 1u < R_budget; ++d) lin[d + 1u] = tids[size_t(d) * 2u + 0u];
+        return build_tree_plan_linear(lin, R_budget, out_plan);
+    }
+    struct TempNode {
+        int32_t tok = 0;
+        int32_t c0  = -1;
+        int32_t c1  = -1;
+    };
+    std::array<TempNode, kMaxTreeRows> nodes{};
+    nodes[0].tok = t0;
+    uint32_t total = 1u;
+    const uint32_t trunk_drafts = R_budget - 1u - static_cast<uint32_t>(branch_rows.size());
+    int32_t trunk_node[kMaxTreeRows] = {};
+    trunk_node[0] = 0;
+    for (uint32_t d = 0u; d < trunk_drafts; ++d) {
+        const int32_t cid = static_cast<int32_t>(total++);
+        nodes[cid].tok = tids[size_t(d) * 2u + 0u];
+        nodes[trunk_node[d]].c0 = cid;
+        trunk_node[d + 1u] = cid;
+    }
+    for (uint32_t r : branch_rows) {
+        if (r >= trunk_drafts || total >= R_budget) continue;
+        const int32_t alt_id = static_cast<int32_t>(total++);
+        nodes[alt_id].tok = tids[size_t(r) * 2u + 1u];
+        nodes[trunk_node[r]].c1 = alt_id;
+    }
+    int32_t out_toks[kMaxTreeRows] = {};
+    int8_t out_parents[kMaxTreeRows] = {};
+    uint32_t out_idx = 0u;
+    auto emit = [&](auto& self, int32_t u, int8_t p_out) -> void {
+        const int32_t cur = static_cast<int32_t>(out_idx++);
+        out_toks[cur] = nodes[u].tok;
+        out_parents[cur] = p_out;
+        if (nodes[u].c0 >= 0) self(self, nodes[u].c0, static_cast<int8_t>(cur));
+        if (nodes[u].c1 >= 0) self(self, nodes[u].c1, static_cast<int8_t>(cur));
+    };
+    emit(emit, 0, int8_t(-1));
+    return build_tree_plan_branched(out_toks, out_parents, out_idx, out_plan);
+}
+
+} // namespace
+
+Status qwen4_nd16_build_greedy_plan(int32_t t0, const int32_t* tids, const float* tprobs, uint32_t k_star,
+                                    uint32_t max_br, float branch_thresh, TreePlan* out_plan) {
+    if (tids == nullptr || tprobs == nullptr || out_plan == nullptr || k_star == 0u || k_star >= kMaxTreeRows) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4_nd16_build_greedy_plan: invalid arguments");
+    }
+    const uint32_t R_budget = k_star + 1u;
+    const uint32_t branch_cap = std::min(max_br, kMaxTreeBranchPoints);
+    const bool early_only = k_star <= 7u;
+    const float eff_thresh = early_only ? std::max(branch_thresh, 0.28f) : branch_thresh;
+    std::vector<uint32_t> branch_rows;
+    if (branch_cap > 0u && R_budget >= 3u) {
+        branch_rows.reserve(branch_cap);
+        const uint32_t r_end = early_only ? std::min<uint32_t>(3u, R_budget - 1u) : (R_budget - 1u);
+        for (uint32_t r = 0u; r < r_end && branch_rows.size() < branch_cap; ++r) {
+            const int32_t id0 = tids[size_t(r) * 2u + 0u];
+            const int32_t id1 = tids[size_t(r) * 2u + 1u];
+            const float   p1  = tprobs[size_t(r) * 2u + 1u];
+            const uint32_t next_trunk = R_budget - 1u - static_cast<uint32_t>(branch_rows.size() + 1u);
+            if (id1 != id0 && p1 >= eff_thresh && r < next_trunk) {
+                branch_rows.push_back(r);
+            }
+        }
+    }
+    return build_nd16_tree_with_branches(t0, tids, R_budget, branch_rows, out_plan);
+}
+
 SpecResolution resolve_spec_mode(const SpecResolveInputs& in) {
     SpecResolution r{};
     const bool sfx = in.suffix_enabled, df = in.drafter_available, mtp = in.mtp_available;
@@ -5886,68 +5961,36 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    // Smart greedy TreePlan builder from (tids, tprobs) for NAX-Draft-16 up to R = k_star + 1 nodes.
-    // When k_star <= 7, prefers linear TreePlan (delegating to fast p6_verify_step) unless a strong early branch exists.
-    static Status nd16_build_greedy_plan(int32_t t0, const int32_t* tids, const float* tprobs, uint32_t k_star,
-                                         uint32_t max_br, float branch_thresh, TreePlan* out_plan) {
-        const uint32_t R_budget = k_star + 1u;
-        const bool early_only = k_star <= 7u;
-        const float eff_thresh = early_only ? std::max(branch_thresh, 0.28f) : branch_thresh;
+    // Exact pre-commit ND16 greedy planner (used under DYNAMO_NO_P6S_ND16_ADAPTIVE_K=1): mirrors
+    // Qwen4NaxDraft16::propose_tree + the cap_k straight-chain truncation verbatim.
+    static Status nd16_build_legacy_plan(int32_t t0, const int32_t* tids, const float* tprobs, uint32_t B,
+                                         uint32_t cap_k, uint32_t max_br, float branch_thresh, TreePlan* out_plan) {
+        const uint32_t branch_cap = std::min(max_br, kMaxTreeBranchPoints);
         std::vector<uint32_t> branch_rows;
-        if (max_br > 0u && R_budget >= 3u) {
-            branch_rows.reserve(max_br);
-            const uint32_t r_end = early_only ? std::min<uint32_t>(3u, R_budget - 1u) : (R_budget - 1u);
-            for (uint32_t r = 0u; r < r_end && branch_rows.size() < max_br; ++r) {
+        if (branch_cap > 0u && B > 2u) {
+            branch_rows.reserve(branch_cap);
+            for (uint32_t r = 0u; r + 1u < B && branch_rows.size() < branch_cap; ++r) {
                 const int32_t id0 = tids[size_t(r) * 2u + 0u];
                 const int32_t id1 = tids[size_t(r) * 2u + 1u];
                 const float   p1  = tprobs[size_t(r) * 2u + 1u];
-                const uint32_t next_trunk = R_budget - 1u - static_cast<uint32_t>(branch_rows.size() + 1u);
-                if (id1 != id0 && p1 >= eff_thresh && r < next_trunk) {
+                if (id1 != id0 && p1 >= branch_thresh && (B - 1u - branch_rows.size()) > r) {
                     branch_rows.push_back(r);
                 }
             }
         }
-        if (branch_rows.empty()) {
+        Q4_TRY(build_nd16_tree_with_branches(t0, tids, B, branch_rows, out_plan));
+        if (out_plan->R - 1u > cap_k) {
             int32_t lin[kMaxTreeRows] = {};
-            lin[0] = t0;
-            for (uint32_t d = 0u; d < k_star; ++d) lin[d + 1u] = tids[size_t(d) * 2u + 0u];
-            return build_tree_plan_linear(lin, R_budget, out_plan);
+            uint32_t len = 1u;
+            uint32_t u = 0u;
+            lin[0] = out_plan->token_ids[0];
+            while (len <= cap_k && out_plan->child_count[u] > 0u) {
+                u = out_plan->children[u][0];
+                lin[len++] = out_plan->token_ids[u];
+            }
+            return build_tree_plan_linear(lin, len, out_plan);
         }
-        struct TempNode {
-            int32_t tok = 0;
-            int32_t c0  = -1;
-            int32_t c1  = -1;
-        };
-        std::array<TempNode, kMaxTreeRows> nodes{};
-        nodes[0].tok = t0;
-        uint32_t total = 1u;
-        const uint32_t trunk_drafts = R_budget - 1u - static_cast<uint32_t>(branch_rows.size());
-        int32_t trunk_node[kMaxTreeRows] = {};
-        trunk_node[0] = 0;
-        for (uint32_t d = 0u; d < trunk_drafts; ++d) {
-            const int32_t cid = static_cast<int32_t>(total++);
-            nodes[cid].tok = tids[size_t(d) * 2u + 0u];
-            nodes[trunk_node[d]].c0 = cid;
-            trunk_node[d + 1u] = cid;
-        }
-        for (uint32_t r : branch_rows) {
-            if (r >= trunk_drafts || total >= R_budget) continue;
-            const int32_t alt_id = static_cast<int32_t>(total++);
-            nodes[alt_id].tok = tids[size_t(r) * 2u + 1u];
-            nodes[trunk_node[r]].c1 = alt_id;
-        }
-        int32_t out_toks[kMaxTreeRows] = {};
-        int8_t out_parents[kMaxTreeRows] = {};
-        uint32_t out_idx = 0u;
-        auto emit = [&](auto& self, int32_t u, int8_t p_out) -> void {
-            const int32_t cur = static_cast<int32_t>(out_idx++);
-            out_toks[cur] = nodes[u].tok;
-            out_parents[cur] = p_out;
-            if (nodes[u].c0 >= 0) self(self, nodes[u].c0, static_cast<int8_t>(cur));
-            if (nodes[u].c1 >= 0) self(self, nodes[u].c1, static_cast<int8_t>(cur));
-        };
-        emit(emit, 0, int8_t(-1));
-        return build_tree_plan_branched(out_toks, out_parents, out_idx, out_plan);
+        return Status::Ok();
     }
 
     // NAX-Draft-16 tier step (Phase D §4.4): embed [t0, MASK x (B-1)] -> adaptive-K + smart tree propose
@@ -5958,7 +6001,7 @@ struct Qwen4Engine::Impl {
         const uint32_t S = kv->seq_len, slot = state_index(st);
         const uint32_t B = nd16->config().block_size;
         const uint32_t cap_k = no_p6d_tree16 ? std::min<uint32_t>(max_k, kMaxSpecK) : std::min<uint32_t>(max_k, B - 1u);
-        const uint32_t eff_cap_k = std::min<uint32_t>(cap_k, p6s_nd16_max_k);
+        const uint32_t eff_cap_k = no_p6s_nd16_adaptive_k ? cap_k : std::min<uint32_t>(cap_k, p6s_nd16_max_k);
         const uint32_t max_br = (no_p6d_tree16 || no_p6d_tree_branch) ? 0u : kMaxTreeBranchPoints;
         const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
         if (cap_k == 0 || B < 2u) {
@@ -5990,17 +6033,23 @@ struct Qwen4Engine::Impl {
         const float*   tprobs = use_cached ? nc.top_probs.data() : nd16->top_probs_host();
 
         uint32_t k_star = eff_cap_k;
-        const float cut = rt_cut.load(std::memory_order_relaxed);
-        if (std::isfinite(cut) && cut >= 1.0f) {
-            k_star = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(cap_k)));
-        } else if (!no_p6s_nd16_adaptive_k) {
-            k_star = qwen4_nd16_pick_adaptive_k(tprobs, B, eff_cap_k, p6s_nd16_min_k);
+        if (!no_p6s_nd16_adaptive_k) {
+            const float cut = rt_cut.load(std::memory_order_relaxed);
+            if (std::isfinite(cut) && cut >= 1.0f) {
+                k_star = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(eff_cap_k)));
+            } else {
+                k_star = qwen4_nd16_pick_adaptive_k(tprobs, B, eff_cap_k, p6s_nd16_min_k);
+            }
+            k_star = std::clamp<uint32_t>(k_star, 1u, eff_cap_k);
         }
-        k_star = std::clamp<uint32_t>(k_star, 1u, cap_k);
 
         if (greedy) {
             TreePlan plan{};
-            Q4_TRY(nd16_build_greedy_plan(t0, tids, tprobs, k_star, max_br, p6d_branch_thresh, &plan));
+            if (no_p6s_nd16_adaptive_k) {
+                Q4_TRY(nd16_build_legacy_plan(t0, tids, tprobs, B, cap_k, max_br, p6d_branch_thresh, &plan));
+            } else {
+                Q4_TRY(qwen4_nd16_build_greedy_plan(t0, tids, tprobs, k_star, max_br, p6d_branch_thresh, &plan));
+            }
             Q4_TRY(check_ids(plan.token_ids, plan.R));
             return p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits, /*restore_mtail=*/false, fz);
         }
@@ -6008,11 +6057,11 @@ struct Qwen4Engine::Impl {
         // T > 0 exact shortlist top-K Mode B sampling + multi-branch tree construction
         const uint32_t Vs = nd16->config().shortlist_size;
         const uint32_t K = std::min<uint32_t>(16u, Vs);
-        const uint32_t avail = k_star;
+        const uint32_t avail = no_p6s_nd16_adaptive_k ? std::min<uint32_t>(cap_k, B - 1u) : k_star;
         const float* all_lg = nd16->logits_host();
         const uint32_t* lut = nd16->shortlist_lut_host();
         const double inv_t = 1.0 / double(sp->temperature);
-        const bool early_only = avail <= 7u;
+        const bool early_only = !no_p6s_nd16_adaptive_k && (avail <= 7u);
         const double eff_thresh = early_only ? std::max<double>(p6d_branch_thresh, 0.28) : double(p6d_branch_thresh);
 
         std::array<std::array<int32_t, 16>, kMaxTreeRows> c_ids{};

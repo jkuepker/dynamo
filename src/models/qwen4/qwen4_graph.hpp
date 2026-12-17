@@ -40,6 +40,8 @@
 
 namespace dynamo::qwen4 {
 
+struct TreePlan;
+
 // Test-only synchronous forward hook (G1 / parity / resume suites). Runs on the caller thread under the engine's
 // execution lock; never used by the serving path.
 struct DebugForwardOptions {
@@ -204,6 +206,11 @@ uint32_t qwen4_next_adaptive_k(uint32_t cur, uint32_t proposed, uint32_t accepte
 // probabilities [block_size, 2] (rollback DYNAMO_NO_P6S_ND16_ADAPTIVE_K=1, bounds DYNAMO_P6S_ND16_{MIN,MAX}_K).
 uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_size, uint32_t cap_k,
                                     uint32_t min_k = 3u);
+
+// Builds a smart greedy TreePlan from ND16 top-2 shortlist candidates (k_star <= 7 prefers linear unless an early
+// branch r <= 2 meets max(branch_thresh, 0.28f); k_star >= 8 allows up to max_br branches at branch_thresh).
+Status qwen4_nd16_build_greedy_plan(int32_t t0, const int32_t* tids, const float* tprobs, uint32_t k_star,
+                                    uint32_t max_br, float branch_thresh, TreePlan* out_plan);
 
 struct EngineMemoryReport {
     uint64_t slot_wired_bytes    = 0; // one Qwen4SlotState (wired part)
