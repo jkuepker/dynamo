@@ -1183,7 +1183,7 @@ def test_v1_profile_is_the_unchanged_default_allocation(tiny_dir):
     # v1 + lm_head_bits=4 changes lm_head only
     v1l4 = al.plan_formats(shapes, profile="v1", lm_head_bits=4)
     assert {n for n in shapes if v1[n] != v1l4[n]} == {n for n in shapes if al.classify(n).role == "lm_head"}
-    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite")
+    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite", "v2")
 
 
 def test_q4_unaligned_k_still_falls_back_and_overrides_win():
@@ -1276,7 +1276,8 @@ def _assert_loader_invariants(out: Path, num_layers: int = 4) -> None:
             assert qkv[1]["act_group_id"] == z[1]["act_group_id"] and qkv[1]["sign_seed"] == z[1]["sign_seed"], lp
 
 
-def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int, int2_layers=None) -> dict[str, int]:
+def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int, int2_layers=None,
+                            down_i4_layers=None) -> dict[str, int]:
     """Every descriptor carries exactly the profile's format; floor tensors are BF16/U64 verbatim (`quant_kind == 0`)."""
     kinds: dict[str, int] = {}
     for d, m in pd.read_dynamoq_table(out):
@@ -1285,7 +1286,8 @@ def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int, int2_lay
             assert d.name.endswith("ple.ple_embedding.ngram_embedding.weight") and d.tensor_flags & df.TensorFlags.UNWIRED
             continue
         r = al.classify(d.name)
-        want = _QK_OF[al.default_format(r, profile=profile, lm_head_bits=lm_head_bits, int2_layers=int2_layers)]
+        want = _QK_OF[al.default_format(r, profile=profile, lm_head_bits=lm_head_bits, int2_layers=int2_layers,
+                                        down_i4_layers=down_i4_layers)]
         assert d.quant_kind == want, (d.name, d.quant_kind, want)
         if want == 0:
             assert m is None and r.floor and d.dtype in (int(df.DTypeId.BF16), int(df.DTypeId.U64)), d.name
@@ -1301,6 +1303,17 @@ def _assert_profile_formats(out: Path, profile: str, lm_head_bits: int, int2_lay
             if r.role in Q4_ROLES:
                 mid = rng is not None and r.role.startswith("routed_") and not r.is_mtp and rng[0] <= r.layer <= rng[1]
                 assert k == (15 if mid else 14), n
+    elif profile == "v2":
+        lo, hi = al.resolve_down_i4_layers("v2", down_i4_layers)
+        assert 15 not in kinds.values()
+        for n, k in kinds.items():
+            r = al.classify(n)
+            if r.role in ("routed_gate", "routed_up"):
+                assert k == 14, n
+            elif r.role == "routed_down":
+                assert k == (14 if (not r.is_mtp and lo <= r.layer <= hi) else 13), n
+            elif r.role in Q4_ROLES:                                 # shared / GDN / attention: the v1 INT8 floor
+                assert k == 13, n
     else:
         assert 15 not in kinds.values()
     return kinds
@@ -1598,7 +1611,7 @@ def _routed(layer: int, e: int, proj: str, mtp: bool = False) -> str:
 
 
 def test_q3_profiles_registered_with_default_int2_ranges():
-    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite")
+    assert al.PROFILES == ("v1", "q4", "q3", "q3-lite", "v2")
     assert al.Q3_INT2_LAYERS == Q3_DEFAULTS and al.Q3_PROFILES == ("q3", "q3-lite")
     assert al.resolve_int2_layers("v1") is None and al.resolve_int2_layers("q4") is None
     for p, rng in Q3_DEFAULTS.items():
@@ -2031,3 +2044,586 @@ def test_cli_q3_and_q3_lite_int2_range(bf16_stacked_dir, tmp_path, capsys):
 def test_v1_and_q4_metadata_never_record_int2_layers(tiny_bundle, tiny_q4_bundle):
     for out in (tiny_bundle[0], tiny_q4_bundle[0]):
         assert "int2_layers" not in df.read_json_meta(out)["quant"]
+        assert "down_i4_layers" not in df.read_json_meta(out)["quant"]
+
+
+# ---------------------------------------------------------------------------
+# DynamoQ-v2 (`--profile v2`, `--down-i4-range LO:HI`): sensitivity-guided hybrid routed `down_proj`
+# ---------------------------------------------------------------------------
+V2_DEFAULT = (4, 35)
+DOWN_PARAMS_35B = E35 * I35 * D35                                                  # 268,435,456 per layer
+DOWN_INT8_LAYER = DOWN_PARAMS_35B + DOWN_PARAMS_35B // 128 * 2                     # 272,629,760
+DOWN_INT4_LAYER = DOWN_PARAMS_35B // 2 + DOWN_PARAMS_35B // 128 * 2                # 138,412,032
+DENSE_NON_ROUTED = [n for n in Q4_NAMES if not al.classify(n).role.startswith("routed_")]
+
+
+def _v2_fmt(name: str, rng=None, lm_head_bits: int = 8) -> al.Fmt:
+    return al.default_format(al.classify(name), profile="v2", lm_head_bits=lm_head_bits, down_i4_layers=rng)
+
+
+def test_v2_registered_with_default_down_range():
+    assert "v2" in al.PROFILES and al.V2_DOWN_I4_LAYERS == V2_DEFAULT
+    assert al.resolve_down_i4_layers("v2") == V2_DEFAULT
+    assert al.resolve_down_i4_layers("v2", (2, 9)) == (2, 9) and al.resolve_down_i4_layers("v2", [3, 3]) == (3, 3)
+    for p in ("v1", "q4", "q3", "q3-lite"):
+        assert al.resolve_down_i4_layers(p) is None
+    assert al.resolve_int2_layers("v2") is None
+
+
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_v2_check_profile_validation(lm_head_bits):
+    al.check_profile("v2", lm_head_bits)
+    al.check_profile("v2", lm_head_bits, 4, None, (0, 39))
+    al.check_profile("v2", lm_head_bits, 4, None, (100, 200))         # beyond the trunk: legal, no INT4 down
+    for rb in (2, 8):
+        with pytest.raises(ValueError, match=f"routed_bits={rb} conflicts"):
+            al.check_profile("v2", lm_head_bits, rb)
+    for bad in ((5, 4), (-1, 3), (1,), (1, 2, 3), (1.0, 2), (True, 3), "4:35", 7):
+        with pytest.raises(ValueError):
+            al.check_profile("v2", lm_head_bits, 4, None, bad)
+    for other in ("v1", "q4", "q3", "q3-lite"):
+        with pytest.raises(ValueError, match="only applies to profile 'v2'"):
+            al.check_profile(other, lm_head_bits, 4, None, V2_DEFAULT)
+    with pytest.raises(ValueError, match="only applies to profiles"):    # INT2 ranges never apply to v2
+        al.check_profile("v2", lm_head_bits, 4, (4, 35))
+    for fn in (lambda: al.plan_formats({}, profile="v1", down_i4_layers=(4, 35)),
+               lambda: al.reference_allocation(profile="q4", down_i4_layers=(4, 35)),
+               lambda: al.default_format(al.classify("lm_head.weight"), profile="v2", routed_bits=8)):
+        with pytest.raises(ValueError):
+            fn()
+
+
+def test_parse_down_i4_range():
+    assert al.parse_down_i4_range("4:35") == (4, 35) and al.parse_down_i4_range("0:0") == (0, 0)
+    assert al.parse_down_i4_range(" 8: 31") == (8, 31) and al.parse_down_i4_range("0:39") == (0, 39)
+    for bad in ("4-35", "4", "4:35:1", "a:b", "35:4", "-1:3", "", "0x4:8", "4.0:35"):
+        with pytest.raises(ValueError):
+            al.parse_down_i4_range(bad)
+
+
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_v2_default_format_layer_grid(lm_head_bits):
+    lo, hi = V2_DEFAULT
+    for layer in range(L35):
+        for e in (0, 17, 255):
+            assert _v2_fmt(_routed(layer, e, "gate_proj"), lm_head_bits=lm_head_bits) == al.FMT_INT4
+            assert _v2_fmt(_routed(layer, e, "up_proj"), lm_head_bits=lm_head_bits) == al.FMT_INT4
+            dn = _v2_fmt(_routed(layer, e, "down_proj"), lm_head_bits=lm_head_bits)
+            assert dn == (al.FMT_INT4 if lo <= layer <= hi else al.FMT_INT8), layer
+            assert dn.name == ("WHT-INT4-g128" if lo <= layer <= hi else "WHT-INT8-g128")
+        for p in _EXPERT_PROJ:                                       # shared expert: v1 INT8 floor in every layer
+            assert _v2_fmt(f"{LM}layers.{layer}.mlp.shared_expert.{p}.weight") == al.FMT_INT8
+    for n in DENSE_NON_ROUTED:                                       # shared / GDN / attention, trunk and MTP
+        assert _v2_fmt(n, lm_head_bits=lm_head_bits) == al.FMT_INT8, n
+    for mtp_layer in (0, 4, 10, 35):                                 # MTP down never relaxed, whatever its index
+        for rng in (None, (0, 39), (0, 99)):
+            assert _v2_fmt(_routed(mtp_layer, 3, "down_proj", mtp=True), rng) == al.FMT_INT8
+            assert _v2_fmt(_routed(mtp_layer, 3, "gate_proj", mtp=True), rng) == al.FMT_INT4
+            assert _v2_fmt(_routed(mtp_layer, 3, "up_proj", mtp=True), rng) == al.FMT_INT4
+    assert _v2_fmt("lm_head.weight", lm_head_bits=lm_head_bits) == {8: al.FMT_INT8, 4: al.FMT_INT4}[lm_head_bits]
+    assert _v2_fmt(LM + "layers.1.ple.ple_embedding.ngram_embedding.shard_3.weight") == al.FMT_ROW_INT4
+    for n in FLOOR_NAMES:
+        assert _v2_fmt(n, lm_head_bits=lm_head_bits) == al.FMT_BF16, n
+
+
+def _all_35b_shapes(experts: Sequence[int] = range(E35)) -> dict[str, tuple[int, int]]:
+    shapes: dict[str, tuple[int, int]] = {}
+    for li in range(L35):
+        for e in experts:
+            shapes[_routed(li, e, "gate_proj")] = (I35, D35)
+            shapes[_routed(li, e, "up_proj")] = (I35, D35)
+            shapes[_routed(li, e, "down_proj")] = (D35, I35)
+        for p, shp in (("gate_proj", (IS35, D35)), ("up_proj", (IS35, D35)), ("down_proj", (D35, IS35))):
+            shapes[f"{LM}layers.{li}.mlp.shared_expert.{p}.weight"] = shp
+    for e in list(experts)[:4]:
+        for p in _EXPERT_PROJ:
+            shapes[_routed(0, e, p, mtp=True)] = (D35, I35) if p == "down_proj" else (I35, D35)
+    for n in DENSE_NON_ROUTED + FLOOR_NAMES:
+        shapes.setdefault(n, (256, 2048))
+    shapes["lm_head.weight"] = (V35, D35)
+    return shapes
+
+
+def test_v2_property_random_ranges_only_touch_trunk_routed_down():
+    """Property (seeded, 300 random ranges): v2 == v1 except boundary/MTP routed down (INT4 -> INT8); v2 == v1 with
+    `routed_bits = 8` except routed gate/up and in-range trunk down (INT8 -> INT4); the INT4-down layer set is exactly
+    `[lo, min(hi, 39)]`; experts of one layer always agree (the loader's per-layer `bits_mask_dn` stays uniform)."""
+    shapes = _all_35b_shapes(experts=[0, 7, 255])
+    v1 = al.plan_formats(shapes)
+    v1_8 = al.plan_formats(shapes, routed_bits=8)
+    rng = np.random.default_rng(20261217)
+    draws = [V2_DEFAULT, (0, 0), (0, 39), (39, 39), (40, 99)] + \
+        [tuple(sorted(int(x) for x in rng.integers(0, 46, 2))) for _ in range(300)]
+    for lo, hi in draws:
+        plan = al.plan_formats(shapes, profile="v2", down_i4_layers=(lo, hi))
+        i4_layers = set()
+        per_layer: dict[int, set] = {}
+        for n, f in plan.items():
+            r = al.classify(n)
+            in_rng = r.role == "routed_down" and not r.is_mtp and lo <= r.layer <= hi
+            if r.role == "routed_down" and not r.is_mtp:
+                per_layer.setdefault(r.layer, set()).add(f)
+                if f == al.FMT_INT4:
+                    i4_layers.add(r.layer)
+            want_v1 = v1[n] if not (r.role == "routed_down" and not in_rng) else al.FMT_INT8
+            assert f == want_v1, (n, lo, hi)
+            want_v18 = al.FMT_INT4 if (r.role in ("routed_gate", "routed_up") or in_rng) else v1_8[n]
+            assert f == want_v18, (n, lo, hi)
+        assert i4_layers == set(range(lo, min(hi, L35 - 1) + 1)), (lo, hi)
+        assert all(len(fs) == 1 for fs in per_layer.values())
+        assert not any(f == al.FMT_INT2 for f in plan.values())
+
+
+def test_v2_reference_allocation_35b_exact_bytes():
+    assert DOWN_INT8_LAYER == 272_629_760 and DOWN_INT4_LAYER == 138_412_032
+    step = DOWN_INT8_LAYER - DOWN_INT4_LAYER
+    assert step == 134_217_728 == 128 * 2 ** 20                     # exactly 128 MiB per relaxed layer
+    v1 = al.reference_allocation()
+    t = al.reference_allocation(profile="v2")
+    assert t == al.reference_allocation(profile="v2", lm_head_bits=8, down_i4_layers=V2_DEFAULT)
+    assert t["down_i4_layers"] == 32
+    assert t["routed_down_int4"] == 32 * DOWN_INT4_LAYER == 4_429_185_024
+    assert t["routed_down_int8"] == 8 * DOWN_INT8_LAYER == 2_181_038_080
+    assert t["routed_gate_up_int4"] == 40 * 2 * DOWN_INT4_LAYER == 11_072_962_560
+    assert t["routed_experts"] == t["routed_gate_up_int4"] + t["routed_down_int4"] + t["routed_down_int8"]
+    for k in ("gdn_qkv_z_out", "attn_q_o", "shared_experts", "lm_head", "gdn_small", "attn_kv_indexer_norms",
+              "router_shared_gate", "hyper_connections", "embed_tokens", "ple_dense", "ple_unwired_row_int4"):
+        assert t[k] == v1[k], k                                      # the v1 INT8 floor + PLE are untouched
+    assert t["wired_trunk"] == 21_470_784_026 == v1["wired_trunk"] + 8 * step
+    assert "routed_experts_int2" not in t and "int2_layers" not in t
+    # projected deltas vs both v1 baselines (trunk only)
+    r = al.v2_byte_report()
+    assert r["down_i4_range"] == [4, 35] and r["down_i4_layers"] == 32
+    assert r["delta_vs_v1"] == +8 * step == 1_073_741_824           # v1 already has INT4 down everywhere: +1.0 GiB
+    assert r["v1_down_int8_wired_trunk"] == 25_765_751_322
+    assert r["delta_vs_v1_down_int8"] == -32 * step == -4_294_967_296   # vs an all-INT8-down v1: -4.0 GiB exactly
+    # custom ranges: everything INT4 == v1 pricing, nothing INT4 == all-INT8-down pricing
+    assert al.reference_allocation(profile="v2", down_i4_layers=(0, 39))["wired_trunk"] == v1["wired_trunk"]
+    assert al.reference_allocation(profile="v2", down_i4_layers=(40, 99))["wired_trunk"] == r["v1_down_int8_wired_trunk"]
+    assert al.reference_allocation(profile="v2", down_i4_layers=(36, 99))["down_i4_layers"] == 4
+    assert al.v2_byte_report(lm_head_bits=4)["delta_vs_v1"] == 8 * step
+
+
+@pytest.mark.parametrize("lm_head_bits", [8, 4])
+def test_v2_plan_formats_byte_count_matches_reference_table_35b(lm_head_bits):
+    """Per-tensor accounting of the full 35B routed / shared / lm_head name set equals the v2 reference rows."""
+    shapes = {n: s for n, s in _all_35b_shapes().items() if not n.startswith("mtp.") and
+              (al.classify(n).role.startswith(("routed_", "shared_")) or n == "lm_head.weight")}
+    plan = al.plan_formats(shapes, profile="v2", lm_head_bits=lm_head_bits)
+    t = al.reference_allocation(profile="v2", lm_head_bits=lm_head_bits)
+    by: dict[str, int] = {}
+    for n, f in plan.items():
+        role = al.classify(n).role
+        if role in ("routed_gate", "routed_up"):
+            key = "routed_gate_up_int4"
+        elif role == "routed_down":
+            key = "routed_down_int4" if f == al.FMT_INT4 else "routed_down_int8"
+        else:
+            key = "shared_experts" if role.startswith("shared_") else "lm_head"
+        by[key] = by.get(key, 0) + al.tensor_bytes(f, shapes[n])
+    assert by == {k: t[k] for k in by}
+    assert sum(by[k] for k in ("routed_gate_up_int4", "routed_down_int4", "routed_down_int8")) == t["routed_experts"]
+    assert sum(f == al.FMT_INT4 and al.classify(n).role == "routed_down" for n, f in plan.items()) == 32 * E35
+
+
+def test_v2_byte_lines_log_projected_and_actual_savings():
+    lines = "\n".join(pd.v2_byte_lines(None, None))
+    assert "down_i4_range 4:35 -> 32" in lines and "21,470,784,026" in lines and "20,397,042,202" in lines
+    assert "+1,073,741,824 B (+1.0000 GiB)" in lines and "-4,294,967,296 B (-4.0000 GiB)" in lines
+    rep = pd.PackReport()
+    rep.add("WHT-INT8-g128", 100)
+    rep.add("WHT-INT4-g128", 40)
+    tiny_tc = {"hidden_size": 128, "num_hidden_layers": 4, "num_experts": 8, "moe_intermediate_size": 256,
+               "shared_expert_intermediate_size": 128, "vocab_size": 512}
+    lines = "\n".join(pd.v2_byte_lines(tiny_tc, rep, down_i4_layers=(1, 2)))
+    assert "down_i4_range 1:2 -> 2" in lines and "WHT-INT8-g128 100 B (n=1)" in lines and "WHT-INT4-g128 40 B" in lines
+
+
+# --- end-to-end tiny v2 bundles -------------------------------------------------------------------------------------
+V2_TINY_CASES = [((1, 2), 8), ((0, 3), 4), (None, 8)]   # None: the 4:35 default (tiny trunk 0..3 -> all-INT8 down)
+
+
+@pytest.fixture(scope="module", params=V2_TINY_CASES, ids=["v2-1:2-lm8", "v2-0:3-lm4", "v2-default-lm8"])
+def tiny_v2_bundle(request, tiny_dir, tmp_path_factory):
+    rng, lmb = request.param
+    d = tmp_path_factory.mktemp(f"v2_{rng}_lm{lmb}".replace(" ", "").replace(",", "_"))
+    out, header, rep = _tiny_pack(tiny_dir, d, "tiny-v2.dynamo", profile="v2", lm_head_bits=lmb, down_i4_layers=rng)
+    return out, rng, lmb, rep
+
+
+def _predicted_dc_kernel(dn_bits: int, sh_bits: int) -> str:
+    """Mirror of `qwen4_graph.cpp` `dc_p6p_idx` (fused shared down in the routed down/combine kernel)."""
+    if dn_bits == 4 and sh_bits == 8:
+        return "qw4_dq_moe_dc_p6p_i4_sh8"
+    if dn_bits == sh_bits:
+        return {8: "qw4_dq_moe_dc_p6p_i8", 4: "qw4_dq_moe_dc_p6p_i4"}[dn_bits]
+    return "unfused"
+
+
+def test_tiny_v2_bundle_formats_layers_metadata_and_bytes(tiny_dir, tiny_v2_bundle):
+    out, rng, lmb, rep = tiny_v2_bundle
+    lo, hi = al.resolve_down_i4_layers("v2", rng)
+    tc = pq.scan_checkpoint(tiny_dir).text_config
+    L, E = tc["num_hidden_layers"], tc["num_experts"]
+    h = df.read_bundle_header(out)
+    assert h.format_version == 2 and h.weight_tier == 2 and h.flags == 1 << 4 and h.unwired_data_bytes > 0
+    kinds = _assert_profile_formats(out, "v2", lmb, down_i4_layers=rng)
+    tab = {d.name: (d, m) for d, m in pd.read_dynamoq_table(out)}
+    n_dn4 = 0
+    for li in range(L):
+        mid = lo <= li <= hi
+        dn_bits = set()
+        for e in range(E):
+            (gd, gm), (ud, um), (dd, dm) = (tab[_routed(li, e, p)] for p in _EXPERT_PROJ)
+            assert gm["bits"] == um["bits"] == 4 and gm["scale_dtype"] == um["scale_dtype"]
+            assert (dd.quant_kind, dd.dtype, dd.group_size, dm["bits"]) == ((14, 14, 128, 4) if mid else (13, 4, 128, 8))
+            N, K = dd.shape
+            assert dd.byte_length == N * K * dm["bits"] // 8 and dd.aux_bytes == N * (K // 128) * 2
+            dn_bits.add(dm["bits"])
+            n_dn4 += mid
+        assert len(dn_bits) == 1                                     # uniform per layer -> one dc kernel per layer
+        _, sm = tab[f"{LM}layers.{li}.mlp.shared_expert.down_proj.weight"]
+        assert sm["bits"] == 8
+        assert _predicted_dc_kernel(dn_bits.pop(), sm["bits"]) == \
+            ("qw4_dq_moe_dc_p6p_i4_sh8" if mid else "qw4_dq_moe_dc_p6p_i8")
+    for e in range(E):                                               # MTP: gate/up INT4, down never relaxed
+        assert kinds[_routed(0, e, "gate_proj", mtp=True)] == kinds[_routed(0, e, "up_proj", mtp=True)] == 14
+        assert kinds[_routed(0, e, "down_proj", mtp=True)] == 13
+    assert n_dn4 == sum(1 for li in range(L) if lo <= li <= hi) * E
+    plan = al.plan_formats({n: d.shape for n, (d, _) in tab.items() if d.quant_kind in (13, 14, 15)},
+                           profile="v2", lm_head_bits=lmb, down_i4_layers=rng)
+    for n, f in plan.items():
+        d, _ = tab[n]
+        assert d.byte_length + d.aux_bytes == al.tensor_bytes(f, d.shape), n
+    for name, qk in (("WHT-INT8-g128", 13), ("WHT-INT4-g128", 14)):
+        assert rep.bytes.get(name, 0) == sum(d.byte_length + d.aux_bytes for d, _ in tab.values() if d.quant_kind == qk)
+    meta = df.read_json_meta(out, h)
+    q = meta["quant"]
+    assert q["profile"] == "v2" and q["lm_head_bits"] == lmb and q["down_i4_layers"] == [lo, hi]
+    assert "int2_layers" not in q and q["scheme"] == "dynamoq-wht128-v1" and q["weight_has_1_over_b"] is True
+    assert meta["mtp"]["included"] is True and meta["ple"]["format"] == "dynamoq_row_int4"
+
+
+def test_tiny_v2_bundle_passes_validator_loader_and_dequant(tiny_dir, tiny_v2_bundle):
+    out = tiny_v2_bundle[0]
+    assert _assert_validator_rules(out) > 20
+    _assert_loader_invariants(out)
+    errs = _assert_dequant_close(out, pd.SourceReader(pq.scan_checkpoint(tiny_dir), allow_fp8_source=True))
+    assert errs[8] and errs[4] and 2 not in errs
+
+
+def test_tiny_v2_round_trip_equals_v1_except_relaxed_downs(tiny_dir, tiny_bundle, tiny_v2_bundle, tmp_path):
+    """Same seeds / quantiser: every tensor but the WHT-INT8 boundary + MTP routed downs is byte-identical to v1 (same
+    `lm_head_bits`), and the wired byte delta covers the INT8 - INT4 payload+scale delta of those downs. PLE identical."""
+    out, rng, lmb, _ = tiny_v2_bundle
+    v1 = tiny_bundle[0] if lmb == 8 else _tiny_pack(tiny_dir, tmp_path, "v1-lm4.dynamo", lm_head_bits=4)[0]
+    lo, hi = al.resolve_down_i4_layers("v2", rng)
+    A = {d.name: d for d, _ in pd.read_dynamoq_table(v1)}
+    ha, hb = df.read_bundle_header(v1), df.read_bundle_header(out)
+    relaxed_delta = 0
+    for d, _ in pd.read_dynamoq_table(out):
+        r = al.classify(d.name)
+        ad = A[d.name]
+        relaxed = r.role == "routed_down" and (r.is_mtp or not lo <= r.layer <= hi)
+        if relaxed:
+            assert (ad.quant_kind, d.quant_kind) == (14, 13), d.name
+            relaxed_delta += (d.byte_length + d.aux_bytes) - (ad.byte_length + ad.aux_bytes)
+            Wq = pd.dequantize_bundle_tensor(out, d.name)
+            Wv1 = pd.dequantize_bundle_tensor(v1, d.name)
+            W = pd.SourceReader(pq.scan_checkpoint(tiny_dir), allow_fp8_source=True).linear_f32(d.name)
+            assert np.linalg.norm(Wq - W) < np.linalg.norm(Wv1 - W)    # INT8 strictly closer than INT4
+            continue
+        assert (ad.quant_kind, ad.dtype, tuple(ad.shape)) == (d.quant_kind, d.dtype, tuple(d.shape)), d.name
+        assert df.read_tensor_payload(v1, ha, ad) == df.read_tensor_payload(out, hb, d), d.name
+        if d.aux_bytes:
+            assert df.read_tensor_payload(v1, ha, ad, aux=True) == df.read_tensor_payload(out, hb, d, aux=True), d.name
+    assert relaxed_delta > 0 and hb.data_bytes >= ha.data_bytes + relaxed_delta - 16384
+    assert hb.unwired_data_bytes == ha.unwired_data_bytes
+
+
+def test_v2_streams_from_bf16_stacked_checkpoint_and_cli_matches_api(bf16_stacked_dir, tmp_path, capsys):
+    a, b, c = tmp_path / "cli-v2.dynamo", tmp_path / "api-v2.dynamo", tmp_path / "cli-v2-default.dynamo"
+    assert pd.main([str(bf16_stacked_dir), str(a), "--profile", "v2", "--down-i4-range", "1:2"]) == 0
+    pd.pack_dynamoq(bf16_stacked_dir, b, profile="v2", down_i4_layers=(1, 2))
+    assert a.read_bytes() == b.read_bytes()                          # CLI == API
+    assert pd.main(["--source-dir", str(bf16_stacked_dir), "-o", str(c), "--profile", "v2", "--lm-head-bits", "4"]) == 0
+    printed = capsys.readouterr().out
+    assert "wrote" in printed and "WHT-INT8-g128" in printed and "[v2] down_i4_range 1:2 -> 2" in printed
+    assert "[v2]   actual packed: WHT-INT8-g128" in printed and "[v2] down_i4_range 4:35 -> 0" in printed
+    _assert_profile_formats(a, "v2", 8, down_i4_layers=(1, 2))
+    _assert_profile_formats(c, "v2", 4)
+    for out in (a, c):
+        assert _assert_validator_rules(out) > 20
+        _assert_loader_invariants(out)
+    assert df.read_json_meta(a)["quant"]["down_i4_layers"] == [1, 2]
+    assert df.read_json_meta(c)["quant"]["down_i4_layers"] == [4, 35]
+    errs = _assert_dequant_close(a, pd.SourceReader(pq.scan_checkpoint(bf16_stacked_dir)))
+    assert errs[8] and errs[4]
+    # tiny trunk 0..3 sits below the default 4:35 -> every trunk down INT8: larger than the 1:2 pack
+    assert df.read_bundle_header(c).data_bytes > df.read_bundle_header(a).data_bytes
+
+
+def test_v2_rejects_v1_planned_shards(tiny_dir, tmp_path):
+    """capture_hessians shards are planned as v1 (INT4 down): v2 must refuse an INT4 boundary-layer down shard."""
+    reader = pd.SourceReader(pq.scan_checkpoint(tiny_dir), allow_fp8_source=True)
+    n = _routed(0, 0, "down_proj")
+    r = al.classify(n)
+    ql = pd.quantize_linear(reader.linear_f32(n), reader.t[n].shape, al.FMT_INT4, seed=pd.seed_for(r, pd.DEFAULT_BASE_SEED))
+    pd.write_shard(tmp_path / "shards", "L0", [pd.dq_tensor_for(n, ql, r, base_seed=pd.DEFAULT_BASE_SEED)])
+    with pytest.raises(ValueError, match="down_i4_layers=\\(1, 2\\)"):
+        pd.build_dynamoq_tensors(tiny_dir, shards_dir=tmp_path / "shards", allow_fp8_source=True, profile="v2",
+                                 down_i4_layers=(1, 2))
+
+
+@pytest.mark.parametrize("argv_fn,msg", [
+    (lambda s, o: [s, o, "--down-i4-range", "4:35"], "only applies to profile 'v2'"),
+    (lambda s, o: [s, o, "--profile", "q4", "--down-i4-range", "4:35"], "only applies to profile 'v2'"),
+    (lambda s, o: [s, o, "--profile", "q3", "--down-i4-range", "4:35"], "only applies to profile 'v2'"),
+    (lambda s, o: [s, o, "--profile", "v2", "--routed-bits", "8"], "routed_bits=8 conflicts"),
+    (lambda s, o: [s, o, "--profile", "v2", "--routed-bits", "2"], "routed_bits=2 conflicts"),
+    (lambda s, o: [s, o, "--profile", "v2", "--q3-int2-range", "4:35"], "only applies to profiles"),
+    (lambda s, o: [s, o, "--profile", "v2", "--down-i4-range", "35:4"], "0 <= lo <= hi"),
+    (lambda s, o: [s, o, "--profile", "v2", "--down-i4-range", "4-35"], "must be LO:HI"),
+    (lambda s, o: [s, o, "--profile", "v2", "--down-i4-range", "a:b"], "two decimal integers"),
+    (lambda s, o: [s, o, "--profile", "v2", "--down-i4-range=-1:3"], "0 <= lo <= hi"),
+])
+def test_cli_v2_argument_errors(tmp_path, capsys, argv_fn, msg):
+    src, out = str(tmp_path / "src"), str(tmp_path / "o.dynamo")
+    with pytest.raises(SystemExit) as ei:
+        pd.main(argv_fn(src, out))
+    assert ei.value.code == 2 and msg in capsys.readouterr().err
+    assert not Path(out).exists()
+
+
+def test_cli_help_documents_the_v2_pack_command(capsys):
+    with pytest.raises(SystemExit):
+        pd.main(["--help"])
+    h = capsys.readouterr().out
+    assert "--down-i4-range" in h and "--profile v2 --down-i4-range 4:35" in h
+    assert ".worktrees/weights/Qwen4-35B-A3B" in h and "--ple-format row_int4" in h
+
+
+# ---------------------------------------------------------------------------
+# nd16-v3 SoloSpec pipeline (`tools/train/solospec/run_nd16_v3_pipeline.py`): prompts, --dry-run, CLI validation
+# ---------------------------------------------------------------------------
+from tools.train.nax_draft16 import gen_onpolicy_corpus as _gc  # noqa: E402
+from tools.train.solospec import run_nd16_v3_pipeline as nd3  # noqa: E402
+
+
+def test_nd16_v3_prompts_balanced_unique_deterministic():
+    for n in (256, 384, 512, 259):
+        rows = nd3.build_prompts(n, seed=7)
+        rep = nd3.check_diversity(rows)
+        assert rep["n"] == n == rep["unique"] and set(rep["counts"]) == set(nd3.DOMAINS)
+        assert rep["max"] - rep["min"] <= 1 and rep["min"] >= n // 8
+        assert all(r["prompt"] == nd3.chat_template(r["user"]) for r in rows)
+        assert {r["kind"] for r in rows[:64]} == set(nd3.DOMAINS)        # interleaved: any prefix is multi-domain
+    assert nd3.DOMAINS == ("math", "code", "json", "reasoning", "chat", "prose", "summarization", "file_edit")
+    assert nd3.build_prompts(256, seed=1) == nd3.build_prompts(256, seed=1)
+    assert nd3.build_prompts(256, seed=1) != nd3.build_prompts(256, seed=2)
+    for bad in (0, 8, nd3.MIN_PROMPTS - 1, nd3.MAX_PROMPTS + 1):
+        with pytest.raises(nd3.PipelineError):
+            nd3.build_prompts(bad)
+    with pytest.raises(nd3.PipelineError, match="unbalanced"):
+        nd3.check_diversity([r for r in nd3.build_prompts(256) if r["kind"] != "json"][:100])
+
+
+def test_nd16_v3_prompts_never_contain_benchmark_prompts(tmp_path):
+    rows = nd3.build_prompts(512, seed=0)
+    roots = nd3.leak_roots()
+    assert _gc.REPO / "tools" / "eval" in roots
+    assert nd3.check_contamination(rows, roots) == 512                 # tools/eval + BetterBench (when present)
+    assert not _gc.find_leaks([r["user"] for r in rows], roots)
+    # a planted benchmark copy of one prompt (exact) and an 8-gram overlap must both abort the pipeline
+    bench = tmp_path / "betterbench"
+    bench.mkdir()
+    (bench / "suite.jsonl").write_text(json.dumps({"prompt": rows[5]["user"]}) + "\n")
+    words = _gc.normalize(rows[77]["user"]).split()
+    assert len(words) >= 8
+    (bench / "other.txt").write_text("preamble " + " ".join(words[:8]) + " tail\n")
+    hits = _gc.find_leaks([r["user"] for r in rows], [bench])
+    assert {i for i, _ in hits} >= {5, 77}
+    with pytest.raises(_gc.LeakageError):
+        nd3.check_contamination(rows, [bench])
+    assert nd3.leak_roots([bench], no_default=True) == [bench]
+    assert nd3.leak_roots([tmp_path / "missing"], no_default=True) == []
+
+
+def _nd3_stubs(tmp_path: Path) -> dict[str, Path]:
+    s = {"bench": tmp_path / "bin" / "dynamo-bench", "target": tmp_path / "w" / "target.dynamo",
+         "tok": tmp_path / "w" / "Qwen4-35B-A3B", "drafter": tmp_path / "w" / "Dflash2", "out_dir": tmp_path / "w"}
+    for k in ("tok", "drafter"):
+        s[k].mkdir(parents=True, exist_ok=True)
+    for k in ("bench", "target"):
+        s[k].parent.mkdir(parents=True, exist_ok=True)
+        s[k].write_bytes(b"stub")
+    return s
+
+
+def _nd3_argv(tmp_path: Path, s: dict[str, Path], *extra: str) -> list[str]:
+    return ["--work-dir", str(tmp_path / "work"), "--bench-bin", str(s["bench"]), "--target", str(s["target"]),
+            "--tokenizer-dir", str(s["tok"]), "--target-dir", str(s["tok"]), "--drafter-dir", str(s["drafter"]),
+            "--out", str(s["out_dir"] / "qwen4-35b-a3b-nd16-v3.dynamo"), "--no-default-leak-roots",
+            "--n-prompts", "256", *extra]
+
+
+@pytest.fixture
+def no_subprocess(monkeypatch):
+    calls: list = []
+
+    def boom(*a, **k):
+        calls.append(a)
+        raise AssertionError(f"--dry-run must not spawn a subprocess: {a}")
+
+    monkeypatch.setattr(nd3.subprocess, "run", boom)
+    return calls
+
+
+def _plan(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "work" / "plan.json").read_text())
+
+
+def _step(plan: dict, name: str) -> list[str]:
+    (st,) = [s for s in plan["steps"] if s["name"] == name]
+    return st["argv"]
+
+
+def _flag(argv: Sequence[str], flag: str) -> str:
+    return argv[argv.index(flag) + 1]
+
+
+def test_nd16_v3_dry_run_local_backend(tmp_path, no_subprocess, capsys):
+    s = _nd3_stubs(tmp_path)
+    assert nd3.main(_nd3_argv(tmp_path, s, "--dry-run", "--backend", "local")) == 0
+    assert not no_subprocess
+    out = capsys.readouterr().out
+    assert "dry-run OK" in out and "0 leaks" in out
+    lines = (tmp_path / "work" / "prompts.jsonl").read_text().splitlines()
+    assert len(lines) == 256 and {json.loads(x)["kind"] for x in lines} == set(nd3.DOMAINS)
+    plan = _plan(tmp_path)
+    assert plan["dry_run"] is True and plan["missing"] == [] and plan["host"] == "endor"
+    assert [st["name"] for st in plan["steps"]] == ["prompts", "tapdump", "convert", "train", "pack"]
+    tap = _step(plan, "tapdump")
+    assert tap[:5] == ["fleetq", "run", "--host", "endor", "--expect"] and "--load" in tap
+    assert tap[tap.index("--") + 1] == str(s["bench"]) and _flag(tap, "--mode") == "tap-dump"
+    assert _flag(tap, "--prompts-file").endswith("prompts.jsonl") and "--skip-existing" in tap
+    conv = _step(plan, "convert")
+    assert _flag(conv, "--block-size") == "16" and _flag(conv, "--save-ckpt").endswith("nd16_v3_init.pt")
+    tr = _step(plan, "train")
+    tr = tr[tr.index("--") + 1:]
+    assert tr[1:3] == ["-m", "tools.train.solospec.train_nd16_solospec"]
+    want = {"--block-size": "16", "--carry-topk": "8", "--carry-beta": "0.5", "--carry-prob": "0.5",
+            "--el-weight": "2.7", "--ce-weight": "0.3", "--qat-start-frac": "0.75", "--steps": "2000",
+            "--batch-size": "4", "--device": "mps", "--target-bundle": str(s["target"])}
+    assert {k: _flag(tr, k) for k in want} == want and float(_flag(tr, "--lr")) == 3e-5
+    pk = _step(plan, "pack")
+    assert pk[1:3] == ["-m", "tools.train.nax_draft16.pack_nd16"] and _flag(pk, "--ckpt").endswith("ckpt_best.pt")
+    assert _flag(pk, "--out").endswith("qwen4-35b-a3b-nd16-v3.dynamo")
+    assert (_flag(pk, "--carry-topk"), _flag(pk, "--carry-beta")) == ("8", "0.5")
+
+
+def test_nd16_v3_dry_run_spark_backend(tmp_path, no_subprocess):
+    s = _nd3_stubs(tmp_path)
+    assert nd3.main(_nd3_argv(tmp_path, s, "--dry-run", "--backend", "spark", "--host", "spark2",
+                              "--expect-train", "300", "--min-avail-gb", "50")) == 0
+    assert not no_subprocess
+    plan = _plan(tmp_path)
+    names = [st["name"] for st in plan["steps"]]
+    assert names[:3] == ["prompts", "tapdump", "convert"] and names[-1] == "pack"
+    assert names.index("spark-guard") < names.index("sync-taps") < names.index("train") < names.index("fetch-ckpt")
+    pre = [st["argv"] for st in plan["steps"] if st["name"] == "spark-preflight"]
+    assert pre == [["ssh", "spark2", "free", "-g"], ["ssh", "spark2", "systemctl", "is-active", "earlyoom"]]
+    tr = _step(plan, "train")
+    assert tr[:7] == ["fleetq", "run", "--host", "spark2", "--expect", "300", "--load"] and "--mem" in tr
+    ssh = tr[tr.index("--") + 1:]
+    assert ssh[:2] == ["ssh", "spark2"]
+    remote = ssh[2]
+    assert remote.startswith('test "$(systemctl is-active earlyoom)" = active && cd nd16-v3 && PYTHONPATH=repo ')
+    for frag in ("--embed-npz init/embed_rows.npz", "--device cuda", "--block-size 16", "--carry-topk 8",
+                 "--el-weight 2.7", "--ce-weight 0.3", "--qat-start-frac 0.75", "--steps 2000", "--lr 3e-05",
+                 "--ckpt-dir out/ckpt", "--taps-dir taps", "--init-ckpt init/nd16_v3_init.pt"):
+        assert frag in remote, frag
+    assert "--target-bundle" not in remote
+    sync = {st["name"]: st["argv"] for st in plan["steps"] if st["name"].startswith("sync-")}
+    assert sync["sync-taps"][-1] == "spark2:nd16-v3/taps/" and sync["sync-embed"][-1].endswith("embed_rows.npz")
+    assert _step(plan, "fetch-ckpt")[-2] == "spark2:nd16-v3/out/ckpt/ckpt_best.pt"
+
+
+def test_nd16_v3_dry_run_reports_missing_inputs(tmp_path, no_subprocess, capsys):
+    argv = ["--work-dir", str(tmp_path / "work"), "--bench-bin", str(tmp_path / "nope"), "--target",
+            str(tmp_path / "nope.dynamo"), "--tokenizer-dir", str(tmp_path / "x"), "--target-dir", str(tmp_path / "x"),
+            "--drafter-dir", str(tmp_path / "y"), "--out", str(tmp_path / "nodir" / "o.dynamo"),
+            "--no-default-leak-roots", "--dry-run"]
+    assert nd3.main(argv) == 2
+    err = capsys.readouterr().err
+    for what in ("dynamo-bench binary", "target bundle", "tokenizer dir", "Dflash2 drafter dir", "output dir"):
+        assert what in err, what
+    assert not no_subprocess and (tmp_path / "work" / "plan.json").exists()
+    # without --dry-run the same config fails up front: nothing generated, nothing run
+    assert nd3.main([a for a in argv if a != "--dry-run"] + ["--work-dir", str(tmp_path / "w2")]) == 2
+    assert not (tmp_path / "w2").exists() and not no_subprocess
+
+
+@pytest.mark.parametrize("extra,msg", [
+    (["--backend", "spark"], "needs --host"),
+    (["--backend", "local", "--host", "spark2"], "--host only applies"),
+    (["--stages", "prompts,bogus"], "--stages"),
+    (["--stages", ""], "--stages"),
+    (["--n-prompts", "10"], "--n-prompts"),
+    (["--n-prompts", "100000"], "--n-prompts"),
+    (["--out", "x.bin"], ".dynamo"),
+    (["--steps", "0"], "--steps"),
+    (["--lr", "0"], "--lr"),
+    (["--min-avail-gb", "-1"], "--min-avail-gb"),
+])
+def test_nd16_v3_cli_validation(tmp_path, no_subprocess, capsys, extra, msg):
+    s = _nd3_stubs(tmp_path)
+    assert nd3.main(_nd3_argv(tmp_path, s, "--dry-run", *extra)) == 2
+    assert msg in capsys.readouterr().err and not no_subprocess
+
+
+def test_nd16_v3_argparse_rejects_unknown_backend(capsys):
+    with pytest.raises(SystemExit) as ei:
+        nd3.main(["--backend", "cloud", "--dry-run"])
+    assert ei.value.code == 2 and "invalid choice" in capsys.readouterr().err
+
+
+def test_nd16_v3_spark_oom_guard_and_ckpt_pick(tmp_path, capsys):
+    free = ("               total        used        free      shared  buff/cache   available\n"
+            "Mem:             119          30          60           0          28          88\n"
+            "Swap:             15           0          15\n")
+    assert nd3.parse_free_g(free) == 88
+    assert nd3.check_spark_guard(free, "active\n") == 88
+    assert nd3.check_spark_guard(free, "active", min_avail_gb=88) == 88
+    with pytest.raises(nd3.PipelineError, match="only 88 GB"):
+        nd3.check_spark_guard(free, "active", min_avail_gb=89)
+    for eo in ("inactive\n", "failed", "", "unknown"):
+        with pytest.raises(nd3.PipelineError, match="earlyoom"):
+            nd3.check_spark_guard(free, eo)
+    for bad in ("", "garbage", "Mem: 1 2 3"):
+        with pytest.raises(nd3.PipelineError):
+            nd3.parse_free_g(bad)
+    assert nd3.SPARK_MIN_AVAIL_GB == 43
+    d = tmp_path / "ckpt"
+    d.mkdir()
+    with pytest.raises(nd3.PipelineError):
+        nd3.pick_ckpt(d)
+    (d / "ckpt_last.pt").write_bytes(b"x")
+    assert nd3.pick_ckpt(d).name == "ckpt_last.pt" and "WARNING" in capsys.readouterr().err
+    (d / "ckpt_best.pt").write_bytes(b"x")
+    assert nd3.pick_ckpt(d).name == "ckpt_best.pt"
+    with pytest.raises(nd3.PipelineError):
+        nd3.train_cmd("py", ["t"], "i.pt", "o.dynamo", "c", device="cpu")
+    with pytest.raises(nd3.PipelineError):
+        nd3.train_cmd("py", ["t"], "i.pt", "o.dynamo", "c", device="cpu", target_bundle="a", embed_npz="b")
+
+
+def test_nd16_v3_real_run_executes_steps_in_order(tmp_path, monkeypatch):
+    """Without --dry-run (prompts + tap-dump only, --no-fleetq) the bench command really is dispatched once."""
+    s = _nd3_stubs(tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(nd3.subprocess, "run", lambda argv, **k: calls.append(list(argv)))
+    assert nd3.main(_nd3_argv(tmp_path, s, "--stages", "prompts,tapdump", "--no-fleetq")) == 0
+    assert len(calls) == 1 and calls[0][0] == str(s["bench"]) and "tap-dump" in calls[0]
+    assert len((tmp_path / "work" / "prompts.jsonl").read_text().splitlines()) == 256
+    assert _plan(tmp_path)["dry_run"] is False

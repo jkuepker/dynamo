@@ -4,9 +4,10 @@ Single source of truth (imported by `capture_hessians.py` and `pack_dynamoq.py`)
 
   * `classify(name)`            tensor name -> `TensorRole` (role, layer, expert, activation-rotation group)
   * `default_format(role)`      the spec §3.3 reference allocation + hard precision floor (`profile="v1"`), the
-                                `DynamoQ-Q4` preset (`profile="q4"`) or the layer-allocated `DynamoQ-Q3` presets
-                                (`profile="q3"` / `"q3-lite"`, INT2 middle-layer routed experts, `int2_layers`);
-                                `lm_head_bits` 8 | 4 in all of them
+                                `DynamoQ-Q4` preset (`profile="q4"`), the layer-allocated `DynamoQ-Q3` presets
+                                (`profile="q3"` / `"q3-lite"`, INT2 middle-layer routed experts, `int2_layers`) or the
+                                hybrid-down `DynamoQ-v2` preset (`profile="v2"`, INT4 middle-layer routed down,
+                                `down_i4_layers`); `lm_head_bits` 8 | 4 in all of them
   * `reference_allocation(tc)`  the §3.3 byte table (sums to 20,397,042,202 B for the 35B text trunk; `profile=`
                                 re-prices it for `q4` / `q3` / `q3-lite`)
   * `solve_allocation(...)`     multiple-choice knapsack over {BF16, WHT-INT8, WHT-INT4, WHT-INT2}:
@@ -182,8 +183,17 @@ def classify(name: str) -> TensorRole:
 # profile lm_head is WHT-INT8 (`lm_head_bits = 8`, default) or WHT-INT4 (`lm_head_bits = 4`), `ple_table` is
 # `DynamoQ_Row_Int4` and the §3.3 hard precision floor stays BF16.  `q4` / `q3*` pin the routed experts (to 4 bits,
 # resp. the INT2/INT4 layer split): any other `routed_bits` is a ValueError.
-PROFILES = ("v1", "q4", "q3", "q3-lite")
+#
+# `v2` ("DynamoQ-v2", sensitivity-guided hybrid `down_proj`): the v1 INT8 quality floor for *every* shared / GDN /
+# attention linear and lm_head, routed gate/up WHT-INT4-g128, and routed `down_proj` WHT-INT4-g128 only on the middle
+# trunk layers `lo <= layer <= hi` (default 4..35, `down_i4_layers` / `--down-i4-range LO:HI`); the boundary trunk
+# layers and every `mtp.layers.*` routed `down_proj` stay WHT-INT8-g128.  All experts of one layer share their down
+# width, so the C++ loader's per-layer `bits_mask_dn` is uniform: middle layers take the `i4 + sh8` fused down/combine
+# path (`qw4_dq_moe_dc_p6p_i4_sh8` & co.), boundary layers the `i8` one (`qw4_dq_moe_dc_p6p_i8`).  No new header /
+# descriptor flag is needed: every tensor's width is self-described by its descriptor + `DynamoQMeta`.
+PROFILES = ("v1", "q4", "q3", "q3-lite", "v2")
 LM_HEAD_BITS = (8, 4)
+V2_DOWN_I4_LAYERS: tuple[int, int] = (4, 35)
 _Q4_ROLES = frozenset(("routed_gate", "routed_up", "routed_down", "shared_gate", "shared_up", "shared_down",
                        "gdn_qkv", "gdn_z", "gdn_out", "attn_q", "attn_o"))
 _ROUTED_ROLES = frozenset(("routed_gate", "routed_up", "routed_down"))
@@ -216,16 +226,52 @@ def _check_int2_layers(rng: Any) -> tuple[int, int]:
 
 
 def resolve_int2_layers(profile: str, int2_layers: Sequence[int] | None = None) -> tuple[int, int] | None:
-    """Effective inclusive INT2 trunk-layer range: `None` for `v1` / `q4`, the profile default or `int2_layers`."""
+    """Effective inclusive INT2 trunk-layer range: `None` for `v1` / `q4` / `v2`, the profile default or `int2_layers`."""
     if profile not in Q3_INT2_LAYERS:
         return None
     return Q3_INT2_LAYERS[profile] if int2_layers is None else _check_int2_layers(int2_layers)
 
 
+def _check_down_i4_layers(rng: Any) -> tuple[int, int]:
+    if not isinstance(rng, (tuple, list)) or len(rng) != 2 or \
+            not all(isinstance(x, int) and not isinstance(x, bool) for x in rng):
+        raise ValueError(f"down_i4_layers must be a (lo, hi) pair of ints, got {rng!r}")
+    lo, hi = int(rng[0]), int(rng[1])
+    if lo < 0 or hi < lo:
+        raise ValueError(f"down_i4_layers must satisfy 0 <= lo <= hi, got ({lo}, {hi})")
+    return lo, hi
+
+
+def parse_down_i4_range(spec: str) -> tuple[int, int]:
+    """`"LO:HI"` (inclusive trunk layers) -> `(LO, HI)`; ValueError on anything else (CLI `--down-i4-range`)."""
+    parts = str(spec).split(":")
+    if len(parts) != 2:
+        raise ValueError(f"down_i4 layer range must be LO:HI, got {spec!r}")
+    try:
+        lo, hi = int(parts[0], 10), int(parts[1], 10)
+    except ValueError:
+        raise ValueError(f"down_i4 layer range must be two decimal integers LO:HI, got {spec!r}") from None
+    return _check_down_i4_layers((lo, hi))
+
+
+def resolve_down_i4_layers(profile: str, down_i4_layers: Sequence[int] | None = None) -> tuple[int, int] | None:
+    """Effective inclusive WHT-INT4 routed-`down_proj` trunk-layer range: `None` unless `profile == "v2"`."""
+    if profile != "v2":
+        return None
+    return V2_DOWN_I4_LAYERS if down_i4_layers is None else _check_down_i4_layers(down_i4_layers)
+
+
+def is_v2_down_i4(role: TensorRole, rng: tuple[int, int]) -> bool:
+    """`True` iff `role` is a *trunk* routed `down_proj` inside the inclusive range (MTP experts never relax)."""
+    return (role.role == "routed_down" and not role.is_mtp and role.layer is not None
+            and rng[0] <= role.layer <= rng[1])
+
+
 def check_profile(profile: str = "v1", lm_head_bits: int = 8, routed_bits: int = 4,
-                  int2_layers: Sequence[int] | None = None) -> None:
-    """Raise `ValueError` for an unknown profile / lm_head width, a `routed_bits` that contradicts `q4` / `q3*`, or an
-    `int2_layers` range that is malformed or given to a profile without INT2 layers."""
+                  int2_layers: Sequence[int] | None = None, down_i4_layers: Sequence[int] | None = None) -> None:
+    """Raise `ValueError` for an unknown profile / lm_head width, a `routed_bits` that contradicts `q4` / `q3*` / `v2`,
+    an `int2_layers` range that is malformed or given to a profile without INT2 layers, or a `down_i4_layers` range
+    that is malformed or given to any profile but `v2`."""
     if profile not in PROFILES:
         raise ValueError(f"unknown DynamoQ profile {profile!r} (expected one of {PROFILES})")
     if lm_head_bits not in LM_HEAD_BITS:
@@ -235,22 +281,35 @@ def check_profile(profile: str = "v1", lm_head_bits: int = 8, routed_bits: int =
     if profile in Q3_INT2_LAYERS and routed_bits != 4:
         raise ValueError(f"profile {profile!r} pins routed experts (WHT-INT2-g128 middle / WHT-INT4-g128 boundary "
                          f"trunk layers); routed_bits={routed_bits} conflicts (use int2_layers / --q3-int2-range)")
+    if profile == "v2" and routed_bits != 4:
+        raise ValueError(f"profile 'v2' pins routed experts (gate/up WHT-INT4-g128, down WHT-INT4-g128 middle / "
+                         f"WHT-INT8-g128 boundary + MTP layers); routed_bits={routed_bits} conflicts "
+                         f"(use down_i4_layers / --down-i4-range)")
     if int2_layers is not None:
         if profile not in Q3_INT2_LAYERS:
             raise ValueError(f"int2_layers / --q3-int2-range only applies to profiles {Q3_PROFILES}, "
                              f"not {profile!r}")
         _check_int2_layers(int2_layers)
+    if down_i4_layers is not None:
+        if profile != "v2":
+            raise ValueError(f"down_i4_layers / --down-i4-range only applies to profile 'v2', not {profile!r}")
+        _check_down_i4_layers(down_i4_layers)
 
 
 def default_format(role: TensorRole, *, routed_bits: int = 4, profile: str = "v1", lm_head_bits: int = 8,
-                   int2_layers: Sequence[int] | None = None) -> Fmt:
-    """Reference allocation for one tensor (spec §3.3, or the `q4` / `q3` / `q3-lite` preset).  `ple_table` ->
+                   int2_layers: Sequence[int] | None = None, down_i4_layers: Sequence[int] | None = None) -> Fmt:
+    """Reference allocation for one tensor (spec §3.3, or the `q4` / `q3` / `q3-lite` / `v2` preset).  `ple_table` ->
     `DynamoQ_Row_Int4`, floor -> BF16, lm_head -> WHT-INT`lm_head_bits`."""
-    check_profile(profile, lm_head_bits, routed_bits, int2_layers)
+    check_profile(profile, lm_head_bits, routed_bits, int2_layers, down_i4_layers)
     if role.role == "ple_table":
         return FMT_ROW_INT4
     if role.role == "lm_head":
         return {8: FMT_INT8, 4: FMT_INT4}[lm_head_bits]
+    if profile == "v2" and role.role in _ROUTED_ROLES:
+        if role.role != "routed_down":
+            return FMT_INT4
+        rng = resolve_down_i4_layers(profile, down_i4_layers)
+        return FMT_INT4 if is_v2_down_i4(role, rng) else FMT_INT8  # type: ignore[arg-type]
     if profile in Q3_INT2_LAYERS and role.role in _ROUTED_ROLES:
         lo, hi = resolve_int2_layers(profile, int2_layers)  # type: ignore[misc]
         # MTP experts are never INT2 (their layer index is the MTP slot, not a trunk layer)
@@ -267,15 +326,17 @@ def default_format(role: TensorRole, *, routed_bits: int = 4, profile: str = "v1
 
 def plan_formats(shapes: Mapping[str, Sequence[int]], *, routed_bits: int = 4,
                  overrides: Mapping[str, Fmt] | None = None, profile: str = "v1",
-                 lm_head_bits: int = 8, int2_layers: Sequence[int] | None = None) -> dict[str, Fmt]:
+                 lm_head_bits: int = 8, int2_layers: Sequence[int] | None = None,
+                 down_i4_layers: Sequence[int] | None = None) -> dict[str, Fmt]:
     """Default per-tensor formats.  A tensor whose `K % 128 != 0` (cannot carry a WHT-128) falls back to BF16.
     Explicit `overrides` win over the profile preset."""
-    check_profile(profile, lm_head_bits, routed_bits, int2_layers)
+    check_profile(profile, lm_head_bits, routed_bits, int2_layers, down_i4_layers)
     out: dict[str, Fmt] = {}
     for name, shp in shapes.items():
         r = classify(name)
         f = (overrides or {}).get(name) or default_format(r, routed_bits=routed_bits, profile=profile,
-                                                          lm_head_bits=lm_head_bits, int2_layers=int2_layers)
+                                                          lm_head_bits=lm_head_bits, int2_layers=int2_layers,
+                                                          down_i4_layers=down_i4_layers)
         if f.rotated and (len(shp) != 2 or int(shp[-1]) % WHT_BLOCK):
             f = FMT_BF16
         out[name] = f
@@ -290,25 +351,37 @@ def _int_bytes(params: int, bits: int, group: int = 128) -> int:
 
 
 def reference_allocation(tc: Mapping[str, Any] | None = None, *, profile: str = "v1", lm_head_bits: int = 8,
-                         int2_layers: Sequence[int] | None = None) -> dict[str, int]:
+                         int2_layers: Sequence[int] | None = None,
+                         down_i4_layers: Sequence[int] | None = None) -> dict[str, int]:
     """Per-group byte table for the *35B* geometry (or any `tc`); the `wired_trunk` row is the sum of the component
     rows (trunk only: no `mtp.*`, no alignment padding).  `profile="v1"` is the §3.3 table (20,397,042,202 B);
-    `q4` / `q3` / `q3-lite` re-price the quantizable rows.  For `q3*` the informational rows `routed_experts_int2` /
-    `routed_experts_int4` (and `int2_layers`, the number of INT2 trunk layers) split `routed_experts` and are *not*
-    part of the `wired_trunk` sum."""
-    check_profile(profile, lm_head_bits, 4, int2_layers)
+    `q4` / `q3` / `q3-lite` / `v2` re-price the quantizable rows.  For `q3*` the informational rows
+    `routed_experts_int2` / `routed_experts_int4` (and `int2_layers`, the number of INT2 trunk layers) split
+    `routed_experts`; for `v2` the rows `routed_gate_up_int4` / `routed_down_int4` / `routed_down_int8` (and
+    `down_i4_layers`, the number of INT4-down trunk layers) do.  Informational rows are *not* part of `wired_trunk`."""
+    check_profile(profile, lm_head_bits, 4, int2_layers, down_i4_layers)
     if tc is None:
         tc = {"hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "moe_intermediate_size": 512,
               "shared_expert_intermediate_size": 512, "vocab_size": 248320, "hc_count": 4}
     D, L, E = int(tc["hidden_size"]), int(tc["num_hidden_layers"]), int(tc["num_experts"])
     I, Is, V = int(tc["moe_intermediate_size"]), int(tc["shared_expert_intermediate_size"]), int(tc["vocab_size"])
-    dense_bits = 8 if profile == "v1" else 4
+    dense_bits = 8 if profile in ("v1", "v2") else 4
     per_layer_routed = E * 3 * I * D
     shared = L * 3 * Is * D
     rng = resolve_int2_layers(profile, int2_layers)
     n_int2 = 0 if rng is None else sum(1 for li in range(L) if rng[0] <= li <= rng[1])
     routed_int2 = _int_bytes(n_int2 * per_layer_routed, 2)
     routed_int4 = _int_bytes((L - n_int2) * per_layer_routed, 4)
+    v2_rows: dict[str, int] = {}
+    drng = resolve_down_i4_layers(profile, down_i4_layers)
+    if drng is not None:
+        per_layer_down = E * I * D
+        n_dn4 = sum(1 for li in range(L) if drng[0] <= li <= drng[1])
+        v2_rows = {"routed_gate_up_int4": _int_bytes(L * 2 * per_layer_down, 4),
+                   "routed_down_int4": _int_bytes(n_dn4 * per_layer_down, 4),
+                   "routed_down_int8": _int_bytes((L - n_dn4) * per_layer_down, 8)}
+        routed_int4 = sum(v2_rows.values())  # gate/up INT4 + down INT4/INT8 split (n_int2 == 0 for v2)
+        v2_rows["down_i4_layers"] = n_dn4
     rows = {
         "routed_experts": routed_int2 + routed_int4,
         "gdn_qkv_z_out": _int_bytes(1_006_632_960, dense_bits) if D == 2048 and L == 40 else 0,
@@ -323,7 +396,32 @@ def reference_allocation(tc: Mapping[str, Any] | None = None, *, profile: str = 
     rows["ple_unwired_row_int4"] = 160_003_584 * (128 // 2 + 2) if D == 2048 else 0
     if rng is not None:
         rows.update({"routed_experts_int2": routed_int2, "routed_experts_int4": routed_int4, "int2_layers": n_int2})
+    rows.update(v2_rows)
     return rows
+
+
+def v2_byte_report(tc: Mapping[str, Any] | None = None, *, lm_head_bits: int = 8,
+                   down_i4_layers: Sequence[int] | None = None) -> dict[str, Any]:
+    """Projected `wired_trunk` bytes of `v2` vs the two `v1` baselines (trunk only, no MTP / alignment):
+
+    * `v1`               -- spec §3.3 reference (`routed_bits = 4`: every routed down already WHT-INT4); `v2` is
+                            *larger* by the INT8 boundary-layer downs (`delta_vs_v1 > 0`).
+    * `v1_down_int8`     -- `v1` with every routed `down_proj` WHT-INT8 (the "all-INT8 down" quality floor); `v2`
+                            saves exactly `n_i4_layers * (INT8 - INT4 down bytes per layer)`.
+    `delta_*` are `v2 - baseline` (negative = saving)."""
+    v2 = reference_allocation(tc, profile="v2", lm_head_bits=lm_head_bits, down_i4_layers=down_i4_layers)
+    v1 = reference_allocation(tc, profile="v1", lm_head_bits=lm_head_bits)
+    v1_dn8 = v1["wired_trunk"] + _int_bytes(_down_params(tc), 8) - _int_bytes(_down_params(tc), 4)
+    return {"down_i4_range": list(resolve_down_i4_layers("v2", down_i4_layers)),  # type: ignore[arg-type]
+            "down_i4_layers": v2["down_i4_layers"], "v2_wired_trunk": v2["wired_trunk"],
+            "v1_wired_trunk": v1["wired_trunk"], "v1_down_int8_wired_trunk": v1_dn8,
+            "delta_vs_v1": v2["wired_trunk"] - v1["wired_trunk"],
+            "delta_vs_v1_down_int8": v2["wired_trunk"] - v1_dn8}
+
+
+def _down_params(tc: Mapping[str, Any] | None) -> int:
+    t = tc or {"hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "moe_intermediate_size": 512}
+    return int(t["num_hidden_layers"]) * int(t["num_experts"]) * int(t["moe_intermediate_size"]) * int(t["hidden_size"])
 
 
 # ---------------------------------------------------------------------------
