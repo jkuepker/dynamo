@@ -43,7 +43,7 @@ std::string lower_str(std::string s) {
     return s;
 }
 
-constexpr const char* kNd16KernelNames[12] = {
+constexpr const char* kNd16KernelNames[13] = {
     "qw4_nd16_group_rms",
     "qw4_nd16_rmsnorm",
     "qw4_nd16_qk_rope_kv",
@@ -56,7 +56,23 @@ constexpr const char* kNd16KernelNames[12] = {
     "qw4_nd16_gemm_nax_i4_sg32",
     "qw4_nd16_gemm_nax_i4_sg128",
     "qw4_nd16_copy_strided",
+    "qw4_nd16_dyn_conv",
 };
+
+// v2 dynamic-conv geometry gate (shared by the JSON parser and the synthetic bench constructor).
+Status validate_nd16_dyn_conv(const NaxDraft16Config& c) {
+    if (!c.has_dyn_conv) return Status::Ok();
+    if (c.conv_group_size == 0u || c.hidden % c.conv_group_size != 0u) {
+        return nd16_fmt("has_dyn_conv requires conv_group_size > 0 and hidden % conv_group_size == 0");
+    }
+    if (c.conv_kp_dim != 4u * (c.hidden / c.conv_group_size)) {
+        return nd16_fmt("has_dyn_conv requires conv_kp_dim == 4 * (hidden / conv_group_size)");
+    }
+    if (c.conv_kp_dim % QW4_ND16_GK != 0u) {
+        return nd16_fmt("conv_kp_dim must be a multiple of 128");
+    }
+    return Status::Ok();
+}
 
 Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
     format::JsonMeta j;
@@ -118,6 +134,29 @@ Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
         c.target_config_sha256 = lower_str(sha);
     }
 
+    // v2 / DFlash2-NAX extensions (every key optional; absent == exact v1 behaviour).
+    if (j.has("/drafter/direct_kv_ingest")) {
+        ND16_TRY(j.get_bool("/drafter/direct_kv_ingest", &b));
+        c.direct_kv_ingest = b;
+    }
+    c.use_group_rms = !c.direct_kv_ingest;
+    if (j.has("/drafter/use_group_rms")) {
+        ND16_TRY(j.get_bool("/drafter/use_group_rms", &b));
+        c.use_group_rms = b;
+    }
+    if (j.has("/drafter/has_dyn_conv")) {
+        ND16_TRY(j.get_bool("/drafter/has_dyn_conv", &b));
+        c.has_dyn_conv = b;
+    }
+    if (j.has("/drafter/conv_group_size")) {
+        ND16_TRY(j.get_u64("/drafter/conv_group_size", &u));
+        c.conv_group_size = static_cast<uint32_t>(u);
+    }
+    if (j.has("/drafter/conv_kp_dim")) {
+        ND16_TRY(j.get_u64("/drafter/conv_kp_dim", &u));
+        c.conv_kp_dim = static_cast<uint32_t>(u);
+    }
+
     c.num_taps = 0;
     for (uint32_t i = 0; i < kDfMaxTaps; ++i) {
         std::string ptr = "/drafter/taps/" + std::to_string(i);
@@ -139,6 +178,7 @@ Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
     if (c.block_size == 0u || c.block_size > kNd16BlockSize) {
         return nd16_err(ErrorCode::Unsupported, "block must be in 1..16");
     }
+    ND16_TRY(validate_nd16_dyn_conv(c));
     *out = c;
     return Status::Ok();
 }
@@ -208,6 +248,8 @@ void Qwen4NaxDraft16::for_each_buffer(void (*fn)(const MetalBuffer&, void*), voi
 
 Status Qwen4NaxDraft16::init_pipelines_and_scratch(MetalDevice& dev, uint32_t slots, uint32_t residency_shard,
                                                    bool wire_weights) {
+    static_assert(sizeof(kNd16KernelNames) / sizeof(kNd16KernelNames[0]) == PipeCount,
+                  "kNd16KernelNames must list one kernel per PipeIdx");
     if (slots == 0u || slots > kMaxDecodeBatch) {
         return nd16_bad("slots must be in 1..16");
     }
@@ -268,6 +310,13 @@ Status Qwen4NaxDraft16::init_pipelines_and_scratch(MetalDevice& dev, uint32_t sl
     ND16_TRY(alloc_wired(uint64_t(cfg_.block_size) * cfg_.shortlist_size * sizeof(float), &logits_));
     ND16_TRY(alloc_wired(uint64_t(cfg_.block_size) * 2ULL * sizeof(int32_t), &top_ids_));
     ND16_TRY(alloc_wired(uint64_t(cfg_.block_size) * 2ULL * sizeof(float), &top_probs_));
+
+    // v2 dynamic-conv scratch (allocated only when needed, after every v1 buffer: v1 scratch is unchanged).
+    if (cfg_.has_dyn_conv) {
+        ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.conv_kp_dim * 2ULL, &dyn_buf_));
+        ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.hidden * 2ULL, &conv_buf_));
+        ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.hidden * 2ULL, &tmp_out_));
+    }
 
     if (wire_weights) {
         ND16_TRY(dev.commit_residency_shards());
@@ -380,7 +429,15 @@ Status Qwen4NaxDraft16::load(MetalDevice& dev, const NaxDraft16Options& opts, st
                    a.sign_bits.buffer == b.sign_bits.buffer && a.sign_bits.offset == b.sign_bits.offset;
         };
         L.qkv_shared_rot = same_rot(L.q_proj, L.k_proj) && same_rot(L.q_proj, L.v_proj);
+        L.kv_shared_rot  = same_rot(L.k_proj, L.v_proj);
         L.gu_shared_rot  = same_rot(L.gate_proj, L.up_proj);
+        if (self->cfg_.has_dyn_conv) {
+            const uint32_t kp = self->cfg_.conv_kp_dim;
+            ND16_TRY(need_bf16(pfx + "attention_conv.base_kernel", 4ULL * H, &L.a_base));
+            ND16_TRY(need_q4(pfx + "attention_conv.kernel_projection.weight", kp, H, &L.a_kp));
+            ND16_TRY(need_bf16(pfx + "mlp_conv.base_kernel", 4ULL * H, &L.m_base));
+            ND16_TRY(need_q4(pfx + "mlp_conv.kernel_projection.weight", kp, H, &L.m_kp));
+        }
     }
     ND16_TRY(need_bf16("norm.weight", H, &self->final_norm_));
     ND16_TRY(need_q4("shortlist_head.weight", Vs, H, &self->shortlist_head_));
@@ -408,6 +465,7 @@ Status Qwen4NaxDraft16::create_synthetic_for_bench(MetalDevice& dev, const NaxDr
         (cfg.fusion_in() % QW4_ND16_GK) != 0u) {
         return nd16_bad("synthetic config dimensions invalid");
     }
+    ND16_TRY(validate_nd16_dyn_conv(cfg));
 
     std::unique_ptr<Qwen4NaxDraft16> self(new Qwen4NaxDraft16());
     self->cfg_ = cfg;
@@ -461,7 +519,14 @@ Status Qwen4NaxDraft16::create_synthetic_for_bench(MetalDevice& dev, const NaxDr
         ND16_TRY(mk_q4(I, H, &L.up_proj, gu_s));
         ND16_TRY(mk_q4(H, I, &L.down_proj, kSeedBase + uint64_t(l) * 16ULL + 4ULL));
         L.qkv_shared_rot = true;
+        L.kv_shared_rot  = true;
         L.gu_shared_rot  = true;
+        if (cfg.has_dyn_conv) {
+            ND16_TRY(mk_bf(4ULL * H, &L.a_base));
+            ND16_TRY(mk_q4(cfg.conv_kp_dim, H, &L.a_kp, kSeedBase + uint64_t(l) * 16ULL + 5ULL));
+            ND16_TRY(mk_bf(4ULL * H, &L.m_base));
+            ND16_TRY(mk_q4(cfg.conv_kp_dim, H, &L.m_kp, kSeedBase + uint64_t(l) * 16ULL + 6ULL));
+        }
     }
     ND16_TRY(mk_bf(H, &self->final_norm_));
     ND16_TRY(mk_q4(cfg.shortlist_size, H, &self->shortlist_head_, kSeedBase + 999ULL));
@@ -585,6 +650,24 @@ Status Qwen4NaxDraft16::encode_rmsnorm(MetalCommandStream& s, const BufferView& 
     return Status::Ok();
 }
 
+Status Qwen4NaxDraft16::encode_dyn_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn,
+                                        const BufferView& base, uint32_t branch, const BufferView* res,
+                                        const BufferView& out, uint32_t rows) const {
+    if (rows == 0u || branch > 1u) return nd16_bad("encode_dyn_conv: invalid rows/branch");
+    Qw4Nd16DynConvParams p{};
+    p.rows = rows;
+    p.H = cfg_.hidden;
+    p.group_size = cfg_.conv_group_size;
+    p.G = cfg_.conv_groups();
+    p.branch = branch;
+    p.has_res = (res != nullptr) ? 1u : 0u;
+    // `res` is never dereferenced when has_res == 0; bind `x` so the slot always holds a valid view.
+    const std::array<BufferView, 5> bufs = {x, dyn, base, (res != nullptr) ? *res : x, out};
+    s.dispatch_threadgroups(pipes_[PipeDynConv], div_up(cfg_.hidden, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 5u,
+                            &p, sizeof(p), 0u);
+    return Status::Ok();
+}
+
 Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slot& sl, const BufferView& x_inout,
                                           uint32_t pos0, uint32_t rows, bool in_block, const uint32_t* anc_mask,
                                           const uint8_t* depths) const {
@@ -600,24 +683,37 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
     const BufferView blk_k  = block_k_.view(uint64_t(l) * layer_blk_bytes, layer_blk_bytes);
     const BufferView blk_v  = block_v_.view(uint64_t(l) * layer_blk_bytes, layer_blk_bytes);
 
+    // v2 (DFlash2-NAX): dynamic grouped 2-tap conv around attention and MLP (block / tree pass only).
+    const bool dyn = cfg_.has_dyn_conv && in_block;
+    const uint32_t kp = cfg_.conv_kp_dim;
+
     ND16_TRY(encode_rmsnorm(s, x_inout, L.in_norm, norm_buf_.view(), rows, H, H, H));
     s.stage_barrier();
 
+    BufferView qkv_src = norm_buf_.view();
+    if (dyn) {
+        ND16_TRY(encode_linear(s, L.a_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+        s.stage_barrier();
+        ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.a_base, 0u, nullptr, conv_buf_.view(), rows));
+        s.stage_barrier();
+        qkv_src = conv_buf_.view();
+    }
+
     if (L.qkv_shared_rot && !L.q_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), L.q_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
+        ND16_TRY(encode_wht128_rows(s, qkv_src, L.q_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
                                     L.q_proj.sign_mode, L.q_proj.sign_seed));
         s.stage_barrier();
         ND16_TRY(encode_gemm_prerot(s, L.q_proj, rot_buf_.view(), q_buf_.view(), rows, H, qd));
         ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
         ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
     } else if (L.q_proj.identity_a && L.k_proj.identity_a && L.v_proj.identity_a) {
-        ND16_TRY(encode_gemm_prerot(s, L.q_proj, norm_buf_.view(), q_buf_.view(), rows, H, qd));
-        ND16_TRY(encode_gemm_prerot(s, L.k_proj, norm_buf_.view(), k_buf_.view(), rows, H, kvd));
-        ND16_TRY(encode_gemm_prerot(s, L.v_proj, norm_buf_.view(), v_buf_.view(), rows, H, kvd));
+        ND16_TRY(encode_gemm_prerot(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
+        ND16_TRY(encode_gemm_prerot(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
+        ND16_TRY(encode_gemm_prerot(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
     } else {
-        ND16_TRY(encode_linear(s, L.q_proj, norm_buf_.view(), q_buf_.view(), rows, H, qd));
-        ND16_TRY(encode_linear(s, L.k_proj, norm_buf_.view(), k_buf_.view(), rows, H, kvd));
-        ND16_TRY(encode_linear(s, L.v_proj, norm_buf_.view(), v_buf_.view(), rows, H, kvd));
+        ND16_TRY(encode_linear(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
+        ND16_TRY(encode_linear(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
+        ND16_TRY(encode_linear(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
     }
     s.stage_barrier();
 
@@ -671,31 +767,49 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
     }
     s.stage_barrier();
 
+    // v1: o_proj accumulates the residual in place. v2 dyn-conv: o_proj -> tmp_out (no residual), then conv branch 1
+    // with has_res writes x_inout = rA(conv(tmp_out) + x_inout) (out == res element-wise: race-free; x == tmp_out).
+    const BufferView o_dst = dyn ? tmp_out_.view() : x_inout;
+    const uint32_t   o_mode = dyn ? 0u : QW4_ND16_MODE_RESIDUAL;
     if (!L.o_proj.identity_a) {
         ND16_TRY(encode_wht128_rows(s, attn_out_.view(), L.o_proj.sign_bits, rot_buf_.view(), rows, qd, qd, qd,
                                     L.o_proj.sign_mode, L.o_proj.sign_seed));
         s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.o_proj, rot_buf_.view(), x_inout, rows, qd, H, QW4_ND16_MODE_RESIDUAL));
+        ND16_TRY(encode_gemm_prerot(s, L.o_proj, rot_buf_.view(), o_dst, rows, qd, H, o_mode));
     } else {
-        ND16_TRY(encode_gemm_prerot(s, L.o_proj, attn_out_.view(), x_inout, rows, qd, H, QW4_ND16_MODE_RESIDUAL));
+        ND16_TRY(encode_gemm_prerot(s, L.o_proj, attn_out_.view(), o_dst, rows, qd, H, o_mode));
     }
     s.stage_barrier();
+    if (dyn) {
+        const BufferView xr = x_inout;
+        ND16_TRY(encode_dyn_conv(s, tmp_out_.view(), dyn_buf_.view(), L.a_base, 1u, &xr, x_inout, rows));
+        s.stage_barrier();
+    }
 
     ND16_TRY(encode_rmsnorm(s, x_inout, L.post_norm, norm_buf_.view(), rows, H, H, H));
     s.stage_barrier();
 
+    BufferView gu_src = norm_buf_.view();
+    if (dyn) {
+        ND16_TRY(encode_linear(s, L.m_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+        s.stage_barrier();
+        ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.m_base, 0u, nullptr, conv_buf_.view(), rows));
+        s.stage_barrier();
+        gu_src = conv_buf_.view();
+    }
+
     if (L.gu_shared_rot && !L.gate_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), L.gate_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
+        ND16_TRY(encode_wht128_rows(s, gu_src, L.gate_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
                                     L.gate_proj.sign_mode, L.gate_proj.sign_seed));
         s.stage_barrier();
         ND16_TRY(encode_gemm_prerot(s, L.gate_proj, rot_buf_.view(), gate_buf_.view(), rows, H, I));
         ND16_TRY(encode_gemm_prerot(s, L.up_proj, rot_buf_.view(), up_buf_.view(), rows, H, I));
     } else if (L.gate_proj.identity_a && L.up_proj.identity_a) {
-        ND16_TRY(encode_gemm_prerot(s, L.gate_proj, norm_buf_.view(), gate_buf_.view(), rows, H, I));
-        ND16_TRY(encode_gemm_prerot(s, L.up_proj, norm_buf_.view(), up_buf_.view(), rows, H, I));
+        ND16_TRY(encode_gemm_prerot(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
+        ND16_TRY(encode_gemm_prerot(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
     } else {
-        ND16_TRY(encode_linear(s, L.gate_proj, norm_buf_.view(), gate_buf_.view(), rows, H, I));
-        ND16_TRY(encode_linear(s, L.up_proj, norm_buf_.view(), up_buf_.view(), rows, H, I));
+        ND16_TRY(encode_linear(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
+        ND16_TRY(encode_linear(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
     }
     s.stage_barrier();
 
@@ -711,11 +825,16 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
         ND16_TRY(encode_wht128_rows(s, gate_buf_.view(), L.down_proj.sign_bits, rot_buf_.view(), rows, I, I, I,
                                     L.down_proj.sign_mode, L.down_proj.sign_seed));
         s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.down_proj, rot_buf_.view(), x_inout, rows, I, H, QW4_ND16_MODE_RESIDUAL));
+        ND16_TRY(encode_gemm_prerot(s, L.down_proj, rot_buf_.view(), o_dst, rows, I, H, o_mode));
     } else {
-        ND16_TRY(encode_gemm_prerot(s, L.down_proj, gate_buf_.view(), x_inout, rows, I, H, QW4_ND16_MODE_RESIDUAL));
+        ND16_TRY(encode_gemm_prerot(s, L.down_proj, gate_buf_.view(), o_dst, rows, I, H, o_mode));
     }
     s.stage_barrier();
+    if (dyn) {
+        const BufferView xr = x_inout;
+        ND16_TRY(encode_dyn_conv(s, tmp_out_.view(), dyn_buf_.view(), L.m_base, 1u, &xr, x_inout, rows));
+        s.stage_barrier();
+    }
     return Status::Ok();
 }
 
@@ -741,28 +860,73 @@ Status Qwen4NaxDraft16::encode_ingest(MetalCommandStream& s, uint32_t slot, cons
         sl.valid_pos_lo = pos0;
     }
 
-    {
+    // v2: grouped tap RMSNorm is optional; without it `taps` feed fc directly (DFlash2 `ref_ingest_rows`).
+    BufferView fc_src = taps;
+    if (cfg_.use_group_rms) {
         Qw4Nd16GroupRmsParams gp{rows, cfg_.fusion_chunks(), cfg_.target_hidden, cfg_.rms_eps};
         const std::array<BufferView, 2> bufs = {taps, fused_.view()};
         s.dispatch_threadgroups(pipes_[PipeGroupRms], gp.n_chunks, rows, 1u, 256u, 1u, 1u, bufs.data(), 2u, &gp,
                                 sizeof(gp), 0u);
         s.stage_barrier();
+        fc_src = fused_.view();
     }
 
     if (!fc_.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, fused_.view(), fc_.sign_bits, rot_buf_.view(), rows, Fin, Fin, Fin,
-                                    fc_.sign_mode, fc_.sign_seed));
+        ND16_TRY(encode_wht128_rows(s, fc_src, fc_.sign_bits, rot_buf_.view(), rows, Fin, Fin, Fin, fc_.sign_mode,
+                                    fc_.sign_seed));
         s.stage_barrier();
         ND16_TRY(encode_gemm_prerot(s, fc_, rot_buf_.view(), hfinal_.view(), rows, Fin, H));
     } else {
-        ND16_TRY(encode_gemm_prerot(s, fc_, fused_.view(), hfinal_.view(), rows, Fin, H));
+        ND16_TRY(encode_gemm_prerot(s, fc_, fc_src, hfinal_.view(), rows, Fin, H));
     }
     s.stage_barrier();
     ND16_TRY(encode_rmsnorm(s, hfinal_.view(), hidden_norm_, hfinal_.view(), rows, H, H, H));
     s.stage_barrier();
 
-    for (uint32_t l = 0; l < cfg_.layers; ++l) {
-        ND16_TRY(encode_layer_pass(s, l, sl, hfinal_.view(), pos0, rows, /*in_block=*/false, nullptr, nullptr));
+    if (cfg_.direct_kv_ingest) {
+        // Direct cross-attention ingest: only k_proj / v_proj of hfinal -> k_norm + NeoX RoPE (K) / copy (V) into the
+        // ring at pos0 + r. No q_proj / attention / o_proj / MLP, and block_k / block_v are untouched.
+        const uint32_t kvd = cfg_.kv_dim();
+        const uint64_t layer_ring_bytes = uint64_t(cfg_.ring_cap()) * kvd * sizeof(uint16_t);
+        for (uint32_t l = 0; l < cfg_.layers; ++l) {
+            const Layer& L = layers_[l];
+            if (L.kv_shared_rot && !L.k_proj.identity_a) {
+                ND16_TRY(encode_wht128_rows(s, hfinal_.view(), L.k_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
+                                            L.k_proj.sign_mode, L.k_proj.sign_seed));
+                s.stage_barrier();
+                ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
+            } else if (L.k_proj.identity_a && L.v_proj.identity_a) {
+                ND16_TRY(encode_gemm_prerot(s, L.k_proj, hfinal_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_gemm_prerot(s, L.v_proj, hfinal_.view(), v_buf_.view(), rows, H, kvd));
+            } else {
+                ND16_TRY(encode_linear(s, L.k_proj, hfinal_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_linear(s, L.v_proj, hfinal_.view(), v_buf_.view(), rows, H, kvd));
+            }
+            s.stage_barrier();
+
+            Qw4Nd16QkRopeKvParams rp{};
+            rp.rows = rows;
+            rp.nq = 0u; // no query heads: q_in / q_norm / q_out are bound (valid views) but never used
+            rp.nkv = cfg_.kv_heads;
+            rp.hd = cfg_.head_dim;
+            rp.pos0 = pos0;
+            rp.ring_cap = cfg_.ring_cap();
+            rp.store_mode = 0u;
+            rp.eps = cfg_.rms_eps;
+            const BufferView ring_k = sl.ring_k.view(uint64_t(l) * layer_ring_bytes, layer_ring_bytes);
+            const BufferView ring_v = sl.ring_v.view(uint64_t(l) * layer_ring_bytes, layer_ring_bytes);
+            const std::array<BufferView, 9> bufs = {q_buf_.view(), k_buf_.view(), v_buf_.view(), L.q_norm,
+                                                    L.k_norm,      q_buf_.view(), ring_k,        ring_v,
+                                                    inv_freq_.view()};
+            s.dispatch_threadgroups(pipes_[PipeQkRopeKv], 2u * cfg_.kv_heads, rows, 1u, cfg_.head_dim, 1u, 1u,
+                                    bufs.data(), 9u, &rp, sizeof(rp), 0u);
+            s.stage_barrier();
+        }
+    } else {
+        for (uint32_t l = 0; l < cfg_.layers; ++l) {
+            ND16_TRY(encode_layer_pass(s, l, sl, hfinal_.view(), pos0, rows, /*in_block=*/false, nullptr, nullptr));
+        }
     }
     sl.kv_len = pos0 + rows;
     return Status::Ok();
@@ -825,6 +989,20 @@ Status Qwen4NaxDraft16::propose_tree(MetalCommandStream& s, uint32_t slot, const
 
     const auto* tids   = static_cast<const int32_t*>(top_ids_.host_ptr);
     const auto* tprobs = static_cast<const float*>(top_probs_.host_ptr);
+    return build_plan_from_top2(anchor_tok, B, max_branches, branch_prob_thresh, tids, tprobs, out_plan);
+}
+
+Status Qwen4NaxDraft16::build_plan_from_top2(int32_t anchor_tok, uint32_t max_k, uint32_t max_branches,
+                                             float branch_prob_thresh, const int32_t* tids, const float* tprobs,
+                                             TreePlan* out_plan) const {
+    if (out_plan == nullptr) return nd16_bad("build_plan_from_top2: null out_plan");
+    if (max_k == 0u || max_k > cfg_.block_size || max_k > kMaxTreeRows) {
+        return nd16_bad("build_plan_from_top2: max_k must be in 1..block_size");
+    }
+    if (max_k > 1u && (tids == nullptr || tprobs == nullptr)) {
+        return nd16_bad("build_plan_from_top2: null top-2 arrays");
+    }
+    const uint32_t B = max_k;
 
     const uint32_t branch_cap = std::min(max_branches, kMaxTreeBranchPoints);
     if (branch_cap == 0u || B <= 2u) {

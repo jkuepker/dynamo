@@ -18,6 +18,7 @@
 #include "dynamo/types.hpp"
 #include "format/fitq_container.hpp"
 #include "format/hash.hpp"
+#include "../../shaders/qwen4/qw4_nd16.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1231,29 +1233,50 @@ void write_tiny_v2_nd16(const std::string& path, const std::vector<BundleTensorS
     std::fclose(f);
 }
 
+// v2 / DFlash2-NAX synthetic bundle options (nullptr == exact v1 bundle: no extra JSON keys, no extra tensors, no extra
+// RNG draws, so v1 bundle bytes are unchanged).
+struct Nd16V2Opts {
+    bool     direct_kv_ingest   = false;
+    int      use_group_rms      = -1;    // -1: key omitted (default !direct_kv_ingest) | 0 | 1
+    bool     has_dyn_conv       = false;
+    uint32_t conv_group_size    = 4u;    // H = 128 -> G = 32 -> kp_dim = 128 (multiple of 128)
+    uint32_t conv_kp_dim        = 128u;
+    bool     emit_dyn_tensors   = true;  // false: JSON only (negative config / missing-tensor tests)
+};
+
+// Weights actually written to a synthetic bundle (CPU oracles consume these).
+struct Nd16BundleWeights {
+    std::map<std::string, QuantizedMat>           q4;
+    std::map<std::string, std::vector<uint16_t>>  bf;
+};
+
 void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t layers, uint32_t H, uint32_t nq,
                                       uint32_t nkv, uint32_t hd, uint32_t inter, uint32_t Vs, uint32_t pre_streams,
                                       const std::vector<uint32_t>& tap_layers, uint32_t lut_base,
-                                      const std::string& target_sha) {
+                                      const std::string& target_sha, const Nd16V2Opts* v2 = nullptr,
+                                      Nd16BundleWeights* wout = nullptr) {
     const uint32_t fin = (static_cast<uint32_t>(tap_layers.size()) + pre_streams) * H;
     std::mt19937 rng(777u);
     std::vector<BundleTensorSpec> items;
 
-    auto push_bf = [&](const std::string& name, uint32_t len, float base) {
+    auto push_bf = [&](const std::string& name, uint32_t len, float base, std::vector<uint64_t> shape = {}) {
         BundleTensorSpec t{};
-        t.name = name; t.dtype = DType::BF16; t.qkind = QuantKind::None; t.shape = {len};
+        t.name = name; t.dtype = DType::BF16; t.qkind = QuantKind::None;
+        t.shape = shape.empty() ? std::vector<uint64_t>{len} : std::move(shape);
         t.data.resize(size_t(len) * 2u);
         auto* p = reinterpret_cast<uint16_t*>(t.data.data());
         std::uniform_real_distribution<float> d(base - 0.1f, base + 0.1f);
         for (uint32_t i = 0; i < len; ++i) p[i] = f32_to_bf16_u16(d(rng));
+        if (wout != nullptr) wout->bf[name].assign(p, p + len);
         items.push_back(std::move(t));
     };
 
-    auto push_q4 = [&](const std::string& name, uint32_t n, uint32_t k, uint64_t seed) {
+    auto push_q4 = [&](const std::string& name, uint32_t n, uint32_t k, uint64_t seed, float wstd = 0.05f) {
         std::vector<float> w(size_t(n) * k);
-        std::normal_distribution<float> d(0.0f, 0.05f);
+        std::normal_distribution<float> d(0.0f, wstd);
         for (float& v : w) v = d(rng);
         QuantizedMat qm = quantize_wht_i4(w, n, k, seed, 2u, false, true);
+        if (wout != nullptr) wout->q4[name] = qm;
         BundleTensorSpec t{};
         t.name = name; t.dtype = DType::I4_PACKED; t.qkind = QuantKind::DynamoQ_WHT_Int4;
         t.shape = {n, k}; t.group_size = 128u;
@@ -1286,6 +1309,12 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
         push_q4(p + "mlp.gate_proj.weight", inter, H, gu_s);
         push_q4(p + "mlp.up_proj.weight", inter, H, gu_s);
         push_q4(p + "mlp.down_proj.weight", H, inter, 1100 + l * 10 + 7);
+        if (v2 != nullptr && v2->has_dyn_conv && v2->emit_dyn_tensors) {
+            push_bf(p + "attention_conv.base_kernel", 4u * H, 0.5f, {2u, 2u, H});
+            push_q4(p + "attention_conv.kernel_projection.weight", v2->conv_kp_dim, H, 3100 + l * 10 + 1, 0.02f);
+            push_bf(p + "mlp_conv.base_kernel", 4u * H, 0.5f, {2u, 2u, H});
+            push_q4(p + "mlp_conv.kernel_projection.weight", v2->conv_kp_dim, H, 3100 + l * 10 + 2, 0.02f);
+        }
     }
     push_bf("norm.weight", H, 1.0f);
     push_q4("shortlist_head.weight", Vs, H, 1999);
@@ -1305,6 +1334,16 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
     }
     taps_json += "]";
 
+    std::string v2_json;
+    if (v2 != nullptr) {
+        if (v2->direct_kv_ingest) v2_json += ",\"direct_kv_ingest\":true";
+        if (v2->use_group_rms >= 0) v2_json += std::string(",\"use_group_rms\":") + (v2->use_group_rms ? "true" : "false");
+        if (v2->has_dyn_conv) {
+            v2_json += ",\"has_dyn_conv\":true,\"conv_group_size\":" + std::to_string(v2->conv_group_size) +
+                       ",\"conv_kp_dim\":" + std::to_string(v2->conv_kp_dim);
+        }
+    }
+
     const std::string json =
         "{\"schema\":\"dynamo.bundle/v2\",\"family\":\"qwen4\",\"family_config_version\":1,"
         "\"tokenizer\":{\"kind\":\"qwen4_hf_tokenizer_json\"},"
@@ -1319,7 +1358,7 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
         ",\"head_dim\":" + std::to_string(hd) +
         ",\"inter\":" + std::to_string(inter) +
         ",\"block\":16,\"shortlist\":" + std::to_string(Vs) +
-        ",\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6}}";
+        ",\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6" + v2_json + "}}";
     write_tiny_v2_nd16(bundle_path, items, json);
 }
 
@@ -2105,6 +2144,715 @@ void bench_nd16_35b(Gpu& g) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// NAX-Draft-16 v2 / DFlash2-NAX: dynamic conv kernel, direct KV ingest, adaptive-K plan helper
+// ---------------------------------------------------------------------------------------------------------
+inline float bf_round(float x) noexcept { return bf16_u16_to_f32(f32_to_bf16_u16(x)); }
+
+double nd16_rel_l2(const uint16_t* got, const std::vector<uint16_t>& ref) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double a = double(bf16_u16_to_f32(got[i])), b = double(bf16_u16_to_f32(ref[i]));
+        num += (a - b) * (a - b);
+        den += b * b;
+    }
+    return std::sqrt(num / std::max(den, 1e-12));
+}
+
+// CPU model of qw4_nd16_dyn_conv in IEEE FP32 (identical statement order to the kernel). `fma2` models the legal
+// single-rounding contraction of the second tap (`acc + k1 * x[t - 1]`) that the Metal compiler may apply.
+void nd16_ref_dyn_conv(const uint16_t* x, const uint16_t* dyn, const uint16_t* base, uint32_t branch,
+                       const uint16_t* res, uint16_t* out, uint32_t T, uint32_t H, uint32_t gs, uint32_t G, bool fma2) {
+    for (uint32_t t = 0; t < T; ++t) {
+        for (uint32_t ch = 0; ch < H; ++ch) {
+            const uint32_t g = ch / gs;
+            const float k0 = bf16_u16_to_f32(base[size_t(2u * branch) * H + ch]) +
+                             bf16_u16_to_f32(dyn[size_t(t) * 4u * G + size_t(2u * branch) * G + g]);
+            float acc = k0 * bf16_u16_to_f32(x[size_t(t) * H + ch]);
+            if (t > 0u) {
+                const float k1 = bf16_u16_to_f32(base[size_t(2u * branch + 1u) * H + ch]) +
+                                 bf16_u16_to_f32(dyn[size_t(t) * 4u * G + size_t(2u * branch + 1u) * G + g]);
+                const float xp = bf16_u16_to_f32(x[size_t(t - 1u) * H + ch]);
+                if (fma2) {
+                    acc = std::fmaf(k1, xp, acc);
+                } else {
+                    const float prod = k1 * xp;
+                    acc = acc + prod;
+                }
+            }
+            if (res != nullptr) acc = acc + bf16_u16_to_f32(res[size_t(t) * H + ch]);
+            out[size_t(t) * H + ch] = f32_to_bf16_u16(acc);
+        }
+    }
+}
+
+std::vector<uint16_t> nd16_o_conv(const std::vector<uint16_t>& x, const std::vector<uint16_t>& dyn,
+                                  const std::vector<uint16_t>& base, uint32_t branch, const std::vector<uint16_t>* res,
+                                  uint32_t T, uint32_t H, uint32_t gs, uint32_t G) {
+    std::vector<uint16_t> out(size_t(T) * H);
+    nd16_ref_dyn_conv(x.data(), dyn.data(), base.data(), branch, res ? res->data() : nullptr, out.data(), T, H, gs, G,
+                      false);
+    return out;
+}
+
+std::vector<uint16_t> nd16_o_linear(const std::vector<uint16_t>& x, const QuantizedMat& qm, uint32_t M, uint32_t N,
+                                    uint32_t K) {
+    const std::vector<float> y = oracle_q4_linear(x, qm, M, N, K);
+    std::vector<uint16_t> o(y.size());
+    for (size_t i = 0; i < y.size(); ++i) o[i] = f32_to_bf16_u16(y[i]);
+    return o;
+}
+
+// nd16 rounding: y = rA(rA(x * inv) * w).
+std::vector<uint16_t> nd16_o_rmsnorm(const std::vector<uint16_t>& x, const std::vector<uint16_t>& w, uint32_t rows,
+                                     uint32_t dim, float eps) {
+    std::vector<uint16_t> y(size_t(rows) * dim);
+    for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t i = 0; i < dim; ++i) {
+            const double v = double(bf16_u16_to_f32(x[size_t(r) * dim + i]));
+            ss += v * v;
+        }
+        const float inv = float(1.0 / std::sqrt(ss / double(dim) + double(eps)));
+        for (uint32_t i = 0; i < dim; ++i) {
+            y[size_t(r) * dim + i] =
+                f32_to_bf16_u16(bf_round(bf16_u16_to_f32(x[size_t(r) * dim + i]) * inv) * bf16_u16_to_f32(w[i]));
+        }
+    }
+    return y;
+}
+
+// One head: per-head RMSNorm (nd16 rounding) + NeoX RoPE at `pos` -> hd BF16.
+void nd16_o_head_rope(const uint16_t* in, const std::vector<uint16_t>& w, uint32_t hd, float eps, uint32_t pos,
+                      const std::vector<float>& inv_freq, uint16_t* out) {
+    double ss = 0.0;
+    for (uint32_t d = 0; d < hd; ++d) {
+        const double v = double(bf16_u16_to_f32(in[d]));
+        ss += v * v;
+    }
+    const float inv = float(1.0 / std::sqrt(ss / double(hd) + double(eps)));
+    std::vector<float> xn(hd);
+    for (uint32_t d = 0; d < hd; ++d) {
+        xn[d] = bf_round(bf_round(bf16_u16_to_f32(in[d]) * inv) * bf16_u16_to_f32(w[d]));
+    }
+    const uint32_t half = hd / 2u;
+    for (uint32_t d = 0; d < hd; ++d) {
+        const uint32_t i = d < half ? d : d - half;
+        const float angle = float(pos) * inv_freq[i];
+        const float cs = std::cos(angle), sn = std::sin(angle);
+        const float other = xn[d < half ? d + half : d - half];
+        out[d] = f32_to_bf16_u16(d < half ? (xn[d] * cs - other * sn) : (xn[d] * cs + other * sn));
+    }
+}
+
+// Slot ring buffers in `for_each_buffer` order: slot s ring_k / ring_v are the first buffers allocated (slots * 2).
+struct Nd16RingCapture {
+    MetalBuffer b[4];
+    uint32_t    n = 0;
+};
+
+Nd16RingCapture nd16_capture_rings(const Qwen4NaxDraft16& nd) {
+    Nd16RingCapture rc;
+    nd.for_each_buffer(
+        [](const MetalBuffer& b, void* ctx) {
+            auto* r = static_cast<Nd16RingCapture*>(ctx);
+            if (r->n < 4u) r->b[r->n++] = b;
+        },
+        &rc);
+    return rc;
+}
+
+constexpr const char* kNd16TestSha = "14f1a743b1ba0000111122223333444455556666777788889999aaaabbbbcccc";
+
+// qw4_nd16_dyn_conv exactness: T = 1..16, branch 0 / 1, no residual / residual / residual in place (out == res, as wired
+// in the layer pass), tail threadgroup (H = 320), out-of-range guard.
+void test_nd16_dyn_conv_kernel(Gpu& g) {
+    static_assert(sizeof(Qw4Nd16DynConvParams) == 32, "Qw4Nd16DynConvParams must be 32 bytes");
+    MetalPipeline pipe;
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_dyn_conv", &pipe));
+
+    constexpr uint32_t H = 320u, gs = 16u, G = H / gs, Tmax = 16u;
+    std::mt19937 rng(0xD7C0u);
+    std::normal_distribution<float> nx(0.0f, 0.7f), nbase(0.5f, 0.3f), ndyn(0.0f, 0.3f);
+
+    MetalBuffer bx, bdyn, bbase, bres, bout;
+    CHECK_OK(g.dev->alloc_shared(uint64_t(Tmax) * H * 2u, 128, &bx));
+    CHECK_OK(g.dev->alloc_shared(uint64_t(Tmax) * 4u * G * 2u, 128, &bdyn));
+    CHECK_OK(g.dev->alloc_shared(uint64_t(4u) * H * 2u, 128, &bbase));
+    CHECK_OK(g.dev->alloc_shared(uint64_t(Tmax) * H * 2u, 128, &bres));
+    CHECK_OK(g.dev->alloc_shared(uint64_t(Tmax) * H * 2u, 128, &bout));
+    auto* px = static_cast<uint16_t*>(bx.host_ptr);
+    auto* pdyn = static_cast<uint16_t*>(bdyn.host_ptr);
+    auto* pbase = static_cast<uint16_t*>(bbase.host_ptr);
+    auto* pres = static_cast<uint16_t*>(bres.host_ptr);
+    auto* pout = static_cast<uint16_t*>(bout.host_ptr);
+
+    uint32_t combos = 0, mismatches = 0, guard_bad = 0, fma_only = 0;
+    for (uint32_t T = 1u; T <= Tmax; ++T) {
+        for (uint32_t branch = 0u; branch < 2u; ++branch) {
+            for (uint32_t mode = 0u; mode < 3u; ++mode) { // 0: no res | 1: res, separate out | 2: res, out == res
+                for (uint32_t i = 0; i < Tmax * H; ++i) px[i] = f32_to_bf16_u16(nx(rng));
+                for (uint32_t i = 0; i < Tmax * 4u * G; ++i) pdyn[i] = f32_to_bf16_u16(ndyn(rng));
+                for (uint32_t i = 0; i < 4u * H; ++i) pbase[i] = f32_to_bf16_u16(nbase(rng));
+                for (uint32_t i = 0; i < Tmax * H; ++i) pres[i] = f32_to_bf16_u16(nx(rng));
+                for (uint32_t i = 0; i < Tmax * H; ++i) pout[i] = 0xFFFFu; // poison (NaN)
+                const std::vector<uint16_t> res_copy(pres, pres + size_t(Tmax) * H);
+
+                Qw4Nd16DynConvParams p{};
+                p.rows = T;
+                p.H = H;
+                p.group_size = gs;
+                p.G = G;
+                p.branch = branch;
+                p.has_res = (mode == 0u) ? 0u : 1u;
+
+                const BufferView out_view = (mode == 2u) ? bres.view() : bout.view();
+                CHECK_OK(g.s->begin_frame());
+                const std::array<BufferView, 5> bufs = {bx.view(), bdyn.view(), bbase.view(), bres.view(), out_view};
+                g.s->dispatch_threadgroups(pipe, (H + 255u) / 256u, T, 1u, 256u, 1u, 1u, bufs.data(), 5u, &p, sizeof(p),
+                                           0u);
+                uint64_t ev = 0;
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+
+                std::vector<uint16_t> ea(size_t(T) * H), eb(size_t(T) * H);
+                const uint16_t* res_ptr = (mode == 0u) ? nullptr : res_copy.data();
+                nd16_ref_dyn_conv(px, pdyn, pbase, branch, res_ptr, ea.data(), T, H, gs, G, false);
+                nd16_ref_dyn_conv(px, pdyn, pbase, branch, res_ptr, eb.data(), T, H, gs, G, true);
+                const uint16_t* got = (mode == 2u) ? pres : pout;
+                for (size_t i = 0; i < ea.size(); ++i) {
+                    if (got[i] != ea[i]) {
+                        if (got[i] == eb[i]) ++fma_only;
+                        else ++mismatches;
+                    }
+                }
+                // Rows >= T must be untouched (poison / original residual).
+                for (size_t i = size_t(T) * H; i < size_t(Tmax) * H; ++i) {
+                    if (mode == 2u ? (pres[i] != res_copy[i]) : (pout[i] != 0xFFFFu)) ++guard_bad;
+                }
+                ++combos;
+            }
+        }
+    }
+    std::printf("[v2] qw4_nd16_dyn_conv: %u combos (T=1..16 x branch x res/inplace) mismatches=%u fma-contracted=%u guard=%u\n",
+                combos, mismatches, fma_only, guard_bad);
+    CHECK(mismatches == 0u);
+    CHECK(guard_bad == 0u);
+}
+
+// Config parsing (backward-compatible defaults, explicit overrides, validation) via synthetic tiny bundles.
+void test_nd16_v2_config(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    constexpr uint32_t layers = 1, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    const std::string sha = kNd16TestSha;
+    const std::string path = (work_dir / "cfg_nd16.dynamo").string();
+
+    auto write = [&](const Nd16V2Opts* v2) {
+        write_synthetic_tiny_nd16_bundle(path, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, v2, nullptr);
+    };
+    auto load = [&](std::unique_ptr<Qwen4NaxDraft16>* out) {
+        NaxDraft16Options o;
+        o.path = path;
+        o.expected_target_config_sha256 = sha;
+        return Qwen4NaxDraft16::load(*g.dev, o, out);
+    };
+    auto pair_ok = [&]() {
+        NaxDraft16Options o;
+        o.path = path;
+        o.allow_unpaired_for_test = true;
+        return check_nd16_pairing(o, nullptr).ok();
+    };
+
+    // (a) v1 bundle (no v2 keys): exact v1 defaults.
+    {
+        write(nullptr);
+        std::unique_ptr<Qwen4NaxDraft16> nd;
+        CHECK_OK(load(&nd));
+        if (nd) {
+            const NaxDraft16Config& c = nd->config();
+            CHECK(!c.direct_kv_ingest && c.use_group_rms && !c.has_dyn_conv);
+            CHECK(c.conv_group_size == 16u && c.conv_kp_dim == 512u);
+        }
+    }
+    // (b) direct_kv_ingest only: use_group_rms defaults to false.
+    {
+        Nd16V2Opts v2;
+        v2.direct_kv_ingest = true;
+        write(&v2);
+        std::unique_ptr<Qwen4NaxDraft16> nd;
+        CHECK_OK(load(&nd));
+        if (nd) {
+            const NaxDraft16Config& c = nd->config();
+            CHECK(c.direct_kv_ingest && !c.use_group_rms && !c.has_dyn_conv);
+            CHECK(c.conv_group_size == 16u && c.conv_kp_dim == 512u);
+        }
+    }
+    // (c) explicit use_group_rms overrides both ways.
+    for (int explicit_rms = 0; explicit_rms < 2; ++explicit_rms) {
+        for (int direct = 0; direct < 2; ++direct) {
+            Nd16V2Opts v2;
+            v2.direct_kv_ingest = (direct != 0);
+            v2.use_group_rms = explicit_rms;
+            write(&v2);
+            std::unique_ptr<Qwen4NaxDraft16> nd;
+            CHECK_OK(load(&nd));
+            if (nd) {
+                CHECK(nd->config().use_group_rms == (explicit_rms != 0));
+                CHECK(nd->config().direct_kv_ingest == (direct != 0));
+            }
+        }
+    }
+    // (d) dyn conv geometry accepted + tensors loaded.
+    {
+        // v1 scratch size first (the bundle file is rewritten afterwards, so the v1 instance is released before).
+        uint64_t v1_scratch = 0;
+        {
+            write(nullptr);
+            std::unique_ptr<Qwen4NaxDraft16> v1;
+            CHECK_OK(load(&v1));
+            if (v1) v1_scratch = v1->scratch_bytes();
+        }
+        Nd16V2Opts v2;
+        v2.direct_kv_ingest = true;
+        v2.has_dyn_conv = true;
+        write(&v2);
+        std::unique_ptr<Qwen4NaxDraft16> nd;
+        CHECK_OK(load(&nd));
+        if (nd) {
+            const NaxDraft16Config& c = nd->config();
+            CHECK(c.has_dyn_conv && c.conv_group_size == 4u && c.conv_kp_dim == 128u && c.conv_groups() == 32u);
+            // dyn_buf_ + conv_buf_ + tmp_out_ scratch is added only for has_dyn_conv (v1 scratch is unchanged).
+            const uint32_t max_rows = std::max(c.block_size, kNd16MaxIngestRows);
+            const uint64_t extra = uint64_t(max_rows) * (c.conv_kp_dim + 2u * c.hidden) * 2ULL;
+            CHECK(v1_scratch != 0u && nd->scratch_bytes() >= v1_scratch + extra);
+        }
+    }
+    // (e) invalid dyn-conv geometry is rejected (JSON only; no dyn tensors needed).
+    struct Bad { uint32_t gs, kp; const char* why; };
+    const Bad bads[] = {
+        {4u, 256u, "conv_kp_dim != 4 * (hidden / group_size)"},
+        {3u, 172u, "hidden % group_size != 0"},
+        {0u, 0u, "group_size == 0"},
+        {16u, 32u, "conv_kp_dim % 128 != 0"},
+    };
+    for (const Bad& b : bads) {
+        Nd16V2Opts v2;
+        v2.direct_kv_ingest = true;
+        v2.has_dyn_conv = true;
+        v2.conv_group_size = b.gs;
+        v2.conv_kp_dim = b.kp;
+        v2.emit_dyn_tensors = false;
+        write(&v2);
+        const bool ok = pair_ok();
+        if (ok) std::fprintf(stderr, "v2 config accepted invalid geometry: %s\n", b.why);
+        CHECK(!ok);
+    }
+    // (f) has_dyn_conv with valid geometry but missing dyn-conv tensors -> load fails.
+    {
+        Nd16V2Opts v2;
+        v2.direct_kv_ingest = true;
+        v2.has_dyn_conv = true;
+        v2.emit_dyn_tensors = false;
+        write(&v2);
+        CHECK(pair_ok());
+        std::unique_ptr<Qwen4NaxDraft16> nd;
+        CHECK(!load(&nd).ok());
+    }
+    std::printf("[v2] NAX-Draft-16 v2 config defaults / overrides / validation PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+// direct_kv_ingest + !use_group_rms + has_dyn_conv: GPU vs CPU oracle (fc -> hidden_norm -> k/v proj -> k_norm + RoPE
+// ring writes; dynamic-conv block forward), plus rows-exactness of ingest (rows = 7 vs 7 x rows = 1).
+void test_nd16_v2_direct_ingest_dyn_conv(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    const std::string path = (work_dir / "v2_nd16.dynamo").string();
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    constexpr uint32_t fin = 4u * H; // 2 taps + 2 pre-mixer streams
+    constexpr uint32_t qd = nq * hd, kvd = nkv * hd, P = 7u, T = 16u;
+    const std::string sha = kNd16TestSha;
+
+    Nd16V2Opts v2;
+    v2.direct_kv_ingest = true; // use_group_rms omitted -> false
+    v2.has_dyn_conv = true;
+    Nd16BundleWeights W;
+    write_synthetic_tiny_nd16_bundle(path, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &v2, &W);
+
+    NaxDraft16Options o;
+    o.path = path;
+    o.slots = 2u;
+    o.expected_target_config_sha256 = sha;
+    std::unique_ptr<Qwen4NaxDraft16> nd;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o, &nd));
+    if (!nd) return;
+    const NaxDraft16Config& cfg = nd->config();
+    CHECK(cfg.direct_kv_ingest && !cfg.use_group_rms && cfg.has_dyn_conv);
+    const uint32_t cap = cfg.ring_cap();
+    const uint32_t gs = cfg.conv_group_size, G = cfg.conv_groups(), kp = cfg.conv_kp_dim;
+    const Nd16RingCapture rc = nd16_capture_rings(*nd);
+    CHECK(rc.n == 4u);
+    const auto* rk0 = static_cast<const uint16_t*>(rc.b[0].host_ptr);
+    const auto* rv0 = static_cast<const uint16_t*>(rc.b[1].host_ptr);
+    const auto* rk1 = static_cast<const uint16_t*>(rc.b[2].host_ptr);
+    const auto* rv1 = static_cast<const uint16_t*>(rc.b[3].host_ptr);
+
+    std::mt19937 rng(0xA11CEu);
+    std::normal_distribution<float> dist(0.0f, 0.2f);
+    MetalBuffer taps;
+    CHECK_OK(g.dev->alloc_shared(uint64_t(P) * fin * 2u, 128, &taps));
+    std::vector<uint16_t> taps_vec(size_t(P) * fin);
+    for (uint16_t& v : taps_vec) v = f32_to_bf16_u16(dist(rng));
+    std::memcpy(taps.host_ptr, taps_vec.data(), taps_vec.size() * 2u);
+    std::vector<uint16_t> x0_vec(size_t(T) * H);
+    for (uint16_t& v : x0_vec) v = f32_to_bf16_u16(dist(rng));
+    std::memcpy(nd->x0_scratch().host_ptr, x0_vec.data(), x0_vec.size() * 2u);
+
+    // ---- Slot 0: one rows = 7 ingest.
+    CHECK_OK(nd16_run_ingest(g, *nd, 0, taps, fin, P, 0u));
+    CHECK(nd->slot_kv_len(0) == P);
+    const auto* hf_ptr = static_cast<const uint16_t*>(nd->hfinal_view().host_ptr);
+    const std::vector<uint16_t> hf7(hf_ptr, hf_ptr + size_t(P) * H); // fc -> hidden_norm only (no layer passes)
+
+    // Stage 1 oracle: fc (no group RMS: taps feed fc directly) -> hidden_norm.
+    {
+        const std::vector<uint16_t> fc = nd16_o_linear(taps_vec, W.q4.at("fc.weight"), P, H, fin);
+        const std::vector<uint16_t> hn = nd16_o_rmsnorm(fc, W.bf.at("hidden_norm.weight"), P, H, cfg.rms_eps);
+        const double rel = nd16_rel_l2(hf7.data(), hn);
+        std::printf("[v2] direct ingest stage 1 (fc + hidden_norm, rows=%u) rel_l2=%.3e\n", P, rel);
+        CHECK(rel <= 2e-2);
+    }
+
+    // Stage 2 oracle: per-layer k_proj / v_proj of the GPU hfinal -> k_norm + RoPE (K) / copy (V) at ring[pos].
+    std::vector<float> inv_freq(hd / 2u);
+    for (uint32_t i = 0; i < hd / 2u; ++i) inv_freq[i] = std::pow(cfg.rope_theta, -2.0f * float(i) / float(hd));
+    for (uint32_t l = 0; l < layers; ++l) {
+        const std::string pf = "layers." + std::to_string(l) + ".";
+        const std::vector<uint16_t> kq = nd16_o_linear(hf7, W.q4.at(pf + "self_attn.k_proj.weight"), P, kvd, H);
+        const std::vector<uint16_t> vq = nd16_o_linear(hf7, W.q4.at(pf + "self_attn.v_proj.weight"), P, kvd, H);
+        std::vector<uint16_t> k_ref(size_t(P) * kvd), v_ref(size_t(P) * kvd), k_got(size_t(P) * kvd), v_got(size_t(P) * kvd);
+        for (uint32_t r = 0; r < P; ++r) {
+            for (uint32_t h = 0; h < nkv; ++h) {
+                nd16_o_head_rope(kq.data() + size_t(r) * kvd + h * hd, W.bf.at(pf + "self_attn.k_norm.weight"), hd,
+                                 cfg.rms_eps, r, inv_freq, k_ref.data() + size_t(r) * kvd + h * hd);
+            }
+            std::memcpy(v_ref.data() + size_t(r) * kvd, vq.data() + size_t(r) * kvd, size_t(kvd) * 2u);
+            const size_t ro = (size_t(l) * cap + (r % cap)) * kvd;
+            std::memcpy(k_got.data() + size_t(r) * kvd, rk0 + ro, size_t(kvd) * 2u);
+            std::memcpy(v_got.data() + size_t(r) * kvd, rv0 + ro, size_t(kvd) * 2u);
+        }
+        const double rk = nd16_rel_l2(k_got.data(), k_ref), rvv = nd16_rel_l2(v_got.data(), v_ref);
+        std::printf("[v2] direct ingest layer %u ring K rel_l2=%.3e  V rel_l2=%.3e\n", l, rk, rvv);
+        CHECK(rk <= 1e-2);
+        CHECK(rvv <= 1e-2);
+    }
+
+    // ---- Rows-exactness: slot 1 = seven rows = 1 ingests; ring K/V rows and the fc/hidden_norm row must be bit-equal.
+    std::vector<uint16_t> hf_row_last;
+    for (uint32_t r = 0; r < P; ++r) {
+        CHECK_OK(g.s->begin_frame());
+        CHECK_OK(nd->encode_ingest(*g.s, 1, taps.view(uint64_t(r) * fin * 2u, uint64_t(fin) * 2u), fin, 1u, r));
+        uint64_t ev = 0;
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+        if (r + 1u == P) hf_row_last.assign(hf_ptr, hf_ptr + H);
+    }
+    CHECK(nd->slot_kv_len(1) == P);
+    CHECK(hf_row_last.size() == size_t(H) &&
+          std::memcmp(hf_row_last.data(), hf7.data() + size_t(P - 1u) * H, size_t(H) * 2u) == 0);
+    uint32_t row_diffs = 0;
+    for (uint32_t l = 0; l < layers; ++l) {
+        for (uint32_t r = 0; r < P; ++r) {
+            const size_t ro = (size_t(l) * cap + (r % cap)) * kvd;
+            if (std::memcmp(rk0 + ro, rk1 + ro, size_t(kvd) * 2u) != 0) ++row_diffs;
+            if (std::memcmp(rv0 + ro, rv1 + ro, size_t(kvd) * 2u) != 0) ++row_diffs;
+        }
+    }
+    std::printf("[v2] direct ingest rows-exactness (rows=7 vs 7 x rows=1): differing ring rows=%u\n", row_diffs);
+    CHECK(row_diffs == 0u);
+
+    // ---- Block forward with dynamic conv: GPU hfinal (post-layer residual stream) vs CPU oracle.
+    std::vector<float> logits0, logits1;
+    CHECK_OK(nd16_run_block(g, *nd, 0, P, &logits0));
+    {
+        bool finite = true;
+        for (float v : logits0) finite = finite && std::isfinite(v);
+        CHECK(finite);
+    }
+    const auto* hb_ptr = static_cast<const uint16_t*>(nd->hfinal_view().host_ptr);
+    const std::vector<uint16_t> x_gpu(hb_ptr, hb_ptr + size_t(T) * H);
+
+    std::vector<uint16_t> x = x0_vec;
+    const double scale = 1.0 / std::sqrt(double(hd));
+    for (uint32_t l = 0; l < layers; ++l) {
+        const std::string pf = "layers." + std::to_string(l) + ".";
+        auto Wq = [&](const char* n) -> const QuantizedMat& { return W.q4.at(pf + n); };
+        auto Wb = [&](const char* n) -> const std::vector<uint16_t>& { return W.bf.at(pf + n); };
+
+        std::vector<uint16_t> n = nd16_o_rmsnorm(x, Wb("input_layernorm.weight"), T, H, cfg.rms_eps);
+        std::vector<uint16_t> dyn = nd16_o_linear(n, Wq("attention_conv.kernel_projection.weight"), T, kp, H);
+        std::vector<uint16_t> cc = nd16_o_conv(n, dyn, Wb("attention_conv.base_kernel"), 0u, nullptr, T, H, gs, G);
+        const std::vector<uint16_t> q = nd16_o_linear(cc, Wq("self_attn.q_proj.weight"), T, qd, H);
+        const std::vector<uint16_t> k = nd16_o_linear(cc, Wq("self_attn.k_proj.weight"), T, kvd, H);
+        const std::vector<uint16_t> v = nd16_o_linear(cc, Wq("self_attn.v_proj.weight"), T, kvd, H);
+        std::vector<uint16_t> qr(size_t(T) * qd), kr(size_t(T) * kvd);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t h = 0; h < nq; ++h) {
+                nd16_o_head_rope(q.data() + size_t(t) * qd + h * hd, Wb("self_attn.q_norm.weight"), hd, cfg.rms_eps,
+                                 P + t, inv_freq, qr.data() + size_t(t) * qd + h * hd);
+            }
+            for (uint32_t h = 0; h < nkv; ++h) {
+                nd16_o_head_rope(k.data() + size_t(t) * kvd + h * hd, Wb("self_attn.k_norm.weight"), hd, cfg.rms_eps,
+                                 P + t, inv_freq, kr.data() + size_t(t) * kvd + h * hd);
+            }
+        }
+        std::vector<uint16_t> att(size_t(T) * qd);
+        for (uint32_t t = 0; t < T; ++t) {
+            std::vector<const uint16_t*> ks, vs;
+            for (uint32_t kpos = 0; kpos < P; ++kpos) { // committed ring rows [0, P) (GPU ring, validated above)
+                const size_t ro = (size_t(l) * cap + (kpos % cap)) * kvd;
+                ks.push_back(rk0 + ro);
+                vs.push_back(rv0 + ro);
+            }
+            for (uint32_t b = 0; b <= t; ++b) { // causal block rows
+                ks.push_back(kr.data() + size_t(b) * kvd);
+                vs.push_back(v.data() + size_t(b) * kvd);
+            }
+            std::vector<double> sc(ks.size());
+            double mx = -1e300;
+            for (size_t j = 0; j < ks.size(); ++j) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < hd; ++d) {
+                    dot += double(bf16_u16_to_f32(qr[size_t(t) * qd + d])) * double(bf16_u16_to_f32(ks[j][d]));
+                }
+                sc[j] = dot * scale;
+                mx = std::max(mx, sc[j]);
+            }
+            double sum = 0.0;
+            for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (uint32_t d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (size_t j = 0; j < ks.size(); ++j) acc += sc[j] * double(bf16_u16_to_f32(vs[j][d]));
+                att[size_t(t) * qd + d] = f32_to_bf16_u16(float(acc / sum));
+            }
+        }
+        const std::vector<uint16_t> o = nd16_o_linear(att, Wq("self_attn.o_proj.weight"), T, H, qd);
+        x = nd16_o_conv(o, dyn, Wb("attention_conv.base_kernel"), 1u, &x, T, H, gs, G);
+
+        n = nd16_o_rmsnorm(x, Wb("post_attention_layernorm.weight"), T, H, cfg.rms_eps);
+        dyn = nd16_o_linear(n, Wq("mlp_conv.kernel_projection.weight"), T, kp, H);
+        cc = nd16_o_conv(n, dyn, Wb("mlp_conv.base_kernel"), 0u, nullptr, T, H, gs, G);
+        const std::vector<uint16_t> gt = nd16_o_linear(cc, Wq("mlp.gate_proj.weight"), T, I, H);
+        const std::vector<uint16_t> up = nd16_o_linear(cc, Wq("mlp.up_proj.weight"), T, I, H);
+        std::vector<uint16_t> m(size_t(T) * I);
+        for (size_t i = 0; i < m.size(); ++i) {
+            const float gv = bf16_u16_to_f32(gt[i]);
+            m[i] = f32_to_bf16_u16(bf_round(gv / (1.0f + std::exp(-gv))) * bf16_u16_to_f32(up[i]));
+        }
+        const std::vector<uint16_t> dn = nd16_o_linear(m, Wq("mlp.down_proj.weight"), T, H, I);
+        x = nd16_o_conv(dn, dyn, Wb("mlp_conv.base_kernel"), 1u, &x, T, H, gs, G);
+    }
+    const double rel_block = nd16_rel_l2(x_gpu.data(), x);
+    std::printf("[v2] dyn-conv block forward (T=%u after P=%u ingest rows, %u layers) hfinal rel_l2=%.3e\n", T, P,
+                layers, rel_block);
+    CHECK(rel_block <= 5e-2);
+
+    // Identical (bit-exact) rings => identical block logits from slot 0 and slot 1.
+    CHECK_OK(nd16_run_block(g, *nd, 1, P, &logits1));
+    CHECK(logits0.size() == logits1.size() &&
+          std::memcmp(logits0.data(), logits1.data(), logits0.size() * sizeof(float)) == 0);
+
+    std::printf("[v2] direct_kv_ingest + dyn-conv GPU vs CPU oracle PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
+// Independent model of the DFS-preorder tree builder (pins `propose_tree` semantics): chain of top-1 tokens trimmed by
+// the number of qualifying branch rows, alternates (top-2) of rows < trunk length emitted after the chain, deepest first.
+void nd16_expected_plan(int32_t anchor, uint32_t B, uint32_t max_branches, float thresh, const int32_t* tids,
+                        const float* tprobs, std::vector<int32_t>* toks, std::vector<int8_t>* pars) {
+    toks->assign(1, anchor);
+    pars->assign(1, int8_t(-1));
+    const uint32_t cap = std::min(max_branches, uint32_t(kMaxTreeBranchPoints));
+    std::vector<uint32_t> rows;
+    if (cap != 0u && B > 2u) {
+        for (uint32_t r = 0; r + 1u < B && rows.size() < cap; ++r) {
+            if (tids[2u * r + 1u] != tids[2u * r] && tprobs[2u * r + 1u] >= thresh &&
+                (B - 1u - uint32_t(rows.size())) > r) {
+                rows.push_back(r);
+            }
+        }
+    }
+    const uint32_t trunk = B - 1u - uint32_t(rows.size());
+    for (uint32_t d = 0; d < trunk; ++d) {
+        toks->push_back(tids[2u * d]);
+        pars->push_back(static_cast<int8_t>(d));
+    }
+    for (size_t i = rows.size(); i-- > 0;) {
+        const uint32_t r = rows[i];
+        if (r >= trunk) continue;
+        toks->push_back(tids[2u * r + 1u]);
+        pars->push_back(static_cast<int8_t>(r));
+    }
+}
+
+bool nd16_plans_equal(const TreePlan& a, const TreePlan& b) {
+    if (a.R != b.R || a.trunk_leaf != b.trunk_leaf || a.is_tree != b.is_tree) return false;
+    for (uint32_t i = 0; i < a.R; ++i) {
+        if (a.token_ids[i] != b.token_ids[i] || a.parent[i] != b.parent[i] || a.depth[i] != b.depth[i] ||
+            a.ancestor_mask[i] != b.ancestor_mask[i] || a.child_count[i] != b.child_count[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void test_nd16_build_plan_from_top2(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    const std::string path = (work_dir / "plan_nd16.dynamo").string();
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    constexpr uint32_t fin = 4u * H;
+    const std::string sha = kNd16TestSha;
+    write_synthetic_tiny_nd16_bundle(path, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha);
+
+    NaxDraft16Options o;
+    o.path = path;
+    o.expected_target_config_sha256 = sha;
+    std::unique_ptr<Qwen4NaxDraft16> nd;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o, &nd));
+    if (!nd) return;
+    CHECK(nd->config().block_size == 16u);
+
+    // ---- Linear plans (max_branches == 0, and B <= 2 even with branches allowed).
+    {
+        int32_t tids[32];
+        float tprobs[32];
+        for (int i = 0; i < 32; ++i) { tids[i] = 100 + i; tprobs[i] = 0.9f; }
+        for (uint32_t k : {16u, 9u, 3u, 2u, 1u}) {
+            TreePlan p{};
+            CHECK_OK(nd->build_plan_from_top2(77, k, 0u, 0.0f, tids, tprobs, &p));
+            CHECK_OK(validate_tree_plan(p));
+            CHECK(p.R == k && p.is_tree == 0u && p.trunk_leaf == k - 1u && p.token_ids[0] == 77);
+            for (uint32_t r = 1; r < k; ++r) {
+                CHECK(p.token_ids[r] == tids[2u * (r - 1u)] && p.parent[r] == int8_t(r - 1u) && p.depth[r] == r);
+            }
+        }
+        for (uint32_t k : {2u, 1u}) {
+            TreePlan p{};
+            CHECK_OK(nd->build_plan_from_top2(5, k, 3u, 0.0f, tids, tprobs, &p));
+            CHECK(p.R == k && p.is_tree == 0u);
+        }
+        TreePlan one{};
+        CHECK_OK(nd->build_plan_from_top2(5, 1u, 3u, 0.0f, nullptr, nullptr, &one)); // no top-2 rows needed
+        CHECK(one.R == 1u && one.token_ids[0] == 5);
+    }
+
+    // ---- Hand-computed branched plan (B = 6, thresh 0.25 with p1 == thresh counting as a branch).
+    {
+        const int32_t tids[10]  = {10, 11, 20, 21, 30, 31, 40, 40, 50, 51};
+        const float   tprobs[10] = {0.9f, 0.24f, 0.9f, 0.25f, 0.9f, 0.10f, 0.9f, 0.99f, 0.9f, 0.9f};
+        TreePlan p{};
+        CHECK_OK(nd->build_plan_from_top2(7, 6u, 3u, 0.25f, tids, tprobs, &p));
+        CHECK_OK(validate_tree_plan(p));
+        const int32_t exp_tok[6] = {7, 10, 20, 30, 40, 21};
+        const int8_t  exp_par[6] = {-1, 0, 1, 2, 3, 1};
+        CHECK(p.R == 6u && p.is_tree == 1u && p.trunk_leaf == 4u);
+        for (uint32_t i = 0; i < 6u; ++i) CHECK(p.token_ids[i] == exp_tok[i] && p.parent[i] == exp_par[i]);
+        CHECK(p.child_count[1] == 2u && p.children[1][0] == 2u && p.children[1][1] == 5u);
+    }
+
+    // ---- 3 branch points at most, even when more rows qualify.
+    {
+        int32_t tids[32];
+        float tprobs[32];
+        for (int i = 0; i < 16; ++i) { tids[2 * i] = 1000 + 2 * i; tids[2 * i + 1] = 1001 + 2 * i; tprobs[2 * i] = 0.5f; tprobs[2 * i + 1] = 0.4f; }
+        for (uint32_t mb : {1u, 2u, 3u, 7u}) {
+            TreePlan p{};
+            CHECK_OK(nd->build_plan_from_top2(1, 16u, mb, 0.0f, tids, tprobs, &p));
+            uint32_t bp = 0;
+            for (uint32_t u = 0; u < p.R; ++u) bp += (p.child_count[u] > 1u) ? 1u : 0u;
+            CHECK(bp == std::min(mb, 3u) && p.R == 16u && p.is_tree == 1u);
+        }
+    }
+
+    // ---- Randomized property test against the independent model.
+    {
+        std::mt19937 rng(0x70F2u);
+        uint32_t trees = 0;
+        for (uint32_t trial = 0; trial < 3000u; ++trial) {
+            int32_t tids[32];
+            float tprobs[32];
+            for (uint32_t r = 0; r < 16u; ++r) {
+                tids[2u * r] = int32_t(rng() % 50u);
+                tids[2u * r + 1u] = (rng() % 4u == 0u) ? tids[2u * r] : int32_t(50u + rng() % 50u);
+                tprobs[2u * r] = float(rng() % 1000u) / 1000.0f;
+                tprobs[2u * r + 1u] = float(rng() % 500u) / 1000.0f;
+            }
+            static const float kThresh[] = {0.0f, 0.1f, 0.25f, 0.4f, 1.1f};
+            const float thresh = kThresh[rng() % 5u];
+            const uint32_t B = 1u + uint32_t(rng() % 16u), mb = uint32_t(rng() % 6u);
+            const int32_t anchor = int32_t(rng() % 1000u);
+            TreePlan p{};
+            CHECK_OK(nd->build_plan_from_top2(anchor, B, mb, thresh, tids, tprobs, &p));
+            CHECK_OK(validate_tree_plan(p));
+            std::vector<int32_t> et;
+            std::vector<int8_t> ep;
+            nd16_expected_plan(anchor, B, mb, thresh, tids, tprobs, &et, &ep);
+            bool same = (p.R == et.size()) && p.R <= B;
+            for (uint32_t i = 0; same && i < p.R; ++i) same = (p.token_ids[i] == et[i] && p.parent[i] == ep[i]);
+            CHECK(same);
+            uint32_t bp = 0;
+            for (uint32_t u = 0; u < p.R; ++u) bp += (p.child_count[u] > 1u) ? 1u : 0u;
+            CHECK(bp <= std::min(mb, 3u));
+            CHECK((p.is_tree != 0u) == (bp > 0u));
+            trees += (p.is_tree != 0u) ? 1u : 0u;
+        }
+        CHECK(trees > 100u);
+    }
+
+    // ---- Error handling.
+    {
+        int32_t tids[32] = {};
+        float tprobs[32] = {};
+        TreePlan p{};
+        CHECK(!nd->build_plan_from_top2(1, 0u, 3u, 0.1f, tids, tprobs, &p).ok());
+        CHECK(!nd->build_plan_from_top2(1, 17u, 3u, 0.1f, tids, tprobs, &p).ok());
+        CHECK(!nd->build_plan_from_top2(1, 8u, 3u, 0.1f, tids, tprobs, nullptr).ok());
+        CHECK(!nd->build_plan_from_top2(1, 8u, 3u, 0.1f, nullptr, tprobs, &p).ok());
+        CHECK(!nd->build_plan_from_top2(1, 8u, 3u, 0.1f, tids, nullptr, &p).ok());
+    }
+
+    // ---- propose_tree shares the helper: identical plan from the GPU top-2 arrays.
+    {
+        std::mt19937 rng(31337u);
+        std::normal_distribution<float> dist(0.0f, 0.2f);
+        MetalBuffer taps;
+        CHECK_OK(g.dev->alloc_shared(uint64_t(4) * fin * 2u, 128, &taps));
+        for (uint32_t i = 0; i < 4u * fin; ++i) static_cast<uint16_t*>(taps.host_ptr)[i] = f32_to_bf16_u16(dist(rng));
+        for (uint32_t i = 0; i < 16u * H; ++i) static_cast<uint16_t*>(nd->x0_scratch().host_ptr)[i] = f32_to_bf16_u16(dist(rng));
+        CHECK_OK(nd16_run_ingest(g, *nd, 0, taps, fin, 4u, 0u));
+        struct Cfg { uint32_t mb; float th; int32_t anchor; };
+        const Cfg cfgs[] = {{0u, 0.0f, 1000}, {1u, 0.001f, 1001}, {3u, 0.001f, 1002}, {3u, 0.0f, 1003}, {3u, 2.0f, 1004}};
+        for (const Cfg& c : cfgs) {
+            TreePlan a{}, b{};
+            CHECK_OK(nd->propose_tree(*g.s, 0, nd->x0_scratch(), c.anchor, 4u, c.mb, c.th, &a, true));
+            CHECK_OK(nd->build_plan_from_top2(c.anchor, nd->config().block_size, c.mb, c.th, nd->top_ids_host(),
+                                              nd->top_probs_host(), &b));
+            CHECK(nd16_plans_equal(a, b));
+            std::vector<int32_t> et;
+            std::vector<int8_t> ep;
+            nd16_expected_plan(c.anchor, nd->config().block_size, c.mb, c.th, nd->top_ids_host(), nd->top_probs_host(),
+                               &et, &ep);
+            bool same = (a.R == et.size());
+            for (uint32_t i = 0; same && i < a.R; ++i) same = (a.token_ids[i] == et[i] && a.parent[i] == ep[i]);
+            CHECK(same);
+        }
+    }
+    std::printf("[v2] build_plan_from_top2 linear / branched / random / propose_tree parity PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2155,6 +2903,10 @@ int main(int argc, char** argv) {
 
     test_nd16_tiny_bundle_e2e(g, repo_root / ".worktrees" / "nd16_test");
     test_nd16_slot_reuse_and_rollback(g, repo_root / ".worktrees" / "nd16_slot_test");
+    test_nd16_dyn_conv_kernel(g);
+    test_nd16_v2_config(g, repo_root / ".worktrees" / "nd16_v2_cfg_test");
+    test_nd16_v2_direct_ingest_dyn_conv(g, repo_root / ".worktrees" / "nd16_v2_test");
+    test_nd16_build_plan_from_top2(g, repo_root / ".worktrees" / "nd16_plan_test");
     test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 

@@ -452,3 +452,43 @@ kernel void qw4_nd16_copy_strided(
     }
     dst[ulong(r) * p.dst_stride + c] = src[ulong(r) * p.src_stride + c];
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_nd16_dyn_conv (DFlash2-NAX): grouped dynamic causal 2-tap conv of one branch + optional residual.
+//   acc = (base[2b, ch] + dyn[t, 2b, g]) * x[t, ch]
+//   t > 0:      acc += (base[2b + 1, ch] + dyn[t, 2b + 1, g]) * x[t - 1, ch]
+//   has_res:    acc += res[t, ch]
+//   out[t, ch] = rA(acc);  g = ch / group_size. dyn row stride = 4 * G.
+// Each thread reads res[t, ch] / x[t, ch] / x[t - 1, ch] and writes only out[t, ch]; out may alias res (same
+// element, read-before-write in one thread) but must NOT alias x (x[t - 1, ch] belongs to another threadgroup).
+// Grid (ceil(H / 256), rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_nd16_dyn_conv(
+    device const ushort*           x    [[buffer(0)]],
+    device const ushort*           dyn  [[buffer(1)]],
+    device const ushort*           base [[buffer(2)]],
+    device const ushort*           res  [[buffer(3)]],
+    device ushort*                 out  [[buffer(4)]],
+    constant Qw4Nd16DynConvParams& p    [[buffer(5)]],
+    uint2                          tg   [[threadgroup_position_in_grid]],
+    uint                           tid  [[thread_index_in_threadgroup]])
+{
+    const uint ch = tg.x * 256u + tid;
+    const uint t  = tg.y;
+    if (ch >= p.H || t >= p.rows) {
+        return;
+    }
+    const uint  g    = ch / p.group_size;
+    const ulong drow = ulong(t) * 4u * p.G + ulong(2u * p.branch) * p.G;
+    const ulong brow = ulong(2u * p.branch) * p.H;
+    const float k0   = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
+    float acc        = k0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
+    if (t > 0u) {
+        const float k1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
+        acc = acc + k1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
+    }
+    if (p.has_res != 0u) {
+        acc = acc + nd16_bf2f(res[ulong(t) * p.H + ch]);
+    }
+    out[ulong(t) * p.H + ch] = nd16_f2bf(acc);
+}

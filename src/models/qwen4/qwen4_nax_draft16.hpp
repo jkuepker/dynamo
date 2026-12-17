@@ -39,6 +39,15 @@ struct NaxDraft16Config {
     int32_t  mask_token_id     = 0;
     std::string target_config_sha256;
 
+    // NAX-Draft-16 v2 / DFlash2-NAX extensions (all default to exact v1 behaviour when absent from /drafter/).
+    bool     direct_kv_ingest = false; // ingest = fc -> hidden_norm -> per-layer k/v proj + k_norm/RoPE only
+    bool     use_group_rms    = true;  // grouped RMSNorm of taps before fc (JSON default: !direct_kv_ingest)
+    bool     has_dyn_conv     = false; // dynamic 2-tap grouped causal conv around attention / MLP (block pass)
+    uint32_t conv_group_size  = 16u;   // channels per dynamic-conv group (G = hidden / conv_group_size)
+    uint32_t conv_kp_dim      = 512u;  // kernel_projection rows (== 4 * G)
+
+    uint32_t conv_groups() const noexcept { return conv_group_size ? hidden / conv_group_size : 0u; }
+
     uint32_t fusion_chunks() const noexcept {
         return num_taps + (pre_mixer ? pre_mixer_streams : 0u);
     }
@@ -116,6 +125,14 @@ public:
                         uint32_t pos0, uint32_t max_branches, float branch_prob_thresh, TreePlan* out_plan,
                         bool manage_frame = true);
 
+    // Pure CPU DFS-preorder TreePlan builder shared by `propose_tree` and the fused p6 step. `tids` / `tprobs` are the
+    // drafter's per-row top-2 candidates, exactly as left in `top_ids` / `top_probs` by `encode_block` (I32 / F32
+    // [rows, 2]; only rows 0 .. max_k - 2 are read: row r holds the candidates for plan depth r + 1).
+    // `max_k` = number of plan nodes requested (1..block_size); at most `min(max_branches, 3)` branch points.
+    // The plan has R == max_k nodes except when a late branch row falls on the trimmed trunk end (then R < max_k).
+    Status build_plan_from_top2(int32_t anchor_tok, uint32_t max_k, uint32_t max_branches, float branch_prob_thresh,
+                                const int32_t* tids, const float* tprobs, TreePlan* out_plan) const;
+
     // Encodes strided BF16 tap copy (e.g. X_39 pre-mixer streams into sc.taps).
     Status encode_tap_copy(MetalCommandStream& s, const BufferView& src, uint32_t src_stride, const BufferView& dst,
                            uint32_t dst_stride, uint32_t rows, uint32_t cols) const;
@@ -154,7 +171,13 @@ private:
         Nd16Linear up_proj;
         Nd16Linear down_proj;
         bool       qkv_shared_rot = false;
+        bool       kv_shared_rot  = false; // k_proj / v_proj share one input rotation (direct KV ingest)
         bool       gu_shared_rot  = false;
+        // has_dyn_conv only: BF16 [2, 2, H] base kernels + WHT-INT4 kernel_projection [conv_kp_dim, H].
+        BufferView a_base;
+        Nd16Linear a_kp;
+        BufferView m_base;
+        Nd16Linear m_kp;
     };
 
     struct Slot {
@@ -177,6 +200,7 @@ private:
         PipeGemmNaxI4Sg32,
         PipeGemmNaxI4Sg128,
         PipeCopyStrided,
+        PipeDynConv,
         PipeCount,
     };
 
@@ -191,6 +215,8 @@ private:
                          uint32_t M, uint32_t x_stride, uint32_t y_stride, uint32_t extra_mode = 0u) const;
     Status encode_rmsnorm(MetalCommandStream& s, const BufferView& x, const BufferView& w, const BufferView& y,
                           uint32_t rows, uint32_t dim, uint32_t x_stride, uint32_t y_stride) const;
+    Status encode_dyn_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn, const BufferView& base,
+                           uint32_t branch, const BufferView* res, const BufferView& out, uint32_t rows) const;
     Status encode_layer_pass(MetalCommandStream& s, uint32_t l, Slot& sl, const BufferView& x_inout, uint32_t pos0,
                              uint32_t rows, bool in_block, const uint32_t* anc_mask, const uint8_t* depths) const;
 
@@ -236,6 +262,10 @@ private:
     MetalBuffer              logits_;    // F32  [block_size, shortlist_size]
     MetalBuffer              top_ids_;   // I32  [block_size, 2]
     MetalBuffer              top_probs_; // F32  [block_size, 2]
+    // has_dyn_conv only (allocated after every v1 buffer; absent otherwise).
+    MetalBuffer              dyn_buf_;   // BF16 [max_rows, conv_kp_dim]
+    MetalBuffer              conv_buf_;  // BF16 [max_rows, H]
+    MetalBuffer              tmp_out_;   // BF16 [max_rows, H]
     std::vector<MetalBuffer> all_runtime_bufs_;
 };
 

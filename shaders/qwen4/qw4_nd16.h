@@ -155,6 +155,19 @@ struct Qw4Nd16CopyParams {
     qw4_nd16_u32 dst_stride;
 };
 
+// qw4_nd16_dyn_conv (DFlash2-NAX): grouped dynamic causal 2-tap conv of one branch (+ optional residual).
+// x/out BF16 [rows, H]; dyn BF16 [rows, 4 * G]; base BF16 [2, 2, H]; channel ch uses dyn group g = ch / group_size.
+struct Qw4Nd16DynConvParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 H;
+    qw4_nd16_u32 group_size;
+    qw4_nd16_u32 G;          // H / group_size (dyn row stride is 4 * G)
+    qw4_nd16_u32 branch;     // 0 | 1
+    qw4_nd16_u32 has_res;    // 1: acc += res[t, ch]
+    qw4_nd16_u32 pad0;
+    qw4_nd16_u32 pad1;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Qw4Nd16GroupRmsParams) == 16, "Qw4Nd16GroupRmsParams layout");
 static_assert(sizeof(Qw4Nd16RmsNormParams) == 32, "Qw4Nd16RmsNormParams layout");
@@ -166,6 +179,7 @@ static_assert(sizeof(Qw4Nd16NaxParams) == 48, "Qw4Nd16NaxParams layout");
 static_assert(sizeof(Qw4Nd16ShortlistParams) == 16, "Qw4Nd16ShortlistParams layout");
 static_assert(sizeof(Qw4Nd16WhtParams) == 32, "Qw4Nd16WhtParams layout");
 static_assert(sizeof(Qw4Nd16CopyParams) == 16, "Qw4Nd16CopyParams layout");
+static_assert(sizeof(Qw4Nd16DynConvParams) == 32, "Qw4Nd16DynConvParams layout");
 #endif
 
 QW4_ND16_NS_END
