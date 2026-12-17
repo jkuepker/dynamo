@@ -8,7 +8,9 @@
 #include "qwen4_constants.hpp"
 #include "qwen4_dflash.hpp"
 #include "qwen4_mtp_tree.hpp"
+#include "qwen4_litetree.hpp"
 #include "qwen4_nax_draft16.hpp"
+#include "qwen4_solospec_lora.hpp"
 #include "qwen4_spec_cascade.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_tree_verify.hpp"
@@ -38,12 +40,14 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <list>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -147,6 +151,13 @@ struct Fwd {
     bool             taps = false;     // P6: capture the drafter AttnNext taps of every row into sc.taps
     bool             capture_pre_mixer = false; // Phase D: also capture X_39 pre-mixer streams into sc.taps
     const TreePlan*  tree = nullptr;   // Phase D Stage D-3: branched/tree verify routing (null = linear)
+    // P6T SoloSpec lossy draft pass (a tree16 Verify frame that is never committed): the adapter's LoRA deltas on rows
+    // [lora_row0, rows) of q / k / v / o / gdn_qkv / gdn_z / gdn_out, its skip_layers bypassed, and (moe_shared_only)
+    // the shared expert alone instead of the routed MoE. Never set on a frame whose rows are committed.
+    bool                     draft_lossy = false;
+    const Qwen4SoloSpecLora* lora = nullptr;
+    uint32_t                 lora_row0 = 1;
+    bool                     moe_shared_only = false;
 };
 
 // Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k). NaN logits are
@@ -373,6 +384,7 @@ const char* qwen4_spec_mode_name(SpecMode m) noexcept {
         case SpecMode::SuffixDFlash2: return "suffix+dflash2";
         case SpecMode::SuffixMtp:     return "suffix+mtp";
         case SpecMode::NaxDraft16:    return "nax-draft16";
+        case SpecMode::SoloSpec:      return "solospec";
     }
     return "off";
 }
@@ -399,6 +411,15 @@ uint32_t qwen4_next_adaptive_k(uint32_t cur, uint32_t proposed, uint32_t accepte
     return cur;
 }
 
+namespace {
+// M5 Max silicon verify-frame cost (ms) of an R-row ND16 verify, indexed by R (R = drafts + 1). Shared by the adaptive-k
+// picker and the P6T LiteTree R* objective (when the bundle's /litetree policy carries no calibrated ver_ms).
+constexpr float kNd16VerMs[kMaxTreeRows + 1] = {
+    0.0f,  0.0f,  12.6f, 14.1f, 15.4f, 17.2f, 19.4f, 21.1f, 23.2f,
+    33.9f, 36.0f, 38.6f, 40.4f, 42.2f, 44.0f, 45.8f, 47.6f,
+};
+} // namespace
+
 uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_size, uint32_t cap_k,
                                     uint32_t min_k) {
     if (cap_k == 0u || block_size < 2u) return 0u;
@@ -407,10 +428,7 @@ uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_
     if (hi <= lo) return hi;
 
     static constexpr float kFixedMs = 2.0f;
-    static constexpr float ver_ms[17] = {
-        0.0f,  0.0f,  12.6f, 14.1f, 15.4f, 17.2f, 19.4f, 21.1f, 23.2f,
-        33.9f, 36.0f, 38.6f, 40.4f, 42.2f, 44.0f, 45.8f, 47.6f,
-    };
+    const float* ver_ms = kNd16VerMs;
 
     float p_cum = 1.0f;
     float e_tok = 1.0f;
@@ -565,6 +583,15 @@ SpecResolution resolve_spec_mode(const SpecResolveInputs& in) {
             if (!df) {
                 r.warn = true;
                 r.message = "qwen4: --spec nax-draft-16 without a usable --draft-model";
+            }
+            break;
+        case SpecMode::SoloSpec:
+            // P6T: self-speculative LoRA drafting needs a paired SoloSpec adapter (--draft-model); the drafter tier is
+            // the target itself, so no suffix tier rides along (drafter_available = adapter given && !rolled back).
+            r.effective = df ? SpecMode::SoloSpec : (sfx ? SpecMode::SuffixOnly : SpecMode::Off);
+            if (!df) {
+                r.warn = true;
+                r.message = "qwen4: --spec solospec without a usable --draft-model adapter (or DYNAMO_NO_P6T_SOLOSPEC=1)";
             }
             break;
         default:
@@ -793,6 +820,15 @@ struct Qwen4Engine::Impl {
     bool p6r_r16_infra = false;   // R = 9..16 linear verify infra (tree16 kernels + 16-row tape / keep / stash; create)
     uint32_t kmax_lin = kMaxSpecK; // linear MTP draft bound (spec_k_at / adaptive k): kmax, or <= 15 with p6r_r16_infra
     uint32_t p6r_hc_min_frame = 0; // != 0 while an R = 9..16 linear verify frame is encoded: its HcRead NAX crossover
+    // ---- P6T Stage 2 (SoloSpec host wiring; every T = 0 output stays 0-bit: drafts / plans / tiles only) ----------------
+    //   no_p6t_verify_r16 : DYNAMO_NO_P6T_VERIFY_R16=1 -> tree16 verify frames keep hc_batch_min() (no 9-row NAX HcRead
+    //                       crossover) and the fused dc_p6p down+combine stays capped at R <= 8
+    //   no_p6t_litetree   : DYNAMO_NO_P6T_LITETREE=1   -> ND16 greedy plans from the top-2 planner only
+    //   no_p6t_pred_carry : DYNAMO_NO_P6T_PRED_CARRY=1 -> ND16 draft blocks embed plain MASK rows (no Prediction Carry)
+    //   no_p6t_solospec   : DYNAMO_NO_P6T_SOLOSPEC=1   -> --spec solospec resolves as if no adapter were configured
+    //   p6t_lt_{min,max,fixed}_r : DYNAMO_P6T_LITETREE_{MIN,MAX,FIXED}_R (0 = bundle policy) Step 3 ablation overrides
+    bool no_p6t_verify_r16 = false, no_p6t_litetree = false, no_p6t_pred_carry = false, no_p6t_solospec = false;
+    uint32_t p6t_lt_min_r = 0, p6t_lt_max_r = 0, p6t_lt_fixed_r = 0;
     // Engine-level T > 0 draft-distribution cache (sc.qprobs rows of the fused next chain): owner slot + key mirrored
     // on the slot (cached_S / t0 / k / temp / seed). Every other sc.qprobs writer resets the owner.
     const Qwen4SlotState* qprobs_owner = nullptr;
@@ -1051,15 +1087,185 @@ struct Qwen4Engine::Impl {
     bool     no_p6s_tree16_batch_commit = false; // DYNAMO_NO_P6S_TREE16_BATCH_COMMIT=1
     uint32_t p6s_nd16_min_k = 3u;               // DYNAMO_P6S_ND16_MIN_K (default 3)
     uint32_t p6s_nd16_max_k = kMaxTreeRows - 1u; // DYNAMO_P6S_ND16_MAX_K (optional cap)
+    // Per-slot ND16 draft store. The drafter's host scratch (top_* / hfinal / logits) is SHARED by every slot and
+    // overwritten by the next encode_block / ingest, so every consumer reads these copies, taken right after the frame
+    // that produced the draft (cold draft frame or fused commit frame).
+    //   valid / S / t0         : the fused (cached) next draft is for anchor t0 at S
+    //   top_ids / top_probs    : top-2 rows of the latest captured draft [B, 2]
+    //   has_topk / top_k_*     : P6T top-16 rows [B_out, 16] + none_lp [B_out] (GPU shortlist_topk, else CPU from logits)
+    //   has_hfinal / hfinal    : BF16 drafter hidden rows feeding each output row [B_out, H] (LiteTree / rollout only)
+    //   carry_*                : Prediction Carry source = the top-16 of the draft the LAST step verified (anchor carry_S,
+    //                            carry_m rows committed; carry_m == 0 while that step's verify is still running)
     struct Nd16SlotCache {
         bool     valid = false;
         uint32_t S     = 0;
         int32_t  t0    = -1;
         std::array<int32_t, kMaxTreeRows * 2> top_ids{};
         std::array<float, kMaxTreeRows * 2>   top_probs{};
+        bool     has_topk = false, has_hfinal = false;
+        uint32_t out_rows = 0;
+        std::array<int32_t, kMaxTreeRows * kLiteTreeMaxK> top_k_ids{};
+        std::array<float, kMaxTreeRows * kLiteTreeMaxK>   top_k_lp{};
+        std::array<float, kMaxTreeRows>                   none_lp{};
+        std::vector<uint16_t>                             hfinal;  // grow-only (first capture)
+        bool     carry_valid = false;
+        uint32_t carry_S = 0, carry_m = 0, carry_rows = 0;
+        std::array<int32_t, kMaxTreeRows * kLiteTreeMaxK> carry_ids{};
+        std::array<float, kMaxTreeRows * kLiteTreeMaxK>   carry_lp{};
     };
     std::vector<Nd16SlotCache> nd16_slot_cache;
     Nd16SlotCache& nd16_cache(const Qwen4SlotState* st) { return nd16_slot_cache[state_index(st)]; }
+    // P6T LiteTree scorer (engine-owned copy of the bundle scorer's weights, 16384-entry token projection cache).
+    std::unique_ptr<Qwen4LiteTreeScorer> lt_scorer;
+    LiteTreePlanResult                   lt_res{};
+    // P6T nd16-rollout-dump recorder (exec_mu; non-null only inside Qwen4Engine::dump_nd16_rollout).
+    struct Nd16Rollout {
+        uint32_t depth = 0, H = 0;
+        std::vector<int32_t>  root, S, cand_ids, target;
+        std::vector<float>    cand_lp, none_lp;
+        std::vector<uint16_t> hfinal;
+    };
+    Nd16Rollout* nd16_rollout = nullptr;
+    std::atomic<uint64_t> c_p6t_lt_plans{0}, c_p6t_lt_fallback{0}, c_p6t_carry_blocks{0}, c_p6t_carry_rows{0};
+    std::atomic<uint64_t> c_p6t_ss_steps{0}, c_p6t_ss_drafted{0}, c_p6t_ss_accepted{0};
+    // Prediction Carry is live: bundle carry_topk / carry_beta > 0, env not rolled back, a host-readable BF16 embed table.
+    bool nd16_carry_on() const noexcept {
+        return nd16 != nullptr && !no_p6t_pred_carry && nd16->carry_enabled() && nd16->carry_weights_view().valid() &&
+               embed_host_ok();
+    }
+    bool embed_host_ok() const noexcept {
+        return !w->fitq && w->embed.valid() && w->embed.host_ptr != nullptr && w->embed.size >= uint64_t(V) * D * 2u;
+    }
+    bool nd16_need_topk() const noexcept { return lt_scorer != nullptr || nd16_carry_on() || nd16_rollout != nullptr; }
+    bool nd16_need_hfinal() const noexcept { return lt_scorer != nullptr || nd16_rollout != nullptr; }
+
+    // Copies the draft the last nd16 encode_block left in the drafter's host scratch into `nc` (caller: right after that
+    // frame's wait). Top-16: the GPU qw4_nd16_shortlist_topk rows when enabled, else the same contract on the CPU from
+    // the shortlist logits (legacy bundles: rollout capture only).
+    void nd16_capture_draft(Nd16SlotCache& nc) {
+        const NaxDraft16Config& c = nd16->config();
+        const uint32_t B = c.block_size, out_rows = B - c.output_row_offset;
+        std::memcpy(nc.top_ids.data(), nd16->top_ids_host(), size_t(B) * 2u * sizeof(int32_t));
+        std::memcpy(nc.top_probs.data(), nd16->top_probs_host(), size_t(B) * 2u * sizeof(float));
+        nc.out_rows = out_rows;
+        nc.has_topk = false;
+        nc.has_hfinal = false;
+        if (!nd16_need_topk()) return;
+        if (nd16->shortlist_topk_enabled() && nd16->top_k_ids_host() != nullptr) {
+            std::memcpy(nc.top_k_ids.data(), nd16->top_k_ids_host(), size_t(out_rows) * kLiteTreeMaxK * sizeof(int32_t));
+            std::memcpy(nc.top_k_lp.data(), nd16->top_k_lp_host(), size_t(out_rows) * kLiteTreeMaxK * sizeof(float));
+            std::memcpy(nc.none_lp.data(), nd16->none_lp_host(), size_t(out_rows) * sizeof(float));
+        } else {
+            nd16_cpu_topk(out_rows, nc.top_k_ids.data(), nc.top_k_lp.data(), nc.none_lp.data());
+        }
+        nc.has_topk = true;
+        if (!nd16_need_hfinal()) return;
+        const size_t n = size_t(out_rows) * c.hidden;
+        if (nc.hfinal.size() < n) nc.hfinal.resize(n);
+        std::memcpy(nc.hfinal.data(), nd16->hfinal_out_host(), n * sizeof(uint16_t));
+        nc.has_hfinal = true;
+    }
+
+    // CPU twin of the qw4_nd16_shortlist_topk contract (qw4_nd16.h): per row, top-16 by (logit desc, lower shortlist
+    // index), NaN skipped; lp = (v - mx) - log Z over the full shortlist; none = log(max(1e-7, 1 - sum exp(lp)));
+    // -1 / -inf pads; degenerate rows (no finite max) -> lp -inf, none 0, ids = lut of the first non-NaN indices.
+    void nd16_cpu_topk(uint32_t rows, int32_t* ids, float* lp, float* none) const {
+        const uint32_t Vs = nd16->config().shortlist_size, K = kLiteTreeMaxK;
+        const float* lg = nd16->logits_host();
+        const uint32_t* lut = nd16->shortlist_lut_host();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        for (uint32_t r = 0; r < rows; ++r) {
+            const float* row = lg + size_t(r) * Vs;
+            int32_t* oi = ids + size_t(r) * K;
+            float* ol = lp + size_t(r) * K;
+            uint32_t idx[kLiteTreeMaxK] = {};
+            uint32_t n = 0;
+            float mx = ninf;
+            bool any = false;
+            for (uint32_t i = 0; i < Vs; ++i) {
+                const float v = row[i];
+                if (std::isnan(v)) continue;
+                if (!any || v > mx) mx = v;
+                any = true;
+                // Insertion into the running top-K (strictly greater wins; equal keeps the lower index first).
+                uint32_t p = n;
+                while (p > 0 && row[idx[p - 1u]] < v) --p;
+                if (p >= K) continue;
+                if (n < K) ++n;
+                for (uint32_t q = n - 1u; q > p; --q) idx[q] = idx[q - 1u];
+                idx[p] = i;
+            }
+            for (uint32_t k = 0; k < K; ++k) {
+                oi[k] = k < n ? static_cast<int32_t>(lut[idx[k]]) : -1;
+                ol[k] = ninf;
+            }
+            none[r] = 0.0f;
+            if (!any || !std::isfinite(mx)) continue;
+            double z = 0.0;
+            for (uint32_t i = 0; i < Vs; ++i) {
+                if (!std::isnan(row[i])) z += std::exp(double(row[i]) - double(mx));
+            }
+            const double lz = std::log(z);
+            double mass = 0.0;
+            for (uint32_t k = 0; k < n; ++k) {
+                ol[k] = static_cast<float>((double(row[idx[k]]) - double(mx)) - lz);
+                mass += std::exp(double(ol[k]));
+            }
+            none[r] = static_cast<float>(std::log(std::max(double(QW4_ND16_NONE_FLOOR), 1.0 - mass)));
+        }
+    }
+
+    // Prediction Carry staging (host, BEFORE the frame that runs qw4_nd16_embed_carry opens): the next block's mask row
+    // j (anchor S + m, absolute position S + m + j) gets the soft embedding of the verified draft's prediction for that
+    // position = its output row m + j - 1 (row r predicts depth r + 1; the trainer's apply_carry feeds input row r from
+    // the logits row of the same position). Rows j = 1 .. n, n = min(B - 1, out_rows - m); same math as
+    // Qwen4NaxDraft16::stage_carry_from_topk (first k_carry candidates, exp(lp) renormalised; invalid -> id -1, w 0).
+    // Returns the carry rows (0 => plain MASK block).
+    uint32_t nd16_stage_carry(const Nd16SlotCache& nc, uint32_t S, uint32_t m) {
+        if (!nd16_carry_on() || !nc.carry_valid || nc.carry_S != S || m == 0u) return 0u;
+        const NaxDraft16Config& c = nd16->config();
+        const uint32_t B = c.block_size, kc = std::min<uint32_t>(c.carry_topk, QW4_ND16_CARRY_MAX);
+        if (kc == 0u || nc.carry_rows <= m) return 0u;
+        const uint32_t n = std::min<uint32_t>(B - 1u, nc.carry_rows - m);
+        int32_t* c_ids = nd16->carry_ids_host();
+        float* c_w = nd16->carry_weights_host();
+        if (n == 0u || c_ids == nullptr || c_w == nullptr) return 0u;
+        for (uint32_t j = 1; j <= n; ++j) {
+            const uint32_t src = m + j - 1u;
+            int32_t* di = c_ids + size_t(j) * QW4_ND16_CARRY_MAX;
+            float* dw = c_w + size_t(j) * QW4_ND16_CARRY_MAX;
+            double sum = 0.0;
+            float wv[QW4_ND16_CARRY_MAX] = {};
+            for (uint32_t q = 0; q < QW4_ND16_CARRY_MAX; ++q) {
+                di[q] = -1;
+                dw[q] = 0.0f;
+            }
+            for (uint32_t q = 0; q < kc; ++q) {
+                const int32_t id = nc.carry_ids[size_t(src) * kLiteTreeMaxK + q];
+                const float lpv = nc.carry_lp[size_t(src) * kLiteTreeMaxK + q];
+                if (id < 0 || !std::isfinite(lpv)) continue;
+                wv[q] = std::exp(lpv);
+                sum += double(wv[q]);
+                di[q] = id;
+            }
+            if (!(sum > 0.0)) continue;
+            for (uint32_t q = 0; q < kc; ++q) dw[q] = float(double(wv[q]) / sum);
+        }
+        return n;
+    }
+
+    // Draft block x0 into nd16->x0_scratch() (open frame; sc.df_ids = [anchor, MASK x (B - 1)] already staged):
+    // Prediction Carry rows when staged (`carry_rows` > 0), else the legacy plain embedding (bit-identical rows).
+    Status nd16_encode_x0(int32_t anchor, uint32_t carry_rows) {
+        const NaxDraft16Config& c = nd16->config();
+        if (carry_rows > 0u) {
+            c_p6t_carry_blocks.fetch_add(1, std::memory_order_relaxed);
+            c_p6t_carry_rows.fetch_add(carry_rows, std::memory_order_relaxed);
+            return nd16->encode_embed_carry(*stream, w->embed, V, anchor, c.block_size, carry_rows,
+                                            std::min<uint32_t>(c.carry_topk, QW4_ND16_CARRY_MAX), c.carry_beta);
+        }
+        return embed_rows(sc.df_ids.view(), nd16->x0_scratch(), c.block_size, 1);
+    }
     float    p6_df_cum_cut = 0.20f;  // DYNAMO_P6_DF_CUM_CUT: draft cumulative confidence cutoff (0 = off)
     SpecMode p6_mode       = SpecMode::Off; // effective spec mode (resolve_spec_mode)
     Qwen4Engine::P6Counters p6c{};          // state_mu
@@ -1067,15 +1273,24 @@ struct Qwen4Engine::Impl {
         return p6_mode == SpecMode::DFlash2 || p6_mode == SpecMode::SuffixDFlash2;
     }
     bool p6_has_nd16() const noexcept { return p6_mode == SpecMode::NaxDraft16; }
+    bool p6_has_solospec() const noexcept { return p6_mode == SpecMode::SoloSpec; }
     bool p6_has_suffix() const noexcept {
         return p6_mode == SpecMode::SuffixOnly || p6_mode == SpecMode::SuffixDFlash2 ||
                p6_mode == SpecMode::SuffixMtp || p6_mode == SpecMode::NaxDraft16;
     }
-    bool p6_spec_active() const noexcept { return p6_has_dflash2() || p6_has_suffix() || p6_has_nd16(); }
+    bool p6_spec_active() const noexcept {
+        return p6_has_dflash2() || p6_has_suffix() || p6_has_nd16() || p6_has_solospec();
+    }
 
     // ---- P6 / Phase D drafters (--spec dflash2 / suffix+dflash2 / nax-draft-16) -----------------------------
     std::unique_ptr<Qwen4DFlash2>    df;
     std::unique_ptr<Qwen4NaxDraft16> nd16;
+    // P6T SoloSpec self-speculative adapter (--spec solospec --draft-model <adapter.dynamo>): row-selective LoRA deltas
+    // on the target's own draft pass (shared-expert-only MoE when moe_routing == SharedOnly). Draft rows never commit.
+    std::unique_ptr<Qwen4SoloSpecLora> solospec;
+    uint32_t solospec_block() const noexcept {
+        return solospec != nullptr ? std::clamp<uint32_t>(solospec->config().block_size, 2u, kMaxTreeRows) : 0u;
+    }
     uint32_t                      df_ntaps = 0;
     uint32_t                      tap_row_stride = 0; // BF16 elems per tap row in sc.taps
     bool                          tap_pre_mixer = false;
@@ -1097,7 +1312,9 @@ struct Qwen4Engine::Impl {
 
     // R <= 16 tree verify (Phase D NAX-Draft-16, P6Q Tree-MTP or the P6R linear R = 9..16 MTP chain): 16-row GDN tape /
     // kept indexer keys + tree scratch.
-    bool tree16_infra() const noexcept { return (p6_has_nd16() && !no_p6d_tree16) || p6q_tree_infra || p6r_r16_infra; }
+    bool tree16_infra() const noexcept {
+        return (p6_has_nd16() && !no_p6d_tree16) || p6_has_solospec() || p6q_tree_infra || p6r_r16_infra;
+    }
     uint32_t gdn_tape_rows() const noexcept { return tree16_infra() ? kGdnTreeTapeRows : kGdnTapeRows; }
     uint32_t verify_keep_rows() const noexcept { return tree16_infra() ? kMaxTreeRows : QW4_MAX_ROWS; }
     uint32_t effective_tap_stride() const noexcept {
@@ -1174,11 +1391,63 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // P6T SoloSpec adapter load: strict config_sha256 pairing, every adapter (K, N) must match the target projection it
+    // rides on (q = [q | gate] rows), full layers carry only q / k / v / o, GDN layers only gdn_qkv / gdn_z / gdn_out.
+    Status p6_load_solospec() {
+        SoloSpecLoraOptions o;
+        o.path = cfg.draft_model_path;
+        o.expected_target_config_sha256 = target_cfg_sha;
+        o.num_layers = mc.num_layers;
+        o.wire_weights = cfg.wire_weights_on_start;
+        Q4_TRY(Qwen4SoloSpecLora::load(*dev, o, &solospec));
+        const Qwen4SoloSpecConfig& c = solospec->config();
+        auto bad = [this](const std::string& why) {
+            solospec.reset();
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4: SoloSpec adapter does not match the target: " + why);
+        };
+        if (c.block_size < 2u || c.block_size > kMaxTreeRows || c.mask_token_id < 0 || uint32_t(c.mask_token_id) >= V) {
+            return bad("block_size must be 2..16 and mask_token_id < vocab");
+        }
+        if (solospec->num_layers() != mc.num_layers) return bad("num_layers");
+        const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, Hv = mc.lin_v_heads;
+        for (uint32_t l = 0; l < mc.num_layers; ++l) {
+            const bool full = w->layers[l].full;
+            for (uint32_t t = 0; t < kSoloSpecNumTargets; ++t) {
+                const SoloSpecTarget tg = static_cast<SoloSpecTarget>(t);
+                if (!solospec->has_lora(l, tg)) continue;
+                uint32_t K = 0, N = 0;
+                bool attn_t = true;
+                switch (tg) {
+                    case SoloSpecTarget::Q:      K = D; N = 2u * Hq * hd; break;
+                    case SoloSpecTarget::K:      K = D; N = Hk * hd; break;
+                    case SoloSpecTarget::V:      K = D; N = Hk * hd; break;
+                    case SoloSpecTarget::O:      K = Hq * hd; N = D; break;
+                    case SoloSpecTarget::GdnQkv: K = D; N = mc.gdn_conv_dim(); attn_t = false; break;
+                    case SoloSpecTarget::GdnZ:   K = D; N = Hv * 128u; attn_t = false; break;
+                    case SoloSpecTarget::GdnOut: K = Hv * 128u; N = D; attn_t = false; break;
+                    case SoloSpecTarget::Count:  break;
+                }
+                if (attn_t != full) {
+                    return bad(std::string("layer ") + std::to_string(l) + " has a " + solospec_target_name(tg) +
+                               " adapter but is a " + (full ? "full-attention" : "GDN") + " layer");
+                }
+                if (solospec->lora_in_features(l, tg) != K || solospec->lora_out_features(l, tg) != N) {
+                    return bad(std::string("layer ") + std::to_string(l) + " " + solospec_target_name(tg) +
+                               " adapter shape [" + std::to_string(solospec->lora_out_features(l, tg)) + ", " +
+                               std::to_string(solospec->lora_in_features(l, tg)) + "] != projection [" +
+                               std::to_string(N) + ", " + std::to_string(K) + "]");
+                }
+            }
+        }
+        return Status::Ok();
+    }
+
     // DFlash2 / NAX-Draft-16 drafter load (P6 §2.4, Phase D §4): strict config_sha256 pairing, tap layers inside
     // the target, drafter hidden == target hidden, vocab/mask id bounds checked.
     Status p6_load_drafter() {
-        if (!p6_has_dflash2() && !p6_has_nd16()) return Status::Ok();
+        if (!p6_has_dflash2() && !p6_has_nd16() && !p6_has_solospec()) return Status::Ok();
         Q4_TRY(target_config_sha256(&target_cfg_sha));
+        if (p6_has_solospec()) return p6_load_solospec();
         if (p6_has_nd16()) {
             NaxDraft16Options o;
             o.path = cfg.draft_model_path;
@@ -1205,6 +1474,22 @@ struct Qwen4Engine::Impl {
             df_ntaps = c.num_taps;
             tap_pre_mixer = c.pre_mixer;
             tap_row_stride = c.fusion_in();
+            // P6T LiteTree: an engine-owned scorer over the bundle's weights (16384-entry per-token projection cache).
+            // Needs the target's BF16 embed table on the host (FITQ int8-row tables and mismatched d_embed fall back to
+            // the top-2 planner with one warning).
+            if (!no_p6t_litetree && nd16->litetree() != nullptr) {
+                const Qwen4LiteTreeScorer& base = *nd16->litetree();
+                if (base.config().d_embed == D && embed_host_ok()) {
+                    LiteTreeWeights lw = base.weights();
+                    if (!Qwen4LiteTreeScorer::create(base.config(), std::move(lw), &lt_scorer, 16384u).ok()) {
+                        lt_scorer.reset();
+                    }
+                }
+                if (lt_scorer == nullptr) {
+                    std::fprintf(stderr, "warning: qwen4: NAX-Draft-16 LiteTree unavailable (needs a host BF16 embed "
+                                         "table with d_embed == hidden); using the top-2 tree planner\n");
+                }
+            }
             nd16->for_each_buffer([](const MetalBuffer& b, void* ctx) { static_cast<Impl*>(ctx)->w->track_buffer(b); },
                                   this);
             return Status::Ok();
@@ -2276,6 +2561,40 @@ struct Qwen4Engine::Impl {
         uint64_t v = 0;
         Q4_TRY(stream->commit(&v));
         return stream->wait_event(v);
+    }
+
+    // ---- P6T SoloSpec lossy draft helpers -------------------------------------------------------------------------
+    // Global trunk layer index of `L` (UINT32_MAX for the MTP layer / anything outside w->layers).
+    uint32_t trunk_layer_of(const LayerWeights& L) const noexcept {
+        const LayerWeights* b = w->layers.data();
+        const std::less<const LayerWeights*> lt{};
+        if (lt(&L, b) || !lt(&L, b + w->layers.size())) return UINT32_MAX;
+        return static_cast<uint32_t>(&L - b);
+    }
+    // Adapter for (this frame, layer of L, target) or nullptr: draft frames only, never on skipped layers.
+    bool draft_lora(const Fwd& f, const LayerWeights& L, SoloSpecTarget t, uint32_t* layer) const noexcept {
+        if (!f.draft_lossy || f.lora == nullptr || f.rows <= f.lora_row0) return false;
+        const uint32_t l = trunk_layer_of(L);
+        if (l == UINT32_MAX || !f.lora->has_lora(l, t) || f.lora->config().layer_skipped(l)) return false;
+        *layer = l;
+        return true;
+    }
+    // y[lora_row0 .. rows) += LoRA(x) for `t` (caller barriers before: x and the base projection y complete; this
+    // helper does NOT barrier after, so independent adds can overlap when they use distinct scratch slots).
+    Status draft_lora_add(const Fwd& f, const LayerWeights& L, SoloSpecTarget t, const BufferView& x, uint32_t x_stride,
+                          const BufferView& y, uint32_t y_stride, uint32_t scratch_slot) {
+        uint32_t l = 0;
+        if (!draft_lora(f, L, t, &l)) return Status::Ok();
+        return f.lora->encode_lora_add(*stream, l, t, x, x_stride, y, y_stride, f.rows - f.lora_row0, f.lora_row0,
+                                       scratch_slot);
+    }
+    // Standalone HcWrite of sc.y [rows, D] into the streams (the projection's fused HcWrite was split off so a LoRA
+    // delta could land in y first).
+    Status hc_write_y(uint32_t rows) {
+        HcWriteArgs hw{};
+        hw.x = sc.X.view(); hw.y = sc.y.view(); hw.inj = sc.inj.view(); hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
+        hw.y_stride = D;
+        return k.hc_write(*stream, hw);
     }
 
     // P6o: the fused NAX HcRead is live (engine flag AND the NAX kernels' own DYNAMO_NO_P6O_HC_NAX switch).
@@ -3439,8 +3758,12 @@ struct Qwen4Engine::Impl {
                     // The gate re-checks what Qwen4Kernels::dq_moe_down_combine would (routed LG == shared LG, shared
                     // group 64 | 128, top_k <= 16). Rollback DYNAMO_NO_P6P_MOE_DC / _STR.
                     const uint32_t dc_p6p_idx = fuse_shdn_mixed_i4_sh8 ? 2u : (dn_bits == 8u ? 0u : 1u);
+                    // P6T: rows 9..16 (tree16 verify / R16 frames, decode_batch B = 9..16 blocks) take dc_p6p too: one
+                    // threadgroup row per token row, so each row stays 0-bit == its R = 1 dc_p6p result (rollback
+                    // DYNAMO_NO_P6T_VERIFY_R16=1 -> R <= 8 cap, rows 9..16 on the legacy down_combine).
+                    const uint32_t dc_p6p_max_rows = no_p6t_verify_r16 ? QW4_MAX_ROWS : kMaxTreeRows;
                     const bool dc_p6p =
-                        fuse_shdn_in_dc && p6p_dc_on() && n >= 1u && n <= QW4_MAX_ROWS && K <= 16u &&
+                        fuse_shdn_in_dc && p6p_dc_on() && n >= 1u && n <= dc_p6p_max_rows && K <= 16u &&
                         p_dq_dc_p6p[dc_p6p_idx].valid() &&
                         (Mw.dq_sh_down.w.group_size == 64u || Mw.dq_sh_down.w.group_size == 128u) &&
                         dq_gemv_lanes_per_row((Iff * dn_bits / 8u) / 16u) ==
@@ -3611,6 +3934,12 @@ struct Qwen4Engine::Impl {
         }
         barrier();
         Q4_TRY(prof_split("gdn_proj"));
+        if (f.draft_lossy) {
+            // P6T SoloSpec draft rows: gdn_qkv / gdn_z LoRA deltas before the conv / gated norm read them.
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::GdnQkv, sc.x_in.view(), D, sc.mixed.view(), C, 0u));
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::GdnZ, sc.x_in.view(), D, sc.z.view(), Hv * 128u, 1u));
+            barrier();
+        }
         fq_reset();
         const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
         const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
@@ -3791,9 +4120,13 @@ struct Qwen4Engine::Impl {
         barrier();
         Q4_TRY(prof_split("gdn_core"));
         // P6Q A8 / P6R Fast-Verify A8: fused gated-norm + WHT never materialises sc.gnorm, which dq_a8_act reads -> unfused.
+        // P6T SoloSpec: a gdn_out LoRA reads the materialised sc.gnorm -> the unfused gated norm + split HcWrite.
+        uint32_t lo = 0;
+        const bool out_lora = draft_lora(f, L, SoloSpecTarget::GdnOut, &lo);
         const bool fuse_gdn_wht = !no_p6e_fused_wht && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                                   G.dq_out.valid() && G.dq_out.rot == 128u && G.dq_out.w.k == Hv * 128u &&
-                                  G.dq_out.sign_mode != 1u && !dq_will_use_a8(!f.nax, f.batch_nax, G.dq_out, rows);
+                                  G.dq_out.sign_mode != 1u && !dq_will_use_a8(!f.nax, f.batch_nax, G.dq_out, rows) &&
+                                  !out_lora;
         if (fuse_gdn_wht) {
             fq_reset();
             const bool out_nax = dq_use_nax(!f.nax, f.batch_nax, G.dq_out, rows);  // == dq_linear's pick below
@@ -3814,6 +4147,13 @@ struct Qwen4Engine::Impl {
         gn.heads = Hv; gn.dim = 128;
         Q4_TRY(k.rmsnorm_gated(*stream, gn));
         barrier();
+        if (out_lora) {
+            Q4_TRY(lin(f, sc.gnorm.view(), G.fq_out, G.dq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/false));
+            barrier();
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::GdnOut, sc.gnorm.view(), Hv * 128u, sc.y.view(), D, 2u));
+            barrier();
+            return hc_write_y(rows);
+        }
         return lin(f, sc.gnorm.view(), G.fq_out, G.dq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true);
     }
 
@@ -3836,6 +4176,14 @@ struct Qwen4Engine::Impl {
         }
         barrier();
         Q4_TRY(prof_split("attn_proj"));
+        if (f.draft_lossy) {
+            // P6T SoloSpec draft rows: q ([q | gate] rows) / k / v LoRA deltas (distinct z scratch slots: no barrier
+            // between the three adds), then one barrier before the norms read them.
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::Q, sc.x_in.view(), D, sc.qg.view(), 2u * Hq * hd, 0u));
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::K, sc.x_in.view(), D, sc.k.view(), Hk * hd, 1u));
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::V, sc.x_in.view(), D, sc.v.view(), Hk * hd, 2u));
+            barrier();
+        }
         fq_reset();
         // M5: q / k / indexer-q norms fused with their in-place RoPE (0-bit == rmsnorm | barrier | rope64); the
         // fused kernels only read qg / k / qk, so they overlap the QSA key compression below like the norms did.
@@ -4118,6 +4466,7 @@ struct Qwen4Engine::Impl {
                 ad.parent = par;
                 Q4_TRY(k.attn_decode_tree(*stream, ad));
                 barrier();
+                Q4_TRY(prof_split("attn_core"));  // P6T: tree frames no longer fold attention into "attn_o"
             } else if (cg_last <= bg) {
                 // Dense regime for every row (cg(t) <= budget groups): plain causal attention.
                 aa.q = sc.q.view(); aa.gate = sc.qg.view(uint64_t(hd) * 2u); aa.out = sc.attn_out.view();
@@ -4176,11 +4525,53 @@ struct Qwen4Engine::Impl {
         if (fuse_attn_wht) {
             dq_seed_rot_cache(0u, sc.attn_out.view(), A.dq_o, rows, 0u);
         }
+        uint32_t lo = 0;
+        if (draft_lora(f, L, SoloSpecTarget::O, &lo)) {
+            // P6T SoloSpec: the o-projection's fused HcWrite is split so the LoRA delta reaches y before the streams.
+            Q4_TRY(lin(f, sc.attn_out.view(), A.fq_o, A.dq_o, A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/false));
+            barrier();
+            Q4_TRY(draft_lora_add(f, L, SoloSpecTarget::O, sc.attn_out.view(), Hq * hd, sc.y.view(), D, 3u));
+            barrier();
+            return hc_write_y(rows);
+        }
         return lin(f, sc.attn_out.view(), A.fq_o, A.dq_o, A.o, sc.y.view(), rows, D, Hq * hd, /*hc_fuse=*/true);
+    }
+
+    // P6T SoloSpec SharedOnly draft MoE (lossy; draft frames only): y = rA(rA(sigmoid(gate)) * shared(x)) + HcWrite —
+    // the 256 routed experts are skipped entirely. Shared expert on the frame's normal routes (any weight format), then
+    // moe_combine over ONE zeroed routed slot (sum 0 + shared == the shared term exactly).
+    Status encode_moe_shared_only(const Fwd& f, const LayerWeights& L) {
+        const MoeWeights& Mw = L.moe;
+        const uint32_t rows = f.rows, Is = mc.shared_inter;
+        fq_reset();
+        Q4_TRY(lin_strict(sc.x_in.view(), Mw.fq_sh_gate_scalar, Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
+        Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.dq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
+        Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.dq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
+        barrier();
+        fq_reset();
+        SwigluArgs sw{sc.m_shg.view(), sc.m_shu.view(), sc.m_shh.view(), rows, Is, 0, 0, 0};
+        Q4_TRY(k.swiglu(*stream, sw));
+        barrier();
+        Q4_TRY(lin(f, sc.m_shh.view(), Mw.fq_sh_down, Mw.dq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
+        barrier(StageBarrier::DispatchToBlit);
+        stream->fill_buffer(sc.m_ye.view(0, uint64_t(rows) * D * 2u), uint64_t(rows) * D * 2u, uint8_t{0});
+        stream->fill_buffer(sc.m_ids.view(0, uint64_t(rows) * 4u), uint64_t(rows) * 4u, uint8_t{0xFF});
+        barrier(StageBarrier::BlitToDispatch);
+        MoeCombineArgs c{};
+        c.y_experts = sc.m_ye.view(); c.ids = sc.m_ids.view(); c.shared = sc.m_sho.view();
+        c.shared_gate = sc.m_shgate.view(); c.out = sc.y.view(); c.hc_x = sc.X.view(); c.hc_inj = sc.inj.view();
+        c.rows = rows; c.top_k = 1; c.d_model = D; c.has_shared = true; c.hf_bitwise = false; c.hc_fuse = true;
+        c.hc_count = HC;
+        Q4_TRY(k.moe_combine(*stream, c));
+        barrier();
+        Q4_TRY(prof_split("moe_shared_only"));
+        fq_reset();
+        return Status::Ok();
     }
 
     Status encode_moe(const Fwd& f, const LayerWeights& L, uint32_t l, bool keep_xin_rot = false) {
         const MoeWeights& Mw = L.moe;
+        if (f.draft_lossy && f.moe_shared_only) return encode_moe_shared_only(f, L);
         if (Mw.fq_experts.present) return encode_moe_fitq(f, L, l);
         if (Mw.dq_experts.present) return encode_moe_dq(f, L, l, keep_xin_rot);
         if (f.nax) {
@@ -4397,6 +4788,8 @@ struct Qwen4Engine::Impl {
                 }
                 Q4_TRY(prof_split("ple_gpu"));
             }
+            // P6T SoloSpec draft frames bypass the adapter's skip_layers (streams pass through unchanged).
+            if (f.draft_lossy && f.lora != nullptr && f.lora->config().layer_skipped(l)) continue;
             Q4_TRY(encode_layer(f, L, l));
             if (f.collect) {
                 barrier(StageBarrier::DispatchToBlit);
@@ -5396,11 +5789,15 @@ struct Qwen4Engine::Impl {
             auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr);
             di[0] = out->toks.back();
             for (uint32_t j = 1; j <= df_next_k; ++j) di[j] = df->config().mask_token_id;
-        } else if (nd16_fuse) {
+        }
+        uint32_t nd16_carry_rows = 0;
+        if (!df_fuse && nd16_fuse) {
             const uint32_t B_nd = nd16->config().block_size;
             auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr);
             di[0] = out->toks.back();
             for (uint32_t j = 1; j < B_nd; ++j) di[j] = nd16->config().mask_token_id;
+            // P6T Prediction Carry rows of the next block (host staging before the frame opens).
+            nd16_carry_rows = nd16_stage_carry(nd16_cache(st), S, m);
         }
         const auto t_com_begin = Clock::now();
         const std::string ckey = p6_nd16_ready() ? "nd16_commit" : (p6_dflash2_ready() ? "df_commit" : "p6_commit");
@@ -5494,7 +5891,7 @@ struct Qwen4Engine::Impl {
             const uint32_t B_nd = nd16->config().block_size;
             if (nd16->slot_kv_len(dslot) >= S_next && nd16->slot_valid_pos_lo(dslot) <= S_next) {
                 barrier();
-                Q4_TRY(embed_rows(sc.df_ids.view(), nd16->x0_scratch(), B_nd, 1));
+                Q4_TRY(nd16_encode_x0(out->toks.back(), nd16_carry_rows));
                 barrier(StageBarrier::DispatchToBlit);
                 Q4_TRY(nd16->encode_block(*stream, dslot, nd16->x0_scratch(), S_next, B_nd, nullptr, nullptr));
                 nd16_fused = true;
@@ -5519,10 +5916,8 @@ struct Qwen4Engine::Impl {
             c_fused.fetch_add(1, std::memory_order_relaxed);
         }
         if (nd16_fused) {
-            const uint32_t B_nd = nd16->config().block_size;
             Nd16SlotCache& nc = nd16_cache(st);
-            std::memcpy(nc.top_ids.data(), nd16->top_ids_host(), size_t(B_nd) * 2u * sizeof(int32_t));
-            std::memcpy(nc.top_probs.data(), nd16->top_probs_host(), size_t(B_nd) * 2u * sizeof(float));
+            nd16_capture_draft(nc);
             nc.S = S_next;
             nc.t0 = out->toks.back();
             nc.valid = true;
@@ -5604,6 +5999,14 @@ struct Qwen4Engine::Impl {
         f.taps = p6_taps_on(); f.capture_pre_mixer = f.taps && tap_pre_mixer; f.tree = &plan;
         f.batch_nax = p6q_fast_verify_on(Rv);  // P6Q Fast-Verify (row-independent dense projections only)
         p6q_fv_begin(f.batch_nax);
+        // P6T: the T16x64 SP=2 NAX HcRead crosses at 9 rows inside this Fast-Verify frame too (== spec_step's P6R R16
+        // frame; hc_read_1 / _2 at R = 9..11 otherwise fell back to the rows-exact chain). Covers the mixer HcRead
+        // (verify_mixer_nax); reset before the commit frame and on any early return.
+        p6r_hc_min_frame = (f.batch_nax && !no_p6t_verify_r16) ? kP6rR16HcBatchMin : 0u;
+        struct HcMinReset {
+            uint32_t& v;
+            ~HcMinReset() { v = 0u; }
+        } hc_min_reset{p6r_hc_min_frame};
         Q4_TRY(encode_trunk(f, E));
         {
             const bool mn = verify_mixer_nax(f.batch_nax, Rv);
@@ -5627,6 +6030,7 @@ struct Qwen4Engine::Impl {
             }
         }
         p6q_fv_end();
+        p6r_hc_min_frame = 0u;
         Q4_TRY(prof_finish_frame("lm_head", vkey, t_ver_begin, ple_ms));
 
         TreeVerifyOutcome tvo{};
@@ -5673,11 +6077,14 @@ struct Qwen4Engine::Impl {
                                !no_p6s_nd16_fuse && rt_spec.load(std::memory_order_relaxed) &&
                                !spec_finishes(*fz, out->toks) && S_next + 2u <= cfg.max_model_len &&
                                nd16->config().block_size >= 2u && nd16->config().block_size <= kMaxTreeRows;
+        uint32_t nd16_carry_rows = 0;
         if (nd16_fuse) {
             const uint32_t B_nd = nd16->config().block_size;
             auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr);
             di[0] = out->toks.back();
             for (uint32_t j = 1; j < B_nd; ++j) di[j] = nd16->config().mask_token_id;
+            // P6T Prediction Carry rows of the next block (host staging before the frame opens).
+            nd16_carry_rows = nd16_stage_carry(nd16_cache(st), S, m);
         }
         const auto t_com_begin = Clock::now();
         const std::string ckey = p6_nd16_ready() ? "nd16_commit" : "tree16_commit";
@@ -5727,7 +6134,7 @@ struct Qwen4Engine::Impl {
             const uint32_t B_nd = nd16->config().block_size;
             if (nd16->slot_kv_len(dslot) >= S_next && nd16->slot_valid_pos_lo(dslot) <= S_next) {
                 barrier();
-                Q4_TRY(embed_rows(sc.df_ids.view(), nd16->x0_scratch(), B_nd, 1));
+                Q4_TRY(nd16_encode_x0(out->toks.back(), nd16_carry_rows));
                 barrier(StageBarrier::DispatchToBlit);
                 Q4_TRY(nd16->encode_block(*stream, dslot, nd16->x0_scratch(), S_next, B_nd, nullptr, nullptr));
                 nd16_fused = true;
@@ -5743,10 +6150,8 @@ struct Qwen4Engine::Impl {
         advance_ple_ctx_tree(*st, plan, tvo.accepted_nodes, m);
         if (with_mtp) st->mtp_ready = true;
         if (nd16_fused) {
-            const uint32_t B_nd = nd16->config().block_size;
             Nd16SlotCache& nc = nd16_cache(st);
-            std::memcpy(nc.top_ids.data(), nd16->top_ids_host(), size_t(B_nd) * 2u * sizeof(int32_t));
-            std::memcpy(nc.top_probs.data(), nd16->top_probs_host(), size_t(B_nd) * 2u * sizeof(float));
+            nd16_capture_draft(nc);
             nc.S = S_next;
             nc.t0 = out->toks.back();
             nc.valid = true;
@@ -5907,6 +6312,16 @@ struct Qwen4Engine::Impl {
                            const SamplingParams* sp, uint64_t seed, SpecOut* out, DraftTier* tier_out,
                            std::vector<float>* dbg_logits = nullptr, const SpecFuse* fz = nullptr) {
         *tier_out = DraftTier::None;
+        if (p6_solospec_ready()) {
+            // P6T SoloSpec: every step self-drafts (no suffix tier). DraftTier has no SoloSpec entry (shared header), so
+            // the step reports the model-drafter tier label NaxDraft16 (the serving / debug loops treat it as a spec step).
+            const uint32_t max_k = std::min<uint32_t>(kMaxTreeRows - 1u, cfg.max_model_len - kv->seq_len - 1u);
+            *tier_out = DraftTier::NaxDraft16;
+            Q4_TRY(p6_solospec_step(kv, st, t0, sp, seed, max_k, out, dbg_logits, fz));
+            std::lock_guard<std::mutex> lk(state_mu);
+            p6c.dflash2_steps += 1; p6c.dflash2_drafted += out->k; p6c.dflash2_accepted += out->accepted;
+            return Status::Ok();
+        }
         if (p6_nd16_ready()) {
             const uint32_t sfx_max_k = std::min<uint32_t>(kmax, cfg.max_model_len - kv->seq_len - 1u);
             const CascadeDecision d = cas.decide(sfx_max_k, /*dflash2_ok=*/false, /*mtp_ok=*/false);
@@ -6002,7 +6417,9 @@ struct Qwen4Engine::Impl {
         const uint32_t B = nd16->config().block_size;
         const uint32_t cap_k = no_p6d_tree16 ? std::min<uint32_t>(max_k, kMaxSpecK) : std::min<uint32_t>(max_k, B - 1u);
         const uint32_t eff_cap_k = no_p6s_nd16_adaptive_k ? cap_k : std::min<uint32_t>(cap_k, p6s_nd16_max_k);
-        const uint32_t max_br = (no_p6d_tree16 || no_p6d_tree_branch) ? 0u : kMaxTreeBranchPoints;
+        // Top-2 planners keep the pre-P6T 3-branch cap (the measured Phase S plans, bit-for-bit); only LiteTree trees use
+        // the raised kMaxTreeBranchPoints (7).
+        const uint32_t max_br = (no_p6d_tree16 || no_p6d_tree_branch) ? 0u : kMaxTreeBranchPointsLegacy;
         const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
         if (cap_k == 0 || B < 2u) {
             return Status::Err(ErrorCode::InvalidArgument, "qwen4: NAX-Draft-16 step without room for a draft");
@@ -6020,17 +6437,33 @@ struct Qwen4Engine::Impl {
             auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr);
             di[0] = t0;
             for (uint32_t j = 1; j < B; ++j) di[j] = nd16->config().mask_token_id;
+            // P6T Prediction Carry from the previous step's verified draft (only when this block directly follows it).
+            const uint32_t carry_rows =
+                (nc.carry_valid && nc.carry_m > 0u && nc.carry_S + nc.carry_m == S) ? nd16_stage_carry(nc, nc.carry_S, nc.carry_m)
+                                                                                  : 0u;
             const auto t_draft_begin = Clock::now();
             ProfScope pscope_d(this, "nd16_draft");
             Q4_TRY(stream->begin_frame());
-            Q4_TRY(embed_rows(sc.df_ids.view(), nd16->x0_scratch(), B, 1));
+            Q4_TRY(nd16_encode_x0(t0, carry_rows));
             barrier(StageBarrier::DispatchToBlit);
             Q4_TRY(nd16->encode_block(*stream, slot, nd16->x0_scratch(), S, B, nullptr, nullptr));
             Q4_TRY(prof_finish_frame("nd16_block", "nd16_draft", t_draft_begin, 0.0));
+            nd16_capture_draft(nc);
         }
+        // This step's draft (cached or just captured) is the Prediction Carry source of the next block: copied now,
+        // because the fused commit frame of this step's verify recaptures `nc` with the NEXT draft.
+        nc.carry_valid = nc.has_topk;
+        nc.carry_S = S;
+        nc.carry_m = 0u;
+        nc.carry_rows = nc.has_topk ? nc.out_rows : 0u;
+        if (nc.has_topk) {
+            std::memcpy(nc.carry_ids.data(), nc.top_k_ids.data(), size_t(nc.out_rows) * kLiteTreeMaxK * sizeof(int32_t));
+            std::memcpy(nc.carry_lp.data(), nc.top_k_lp.data(), size_t(nc.out_rows) * kLiteTreeMaxK * sizeof(float));
+        }
+        if (nd16_rollout != nullptr && greedy && nc.has_topk && nc.has_hfinal) nd16_record_rollout(nc, t0, S);
 
-        const int32_t* tids   = use_cached ? nc.top_ids.data() : nd16->top_ids_host();
-        const float*   tprobs = use_cached ? nc.top_probs.data() : nd16->top_probs_host();
+        const int32_t* tids   = nc.top_ids.data();
+        const float*   tprobs = nc.top_probs.data();
 
         uint32_t k_star = eff_cap_k;
         if (!no_p6s_nd16_adaptive_k) {
@@ -6045,13 +6478,20 @@ struct Qwen4Engine::Impl {
 
         if (greedy) {
             TreePlan plan{};
-            if (no_p6s_nd16_adaptive_k) {
-                Q4_TRY(nd16_build_legacy_plan(t0, tids, tprobs, B, cap_k, max_br, p6d_branch_thresh, &plan));
-            } else {
-                Q4_TRY(qwen4_nd16_build_greedy_plan(t0, tids, tprobs, k_star, max_br, p6d_branch_thresh, &plan));
+            // P6T LiteTree (greedy only: T > 0 keeps the exact sampled Mode B tree below, so Mode B stays unbiased).
+            const bool lt = lt_scorer != nullptr && nc.has_topk && nc.has_hfinal &&
+                            nd16_litetree_plan(t0, nc, eff_cap_k, &plan);
+            if (!lt) {
+                if (no_p6s_nd16_adaptive_k) {
+                    Q4_TRY(nd16_build_legacy_plan(t0, tids, tprobs, B, cap_k, max_br, p6d_branch_thresh, &plan));
+                } else {
+                    Q4_TRY(qwen4_nd16_build_greedy_plan(t0, tids, tprobs, k_star, max_br, p6d_branch_thresh, &plan));
+                }
             }
             Q4_TRY(check_ids(plan.token_ids, plan.R));
-            return p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits, /*restore_mtail=*/false, fz);
+            Q4_TRY(p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits, /*restore_mtail=*/false, fz));
+            nc.carry_m = static_cast<uint32_t>(out->toks.size());
+            return Status::Ok();
         }
 
         // T > 0 exact shortlist top-K Mode B sampling + multi-branch tree construction
@@ -6195,7 +6635,169 @@ struct Qwen4Engine::Impl {
             q_nodes[u].cand_ids = c_ids[rr].data();
             q_nodes[u].cand_probs = c_probs[rr].data();
         }
-        return p6_verify_tree16_step(kv, st, plan, sp, seed, q_nodes, out, dbg_logits, /*restore_mtail=*/false, fz);
+        Q4_TRY(p6_verify_tree16_step(kv, st, plan, sp, seed, q_nodes, out, dbg_logits, /*restore_mtail=*/false, fz));
+        nc.carry_m = static_cast<uint32_t>(out->toks.size());
+        return Status::Ok();
+    }
+
+    // P6T LiteTree greedy plan over this step's top-16 draft rows: the bundle /litetree policy with the R* objective's
+    // ver_ms from the bundle (calibrated) or the silicon table, up to kMaxTreeBranchPoints branch points, R in
+    // [max(2, min_R), min(max_k + 1, max_R)], fixed R from --cut (drafts) or DYNAMO_P6T_LITETREE_FIXED_R. Any scorer /
+    // planner failure (or R < 2) returns false and the caller keeps the top-2 planner (never fails the step).
+    bool nd16_litetree_plan(int32_t t0, const Nd16SlotCache& nc, uint32_t max_k, TreePlan* plan) {
+        const LiteTreeConfig& lc = lt_scorer->config();
+        const NaxDraft16Config& c = nd16->config();
+        const uint32_t depth =
+            std::min<uint32_t>({max_k, c.block_size - 1u, nc.out_rows, lc.max_depth, kLiteTreeMaxDepth});
+        if (depth == 0u || max_k == 0u) return false;
+        LiteTreeInputs in{};
+        in.root_tok = t0; in.depth = depth;
+        in.cand_ids = nc.top_k_ids.data(); in.cand_lp = nc.top_k_lp.data(); in.cand_stride = kLiteTreeMaxK;
+        in.none_lp = nc.none_lp.data(); in.hidden = nc.hfinal.data(); in.hidden_stride = c.hidden;
+        in.embed = static_cast<const uint16_t*>(w->embed.host_ptr); in.vocab = V;
+        LiteTreePlanPolicy pol = c.litetree_policy;
+        bool calibrated = false;
+        for (uint32_t r = 2; r <= kMaxTreeRows; ++r) calibrated = calibrated || pol.ver_ms[r] > 0.0f;
+        if (!calibrated) {
+            for (uint32_t r = 0; r <= kMaxTreeRows; ++r) pol.ver_ms[r] = kNd16VerMs[r];
+        }
+        pol.max_branch_points = kMaxTreeBranchPoints;
+        const uint32_t r_cap = std::min<uint32_t>(max_k + 1u, kMaxTreeRows);
+        pol.max_R = std::clamp<uint32_t>(p6t_lt_max_r != 0u ? p6t_lt_max_r : pol.max_R, 2u, r_cap);
+        pol.min_R = std::clamp<uint32_t>(p6t_lt_min_r != 0u ? p6t_lt_min_r : pol.min_R, 2u, pol.max_R);
+        uint32_t fixed = p6t_lt_fixed_r != 0u ? p6t_lt_fixed_r : pol.fixed_R;
+        const float cut = rt_cut.load(std::memory_order_relaxed);
+        if (std::isfinite(cut) && cut >= 1.0f) fixed = static_cast<uint32_t>(std::lround(cut)) + 1u;  // --cut = drafts
+        pol.fixed_R = fixed == 0u ? 0u : std::clamp<uint32_t>(fixed, 2u, pol.max_R);
+        if (!lt_scorer->prepare(in).ok() || !lt_scorer->build_plan(pol, &lt_res).ok() || lt_res.R < 2u ||
+            !check_ids(lt_res.plan.token_ids, lt_res.plan.R).ok()) {
+            c_p6t_lt_fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        *plan = lt_res.plan;
+        c_p6t_lt_plans.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool p6_solospec_ready() const noexcept { return solospec != nullptr && p6_has_solospec(); }
+
+    // P6T SoloSpec self-speculative step (B = 1, --spec solospec):
+    //   draft frame: the TARGET trunk over the linear block [t0, MASK x kk] on the tree16 Verify route, which mutates no
+    //   committed state (K / V rows -> tree stash, GDN state -> gdn_state[cur ^ 1] + tape, PLE conv-tree without
+    //   ring_out, QSA tail untouched, no commit frame), with the adapter's row-selective LoRA deltas on draft rows
+    //   1 .. kk, its skip_layers bypassed and (SharedOnly) the shared expert instead of the routed MoE -> greedy argmax
+    //   per row: row r drafts depth r + 1 (the nd16 v1 convention).
+    //   verify: p6_verify_tree16_step on the linear plan [t0, d1 .. dk] — the exact target, so T = 0 output is 0-bit ==
+    //   spec off (under --strict-rows-exact as well); T > 0 drafts are deterministic given the context => PointMass q =>
+    //   exact Mode B.
+    // Stage 2 caveat: the draft block attends causally (the linear plan's ancestor mask); a bidirectional mask over the
+    // mask block needs an attention kernel the tree16 route does not provide (GDN layers are causal by construction).
+    Status p6_solospec_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams* sp, uint64_t seed,
+                            uint32_t max_k, SpecOut* out, std::vector<float>* dbg_logits, const SpecFuse* fz = nullptr) {
+        if (solospec == nullptr) return Status::Err(ErrorCode::Unsupported, "qwen4: SoloSpec adapter not loaded");
+        const Qwen4SoloSpecConfig& c = solospec->config();
+        const uint32_t S = kv->seq_len;
+        const uint32_t kk = std::min<uint32_t>({max_k, solospec_block() - 1u, kMaxTreeRows - 1u});
+        if (kk == 0u || S == 0u || S + kk + 1u > cfg.max_model_len) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4: SoloSpec step without room for a draft");
+        }
+        if (!k.tree16_ready()) return Status::Err(ErrorCode::Unsupported, "qwen4: tree16 kernels not initialised");
+        Q4_TRY(check_ids(&t0, 1));
+        const bool greedy = sp == nullptr || sp->temperature <= 0.0f;
+        const uint32_t Bd = kk + 1u;
+        int32_t blk[kMaxTreeRows] = {};
+        blk[0] = t0;
+        for (uint32_t j = 1; j < Bd; ++j) blk[j] = c.mask_token_id;
+        TreePlan dplan{};
+        Q4_TRY(build_tree_plan_linear(blk, Bd, &dplan));
+        st->cached_mtp_valid = false;
+        st->cached_df_valid = false;
+        Q4_TRY(ensure_cap(*kv, S + Bd, S - 1u));
+        refresh_kv_views(*kv);
+        auto* ids = static_cast<int32_t*>(sc.ids.host_ptr);
+        for (uint32_t r = 0; r < Bd; ++r) ids[r] = blk[r];
+        set_positions_tree(sc.pos, dplan, S);
+        set_tree_attn_slots(*kv, dplan, S);
+        BufferView E{};
+        double ple_ms = 0.0;
+        if (mc.ple.present) {
+            const auto tp0 = Clock::now();
+            const uint32_t si = next_ple_stage();
+            E = sc.ple_e[si].view();
+            Q4_TRY(ple_gather_rows_tree(dplan, st->ple_ctx, ple_row_ids[si].data(),
+                                        static_cast<uint16_t*>(sc.ple_e[si].host_ptr)));
+            ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+        }
+        {
+            const auto t_draft_begin = Clock::now();
+            const std::string dkey = "ss_draft_" + std::to_string(Bd);
+            ProfScope pscope_d(this, dkey);
+            Q4_TRY(stream->begin_frame());
+            Fwd f{};
+            f.mode = Mode::Verify; f.rows = Bd; f.kv = kv; f.st = st; f.pos0 = S; f.positions = sc.pos.view();
+            f.taps = false; f.tree = &dplan;
+            f.batch_nax = p6q_fast_verify_on(Bd);
+            f.draft_lossy = true; f.lora = solospec.get(); f.lora_row0 = 1u;
+            f.moe_shared_only = c.moe_routing == SoloSpecMoeRouting::SharedOnly;
+            p6q_fv_begin(f.batch_nax);
+            p6r_hc_min_frame = (f.batch_nax && !no_p6t_verify_r16) ? kP6rR16HcBatchMin : 0u;
+            struct HcMinReset {
+                uint32_t& v;
+                ~HcMinReset() { v = 0u; }
+            } hc_min_reset{p6r_hc_min_frame};
+            Q4_TRY(encode_trunk(f, E));
+            {
+                const bool mn = verify_mixer_nax(f.batch_nax, Bd);
+                Q4_TRY(hc_read(w->mixer, 0, Bd, false, sc.h.view(), mn, nullptr, 0,
+                               mn ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
+            }
+            barrier();
+            if (can_dq_lm_head_argmax(Bd)) {
+                Q4_TRY(head_argmax_greedy(sc.h.view(), Bd));
+            } else if (f.batch_nax && can_dq_nax_lm_head_argmax(Bd)) {
+                Q4_TRY(head_nax_argmax_greedy(sc.h.view(), Bd));
+            } else {
+                Q4_TRY(verify_head_logits(f.batch_nax, sc.h.view(), sc.logits.view(), Bd));
+                barrier();
+                ArgmaxArgs am{};
+                am.logits = sc.logits.view(); am.ids = sc.am_ids.view(); am.vals = sc.am_vals.view();
+                am.rows = Bd; am.vocab = V;
+                Q4_TRY(k.argmax(*stream, am));
+            }
+            p6q_fv_end();
+            p6r_hc_min_frame = 0u;
+            Q4_TRY(prof_finish_frame("ss_head", dkey, t_draft_begin, ple_ms));
+        }
+        // Drafts leave sc.am_ids before the verify frame reuses it: row r -> depth r + 1.
+        int32_t lin[kMaxTreeRows] = {};
+        lin[0] = t0;
+        const auto* am = static_cast<const int32_t*>(sc.am_ids.host_ptr);
+        for (uint32_t j = 1; j <= kk; ++j) lin[j] = am[j - 1u];
+        Q4_TRY(check_ids(lin, kk + 1u));
+        TreePlan plan{};
+        Q4_TRY(build_tree_plan_linear(lin, kk + 1u, &plan));
+        DraftQ q_nodes[kMaxTreeRows]{};
+        for (uint32_t u = 0; u < kMaxTreeRows; ++u) q_nodes[u].kind = DraftQ::Kind::PointMass;
+        Q4_TRY(p6_verify_tree16_step(kv, st, plan, greedy ? nullptr : sp, seed, greedy ? nullptr : q_nodes, out,
+                                     dbg_logits, /*restore_mtail=*/false, fz));
+        c_p6t_ss_steps.fetch_add(1, std::memory_order_relaxed);
+        c_p6t_ss_drafted.fetch_add(out->k, std::memory_order_relaxed);
+        c_p6t_ss_accepted.fetch_add(out->accepted, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+
+    // nd16-rollout-dump: one sample per greedy ND16 spec step (root token + the step draft's first `depth` top-16 rows,
+    // none_lp and drafter hidden rows). Target tokens are filled once the prompt's generation finishes.
+    void nd16_record_rollout(const Nd16SlotCache& nc, int32_t t0, uint32_t S) {
+        Nd16Rollout& ro = *nd16_rollout;
+        const uint32_t Dd = std::min(ro.depth, nc.out_rows), K = kLiteTreeMaxK, H = ro.H;
+        if (Dd != ro.depth) return;  // geometry mismatch: never write a ragged sample
+        ro.root.push_back(t0);
+        ro.S.push_back(static_cast<int32_t>(S));
+        ro.cand_ids.insert(ro.cand_ids.end(), nc.top_k_ids.begin(), nc.top_k_ids.begin() + std::ptrdiff_t(Dd * K));
+        ro.cand_lp.insert(ro.cand_lp.end(), nc.top_k_lp.begin(), nc.top_k_lp.begin() + std::ptrdiff_t(Dd * K));
+        ro.none_lp.insert(ro.none_lp.end(), nc.none_lp.begin(), nc.none_lp.begin() + std::ptrdiff_t(Dd));
+        ro.hfinal.insert(ro.hfinal.end(), nc.hfinal.begin(), nc.hfinal.begin() + std::ptrdiff_t(size_t(Dd) * H));
     }
 
     // DFlash2 tier step (spec §2.4.4): draft frame (x0 = target embeddings of [t0, MASK x k] -> drafter block ->
@@ -7103,6 +7705,7 @@ struct Qwen4Engine::Impl {
         (*st)->reset(mc.eos_id);
         (*st)->cached_df_valid = false;  // Qwen4SlotState::reset predates the P6i drafter cache
         nd16_cache(*st).valid = false;
+        nd16_cache(*st).carry_valid = false;  // P6T: never carry a previous request's draft into this one
         return Status::Ok();
     }
 
@@ -7872,6 +8475,14 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         };
         I.p6s_nd16_min_k = env_clamped("DYNAMO_P6S_ND16_MIN_K", 1, long(kMaxTreeRows - 1u), 3u);
         I.p6s_nd16_max_k = env_clamped("DYNAMO_P6S_ND16_MAX_K", 1, long(kMaxTreeRows - 1u), kMaxTreeRows - 1u);
+        // P6T Stage 2 rollbacks + LiteTree ablation overrides (0 = bundle policy; R counts plan rows incl. the root).
+        I.no_p6t_verify_r16 = env_flag(kEnvNoP6tVerifyR16);
+        I.no_p6t_litetree = env_flag(kEnvNoP6tLiteTree);
+        I.no_p6t_pred_carry = env_flag("DYNAMO_NO_P6T_PRED_CARRY");
+        I.no_p6t_solospec = env_flag("DYNAMO_NO_P6T_SOLOSPEC");
+        I.p6t_lt_min_r = env_clamped("DYNAMO_P6T_LITETREE_MIN_R", 0, long(kMaxTreeRows), 0u);
+        I.p6t_lt_max_r = env_clamped("DYNAMO_P6T_LITETREE_MAX_R", 0, long(kMaxTreeRows), 0u);
+        I.p6t_lt_fixed_r = env_clamped("DYNAMO_P6T_LITETREE_FIXED_R", 0, long(kMaxTreeRows), 0u);
     }
     I.p6_df_cum_cut = I.no_p6b_df_opt ? 0.0f : 0.20f;
     if (const char* ev = std::getenv("DYNAMO_P6_DF_CUM_CUT"); ev != nullptr && ev[0] != '\0') {
@@ -7884,7 +8495,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     {
         SpecResolveInputs ri{};
         ri.requested = I.cfg.spec.mode; ri.fitq_container = is_fitq; ri.mtp_available = mtp_possible;
-        ri.drafter_available = (I.cfg.spec.mode == SpecMode::NaxDraft16) ? !I.cfg.draft_model_path.empty() : I.p6_dflash2_on;
+        ri.drafter_available =
+            (I.cfg.spec.mode == SpecMode::NaxDraft16) ? !I.cfg.draft_model_path.empty()
+            : (I.cfg.spec.mode == SpecMode::SoloSpec) ? (!I.cfg.draft_model_path.empty() && !I.no_p6t_solospec)
+                                                       : I.p6_dflash2_on;
         ri.suffix_enabled = I.p6_suffix_on;
         const SpecResolution rs = resolve_spec_mode(ri);
         if (rs.warn && !rs.message.empty()) std::fprintf(stderr, "warning: %s\n", rs.message.c_str());
@@ -7911,7 +8525,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         Q4_TRY(I.dev->get_pipeline("qw4_moe_down_p6g_n2", &I.p_fp8_dn_n2));
         I.p6g_fp8_ready = true;
     }
-    if (I.p6_has_nd16() && !I.no_p6d_tree16) {
+    if ((I.p6_has_nd16() && !I.no_p6d_tree16) || I.p6_has_solospec()) {
+        // SoloSpec drafts AND verifies on the tree16 route (B <= 16 draft rows, R <= 16 verify rows).
         Q4_TRY(I.k.init_tree16(*I.dev));
         Q4_TRY(I.ensure_tap_copy_pipe());
     }
@@ -8445,11 +9060,13 @@ ServerInfo Qwen4Engine::server_info() const {
     s.spec_mode = qwen4_spec_mode_name(m);
     s.draft_tier = (m == SpecMode::DFlash2 || m == SpecMode::SuffixDFlash2) ? "dflash2"
                    : (m == SpecMode::NaxDraft16)                            ? "nax-draft16"
+                   : (m == SpecMode::SoloSpec)                              ? "solospec"
                    : (m == SpecMode::Mtp || m == SpecMode::SuffixMtp)       ? "mtp"
                    : m == SpecMode::SuffixOnly                              ? "suffix"
                                                                             : "none";
     if (I.df != nullptr) s.dflash_prec = I.df->format() == DFlash2WeightFormat::Fitq ? "fitq" : "bf16";
     if (I.nd16 != nullptr) s.dflash_prec = "wht_int4";
+    if (I.solospec != nullptr) s.dflash_prec = "bf16_lora";
     s.kv_dtype = "bf16";
     s.model_family = "qwen4";
     s.bundle_format_version = I.info.format_version;
@@ -8465,6 +9082,7 @@ ServerInfo Qwen4Engine::server_info() const {
         const uint32_t nd_max = I.no_p6d_tree16 ? kMaxSpecK : (I.nd16->config().block_size - 1u);
         mk = std::max(mk, nd_max);
     }
+    if (I.solospec != nullptr) mk = std::max(mk, I.solospec_block() - 1u);
     s.spec_max_k = mk;
     s.ssd_cache_on = !I.cfg.ssd_cache_dir.empty() && I.cfg.enable_prefix_cache;
     return s;
@@ -8603,6 +9221,150 @@ Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugFo
     }
     I.mgr->release_slot(seq);
     return s;
+}
+
+Qwen4Engine::P6tCounters Qwen4Engine::debug_p6t_counters() const noexcept {
+    const Impl& I = *impl_;
+    P6tCounters c{};
+    c.litetree_plans = I.c_p6t_lt_plans.load();
+    c.litetree_fallbacks = I.c_p6t_lt_fallback.load();
+    c.carry_blocks = I.c_p6t_carry_blocks.load();
+    c.carry_rows = I.c_p6t_carry_rows.load();
+    c.solospec_steps = I.c_p6t_ss_steps.load();
+    c.solospec_drafted = I.c_p6t_ss_drafted.load();
+    c.solospec_accepted = I.c_p6t_ss_accepted.load();
+    c.litetree_on = I.lt_scorer != nullptr && I.p6_nd16_ready();
+    c.carry_on = I.p6_nd16_ready() && I.nd16_carry_on();
+    c.solospec_on = I.solospec != nullptr && I.p6_has_solospec();
+    c.verify_r16_on = !I.no_p6t_verify_r16;
+    return c;
+}
+
+Status Qwen4Engine::dump_nd16_rollout(const std::vector<int32_t>& prompt, uint32_t gen_tokens,
+                                      const std::string& shard_dir, Nd16RolloutStats* stats) {
+    Impl& I = *impl_;
+    if (prompt.empty() || gen_tokens == 0u || shard_dir.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "qwen4 nd16-rollout-dump: empty prompt / --gen 0 / no --out");
+    }
+    if (!I.p6_nd16_ready()) {
+        return Status::Err(ErrorCode::Unsupported,
+                           "qwen4 nd16-rollout-dump: requires --spec nax-draft-16 with a loaded --draft-model");
+    }
+    const NaxDraft16Config& c = I.nd16->config();
+    const uint32_t out_rows = c.block_size - c.output_row_offset;
+    const uint32_t depth = std::min<uint32_t>({c.block_size - 1u, out_rows, kLiteTreeMaxDepth});
+    const uint32_t P = static_cast<uint32_t>(prompt.size());
+    if (depth == 0u) return Status::Err(ErrorCode::Unsupported, "qwen4 nd16-rollout-dump: drafter block too small");
+    if (uint64_t(P) + 2u > I.cfg.max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "qwen4 nd16-rollout-dump: prompt exceeds max_model_len");
+    }
+    Q4_TRY(I.check_ids(prompt.data(), P));
+    const uint32_t want = std::min<uint32_t>(gen_tokens, I.cfg.max_model_len - P);
+
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    Impl::Nd16Rollout ro{};
+    ro.depth = depth;
+    ro.H = c.hidden;
+    const uint32_t seq = 0x10000000u | (I.next_seq_id++ & 0x0FFFFFFFu);
+    SequenceKVState* kv = nullptr;
+    Qwen4SlotState* st = nullptr;
+    uint32_t idx = 0;
+    Q4_TRY(I.acquire(seq, &kv, &st, &idx));
+    struct Release {
+        Impl& I;
+        uint32_t seq;
+        ~Release() {
+            I.nd16_rollout = nullptr;
+            I.mgr->release_slot(seq);
+        }
+    } release{I, seq};
+    I.nd16_rollout = &ro;
+    std::vector<int32_t> gen;
+    gen.reserve(want + kMaxTreeRows);
+    uint32_t steps = 0, accepted = 0;
+    Impl::PrefillJob j{};
+    j.kv = kv; j.st = st; j.ids = prompt.data(); j.P = P; j.start = 0; j.mtp = I.mtp_active;
+    I.prefill_init(j, false);
+    Q4_TRY(I.prefill_run(j, UINT32_MAX, [](uint32_t, uint32_t, const float*) {}));
+    gen.push_back(j.tok);
+    while (gen.size() < want) {
+        if (I.p6_feasible(*kv, nullptr)) {
+            // ND16 every step (no suffix tier: every step must draft). Greedy; fused Commit + Next-Draft like serving.
+            const uint32_t cap = I.no_p6d_tree16 ? kMaxSpecK : (kMaxTreeRows - 1u);
+            const uint32_t max_k = std::min<uint32_t>(cap, I.cfg.max_model_len - kv->seq_len - 1u);
+            Impl::SpecOut so;
+            Impl::SpecFuse fz{};
+            fz.gen = static_cast<uint32_t>(gen.size());
+            fz.budget = want;
+            Q4_TRY(I.p6_nd16_step(kv, st, gen.back(), nullptr, 0, max_k, &so, nullptr, &fz));
+            steps += 1;
+            accepted += so.accepted;
+            for (size_t i = 0; i < so.toks.size() && gen.size() < want; ++i) gen.push_back(so.toks[i]);
+        } else {
+            Impl::DecSlot ds{kv, st, gen.back(), nullptr, 0, -1};
+            Q4_TRY(I.decode_batch(&ds, 1, false, nullptr));
+            gen.push_back(ds.out_tok);
+        }
+    }
+    I.nd16_rollout = nullptr;
+
+    const size_t N = ro.root.size();
+    if (stats != nullptr) {
+        *stats = Nd16RolloutStats{};
+        stats->prompt_tokens = P; stats->gen_tokens = static_cast<uint32_t>(gen.size());
+        stats->samples = static_cast<uint32_t>(N); stats->depth = depth; stats->k = kLiteTreeMaxK;
+        stats->d_embed = c.hidden; stats->spec_steps = steps; stats->spec_accepted = accepted;
+    }
+    if (N == 0) {
+        return Status::Err(ErrorCode::Unsupported, "qwen4 nd16-rollout-dump: generation took no ND16 spec step");
+    }
+    // Targets from the greedy transcript: root_tok sits at full_seq[S], depth d + 1 at full_seq[S + 1 + d].
+    std::vector<int32_t> full(prompt);
+    full.insert(full.end(), gen.begin(), gen.end());
+    ro.target.assign(N * depth, -1);
+    for (size_t i = 0; i < N; ++i) {
+        const size_t S = static_cast<size_t>(ro.S[i]);
+        if (S >= full.size() || full[S] != ro.root[i]) {
+            return Status::Err(ErrorCode::FormatError, "qwen4 nd16-rollout-dump: root token / transcript mismatch");
+        }
+        for (uint32_t d = 0; d < depth; ++d) {
+            const size_t t = S + 1u + d;
+            if (t < full.size()) ro.target[i * depth + d] = full[t];
+        }
+    }
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir(shard_dir);
+    fs::create_directories(dir, ec);
+    if (ec) return Status::Err(ErrorCode::IoError, "qwen4 nd16-rollout-dump: create_directories " + shard_dir);
+    auto write_bin = [&dir](const char* name, const void* data, size_t bytes) -> bool {
+        std::ofstream f(dir / name, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(static_cast<const char*>(data), std::streamsize(bytes));
+        return static_cast<bool>(f);
+    };
+    const bool ok = write_bin("root_tok.bin", ro.root.data(), N * sizeof(int32_t)) &&
+                    write_bin("cand_ids.bin", ro.cand_ids.data(), ro.cand_ids.size() * sizeof(int32_t)) &&
+                    write_bin("cand_lp.bin", ro.cand_lp.data(), ro.cand_lp.size() * sizeof(float)) &&
+                    write_bin("none_lp.bin", ro.none_lp.data(), ro.none_lp.size() * sizeof(float)) &&
+                    write_bin("hfinal_bf16.bin", ro.hfinal.data(), ro.hfinal.size() * sizeof(uint16_t)) &&
+                    write_bin("target_tokens.bin", ro.target.data(), ro.target.size() * sizeof(int32_t));
+    if (!ok) return Status::Err(ErrorCode::IoError, "qwen4 nd16-rollout-dump: failed to write shard files under " + shard_dir);
+    std::ostringstream m;
+    m << "{\"format\":\"nd16_rollout_v1\",\"num_samples\":" << N << ",\"depth\":" << depth << ",\"k\":" << kLiteTreeMaxK
+      << ",\"d_embed\":" << c.hidden << ",\"files\":{\"root_tok\":\"root_tok.bin\",\"cand_ids\":\"cand_ids.bin\","
+      << "\"cand_lp\":\"cand_lp.bin\",\"none_lp\":\"none_lp.bin\",\"hfinal_bf16\":\"hfinal_bf16.bin\","
+      << "\"target_tokens\":\"target_tokens.bin\"},\"prompt_tokens\":" << P << ",\"gen_tokens\":" << gen.size()
+      << ",\"spec_steps\":" << steps << ",\"spec_accepted\":" << accepted << ",\"block_size\":" << c.block_size
+      << ",\"output_row_offset\":" << c.output_row_offset << ",\"vocab\":" << I.V
+      << ",\"drafter_topk\":\"" << (I.nd16->shortlist_topk_enabled() ? "gpu" : "cpu") << "\"}\n";
+    // manifest.json last: its presence marks a complete shard (--skip-existing).
+    const std::string ms = m.str();
+    if (!write_bin("manifest.json", ms.data(), ms.size())) {
+        return Status::Err(ErrorCode::IoError, "qwen4 nd16-rollout-dump: failed to write manifest.json");
+    }
+    return Status::Ok();
 }
 
 Status Qwen4Engine::debug_decode_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t steps,
