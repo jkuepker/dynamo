@@ -200,6 +200,11 @@ const char* qwen4_spec_mode_name(SpecMode m) noexcept;
 uint32_t qwen4_next_adaptive_k(uint32_t cur, uint32_t proposed, uint32_t accepted, uint32_t kmax, bool fast_ramp,
                                uint32_t step_up = 2) noexcept;
 
+// Expected-throughput optimal draft length k* in [min_k, cap_k] for NAX-Draft-16 given top-2 shortlist
+// probabilities [block_size, 2] (rollback DYNAMO_NO_P6S_ND16_ADAPTIVE_K=1, bounds DYNAMO_P6S_ND16_{MIN,MAX}_K).
+uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_size, uint32_t cap_k,
+                                    uint32_t min_k = 3u);
+
 struct EngineMemoryReport {
     uint64_t slot_wired_bytes    = 0; // one Qwen4SlotState (wired part)
     uint64_t scratch_bytes       = 0;

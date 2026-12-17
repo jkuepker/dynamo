@@ -24,6 +24,7 @@
 //      p6o pick vs p6q top-4 / top-2 (1 row), and rows x p6o vs ONE p6q rows-batched pass (rows = 2..4).
 
 #include "models/qwen4/qwen4_constants.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_mtp_tree.hpp"
 #include "models/qwen4/qwen4_spec_cascade.hpp"
 #include "models/qwen4/qwen4_tree_verify.hpp"
@@ -705,6 +706,131 @@ void section_mode_b_chi2() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// f0. NAX-Draft-16 expected-throughput adaptive-K properties
+// ---------------------------------------------------------------------------------------------------------
+void section_nd16_adaptive_k() {
+    std::printf("[f0] nd16_adaptive_k: clamping, boundary/NaN/Inf handling, tie-break, and monotonicity\n");
+    constexpr float kFixedMs = 2.8f;
+    constexpr float ver_ms[17] = {
+        0.0f,  0.0f,  13.1f, 14.2f, 16.0f, 17.6f, 20.8f, 21.5f, 22.8f,
+        25.2f, 27.0f, 28.8f, 30.6f, 32.4f, 34.0f, 35.6f, 37.2f,
+    };
+    auto ref_pick = [&](const float* tp, uint32_t bs, uint32_t cap_k, uint32_t min_k) -> uint32_t {
+        if (cap_k == 0u || bs < 2u) return 0u;
+        const uint32_t hi = std::min<uint32_t>({cap_k, bs - 1u, 15u});
+        const uint32_t lo = std::clamp<uint32_t>(min_k, 1u, cap_k);
+        if (hi <= lo) return hi;
+        float pc = 1.0f, et = 1.0f, best_r = -1.0f;
+        uint32_t best_k = lo;
+        for (uint32_t k = 1u; k <= hi; ++k) {
+            const float raw = tp ? tp[(k - 1u) * 2u] : 0.0f;
+            const float p = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
+            pc *= p;
+            et += pc;
+            if (k >= lo) {
+                const float r = et / (kFixedMs + ver_ms[k + 1u]);
+                if (r > best_r) {
+                    best_r = r;
+                    best_k = k;
+                }
+            }
+        }
+        return best_k;
+    };
+
+    // Boundary & degenerate inputs.
+    {
+        float p0[16 * 2]{};
+        float p1[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) {
+            p0[i * 2] = 0.0f;
+            p0[i * 2 + 1] = 0.5f;
+            p1[i * 2] = 1.0f;
+            p1[i * 2 + 1] = 0.0f;
+        }
+        CHECK(qwen4_nd16_pick_adaptive_k(nullptr, 16u, 15u, 3u) == 3u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p0, 16u, 15u, 3u) == 3u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 15u, 3u) == 15u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 7u, 3u) == 7u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 8u, 15u, 3u) == 7u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 2u, 5u) == 2u);   // cap_k < min_k
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 4u, 15u, 6u) == 3u);   // block_size - 1 < min_k
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 0u, 3u) == 0u);   // cap_k == 0
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 1u, 15u, 3u) == 0u);   // block_size < 2
+
+        // NaN / +Inf / -Inf / out-of-[0, 1] clamping.
+        float pbad[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) pbad[i * 2] = 2.5f; // clamped to 1.0
+        CHECK(qwen4_nd16_pick_adaptive_k(pbad, 16u, 15u, 3u) == 15u);
+        pbad[6] = std::numeric_limits<float>::quiet_NaN();
+        pbad[8] = std::numeric_limits<float>::infinity();
+        pbad[10] = -std::numeric_limits<float>::infinity();
+        pbad[12] = -0.5f;
+        const uint32_t kb = qwen4_nd16_pick_adaptive_k(pbad, 16u, 15u, 3u);
+        CHECK(kb == ref_pick(pbad, 16u, 15u, 3u));
+        CHECK(kb == 3u); // p[3] = NaN -> 0 cuts off at k=3 (rate(3) = 4/18.8 > rate(4) = 4/20.4)
+    }
+
+    // Strict tie-break: if two k values yield identical rate, shorter k must win.
+    {
+        // At k=1 (R=2, denom=15.9) vs k=2 (R=3, denom=17.0):
+        // Suppose p0 = 1.0 (et(1) = 2.0, rate(1) = 2/15.9). Pick p1 so et(2)/17.0 == 2/15.9 => et(2) = 34/15.9, p1 = 34/15.9 - 2.
+        float ptie[16 * 2]{};
+        ptie[0] = 1.0f;
+        const float p1_exact = (2.0f * (kFixedMs + ver_ms[3]) / (kFixedMs + ver_ms[2])) - 2.0f;
+        ptie[2] = p1_exact;
+        // Verify exact tie or just check shorter wins when rate(2) <= rate(1)
+        const float r1 = 2.0f / (kFixedMs + ver_ms[2]);
+        const float r2 = (2.0f + ptie[2]) / (kFixedMs + ver_ms[3]);
+        if (r2 <= r1) CHECK(qwen4_nd16_pick_adaptive_k(ptie, 16u, 2u, 1u) == 1u);
+    }
+
+    // Uniform probability sweep + randomized coordinate-wise monotonicity + reference equivalence.
+    {
+        float punif[16 * 2]{};
+        uint32_t prev_k = 1u;
+        for (int s = 0; s <= 100; ++s) {
+            const float p = float(s) / 100.0f;
+            for (uint32_t i = 0; i < 16; ++i) punif[i * 2] = p;
+            const uint32_t k = qwen4_nd16_pick_adaptive_k(punif, 16u, 15u, 3u);
+            CHECK(k >= 3u && k <= 15u);
+            CHECK(k >= prev_k);
+            CHECK(k == ref_pick(punif, 16u, 15u, 3u));
+            prev_k = k;
+        }
+
+        std::mt19937_64 rng(0x4E443136ull);
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        uint32_t mono_ok = 0u;
+        constexpr uint32_t kTrials = 2000u;
+        for (uint32_t t = 0; t < kTrials; ++t) {
+            const uint32_t bs = 2u + uint32_t(rng() % 15u); // 2..16
+            const uint32_t cap_k = 1u + uint32_t(rng() % 15u); // 1..15
+            const uint32_t min_k = 1u + uint32_t(rng() % 8u);  // 1..8
+            float pa[16 * 2]{}, pb[16 * 2]{};
+            for (uint32_t i = 0; i < 16; ++i) {
+                const float a = u01(rng);
+                const float b = std::clamp(a + u01(rng) * (1.0f - a), 0.0f, 1.0f);
+                pa[i * 2] = a;
+                pa[i * 2 + 1] = u01(rng) * (1.0f - a);
+                pb[i * 2] = b;
+                pb[i * 2 + 1] = u01(rng) * (1.0f - b);
+            }
+            const uint32_t ka = qwen4_nd16_pick_adaptive_k(pa, bs, cap_k, min_k);
+            const uint32_t kb = qwen4_nd16_pick_adaptive_k(pb, bs, cap_k, min_k);
+            const uint32_t lo = std::clamp<uint32_t>(min_k, 1u, cap_k);
+            const uint32_t hi = std::min<uint32_t>({cap_k, bs - 1u, 15u});
+            const uint32_t exp_lo = (hi <= lo) ? hi : lo;
+            const bool in_bounds = ka >= exp_lo && ka <= hi && kb >= exp_lo && kb <= hi;
+            const bool eq_ref = (ka == ref_pick(pa, bs, cap_k, min_k)) && (kb == ref_pick(pb, bs, cap_k, min_k));
+            if (in_bounds && eq_ref && kb >= ka) ++mono_ok;
+        }
+        std::printf("  [f0] %u / %u adaptive-K trials monotone & bounded\n", mono_ok, kTrials);
+        CHECK(mono_ok == kTrials);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // GPU
 // ---------------------------------------------------------------------------------------------------------
 uint16_t f2bf(float f) {
@@ -1105,6 +1231,7 @@ int main(int argc, char** argv) {
     section_rollback_env();
     section_greedy_parity();
     section_mode_b_chi2();
+    section_nd16_adaptive_k();
     {
         Gpu g;
         if (!gpu_open(&g)) {
