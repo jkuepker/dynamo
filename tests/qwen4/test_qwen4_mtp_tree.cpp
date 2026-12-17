@@ -24,6 +24,7 @@
 //      p6o pick vs p6q top-4 / top-2 (1 row), and rows x p6o vs ONE p6q rows-batched pass (rows = 2..4).
 
 #include "models/qwen4/qwen4_constants.hpp"
+#include "models/qwen4/qwen4_graph.hpp"
 #include "models/qwen4/qwen4_mtp_tree.hpp"
 #include "models/qwen4/qwen4_spec_cascade.hpp"
 #include "models/qwen4/qwen4_tree_verify.hpp"
@@ -705,6 +706,156 @@ void section_mode_b_chi2() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// f0. NAX-Draft-16 expected-throughput adaptive-K properties
+// ---------------------------------------------------------------------------------------------------------
+void section_nd16_adaptive_k() {
+    std::printf("[f0] nd16_adaptive_k: clamping, boundary/NaN/Inf handling, tie-break, monotonicity, and smart tree\n");
+
+    // Boundary & degenerate inputs.
+    {
+        float p0[16 * 2]{};
+        float p1[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) {
+            p0[i * 2] = 0.0f;
+            p0[i * 2 + 1] = 0.5f;
+            p1[i * 2] = 1.0f;
+            p1[i * 2 + 1] = 0.0f;
+        }
+        CHECK(qwen4_nd16_pick_adaptive_k(nullptr, 16u, 15u, 3u) == 3u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p0, 16u, 15u, 3u) == 3u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 15u, 3u) == 15u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 7u, 3u) == 7u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 8u, 15u, 3u) == 7u);
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 2u, 5u) == 2u);   // cap_k < min_k
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 4u, 15u, 6u) == 3u);   // block_size - 1 < min_k
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 16u, 0u, 3u) == 0u);   // cap_k == 0
+        CHECK(qwen4_nd16_pick_adaptive_k(p1, 1u, 15u, 3u) == 0u);   // block_size < 2
+
+        // NaN / +Inf / -Inf / out-of-[0, 1] clamping:
+        // rows 0..2 at 2.5f -> clamped to 1.0f; row 3 NaN -> 0 cuts off at k = 3.
+        float pbad[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) pbad[i * 2] = 2.5f;
+        CHECK(qwen4_nd16_pick_adaptive_k(pbad, 16u, 15u, 3u) == 15u);
+        pbad[6] = std::numeric_limits<float>::quiet_NaN();
+        pbad[8] = std::numeric_limits<float>::infinity();
+        pbad[10] = -std::numeric_limits<float>::infinity();
+        pbad[12] = -0.5f;
+        CHECK(qwen4_nd16_pick_adaptive_k(pbad, 16u, 15u, 3u) == 3u);
+    }
+
+    // Strict tie-break: if k=1 and k=2 have identical expected throughput rate (or rate(2) <= rate(1)), shorter k=1 wins.
+    {
+        // With k=1 (denom = 2.8 + 13.1 = 15.9f) and k=2 (denom = 2.8 + 14.2 = 17.0f):
+        // At p0 = 1.0f, E[tok](1) = 2.0f -> rate(1) = 2.0f / 15.9f.
+        // Setting p1 so E[tok](2) = 2.0f * 17.0f / 15.9f makes rate(2) <= rate(1) in F32 (exact or 1 ULP below);
+        // either way strict '>' must return 1, whereas p1 = 0.25f gives 2.25f / 17.0f > 2.0f / 15.9f -> returns 2.
+        float ptie[16 * 2]{};
+        const float d1 = 2.8f + 13.1f;
+        const float d2 = 2.8f + 14.2f;
+        ptie[0] = 1.0f;
+        ptie[2] = (2.0f * d2 / d1) - 2.0f;
+        CHECK(2.0f + ptie[2] > 2.0f);
+        const float target_r = 2.0f / d1;
+        while ((2.0f + ptie[2]) / d2 > target_r) ptie[2] = std::nextafter(ptie[2], 0.0f);
+        CHECK((2.0f + ptie[2]) / d2 <= target_r);
+        CHECK(qwen4_nd16_pick_adaptive_k(ptie, 16u, 2u, 1u) == 1u);
+        ptie[2] = 0.25f; // strictly higher rate at k = 2
+        CHECK(qwen4_nd16_pick_adaptive_k(ptie, 16u, 2u, 1u) == 2u);
+    }
+
+    // Calibrated analytic regimes + uniform probability sweep + randomized coordinate-wise monotonicity.
+    {
+        float p_half[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) p_half[i * 2] = 0.5f;
+        CHECK(qwen4_nd16_pick_adaptive_k(p_half, 16u, 15u, 3u) == 3u);
+
+        float p_high[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) p_high[i * 2] = 0.95f;
+        CHECK(qwen4_nd16_pick_adaptive_k(p_high, 16u, 15u, 3u) == 15u);
+
+        float punif[16 * 2]{};
+        uint32_t prev_k = 1u;
+        for (int s = 0; s <= 100; ++s) {
+            const float p = float(s) / 100.0f;
+            for (uint32_t i = 0; i < 16; ++i) punif[i * 2] = p;
+            const uint32_t k = qwen4_nd16_pick_adaptive_k(punif, 16u, 15u, 3u);
+            CHECK(k >= 3u && k <= 15u);
+            CHECK(k >= prev_k);
+            prev_k = k;
+        }
+
+        std::mt19937_64 rng(0x4E443136ull);
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+        uint32_t mono_ok = 0u;
+        constexpr uint32_t kTrials = 2000u;
+        for (uint32_t t = 0; t < kTrials; ++t) {
+            const uint32_t bs = 2u + uint32_t(rng() % 15u);    // 2..16
+            const uint32_t cap_k = 1u + uint32_t(rng() % 15u); // 1..15
+            const uint32_t min_k = 1u + uint32_t(rng() % 8u);  // 1..8
+            float pa[16 * 2]{}, pb[16 * 2]{};
+            for (uint32_t i = 0; i < 16; ++i) {
+                const float a = u01(rng);
+                const float b = std::clamp(a + u01(rng) * (1.0f - a), 0.0f, 1.0f);
+                pa[i * 2] = a;
+                pa[i * 2 + 1] = u01(rng) * (1.0f - a);
+                pb[i * 2] = b;
+                pb[i * 2 + 1] = u01(rng) * (1.0f - b);
+            }
+            const uint32_t ka = qwen4_nd16_pick_adaptive_k(pa, bs, cap_k, min_k);
+            const uint32_t kb = qwen4_nd16_pick_adaptive_k(pb, bs, cap_k, min_k);
+            const uint32_t lo = std::clamp<uint32_t>(min_k, 1u, cap_k);
+            const uint32_t hi = std::min<uint32_t>({cap_k, bs - 1u, 15u});
+            const uint32_t exp_lo = (hi <= lo) ? hi : lo;
+            const bool in_bounds = ka >= exp_lo && ka <= hi && kb >= exp_lo && kb <= hi;
+            if (in_bounds && kb >= ka) ++mono_ok;
+        }
+        std::printf("  [f0] %u / %u adaptive-K trials monotone & bounded\n", mono_ok, kTrials);
+        CHECK(mono_ok == kTrials);
+    }
+
+    // Smart greedy TreePlan policy (qwen4_nd16_build_greedy_plan).
+    {
+        int32_t tids[16 * 2]{};
+        float tprobs[16 * 2]{};
+        for (uint32_t r = 0; r < 16u; ++r) {
+            tids[r * 2 + 0] = int32_t(100u + r * 2u);
+            tids[r * 2 + 1] = int32_t(100u + r * 2u + 1u);
+            tprobs[r * 2 + 0] = 0.75f;
+            tprobs[r * 2 + 1] = 0.20f; // >= 0.15f branch_thresh, < 0.28f early floor
+        }
+        TreePlan p{};
+        // k_star <= 7: moderate secondary (0.20 < 0.28) stays strictly linear so verify delegates to p6_verify_step.
+        CHECK_OK(qwen4_nd16_build_greedy_plan(42, tids, tprobs, 7u, kMaxTreeBranchPoints, 0.15f, &p));
+        CHECK_OK(validate_tree_plan(p));
+        CHECK(p.R == 8u && p.is_tree == 0u);
+
+        // k_star <= 7 with late strong branch at r = 3 (0.45 >= 0.28): still linear because r > 2.
+        tprobs[3 * 2 + 1] = 0.45f;
+        CHECK_OK(qwen4_nd16_build_greedy_plan(42, tids, tprobs, 7u, kMaxTreeBranchPoints, 0.15f, &p));
+        CHECK_OK(validate_tree_plan(p));
+        CHECK(p.R == 8u && p.is_tree == 0u);
+
+        // k_star <= 7 with strong early branch at r = 1 (0.32 >= 0.28): branches!
+        tprobs[1 * 2 + 1] = 0.32f;
+        CHECK_OK(qwen4_nd16_build_greedy_plan(42, tids, tprobs, 7u, kMaxTreeBranchPoints, 0.15f, &p));
+        CHECK_OK(validate_tree_plan(p));
+        CHECK(p.R == 8u && p.is_tree == 1u);
+
+        // max_br == 0 forces linear even with strong early branch.
+        CHECK_OK(qwen4_nd16_build_greedy_plan(42, tids, tprobs, 7u, 0u, 0.15f, &p));
+        CHECK_OK(validate_tree_plan(p));
+        CHECK(p.R == 8u && p.is_tree == 0u);
+
+        // k_star >= 8 uses branch_thresh (0.15f) across rows up to kMaxTreeBranchPoints.
+        tprobs[1 * 2 + 1] = 0.20f;
+        tprobs[3 * 2 + 1] = 0.20f;
+        CHECK_OK(qwen4_nd16_build_greedy_plan(42, tids, tprobs, 12u, kMaxTreeBranchPoints, 0.15f, &p));
+        CHECK_OK(validate_tree_plan(p));
+        CHECK(p.R == 13u && p.is_tree == 1u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // GPU
 // ---------------------------------------------------------------------------------------------------------
 uint16_t f2bf(float f) {
@@ -1105,6 +1256,7 @@ int main(int argc, char** argv) {
     section_rollback_env();
     section_greedy_parity();
     section_mode_b_chi2();
+    section_nd16_adaptive_k();
     {
         Gpu g;
         if (!gpu_open(&g)) {
