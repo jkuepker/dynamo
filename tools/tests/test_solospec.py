@@ -684,3 +684,81 @@ def test_train_litetree_smoke_torch(tmp_path: Path) -> None:
         tlt.build_embed_table = orig  # type: ignore[assignment]
     w, cfg, _ = lt.import_litetree_full(tmp_path / "lt.safetensors")
     assert cfg.K == 5 and len(w) == 21 and "trained" in m
+
+
+def test_litetree_mlx_parity_and_smoke(tmp_path: Path) -> None:
+    mx = pytest.importorskip("mlx.core")
+    from tools.train.solospec import train_litetree as tlt
+    from tools.train.solospec import train_litetree_mlx as tltm
+
+    rng = np.random.default_rng(82)
+    D, K, H, V = 4, 5, 24, 60
+    cfg = lt.LiteTreeConfig(d_embed=H, max_depth=D, K=K, r=8, m_h=4, mlp_hid=12)
+    w = lt.init_litetree_weights_np(rng, cfg, identity=False)
+    emb_arr = rng.standard_normal((V, H)).astype(np.float32)
+    root = int(rng.integers(1, V))
+    ids = np.stack([rng.choice(V - 1, K, replace=False) + 1 for _ in range(D)]).astype(np.int32)
+    ids[2, 3] = -1  # exercise invalid candidate slot
+    lp = np.log(rng.dirichlet(np.ones(K + 1), size=D))[..., :K].astype(np.float32)
+    lp[2, 3] = -np.inf
+    none = np.log(np.maximum(1.0 - np.exp(np.where(ids >= 0, lp, -np.inf)).sum(-1), 1e-6)).astype(np.float32)
+    hid = rne_bf16_np(rng.standard_normal((D, H)).astype(np.float32))
+    sc_np, none_np = lt.litetree_score_all_np(w, cfg, root, ids, lp, none, hid, lambda x: emb_arr[x])
+
+    p_mx = tltm.params_from_numpy(w, cfg)
+    ids_safe = np.where(ids >= 0, ids, root)[None, ...]
+    bs, ds, ss = [], [], []
+    for d in range(D):
+        for s in range(K + 1):
+            if d > 0 and s < K and ids[d - 1, s] < 0:
+                continue
+            bs.append(0), ds.append(d), ss.append(s)
+
+    prev_dev = mx.default_device()
+    try:
+        for dev, tol in [(mx.cpu, 1e-4), (prev_dev, 1e-2)]:
+            mx.set_default_device(dev)
+            proj = tltm.prepare_mlx(
+                p_mx,
+                cfg,
+                mx.array(emb_arr[root : root + 1]),
+                mx.array(emb_arr[ids_safe]),
+                mx.array(hid[None, ...]),
+            )
+            logp_mx = tltm.rows_log_probs_mlx(
+                p_mx,
+                cfg,
+                proj,
+                mx.array([root], dtype=mx.int32),
+                mx.array(ids[None, ...]),
+                mx.array(lp[None, ...]),
+                mx.array(none[None, ...]),
+                mx.array(bs, dtype=mx.int32),
+                mx.array(ds, dtype=mx.int32),
+                mx.array(ss, dtype=mx.int32),
+                mask_inf=True,
+            )
+            mx.eval(logp_mx)
+            out_mx = np.array(logp_mx, copy=False)
+            for row_idx, (d, s) in enumerate(zip(ds, ss)):
+                valid = ids[d] >= 0
+                np.testing.assert_allclose(out_mx[row_idx, :K][valid], sc_np[d, s, valid], atol=tol, rtol=tol)
+                np.testing.assert_allclose(out_mx[row_idx, K], none_np[d, s], atol=tol, rtol=tol)
+    finally:
+        mx.set_default_device(prev_dev)
+
+    roll_root = tmp_path / "roll"
+    _write_rollout_shard(roll_root / "shard_0000", rng, n=24, D=D, K=K, H=H, vocab=V)
+    emb = tlt.EmbedTable(np.arange(V), emb_arr)
+    orig = tltm.build_embed_table
+    tltm.build_embed_table = lambda *a, **k: emb  # type: ignore[assignment]
+    try:
+        m = tltm.train_litetree_mlx(
+            [roll_root], tmp_path / "lt_mlx.safetensors", r=8, m_h=4, mlp_hid=12, steps=5, batch_size=4,
+            log_every=0, neg_weight=0.1,
+        )
+    finally:
+        tltm.build_embed_table = orig  # type: ignore[assignment]
+    w2, cfg2, _ = lt.import_litetree_full(tmp_path / "lt_mlx.safetensors")
+    assert cfg2.K == K and cfg2.max_depth == D and len(w2) == 21
+    assert np.isfinite(m["train_loss"]) and "trained" in m
