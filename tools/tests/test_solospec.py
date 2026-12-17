@@ -333,7 +333,7 @@ def test_r_star_is_throughput_argmax() -> None:
     ids = rng.permutation(5000)[: D * K].reshape(D, K)
     sc = _random_scores(rng, D, K)
     ver = lt.default_ver_ms(16)
-    assert np.all(np.diff(ver[1:]) >= 0) and ver[8] == pytest.approx(22.954) and ver[12] == pytest.approx(30.633)
+    assert np.all(np.diff(ver[1:]) >= 0) and ver[8] == pytest.approx(22.2) and ver[12] == pytest.approx(29.2) and ver[16] == pytest.approx(35.3)
     res = lt.select_r_star(1, ids, sc, ver, fixed_ms=2.0, min_R=2)
     full = lt.best_first(1, ids, sc, lt.PlanPolicy(fixed_R=16))
     E = np.concatenate([[0.0], np.cumsum(np.concatenate([[1.0], np.exp(full.cum_lp[1:])]))])

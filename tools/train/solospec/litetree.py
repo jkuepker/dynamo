@@ -49,18 +49,25 @@ MAX_TREE_ROWS = 16           # kMaxTreeRows
 MAX_BRANCH_POINTS = 7        # kMaxTreeBranchPoints (raised 3 -> 7 in Phase T)
 NUM_TENSORS = 21
 
-# Measured verify-frame totals (docs/plans/2026-12-17-qwen4-solospec.md §1, S=512), ms. Everything else is LINEAR
-# interpolation / extrapolation of the R=8 and R=12 anchors (R=9 measured 29.915 ms is the pre-fix cliff): recalibrate.
-VER_MS_ANCHORS = {8: 22.954, 12: 30.633}
+# Post-fix M5 Max silicon verify-frame totals (ms, fleetq #19556 / kNd16VerMs in qwen4_graph.cpp).
+VER_MS_ANCHORS = {
+    2: 12.4, 3: 13.8, 4: 15.2, 5: 17.0, 6: 19.1, 7: 20.8, 8: 22.2, 9: 25.7,
+    10: 27.1, 11: 28.2, 12: 29.2, 13: 30.8, 14: 32.3, 15: 33.8, 16: 35.3,
+}
 DEFAULT_FIXED_MS = 2.0   # kLiteTreeFixedMs
 
 
 def default_ver_ms(r_max: int = MAX_TREE_ROWS) -> np.ndarray:
-    """`ver_ms[R]`, `R in 0..r_max` (index 0 unused = 0); interpolated from `VER_MS_ANCHORS`."""
-    (r0, v0), (r1, v1) = sorted(VER_MS_ANCHORS.items())
-    slope = (v1 - v0) / (r1 - r0)
-    out = np.array([max(v0 + slope * (r - r0), 0.0) for r in range(r_max + 1)], dtype=np.float64)
-    out[0] = 0.0
+    """`ver_ms[R]`, `R in 0..r_max` (index 0 unused = 0); piecewise-interpolated from `VER_MS_ANCHORS`."""
+    rs = sorted(VER_MS_ANCHORS.keys())
+    vs = [VER_MS_ANCHORS[r] for r in rs]
+    out = np.zeros(r_max + 1, dtype=np.float64)
+    for r in range(1, r_max + 1):
+        if r <= rs[-1]:
+            out[r] = float(np.interp(r, rs, vs))
+        else:
+            slope = (vs[-1] - vs[-2]) / (rs[-1] - rs[-2])
+            out[r] = vs[-1] + slope * (r - rs[-1])
     return out
 
 

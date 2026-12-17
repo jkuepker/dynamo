@@ -415,8 +415,8 @@ namespace {
 // M5 Max silicon verify-frame cost (ms) of an R-row ND16 verify, indexed by R (R = drafts + 1). Shared by the adaptive-k
 // picker and the P6T LiteTree R* objective (when the bundle's /litetree policy carries no calibrated ver_ms).
 constexpr float kNd16VerMs[kMaxTreeRows + 1] = {
-    0.0f,  0.0f,  12.6f, 14.1f, 15.4f, 17.2f, 19.4f, 21.1f, 23.2f,
-    33.9f, 36.0f, 38.6f, 40.4f, 42.2f, 44.0f, 45.8f, 47.6f,
+    0.0f,  0.0f,  12.4f, 13.8f, 15.2f, 17.0f, 19.1f, 20.8f, 22.2f,
+    25.7f, 27.1f, 28.2f, 29.2f, 30.8f, 32.3f, 33.8f, 35.3f,
 };
 } // namespace
 
