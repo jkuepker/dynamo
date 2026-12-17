@@ -78,7 +78,7 @@ Status validate_tree_plan(const TreePlan& plan) {
         }
     }
     if (branch_points > kMaxTreeBranchPoints) {
-        return invalid("tree_plan: branch points exceed kMaxTreeBranchPoints (3)");
+        return invalid("tree_plan: branch points exceed kMaxTreeBranchPoints (7)");
     }
     if (plan.trunk_leaf >= plan.R) {
         return invalid("tree_plan: trunk_leaf out of range");

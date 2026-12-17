@@ -12794,6 +12794,897 @@ void test_p6p_attn_bench() {
     }
 }
 
+// =========================================================================================================
+// P6T (Phase T, p6t-verify-r16):
+//   test_p6t_gdn_tree       : qw4_gdn_conv_recurrent_tree_p6t (Qwen4Kernels::gdn_conv_recurrent_tree) G0 — 0-bit vs the
+//                             graph's 4-dispatch tree chain (gdn_conv_tree + qw4_nd16_copy_strided mixed -> tape +
+//                             gdn_gates | barrier | gdn_recurrent_tree) over out / state_out / every tape byte, for
+//                             arbitrary DFS trees R = 1..16 (random, linear, star, 7-branch-point full binary, deep chains,
+//                             any trunk_leaf incl. internal nodes), tape on / off, 35B + reduced head geometries, strided
+//                             mixed / a / b, gate edge cases; path property (tree node u == linear fused run of root -> u);
+//                             linear R <= 8 == Phase I gdn_conv_recurrent_gates (out + state); wrapper validation.
+//   test_p6t_gdn_tree_bench : paired ABBA, 30 GDN layers / frame at 35B geometry (Hk 16, Hv 32), tape on:
+//                             base = the 4-dispatch chain (+ barrier) vs cand = the fused kernel.
+//   test_p6t_dq_moe_r16     : DynamoQ stream MoE at R = 12 / 16 (P = 96 / 128): qw4_dq_moe_dc_p6p_{i8,i4,i4_sh8} == p6m
+//                             BR = 1 (production R >= 2 down_combine) byte-for-byte (out + HcWrite) for I = 512 (register
+//                             fast path) / 256 (generic), every shared / HC / HF_BITWISE flag, rows-exact (R = 16 row t ==
+//                             R = 1); qw4_dq_moe_gu_p6p_i4 (nsg 1 / 2 / 4) == gu_nowht_q1_i4 (h) and + wht128 (h~),
+//                             rows-exact. Invalid (-1 / >= E) ids, in-row / cross-row duplicates, an all-unrouted row.
+// =========================================================================================================
+namespace {
+
+struct P6tCopyParams {  // == Qw4Nd16CopyParams (qw4_nd16_copy_strided)
+    uint32_t rows, cols, src_stride, dst_stride;
+};
+
+// Random DFS-preorder parent array: node i hangs off a uniformly chosen node of the root -> (i - 1) path, biased by
+// `chain_bias` (0..100 %) towards i - 1 itself.
+std::array<int8_t, kMaxTreeRows> p6t_random_tree(std::mt19937& rng, uint32_t R, uint32_t chain_bias) {
+    std::array<int8_t, kMaxTreeRows> par{};
+    par.fill(int8_t(-1));
+    std::vector<uint32_t> path = {0u};
+    for (uint32_t i = 1; i < R; ++i) {
+        uint32_t p = path.back();
+        if (rng() % 100u >= chain_bias) p = path[rng() % path.size()];
+        while (path.back() != p) path.pop_back();
+        par[i] = static_cast<int8_t>(p);
+        path.push_back(i);
+    }
+    return par;
+}
+
+uint32_t p6t_branch_points(const std::array<int8_t, kMaxTreeRows>& par, uint32_t R) {
+    uint32_t nk[kMaxTreeRows] = {}, bp = 0;
+    for (uint32_t i = 1; i < R; ++i) ++nk[uint32_t(par[i])];
+    for (uint32_t u = 0; u < R; ++u) bp += nk[u] > 1u ? 1u : 0u;
+    return bp;
+}
+
+struct P6tGdnFix {
+    uint32_t Hk = 0, Hv = 0, C = 0, xs = 0, as = 0, bs = 0, trb = 0, tmo = 0;
+    uint64_t sbytes = 0;
+    Buf mixed, csin, cw, a, b, a_log, dt_bias, sin0;
+    Buf conv_out, beta, g;                           // reference scratch
+    Buf out_r, sout_r, tape_r, out_c, sout_c, tape_c;
+};
+
+P6tGdnFix p6t_make_fix(uint32_t Hk, uint32_t Hv, uint32_t pad, uint32_t seed) {
+    P6tGdnFix f;
+    f.Hk = Hk; f.Hv = Hv;
+    f.C = 2u * Hk * 128u + Hv * 128u;
+    f.xs = f.C + pad; f.as = Hv + (pad ? 4u : 0u); f.bs = Hv + (pad ? 8u : 0u);
+    f.trb = gdn_tape_row_bytes(Hk, Hv); f.tmo = gdn_tape_mixed_off(Hk, Hv);
+    f.sbytes = uint64_t(Hv) * 128u * 128u * 4u;
+    const uint32_t RM = kMaxTreeRows;
+    f.mixed = make_buf(uint64_t(RM) * f.xs * 2u);
+    f.csin = make_buf(uint64_t(3) * f.C * 2u);
+    f.cw = make_buf(uint64_t(f.C) * 8u);
+    f.a = make_buf(uint64_t(RM) * f.as * 2u);
+    f.b = make_buf(uint64_t(RM) * f.bs * 2u);
+    f.a_log = make_buf(uint64_t(Hv) * 2u);
+    f.dt_bias = make_buf(uint64_t(Hv) * 2u);
+    f.sin0 = make_buf(f.sbytes);
+    f.conv_out = make_buf(uint64_t(RM) * f.C * 2u);
+    f.beta = make_buf(uint64_t(RM) * Hv * 4u);
+    f.g = make_buf(uint64_t(RM) * Hv * 4u);
+    f.out_r = make_buf(uint64_t(RM) * Hv * 128u * 2u);
+    f.out_c = make_buf(uint64_t(RM) * Hv * 128u * 2u);
+    f.sout_r = make_buf(f.sbytes);
+    f.sout_c = make_buf(f.sbytes);
+    f.tape_r = make_buf(uint64_t(RM) * f.trb);
+    f.tape_c = make_buf(uint64_t(RM) * f.trb);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> d(-1.2f, 1.2f);
+    for (uint64_t i = 0; i < uint64_t(RM) * f.xs; ++i) f.mixed.as<uint16_t>()[i] = f2bf(d(rng));
+    for (uint64_t i = 0; i < uint64_t(3) * f.C; ++i) f.csin.as<uint16_t>()[i] = f2bf(d(rng));
+    for (uint64_t i = 0; i < uint64_t(f.C) * 4u; ++i) f.cw.as<uint16_t>()[i] = f2bf(0.5f * d(rng));
+    for (uint64_t i = 0; i < uint64_t(RM) * f.as; ++i) f.a.as<uint16_t>()[i] = f2bf(2.0f * d(rng));
+    for (uint64_t i = 0; i < uint64_t(RM) * f.bs; ++i) f.b.as<uint16_t>()[i] = f2bf(1.5f * d(rng));
+    for (uint32_t i = 0; i < Hv; ++i) {
+        f.a_log.as<uint16_t>()[i] = f2bf(0.4f * d(rng));
+        f.dt_bias.as<uint16_t>()[i] = f2bf(0.6f * d(rng));
+    }
+    for (uint64_t i = 0; i < f.sbytes / 4u; ++i) f.sin0.as<float>()[i] = 0.05f * d(rng);
+    // Edge cases: -0, BF16 subnormals, large +/- values in q / k / v channels and the ring; softplus u > 20 branch.
+    const uint16_t edge[6] = {0x8000u, 0x0001u, 0x8001u, 0x0080u, f2bf(-18.5f), f2bf(25.0f)};
+    for (uint32_t e = 0; e < 6u; ++e) {
+        f.mixed.as<uint16_t>()[e] = edge[e];
+        f.mixed.as<uint16_t>()[f.xs + Hk * 128u + e] = edge[(e + 1u) % 6u];
+        f.mixed.as<uint16_t>()[2u * f.xs + 2u * Hk * 128u + e] = edge[(e + 2u) % 6u];
+        f.csin.as<uint16_t>()[e] = edge[(e + 3u) % 6u];
+        f.csin.as<uint16_t>()[f.C + Hk * 128u + e] = edge[(e + 4u) % 6u];
+        f.csin.as<uint16_t>()[2u * f.C + 2u * Hk * 128u + e] = edge[(e + 5u) % 6u];
+    }
+    f.a.as<uint16_t>()[0] = f2bf(-50.0f);
+    f.a.as<uint16_t>()[f.as] = f2bf(24.0f);
+    return f;
+}
+
+// Graph-identical 4-dispatch reference (qwen4_graph.cpp tree verify GDN branch): conv_tree | strided mixed -> tape |
+// gates, barrier, recurrent_tree. `outs` selects (out, state_out, tape).
+Status p6t_enc_ref(MetalCommandStream& s, const P6tGdnFix& f, uint32_t R, const std::array<int8_t, kMaxTreeRows>& par,
+                   uint32_t trunk, bool wt, const BufferView& out, const BufferView& sout, const BufferView& tape,
+                   const BufferView& mixed, const BufferView& a, const BufferView& b, const BufferView& sin,
+                   const BufferView& csin) {
+    Qwen4Kernels::GdnConvTreeArgs ca{};
+    ca.mixed = mixed; ca.state_in = csin; ca.w = f.cw.view(); ca.y = f.conv_out.view();
+    ca.rows = R; ca.channels = f.C; ca.x_stride = f.xs; ca.parent = par;
+    TRY_ST(K().gdn_conv_tree(s, ca));
+    if (wt) {
+        const P6tCopyParams cp{R, f.C, f.xs, f.trb / 2u};
+        const BufferView bufs[2] = {mixed, tape.slice(f.tmo, tape.size - f.tmo)};
+        s.dispatch_threadgroups(p6o_pipe("qw4_nd16_copy_strided"), (f.C + 255u) / 256u, R, 1u, 256u, 1u, 1u, bufs, 2u,
+                                &cp, sizeof cp);
+    }
+    GdnGatesArgs gg{};
+    gg.a = a; gg.b = b; gg.a_log = f.a_log.view(); gg.dt_bias = f.dt_bias.view();
+    gg.beta = f.beta.view(); gg.g = f.g.view(); gg.rows = R; gg.hv = f.Hv; gg.a_stride = f.as; gg.b_stride = f.bs;
+    TRY_ST(K().gdn_gates(s, gg));
+    bar(s);
+    Qwen4Kernels::GdnRecurrentTreeArgs ra{};
+    ra.qkv = f.conv_out.view(); ra.beta = f.beta.view(); ra.g = f.g.view(); ra.state_in = sin; ra.out = out;
+    ra.state_out = sout; ra.tape = tape; ra.rows = R; ra.hv = f.Hv; ra.hk = f.Hk; ra.tape_row_bytes = f.trb;
+    ra.trunk_leaf = trunk; ra.write_tape = wt; ra.parent = par;
+    return K().gdn_recurrent_tree(s, ra);
+}
+
+// Prologue-only reference (3 dispatches, no barrier between them in the graph): conv_tree | strided copy | gates.
+Status p6t_enc_prologue_ref(MetalCommandStream& s, const P6tGdnFix& f, uint32_t R,
+                            const std::array<int8_t, kMaxTreeRows>& par, bool wt, const BufferView& y,
+                            const BufferView& beta, const BufferView& g, const BufferView& tape, const BufferView& mixed,
+                            const BufferView& a, const BufferView& b, const BufferView& csin) {
+    Qwen4Kernels::GdnConvTreeArgs ca{};
+    ca.mixed = mixed; ca.state_in = csin; ca.w = f.cw.view(); ca.y = y;
+    ca.rows = R; ca.channels = f.C; ca.x_stride = f.xs; ca.parent = par;
+    TRY_ST(K().gdn_conv_tree(s, ca));
+    if (wt) {
+        const P6tCopyParams cp{R, f.C, f.xs, f.trb / 2u};
+        const BufferView bufs[2] = {mixed, tape.slice(f.tmo, tape.size - f.tmo)};
+        s.dispatch_threadgroups(p6o_pipe("qw4_nd16_copy_strided"), (f.C + 255u) / 256u, R, 1u, 256u, 1u, 1u, bufs, 2u,
+                                &cp, sizeof cp);
+    }
+    GdnGatesArgs gg{};
+    gg.a = a; gg.b = b; gg.a_log = f.a_log.view(); gg.dt_bias = f.dt_bias.view();
+    gg.beta = beta; gg.g = g; gg.rows = R; gg.hv = f.Hv; gg.a_stride = f.as; gg.b_stride = f.bs;
+    return K().gdn_gates(s, gg);
+}
+
+Qwen4Kernels::GdnConvGatesTreeArgs p6t_prologue_args(const P6tGdnFix& f, uint32_t R,
+                                                     const std::array<int8_t, kMaxTreeRows>& par, bool wt,
+                                                     const BufferView& y, const BufferView& beta, const BufferView& g,
+                                                     const BufferView& tape, const BufferView& mixed,
+                                                     const BufferView& a, const BufferView& b, const BufferView& csin) {
+    Qwen4Kernels::GdnConvGatesTreeArgs c{};
+    c.mixed = mixed; c.conv_state_in = csin; c.conv_w = f.cw.view(); c.y = y; c.a = a; c.b = b;
+    c.a_log = f.a_log.view(); c.dt_bias = f.dt_bias.view(); c.beta = beta; c.g = g; c.tape = tape;
+    c.rows = R; c.channels = f.C; c.hv = f.Hv; c.x_stride = f.xs; c.a_stride = f.as; c.b_stride = f.bs;
+    c.tape_row_bytes = f.trb; c.tape_mixed_off = f.tmo; c.write_tape = wt; c.parent = par;
+    return c;
+}
+
+// 2-dispatch split chain: qw4_gdn_conv_gates_tree_p6t | barrier | gdn_recurrent_tree (scratch y / beta / g from f).
+Status p6t_enc_split(MetalCommandStream& s, const P6tGdnFix& f, uint32_t R,
+                     const std::array<int8_t, kMaxTreeRows>& par, uint32_t trunk, bool wt, const BufferView& out,
+                     const BufferView& sout, const BufferView& tape, const BufferView& mixed, const BufferView& a,
+                     const BufferView& b, const BufferView& sin, const BufferView& csin) {
+    TRY_ST(K().gdn_conv_gates_tree(s, p6t_prologue_args(f, R, par, wt, f.conv_out.view(), f.beta.view(), f.g.view(),
+                                                        tape, mixed, a, b, csin)));
+    bar(s);
+    Qwen4Kernels::GdnRecurrentTreeArgs ra{};
+    ra.qkv = f.conv_out.view(); ra.beta = f.beta.view(); ra.g = f.g.view(); ra.state_in = sin; ra.out = out;
+    ra.state_out = sout; ra.tape = tape; ra.rows = R; ra.hv = f.Hv; ra.hk = f.Hk; ra.tape_row_bytes = f.trb;
+    ra.trunk_leaf = trunk; ra.write_tape = wt; ra.parent = par;
+    return K().gdn_recurrent_tree(s, ra);
+}
+
+Qwen4Kernels::GdnConvRecurrentTreeArgs p6t_cand_args(const P6tGdnFix& f, uint32_t R,
+                                                     const std::array<int8_t, kMaxTreeRows>& par, uint32_t trunk,
+                                                     bool wt, const BufferView& out, const BufferView& sout,
+                                                     const BufferView& tape, const BufferView& mixed,
+                                                     const BufferView& a, const BufferView& b, const BufferView& sin,
+                                                     const BufferView& csin) {
+    Qwen4Kernels::GdnConvRecurrentTreeArgs c{};
+    c.mixed = mixed; c.conv_state_in = csin; c.conv_w = f.cw.view(); c.a = a; c.b = b;
+    c.a_log = f.a_log.view(); c.dt_bias = f.dt_bias.view(); c.state_in = sin; c.state_out = sout; c.out = out;
+    c.tape = tape; c.rows = R; c.hv = f.Hv; c.hk = f.Hk; c.x_stride = f.xs; c.a_stride = f.as; c.b_stride = f.bs;
+    c.tape_row_bytes = f.trb; c.tape_mixed_off = f.tmo; c.trunk_leaf = trunk; c.write_tape = wt; c.parent = par;
+    return c;
+}
+
+// One (tree, trunk, tape) case: reference vs fused, sentinel-filled outputs, byte compare. Returns pass.
+bool p6t_gdn_case(const P6tGdnFix& f, uint32_t R, const std::array<int8_t, kMaxTreeRows>& par, uint32_t trunk,
+                  bool wt) {
+    for (const Buf* bf : {&f.out_r, &f.out_c, &f.sout_r, &f.sout_c, &f.tape_r, &f.tape_c}) fill_sentinel(*bf);
+    const Status s1 = run_frame([&](MetalCommandStream& s) {
+        return p6t_enc_ref(s, f, R, par, trunk, wt, f.out_r.view(), f.sout_r.view(), f.tape_r.view(), f.mixed.view(),
+                           f.a.view(), f.b.view(), f.sin0.view(), f.csin.view());
+    });
+    const Status s2 = run_frame([&](MetalCommandStream& s) {
+        return K().gdn_conv_recurrent_tree(s, p6t_cand_args(f, R, par, trunk, wt, f.out_c.view(), f.sout_c.view(),
+                                                            f.tape_c.view(), f.mixed.view(), f.a.view(), f.b.view(),
+                                                            f.sin0.view(), f.csin.view()));
+    });
+    if (!s1.ok() || !s2.ok()) {
+        std::printf("    p6t case error: %s | %s\n", s1.message.c_str(), s2.message.c_str());
+        return false;
+    }
+    const uint64_t ob = uint64_t(R) * f.Hv * 128u * 2u;
+    const bool ok_out = same_bytes(f.out_r.as<uint8_t>(), f.out_c.as<uint8_t>(), ob) &&
+                        count_sentinel_u16(f.out_c.as<uint16_t>(), ob / 2u) == 0;
+    const bool ok_st = same_bytes(f.sout_r.as<uint8_t>(), f.sout_c.as<uint8_t>(), f.sbytes) &&
+                       count_sentinel_u32(f.sout_c.as<uint32_t>(), f.sbytes / 4u) == 0;
+    const bool ok_tp = wt ? same_bytes(f.tape_r.as<uint8_t>(), f.tape_c.as<uint8_t>(), uint64_t(R) * f.trb)
+                          : count_sentinel_u32(f.tape_c.as<uint32_t>(), f.tape_c.bytes() / 4u) == f.tape_c.bytes() / 4u;
+    if (!(ok_out && ok_st && ok_tp)) {
+        std::printf("    p6t mismatch Hk=%u Hv=%u R=%u trunk=%u tape=%d: out=%d state=%d tape=%d | parents", f.Hk, f.Hv,
+                    R, trunk, int(wt), ok_out, ok_st, ok_tp);
+        for (uint32_t i = 0; i < R; ++i) std::printf(" %d", int(par[i]));
+        std::printf("\n");
+    }
+    return ok_out && ok_st && ok_tp;
+}
+
+} // namespace
+
+void test_p6t_gdn_tree() {
+    std::printf("\n[test_p6t_gdn_tree] qw4_gdn_conv_recurrent_tree_p6t == gdn_conv_tree + copy + gdn_gates + "
+                "gdn_recurrent_tree (0-bit), R = 1..16 DFS trees\n");
+    if (!K().tree16_ready()) REQUIRE_OK(K().init_tree16(*g_gpu->dev));
+    report(K().gdn_conv_recurrent_tree_ready() == K().opts().p6t_gdn_tree_fuse,
+           "qw4_gdn_conv_recurrent_tree_p6t resolved by init_tree16 (ready=%d, p6t_gdn_tree_fuse=%d)",
+           int(K().gdn_conv_recurrent_tree_ready()), int(K().opts().p6t_gdn_tree_fuse));
+    struct Shape {
+        uint32_t hk, hv, pad;
+    };
+    const Shape shapes[] = {{16u, 32u, 16u}, {2u, 4u, 0u}, {2u, 2u, 8u}, {1u, 4u, 4u}};
+    std::mt19937 rng(0x50365447u);
+    for (const Shape& sh : shapes) {
+        const P6tGdnFix f = p6t_make_fix(sh.hk, sh.hv, sh.pad, 0x7000u + sh.hk * 131u + sh.hv);
+        uint32_t runs = 0, pass = 0, max_bp = 0;
+        auto run_case = [&](uint32_t R, const std::array<int8_t, kMaxTreeRows>& par, uint32_t trunk, bool wt) {
+            ++runs;
+            pass += p6t_gdn_case(f, R, par, trunk, wt) ? 1u : 0u;
+            max_bp = std::max(max_bp, p6t_branch_points(par, R));
+        };
+        const uint32_t n_rand = sh.hv == 32u ? 3u : 6u;
+        for (uint32_t R = 1; R <= kMaxTreeRows; ++R) {
+            std::array<int8_t, kMaxTreeRows> lin{}, star{};
+            for (uint32_t i = 0; i < kMaxTreeRows; ++i) {
+                lin[i] = static_cast<int8_t>(int(i) - 1);
+                star[i] = i == 0 ? int8_t(-1) : int8_t(0);
+            }
+            run_case(R, lin, R - 1u, true);              // the graph's linear R = 9..16 route
+            run_case(R, star, R - 1u, (R & 1u) != 0u);
+            for (uint32_t t = 0; t < n_rand; ++t) {
+                const auto par = p6t_random_tree(rng, R, t == 0 ? 70u : (t == 1 ? 0u : 35u));
+                run_case(R, par, uint32_t(rng() % R), t != 1u);  // any trunk node (leaf or internal)
+            }
+        }
+        // 7 branch points (full binary depth 3 [+ one chain node]) and a deep chain with late branches.
+        const std::array<int8_t, kMaxTreeRows> fb = {-1, 0, 1, 1, 0, 4, 4, 5, 5, 4, 0, 10, 10, 11, 11, 14};
+        std::array<int8_t, kMaxTreeRows> fbp{};
+        {   // DFS-preorder full binary: 0 -> {1 -> {2, 3}, ...} built from the path rule to be safe.
+            const int8_t pre[15] = {-1, 0, 1, 2, 2, 1, 5, 5, 0, 8, 9, 9, 8, 12, 12};
+            for (uint32_t i = 0; i < 15u; ++i) fbp[i] = pre[i];
+            fbp[15] = 14;
+        }
+        run_case(15u, fbp, 14u, true);
+        run_case(16u, fbp, 15u, true);
+        run_case(16u, fbp, 3u, true);
+        run_case(16u, fb, 7u, true);
+        const std::array<int8_t, kMaxTreeRows> deep = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 8, 3};
+        run_case(16u, deep, 13u, true);
+        run_case(16u, deep, 15u, false);
+        report(pass == runs && max_bp == 7u,
+               "p6t gdn_conv_recurrent_tree (Hk=%u,Hv=%u,pad=%u): %u / %u cases 0-bit == 4-dispatch chain (out + "
+               "state_out + R tape rows; R=1..16 linear/star/random/7-branch, max branch points %u)",
+               sh.hk, sh.hv, sh.pad, pass, runs, max_bp);
+
+        // Parallel prologue qw4_gdn_conv_gates_tree_p6t == conv_tree + copy + gates (y, beta, g, tape mixed section,
+        // sentinels elsewhere untouched), and the 2-dispatch split chain == the 4-dispatch chain (out, state, tape).
+        {
+            const uint32_t RM = kMaxTreeRows;
+            Buf yr = make_buf(uint64_t(RM) * f.C * 2u), yc = make_buf(uint64_t(RM) * f.C * 2u),
+                br = make_buf(uint64_t(RM) * f.Hv * 4u), bc = make_buf(uint64_t(RM) * f.Hv * 4u),
+                gr = make_buf(uint64_t(RM) * f.Hv * 4u), gc = make_buf(uint64_t(RM) * f.Hv * 4u),
+                tr = make_buf(uint64_t(RM) * f.trb), tc = make_buf(uint64_t(RM) * f.trb);
+            uint32_t pr_runs = 0, pr_pass = 0, sp_runs = 0, sp_pass = 0;
+            for (uint32_t R = 1; R <= kMaxTreeRows; ++R) {
+                for (uint32_t t = 0; t < 3u; ++t) {
+                    const auto par = p6t_random_tree(rng, R, t == 0 ? 100u : (t == 1 ? 0u : 40u));
+                    const bool wt = t != 2u || (R & 1u) == 0u;
+                    for (const Buf* bf : {&yr, &yc, &br, &bc, &gr, &gc, &tr, &tc}) fill_sentinel(*bf);
+                    const Status s1 = run_frame([&](MetalCommandStream& s) {
+                        return p6t_enc_prologue_ref(s, f, R, par, wt, yr.view(), br.view(), gr.view(), tr.view(),
+                                                    f.mixed.view(), f.a.view(), f.b.view(), f.csin.view());
+                    });
+                    const Status s2 = run_frame([&](MetalCommandStream& s) {
+                        return K().gdn_conv_gates_tree(
+                            s, p6t_prologue_args(f, R, par, wt, yc.view(), bc.view(), gc.view(), tc.view(),
+                                                 f.mixed.view(), f.a.view(), f.b.view(), f.csin.view()));
+                    });
+                    ++pr_runs;
+                    pr_pass += (s1.ok() && s2.ok() && same_bytes(yr.as<uint8_t>(), yc.as<uint8_t>(), yr.bytes()) &&
+                                same_bytes(br.as<uint8_t>(), bc.as<uint8_t>(), br.bytes()) &&
+                                same_bytes(gr.as<uint8_t>(), gc.as<uint8_t>(), gr.bytes()) &&
+                                same_bytes(tr.as<uint8_t>(), tc.as<uint8_t>(), tr.bytes()) &&
+                                count_sentinel_u16(yc.as<uint16_t>(), size_t(R) * f.C) == 0)
+                                   ? 1u
+                                   : 0u;
+                    // Split chain vs 4-dispatch chain.
+                    const uint32_t trunk = uint32_t(rng() % R);
+                    for (const Buf* bf : {&f.out_r, &f.out_c, &f.sout_r, &f.sout_c, &f.tape_r, &f.tape_c})
+                        fill_sentinel(*bf);
+                    const Status s3 = run_frame([&](MetalCommandStream& s) {
+                        return p6t_enc_ref(s, f, R, par, trunk, wt, f.out_r.view(), f.sout_r.view(), f.tape_r.view(),
+                                           f.mixed.view(), f.a.view(), f.b.view(), f.sin0.view(), f.csin.view());
+                    });
+                    const Status s4 = run_frame([&](MetalCommandStream& s) {
+                        return p6t_enc_split(s, f, R, par, trunk, wt, f.out_c.view(), f.sout_c.view(), f.tape_c.view(),
+                                             f.mixed.view(), f.a.view(), f.b.view(), f.sin0.view(), f.csin.view());
+                    });
+                    ++sp_runs;
+                    sp_pass += (s3.ok() && s4.ok() &&
+                                same_bytes(f.out_r.as<uint8_t>(), f.out_c.as<uint8_t>(), f.out_r.bytes()) &&
+                                same_bytes(f.sout_r.as<uint8_t>(), f.sout_c.as<uint8_t>(), f.sbytes) &&
+                                same_bytes(f.tape_r.as<uint8_t>(), f.tape_c.as<uint8_t>(), f.tape_r.bytes()))
+                                   ? 1u
+                                   : 0u;
+                }
+            }
+            report(pr_pass == pr_runs && sp_pass == sp_runs,
+                   "p6t gdn_conv_gates_tree (Hk=%u,Hv=%u): prologue %u / %u == conv_tree + copy + gates (y, beta, g, "
+                   "tape; 0-bit) | split chain %u / %u == 4-dispatch chain (out, state, tape)",
+                   sh.hk, sh.hv, pr_pass, pr_runs, sp_pass, sp_runs);
+        }
+
+        // Path property: node u's state / outputs == the fused LINEAR run over the gathered root -> u rows.
+        {
+            uint32_t pruns = 0, ppass = 0;
+            Buf mx = make_buf(uint64_t(kMaxTreeRows) * f.xs * 2u), la = make_buf(uint64_t(kMaxTreeRows) * f.as * 2u),
+                lb = make_buf(uint64_t(kMaxTreeRows) * f.bs * 2u);
+            for (uint32_t t = 0; t < 8u; ++t) {
+                const uint32_t R = 6u + uint32_t(rng() % 11u);
+                const auto par = p6t_random_tree(rng, R, 30u);
+                const uint32_t u = uint32_t(rng() % R);
+                std::vector<uint32_t> path;
+                for (int v = int(u); v >= 0; v = par[uint32_t(v)]) path.insert(path.begin(), uint32_t(v));
+                const uint32_t L = uint32_t(path.size());
+                for (uint32_t i = 0; i < L; ++i) {
+                    std::memcpy(mx.as<uint8_t>() + uint64_t(i) * f.xs * 2u,
+                                f.mixed.as<uint8_t>() + uint64_t(path[i]) * f.xs * 2u, uint64_t(f.xs) * 2u);
+                    std::memcpy(la.as<uint8_t>() + uint64_t(i) * f.as * 2u,
+                                f.a.as<uint8_t>() + uint64_t(path[i]) * f.as * 2u, uint64_t(f.as) * 2u);
+                    std::memcpy(lb.as<uint8_t>() + uint64_t(i) * f.bs * 2u,
+                                f.b.as<uint8_t>() + uint64_t(path[i]) * f.bs * 2u, uint64_t(f.bs) * 2u);
+                }
+                std::array<int8_t, kMaxTreeRows> lin{};
+                for (uint32_t i = 0; i < kMaxTreeRows; ++i) lin[i] = static_cast<int8_t>(int(i) - 1);
+                fill_sentinel(f.sout_r); fill_sentinel(f.sout_c);
+                const Status s1 = run_frame([&](MetalCommandStream& s) {
+                    return K().gdn_conv_recurrent_tree(s, p6t_cand_args(f, R, par, u, false, f.out_r.view(),
+                                                                        f.sout_r.view(), f.tape_r.view(),
+                                                                        f.mixed.view(), f.a.view(), f.b.view(),
+                                                                        f.sin0.view(), f.csin.view()));
+                });
+                const Status s2 = run_frame([&](MetalCommandStream& s) {
+                    return K().gdn_conv_recurrent_tree(s, p6t_cand_args(f, L, lin, L - 1u, false, f.out_c.view(),
+                                                                        f.sout_c.view(), f.tape_c.view(), mx.view(),
+                                                                        la.view(), lb.view(), f.sin0.view(),
+                                                                        f.csin.view()));
+                });
+                bool ok = s1.ok() && s2.ok() && same_bytes(f.sout_r.as<uint8_t>(), f.sout_c.as<uint8_t>(), f.sbytes);
+                const uint64_t rb = uint64_t(f.Hv) * 128u * 2u;
+                for (uint32_t i = 0; ok && i < L; ++i) {
+                    ok = same_bytes(f.out_r.as<uint8_t>() + uint64_t(path[i]) * rb, f.out_c.as<uint8_t>() + i * rb, rb);
+                }
+                ++pruns;
+                ppass += ok ? 1u : 0u;
+            }
+            report(ppass == pruns,
+                   "p6t gdn_conv_recurrent_tree (Hk=%u,Hv=%u): tree node u state + path outputs == linear fused run "
+                   "over the gathered root -> u rows (%u / %u)", sh.hk, sh.hv, ppass, pruns);
+        }
+
+        // Linear R <= 8 vs Phase I qw4_gdn_conv_recurrent_gates (out + final state; different tape / ring contract).
+        {
+            uint32_t lruns = 0, lpass = 0;
+            Buf csout = make_buf(uint64_t(3) * f.C * 2u);
+            std::array<int8_t, kMaxTreeRows> lin{};
+            for (uint32_t i = 0; i < kMaxTreeRows; ++i) lin[i] = static_cast<int8_t>(int(i) - 1);
+            for (uint32_t R = 1; R <= 8u; ++R) {
+                fill_sentinel(f.out_r); fill_sentinel(f.out_c); fill_sentinel(f.sout_r); fill_sentinel(f.sout_c);
+                const Status s1 = run_frame([&](MetalCommandStream& s) {
+                    GdnConvRecurrentGatesArgs ra{};
+                    ra.mixed = f.mixed.view(); ra.conv_state_in = f.csin.view(); ra.conv_w = f.cw.view();
+                    ra.conv_state_out = csout.view(); ra.a = f.a.view(); ra.b = f.b.view(); ra.a_log = f.a_log.view();
+                    ra.dt_bias = f.dt_bias.view(); ra.state_in = f.sin0.view(); ra.state_out = f.sout_r.view();
+                    ra.out = f.out_r.view(); ra.rows = R; ra.hv = f.Hv; ra.hk = f.Hk; ra.x_stride = f.xs;
+                    ra.write_out = true; ra.a_stride = f.as; ra.b_stride = f.bs;
+                    return K().gdn_conv_recurrent_gates(s, ra);
+                });
+                const Status s2 = run_frame([&](MetalCommandStream& s) {
+                    return K().gdn_conv_recurrent_tree(s, p6t_cand_args(f, R, lin, R - 1u, false, f.out_c.view(),
+                                                                        f.sout_c.view(), f.tape_c.view(),
+                                                                        f.mixed.view(), f.a.view(), f.b.view(),
+                                                                        f.sin0.view(), f.csin.view()));
+                });
+                ++lruns;
+                lpass += (s1.ok() && s2.ok() &&
+                          same_bytes(f.out_r.as<uint8_t>(), f.out_c.as<uint8_t>(), uint64_t(R) * f.Hv * 256u) &&
+                          same_bytes(f.sout_r.as<uint8_t>(), f.sout_c.as<uint8_t>(), f.sbytes))
+                             ? 1u
+                             : 0u;
+            }
+            report(lpass == lruns,
+                   "p6t gdn_conv_recurrent_tree (Hk=%u,Hv=%u) linear R=1..8 == Phase I gdn_conv_recurrent_gates "
+                   "(out + state, %u / %u)", sh.hk, sh.hv, lpass, lruns);
+        }
+    }
+
+    // Wrapper validation (no dispatch on bad input).
+    {
+        const P6tGdnFix f = p6t_make_fix(2u, 4u, 0u, 0x77u);
+        std::array<int8_t, kMaxTreeRows> lin{};
+        for (uint32_t i = 0; i < kMaxTreeRows; ++i) lin[i] = static_cast<int8_t>(int(i) - 1);
+        auto bad = [&](Qwen4Kernels::GdnConvRecurrentTreeArgs c) {
+            return !run_frame([&](MetalCommandStream& s) { return K().gdn_conv_recurrent_tree(s, c); }).ok();
+        };
+        auto base = [&]() {
+            return p6t_cand_args(f, 4u, lin, 3u, true, f.out_c.view(), f.sout_c.view(), f.tape_c.view(),
+                                 f.mixed.view(), f.a.view(), f.b.view(), f.sin0.view(), f.csin.view());
+        };
+        bool ok = !bad(base());
+        { auto c = base(); c.rows = 0; ok = ok && bad(c); }
+        { auto c = base(); c.rows = 17; ok = ok && bad(c); }
+        { auto c = base(); c.trunk_leaf = 4; ok = ok && bad(c); }
+        { auto c = base(); c.parent[0] = 0; ok = ok && bad(c); }
+        { auto c = base(); c.parent[2] = 2; ok = ok && bad(c); }
+        { auto c = base(); c.parent[3] = -1; ok = ok && bad(c); }
+        { auto c = base(); c.state_out = c.state_in; ok = ok && bad(c); }
+        { auto c = base(); c.tape = f.tape_c.at(0, uint64_t(3) * f.trb); ok = ok && bad(c); }
+        { auto c = base(); c.x_stride = f.C - 8u; ok = ok && bad(c); }
+        { auto c = base(); c.hv = 3; ok = ok && bad(c); }
+        { auto c = base(); c.parent[9] = 12; ok = ok && !bad(c); }  // entries >= rows are ignored
+        report(ok, "p6t gdn_conv_recurrent_tree wrapper rejects bad rows / trunk / parents / aliasing / tape / strides");
+    }
+}
+
+void test_p6t_gdn_tree_bench() {
+    std::printf("\n[p6t_gdn_tree_bench] 30-layer tree verify GDN paired ABBA (Hk 16, Hv 32, tape on): base = conv_tree + "
+                "copy + gates | barrier | recurrent_tree vs cand = qw4_gdn_conv_recurrent_tree_p6t\n");
+    if (!K().tree16_ready()) REQUIRE_OK(K().init_tree16(*g_gpu->dev));
+    Qwen4KernelOpts on = K().opts();
+    on.p6t_gdn_tree_fuse = true;  // opt-in route (measured loser); the bench measures it regardless of the env default
+    OptsGuard og(on);
+    if (!K().gdn_conv_recurrent_tree_ready()) {
+        skip("qw4_gdn_conv_recurrent_tree_p6t unavailable");
+        return;
+    }
+    constexpr uint32_t L = 30u;
+    const P6tGdnFix f = p6t_make_fix(16u, 32u, 0u, 0xB3A5u);
+    struct Layer {
+        Buf mixed, a, b, csin, sin, sout, tape, out;
+    };
+    std::vector<Layer> ls(L);
+    for (uint32_t l = 0; l < L; ++l) {
+        Layer& y = ls[l];
+        y.mixed = make_buf(f.mixed.bytes()); y.a = make_buf(f.a.bytes()); y.b = make_buf(f.b.bytes());
+        y.csin = make_buf(f.csin.bytes()); y.sin = make_buf(f.sbytes); y.sout = make_buf(f.sbytes);
+        y.tape = make_buf(f.tape_r.bytes()); y.out = make_buf(f.out_r.bytes());
+        std::memcpy(y.mixed.as<uint8_t>(), f.mixed.as<uint8_t>(), f.mixed.bytes());
+        std::memcpy(y.a.as<uint8_t>(), f.a.as<uint8_t>(), f.a.bytes());
+        std::memcpy(y.b.as<uint8_t>(), f.b.as<uint8_t>(), f.b.bytes());
+        std::memcpy(y.csin.as<uint8_t>(), f.csin.as<uint8_t>(), f.csin.bytes());
+        std::memcpy(y.sin.as<uint8_t>(), f.sin0.as<uint8_t>(), f.sbytes);
+    }
+    std::array<int8_t, kMaxTreeRows> lin{};
+    for (uint32_t i = 0; i < kMaxTreeRows; ++i) lin[i] = static_cast<int8_t>(int(i) - 1);
+    struct Case {
+        const char* name;
+        uint32_t R, trunk;
+        std::array<int8_t, kMaxTreeRows> par;
+    };
+    // Branched trees (DFS preorder, trunk = first-child chain tip).
+    const std::array<int8_t, kMaxTreeRows> t8_2bp = {-1, 0, 1, 2, 3, 4, 2, 0, -1, -1, -1, -1, -1, -1, -1, -1};
+    const std::array<int8_t, kMaxTreeRows> t16_3bp = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4, 2, 13, 0};
+    const std::array<int8_t, kMaxTreeRows> t12_4bp = {-1, 0, 1, 2, 3, 4, 5, 3, 2, 1, 9, 0, -1, -1, -1, -1};
+    const std::array<int8_t, kMaxTreeRows> t16_7bp = {-1, 0, 1, 2, 2, 1, 5, 5, 0, 8, 9, 9, 8, 12, 12, 14};
+    const Case cases[] = {
+        {"R=1 linear", 1u, 0u, lin},          {"R=8 linear", 8u, 7u, lin},
+        {"R=9 linear", 9u, 8u, lin},          {"R=12 linear", 12u, 11u, lin},
+        {"R=16 linear", 16u, 15u, lin},       {"R=8 tree 2bp", 8u, 5u, t8_2bp},
+        {"R=12 tree 4bp", 12u, 6u, t12_4bp},  {"R=16 tree 3bp", 16u, 11u, t16_3bp},
+        {"R=16 tree 7bp", 16u, 15u, t16_7bp},
+    };
+    for (const Case& c : cases) {
+        // 0-bit gate on layer 0 before timing.
+        report(p6t_gdn_case(f, c.R, c.par, c.trunk, true), "p6t bench case %s: fused == chain (0-bit) before timing",
+               c.name);
+        const double bytes = double(L) * (2.0 * f.sbytes + double(c.R) * (f.trb + f.xs * 2.0 + f.Hv * 256.0));
+        char lbl[96];
+        std::snprintf(lbl, sizeof lbl, "P6T gdn tree x%u %s fused vs 4-dispatch", L, c.name);
+        abba_pair(lbl, bytes, 1,
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(p6t_enc_ref(s, f, c.R, c.par, c.trunk, true, y.out.view(), y.sout.view(),
+                                             y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(), y.sin.view(),
+                                             y.csin.view()));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  },
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(K().gdn_conv_recurrent_tree(
+                              s, p6t_cand_args(f, c.R, c.par, c.trunk, true, y.out.view(), y.sout.view(),
+                                               y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(), y.sin.view(),
+                                               y.csin.view())));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  });
+        if (!K().gdn_conv_gates_tree_ready()) continue;
+        // 2-dispatch split: qw4_gdn_conv_gates_tree_p6t | barrier | gdn_recurrent_tree vs the 4-dispatch chain.
+        std::snprintf(lbl, sizeof lbl, "P6T gdn tree x%u %s split2 vs 4-dispatch", L, c.name);
+        abba_pair(lbl, bytes, 1,
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(p6t_enc_ref(s, f, c.R, c.par, c.trunk, true, y.out.view(), y.sout.view(),
+                                             y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(), y.sin.view(),
+                                             y.csin.view()));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  },
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(p6t_enc_split(s, f, c.R, c.par, c.trunk, true, y.out.view(), y.sout.view(),
+                                               y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(), y.sin.view(),
+                                               y.csin.view()));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  });
+        if (c.R != 16u && c.R != 9u) continue;
+        // Breakdown (diagnosis): (a) prologue alone, 3 dispatches vs the 1-dispatch prologue;
+        // (b) gdn_recurrent_tree alone (base) vs the single-dispatch fused kernel (cand): cand / base - 1 = the cost of
+        //     the fused kernel's serial conv prologue on top of the recurrence it shares with the chain.
+        std::snprintf(lbl, sizeof lbl, "P6T diag x%u %s prologue 1-disp vs 3-disp", L, c.name);
+        abba_pair(lbl, bytes, 1,
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(p6t_enc_prologue_ref(s, f, c.R, c.par, true, f.conv_out.view(), f.beta.view(),
+                                                      f.g.view(), y.tape.view(), y.mixed.view(), y.a.view(),
+                                                      y.b.view(), y.csin.view()));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  },
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(K().gdn_conv_gates_tree(
+                              s, p6t_prologue_args(f, c.R, c.par, true, f.conv_out.view(), f.beta.view(), f.g.view(),
+                                                   y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(),
+                                                   y.csin.view())));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  });
+        std::snprintf(lbl, sizeof lbl, "P6T diag x%u %s fused vs recurrent_tree only", L, c.name);
+        abba_pair(lbl, bytes, 1,
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          Qwen4Kernels::GdnRecurrentTreeArgs ra{};
+                          ra.qkv = f.conv_out.view(); ra.beta = f.beta.view(); ra.g = f.g.view();
+                          ra.state_in = y.sin.view(); ra.out = y.out.view(); ra.state_out = y.sout.view();
+                          ra.tape = y.tape.view(); ra.rows = c.R; ra.hv = f.Hv; ra.hk = f.Hk; ra.tape_row_bytes = f.trb;
+                          ra.trunk_leaf = c.trunk; ra.write_tape = true; ra.parent = c.par;
+                          TRY_ST(K().gdn_recurrent_tree(s, ra));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  },
+                  [&](MetalCommandStream& s) -> Status {
+                      for (uint32_t l = 0; l < L; ++l) {
+                          const Layer& y = ls[l];
+                          TRY_ST(K().gdn_conv_recurrent_tree(
+                              s, p6t_cand_args(f, c.R, c.par, c.trunk, true, y.out.view(), y.sout.view(),
+                                               y.tape.view(), y.mixed.view(), y.a.view(), y.b.view(), y.sin.view(),
+                                               y.csin.view())));
+                          bar(s);
+                      }
+                      return Status::Ok();
+                  });
+    }
+}
+
+void test_p6t_dq_moe_r16() {
+    std::printf("\n[test_p6t_dq_moe_r16] DynamoQ stream MoE at R = 12 / 16 (P = 96 / 128): dc_p6p == p6m BR=1, "
+                "gu_p6p_i4 == gu_nowht_q1_i4 (0-bit), rows-exact\n");
+    constexpr uint32_t E = 24u, HC = 4u, K8 = kP6oTopK;
+    struct Geo {
+        uint32_t D, I;
+    };
+    // ---- down + combine ----
+    for (const Geo geo : {Geo{2048u, 512u}, Geo{256u, 512u}, Geo{256u, 256u}}) {
+        const uint32_t D = geo.D, I = geo.I, Is = 512u;
+        for (uint32_t kind = 0; kind < 3u; ++kind) {  // 0: i8 (sh 8) | 1: i4 (sh 4) | 2: i4_sh8
+            const uint32_t bits = kind == 0u ? 8u : 4u, sh_bits = kind == 1u ? 4u : 8u;
+            const char* suf = kind == 0u ? "i8" : (kind == 1u ? "i4" : "i4_sh8");
+            // By value: p6o_pipe returns a reference into a growing std::vector cache (invalidated by later calls).
+            const MetalPipeline p_cand = p6o_pipe(std::string("qw4_dq_moe_dc_p6p_") + suf);
+            const MetalPipeline p_base = p6o_pipe(std::string("qw4_dq_moe_down_combine_p6m_") + suf);
+            P6oExperts x = p6o_make_experts(E, D, I, bits, true);
+            const uint32_t RM = 16u, PM = RM * K8;
+            std::mt19937 rng(0x5036DC00u + kind * 17u + D);
+            std::vector<int32_t> ids(PM);
+            std::vector<float> xd(size_t(RM) * D);
+            p6o_fill_routing(rng, E, RM, D, D, ids.data(), xd.data());
+            ids[3] = -1;                                   // unrouted slot
+            ids[2u * K8 + 5u] = int32_t(E + 3u);           // id >= E
+            ids[4u * K8 + 1u] = ids[4u * K8 + 0u];         // in-row duplicate
+            ids[11u * K8 + 2u] = ids[10u * K8 + 2u];       // cross-row duplicate
+            for (uint32_t s = 0; s < K8; ++s) ids[9u * K8 + s] = -1;  // row 9: nothing routed
+            Buf bids = make_buf_from(ids), bw = make_buf(uint64_t(PM) * 2u), bht = make_buf(uint64_t(PM) * I * 4u);
+            for (uint32_t i = 0; i < PM; ++i) bw.as<uint16_t>()[i] = f2bf(urand(0.05f, 0.3f));
+            for (uint64_t i = 0; i < uint64_t(PM) * I; ++i) bht.as<float>()[i] = urand(-3.0f, 3.0f);
+            const bool sh_bf = kind != 0u;
+            Buf shq = make_buf(uint64_t(D) * Is * sh_bits / 8u), shs = make_buf(uint64_t(D) * (Is / 128u) * 2u),
+                sht = make_buf(uint64_t(RM) * Is * 4u), shg = make_buf(uint64_t(RM) * 2u),
+                shb = make_buf(uint64_t(RM) * D * 2u), inj = make_buf(uint64_t(RM) * HC * 2u),
+                hc0 = make_buf(uint64_t(RM) * HC * D * 2u), hc_b = make_buf(uint64_t(RM) * HC * D * 2u),
+                hc_c = make_buf(uint64_t(RM) * HC * D * 2u), out_b = make_buf(uint64_t(RM) * D * 2u),
+                out_c = make_buf(uint64_t(RM) * D * 2u), hc1 = make_buf(uint64_t(HC) * D * 2u),
+                out1 = make_buf(uint64_t(D) * 2u);
+            for (uint64_t i = 0; i < shq.bytes(); i += 8u) {
+                const uint64_t v = fast_u64();
+                std::memcpy(shq.as<uint8_t>() + i, &v, 8);
+            }
+            for (uint64_t i = 0; i < uint64_t(D) * (Is / 128u); ++i) {
+                const float v = urand(0.5f, 1.5f) / float(D);
+                shs.as<uint16_t>()[i] = sh_bf ? f2bf(v) : p6m_f16_bits(v);
+            }
+            for (uint64_t i = 0; i < uint64_t(RM) * Is; ++i) sht.as<float>()[i] = urand(-2.0f, 2.0f);
+            for (uint32_t i = 0; i < RM; ++i) shg.as<uint16_t>()[i] = f2bf(urand(-2.0f, 2.0f));
+            fast_bf16(shb.as<uint16_t>(), size_t(RM) * D, 1.5f);
+            fast_bf16(hc0.as<uint16_t>(), size_t(RM) * HC * D, 2.0f);
+            for (uint32_t i = 0; i < RM * HC; ++i) inj.as<uint16_t>()[i] = f2bf(2.0f * rA(urand(0.05f, 0.95f)));
+            const uint32_t lg = p6o_lg(I * bits / 8u / 16u);
+            const uint32_t rows_tg = 2u * (32u / lg);
+            auto make_p = [&](uint32_t R, uint32_t shk, bool hc, bool hf) {
+                Qw4DqMoeDownCombineParams p{};
+                p.rows = R; p.top_k = K8; p.d_model = D; p.d_ff = I; p.n_experts = E;
+                p.out_stride = D; p.shared_stride = D; p.gate_stride = 1u;
+                p.hc_count = HC; p.hc_row_stride = HC * D; p.inj_stride = HC;
+                p.flags = (shk == 1u ? QW4_DQ_DC_HAS_SHARED_BUF : 0u) |
+                          (shk == 2u ? QW4_DQ_DC_HAS_SHARED_DQ | (sh_bf ? QW4_DQ_DC_SH_BF16 : 0u) : 0u) |
+                          (hc ? QW4_DQ_DC_HC_FUSE : 0u) | (hf ? QW4_DQ_DC_HF_BITWISE : 0u);
+                p.sh_d_ff = Is; p.sh_group = 128u;
+                return p;
+            };
+            // Row-sliced views (row0 = first token row; R rows).
+            auto enc = [&](MetalCommandStream& s, const MetalPipeline& pso, const Qw4DqMoeDownCombineParams& p,
+                           uint32_t row0, const Buf& out, const Buf& hcx, uint64_t hc_off) {
+                const uint32_t shk = (p.flags & QW4_DQ_DC_HAS_SHARED_DQ) ? 2u : ((p.flags & QW4_DQ_DC_HAS_SHARED_BUF) ? 1u : 0u);
+                const BufferView b[11] = {x.refs.view(),
+                                          bht.from(uint64_t(row0) * K8 * I * 4u),
+                                          bids.from(uint64_t(row0) * K8 * 4u),
+                                          bw.from(uint64_t(row0) * K8 * 2u),
+                                          shk == 2u ? shq.view() : shb.from(uint64_t(row0) * D * 2u),
+                                          shs.view(),
+                                          sht.from(uint64_t(row0) * Is * 4u),
+                                          shg.from(uint64_t(row0) * 2u),
+                                          out.view(),
+                                          hcx.from(hc_off),
+                                          inj.from(uint64_t(row0) * HC * 2u)};
+                s.dispatch_threadgroups(pso, (D + rows_tg - 1u) / rows_tg, p.rows, 1u, 64u, 1u, 1u, b, 11u, &p,
+                                        sizeof p);
+                return Status::Ok();
+            };
+            uint32_t runs = 0, pass = 0;
+            bool exact = true;
+            for (uint32_t R : {12u, 16u}) {
+                for (uint32_t fl = 0; fl < 12u; ++fl) {
+                    const uint32_t shk = fl % 3u;
+                    const bool hc = ((fl / 3u) % 2u) != 0u, hf = (fl / 6u) != 0u;
+                    const Qw4DqMoeDownCombineParams p = make_p(R, shk, hc, hf);
+                    std::memcpy(hc_b.as<uint8_t>(), hc0.as<uint8_t>(), hc0.bytes());
+                    std::memcpy(hc_c.as<uint8_t>(), hc0.as<uint8_t>(), hc0.bytes());
+                    fill_sentinel(out_b);
+                    fill_sentinel(out_c);
+                    const Status s1 = run_frame([&](MetalCommandStream& s) { return enc(s, p_base, p, 0u, out_b, hc_b, 0u); });
+                    const Status s2 = run_frame([&](MetalCommandStream& s) { return enc(s, p_cand, p, 0u, out_c, hc_c, 0u); });
+                    const bool eq = s1.ok() && s2.ok() &&
+                                    same_bytes(out_b.as<uint8_t>(), out_c.as<uint8_t>(), size_t(R) * D * 2u) &&
+                                    same_bytes(hc_b.as<uint8_t>(), hc_c.as<uint8_t>(), hc0.bytes()) &&
+                                    count_sentinel_u16(out_c.as<uint16_t>(), size_t(R) * D) == 0;
+                    ++runs;
+                    pass += eq ? 1u : 0u;
+                    if (!eq && fl == 0u) {
+                        // Diagnose: first differing element vs the r1 kernel (2 sg, NR = 1 at R = 1 per row) and FP64.
+                        const MetalPipeline p_r1 = p6o_pipe(std::string("qw4_dq_moe_down_combine_r1_") + suf);
+                        const uint16_t* ob = out_b.as<uint16_t>();
+                        const uint16_t* oc = out_c.as<uint16_t>();
+                        size_t nd = 0, first = SIZE_MAX;
+                        uint32_t rows_bad = 0;
+                        for (uint32_t r = 0; r < R; ++r) {
+                            bool rb = false;
+                            for (uint32_t n = 0; n < D; ++n) {
+                                if (ob[size_t(r) * D + n] != oc[size_t(r) * D + n]) {
+                                    ++nd;
+                                    rb = true;
+                                    if (first == SIZE_MAX) first = size_t(r) * D + n;
+                                }
+                            }
+                            rows_bad += rb ? 1u : 0u;
+                        }
+                        if (first != SIZE_MAX) {
+                            const uint32_t r = uint32_t(first / D), n = uint32_t(first % D);
+                            const Qw4DqMoeDownCombineParams p1 = make_p(1u, 0u, false, false);
+                            std::memcpy(hc1.as<uint8_t>(), hc0.as<uint8_t>() + uint64_t(r) * HC * D * 2u,
+                                        uint64_t(HC) * D * 2u);
+                            (void)run_frame([&](MetalCommandStream& s) { return enc(s, p_r1, p1, r, out1, hc1, 0u); });
+                            const float vr1 = bf2f(out1.as<uint16_t>()[n]);
+                            // FP64: ascending (expert, slot) order, rA(rA(y) * w) accumulated in FP32.
+                            std::vector<std::pair<int32_t, uint32_t>> ord;
+                            for (uint32_t s = 0; s < K8; ++s) {
+                                const int32_t e = ids[r * K8 + s];
+                                if (e >= 0 && uint32_t(e) < E) ord.push_back({e, s});
+                            }
+                            std::sort(ord.begin(), ord.end());
+                            const auto* refs = x.refs.as<Qw4DqExpertRef>();
+                            float comb = 0.0f;
+                            for (const auto& es : ord) {
+                                const Qw4DqExpertRef& rf = refs[uint32_t(es.first)];
+                                const uint8_t* wq = x.blob.as<uint8_t>() + (rf.down_q - x.blob.mb.gpu_addr) +
+                                                    size_t(n) * I * bits / 8u;
+                                const uint16_t* ws = reinterpret_cast<const uint16_t*>(
+                                                         x.blob.as<uint8_t>() + (rf.down_s - x.blob.mb.gpu_addr)) +
+                                                     size_t(n) * (I / rf.group_dn);
+                                const bool bfs = (rf.scale_flags & QW4_DQ_SCALE_DN_BF16) != 0u;
+                                double y = 0.0;
+                                const uint32_t pr = r * K8 + es.second;
+                                for (uint32_t k = 0; k < I; ++k) {
+                                    const uint16_t sv = ws[k / rf.group_dn];
+                                    y += double(p6o_q_at(wq, k, bits)) * double(bfs ? bf2f(sv) : p6o_h2f(sv)) *
+                                         double(bht.as<float>()[size_t(pr) * I + k]);
+                                }
+                                comb += rA(rA(float(y)) * bf2f(bw.as<uint16_t>()[pr]));
+                            }
+                            std::printf("    dc diag %s D=%u I=%u R=%u: %zu diffs in %u rows; first r=%u n=%u: p6m %.6g "
+                                        "dc_p6p %.6g r1 %.6g fp64-chain %.6g\n",
+                                        suf, D, I, R, nd, rows_bad, r, n, double(bf2f(ob[first])),
+                                        double(bf2f(oc[first])), double(vr1), double(bf2f(f2bf(comb))));
+                        }
+                    }
+                    if (!eq) std::printf("    dc_p6p %s D=%u I=%u R=%u flags=0x%x differs from p6m BR=1\n", suf, D, I, R,
+                                         p.flags);
+                    // Rows-exact (R = 16, every flag set): row t of the R-row call == the 1-row call on row t.
+                    if (R == 16u && fl == 11u) {
+                        const Qw4DqMoeDownCombineParams p1 = make_p(1u, shk, hc, hf);
+                        for (uint32_t t = 0; t < R; ++t) {
+                            std::memcpy(hc1.as<uint8_t>(), hc0.as<uint8_t>() + uint64_t(t) * HC * D * 2u,
+                                        uint64_t(HC) * D * 2u);
+                            const Status s3 = run_frame([&](MetalCommandStream& s) {
+                                return enc(s, p_cand, p1, t, out1, hc1, 0u);
+                            });
+                            exact = exact && s3.ok() &&
+                                    same_bytes(out1.as<uint8_t>(), out_c.as<uint8_t>() + uint64_t(t) * D * 2u,
+                                               uint64_t(D) * 2u) &&
+                                    same_bytes(hc1.as<uint8_t>(), hc_c.as<uint8_t>() + uint64_t(t) * HC * D * 2u,
+                                               uint64_t(HC) * D * 2u);
+                        }
+                    }
+                }
+            }
+            report(pass == runs && exact,
+                   "p6t dc_p6p_%s D=%u I=%u R=12,16 (P=96,128): %u / %u flag sets == p6m BR=1 (0-bit out + hc_x), "
+                   "rows-exact R=16 row t == R=1 (%d)",
+                   suf, D, I, pass, runs, int(exact));
+        }
+    }
+
+    // ---- gate_up (INT4): gu_p6p_i4 (nsg 1 / 2 / 4) == gu_nowht_q1_i4 (64 t); + wht128 ----
+    {
+        const MetalPipeline p_q1 = p6o_pipe("qw4_dq_moe_gu_nowht_q1_i4");
+        const MetalPipeline p_gu = p6o_pipe("qw4_dq_moe_gu_p6p_i4");
+        const MetalPipeline p_wht = p6o_pipe("qw4_dq_moe_wht128");
+        for (const Geo geo : {Geo{2048u, 512u}, Geo{384u, 256u}}) {
+            const uint32_t D = geo.D, I = geo.I, RM = 16u, PM = RM * K8, xs = D + 4u;
+            P6oExperts x = p6o_make_experts(E, D, I, 4u, false);
+            std::mt19937 rng(0x5036A700u + D);
+            std::vector<int32_t> ids(PM);
+            Buf bxt = make_buf(uint64_t(RM) * xs * 4u);
+            p6o_fill_routing(rng, E, RM, D, xs, ids.data(), bxt.as<float>());
+            ids[3] = -1;
+            ids[2u * K8 + 5u] = int32_t(E + 3u);
+            ids[4u * K8 + 1u] = ids[4u * K8 + 0u];
+            ids[13u * K8 + 6u] = ids[12u * K8 + 6u];
+            Buf bids = make_buf_from(ids), bsb = make_buf((I / 32u + 1u) * 4u);
+            for (uint32_t i = 0; i < I / 32u + 1u; ++i) bsb.as<uint32_t>()[i] = uint32_t(fast_u64());
+            Buf h_b = make_buf(uint64_t(PM) * I * 2u), h_c = make_buf(uint64_t(PM) * I * 2u),
+                ht_b = make_buf(uint64_t(PM) * I * 4u), ht_c = make_buf(uint64_t(PM) * I * 4u),
+                h1 = make_buf(uint64_t(K8) * I * 2u);
+            const uint32_t lg = p6o_lg(D * 4u / 8u / 16u);
+            auto enc_gu = [&](MetalCommandStream& s, uint32_t nsg, const Qw4DqMoeParams& p, uint32_t row0,
+                              const Buf& h) {
+                const BufferView b[4] = {x.refs.view(), bxt.from(uint64_t(row0) * xs * 4u),
+                                         bids.from(uint64_t(row0) * K8 * 4u), h.view()};
+                const uint32_t rt = (nsg == 0u ? 2u : nsg) * (32u / lg);
+                s.dispatch_threadgroups(nsg == 0u ? p_q1 : p_gu, (I + rt - 1u) / rt, p.n_pairs, 1u,
+                                        (nsg == 0u ? 2u : nsg) * 32u, 1u, 1u, b, 4u, &p, sizeof p);
+            };
+            auto enc_wht = [&](MetalCommandStream& s, const Qw4DqMoeParams& p, const Buf& h, const Buf& ht) {
+                const BufferView b[4] = {h.view(), bids.view(), bsb.view(), ht.view()};
+                s.dispatch_threadgroups(p_wht, I / 128u, p.n_pairs, 1u, 32u, 1u, 1u, b, 4u, &p, sizeof p);
+            };
+            uint32_t runs = 0, pass = 0;
+            bool exact = true;
+            for (uint32_t R : {12u, 16u}) {
+                const Qw4DqMoeParams p = p6o_gu_params(x, R, xs, 2u, 0x9E3779B97F4A7C15ull, 0u);
+                fill_sentinel(h_b); fill_sentinel(ht_b);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                    enc_gu(s, 0u, p, 0u, h_b);
+                    bar(s);
+                    enc_wht(s, p, h_b, ht_b);
+                    return Status::Ok();
+                }));
+                for (uint32_t nsg : {1u, 2u, 4u}) {
+                    fill_sentinel(h_c); fill_sentinel(ht_c);
+                    const Status st = run_frame([&](MetalCommandStream& s) {
+                        enc_gu(s, nsg, p, 0u, h_c);
+                        bar(s);
+                        enc_wht(s, p, h_c, ht_c);
+                        return Status::Ok();
+                    });
+                    const bool eq = st.ok() && same_bytes(h_b.as<uint8_t>(), h_c.as<uint8_t>(), h_b.bytes()) &&
+                                    same_bytes(ht_b.as<uint8_t>(), ht_c.as<uint8_t>(), ht_b.bytes());
+                    ++runs;
+                    pass += eq ? 1u : 0u;
+                    if (!eq) std::printf("    gu_p6p_i4 D=%u I=%u R=%u nsg=%u differs from q1\n", D, I, R, nsg);
+                    if (R == 16u && nsg == 1u) {  // rows-exact: row t of R = 16 == the 1-row launch on row t
+                        const Qw4DqMoeParams p1 = p6o_gu_params(x, 1u, xs, 2u, 0x9E3779B97F4A7C15ull, 0u);
+                        for (uint32_t t = 0; t < R; ++t) {
+                            fill_sentinel(h1);
+                            const Status s3 = run_frame([&](MetalCommandStream& s) {
+                                enc_gu(s, 1u, p1, t, h1);
+                                return Status::Ok();
+                            });
+                            exact = exact && s3.ok() &&
+                                    same_bytes(h1.as<uint8_t>(), h_c.as<uint8_t>() + uint64_t(t) * K8 * I * 2u,
+                                               uint64_t(K8) * I * 2u);
+                        }
+                    }
+                }
+                // Invalid pairs untouched; valid pairs fully written.
+                bool sent_ok = true;
+                for (uint32_t pr = 0; pr < R * K8; ++pr) {
+                    const bool valid = ids[pr] >= 0 && uint32_t(ids[pr]) < E;
+                    const size_t sen = count_sentinel_u16(h_b.as<uint16_t>() + size_t(pr) * I, I);
+                    if (valid ? sen != 0u : sen != I) {
+                        std::printf("    gu sentinel pair %u (row %u, id %d, valid %d): %zu / %u sentinel\n", pr,
+                                    pr / K8, ids[pr], int(valid), sen, I);
+                    }
+                    sent_ok = sent_ok && (valid ? sen == 0u : sen == I);
+                }
+                report(sent_ok, "p6t gu_nowht_q1_i4 D=%u I=%u R=%u: valid pairs written, invalid untouched", D, I, R);
+            }
+            report(pass == runs && exact,
+                   "p6t gu_p6p_i4 D=%u I=%u R=12,16 (P=96,128): %u / %u (R, nsg 1/2/4) == gu_nowht_q1_i4 (h) + wht128 "
+                   "(h~) 0-bit, rows-exact R=16 row t == R=1 (%d)",
+                   D, I, pass, runs, int(exact));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::printf("=== dynamo Qwen4 G0 kernel oracle suite (tests/qwen4/test_qwen4_kernels) ===\n");
@@ -12915,6 +13806,9 @@ int main(int argc, char** argv) {
             {"p6o_hc_bench", test_p6o_hc_bench},
             {"p6p_attn", test_p6p_attn},
             {"p6p_attn_bench", test_p6p_attn_bench},
+            {"p6t_gdn_tree", test_p6t_gdn_tree},
+            {"p6t_gdn_tree_bench", test_p6t_gdn_tree_bench},
+            {"p6t_dq_moe_r16", test_p6t_dq_moe_r16},
         };
         for (const T& t : tests) {
             if (only != nullptr && std::strcmp(only, t.name) != 0) continue;

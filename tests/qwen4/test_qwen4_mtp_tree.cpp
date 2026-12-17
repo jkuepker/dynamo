@@ -5,7 +5,7 @@
 //      permutation preserves tokens / parents / probabilities, the first-child chain is plan 0..L, level / path
 //      helpers and tree_plan_expected_accepted agree with a direct recomputation.
 //   b. planner_props: randomized Qwen4MtpTree runs against a synthetic per-path MTP oracle: validate_tree_plan,
-//      R <= 16, depth <= max_depth <= 8, <= 3 branch points, parent / depth monotonicity, level schedule
+//      R <= 16, depth <= max_depth <= 8, <= kMaxTreeBranchPoints branch points, parent / depth monotonicity, level schedule
 //      (rows <= 4, shared positions, src_row / attention masks = ancestors + self), trunk == linear K = 7 chain
 //      (E_tree >= E_chain per trial), Monte Carlo accepted tokens == the planner's expectation, adaptive gain vs the
 //      linear chain, all-confident -> exact linear chain, commit plans.
@@ -14,6 +14,12 @@
 //   e. mode_b_chi2: T > 0 planner trees (Philox draws without replacement, retained sparse q) + tree_verify_mode_b_rrs:
 //      the first emitted token and the token after an accepted draft follow the target p (chi^2, 2e5 trials); a
 //      negative control proves the harness rejects a wrong p.
+//   e2. litetree_props (P6T, kMaxTreeBranchPoints = 7): randomized trees with EXACTLY b = 4..7 branch points (R =
+//      2b + 1 .. 16, distinct sibling tokens, any depth < 16): DFS-preorder plan invariants, builder round trip,
+//      single-field corruptions rejected by validate_tree_plan; tree_verify_greedy == an independent token-path
+//      sequential decode (non-first siblings accepted); tree_verify_mode_b_rrs determinism / root-path outcomes,
+//      p == q (dyadic) => the full first-child chain + bonus, and chi^2 unbiasedness of the first three emitted tokens
+//      with siblings redrawn from q WITHOUT replacement every trial (plus a wrong-p negative control).
 // GPU sections (run by default; SKIP without a Metal 4 device / qwen4.metallib):
 //   f. topk_kernel (D = 2048, V = 32768 + 77): qw4_head_q1_rr_topk_p6q slot 0 == the qw4_head_q1_rr_p6o pick (id +
 //      value bits) on every vector; top-4 ids / order == the full Q4-g64 logits (qw4_head_q4_gemv) on planted heads;
@@ -237,7 +243,7 @@ void section_level_order() {
             // Level order: parent chosen among the nodes of the previous-or-same frontier (any p < i is topological).
             uint32_t p = uint32_t(rng() % i);
             if (nkids[p] == 1u && bp >= kMaxTreeBranchPoints) {
-                // keep branch points <= 3: attach to the most recent leaf instead
+                // keep branch points <= kMaxTreeBranchPoints: attach to the most recent leaf instead
                 p = i - 1u;
                 if (nkids[p] == 1u) { ok = false; break; }
             }
@@ -307,10 +313,19 @@ void section_level_order() {
         CHECK(!build_tree_plan_from_level_order(toks, bad0, nullptr, 3, &p).ok());
         CHECK(!build_tree_plan_from_level_order(toks, badp, nullptr, 3, &p).ok());
         CHECK(!build_tree_plan_from_level_order(toks, badp, nullptr, 0, &p).ok());
-        // 4 branch points exceed kMaxTreeBranchPoints (3).
+        // P6T: 4 branch points (formerly rejected by the 3-branch cap) are accepted, and so is the structural maximum
+        // of 7 branch points at R = 15 / 16 (full binary tree of depth 3, plus one extra chain node).
         const int32_t t9[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
         const int8_t p9[9] = {-1, 0, 0, 1, 1, 2, 2, 3, 3};
-        CHECK(!build_tree_plan_from_level_order(t9, p9, nullptr, 9, &p).ok());
+        CHECK(build_tree_plan_from_level_order(t9, p9, nullptr, 9, &p).ok());
+        const int32_t t16[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const int8_t p16[16] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 14};
+        for (uint32_t R : {15u, 16u}) {
+            CHECK(build_tree_plan_from_level_order(t16, p16, nullptr, R, &p).ok());
+            uint32_t bp = 0;
+            for (uint32_t u = 0; u < p.R; ++u) bp += p.child_count[u] > 1u ? 1u : 0u;
+            CHECK(bp == kMaxTreeBranchPoints && p.is_tree == 1u && validate_tree_plan(p).ok());
+        }
     }
     std::printf("  [a] %u random level-order trees validated\n", trials);
 }
@@ -703,6 +718,454 @@ void section_mode_b_chi2() {
         }
     }
     CHECK(q_ok);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// e2. P6T LiteTree: randomized R <= 16 trees with exactly 4..7 branch points.
+// ---------------------------------------------------------------------------------------------------------
+// Random tree in creation (topological) order with EXACTLY b branch points and R nodes (2b + 1 <= R <= 16): b leaf
+// expansions into 2 children, then every remaining node either extends a random leaf (chain) or adds one more child to
+// an existing branch point (<= max_kids children). Tokens are distinct among siblings (drawn from [0, tok_range)).
+struct GenTree {
+    uint32_t R = 0, b = 0;
+    int32_t tok[kMaxTreeRows] = {};
+    int8_t par[kMaxTreeRows] = {};
+};
+
+GenTree gen_tree(std::mt19937_64& rng, uint32_t b, uint32_t R, uint32_t tok_range, uint32_t max_kids) {
+    GenTree g;
+    g.R = R;
+    g.b = b;
+    uint32_t nk[kMaxTreeRows] = {};
+    g.par[0] = -1;
+    uint32_t n = 1;
+    auto pick = [&](auto pred) -> int32_t {  // reservoir-uniform among nodes satisfying pred
+        uint32_t cnt = 0;
+        int32_t sel = -1;
+        for (uint32_t u = 0; u < n; ++u) {
+            if (pred(u) && rng() % ++cnt == 0u) sel = int32_t(u);
+        }
+        return sel;
+    };
+    auto add = [&](uint32_t p) {
+        g.par[n] = static_cast<int8_t>(p);
+        ++nk[p];
+        ++n;
+    };
+    for (uint32_t k = 0; k < b; ++k) {
+        const uint32_t l = uint32_t(pick([&](uint32_t u) { return nk[u] == 0u; }));
+        add(l);
+        add(l);
+    }
+    while (n < R) {
+        int32_t u = -1;
+        if (rng() % 3u == 0u) u = pick([&](uint32_t v) { return nk[v] >= 2u && nk[v] < max_kids; });
+        if (u < 0) u = pick([&](uint32_t v) { return nk[v] == 0u; });
+        add(uint32_t(u));
+    }
+    g.tok[0] = int32_t(rng() % tok_range);
+    for (uint32_t i = 1; i < R; ++i) {
+        bool dup = true;
+        while (dup) {
+            g.tok[i] = int32_t(rng() % tok_range);
+            dup = false;
+            for (uint32_t j = 1; j < i; ++j) dup = dup || (g.par[j] == g.par[i] && g.tok[j] == g.tok[i]);
+        }
+    }
+    return g;
+}
+
+uint32_t plan_branch_points(const TreePlan& p) {
+    uint32_t bp = 0;
+    for (uint32_t u = 0; u < p.R; ++u) bp += p.child_count[u] > 1u ? 1u : 0u;
+    return bp;
+}
+
+// Independent DFS-preorder / structure check (does not reuse validate_tree_plan): subtree of u == [u, u + size(u)).
+bool plan_structure_ok(const TreePlan& p) {
+    if (p.R == 0u || p.R > kMaxTreeRows || p.parent[0] != -1 || p.depth[0] != 0u) return false;
+    uint32_t size[kMaxTreeRows] = {};
+    for (uint32_t u = p.R; u-- > 0;) {
+        size[u] += 1u;
+        if (u > 0u) {
+            if (p.parent[u] < 0 || uint32_t(p.parent[u]) >= u) return false;
+            size[uint32_t(p.parent[u])] += size[u];
+        }
+    }
+    for (uint32_t u = 0; u < p.R; ++u) {
+        for (uint32_t v = 0; v < p.R; ++v) {
+            uint32_t w = v;
+            bool anc = false;
+            while (true) {
+                if (w == u) { anc = true; break; }
+                if (w == 0u) break;
+                w = uint32_t(p.parent[w]);
+            }
+            const bool in_range = v >= u && v < u + size[u];
+            if (anc != in_range) return false;
+            if (((p.ancestor_mask[v] >> u) & 1u) != (anc ? 1u : 0u)) return false;
+        }
+        if (u > 0u && p.depth[u] != p.depth[uint32_t(p.parent[u])] + 1u) return false;
+        if (p.depth[u] >= kMaxTreeRows) return false;
+        for (uint32_t i = 0; i < p.child_count[u]; ++i) {
+            for (uint32_t j = 0; j < i; ++j) {
+                if (p.token_ids[p.children[u][i]] == p.token_ids[p.children[u][j]]) return false;
+            }
+        }
+    }
+    // trunk_leaf: the lowest-index deepest leaf.
+    uint32_t best = 0;
+    for (uint32_t u = 0; u < p.R; ++u) {
+        if (p.child_count[u] == 0u && p.depth[u] > p.depth[best]) best = u;
+    }
+    return p.trunk_leaf == best;
+}
+
+std::vector<int32_t> plan_token_path(const TreePlan& p, uint32_t u) {
+    uint8_t path[kMaxTreeRows];
+    const uint32_t len = tree_plan_path(p, u, path);
+    std::vector<int32_t> t(len);
+    for (uint32_t i = 0; i < len; ++i) t[i] = p.token_ids[path[i]];
+    return t;
+}
+
+uint64_t hash_tokens(const std::vector<int32_t>& t, uint64_t salt) {
+    uint64_t h = salt;
+    for (int32_t v : t) h = mix64(h, uint64_t(uint32_t(v)));
+    return h;
+}
+
+// Positive dyadic distribution over V (weights >= 1 summing to 2V, every probability exact in FP32 and its sum exact).
+void dyadic_dist(std::mt19937_64& rng, uint32_t V, float* out) {
+    std::vector<uint32_t> w(V, 1u);
+    for (uint32_t k = 0; k < V; ++k) ++w[rng() % V];
+    for (uint32_t i = 0; i < V; ++i) out[i] = float(w[i]) / float(2u * V);
+}
+
+// Draws m distinct tokens from q WITHOUT replacement (sequential renormalised draws).
+void draw_wo_replacement(std::mt19937_64& rng, const float* q, uint32_t V, uint32_t m, int32_t* out) {
+    std::vector<double> w(q, q + V);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (uint32_t j = 0; j < m; ++j) {
+        double s = 0.0;
+        for (double x : w) s += x;
+        double r = u01(rng) * s;
+        uint32_t pick = V;
+        for (uint32_t i = 0; i < V; ++i) {
+            if (w[i] <= 0.0) continue;
+            pick = i;
+            if (r < w[i]) break;
+            r -= w[i];
+        }
+        out[j] = int32_t(pick);
+        w[pick] = 0.0;
+    }
+}
+
+// Rebuilds a plan from `g` with sibling tokens redrawn from q[parent] (Dense, [R][V]) without replacement.
+bool plan_with_q_tokens(std::mt19937_64& rng, const GenTree& g, const std::vector<float>& qrows, uint32_t V,
+                        TreePlan* plan) {
+    TreePlan base{};
+    if (!build_tree_plan_from_level_order(g.tok, g.par, nullptr, g.R, &base).ok()) return false;
+    int32_t toks[kMaxTreeRows] = {};
+    int8_t pars[kMaxTreeRows] = {};
+    toks[0] = base.token_ids[0];
+    pars[0] = -1;
+    for (uint32_t u = 0; u < base.R; ++u) {
+        int32_t drawn[kMaxTreeRows] = {};
+        draw_wo_replacement(rng, qrows.data() + size_t(u) * V, V, base.child_count[u], drawn);
+        for (uint32_t j = 0; j < base.child_count[u]; ++j) {
+            const uint32_t c = base.children[u][j];
+            toks[c] = drawn[j];
+            pars[c] = base.parent[c];
+        }
+    }
+    return build_tree_plan_branched(toks, pars, base.R, plan).ok();
+}
+
+void section_litetree_props() {
+    std::printf("[e2] litetree_props: R <= 16 trees with 4..7 branch points (P6T kMaxTreeBranchPoints = %u)\n",
+                kMaxTreeBranchPoints);
+    static_assert(kMaxTreeBranchPoints == 7u, "P6T LiteTree raises the branch cap to the R <= 16 structural maximum");
+    std::mt19937_64 rng(0x50365454ull);
+
+    // ---- (1) plan invariants, builder round trip, corruption rejection.
+    uint32_t per_b[kMaxTreeBranchPoints + 1] = {}, struct_ok = 0, rt_ok = 0, corrupt_total = 0, corrupt_rej = 0;
+    uint32_t max_depth_seen = 0, n_trees = 0;
+    for (uint32_t t = 0; t < 24000u; ++t) {
+        const uint32_t b = 4u + uint32_t(t % 4u);
+        const uint32_t R = 2u * b + 1u + uint32_t(rng() % (kMaxTreeRows - 2u * b));
+        const GenTree g = gen_tree(rng, b, R, 64u, 6u);
+        TreePlan plan{};
+        uint8_t perm[kMaxTreeRows] = {};
+        const Status s = build_tree_plan_from_level_order(g.tok, g.par, nullptr, R, &plan, perm);
+        CHECK(s.ok());
+        if (!s.ok()) continue;
+        ++n_trees;
+        bool ok = validate_tree_plan(plan).ok() && plan.R == R && plan_branch_points(plan) == b && plan.is_tree == 1u &&
+                  plan_structure_ok(plan);
+        for (uint32_t i = 0; i < R; ++i) {
+            ok = ok && plan.token_ids[perm[i]] == g.tok[i];
+            if (i > 0u) ok = ok && plan.parent[perm[i]] == static_cast<int8_t>(perm[uint32_t(g.par[i])]);
+            max_depth_seen = std::max(max_depth_seen, plan.depth[i]);
+        }
+        if (ok) {
+            ++struct_ok;
+            ++per_b[b];
+        }
+        TreePlan p2{};
+        if (build_tree_plan_branched(plan.token_ids, plan.parent, R, &p2).ok()) {
+            bool same = p2.R == plan.R && p2.trunk_leaf == plan.trunk_leaf && p2.is_tree == plan.is_tree;
+            for (uint32_t i = 0; i < R; ++i) {
+                same = same && p2.token_ids[i] == plan.token_ids[i] && p2.parent[i] == plan.parent[i] &&
+                       p2.depth[i] == plan.depth[i] && p2.ancestor_mask[i] == plan.ancestor_mask[i] &&
+                       p2.child_count[i] == plan.child_count[i] &&
+                       std::memcmp(p2.children[i], plan.children[i], kMaxTreeRows) == 0;
+            }
+            rt_ok += same ? 1u : 0u;
+        }
+        // Single-field corruptions.
+        auto expect_reject = [&](const TreePlan& bad) {
+            ++corrupt_total;
+            corrupt_rej += validate_tree_plan(bad).ok() ? 0u : 1u;
+        };
+        const uint32_t k = 1u + uint32_t(rng() % (R - 1u));
+        { TreePlan x = plan; x.ancestor_mask[k] ^= 1u << uint32_t(rng() % R); expect_reject(x); }
+        { TreePlan x = plan; x.depth[k] += 1u; expect_reject(x); }
+        { TreePlan x = plan; x.child_count[uint32_t(rng() % R)] += 1u; expect_reject(x); }
+        { TreePlan x = plan; x.trunk_leaf = R; expect_reject(x); }
+        { TreePlan x = plan; x.parent[0] = 0; expect_reject(x); }
+        { TreePlan x = plan; x.R = kMaxTreeRows + 1u; expect_reject(x); }
+        {
+            // Preorder break: re-parent node i >= 2 to some p < i that is neither i - 1 nor an ancestor of i - 1.
+            for (uint32_t i = 2; i < R; ++i) {
+                int32_t bad_p = -1;
+                for (uint32_t pp = 0; pp + 1u < i; ++pp) {
+                    if (((plan.ancestor_mask[i - 1u] >> pp) & 1u) == 0u) {
+                        bad_p = int32_t(pp);
+                        break;
+                    }
+                }
+                if (bad_p >= 0) {
+                    TreePlan x = plan;
+                    x.parent[i] = static_cast<int8_t>(bad_p);
+                    expect_reject(x);
+                    break;
+                }
+            }
+        }
+        {
+            // children[][] order inconsistent with parent[] (swap the first two children of a branch point).
+            for (uint32_t u = 0; u < R; ++u) {
+                if (plan.child_count[u] >= 2u) {
+                    TreePlan x = plan;
+                    std::swap(x.children[u][0], x.children[u][1]);
+                    expect_reject(x);
+                    break;
+                }
+            }
+        }
+    }
+    std::printf("  [e2] %u trees (b=4:%u 5:%u 6:%u 7:%u, max depth %u): invariants %u, round trip %u, corruptions "
+                "rejected %u / %u\n",
+                n_trees, per_b[4], per_b[5], per_b[6], per_b[7], max_depth_seen, struct_ok, rt_ok, corrupt_rej,
+                corrupt_total);
+    CHECK(struct_ok == n_trees && rt_ok == n_trees && corrupt_rej == corrupt_total);
+    CHECK(per_b[4] > 0u && per_b[5] > 0u && per_b[6] > 0u && per_b[7] > 0u);
+
+    // ---- (2) greedy: tree_verify_greedy == independent token-path sequential decode.
+    {
+        constexpr uint32_t V = 2048u;
+        uint32_t ok = 0, nonfirst = 0, total_acc = 0, flips = 0;
+        const uint32_t N = 20000u;
+        for (uint32_t t = 0; t < N; ++t) {
+            const uint32_t b = 4u + uint32_t(t % 4u);
+            const uint32_t R = 2u * b + 1u + uint32_t(rng() % (kMaxTreeRows - 2u * b));
+            const GenTree g = gen_tree(rng, b, R, 24u, 5u);
+            TreePlan plan{};
+            if (!build_tree_plan_from_level_order(g.tok, g.par, nullptr, R, &plan).ok()) {
+                CHECK(false);
+                continue;
+            }
+            // Independent model: token path -> node, target(path) picks a uniformly random child token or a miss.
+            std::vector<std::pair<std::vector<int32_t>, uint32_t>> nodes;
+            for (uint32_t u = 0; u < R; ++u) nodes.push_back({plan_token_path(plan, u), u});
+            auto find = [&](const std::vector<int32_t>& path) -> int32_t {
+                for (const auto& n : nodes) {
+                    if (n.first == path) return int32_t(n.second);
+                }
+                return -1;
+            };
+            const uint64_t salt = rng();
+            auto target = [&](const std::vector<int32_t>& path) -> int32_t {
+                const int32_t u = find(path);
+                const uint64_t h = hash_tokens(path, salt);
+                std::vector<int32_t> kids;
+                for (uint32_t v = 0; v < R; ++v) {
+                    if (u >= 0 && plan.parent[v] == static_cast<int8_t>(u)) kids.push_back(plan.token_ids[v]);
+                }
+                std::sort(kids.begin(), kids.end());
+                const uint32_t j = uint32_t(h % (kids.size() + 1u));
+                return j < kids.size() ? kids[j] : int32_t(1000u + uint32_t(h >> 40) % 64u);
+            };
+            std::vector<int32_t> targ(R);
+            for (uint32_t u = 0; u < R; ++u) targ[u] = target(nodes[u].first);
+            TreeVerifyOutcome tvo{};
+            CHECK_OK(tree_verify_greedy(plan, targ.data(), V, &tvo));
+            std::vector<int32_t> path = {plan.token_ids[0]};
+            std::vector<int32_t> ref;
+            int32_t tip = 0;
+            while (true) {
+                const int32_t y = target(path);
+                ref.push_back(y);
+                path.push_back(y);
+                const int32_t nx = find(path);
+                if (nx < 0) break;
+                tip = nx;
+            }
+            bool same = tvo.emitted_count == ref.size() && tvo.chain_len == ref.size() &&
+                        tvo.accepted_nodes[tvo.chain_len - 1u] == uint32_t(tip) &&
+                        tvo.used_trunk_fast_flip == (uint32_t(tip) == plan.trunk_leaf);
+            for (uint32_t i = 0; same && i < tvo.emitted_count; ++i) same = tvo.emitted_tokens[i] == ref[i];
+            for (uint32_t i = 1; same && i < tvo.chain_len; ++i) {
+                const uint32_t c = tvo.accepted_nodes[i], p = tvo.accepted_nodes[i - 1u];
+                same = plan.parent[c] == static_cast<int8_t>(p) && tvo.emitted_tokens[i - 1u] == plan.token_ids[c];
+                nonfirst += (same && plan.children[p][0] != c) ? 1u : 0u;
+            }
+            ok += same ? 1u : 0u;
+            total_acc += tvo.chain_len - 1u;
+            flips += tvo.used_trunk_fast_flip ? 1u : 0u;
+        }
+        std::printf("  [e2] greedy: %u / %u == sequential token-path decode (avg accepted %.3f, %u non-first sibling "
+                    "accepts, %u trunk fast flips)\n",
+                    ok, N, double(total_acc) / N, nonfirst, flips);
+        CHECK(ok == N && nonfirst > N / 10u && flips > 0u);
+    }
+
+    // ---- (3) Mode B structural properties: determinism, root-path outcome, p == q => full first-child chain.
+    {
+        constexpr uint32_t V = 32u;
+        uint32_t ok = 0, det = 0, pq_ok = 0;
+        const uint32_t N = 6000u;
+        std::vector<float> scratch;
+        for (uint32_t t = 0; t < N; ++t) {
+            const uint32_t b = 4u + uint32_t(t % 4u);
+            const uint32_t R = 2u * b + 1u + uint32_t(rng() % (kMaxTreeRows - 2u * b));
+            const GenTree g = gen_tree(rng, b, R, 64u, 5u);
+            std::vector<float> q(size_t(R) * V), p(size_t(R) * V);
+            for (uint32_t u = 0; u < R; ++u) {
+                dyadic_dist(rng, V, q.data() + size_t(u) * V);
+                dyadic_dist(rng, V, p.data() + size_t(u) * V);
+            }
+            TreePlan plan{};
+            if (!plan_with_q_tokens(rng, g, q, V, &plan) || plan_branch_points(plan) != b) {
+                CHECK(false);
+                continue;
+            }
+            std::vector<DraftQ> qn(R);
+            for (uint32_t u = 0; u < R; ++u) {
+                qn[u].kind = DraftQ::Kind::Dense;
+                qn[u].dense = q.data() + size_t(u) * V;
+            }
+            const uint64_t seed = rng();
+            TreeVerifyOutcome a{}, a2{};
+            const bool r1 = tree_verify_mode_b_rrs(plan, p.data(), V, qn.data(), seed, 777u, &scratch, &a).ok();
+            const bool r2 = tree_verify_mode_b_rrs(plan, p.data(), V, qn.data(), seed, 777u, &scratch, &a2).ok();
+            CHECK(r1 && r2);
+            bool same = r1 && r2 && a.chain_len == a2.chain_len && a.emitted_count == a2.emitted_count &&
+                        a.used_trunk_fast_flip == a2.used_trunk_fast_flip;
+            for (uint32_t i = 0; same && i < a.chain_len; ++i) same = a.accepted_nodes[i] == a2.accepted_nodes[i];
+            for (uint32_t i = 0; same && i < a.emitted_count; ++i) same = a.emitted_tokens[i] == a2.emitted_tokens[i];
+            det += same ? 1u : 0u;
+            bool good = r1 && a.chain_len >= 1u && a.emitted_count == a.chain_len && a.accepted_nodes[0] == 0u;
+            for (uint32_t i = 1; good && i < a.chain_len; ++i) {
+                const uint32_t c = a.accepted_nodes[i];
+                good = c < R && plan.parent[c] == static_cast<int8_t>(a.accepted_nodes[i - 1u]) &&
+                       a.emitted_tokens[i - 1u] == plan.token_ids[c];
+            }
+            good = good && a.emitted_tokens[a.emitted_count - 1u] >= 0 &&
+                   uint32_t(a.emitted_tokens[a.emitted_count - 1u]) < V &&
+                   a.used_trunk_fast_flip == (a.accepted_nodes[a.chain_len - 1u] == plan.trunk_leaf);
+            ok += good ? 1u : 0u;
+            // p == q (exact dyadic): every first child is accepted with ratio exactly 1 => chain = first-child chain.
+            TreeVerifyOutcome e{};
+            const bool r3 = tree_verify_mode_b_rrs(plan, q.data(), V, qn.data(), seed, 777u, &scratch, &e).ok();
+            uint32_t u = 0, n = 1;
+            bool chain = r3 && e.accepted_nodes[0] == 0u;
+            while (chain && plan.child_count[u] > 0u) {
+                u = plan.children[u][0];
+                chain = n < e.chain_len && e.accepted_nodes[n] == u && e.emitted_tokens[n - 1u] == plan.token_ids[u];
+                ++n;
+            }
+            pq_ok += (chain && e.chain_len == n && e.emitted_count == n) ? 1u : 0u;
+        }
+        std::printf("  [e2] mode B: %u / %u root-path outcomes, %u deterministic, p == q full first-child chain %u\n",
+                    ok, N, det, pq_ok);
+        CHECK(ok == N && det == N && pq_ok == N);
+    }
+
+    // ---- (4) Mode B chi^2: identical target p at every node, per-node q, siblings redrawn from q every trial.
+    {
+        constexpr uint32_t V = 8u;
+        const std::vector<double> pd = {0.05, 0.10, 0.15, 0.25, 0.05, 0.20, 0.10, 0.10};
+        std::vector<float> prow(kMaxTreeRows * V);
+        for (uint32_t r = 0; r < kMaxTreeRows; ++r) {
+            for (uint32_t i = 0; i < V; ++i) prow[r * V + i] = float(pd[i]);
+        }
+        // Per-node draft distributions (node index u -> one of 4 shapes, all with full support).
+        const float qs[4][V] = {{0.30f, 0.05f, 0.05f, 0.20f, 0.10f, 0.10f, 0.15f, 0.05f},
+                                {0.05f, 0.25f, 0.20f, 0.05f, 0.15f, 0.05f, 0.05f, 0.20f},
+                                {0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f, 0.125f},
+                                {0.02f, 0.08f, 0.10f, 0.40f, 0.02f, 0.30f, 0.04f, 0.04f}};
+        std::vector<float> q(kMaxTreeRows * V);
+        std::vector<DraftQ> qn(kMaxTreeRows);
+        for (uint32_t u = 0; u < kMaxTreeRows; ++u) {
+            std::copy(qs[(u * 7u + 1u) % 4u], qs[(u * 7u + 1u) % 4u] + V, q.begin() + size_t(u) * V);
+            qn[u].kind = DraftQ::Kind::Dense;
+            qn[u].dense = q.data() + size_t(u) * V;
+        }
+        const uint64_t N = 200000;
+        std::vector<uint64_t> c[3] = {std::vector<uint64_t>(V, 0), std::vector<uint64_t>(V, 0),
+                                      std::vector<uint64_t>(V, 0)};
+        uint64_t n[3] = {0, 0, 0}, accepted = 0, nonfirst = 0;
+        std::vector<float> scratch;
+        bool all_ok = true;
+        for (uint64_t t = 0; t < N; ++t) {
+            const uint32_t b = 4u + uint32_t(t % 4u);
+            const uint32_t R = 2u * b + 1u + uint32_t(rng() % (kMaxTreeRows - 2u * b));
+            const GenTree g = gen_tree(rng, b, R, 8u, 3u);
+            TreePlan plan{};
+            if (!plan_with_q_tokens(rng, g, q, V, &plan)) {
+                all_ok = false;
+                continue;
+            }
+            TreeVerifyOutcome tvo{};
+            const uint64_t seed = 0x7E57ull * 1000003ull + t * 0x9E3779B97F4A7C15ull;
+            if (!tree_verify_mode_b_rrs(plan, prow.data(), V, qn.data(), seed, 4242u, &scratch, &tvo).ok()) {
+                all_ok = false;
+                continue;
+            }
+            for (uint32_t k = 0; k < 3u && k < tvo.emitted_count; ++k) {
+                ++c[k][uint32_t(tvo.emitted_tokens[k])];
+                ++n[k];
+            }
+            accepted += tvo.chain_len - 1u;
+            for (uint32_t i = 1; i < tvo.chain_len; ++i) {
+                nonfirst += plan.children[tvo.accepted_nodes[i - 1u]][0] != tvo.accepted_nodes[i] ? 1u : 0u;
+            }
+        }
+        CHECK(all_ok);
+        const double x0 = chi2_stat(c[0], pd, n[0]), x1 = chi2_stat(c[1], pd, n[1]), x2 = chi2_stat(c[2], pd, n[2]);
+        const std::vector<double> wrong(V, 1.0 / V);
+        const double xw = chi2_stat(c[0], wrong, n[0]);
+        constexpr double kCrit7 = 29.877;  // chi^2(7) upper 1e-4 quantile
+        std::printf("  [e2] mode B chi2 (%llu trials, avg accepted %.3f, %llu non-first sibling accepts): token 1 %.2f | "
+                    "token 2 %.2f (n = %llu) | token 3 %.2f (n = %llu) | crit %.3f | wrong-p control %.1f\n",
+                    (unsigned long long)N, double(accepted) / double(N), (unsigned long long)nonfirst, x0, x1,
+                    (unsigned long long)n[1], x2, (unsigned long long)n[2], kCrit7, xw);
+        CHECK(x0 < kCrit7 && x1 < kCrit7 && x2 < kCrit7);
+        CHECK(xw > 1000.0 && n[2] > N / 20u && nonfirst > N / 20u);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1260,6 +1723,7 @@ int main(int argc, char** argv) {
     section_rollback_env();
     section_greedy_parity();
     section_mode_b_chi2();
+    section_litetree_props();
     section_nd16_adaptive_k();
     {
         Gpu g;
