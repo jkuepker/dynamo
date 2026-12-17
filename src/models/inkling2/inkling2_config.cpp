@@ -275,6 +275,7 @@ const char* spec_mode_name(SpecMode mode) noexcept {
         case SpecMode::SuffixDFlash2: return "suffix+dflash2";
         case SpecMode::SuffixMtp:     return "suffix+mtp";
         case SpecMode::NaxDraft16:    return "nax-draft-16";
+        case SpecMode::SoloSpec:      return "solospec";
     }
     return "unknown";
 }

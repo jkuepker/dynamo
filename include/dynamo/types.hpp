@@ -81,6 +81,7 @@ enum class SpecMode : uint8_t {
     SuffixDFlash2 = 6, // Stage 0 Suffix-Automaton -> Stage 1 DFlash2
     SuffixMtp  = 7,  // Stage 0 Suffix-Automaton -> Stage 1 MTP
     NaxDraft16 = 8,  // Phase D custom BM=16 NAX drafter
+    SoloSpec   = 9,  // Phase T Qwen4 self-speculative row-selective LoRA (+ LiteTree) drafter
 };
 
 enum class FinishReason : uint8_t {

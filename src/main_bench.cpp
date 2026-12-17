@@ -141,6 +141,7 @@ dynamo::SpecMode parse_spec_mode(const std::string& s,
     if (s == "suffix+dflash2") return dynamo::SpecMode::SuffixDFlash2;
     if (s == "suffix+mtp") return dynamo::SpecMode::SuffixMtp;
     if (s == "nax-draft-16") return dynamo::SpecMode::NaxDraft16;
+    if (s == "solospec") return dynamo::SpecMode::SoloSpec;
     // Legacy Inkling2 DFlash (Cascade + DYNAMO_DFLASH_MODE env). `dflash2` itself is now the Qwen4 SpecMode above.
     if (s == "dflash" || s == "dflash-cascade") {
         if (out_is_dflash) *out_is_dflash = true;
@@ -1021,7 +1022,7 @@ void print_usage() {
               << "      tap-dump   dump target hidden taps + top-K logits for drafter distillation (--out <dir>)\n"
               << "  --tokenizer-dir <dir>  --metallib <path>  --metallib-dir <dir>  --ssd-cache-dir <dir>\n"
               << "  --kv-dtype bf16|q8|wht_q8|wht_q4\n"
-              << "  --spec off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16\n"
+              << "  --spec off|suffix|dspark|cascade|mtp|dflash2|suffix+dflash2|suffix+mtp|nax-draft-16|solospec\n"
               << "         (legacy Inkling2 DFlash aliases: dflash|dflash-cascade|dflash2-tree|dflash2-chain)\n"
               << "  --draft-model <.fitq|safetensors dir|.dynamo>  --mtp-sidecar <path>  --verify-fitq-payload\n"
               << "  --family auto|inkling2|qwen4  --prefault-unwired\n"
