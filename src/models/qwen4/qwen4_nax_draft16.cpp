@@ -156,6 +156,10 @@ Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
         ND16_TRY(j.get_u64("/drafter/conv_kp_dim", &u));
         c.conv_kp_dim = static_cast<uint32_t>(u);
     }
+    if (j.has("/drafter/output_row_offset")) {
+        ND16_TRY(j.get_u64("/drafter/output_row_offset", &u));
+        c.output_row_offset = static_cast<uint32_t>(u);
+    }
 
     c.num_taps = 0;
     for (uint32_t i = 0; i < kDfMaxTaps; ++i) {
@@ -177,6 +181,9 @@ Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
     }
     if (c.block_size == 0u || c.block_size > kNd16BlockSize) {
         return nd16_err(ErrorCode::Unsupported, "block must be in 1..16");
+    }
+    if (c.output_row_offset > 1u || c.output_row_offset >= c.block_size) {
+        return nd16_fmt("output_row_offset must be 0 or 1 and < block");
     }
     ND16_TRY(validate_nd16_dyn_conv(c));
     *out = c;
@@ -936,6 +943,9 @@ Status Qwen4NaxDraft16::encode_block(MetalCommandStream& s, uint32_t slot, const
                                      uint32_t rows, const uint32_t* anc_mask, const uint8_t* depths) {
     if (slot >= slots_.size()) return nd16_bad("encode_block: slot out of range");
     if (rows == 0u || rows > cfg_.block_size) return nd16_bad("encode_block: rows must be in 1..block_size");
+    if (rows <= cfg_.output_row_offset) {
+        return nd16_bad("encode_block: rows must exceed output_row_offset");
+    }
     Slot& sl = slots_[slot];
     if (pos0 < sl.valid_pos_lo || pos0 > sl.kv_len) {
         return nd16_bad("encode_block: anchor pos0 out of valid ring range [valid_pos_lo, kv_len]");
@@ -950,26 +960,29 @@ Status Qwen4NaxDraft16::encode_block(MetalCommandStream& s, uint32_t slot, const
     for (uint32_t l = 0; l < cfg_.layers; ++l) {
         ND16_TRY(encode_layer_pass(s, l, sl, hfinal_.view(), pos0, rows, /*in_block=*/true, anc_mask, depths));
     }
-    ND16_TRY(encode_rmsnorm(s, hfinal_.view(), final_norm_, norm_buf_.view(), rows, H, H, H));
+    const uint32_t out_off = cfg_.output_row_offset;
+    const uint32_t out_rows = rows - out_off;
+    const BufferView h_out = hfinal_.view(uint64_t(out_off) * H * 2ULL, uint64_t(out_rows) * H * 2ULL);
+    ND16_TRY(encode_rmsnorm(s, h_out, final_norm_, norm_buf_.view(), out_rows, H, H, H));
     s.stage_barrier();
 
     if (!shortlist_head_.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), shortlist_head_.sign_bits, rot_buf_.view(), rows, H, H, H,
+        ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), shortlist_head_.sign_bits, rot_buf_.view(), out_rows, H, H, H,
                                     shortlist_head_.sign_mode, shortlist_head_.sign_seed));
         s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, rot_buf_.view(), logits_.view(), rows, H, cfg_.shortlist_size,
-                                    QW4_ND16_MODE_OUT_F32));
+        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, rot_buf_.view(), logits_.view(), out_rows, H,
+                                    cfg_.shortlist_size, QW4_ND16_MODE_OUT_F32));
     } else {
-        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, norm_buf_.view(), logits_.view(), rows, H, cfg_.shortlist_size,
-                                    QW4_ND16_MODE_OUT_F32));
+        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, norm_buf_.view(), logits_.view(), out_rows, H,
+                                    cfg_.shortlist_size, QW4_ND16_MODE_OUT_F32));
     }
     s.stage_barrier();
 
     {
-        Qw4Nd16ShortlistParams sp{rows, cfg_.shortlist_size, cfg_.shortlist_size, 0u};
+        Qw4Nd16ShortlistParams sp{out_rows, cfg_.shortlist_size, cfg_.shortlist_size, 0u};
         const std::array<BufferView, 4> bufs = {logits_.view(), shortlist_lut_, top_ids_.view(), top_probs_.view()};
-        s.dispatch_threadgroups(pipes_[PipeShortlistTop2], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 4u, &sp, sizeof(sp),
-                                0u);
+        s.dispatch_threadgroups(pipes_[PipeShortlistTop2], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 4u, &sp,
+                                sizeof(sp), 0u);
     }
     return Status::Ok();
 }

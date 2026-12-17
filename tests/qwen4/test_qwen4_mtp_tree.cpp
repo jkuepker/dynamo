@@ -745,13 +745,13 @@ void section_nd16_adaptive_k() {
 
     // Strict tie-break: if k=1 and k=2 have identical expected throughput rate (or rate(2) <= rate(1)), shorter k=1 wins.
     {
-        // With k=1 (denom = 2.8 + 13.1 = 15.9f) and k=2 (denom = 2.8 + 14.2 = 17.0f):
-        // At p0 = 1.0f, E[tok](1) = 2.0f -> rate(1) = 2.0f / 15.9f.
-        // Setting p1 so E[tok](2) = 2.0f * 17.0f / 15.9f makes rate(2) <= rate(1) in F32 (exact or 1 ULP below);
-        // either way strict '>' must return 1, whereas p1 = 0.25f gives 2.25f / 17.0f > 2.0f / 15.9f -> returns 2.
+        // With k=1 (denom = 2.0 + 12.6 = 14.6f) and k=2 (denom = 2.0 + 14.1 = 16.1f):
+        // At p0 = 1.0f, E[tok](1) = 2.0f -> rate(1) = 2.0f / 14.6f.
+        // Setting p1 so E[tok](2) = 2.0f * 16.1f / 14.6f makes rate(2) <= rate(1) in F32 (exact or 1 ULP below);
+        // either way strict '>' must return 1, whereas p1 = 0.25f gives 2.25f / 16.1f > 2.0f / 14.6f -> returns 2.
         float ptie[16 * 2]{};
-        const float d1 = 2.8f + 13.1f;
-        const float d2 = 2.8f + 14.2f;
+        const float d1 = 2.0f + 12.6f;
+        const float d2 = 2.0f + 14.1f;
         ptie[0] = 1.0f;
         ptie[2] = (2.0f * d2 / d1) - 2.0f;
         CHECK(2.0f + ptie[2] > 2.0f);
@@ -769,8 +769,12 @@ void section_nd16_adaptive_k() {
         for (uint32_t i = 0; i < 16; ++i) p_half[i * 2] = 0.5f;
         CHECK(qwen4_nd16_pick_adaptive_k(p_half, 16u, 15u, 3u) == 3u);
 
+        float p_cliff[16 * 2]{};
+        for (uint32_t i = 0; i < 16; ++i) p_cliff[i * 2] = 0.90f;
+        CHECK(qwen4_nd16_pick_adaptive_k(p_cliff, 16u, 15u, 3u) == 7u); // avoids R>=9 verify cliff unless near-certain
+
         float p_high[16 * 2]{};
-        for (uint32_t i = 0; i < 16; ++i) p_high[i * 2] = 0.95f;
+        for (uint32_t i = 0; i < 16; ++i) p_high[i * 2] = 0.998f;
         CHECK(qwen4_nd16_pick_adaptive_k(p_high, 16u, 15u, 3u) == 15u);
 
         float punif[16 * 2]{};

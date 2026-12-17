@@ -1241,6 +1241,7 @@ struct Nd16V2Opts {
     bool     has_dyn_conv       = false;
     uint32_t conv_group_size    = 4u;    // H = 128 -> G = 32 -> kp_dim = 128 (multiple of 128)
     uint32_t conv_kp_dim        = 128u;
+    int      output_row_offset  = -1;    // -1: omitted | 0 | 1 | >=2 (validation negative tests)
     bool     emit_dyn_tensors   = true;  // false: JSON only (negative config / missing-tensor tests)
 };
 
@@ -1341,6 +1342,9 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
         if (v2->has_dyn_conv) {
             v2_json += ",\"has_dyn_conv\":true,\"conv_group_size\":" + std::to_string(v2->conv_group_size) +
                        ",\"conv_kp_dim\":" + std::to_string(v2->conv_kp_dim);
+        }
+        if (v2->output_row_offset >= 0) {
+            v2_json += ",\"output_row_offset\":" + std::to_string(v2->output_row_offset);
         }
     }
 
@@ -2853,6 +2857,82 @@ void test_nd16_build_plan_from_top2(Gpu& g, const std::filesystem::path& work_di
     std::filesystem::remove_all(work_dir, ec);
 }
 
+// Property test: output_row_offset == 1 produces logits, top_ids, and top_probs bit-identical to rows [1..R-1]
+// of an identical bundle with output_row_offset == 0 across R in {2, 3, 5, 8, 12, 16}, and rejects R <= 1.
+void test_nd16_output_row_offset(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256;
+    const uint32_t fin = 4u * H;
+    const std::string sha = kNd16TestSha;
+    const std::string p0 = (work_dir / "off0.dynamo").string();
+    const std::string p1 = (work_dir / "off1.dynamo").string();
+
+    Nd16V2Opts o0, o1;
+    o0.direct_kv_ingest = true; o0.has_dyn_conv = true; o0.output_row_offset = 0;
+    o1.direct_kv_ingest = true; o1.has_dyn_conv = true; o1.output_row_offset = 1;
+    write_synthetic_tiny_nd16_bundle(p0, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &o0);
+    write_synthetic_tiny_nd16_bundle(p1, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &o1);
+
+    // Invalid output_row_offset >= 2 must fail load.
+    {
+        Nd16V2Opts obad = o1; obad.output_row_offset = 2; obad.emit_dyn_tensors = false;
+        const std::string pbad = (work_dir / "offbad.dynamo").string();
+        write_synthetic_tiny_nd16_bundle(pbad, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &obad);
+        NaxDraft16Options opt_b; opt_b.path = pbad; opt_b.expected_target_config_sha256 = sha;
+        std::unique_ptr<Qwen4NaxDraft16> tmp;
+        CHECK(!Qwen4NaxDraft16::load(*g.dev, opt_b, &tmp).ok());
+    }
+
+    NaxDraft16Options opt0, opt1;
+    opt0.path = p0; opt0.expected_target_config_sha256 = sha;
+    opt1.path = p1; opt1.expected_target_config_sha256 = sha;
+    std::unique_ptr<Qwen4NaxDraft16> nd0, nd1;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, opt0, &nd0));
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, opt1, &nd1));
+    if (!nd0 || !nd1) return;
+    CHECK(nd0->config().output_row_offset == 0u && nd1->config().output_row_offset == 1u);
+
+    constexpr uint32_t P = 5;
+    MetalBuffer taps;
+    CHECK_OK(g.dev->alloc_shared(uint64_t(P) * fin * 2ULL, 128ULL, &taps));
+    {
+        std::mt19937 rng(4242u);
+        std::normal_distribution<float> d(0.0f, 0.5f);
+        auto* p = static_cast<uint16_t*>(taps.host_ptr);
+        for (uint32_t i = 0; i < P * fin; ++i) p[i] = f32_to_bf16_u16(d(rng));
+    }
+    for (Qwen4NaxDraft16* nd : {nd0.get(), nd1.get()}) {
+        CHECK_OK(g.s->begin_frame());
+        CHECK_OK(nd->encode_ingest(*g.s, 0, taps.view(), fin, P, 0u));
+        uint64_t ev = 0; CHECK_OK(g.s->commit(&ev)); CHECK_OK(g.s->wait_event(ev));
+    }
+    {
+        MetalBuffer x1;
+        CHECK_OK(g.dev->alloc_shared(uint64_t(H) * 2ULL, 128ULL, &x1));
+        CHECK(!nd1->encode_block(*g.s, 0, x1.view(), P, 1u, nullptr, nullptr).ok());
+    }
+    for (uint32_t R : {2u, 3u, 5u, 8u, 12u, 16u}) {
+        std::mt19937 rng(900u + R);
+        std::normal_distribution<float> d(0.0f, 0.4f);
+        auto* p0_x = static_cast<uint16_t*>(nd0->x0_scratch().host_ptr);
+        auto* p1_x = static_cast<uint16_t*>(nd1->x0_scratch().host_ptr);
+        for (uint32_t i = 0; i < R * H; ++i) p0_x[i] = p1_x[i] = f32_to_bf16_u16(d(rng));
+
+        for (Qwen4NaxDraft16* nd : {nd0.get(), nd1.get()}) {
+            CHECK_OK(g.s->begin_frame());
+            CHECK_OK(nd->encode_block(*g.s, 0, nd->x0_scratch(), P, R, nullptr, nullptr));
+            uint64_t ev = 0; CHECK_OK(g.s->commit(&ev)); CHECK_OK(g.s->wait_event(ev));
+        }
+        const uint32_t out_r = R - 1u;
+        CHECK(std::memcmp(nd1->logits_host(), nd0->logits_host() + size_t(Vs), size_t(out_r) * Vs * sizeof(float)) == 0);
+        CHECK(std::memcmp(nd1->top_ids_host(), nd0->top_ids_host() + 2u, size_t(out_r) * 2u * sizeof(int32_t)) == 0);
+        CHECK(std::memcmp(nd1->top_probs_host(), nd0->top_probs_host() + 2u, size_t(out_r) * 2u * sizeof(float)) == 0);
+    }
+    std::printf("[v2] output_row_offset == 1 bit-exact sliced parity (R=2..16) PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2906,6 +2986,7 @@ int main(int argc, char** argv) {
     test_nd16_dyn_conv_kernel(g);
     test_nd16_v2_config(g, repo_root / ".worktrees" / "nd16_v2_cfg_test");
     test_nd16_v2_direct_ingest_dyn_conv(g, repo_root / ".worktrees" / "nd16_v2_test");
+    test_nd16_output_row_offset(g, repo_root / ".worktrees" / "nd16_off_test");
     test_nd16_build_plan_from_top2(g, repo_root / ".worktrees" / "nd16_plan_test");
     test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");

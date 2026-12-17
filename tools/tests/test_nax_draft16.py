@@ -1183,6 +1183,8 @@ def test_convert_dflash2_fixture_roundtrip_bundle_and_ckpt(tmp_path: Path) -> No
     ck = torch.load(str(ckpt), map_location="cpu", weights_only=True)
     assert ck["format"] == "nax_draft16_ckpt_v1" and ck["qat_initialized"] is False and ck["step"] == 0
     assert ck["spec"]["block_size"] == 8 and ck["spec"]["has_dyn_conv"] is True
+    assert ck["spec"]["output_row_offset"] == 1
+    assert df.read_json_meta(out)["drafter"]["output_row_offset"] == 1
     lut = ck["shortlist_lut"].numpy()
     # forced = 256 single bytes + mask; the rest are the lowest remaining ids (no frequency file).
     assert lut.tolist() == list(range(383)) + [_CONV_MASK]
@@ -1447,6 +1449,7 @@ def test_gen_onpolicy_transcripts_and_fake_server_run(tmp_path: Path, monkeypatc
     assert g.build_transcript("hi /no_think", "yo", None, empty_think=True).endswith(
         "<|im_start|>assistant\n<think>\n\n</think>\n\nyo<|im_end|>\n"
     )
+    assert g.build_transcript("hi", "", "partial thought") == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\npartial thought"
     assert g.build_transcript("hi", "yo") == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nyo<|im_end|>\n"
 
     import itertools
@@ -1457,8 +1460,8 @@ def test_gen_onpolicy_transcripts_and_fake_server_run(tmp_path: Path, monkeypatc
     def fake(base_url, user, **kw):
         calls.append(base_url)
         n = next(counter)
-        if n % 7 == 0:  # a truncated generation is dropped by default
-            return {"choices": [{"message": {"content": "cut"}, "finish_reason": "length"}]}
+        if n % 7 == 0:  # a truncated generation is dropped unless --keep-truncated is set
+            return {"choices": [{"message": {"content": "", "reasoning_content": f"think cut {n}"}, "finish_reason": "length"}]}
         return {"choices": [{"message": {"content": f"answer {n}", "reasoning_content": f"reason {n}"},
                              "finish_reason": "stop"}]}
 
@@ -1472,6 +1475,14 @@ def test_gen_onpolicy_transcripts_and_fake_server_run(tmp_path: Path, monkeypatc
     for r in got:
         assert r["prompt"].startswith("<|im_start|>user\n") and r["prompt"].endswith("<|im_end|>\n")
         assert "<|im_start|>assistant\n<think>\nreason " in r["prompt"] and "</think>\n\nanswer " in r["prompt"]
+
+    out_kt = tmp_path / "corpus_kt.jsonl"
+    rc2 = g.main(["--out", str(out_kt), "--n-prompts", "40", "--concurrency", "4", "--no-default-leak-roots",
+                  "--base-url", "http://127.0.0.1:1/v1", "--no-think-frac", "0.0", "--retries", "0", "--keep-truncated"])
+    assert rc2 == 0
+    got_kt = [json.loads(ln) for ln in out_kt.read_text(encoding="utf-8").splitlines()]
+    assert len(got_kt) == 40
+    assert any("<think>\nthink cut " in r["prompt"] and "</think>" not in r["prompt"] for r in got_kt)
 
 
 def test_gen_onpolicy_http_client_posts_chat_completions(monkeypatch) -> None:
@@ -1499,3 +1510,69 @@ def test_gen_onpolicy_http_client_posts_chat_completions(monkeypatch) -> None:
     assert resp["choices"][0]["message"]["content"] == "ok"
     assert seen["url"] == "http://127.0.0.1:18287/v1/chat/completions" and seen["timeout"] == 7.0
     assert seen["body"]["messages"] == [{"role": "user", "content": "hello"}] and seen["body"]["max_tokens"] == 5
+
+
+def test_output_row_offset_numpy_torch_parity(tmp_path: Path) -> None:
+    from tools.train.nax_draft16 import NaxDraft16Spec, nax_draft16_forward_np, pack_nax_draft16_bundle
+    from tools.train.nax_draft16.pack_nd16 import make_synthetic_weights
+
+    rng = np.random.default_rng(17)
+    s0 = NaxDraft16Spec(
+        layers=2, hidden=128, heads=2, kv_heads=1, head_dim=128, inter=256,
+        block_size=8, shortlist_size=128, sliding_window=128, tap_layers=(19, 23),
+        pre_mixer=False, target_hidden=128, mask_token_id=7,
+        direct_kv_ingest=True, use_group_rms=False, has_dyn_conv=True,
+        conv_group_size=16, conv_kp_dim=32, output_row_offset=0,
+    )
+    s1 = NaxDraft16Spec(**{**s0.__dict__, "output_row_offset": 1})
+    raw = make_synthetic_weights(s0, rng)
+    _, q0 = pack_nax_draft16_bundle(tmp_path / "b0.dynamo", s0, raw, np.arange(128, dtype=np.uint32))
+    _, q1 = pack_nax_draft16_bundle(tmp_path / "b1.dynamo", s1, raw, np.arange(128, dtype=np.uint32))
+    w0 = {**{k: v for k, v in raw.items() if k not in q0}, **q0}
+    w1 = {**{k: v for k, v in raw.items() if k not in q1}, **q1}
+    taps = (rng.standard_normal((5, s0.fusion_in)).astype(np.float32)) * 0.2
+    x0 = (rng.standard_normal((8, s0.hidden)).astype(np.float32)) * 0.2
+    lg0, _, _ = nax_draft16_forward_np(s0, w0, taps_ingest_bf=taps, x0_block_bf=x0)
+    lg1, _, _ = nax_draft16_forward_np(s1, w1, taps_ingest_bf=taps, x0_block_bf=x0)
+    assert lg0.shape == (8, 128) and lg1.shape == (7, 128)
+    assert np.array_equal(lg1, lg0[1:])
+
+
+def test_train_init_ckpt_slices_pre_mixer_taps_when_pre_mixer_false(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from tools.train.nax_draft16 import convert_dflash2 as cv
+    from tools.train.nax_draft16 import pack_bf16_np, train_from_taps
+
+    ddir, tdir, _, _, _ = _make_dflash2_fixture(tmp_path)
+    ckpt0 = tmp_path / "init.pt"
+    cv.convert(ddir, tdir, save_ckpt=ckpt0, shortlist=384, block_size=8)
+    sha = cv.target_config_sha256(tdir / "config.json")
+
+    emb = np.random.default_rng(11).standard_normal((_CONV_VOCAB, _CONV_H)).astype(np.float32) * 0.1
+    tgt = tmp_path / "target.dynamo"
+    df.write_v2_bundle(
+        tgt,
+        [df.TensorInput(name="model.language_model.embed_tokens.weight", dtype=int(df.DTypeId.BF16),
+                        quant_kind=int(df.QuantKind.NONE), shape=(_CONV_VOCAB, _CONV_H), data=pack_bf16_np(emb))],
+        model_family=int(df.ModelFamily.QWEN4), tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+    )
+    # Tap dump has pre_mixer=True (n_chunks=3 => 2*H AttnNext taps + 1*H pre_mixer stream columns).
+    # Fill the trailing stream columns with BF16 NaN sentinels so any read past `2*H` immediately fails finite loss.
+    import math
+
+    root = tmp_path / "taps_pm"
+    for i in range(3):
+        sd = root / f"shard_{i:04d}"
+        _write_tap_shard(sd, vocab=_CONV_VOCAB, hidden=_CONV_H, n_tok=40, top_k=16, seed=70 + i,
+                         n_chunks=3, tap_layers=(3, 7), sha=sha, pre_mixer=True)
+        ft = np.fromfile(sd / "f_t.bf16", dtype=np.uint16).reshape(40, 3 * _CONV_H)
+        ft[:, 2 * _CONV_H :] = 0x7FC0
+        ft.tofile(sd / "f_t.bf16")
+
+    out = tmp_path / "sliced.dynamo"
+    m = train_from_taps(
+        [root], tgt, out, init_ckpt=ckpt0, block_size=16, steps=4, batch_size=2, max_ctx=8, lr=1e-3,
+        qat_start_frac=0.5, device="cpu", seed=2, val_frac=0.2, eval_every=2, amp=False,
+    )
+    assert m["steps"] == 4 and m["block_size"] == 16 and math.isfinite(m["final_loss"])
+    assert df.read_json_meta(out)["drafter"]["pre_mixer"] is False

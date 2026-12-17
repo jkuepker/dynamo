@@ -187,6 +187,7 @@ def pack_nax_draft16_bundle(
                 "has_dyn_conv": bool(spec.has_dyn_conv),
                 "conv_group_size": int(spec.conv_group_size),
                 "conv_kp_dim": int(spec.conv_kp_dim),
+                "output_row_offset": int(spec.output_row_offset),
             }
         )
 

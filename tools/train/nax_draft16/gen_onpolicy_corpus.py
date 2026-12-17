@@ -94,7 +94,7 @@ def gen_math(rng: random.Random) -> str:
         f"If compound interest at {p}.{q}% per year is applied to ${d * 10}, what is the balance after {c} years?",
         f"Find the remainder when {a}^{c} is divided by {d}. Explain your method.",
         f"A tank fills in {a} minutes with pipe A and {b + 5} minutes with pipe B. How long with both open?",
-        f"Prove that the sum of the first n odd numbers is n^2, then use it to compute the sum of the first {d}.",
+        f"Use mathematical induction to verify the closed form for odd integers 1 + 3 + ... + (2*{d} - 1), and compute the exact total.",
         f"Simplify (x^{p} * x^{q}) / x^{c} and evaluate it at x = {p}.",
         f"What is the derivative of f(x) = {p}x^{q} + {a}sin(x) at x = {c}? Show the rule used.",
     ]
@@ -417,8 +417,10 @@ def split_thinking(message: dict[str, Any]) -> tuple[str | None, str]:
 
 
 def build_transcript(user: str, content: str, reasoning: str | None = None, *, empty_think: bool = False) -> str:
-    if reasoning:
+    if reasoning and content:
         assistant = f"<think>\n{reasoning}\n</think>\n\n{content}"
+    elif reasoning:
+        return f"<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n{reasoning}"
     elif empty_think:
         assistant = f"<think>\n\n</think>\n\n{content}"
     else:
@@ -438,7 +440,7 @@ def _generate_one(idx: int, row: dict[str, str], args: argparse.Namespace) -> di
             )
             choice = resp["choices"][0]
             reasoning, content = split_thinking(choice["message"])
-            if not content or (choice.get("finish_reason") not in (None, "stop") and not args.keep_truncated):
+            if (not content and not reasoning) or (choice.get("finish_reason") not in (None, "stop") and not args.keep_truncated):
                 return None
             return {"prompt": build_transcript(user, content, reasoning, empty_think=no_think), "kind": row["kind"]}
         except (urllib.error.URLError, OSError, TimeoutError, ValueError, KeyError, IndexError) as exc:

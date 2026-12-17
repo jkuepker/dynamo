@@ -35,8 +35,11 @@ class NaxDraft16Spec:
     has_dyn_conv: bool = False      # dynamic 2-tap grouped conv around attention / MLP (`qwen4_dflash.cpp::ref_conv`)
     conv_group_size: int = 16       # CHANNELS per conv group; G = hidden / conv_group_size
     conv_kp_dim: int = 512          # kernel_projection rows == 4 * G (2 branches x 2 taps x G)
+    output_row_offset: int = 0      # 0 = v1 rows [0..R-1]; 1 = DFlash2 masked diffusion rows [1..R-1] -> idx [0..R-2]
 
     def __post_init__(self) -> None:
+        if self.output_row_offset not in (0, 1) or self.output_row_offset >= self.block_size:
+            raise ValueError(f"output_row_offset={self.output_row_offset} must be in {{0, 1}} and < block_size={self.block_size}")
         if self.has_dyn_conv:
             if not self.direct_kv_ingest:
                 raise ValueError("has_dyn_conv requires direct_kv_ingest (conv is block-local; ingest has no layer stack)")
@@ -49,7 +52,7 @@ class NaxDraft16Spec:
     @property
     def is_v2(self) -> bool:
         """True for any DFlash2-NAX variant (drives the extra `/drafter/` JSON fields)."""
-        return bool(self.direct_kv_ingest or self.has_dyn_conv or not self.use_group_rms)
+        return bool(self.direct_kv_ingest or self.has_dyn_conv or not self.use_group_rms or self.output_row_offset != 0)
 
     @property
     def conv_groups(self) -> int:
@@ -342,6 +345,10 @@ def nax_draft16_forward_np(
         return np.zeros((0, spec.shortlist_size), dtype=np.float32), ring_kv, kv_len
 
     h_blk = _run_layers(x0_block_bf, kv_len, in_block=True)
+    if spec.output_row_offset:
+        if h_blk.shape[0] <= spec.output_row_offset:
+            raise ValueError(f"block rows {h_blk.shape[0]} <= output_row_offset={spec.output_row_offset}")
+        h_blk = h_blk[spec.output_row_offset:]
     hn = _rmsnorm_np(h_blk, weights["norm.weight"], spec.rms_eps)
     logits = _linear_q4_ref(hn, **weights["shortlist_head.weight"], out_f32=True)
     return logits, ring_kv, kv_len

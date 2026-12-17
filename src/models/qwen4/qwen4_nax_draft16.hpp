@@ -45,6 +45,7 @@ struct NaxDraft16Config {
     bool     has_dyn_conv     = false; // dynamic 2-tap grouped causal conv around attention / MLP (block pass)
     uint32_t conv_group_size  = 16u;   // channels per dynamic-conv group (G = hidden / conv_group_size)
     uint32_t conv_kp_dim      = 512u;  // kernel_projection rows (== 4 * G)
+    uint32_t output_row_offset = 0u;   // 0 = v1 rows [0..R-1]; 1 = DFlash2 masked diffusion rows [1..R-1] -> idx [0..R-2]
 
     uint32_t conv_groups() const noexcept { return conv_group_size ? hidden / conv_group_size : 0u; }
 

@@ -406,10 +406,10 @@ uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_
     const uint32_t lo = std::clamp<uint32_t>(min_k, 1u, cap_k);
     if (hi <= lo) return hi;
 
-    static constexpr float kFixedMs = 2.8f;
+    static constexpr float kFixedMs = 2.0f;
     static constexpr float ver_ms[17] = {
-        0.0f,  0.0f,  13.1f, 14.2f, 16.0f, 17.6f, 20.8f, 21.5f, 22.8f,
-        25.2f, 27.0f, 28.8f, 30.6f, 32.4f, 34.0f, 35.6f, 37.2f,
+        0.0f,  0.0f,  12.6f, 14.1f, 15.4f, 17.2f, 19.4f, 21.1f, 23.2f,
+        33.9f, 36.0f, 38.6f, 40.4f, 42.2f, 44.0f, 45.8f, 47.6f,
     };
 
     float p_cum = 1.0f;

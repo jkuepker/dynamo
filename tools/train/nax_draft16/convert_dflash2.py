@@ -253,6 +253,7 @@ def drafter_spec_from_config(
         has_dyn_conv=True,
         conv_group_size=gsize,
         conv_kp_dim=4 * (hidden // gsize),
+        output_row_offset=1,
     )
 
 

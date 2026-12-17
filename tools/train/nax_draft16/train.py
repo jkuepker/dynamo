@@ -497,7 +497,12 @@ def train_from_taps(
                     f"produced by target {target_sha}"
                 )
         spec = NaxDraft16Spec(**sd)
-        if tuple(spec.tap_layers) != tap_layers or spec.fusion_in != shards[0].fusion_in:
+        if tuple(spec.tap_layers) != tap_layers:
+            raise ValueError(f"{init_ckpt}: drafter taps {spec.tap_layers} != tap dump {tap_layers}")
+        tap_only_dim = len(tap_layers) * target_hidden
+        if spec.fusion_in != shards[0].fusion_in and not (
+            not spec.pre_mixer and pre_mixer and spec.fusion_in == tap_only_dim and shards[0].fusion_in > tap_only_dim
+        ):
             raise ValueError(
                 f"{init_ckpt}: drafter taps {spec.tap_layers} / fusion_in {spec.fusion_in} != tap dump "
                 f"{tap_layers} / {shards[0].fusion_in}"
@@ -691,7 +696,7 @@ def train_from_taps(
             sh = shards[s_idx]
             lo = max(0, s_pos - ctx_len)
             pad = ctx_len - (s_pos - lo)
-            taps_np[bi, pad:] = np.asarray(sh.f_t_u16[lo:s_pos]).view(np.int16)
+            taps_np[bi, pad:] = np.asarray(sh.f_t_u16[lo:s_pos, : spec.fusion_in]).view(np.int16)
             valid_ctx_np[bi, pad:] = True
             ctx_pos0_np[bi] = lo - pad
             block_pos0_np[bi] = s_pos
@@ -715,13 +720,20 @@ def train_from_taps(
             },
         )
 
+    out_off = int(spec.output_row_offset)
+    if out_off < 0 or out_off + block_size - 1 > block_size:
+        raise ValueError(f"invalid output_row_offset={out_off} for block_size={block_size}")
+
+    def _draft_logits(logits: Any, n_pos: int) -> Any:
+        return logits[:, out_off : out_off + n_pos, :]
+
     def _top1_hits(logits: Any, sid_b: Any) -> tuple[float, int]:
         t1 = sid_b[:, :, 0]
         mask = t1 >= 0
         n = int(mask.sum().item())
         if n == 0:
             return 0.0, 0
-        pred = logits[:, :-1, :].argmax(dim=-1)
+        pred = _draft_logits(logits, sid_b.shape[1]).argmax(dim=-1)
         return float((pred[mask] == t1[mask]).float().sum().item()), n
 
     def _evaluate(use_qat: bool) -> dict[str, float]:
@@ -748,13 +760,14 @@ def train_from_taps(
                 logits = logits.float()
                 # Per-position top-1 vs the teacher argmax; the greedy chain (E[acc]) stops at the first miss, and a
                 # position whose teacher top-1 left the shortlist counts as a miss.
+                logits_d = _draft_logits(logits, n_pos_eval)
                 t1_b = sid_b[:, :, 0]
                 ok_b = t1_b >= 0
-                hit_b = (logits[:, :-1, :].argmax(dim=-1) == t1_b) & ok_b
+                hit_b = (logits_d.argmax(dim=-1) == t1_b) & ok_b
                 pos_hits += hit_b.float().sum(dim=0).cpu().numpy().astype(np.float64)
                 pos_n += ok_b.float().sum(dim=0).cpu().numpy().astype(np.float64)
                 greedy_acc_sum += float(torch.cumprod(hit_b.float(), dim=-1).sum().item())
-                kl_pos, alpha_pos = sparse_distill_terms_torch(sid_b, pr_b, logits[:, :-1, :])
+                kl_pos, alpha_pos = sparse_distill_terms_torch(sid_b, pr_b, logits_d)
                 wm = _position_weights(kl_pos.shape[1], gamma, kl_pos.device, val_b)
                 per = ((kl_pos + lambda_acc * (1.0 - alpha_pos)) * wm).sum(dim=-1)
                 tot_loss += float(per.sum().item())
@@ -869,7 +882,7 @@ def train_from_taps(
             with _autocast():
                 logits = _fwd(taps_b, x0_b, qat_enabled=use_qat, **pos_kw)
             logits = logits.float()
-            loss = loss_fn(sid_b, pr_b, logits[:, :-1, :], valid_mask=val_b)  # float32 loss path (outside autocast)
+            loss = loss_fn(sid_b, pr_b, _draft_logits(logits, block_size - 1), valid_mask=val_b)  # float32 loss path (outside autocast)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
