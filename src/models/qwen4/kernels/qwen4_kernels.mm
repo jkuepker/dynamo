@@ -287,6 +287,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6r_moe_i2_opt       = !env_flag("DYNAMO_NO_P6R_MOE_I2_OPT");
     opts_.p6r_fast_sampler     = !env_flag("DYNAMO_NO_P6R_FAST_SAMPLER");
     opts_.p6r_moe_nax_i2       = !env_flag("DYNAMO_NO_P6R_MOE_NAX_I2");
+    opts_.p6u_moe_nax_1pass    = !env_flag("DYNAMO_NO_P6U_MOE_NAX_1PASS");
     // Measured loser (fleetq #19546 / #19550): opt-in only, like p6o_moe_gu_wht.
     opts_.p6t_gdn_tree_fuse    = env_flag("DYNAMO_P6T_GDN_TREE_FUSE") && !env_flag(kEnvNoP6tGdnTreeFuse);
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
@@ -3221,6 +3222,14 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
                  &dq_nax_p6r_a8_gu16_) &&
         p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i8", "qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i4",
                  &dq_nax_p6r_a8_gu32_);
+    // P6u single-K-pass exact-BF16 gate_up (BM 16 / BM 16 k1 / BM 32): optional, all-or-nothing (a miss keeps P6P).
+    dq_nax_p6u_ok_ =
+        p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm16_p6u_i8", "qw4_dq_moe_nax_gate_up_gather_bm16_p6u_i4",
+                 &dq_nax_p6u_gu16_) &&
+        p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm16k1_p6u_i8", "qw4_dq_moe_nax_gate_up_gather_bm16k1_p6u_i4",
+                 &dq_nax_p6u_gu16k1_) &&
+        p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm32_p6u_i8", "qw4_dq_moe_nax_gate_up_gather_bm32_p6u_i4",
+                 &dq_nax_p6u_gu32_);
     // P6r uniform-INT2 NAX prefill (metal4.1 int2b_format): optional, all-or-nothing (a miss keeps the STRICT path).
     dq_nax_p6r_i2_ok_ =
         dev.get_pipeline("qw4_dq_moe_nax_gate_up_gather_bm16_p6p_i2", &dq_nax_p6r_i2_gu_).ok() &&
@@ -3237,6 +3246,10 @@ namespace {
 inline bool dq_moe_nax_p6k_gu(const Qwen4KernelOpts& o) noexcept {
     return o.p6k_dq_moe_zcg16 && o.p6j_dq_moe_prefill && !(o.p6h_dq_nax_opt && o.p6h_dq_moe_zcg);
 }
+// Mirror of QW4_DQ_P6U_GU_BM32 (qw4_dq_moe_prefill_nax.metal): scan_p6o emits BM 32 gate_up tiles (scan-only flag).
+constexpr uint32_t kQw4DqP6uGuBm32 = 1u << 25;
+static_assert((kQw4DqP6uGuBm32 & (QW4_DQ_P6R_I2_BUCKET | DQ_MODE_NO_P6K_OPT | 0xFFu)) == 0u,
+              "P6U scan flag must not collide with the bucket / mode / INT2 bits");
 } // namespace
 
 bool Qwen4Kernels::dq_moe_nax_uses_p6o_scan(uint32_t n_experts) const noexcept {
@@ -3270,6 +3283,21 @@ uint32_t Qwen4Kernels::dq_moe_nax_a8_v2_bm(uint32_t n_assign, uint32_t n_experts
     if (opts_.p6r_a8_gu_bm == 16u || opts_.p6r_a8_gu_bm == 32u) return opts_.p6r_a8_gu_bm;
     // auto: BM 32 halves the per-row weight (B operand) traffic once experts average >= 32 rows.
     return uint64_t(n_assign) >= 32ull * std::max<uint64_t>(n_experts, 1u) ? 32u : 16u;
+}
+
+uint32_t Qwen4Kernels::dq_moe_nax_p6u_gu_bm(uint32_t n_assign, uint32_t n_experts, uint32_t d_model) const noexcept {
+    // Successor of the P6P gate_up (same tiles / grid): needs that route, the raw-table capacity (KG <= 16).
+    if (!dq_nax_p6u_ok_ || !opts_.p6u_moe_nax_1pass || !dq_moe_nax_uses_p6p_gate_up() || d_model < 128u ||
+        d_model > 2048u) {
+        return 0u;
+    }
+    if (opts_.p6u_gu_bm == 16u || opts_.p6u_gu_bm == 17u || opts_.p6u_gu_bm == 32u) return opts_.p6u_gu_bm;
+    // auto: BM 16 at every routing size. Measured (test_qwen4_nax p6u_bf16_1pass_bench, E = 256 top-8 D = 2048 I = 512,
+    // paired ABBA vs P6P): bm16_p6u gate_up 1.02x..1.08x at T >= 1024 (all gu i4 / i8, FP16 / BF16 scales), while
+    // bm32_p6u is a CLEAN LOSS on gu i4 (0.78x..0.99x) and ~neutral on gu i8, and bm16k1_p6u < bm16_p6u everywhere.
+    (void)n_assign;
+    (void)n_experts;
+    return 16u;
 }
 
 void dq_shared_nax_fill_consts(void* host_ptr, uint32_t tokens) noexcept {
@@ -3428,10 +3456,16 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     const uint32_t a8_v2_bm = use_a8 ? dq_moe_nax_a8_v2_bm(p.n_assign, a.n_experts) : 0u;
     const bool scan_gu32 = a8_v2_bm == 32u;
     const bool use_p6o_scan = uniform_i2 || (use_p6k_gu && !scan_gu32 && dq_moe_nax_uses_p6o_scan(a.n_experts));
+    // P6u single-K-pass BF16 gate_up (0-bit == P6P): BM 32 gate_up lists from scan_p6o | QW4_DQ_P6U_GU_BM32 (or
+    // scan_p6k | DQ_MODE_NO_P6K_OPT when P6O is unavailable); down lists stay BM 32 either way.
+    const uint32_t p6u_bm =
+        (!use_a8 && !uniform_i2 && use_p6k_gu) ? dq_moe_nax_p6u_gu_bm(p.n_assign, a.n_experts, a.d_model) : 0u;
+    const bool p6u_gu32 = p6u_bm == 32u;
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
         Qw4DqMoeNaxParams ps = p;
-        ps.bucket = (scan_gu32 ? DQ_MODE_NO_P6K_OPT : 0u) | (uniform_i2 ? QW4_DQ_P6R_I2_BUCKET : 0u);
+        ps.bucket = ((scan_gu32 || (p6u_gu32 && !use_p6o_scan)) ? DQ_MODE_NO_P6K_OPT : 0u) |
+                    ((p6u_gu32 && use_p6o_scan) ? kQw4DqP6uGuBm32 : 0u) | (uniform_i2 ? QW4_DQ_P6R_I2_BUCKET : 0u);
         encode(s, use_p6o_scan ? dq_nax_p6o_scan_ : dq_nax_pipes_[scan_idx], 1, 1, 1, 1024, bufs, ps);
     }
     barrier(s);
@@ -3492,7 +3526,13 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
             const std::array<BufferView, 6> bufs = {
                 a.refs, a.xt, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
                 sorted, hs, sb};
-            s.dispatch_threadgroups_indirect(use_p6p_gu ? dq_nax_p6p_gu_[b] : dq_nax_pipes_[13u + b], ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
+            // P6u: same ABI / grid as the P6P gate_up (BM 32 on the BM 32 lists scanned above).
+            const MetalPipeline& gu = p6u_bm == 32u   ? dq_nax_p6u_gu32_[b]
+                                      : p6u_bm == 17u ? dq_nax_p6u_gu16k1_[b]
+                                      : p6u_bm == 16u ? dq_nax_p6u_gu16_[b]
+                                      : use_p6p_gu    ? dq_nax_p6p_gu_[b]
+                                                      : dq_nax_pipes_[13u + b];
+            s.dispatch_threadgroups_indirect(gu, ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1,
                                              bufs.data(), 6u, &p, static_cast<uint32_t>(sizeof(p)), 0);
         }
     } else if (opts_.p6h_dq_nax_opt && opts_.p6h_dq_moe_zcg) {

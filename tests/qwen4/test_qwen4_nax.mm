@@ -7762,6 +7762,256 @@ void test_p6r_gdn() {
     }
 }
 
+// =========================================================================================================
+// P6U (tests `p6u_bf16_1pass` (G0) and `p6u_bf16_1pass_bench` (on demand, paired ABBA)): single-K-pass exact-BF16
+// routed-MoE gate_up qw4_dq_moe_nax_gate_up_gather_{bm16,bm16k1,bm32}_p6u_{i8,i4} vs the two-pass P6P gate_up
+// qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4} (the production BF16 route of Qwen4Kernels::dq_moe_nax).
+// =========================================================================================================
+struct KOptsGuard {
+    Qwen4KernelOpts saved = K().opts();
+    ~KOptsGuard() { K().set_opts(saved); }
+};
+
+// p6u = false -> P6P gate_up; else the P6U gate_up forced to `bm` (16 | 17 | 32).
+void p6u_set(bool p6u, uint32_t bm) {
+    Qwen4KernelOpts o = K().opts();
+    o.p6u_moe_nax_1pass = p6u;
+    o.p6u_gu_bm = bm;
+    K().set_opts(o);
+}
+
+struct P6uOut {
+    std::vector<uint16_t> hs, ys;
+    std::vector<uint32_t> inv, sorted;
+    uint32_t nvalid = 0;
+};
+
+// Production dq_moe_nax on a 0xFF-filled workspace; hs / y_sorted / inv / sorted regions copied out.
+bool p6u_run(DqMoeRun& R, const DqMoeSet& S, P6uOut* o) {
+    std::memset(R.ws.as<uint8_t>(), 0xFF, size_t(R.ws.bytes()));
+    BufferView ys, inv;
+    const Status st = run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R.a, &ys, &inv); });
+    if (!report(st.ok(), "p6u: dq_moe_nax T=%u E=%u D=%u I=%u ran (%s)", R.a.tokens, S.E, S.D, S.I, st.message.c_str())) {
+        return false;
+    }
+    const size_t n = size_t(R.a.tokens) * R.a.top_k;
+    const auto* base = R.ws.as<uint8_t>();
+    const auto* hp = reinterpret_cast<const uint16_t*>(base + R.L.hs);
+    const auto* yp = static_cast<const uint16_t*>(ys.host_ptr);
+    const auto* ip = static_cast<const uint32_t*>(inv.host_ptr);
+    const auto* sp = reinterpret_cast<const uint32_t*>(base + R.L.sorted);
+    o->hs.assign(hp, hp + n * S.I);
+    o->ys.assign(yp, yp + n * S.D);
+    o->inv.assign(ip, ip + n);
+    o->sorted.assign(sp, sp + n);
+    o->nvalid = reinterpret_cast<const uint32_t*>(base + R.L.offsets)[S.E];
+    return true;
+}
+
+size_t p6u_bitdiff(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    if (a.size() != b.size()) return std::max(a.size(), b.size());
+    size_t d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d += a[i] != b[i];
+    return d;
+}
+
+struct P6uCfg {
+    uint32_t E, D, I, T, xs;
+    uint32_t gu_a, gu_b, dn_a, dn_b;
+    uint32_t sign_mode;
+    bool     hot, invalid;
+};
+
+void p6u_parity_case(const P6uCfg& c, bool bf) {
+    DqMoeSet S;
+    make_dq_moe(&S, c.E, c.D, c.I, c.gu_a, c.gu_b, c.dn_a, c.dn_b, bf);
+    const DqMoeRoute r = make_dq_route(c.T, c.E, c.D, c.xs, c.hot, c.invalid);
+    DqMoeRun R;
+    setup_dq_run(&R, S, r, c.sign_mode);
+    const uint32_t n = c.T * r.top_k;
+    KOptsGuard og;
+    P6uOut base;
+    p6u_set(false, 0u);
+    if (!p6u_run(R, S, &base)) return;
+    // The reference must be the P6P gate_up (the documented 0-bit contract), and every valid hs row must be written.
+    size_t unwritten = 0;
+    for (size_t i = 0; i < size_t(base.nvalid) * c.I; ++i) unwritten += base.hs[i] == 0xFFFFu;
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "E=%u D=%u I=%u T=%u xs=%u gu={%u,%u} dn={%u,%u} s%u %s%s%s", c.E, c.D, c.I, c.T, c.xs,
+                  c.gu_a, c.gu_b, c.dn_a, c.dn_b, c.sign_mode, bf ? "bf16" : "fp16", c.hot ? " hot" : "",
+                  c.invalid ? " unrouted" : "");
+    report(K().dq_moe_nax_uses_p6p_gate_up() && unwritten == 0u && base.nvalid > 0u,
+           "p6u ref [%s]: P6P gate_up route, %u valid rows, %zu unwritten hs words", tag, base.nvalid, unwritten);
+    const bool eligible = c.D <= 2048u;
+    for (uint32_t bm : {16u, 17u, 32u}) {
+        p6u_set(true, bm);
+        const uint32_t sel = K().dq_moe_nax_p6u_gu_bm(n, c.E, c.D);
+        P6uOut o;
+        if (!p6u_run(R, S, &o)) return;
+        const size_t dh = p6u_bitdiff(o.hs, base.hs), dy = p6u_bitdiff(o.ys, base.ys);
+        const bool idx_ok = o.inv == base.inv && o.sorted == base.sorted && o.nvalid == base.nvalid;
+        report(sel == (eligible ? bm : 0u) && dh == 0u && dy == 0u && idx_ok,
+               "p6u %s vs P6P [%s]: route %u, hs %zu / %zu + y_sorted %zu / %zu differing words, inv / sorted %s",
+               bm == 32u ? "bm32" : (bm == 17u ? "bm16k1" : "bm16"), tag, sel, dh, o.hs.size(), dy, o.ys.size(),
+               idx_ok ? "equal" : "DIFFER");
+    }
+}
+
+void test_p6u_bf16_1pass() {
+    std::printf("\n== P6U single-K-pass exact-BF16 MoE gate_up (bm16 / bm16k1 / bm32 _p6u) == P6P gate_up, 0-bit ==\n");
+    if (!K().init_dq_nax(*g_gpu->dev).ok() || !K().dq_moe_nax_uses_p6p_gate_up()) {
+        skip("dq_moe_nax P6P route unavailable (no Metal 4 NAX metallib)");
+        return;
+    }
+    {
+        KOptsGuard og;
+        p6u_set(true, 0u);
+        const uint32_t a16 = K().dq_moe_nax_p6u_gu_bm(128u * 8u, 256u, 2048u);
+        const uint32_t a32 = K().dq_moe_nax_p6u_gu_bm(4096u * 8u, 256u, 2048u);
+        report(a16 == 16u && a32 == 16u,
+               "p6u pipelines resolved, auto route = measured winner bm16_p6u (T=128: %u, T=4096: %u; E=256 D=2048)",
+               a16, a32);
+        report(K().dq_moe_nax_p6u_gu_bm(4096u * 8u, 256u, 4096u) == 0u,
+               "p6u gated off for d_model = 4096 (raw scale table KG > 16 -> P6P streamed-scale fallback)");
+        p6u_set(false, 32u);
+        report(K().dq_moe_nax_p6u_gu_bm(4096u * 8u, 256u, 2048u) == 0u, "p6u_moe_nax_1pass = false -> P6P route");
+        Qwen4KernelOpts o = K().opts();
+        o.p6u_moe_nax_1pass = true;
+        o.p6p_moe_nax = false;
+        K().set_opts(o);
+        report(K().dq_moe_nax_p6u_gu_bm(4096u * 8u, 256u, 2048u) == 0u,
+               "DYNAMO_NO_P6P_MOE_NAX rollback also drops P6U (P6K gate_up)");
+    }
+    {  // env rollback flag parsed by Qwen4Kernels::init
+        const char* prev = std::getenv("DYNAMO_NO_P6U_MOE_NAX_1PASS");
+        const std::string saved = prev != nullptr ? prev : "";
+        Qwen4Kernels kon, koff;
+        setenv("DYNAMO_NO_P6U_MOE_NAX_1PASS", "1", 1);
+        const bool off_ok = koff.init(*g_gpu->dev).ok();
+        unsetenv("DYNAMO_NO_P6U_MOE_NAX_1PASS");
+        const bool on_ok = kon.init(*g_gpu->dev).ok();
+        if (prev != nullptr) setenv("DYNAMO_NO_P6U_MOE_NAX_1PASS", saved.c_str(), 1);
+        report(off_ok && on_ok && !koff.opts().p6u_moe_nax_1pass && kon.opts().p6u_moe_nax_1pass,
+               "DYNAMO_NO_P6U_MOE_NAX_1PASS=1 -> p6u_moe_nax_1pass = false (default true)");
+    }
+    const P6uCfg edge[] = {
+        // odd KG = 3 (two-K-group tail), x_stride > d_model, mixed i8 / i4 experts (both buckets), sign_bits mode 1
+        {16u, 384u, 256u, 37u, 448u, 8u, 4u, 4u, 8u, 1u, true, true},
+        // KG = 1, d_ff = 128 (one n-block), seeded signs
+        {8u, 128u, 128u, 21u, 128u, 4u, 8u, 8u, 4u, 2u, true, true},
+        // d_model = 4096 (KG = 32 > 16): P6U ineligible, the route must stay P6P (outputs trivially equal)
+        {8u, 4096u, 256u, 19u, 4096u, 4u, 4u, 8u, 8u, 0u, false, true},
+    };
+    for (const P6uCfg& c : edge) {
+        p6u_parity_case(c, false);
+        p6u_parity_case(c, true);
+    }
+    // Qwen4-35B-A3B MoE dims at E = 64: M = 16 .. 2048 (ragged tails mrows < BM at every M; dense experts at M = 2048),
+    // DynamoQ (gu i4 / dn i8), uniform INT8 gate_up, and mixed-bit experts.
+    for (uint32_t T : {16u, 128u, 512u, 2048u}) {
+        const P6uCfg dq{64u, 2048u, 512u, T, 2048u, 4u, 4u, 8u, 8u, 2u, T <= 128u, T == 16u};
+        const P6uCfg i8{64u, 2048u, 512u, T, 2048u, 8u, 8u, 8u, 8u, 2u, false, false};
+        const P6uCfg mx{64u, 2048u, 512u, T, 2048u, 8u, 4u, 4u, 8u, 0u, true, false};
+        p6u_parity_case(dq, (T & 128u) == 0u);
+        p6u_parity_case(i8, (T & 128u) != 0u);
+        if (T == 128u || T == 2048u) {
+            p6u_parity_case(mx, false);
+            p6u_parity_case(mx, true);
+        }
+    }
+}
+
+// Paired ABBA (`test_qwen4_nax p6u_bf16_1pass_bench`): Qwen4-35B-A3B routed MoE (E = 256, top-8, D = 2048, I = 512,
+// dn = i8), uniform gate_up i8 | i4, FP16 / BF16 scales, M = 128 .. 4096. gate_up alone: P6P (B) vs bm16_p6u /
+// bm16k1_p6u / bm32_p6u (A) on their own scanned tile lists; full routed MoE (scan + bucket + gate_up + down) via
+// dq_moe_nax: P6P route (B) vs P6U forced 16 / 32 (A). Ratio B / A > 1 => P6U faster.
+void test_p6u_bf16_1pass_bench() {
+    std::printf("\n== P6U paired ABBA (within-process, cycle 0 dropped): P6U gate_up (A) vs P6P gate_up (B); B/A > 1 => "
+                "P6U faster ==\n");
+    if (!K().init_dq_nax(*g_gpu->dev).ok() || !K().dq_moe_nax_uses_p6p_gate_up()) {
+        skip("dq_moe_nax P6P route unavailable");
+        return;
+    }
+    auto pipes = [](const char* tag, MetalPipeline* pl) {
+        for (uint32_t b = 0; b < 2u; ++b) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "qw4_dq_moe_nax_gate_up_gather_%s_%s", tag, b == 0u ? "i8" : "i4");
+            if (!g_gpu->dev->get_pipeline(nm, &pl[b]).ok()) {
+                report(false, "pipeline %s missing", nm);
+                return false;
+            }
+        }
+        return true;
+    };
+    MetalPipeline pp[2], pu16[2], pu16k1[2], pu32[2];
+    if (!pipes("bm16_p6p", pp) || !pipes("bm16_p6u", pu16) || !pipes("bm16k1_p6u", pu16k1) || !pipes("bm32_p6u", pu32)) {
+        return;
+    }
+    KOptsGuard og;
+    const uint32_t E = 256, D = 2048, I = 512;
+    struct Row {
+        uint32_t gu, T;
+        bool     bf;
+        double   u16, u16k1, u32, f16, f32;
+    };
+    std::vector<Row> rows;
+    for (uint32_t gu : {4u, 8u}) {
+        for (bool bf : {false, true}) {
+            DqMoeSet S;
+            make_dq_moe(&S, E, D, I, gu, gu, 8, 8, bf);
+            for (uint32_t T : {128u, 512u, 1024u, 2048u, 4096u}) {
+                const DqMoeRoute r = make_dq_route(T, E, D, D, false, false);
+                DqMoeRun R16, R32;  // BM 16 (P6O scan) / BM 32 (P6O scan | QW4_DQ_P6U_GU_BM32) gate_up tile lists
+                setup_dq_run(&R16, S, r, 2);
+                setup_dq_run(&R32, S, r, 2);
+                BufferView ys, inv;
+                p6u_set(true, 16u);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R16.a, &ys, &inv); }));
+                p6u_set(true, 32u);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().dq_moe_nax(s, R32.a, &ys, &inv); }));
+                auto gu_enc = [&](DqMoeRun& R, const MetalPipeline* pl) {
+                    return [&R, pl, &S, &r](MetalCommandStream& s) {
+                        encode_dq_gather_gu(s, R, S, r, pl);
+                        return Status::Ok();
+                    };
+                };
+                const AbbaResult a16 = abba(gu_enc(R16, pu16), gu_enc(R16, pp), 10, 4);
+                const AbbaResult a16k1 = abba(gu_enc(R16, pu16k1), gu_enc(R16, pp), 10, 4);
+                const AbbaResult a32 = abba(gu_enc(R32, pu32), gu_enc(R16, pp), 10, 4);
+                char nm[128];
+                std::snprintf(nm, sizeof nm, "gate_up T=%u gu=i%u %s", T, gu, bf ? "bf16" : "fp16");
+                print_abba((std::string(nm) + " bm16_p6u").c_str(), "p6u", "p6p", a16);
+                print_abba((std::string(nm) + " bm16k1_p6u").c_str(), "p6u", "p6p", a16k1);
+                print_abba((std::string(nm) + " bm32_p6u").c_str(), "p6u", "p6p", a32);
+                // Full routed MoE (dq_moe_nax: scan + bucket + gate_up + down), route switched at encode time.
+                auto full = [&](bool on, uint32_t bm) {
+                    return [&R16, on, bm](MetalCommandStream& s) {
+                        p6u_set(on, bm);
+                        BufferView y, iv;
+                        return K().dq_moe_nax(s, R16.a, &y, &iv);
+                    };
+                };
+                const AbbaResult f16 = abba(full(true, 16u), full(false, 0u), 8, 2);
+                const AbbaResult f32 = abba(full(true, 32u), full(false, 0u), 8, 2);
+                std::snprintf(nm, sizeof nm, "routed MoE T=%u gu=i%u dn=i8 %s", T, gu, bf ? "bf16" : "fp16");
+                print_abba((std::string(nm) + " p6u16").c_str(), "p6u", "p6p", f16);
+                print_abba((std::string(nm) + " p6u32").c_str(), "p6u", "p6p", f32);
+                report(std::isfinite(a16.speedup) && std::isfinite(a32.speedup) && std::isfinite(f16.speedup) &&
+                           std::isfinite(f32.speedup),
+                       "p6u ABBA T=%u gu=i%u %s ran", T, gu, bf ? "bf16" : "fp16");
+                rows.push_back({gu, T, bf, a16.speedup, a16k1.speedup, a32.speedup, f16.speedup, f32.speedup});
+            }
+        }
+    }
+    std::printf("\n  P6U summary (median B/A = P6P time / P6U time; > 1 => P6U faster)\n");
+    std::printf("  %-4s %-5s %5s | %8s %8s %8s | %10s %10s\n", "gu", "scale", "T", "gu bm16", "gu k1", "gu bm32",
+                "MoE p6u16", "MoE p6u32");
+    for (const Row& w : rows) {
+        std::printf("  i%-3u %-5s %5u | %8.4f %8.4f %8.4f | %10.4f %10.4f\n", w.gu, w.bf ? "bf16" : "fp16", w.T, w.u16,
+                    w.u16k1, w.u32, w.f16, w.f32);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7861,6 +8111,8 @@ int main(int argc, char** argv) {
             {"p6r_qsa_v2", test_p6r_qsa_v2, false},
             {"p6r_qsa_v2_bench", test_p6r_qsa_v2_bench, true},
             {"p6r_gdn", test_p6r_gdn, false},
+            {"p6u_bf16_1pass", test_p6u_bf16_1pass, false},
+            {"p6u_bf16_1pass_bench", test_p6u_bf16_1pass_bench, true},
         };
         int ran = 0;
         for (const T& t : tests) {
