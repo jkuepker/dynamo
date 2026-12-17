@@ -43,7 +43,7 @@ std::string lower_str(std::string s) {
     return s;
 }
 
-constexpr const char* kNd16KernelNames[13] = {
+constexpr const char* kNd16KernelNames[15] = {
     "qw4_nd16_group_rms",
     "qw4_nd16_rmsnorm",
     "qw4_nd16_qk_rope_kv",
@@ -57,7 +57,14 @@ constexpr const char* kNd16KernelNames[13] = {
     "qw4_nd16_gemm_nax_i4_sg128",
     "qw4_nd16_copy_strided",
     "qw4_nd16_dyn_conv",
+    "qw4_nd16_shortlist_topk",
+    "qw4_nd16_embed_carry",
 };
+
+bool env_flag(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] == '1';
+}
 
 // v2 dynamic-conv geometry gate (shared by the JSON parser and the synthetic bench constructor).
 Status validate_nd16_dyn_conv(const NaxDraft16Config& c) {
@@ -159,6 +166,73 @@ Status parse_nd16_json(std::string_view json_str, NaxDraft16Config* out) {
     if (j.has("/drafter/output_row_offset")) {
         ND16_TRY(j.get_u64("/drafter/output_row_offset", &u));
         c.output_row_offset = static_cast<uint32_t>(u);
+    }
+
+    // Phase T / SoloSpec Prediction Carry (optional; absent == off).
+    if (j.has("/drafter/carry_topk")) {
+        ND16_TRY(j.get_u64("/drafter/carry_topk", &u));
+        if (u > QW4_ND16_CARRY_MAX) return nd16_fmt("/drafter/carry_topk must be in 0..8");
+        c.carry_topk = static_cast<uint32_t>(u);
+    }
+    if (j.has("/drafter/carry_beta")) {
+        ND16_TRY(j.get_double("/drafter/carry_beta", &d));
+        if (!(d >= 0.0 && d <= 1.0)) return nd16_fmt("/drafter/carry_beta must be in [0, 1]");
+        c.carry_beta = static_cast<float>(d);
+    }
+
+    // Phase T / SoloSpec LiteTree scorer metadata (optional top-level /litetree object).
+    if (j.has("/litetree")) {
+        if (!j.is_object("/litetree")) return nd16_fmt("/litetree must be an object");
+        c.has_litetree = true;
+        LiteTreeConfig& lt = c.litetree;
+        auto opt_u32 = [&](const char* ptr, uint32_t* dst) -> Status {
+            if (!j.has(ptr)) return Status::Ok();
+            ND16_TRY(j.get_u64(ptr, &u));
+            if (u > 0xFFFFFFFFull) return nd16_fmt(std::string(ptr) + " out of range");
+            *dst = static_cast<uint32_t>(u);
+            return Status::Ok();
+        };
+        auto opt_f32 = [&](const char* ptr, float* dst) -> Status {
+            if (!j.has(ptr)) return Status::Ok();
+            ND16_TRY(j.get_double(ptr, &d));
+            *dst = static_cast<float>(d);
+            return Status::Ok();
+        };
+        ND16_TRY(opt_u32("/litetree/d_embed", &lt.d_embed));
+        ND16_TRY(opt_u32("/litetree/max_depth", &lt.max_depth));
+        ND16_TRY(opt_u32("/litetree/K", &lt.K));
+        ND16_TRY(opt_u32("/litetree/r", &lt.r));
+        ND16_TRY(opt_u32("/litetree/m_h", &lt.m_h));
+        ND16_TRY(opt_u32("/litetree/mlp_hid", &lt.mlp_hid));
+        ND16_TRY(opt_f32("/litetree/rms_eps", &lt.rms_eps));
+        ND16_TRY(opt_f32("/litetree/ln_eps", &lt.ln_eps));
+        ND16_TRY(validate_litetree_config(lt));
+        if (lt.K != QW4_ND16_TOPK) return nd16_fmt("/litetree/K must equal 16 (qw4_nd16_shortlist_topk)");
+        if (lt.d_embed != c.hidden) return nd16_fmt("/litetree/d_embed must equal /drafter/hidden");
+        LiteTreePlanPolicy& pol = c.litetree_policy;
+        ND16_TRY(opt_u32("/litetree/min_R", &pol.min_R));
+        ND16_TRY(opt_u32("/litetree/max_R", &pol.max_R));
+        ND16_TRY(opt_u32("/litetree/fixed_R", &pol.fixed_R));
+        ND16_TRY(opt_u32("/litetree/max_branch_points", &pol.max_branch_points));
+        ND16_TRY(opt_f32("/litetree/fixed_ms", &pol.fixed_ms));
+        for (uint32_t i = 0; i <= kMaxTreeRows; ++i) {
+            const std::string ptr = "/litetree/ver_ms/" + std::to_string(i);
+            if (!j.has(ptr)) break;
+            ND16_TRY(j.get_double(ptr, &d));
+            pol.ver_ms[i] = static_cast<float>(d);
+        }
+        if (pol.min_R == 0u || pol.min_R > kMaxTreeRows || pol.max_R == 0u || pol.max_R > kMaxTreeRows ||
+            pol.fixed_R > kMaxTreeRows || pol.min_R > pol.max_R) {
+            return nd16_fmt("/litetree plan policy out of range (min_R <= max_R in 1..16, fixed_R <= 16)");
+        }
+        if (!std::isfinite(pol.fixed_ms) || !(pol.fixed_ms > 0.0f)) {
+            return nd16_fmt("/litetree/fixed_ms must be finite and > 0");
+        }
+        for (uint32_t i = 0; i <= kMaxTreeRows; ++i) {
+            if (!std::isfinite(pol.ver_ms[i]) || pol.ver_ms[i] < 0.0f) {
+                return nd16_fmt("/litetree/ver_ms entries must be finite and >= 0");
+            }
+        }
     }
 
     c.num_taps = 0;
@@ -325,6 +399,19 @@ Status Qwen4NaxDraft16::init_pipelines_and_scratch(MetalDevice& dev, uint32_t sl
         ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.hidden * 2ULL, &tmp_out_));
     }
 
+    // Phase T / SoloSpec top-16 + Prediction Carry buffers: allocated only for SoloSpec bundles (/litetree or
+    // carry_topk > 0), after every v1 / v2 buffer, so legacy bundles keep the exact same buffer set / scratch bytes.
+    if (cfg_.has_litetree || cfg_.carry_topk > 0u) {
+        const uint64_t B = cfg_.block_size;
+        ND16_TRY(alloc_wired(B * QW4_ND16_TOPK * sizeof(int32_t), &top_k_ids_));
+        ND16_TRY(alloc_wired(B * QW4_ND16_TOPK * sizeof(float), &top_k_lp_));
+        ND16_TRY(alloc_wired(B * sizeof(float), &none_lp_));
+        ND16_TRY(alloc_wired(B * QW4_ND16_CARRY_MAX * sizeof(int32_t), &carry_ids_));
+        ND16_TRY(alloc_wired(B * QW4_ND16_CARRY_MAX * sizeof(float), &carry_w_));
+        std::memset(carry_ids_.host_ptr, 0xFF, carry_ids_.size);  // -1 ids
+        std::memset(carry_w_.host_ptr, 0, carry_w_.size);
+    }
+
     if (wire_weights) {
         ND16_TRY(dev.commit_residency_shards());
     }
@@ -458,10 +545,52 @@ Status Qwen4NaxDraft16::load(MetalDevice& dev, const NaxDraft16Options& opts, st
         self->shortlist_lut_ = lut->data;
     }
 
+    // Phase T / SoloSpec LiteTree weights (only looked up when /litetree is present). Dense BF16 or F32 -> FP32 host.
+    if (self->cfg_.has_litetree) {
+        const LiteTreeConfig& lc = self->cfg_.litetree;
+        LiteTreeWeights lw;
+        for (uint32_t i = 0; i < kLiteTreeNumTensors; ++i) {
+            const LiteTreeTensorInfo ti = litetree_tensor_info(lc, i);
+            const std::string name = std::string("litetree.") + ti.name;
+            const TensorEntry* t = bm->find_tensor(name);
+            if (t == nullptr) return nd16_fmt("missing LiteTree tensor " + name);
+            if (t->desc.quant_kind != static_cast<uint16_t>(QuantKind::None)) {
+                return nd16_fmt("LiteTree tensor must be dense: " + name);
+            }
+            bool shape_ok = t->desc.ndim == ti.ndim;
+            for (uint32_t s = 0; shape_ok && s < ti.ndim; ++s) shape_ok = t->desc.shape[s] == ti.shape[s];
+            if (!shape_ok) return nd16_fmt("LiteTree tensor shape mismatch (exact ndim / dims required): " + name);
+            const uint64_t n = ti.elems();
+            std::vector<float>* dst = litetree_tensor_slot(lw, i);
+            dst->resize(n);
+            if (t->desc.dtype == static_cast<uint16_t>(DType::F32) && t->data.size == n * 4ULL) {
+                std::memcpy(dst->data(), t->data.host_ptr, n * 4ULL);
+            } else if (t->desc.dtype == static_cast<uint16_t>(DType::BF16) && t->data.size == n * 2ULL) {
+                const auto* src = static_cast<const uint16_t*>(t->data.host_ptr);
+                for (uint64_t e = 0; e < n; ++e) {
+                    const uint32_t bits = uint32_t(src[e]) << 16;
+                    std::memcpy(&(*dst)[e], &bits, 4);
+                }
+            } else {
+                return nd16_fmt("LiteTree tensor must be F32 or BF16 with " + std::to_string(n) + " elements: " + name);
+            }
+        }
+        ND16_TRY(Qwen4LiteTreeScorer::create(lc, std::move(lw), &self->litetree_));
+    }
+
     self->bundle_ = std::move(bm);
     ND16_TRY(self->init_pipelines_and_scratch(dev, opts.slots, opts.residency_shard, opts.wire_weights));
+    self->apply_p6t_flags();
     *out = std::move(self);
     return Status::Ok();
+}
+
+void Qwen4NaxDraft16::apply_p6t_flags() noexcept {
+    const bool no_lt = env_flag("DYNAMO_NO_P6T_LITETREE");
+    carry_env_off_ = env_flag("DYNAMO_NO_P6T_PRED_CARRY");
+    litetree_enabled_ = (litetree_ != nullptr) && !no_lt;
+    carry_enabled_ = cfg_.carry_topk > 0u && cfg_.carry_beta > 0.0f && !carry_env_off_;
+    topk_enabled_ = (litetree_enabled_ || carry_enabled_) && top_k_ids_.valid();
 }
 
 Status Qwen4NaxDraft16::create_synthetic_for_bench(MetalDevice& dev, const NaxDraft16Config& cfg, bool wire_weights,
@@ -544,6 +673,7 @@ Status Qwen4NaxDraft16::create_synthetic_for_bench(MetalDevice& dev, const NaxDr
     }
 
     ND16_TRY(self->init_pipelines_and_scratch(dev, 1u, shard, wire_weights));
+    self->apply_p6t_flags();
     *out = std::move(self);
     return Status::Ok();
 }
@@ -980,10 +1110,90 @@ Status Qwen4NaxDraft16::encode_block(MetalCommandStream& s, uint32_t slot, const
 
     {
         Qw4Nd16ShortlistParams sp{out_rows, cfg_.shortlist_size, cfg_.shortlist_size, 0u};
-        const std::array<BufferView, 4> bufs = {logits_.view(), shortlist_lut_, top_ids_.view(), top_probs_.view()};
-        s.dispatch_threadgroups(pipes_[PipeShortlistTop2], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 4u, &sp,
-                                sizeof(sp), 0u);
+        if (topk_enabled_) {
+            // Phase T: top-16 + log-softmax + none mass; top_ids / top_probs bit-identical to the top2 kernel.
+            const std::array<BufferView, 7> bufs = {logits_.view(),    shortlist_lut_,   top_ids_.view(),
+                                                    top_probs_.view(), top_k_ids_.view(), top_k_lp_.view(),
+                                                    none_lp_.view()};
+            s.dispatch_threadgroups(pipes_[PipeShortlistTopK], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 7u, &sp,
+                                    sizeof(sp), 0u);
+        } else {
+            const std::array<BufferView, 4> bufs = {logits_.view(), shortlist_lut_, top_ids_.view(),
+                                                    top_probs_.view()};
+            s.dispatch_threadgroups(pipes_[PipeShortlistTop2], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 4u, &sp,
+                                    sizeof(sp), 0u);
+        }
     }
+    return Status::Ok();
+}
+
+uint32_t Qwen4NaxDraft16::stage_carry_from_topk(uint32_t src_row0, uint32_t n, uint32_t k_carry) noexcept {
+    const uint32_t B = cfg_.block_size;
+    if (!top_k_ids_.valid() || !carry_ids_.valid()) return 0u;
+    if (n == 0u || k_carry == 0u || k_carry > QW4_ND16_CARRY_MAX || n + 1u > B || src_row0 + n > B) return 0u;
+    const int32_t* tk_ids = top_k_ids_host();
+    const float*   tk_lp = top_k_lp_host();
+    int32_t*       c_ids = carry_ids_host();
+    float*         c_w = carry_weights_host();
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint32_t src = src_row0 + j;
+        const uint32_t dst = j + 1u;
+        double sum = 0.0;
+        float  w[QW4_ND16_CARRY_MAX] = {};
+        for (uint32_t c = 0; c < QW4_ND16_CARRY_MAX; ++c) {
+            c_ids[size_t(dst) * QW4_ND16_CARRY_MAX + c] = -1;
+            c_w[size_t(dst) * QW4_ND16_CARRY_MAX + c] = 0.0f;
+        }
+        for (uint32_t c = 0; c < k_carry; ++c) {
+            const int32_t id = tk_ids[size_t(src) * QW4_ND16_TOPK + c];
+            const float   lp = tk_lp[size_t(src) * QW4_ND16_TOPK + c];
+            if (id < 0 || !std::isfinite(lp)) continue;
+            w[c] = std::exp(lp);
+            sum += double(w[c]);
+            c_ids[size_t(dst) * QW4_ND16_CARRY_MAX + c] = id;
+        }
+        if (!(sum > 0.0)) continue;
+        for (uint32_t c = 0; c < k_carry; ++c) {
+            c_w[size_t(dst) * QW4_ND16_CARRY_MAX + c] = float(double(w[c]) / sum);
+        }
+    }
+    return n;
+}
+
+Status Qwen4NaxDraft16::encode_embed_carry(MetalCommandStream& s, const BufferView& embed, uint32_t vocab,
+                                           int32_t anchor_tok, uint32_t rows, uint32_t carry_rows, uint32_t k_carry,
+                                           float beta, const BufferView* x0_out) const {
+    const uint32_t H = cfg_.hidden;
+    if (!carry_ids_.valid()) {
+        return nd16_err(ErrorCode::Unsupported, "encode_embed_carry: bundle has no Prediction Carry / LiteTree buffers");
+    }
+    if (rows == 0u || rows > cfg_.block_size) return nd16_bad("encode_embed_carry: rows must be in 1..block_size");
+    if (vocab == 0u || embed.size < uint64_t(vocab) * H * 2ULL) {
+        return nd16_bad("encode_embed_carry: embed view smaller than [vocab, hidden] BF16");
+    }
+    if (anchor_tok < 0 || uint32_t(anchor_tok) >= vocab) return nd16_bad("encode_embed_carry: anchor out of range");
+    if (cfg_.mask_token_id < 0 || uint32_t(cfg_.mask_token_id) >= vocab) {
+        return nd16_bad("encode_embed_carry: mask_token_id out of range");
+    }
+    if (carry_rows >= rows) return nd16_bad("encode_embed_carry: carry_rows must be <= rows - 1");
+    if (k_carry > QW4_ND16_CARRY_MAX) return nd16_bad("encode_embed_carry: k_carry must be <= 8");
+    if (!(beta >= 0.0f && beta <= 1.0f)) return nd16_bad("encode_embed_carry: beta must be in [0, 1]");
+    const BufferView out = (x0_out != nullptr) ? *x0_out : x0_.view();
+    if (out.size < uint64_t(rows) * H * 2ULL) return nd16_bad("encode_embed_carry: x0 view too small");
+
+    Qw4Nd16EmbedCarryParams p{};
+    p.rows = rows;
+    p.H = H;
+    p.V = vocab;
+    p.anchor_tok = static_cast<uint32_t>(anchor_tok);
+    p.mask_id = static_cast<uint32_t>(cfg_.mask_token_id);
+    p.carry_rows = (carry_env_off_ || k_carry == 0u) ? 0u : carry_rows;
+    p.k_carry = k_carry;
+    p.carry_stride = QW4_ND16_CARRY_MAX;
+    p.beta = beta;
+    const std::array<BufferView, 4> bufs = {embed, carry_ids_.view(), carry_w_.view(), out};
+    s.dispatch_threadgroups(pipes_[PipeEmbedCarry], div_up(H, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 4u, &p,
+                            sizeof(p), 0u);
     return Status::Ok();
 }
 

@@ -34,6 +34,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1243,6 +1245,11 @@ struct Nd16V2Opts {
     uint32_t conv_kp_dim        = 128u;
     int      output_row_offset  = -1;    // -1: omitted | 0 | 1 | >=2 (validation negative tests)
     bool     emit_dyn_tensors   = true;  // false: JSON only (negative config / missing-tensor tests)
+    // Phase T / SoloSpec: raw JSON appended inside "drafter":{...} (leading comma included), raw JSON appended after
+    // the drafter object at top level (leading comma included), and extra tensors appended after shortlist_lut.
+    std::string                   extra_drafter_json;
+    std::string                   extra_top_json;
+    std::vector<BundleTensorSpec> extra_items;
 };
 
 // Weights actually written to a synthetic bundle (CPU oracles consume these).
@@ -1346,7 +1353,10 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
         if (v2->output_row_offset >= 0) {
             v2_json += ",\"output_row_offset\":" + std::to_string(v2->output_row_offset);
         }
+        v2_json += v2->extra_drafter_json;
+        for (const BundleTensorSpec& t : v2->extra_items) items.push_back(t);
     }
+    const std::string top_json = (v2 != nullptr) ? v2->extra_top_json : std::string();
 
     const std::string json =
         "{\"schema\":\"dynamo.bundle/v2\",\"family\":\"qwen4\",\"family_config_version\":1,"
@@ -1362,7 +1372,7 @@ void write_synthetic_tiny_nd16_bundle(const std::string& bundle_path, uint32_t l
         ",\"head_dim\":" + std::to_string(hd) +
         ",\"inter\":" + std::to_string(inter) +
         ",\"block\":16,\"shortlist\":" + std::to_string(Vs) +
-        ",\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6" + v2_json + "}}";
+        ",\"sliding_window\":512,\"rope_theta\":10000000.0,\"rms_eps\":1e-6" + v2_json + "}" + top_json + "}";
     write_tiny_v2_nd16(bundle_path, items, json);
 }
 
@@ -2933,6 +2943,1260 @@ void test_nd16_output_row_offset(Gpu& g, const std::filesystem::path& work_dir) 
     std::filesystem::remove_all(work_dir, ec);
 }
 
+// =========================================================================================================
+// Phase T (SoloSpec): qw4_nd16_shortlist_topk / qw4_nd16_embed_carry G0, LiteTree scorer FP64 oracle, best-first
+// planner properties, bundle backward compatibility, and CPU latency.
+// =========================================================================================================
+float lt_bf_round(float x) { return bf16_u16_to_f32(f32_to_bf16_u16(x)); }
+
+LiteTreeWeights lt_random_weights(const LiteTreeConfig& c, uint32_t seed, bool bf16_exact) {
+    LiteTreeWeights w;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (uint32_t i = 0; i < kLiteTreeNumTensors; ++i) {
+        const LiteTreeTensorInfo ti = litetree_tensor_info(c, i);
+        std::vector<float>* v = litetree_tensor_slot(w, i);
+        v->resize(ti.elems());
+        const std::string n = ti.name;
+        for (float& x : *v) {
+            float s = 0.3f;
+            if (n == "ln_h.weight" || n == "ln_u.weight") {
+                x = 1.0f + 0.1f * nd(rng);
+            } else {
+                if (n == "Wh.weight" || n == "Wm.weight" || n == "Wu.weight" || n == "Wv.weight" || n == "w_tok.weight") {
+                    s = 1.0f / std::sqrt(float(c.d_embed));
+                } else if (n == "mlp1.weight") {
+                    s = 1.0f / std::sqrt(float(c.in_feat()));
+                } else if (n == "mlp2.weight") {
+                    s = 1.0f / std::sqrt(float(c.mlp_hid));
+                } else if (n == "M") {
+                    s = 1.0f / std::sqrt(float(c.r));
+                }
+                x = s * nd(rng);
+            }
+            if (bf16_exact) x = lt_bf_round(x);
+        }
+    }
+    return w;
+}
+
+struct LtCase {
+    int32_t               root = 0;
+    uint32_t              D = 0;
+    uint32_t              V = 0;
+    uint32_t              d = 0;
+    std::vector<int32_t>  ids;    // [D, 16]
+    std::vector<float>    lp;     // [D, 16]
+    std::vector<float>    none;   // [D]
+    std::vector<uint16_t> hidden; // [D, d]
+    std::vector<uint16_t> embed;  // [V, d]
+
+    LiteTreeInputs inputs() const {
+        LiteTreeInputs in;
+        in.root_tok = root;
+        in.depth = D;
+        in.cand_ids = ids.data();
+        in.cand_lp = lp.data();
+        in.cand_stride = 16u;
+        in.none_lp = none.data();
+        in.hidden = hidden.data();
+        in.hidden_stride = d;
+        in.embed = embed.data();
+        in.vocab = V;
+        return in;
+    }
+};
+
+// `pool`: candidate ids drawn from [0, pool) (small pool => cross-row repeats, parent == child, root in rows).
+LtCase lt_make_case(uint32_t d, uint32_t V, uint32_t D, uint32_t pool, uint32_t seed, bool with_invalid) {
+    LtCase c;
+    c.D = D;
+    c.V = V;
+    c.d = d;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    c.embed.resize(size_t(V) * d);
+    for (uint16_t& e : c.embed) e = f32_to_bf16_u16(0.05f * nd(rng));
+    c.hidden.resize(size_t(D) * d);
+    for (uint16_t& e : c.hidden) e = f32_to_bf16_u16(nd(rng));
+    c.root = static_cast<int32_t>(rng() % pool);
+    c.ids.assign(size_t(D) * 16u, -1);
+    c.lp.assign(size_t(D) * 16u, -INFINITY);
+    c.none.assign(D, 0.0f);
+    std::vector<int32_t> perm(pool);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (uint32_t r = 0; r < D; ++r) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        double logit[17];
+        for (double& l : logit) l = 1.5 * nd(rng);
+        std::sort(logit, logit + 16, std::greater<double>());
+        double mx = logit[0];
+        for (double l : logit) mx = std::max(mx, l);
+        double Z = 0.0;
+        for (double l : logit) Z += std::exp(l - mx);
+        const uint32_t valid = (with_invalid && (r % 4u) == 3u) ? 13u : 16u;
+        double mass = 0.0;
+        for (uint32_t k = 0; k < valid; ++k) {
+            c.ids[size_t(r) * 16u + k] = perm[k];
+            const double lp = (logit[k] - mx) - std::log(Z);
+            c.lp[size_t(r) * 16u + k] = float(lp);
+            mass += std::exp(lp);
+        }
+        c.none[r] = float(std::log(std::max(1e-7, 1.0 - mass)));
+    }
+    return c;
+}
+
+// FP64 scalar oracle of the qwen4_litetree.hpp math contract.
+void lt_oracle(const LiteTreeConfig& c, const LiteTreeWeights& w, const LiteTreeInputs& in, std::vector<double>* sc,
+               std::vector<double>* nn) {
+    const uint32_t K = c.K, S = c.slots(), r = c.r, d = c.d_embed, H1 = c.mlp_hid, F = c.in_feat(), D = in.depth;
+    const uint32_t hs = in.hidden_stride ? in.hidden_stride : d;
+    auto lpf = [](double x) { return (x >= -30.0) ? x : -30.0; };
+    auto rms = [&](const uint16_t* src) {
+        std::vector<double> x(d);
+        double ss = 0.0;
+        for (uint32_t i = 0; i < d; ++i) {
+            const double v = bf16_u16_to_f32(src[i]);
+            ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / double(d) + double(c.rms_eps));
+        for (uint32_t i = 0; i < d; ++i) x[i] = lt_bf_round(float(double(bf16_u16_to_f32(src[i])) * inv));
+        return x;
+    };
+    auto lin = [](const std::vector<float>& W, uint32_t rows, uint32_t cols, const std::vector<double>& x) {
+        std::vector<double> y(rows, 0.0);
+        for (uint32_t i = 0; i < rows; ++i) {
+            double s = 0.0;
+            for (uint32_t j = 0; j < cols; ++j) s += double(W[size_t(i) * cols + j]) * x[j];
+            y[i] = s;
+        }
+        return y;
+    };
+    auto ln = [&](std::vector<double>& y, const std::vector<float>& lw, const std::vector<float>& lb) {
+        double m = 0.0;
+        for (double v : y) m += v;
+        m /= double(y.size());
+        double var = 0.0;
+        for (double v : y) var += (v - m) * (v - m);
+        var /= double(y.size());
+        const double inv = 1.0 / std::sqrt(var + double(c.ln_eps));
+        for (size_t i = 0; i < y.size(); ++i) y[i] = (y[i] - m) * inv * lw[i] + lb[i];
+    };
+    struct Tok {
+        std::vector<double> uu, vv, Mu;
+        double              sig = 0.0;
+    };
+    std::map<int32_t, Tok> toks;
+    auto tok = [&](int32_t id) -> const Tok& {
+        auto it = toks.find(id);
+        if (it != toks.end()) return it->second;
+        Tok t;
+        const std::vector<double> e = rms(in.embed + size_t(id) * d);
+        t.uu = lin(w.Wu, r, d, e);
+        ln(t.uu, w.ln_u_w, w.ln_u_b);
+        t.vv = lin(w.Wv, r, d, e);
+        t.sig = lin(w.w_tok, 1u, d, e)[0];
+        t.Mu = lin(w.M, r, r, t.uu);
+        return toks.emplace(id, std::move(t)).first->second;
+    };
+    auto valid_id = [&](int32_t id) { return id >= 0 && uint32_t(id) < in.vocab; };
+    sc->assign(size_t(D) * S * K, -INFINITY);
+    nn->assign(size_t(D) * S, 0.0);
+    const double isr = 1.0 / std::sqrt(double(r));
+    const uint32_t off_slot = 2u * K + 1u + c.max_depth, off_eqv = off_slot + S + 1u, off_mm = off_eqv + S;
+    for (uint32_t dd = 0; dd < D; ++dd) {
+        const std::vector<double> x = rms(in.hidden + size_t(dd) * hs);
+        std::vector<double> hh = lin(w.Wh, r, d, x);
+        ln(hh, w.ln_h_w, w.ln_h_b);
+        const std::vector<double> mm = lin(w.Wm, c.m_h, d, x);
+        const double a = std::exp(double(w.log_a[dd]));
+        const float* lp = in.cand_lp + size_t(dd) * in.cand_stride;
+        const int32_t* ids = in.cand_ids + size_t(dd) * in.cand_stride;
+        const float* lpp = dd ? in.cand_lp + size_t(dd - 1u) * in.cand_stride : nullptr;
+        const int32_t* idp = dd ? in.cand_ids + size_t(dd - 1u) * in.cand_stride : nullptr;
+        const double none = lpf(in.none_lp[dd]);
+        const double none_p = dd ? lpf(in.none_lp[dd - 1u]) : 0.0;
+        double cr = 0.0;
+        for (uint32_t k = 0; k < K; ++k) cr += double(w.cross[k]) * lpf(lp[k]);
+        cr += double(w.cross[K]) * none;
+        for (uint32_t k = 0; k < K; ++k) cr += double(w.cross[S + k]) * (lpp ? lpf(lpp[k]) : 0.0);
+        cr += double(w.cross[S + K]) * none_p;
+        for (uint32_t s = 0; s < S; ++s) {
+            const bool cp = dd > 0u && s < K;
+            const int32_t ptok = cp ? idp[s] : in.root_tok;
+            double* out = sc->data() + (size_t(dd) * S + s) * K;
+            if (!valid_id(ptok)) continue;
+            const Tok& P = tok(ptok);
+            std::vector<double> f(F, 0.0);
+            for (uint32_t k = 0; k < K; ++k) {
+                f[k] = lpf(lp[k]);
+                f[K + k] = lpp ? lpf(lpp[k]) : 0.0;
+                f[off_eqv + k] = (ids[k] == ptok) ? 1.0 : 0.0;
+            }
+            f[2u * K] = none;
+            f[2u * K + 1u + dd] = 1.0;
+            f[off_slot + s] = 1.0;
+            f[off_slot + S] = cp ? lpf(lpp[s]) : 0.0;
+            f[off_eqv + K] = (s == K) ? 1.0 : 0.0;
+            for (uint32_t j = 0; j < c.m_h; ++j) f[off_mm + j] = mm[j];
+            std::vector<double> h = lin(w.mlp1_w, H1, F, f);
+            for (uint32_t j = 0; j < H1; ++j) {
+                const double v = h[j] + double(w.mlp1_b[j]);
+                h[j] = v / (1.0 + std::exp(-v));
+            }
+            std::vector<double> o = lin(w.mlp2_w, K + 2u, H1, h);
+            for (uint32_t j = 0; j < K + 2u; ++j) o[j] += double(w.mlp2_b[j]);
+            double ghv = 0.0;
+            for (uint32_t j = 0; j < r; ++j) ghv += double(w.gh[j]) * hh[j] * P.vv[j];
+            const double ctx = isr * ghv + o[K + 1u] * cr;
+            std::vector<double> z(K + 1u, -INFINITY);
+            for (uint32_t k = 0; k < K; ++k) {
+                if (!valid_id(ids[k]) || !(lp[k] > -INFINITY)) continue;
+                const Tok& C = tok(ids[k]);
+                double gu = 0.0, bil = 0.0;
+                for (uint32_t j = 0; j < r; ++j) {
+                    gu += double(w.g[j]) * hh[j] * C.uu[j];
+                    bil += P.vv[j] * C.Mu[j];
+                }
+                z[k] = a * double(lp[k]) + double(w.T[(size_t(dd) * S + s) * K + k]) + C.sig + isr * (gu + bil) +
+                       ((ids[k] == ptok) ? double(w.eq[dd]) : 0.0) + o[k] + ctx;
+            }
+            z[K] = double(w.bn[dd]) + a * none + o[K];
+            double mx = -INFINITY;
+            for (double v : z) mx = std::max(mx, v);
+            double sum = 0.0;
+            for (double v : z) sum += std::isfinite(v) ? std::exp(v - mx) : 0.0;
+            const double lse = mx + std::log(sum);
+            for (uint32_t k = 0; k < K; ++k) out[k] = std::isfinite(z[k]) ? z[k] - lse : -INFINITY;
+            (*nn)[size_t(dd) * S + s] = z[K] - lse;
+        }
+    }
+}
+
+// Returns max |scorer - oracle| over all finite entries; -1 on a finiteness mismatch.
+double lt_compare_oracle(Qwen4LiteTreeScorer& sc, const LiteTreeInputs& in) {
+    const LiteTreeConfig& c = sc.config();
+    const uint32_t S = c.slots();
+    std::vector<float> got(size_t(in.depth) * S * c.K), got_n(size_t(in.depth) * S);
+    if (!sc.score_all(got.data(), got_n.data()).ok()) return -1.0;
+    std::vector<double> ref, ref_n;
+    lt_oracle(c, sc.weights(), in, &ref, &ref_n);
+    double mx = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (std::isfinite(ref[i]) != std::isfinite(got[i])) return -1.0;
+        if (std::isfinite(ref[i])) mx = std::max(mx, std::fabs(double(got[i]) - ref[i]));
+    }
+    for (size_t i = 0; i < got_n.size(); ++i) mx = std::max(mx, std::fabs(double(got_n[i]) - ref_n[i]));
+    return mx;
+}
+
+struct LtPlanRef {
+    uint32_t popped = 0, R = 0;
+    int32_t  tok[16] = {};
+    int8_t   par[16] = {};
+    double   cum[16] = {};
+    double   E = 0.0;
+};
+
+// Independent best-first reference (linear frontier scan instead of a heap).
+LtPlanRef lt_plan_oracle(int32_t root, const int32_t* ids, uint32_t D, uint32_t K, const std::vector<float>& scores,
+                         const LiteTreePlanPolicy& pol) {
+    const uint32_t S = K + 1u;
+    struct Fr {
+        double   cum;
+        uint32_t parent, rank;
+    };
+    std::vector<Fr> fr;
+    LtPlanRef o;
+    uint32_t dep[16] = {}, slot[16] = {}, cc[16] = {};
+    o.tok[0] = root;
+    o.par[0] = -1;
+    slot[0] = K;
+    uint32_t cnt = 1u, bp = 0u;
+    const uint32_t cap = pol.fixed_R ? pol.fixed_R : std::min(pol.max_R, 16u);
+    const uint32_t bpcap = std::min(pol.max_branch_points, kMaxTreeBranchPoints);
+    auto expand = [&](uint32_t u) {
+        if (dep[u] >= D) return;
+        const float* row = scores.data() + (size_t(dep[u]) * S + slot[u]) * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (ids[size_t(dep[u]) * 16u + k] < 0 || !std::isfinite(row[k])) continue;
+            fr.push_back({o.cum[u] + double(row[k]), u, k});
+        }
+    };
+    expand(0u);
+    while (cnt < cap && !fr.empty()) {
+        size_t bi = 0;
+        for (size_t i = 1; i < fr.size(); ++i) {
+            const Fr& a = fr[i];
+            const Fr& b = fr[bi];
+            if (a.cum > b.cum || (a.cum == b.cum && (a.parent < b.parent || (a.parent == b.parent && a.rank < b.rank)))) {
+                bi = i;
+            }
+        }
+        const Fr e = fr[bi];
+        fr.erase(fr.begin() + std::ptrdiff_t(bi));
+        if (cc[e.parent] == 1u) {
+            if (bp >= bpcap) continue;
+            ++bp;
+        }
+        ++cc[e.parent];
+        const uint32_t u = cnt++;
+        o.tok[u] = ids[size_t(dep[e.parent]) * 16u + e.rank];
+        o.par[u] = int8_t(e.parent);
+        dep[u] = dep[e.parent] + 1u;
+        slot[u] = e.rank;
+        o.cum[u] = e.cum;
+        expand(u);
+    }
+    o.popped = cnt;
+    double E[17] = {};
+    E[1] = 1.0;
+    for (uint32_t i = 1; i < cnt; ++i) E[i + 1] = E[i] + std::exp(o.cum[i]);
+    if (pol.fixed_R) {
+        o.R = std::min(pol.fixed_R, cnt);
+    } else {
+        const uint32_t hi = std::min(cap, cnt), lo = std::min(pol.min_R, hi);
+        double best = -1.0;
+        for (uint32_t n = lo; n <= hi; ++n) {
+            const double v = E[n] / (double(pol.fixed_ms) + double(pol.ver_ms[n]));
+            if (v > best) {
+                best = v;
+                o.R = n;
+            }
+        }
+    }
+    o.E = E[o.R];
+    return o;
+}
+
+uint32_t lt_branch_points(const TreePlan& p) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p.R; ++i) n += (p.child_count[i] > 1u) ? 1u : 0u;
+    return n;
+}
+
+void lt_check_plan_vs_ref(const LiteTreePlanResult& res, const LtPlanRef& ref, const LiteTreePlanPolicy& pol,
+                          bool* all_ok) {
+    bool ok = res.popped == ref.popped && res.R == ref.R && res.plan.R == res.R;
+    for (uint32_t i = 0; ok && i < res.popped; ++i) {
+        ok = res.tokens_lo[i] == ref.tok[i] && res.parents_lo[i] == ref.par[i] && res.cum_lp[i] == ref.cum[i];
+    }
+    ok = ok && std::fabs(res.expected_len - ref.E) <= 1e-12 * std::max(1.0, ref.E);
+    ok = ok && validate_tree_plan(res.plan).ok();
+    ok = ok && lt_branch_points(res.plan) <= std::min(pol.max_branch_points, kMaxTreeBranchPoints);
+    for (uint32_t u = 0; ok && u < res.R; ++u) {
+        const uint32_t pi = res.plan_index[u];
+        ok = pi < res.R && res.plan.token_ids[pi] == res.tokens_lo[u] && res.plan.depth[pi] == res.depth_lo[u];
+        if (ok && u > 0u) ok = res.plan.parent[pi] == int8_t(res.plan_index[uint32_t(res.parents_lo[u])]);
+        if (ok && u > 0u) {
+            // node_probs product along the root path == exp(cum).
+            uint8_t path[kMaxTreeRows];
+            const uint32_t L = tree_plan_path(res.plan, pi, path);
+            double prod = 1.0;
+            for (uint32_t i = 1; i < L; ++i) prod *= double(res.plan.node_probs[path[i]]);
+            ok = std::fabs(prod - std::exp(res.cum_lp[u])) <= 1e-5 * std::max(1e-30, std::exp(res.cum_lp[u])) + 1e-30;
+        }
+    }
+    if (!ok) *all_ok = false;
+}
+
+void test_p6t_litetree_cpu() {
+    // ---- 1. Scorer vs FP64 oracle (small geometry, repeats / invalid / parent == child cases) ----
+    LiteTreeConfig c;
+    c.d_embed = 128;
+    c.r = 16;
+    c.m_h = 8;
+    c.mlp_hid = 32;
+    CHECK_OK(validate_litetree_config(c));
+    CHECK(c.in_feat() == 2u * 16u + 1u + 15u + 17u + 1u + 17u + 8u);
+    double worst = 0.0;
+    bool cache_bitexact = true;
+    for (uint32_t t = 0; t < 6; ++t) {
+        const LiteTreeWeights w = lt_random_weights(c, 100u + t, false);
+        const uint32_t D = (t == 5u) ? 1u : 15u - t;
+        const LtCase lc = lt_make_case(c.d_embed, 600u, D, (t % 2u) ? 40u : 500u, 200u + t, t >= 2u);
+        const LiteTreeInputs in = lc.inputs();
+        std::unique_ptr<Qwen4LiteTreeScorer> s_cache, s_nocache, s_tiny;
+        CHECK_OK(Qwen4LiteTreeScorer::create(c, w, &s_cache, 8192u));
+        CHECK_OK(Qwen4LiteTreeScorer::create(c, w, &s_nocache, 0u));
+        CHECK_OK(Qwen4LiteTreeScorer::create(c, w, &s_tiny, 4u));  // forces in-call collisions -> overflow path
+        if (!s_cache || !s_nocache || !s_tiny) return;
+        CHECK_OK(s_cache->prepare(in));
+        const double err = lt_compare_oracle(*s_cache, in);
+        CHECK(err >= 0.0 && err <= 2e-3);
+        worst = std::max(worst, err);
+
+        const size_t n = size_t(D) * c.slots() * c.K;
+        std::vector<float> a(n), b(n), e(n), f(n);
+        CHECK_OK(s_cache->score_all(a.data()));
+        CHECK_OK(s_nocache->prepare(in));
+        CHECK_OK(s_nocache->score_all(b.data()));
+        CHECK_OK(s_tiny->prepare(in));
+        CHECK_OK(s_tiny->score_all(e.data()));
+        CHECK_OK(s_cache->prepare(in));  // warm: every token hits
+        CHECK_OK(s_cache->score_all(f.data()));
+        CHECK(s_cache->cache_hits() > 0u);
+        cache_bitexact = cache_bitexact && std::memcmp(a.data(), b.data(), n * 4u) == 0 &&
+                         std::memcmp(a.data(), e.data(), n * 4u) == 0 && std::memcmp(a.data(), f.data(), n * 4u) == 0;
+
+        // Lazy scorer plan == dense-scores plan; DraftQ sanity.
+        LiteTreePlanPolicy pol;
+        for (uint32_t R = 1; R <= 16u; ++R) pol.ver_ms[R] = 20.0f + 0.9f * float(R);
+        LiteTreePlanResult lazy, dense;
+        CHECK_OK(s_cache->build_plan(pol, &lazy));
+        CHECK_OK(qwen4_litetree_build_plan(in.root_tok, in.cand_ids, 16u, D, c.K, a.data(), pol, &dense));
+        CHECK(std::memcmp(&lazy.plan, &dense.plan, sizeof(TreePlan)) == 0 && lazy.R == dense.R);
+        LiteTreeDraftQStore qs;
+        DraftQ q[kMaxTreeRows];
+        CHECK_OK(s_cache->fill_draft_q(lazy, &qs, q));
+        for (uint32_t u = 0; u < lazy.plan.R; ++u) {
+            if (lazy.plan.child_count[u] == 0u) continue;
+            CHECK(q[u].kind == DraftQ::Kind::Sparse);
+            double sum = 0.0;
+            for (uint32_t k = 0; k < q[u].n_cand; ++k) sum += q[u].cand_probs[k];
+            CHECK(std::fabs(sum - 1.0) < 1e-5);
+            for (uint32_t ci = 0; ci < lazy.plan.child_count[u]; ++ci) {
+                const int32_t tokc = lazy.plan.token_ids[lazy.plan.children[u][ci]];
+                CHECK(draft_q_prob(q[u], tokc, 600u) > 0.0f);
+            }
+        }
+    }
+    CHECK(cache_bitexact);
+    std::printf("[p6t] LiteTree scorer vs FP64 oracle: max |dlogp| = %.3g (6 cases); cache on/off/tiny/warm bit-exact %s\n",
+                worst, cache_bitexact ? "PASS" : "FAIL");
+
+    // Invalid configs / inputs.
+    {
+        LiteTreeConfig bad = c;
+        bad.K = 17;
+        CHECK(!validate_litetree_config(bad).ok());
+        bad = c;
+        bad.max_depth = 16;
+        CHECK(!validate_litetree_config(bad).ok());
+        bad = c;
+        bad.r = 18;
+        CHECK(!validate_litetree_config(bad).ok());
+        LiteTreeWeights w = lt_random_weights(c, 1u, false);
+        w.T.pop_back();
+        std::unique_ptr<Qwen4LiteTreeScorer> sc;
+        CHECK(!Qwen4LiteTreeScorer::create(c, w, &sc).ok());
+        CHECK(!Qwen4LiteTreeScorer::create(c, lt_random_weights(c, 1u, false), &sc, 6u).ok());
+        CHECK_OK(Qwen4LiteTreeScorer::create(c, lt_random_weights(c, 1u, false), &sc));
+        LtCase lc = lt_make_case(c.d_embed, 600u, 15u, 500u, 3u, false);
+        LiteTreeInputs in = lc.inputs();
+        in.root_tok = 600;
+        CHECK(!sc->prepare(in).ok());
+        in = lc.inputs();
+        in.depth = 16u;
+        CHECK(!sc->prepare(in).ok());
+        // depth 0 => root-only plan
+        in = lc.inputs();
+        in.depth = 0u;
+        CHECK_OK(sc->prepare(in));
+        LiteTreePlanResult res;
+        CHECK_OK(sc->build_plan(LiteTreePlanPolicy{}, &res));
+        CHECK(res.R == 1u && res.plan.token_ids[0] == lc.root && validate_tree_plan(res.plan).ok());
+    }
+
+    // ---- 2. Best-first planner properties vs an independent reference ----
+    {
+        std::mt19937 rng(4242u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        bool all_ok = true;
+        uint32_t trees = 0, max_bp = 0;
+        for (uint32_t t = 0; t < 400u; ++t) {
+            const uint32_t K = (t % 5u == 4u) ? (1u + rng() % 6u) : 16u;
+            const uint32_t S = K + 1u;
+            const uint32_t D = rng() % 16u;
+            const bool ties = (t % 3u) == 1u;
+            std::vector<int32_t> ids(size_t(std::max(D, 1u)) * 16u, -1);
+            for (uint32_t d = 0; d < D; ++d) {
+                for (uint32_t k = 0; k < K; ++k) ids[size_t(d) * 16u + k] = int32_t(1000u + d * 16u + k);
+                if (t % 7u == 3u && K > 2u) ids[size_t(d) * 16u + (rng() % K)] = -1;
+            }
+            std::vector<float> sc(size_t(D) * S * K);
+            for (uint32_t row = 0; row < D * S; ++row) {
+                double z[17];
+                double mx = -1e300;
+                for (uint32_t k = 0; k <= K; ++k) {
+                    z[k] = ties ? double(int(rng() % 3u)) : 2.0 * nd(rng);
+                    mx = std::max(mx, z[k]);
+                }
+                double sum = 0.0;
+                for (uint32_t k = 0; k <= K; ++k) sum += std::exp(z[k] - mx);
+                for (uint32_t k = 0; k < K; ++k) sc[size_t(row) * K + k] = float(z[k] - mx - std::log(sum));
+            }
+            LiteTreePlanPolicy pol;
+            pol.min_R = 1u + rng() % 4u;
+            pol.max_R = 1u + rng() % 16u;
+            pol.fixed_R = (t % 4u == 2u) ? (1u + rng() % 16u) : 0u;
+            pol.max_branch_points = (t % 6u == 5u) ? 7u : rng() % 4u;
+            pol.fixed_ms = 2.0f;
+            const bool flat = (t % 5u) == 0u;
+            for (uint32_t R = 1; R <= 16u; ++R) {
+                pol.ver_ms[R] = flat ? 0.0f : 18.0f + 0.4f * float(R) + ((R >= 9u) ? 6.0f : 0.0f) + 0.2f * nd(rng);
+            }
+            LiteTreePlanResult res;
+            const Status st = qwen4_litetree_build_plan(7, ids.data(), 16u, D, K, sc.data(), pol, &res);
+            CHECK_OK(st);
+            if (!st.ok()) continue;
+            const LtPlanRef ref = lt_plan_oracle(7, ids.data(), D, K, sc, pol);
+            lt_check_plan_vs_ref(res, ref, pol, &all_ok);
+            if (pol.fixed_R) all_ok = all_ok && res.R == std::min(pol.fixed_R, res.popped);
+            if (flat && !pol.fixed_R) all_ok = all_ok && res.R == std::min(std::min(pol.max_R, 16u), res.popped);
+            trees += res.plan.is_tree;
+            max_bp = std::max(max_bp, lt_branch_points(res.plan));
+        }
+        CHECK(all_ok);
+        // Cap-agnostic (kMaxTreeBranchPoints may be raised from 3 to 7 by the verify-r16 lane).
+        CHECK(trees > 50u && max_bp >= std::min(3u, kMaxTreeBranchPoints) && max_bp <= kMaxTreeBranchPoints);
+        std::printf("[p6t] best-first planner == reference over 400 random/tied cases (%u branched, max %u branch pts) %s\n",
+                    trees, max_bp, all_ok ? "PASS" : "FAIL");
+
+        // Deterministic tie order: all-equal scores, unlimited branching => root's 15 first-ranked children.
+        std::vector<int32_t> ids(15u * 16u);
+        for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = int32_t(500u + i);
+        std::vector<float> eqs(size_t(15u) * 17u * 16u, std::log(1.0f / 17.0f));
+        LiteTreePlanPolicy pol;
+        LiteTreePlanResult res;
+        CHECK_OK(qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res));
+        bool tie_ok = res.R == 16u && res.popped == 16u;
+        for (uint32_t i = 1; tie_ok && i < 16u; ++i) tie_ok = res.tokens_lo[i] == int32_t(500u + i - 1u) && res.parents_lo[i] == 0;
+        CHECK(tie_ok);
+        // Branch cap 0 => pure greedy chain of rank-0 candidates. fixed_R pins R = 16: with 1/17 per depth the
+        // expected-length increments drop below double precision after depth ~13 and R* ties resolve to smaller R.
+        pol.max_branch_points = 0u;
+        pol.fixed_R = 16u;
+        CHECK_OK(qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res));
+        bool chain_ok = res.R == 16u && res.plan.is_tree == 0u;
+        for (uint32_t i = 1; chain_ok && i < 16u; ++i) chain_ok = res.tokens_lo[i] == int32_t(500u + (i - 1u) * 16u);
+        CHECK(chain_ok);
+        // Bad policies.
+        pol = LiteTreePlanPolicy{};
+        pol.min_R = 0u;
+        CHECK(!qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res).ok());
+        pol = LiteTreePlanPolicy{};
+        pol.fixed_ms = 0.0f;
+        CHECK(!qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res).ok());
+        pol = LiteTreePlanPolicy{};
+        pol.fixed_ms = INFINITY;
+        CHECK(!qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res).ok());
+        pol = LiteTreePlanPolicy{};
+        pol.ver_ms[7] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!qwen4_litetree_build_plan(1, ids.data(), 16u, 15u, 16u, eqs.data(), pol, &res).ok());
+        // log_a overflowing exp() is rejected at scorer creation.
+        LiteTreeWeights wbad = lt_random_weights(c, 5u, false);
+        wbad.log_a[2] = 100.0f;
+        std::unique_ptr<Qwen4LiteTreeScorer> sbad;
+        CHECK(!Qwen4LiteTreeScorer::create(c, wbad, &sbad).ok());
+    }
+}
+
+void test_p6t_litetree_latency() {
+    LiteTreeConfig c;  // production geometry: d_embed 2048, D 15, K 16, r 128, m_h 32, mlp_hid 256
+    std::unique_ptr<Qwen4LiteTreeScorer> sc;
+    CHECK_OK(Qwen4LiteTreeScorer::create(c, lt_random_weights(c, 7u, true), &sc, 8192u));
+    if (!sc) return;
+    const uint32_t V = 8192u;
+    LtCase lc = lt_make_case(c.d_embed, V, 15u, V, 99u, false);  // 240 distinct candidates + root (241 rows)
+    {
+        std::vector<int32_t> all(V);
+        std::iota(all.begin(), all.end(), 0);
+        std::mt19937 rng(5u);
+        std::shuffle(all.begin(), all.end(), rng);
+        for (uint32_t i = 0; i < 240u; ++i) lc.ids[i] = all[i + 1u];
+        lc.root = all[0];
+    }
+    const LiteTreeInputs in = lc.inputs();
+    LiteTreePlanPolicy pol;
+    for (uint32_t R = 1; R <= 16u; ++R) pol.ver_ms[R] = 20.0f + 0.6f * float(R);
+    LiteTreePlanResult res;
+    for (int i = 0; i < 3; ++i) {
+        CHECK_OK(sc->prepare(in));
+        CHECK_OK(sc->build_plan(pol, &res));
+    }
+    auto run_ms = [&](bool cold) {
+        if (cold) sc->clear_cache();
+        const auto t0 = std::chrono::steady_clock::now();
+        (void)sc->prepare(in);
+        (void)sc->build_plan(pol, &res);
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    std::vector<double> cold, warm;
+    for (int i = 0; i < 25; ++i) cold.push_back(run_ms(true));
+    (void)run_ms(false);
+    for (int i = 0; i < 200; ++i) warm.push_back(run_ms(false));
+    std::sort(cold.begin(), cold.end());
+    std::sort(warm.begin(), warm.end());
+    const double cold_med = cold[cold.size() / 2], warm_med = warm[warm.size() / 2];
+    const double warm_p90 = warm[warm.size() * 9 / 10];
+    CHECK(validate_tree_plan(res.plan).ok());
+    CHECK(warm_med < 0.25);
+    std::printf("[p6t] LiteTree CPU latency (d=2048, D=15, K=16, 241 unique rows, prepare + best-first plan R=%u): "
+                "warm (token-projection cache hit) median %.4f ms p90 %.4f ms %s; cold (241 misses) median %.4f ms\n",
+                res.R, warm_med, warm_p90, warm_med < 0.25 ? "< 0.25 ms PASS" : ">= 0.25 ms FAIL", cold_med);
+}
+
+// GPU G0: qw4_nd16_shortlist_topk vs CPU oracle and bit-identical legacy outputs vs qw4_nd16_shortlist_top2.
+void lt_topk_oracle_check(const float* logits, uint32_t rows, uint32_t Vs, uint32_t stride, const uint32_t* lut,
+                          const int32_t* tk_ids, const float* tk_lp, const float* none_lp, bool* ok) {
+    for (uint32_t r = 0; r < rows; ++r) {
+        const float* row = logits + size_t(r) * stride;
+        std::vector<uint32_t> idx;
+        for (uint32_t i = 0; i < Vs; ++i) {
+            if (row[i] == row[i]) idx.push_back(i);
+        }
+        const size_t n = std::min<size_t>(16u, idx.size());
+        std::partial_sort(idx.begin(), idx.begin() + std::ptrdiff_t(n), idx.end(), [&](uint32_t a, uint32_t b) {
+            return row[a] > row[b] || (row[a] == row[b] && a < b);
+        });
+        const double mx = row[idx[0]];
+        double Z = 0.0;
+        for (uint32_t i : idx) Z += std::exp(double(row[i]) - mx);
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const int32_t gid = tk_ids[size_t(r) * 16u + k];
+            const float glp = tk_lp[size_t(r) * 16u + k];
+            if (k < n) {
+                const double elp = (double(row[idx[k]]) - mx) - std::log(Z);
+                if (gid != int32_t(lut[idx[k]])) *ok = false;
+                if (std::isfinite(elp) ? !(std::fabs(double(glp) - elp) <= 2e-5 + 2e-6 * std::fabs(elp))
+                                       : std::isfinite(glp)) {
+                    *ok = false;
+                }
+            } else if (gid != -1 || std::isfinite(glp)) {
+                *ok = false;
+            }
+        }
+        float mass = 0.0f;
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const float glp = tk_lp[size_t(r) * 16u + k];
+            if (tk_ids[size_t(r) * 16u + k] >= 0) mass += std::exp(glp);
+        }
+        const float resid = 1.0f - mass;
+        if (resid > 1e-4f) {
+            const double e = std::log(double(std::max(1e-7f, resid)));
+            if (!(std::fabs(double(none_lp[r]) - e) <= 1e-6 + 1e-6 / double(resid))) *ok = false;
+        } else if (!(none_lp[r] <= std::log(2e-4f))) {
+            *ok = false;
+        }
+    }
+}
+
+void test_p6t_shortlist_topk_kernel(Gpu& g) {
+    MetalPipeline p_top2, p_topk;
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_shortlist_top2", &p_top2));
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_shortlist_topk", &p_topk));
+    struct Case {
+        uint32_t rows, Vs;
+        int      mode;  // 0 gaussian | 1 heavy ties | 2 NaN + -inf sprinkled
+    };
+    const Case cases[] = {{16, 65536, 0}, {16, 65536, 1}, {7, 1000, 2}, {3, 300, 1}, {2, 10, 0},
+                          {2, 16, 2},     {1, 257, 0},    {5, 4096, 2}, {16, 32768, 0}};
+    bool legacy_ok = true, oracle_ok = true;
+    std::mt19937 rng(31337u);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (const Case& tc : cases) {
+        const uint32_t stride = tc.Vs + 3u;
+        MetalBuffer bl, blut, a_ids, a_pr, b_ids, b_pr, k_ids, k_lp, n_lp;
+        CHECK_OK(g.dev->alloc_shared(size_t(tc.rows) * stride * 4u, 128, &bl));
+        CHECK_OK(g.dev->alloc_shared(std::max<size_t>(size_t(tc.Vs) * 4u, 128), 128, &blut));
+        for (MetalBuffer* b : {&a_ids, &a_pr, &b_ids, &b_pr}) CHECK_OK(g.dev->alloc_shared(std::max<size_t>(size_t(tc.rows) * 8u, 128), 128, b));
+        CHECK_OK(g.dev->alloc_shared(size_t(tc.rows) * 64u, 128, &k_ids));
+        CHECK_OK(g.dev->alloc_shared(size_t(tc.rows) * 64u, 128, &k_lp));
+        CHECK_OK(g.dev->alloc_shared(std::max<size_t>(size_t(tc.rows) * 4u, 128), 128, &n_lp));
+        auto* lg = static_cast<float*>(bl.host_ptr);
+        for (uint32_t r = 0; r < tc.rows; ++r) {
+            for (uint32_t i = 0; i < stride; ++i) {
+                float v = nd(rng);
+                if (tc.mode == 1) v = std::round(v) * 0.5f;
+                if (tc.mode == 2) {
+                    const uint32_t u = rng() % 20u;
+                    if (u == 0u) v = std::numeric_limits<float>::quiet_NaN();
+                    if (u == 1u) v = -INFINITY;
+                }
+                lg[size_t(r) * stride + i] = v;
+            }
+            lg[size_t(r) * stride + (rng() % tc.Vs)] = 9.0f;  // >= 1 finite max per row
+        }
+        auto* lut = static_cast<uint32_t*>(blut.host_ptr);
+        std::vector<uint32_t> perm(tc.Vs);
+        std::iota(perm.begin(), perm.end(), 1000u);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        std::memcpy(lut, perm.data(), perm.size() * 4u);
+        std::memset(b_ids.host_ptr, 0x5A, b_ids.size);
+        std::memset(b_pr.host_ptr, 0x5A, b_pr.size);
+        std::memset(k_ids.host_ptr, 0x5A, k_ids.size);
+        std::memset(k_lp.host_ptr, 0x5A, k_lp.size);
+
+        Qw4Nd16ShortlistParams sp{tc.rows, tc.Vs, stride, 0u};
+        CHECK_OK(g.s->begin_frame());
+        const std::array<BufferView, 4> b2 = {bl.view(), blut.view(), a_ids.view(), a_pr.view()};
+        g.s->dispatch_threadgroups(p_top2, tc.rows, 1u, 1u, 256u, 1u, 1u, b2.data(), 4u, &sp, sizeof(sp), 0u);
+        const std::array<BufferView, 7> bk = {bl.view(),    blut.view(), b_ids.view(), b_pr.view(),
+                                              k_ids.view(), k_lp.view(), n_lp.view()};
+        g.s->dispatch_threadgroups(p_topk, tc.rows, 1u, 1u, 256u, 1u, 1u, bk.data(), 7u, &sp, sizeof(sp), 0u);
+        uint64_t ev = 0;
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+
+        legacy_ok = legacy_ok && std::memcmp(a_ids.host_ptr, b_ids.host_ptr, size_t(tc.rows) * 8u) == 0 &&
+                    std::memcmp(a_pr.host_ptr, b_pr.host_ptr, size_t(tc.rows) * 8u) == 0;
+        bool ok = true;
+        lt_topk_oracle_check(lg, tc.rows, tc.Vs, stride, lut, static_cast<const int32_t*>(k_ids.host_ptr),
+                             static_cast<const float*>(k_lp.host_ptr), static_cast<const float*>(n_lp.host_ptr), &ok);
+        if (!ok) std::fprintf(stderr, "  topk oracle mismatch: rows=%u Vs=%u mode=%d\n", tc.rows, tc.Vs, tc.mode);
+        oracle_ok = oracle_ok && ok;
+    }
+    CHECK(legacy_ok);
+    CHECK(oracle_ok);
+    std::printf("[p6t] qw4_nd16_shortlist_topk: top-16 ids/lp/none vs oracle %s; top_ids/top_probs == top2 bit-exact %s "
+                "(9 cases: V_s 10..65536, ties, NaN/-inf, stride != V_s)\n",
+                oracle_ok ? "PASS" : "FAIL", legacy_ok ? "PASS" : "FAIL");
+}
+
+// Degenerate rows: all-NaN, all -inf, NaN/-inf mix, +inf max, and V_s == 0 must be NaN-free (probs 0, lp -inf,
+// none 0) while a finite row in the same dispatch stays bit-identical to top2.
+void test_p6t_shortlist_topk_degenerate(Gpu& g) {
+    MetalPipeline p_top2, p_topk;
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_shortlist_top2", &p_top2));
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_shortlist_topk", &p_topk));
+    constexpr uint32_t rows = 5, Vs = 300;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    MetalBuffer bl, blut, t_ids, t_pr, k_ids, k_lp, n_lp, r_ids, r_pr;
+    CHECK_OK(g.dev->alloc_shared(size_t(rows) * Vs * 4u, 128, &bl));
+    CHECK_OK(g.dev->alloc_shared(size_t(Vs) * 4u, 128, &blut));
+    for (MetalBuffer* b : {&t_ids, &t_pr, &r_ids, &r_pr, &n_lp}) CHECK_OK(g.dev->alloc_shared(128, 128, b));
+    CHECK_OK(g.dev->alloc_shared(size_t(rows) * 64u, 128, &k_ids));
+    CHECK_OK(g.dev->alloc_shared(size_t(rows) * 64u, 128, &k_lp));
+    auto* lg = static_cast<float*>(bl.host_ptr);
+    auto* lut = static_cast<uint32_t*>(blut.host_ptr);
+    for (uint32_t i = 0; i < Vs; ++i) lut[i] = 7000u + 3u * i;
+    std::mt19937 rng(99u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (uint32_t i = 0; i < Vs; ++i) {
+        lg[0u * Vs + i] = qnan;                                    // all NaN
+        lg[1u * Vs + i] = -INFINITY;                               // all -inf
+        lg[2u * Vs + i] = (i % 3u == 0u) ? -INFINITY : qnan;       // NaN / -inf mix
+        lg[3u * Vs + i] = nd(rng);                                 // +inf max
+        lg[4u * Vs + i] = nd(rng);                                 // finite control
+    }
+    lg[3u * Vs + 123u] = INFINITY;
+
+    auto run = [&](uint32_t nrows, uint32_t vs) {
+        std::memset(k_ids.host_ptr, 0x5A, k_ids.size);
+        std::memset(k_lp.host_ptr, 0x5A, k_lp.size);
+        std::memset(n_lp.host_ptr, 0x5A, n_lp.size);
+        std::memset(t_pr.host_ptr, 0x5A, t_pr.size);
+        Qw4Nd16ShortlistParams sp{nrows, vs, Vs, 0u};
+        CHECK_OK(g.s->begin_frame());
+        const std::array<BufferView, 7> bk = {bl.view(),    blut.view(), t_ids.view(), t_pr.view(),
+                                              k_ids.view(), k_lp.view(), n_lp.view()};
+        g.s->dispatch_threadgroups(p_topk, nrows, 1u, 1u, 256u, 1u, 1u, bk.data(), 7u, &sp, sizeof(sp), 0u);
+        uint64_t ev = 0;
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+    };
+    const auto* tid = static_cast<const int32_t*>(t_ids.host_ptr);
+    const auto* tpr = static_cast<const float*>(t_pr.host_ptr);
+    const auto* kid = static_cast<const int32_t*>(k_ids.host_ptr);
+    const auto* klp = static_cast<const float*>(k_lp.host_ptr);
+    const auto* nlp = static_cast<const float*>(n_lp.host_ptr);
+
+    run(rows, Vs);
+    bool ok = true;
+    for (uint32_t r = 0; r < 4u; ++r) {
+        ok = ok && tpr[r * 2u] == 0.0f && tpr[r * 2u + 1u] == 0.0f && nlp[r] == 0.0f;
+        for (uint32_t k = 0; k < 16u; ++k) ok = ok && klp[r * 16u + k] == -INFINITY;
+    }
+    for (uint32_t k = 0; k < 16u; ++k) {
+        ok = ok && kid[0u * 16u + k] == -1;                                // all NaN: no candidates
+        ok = ok && kid[1u * 16u + k] == int32_t(7000u + 3u * k);           // all -inf: index order
+        ok = ok && kid[2u * 16u + k] == int32_t(7000u + 3u * (3u * k));    // -inf entries at i % 3 == 0
+    }
+    ok = ok && tid[0] == -1 && tid[1] == -1 && tid[2] == 7000 && tid[3] == 7003;
+    ok = ok && kid[3u * 16u] == int32_t(7000u + 3u * 123u) && tid[6] == int32_t(7000u + 3u * 123u);
+    // No NaN anywhere in the float outputs.
+    for (uint32_t i = 0; i < rows * 2u; ++i) ok = ok && !std::isnan(tpr[i]);
+    for (uint32_t i = 0; i < rows * 16u; ++i) ok = ok && !std::isnan(klp[i]);
+    for (uint32_t i = 0; i < rows; ++i) ok = ok && !std::isnan(nlp[i]);
+    // Finite control row 4: legacy outputs bit-identical to top2 on the same row.
+    {
+        Qw4Nd16ShortlistParams sp{1u, Vs, Vs, 0u};
+        CHECK_OK(g.s->begin_frame());
+        const std::array<BufferView, 4> b2 = {bl.view(uint64_t(4u) * Vs * 4u, uint64_t(Vs) * 4u), blut.view(),
+                                              r_ids.view(), r_pr.view()};
+        g.s->dispatch_threadgroups(p_top2, 1u, 1u, 1u, 256u, 1u, 1u, b2.data(), 4u, &sp, sizeof(sp), 0u);
+        uint64_t ev = 0;
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+        ok = ok && std::memcmp(tid + 8, r_ids.host_ptr, 8u) == 0 && std::memcmp(tpr + 8, r_pr.host_ptr, 8u) == 0;
+        ok = ok && tpr[8] > 0.0f && std::isfinite(klp[4u * 16u]) && std::isfinite(nlp[4]);
+    }
+    const bool rows_ok = ok;
+
+    // V_s == 0.
+    run(2u, 0u);
+    ok = true;
+    for (uint32_t r = 0; r < 2u; ++r) {
+        ok = ok && tid[r * 2u] == -1 && tid[r * 2u + 1u] == -1 && tpr[r * 2u] == 0.0f && tpr[r * 2u + 1u] == 0.0f &&
+             nlp[r] == 0.0f;
+        for (uint32_t k = 0; k < 16u; ++k) ok = ok && kid[r * 16u + k] == -1 && klp[r * 16u + k] == -INFINITY;
+    }
+    CHECK(rows_ok);
+    CHECK(ok);
+    std::printf("[p6t] qw4_nd16_shortlist_topk degenerate rows (all-NaN, all -inf, NaN/-inf mix, +inf, V_s == 0): "
+                "NaN-free %s; finite row == top2 bit-exact %s\n",
+                (rows_ok && ok) ? "PASS" : "FAIL", rows_ok ? "PASS" : "FAIL");
+}
+
+// CPU oracle of qw4_nd16_embed_carry (explicit fma chain, identical order).
+std::vector<uint16_t> lt_carry_oracle(const uint16_t* embed, uint32_t V, uint32_t H, uint32_t rows, int32_t anchor,
+                                      int32_t mask, uint32_t carry_rows, uint32_t k, float beta, const int32_t* ids,
+                                      const float* ws, uint32_t stride) {
+    std::vector<uint16_t> out(size_t(rows) * H);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t h = 0; h < H; ++h) {
+            uint16_t& o = out[size_t(r) * H + h];
+            const uint16_t em = embed[size_t(mask) * H + h];
+            if (r == 0u) {
+                o = embed[size_t(anchor) * H + h];
+                continue;
+            }
+            if (r > carry_rows || beta == 0.0f) {
+                o = em;
+                continue;
+            }
+            float wsum = 0.0f;
+            for (uint32_t c = 0; c < k; ++c) {
+                const int32_t id = ids[size_t(r) * stride + c];
+                if (id >= 0 && uint32_t(id) < V) wsum += ws[size_t(r) * stride + c];
+            }
+            if (wsum == 0.0f) {
+                o = em;
+                continue;
+            }
+            float acc = 0.0f;
+            for (uint32_t c = 0; c < k; ++c) {
+                const int32_t id = ids[size_t(r) * stride + c];
+                if (id >= 0 && uint32_t(id) < V) {
+                    acc = std::fma(ws[size_t(r) * stride + c], bf16_u16_to_f32(embed[size_t(id) * H + h]), acc);
+                }
+            }
+            const float base = (1.0f - beta) * bf16_u16_to_f32(em);
+            o = f32_to_bf16_u16(std::fma(beta, acc, base));
+        }
+    }
+    return out;
+}
+
+void test_p6t_embed_carry_kernel(Gpu& g) {
+    MetalPipeline p;
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_embed_carry", &p));
+    constexpr uint32_t V = 300, rows = 16, stride = QW4_ND16_CARRY_MAX;
+    std::mt19937 rng(777u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    struct Case {
+        uint32_t carry_rows, k;
+        float    beta;
+    };
+    const Case cases[] = {{0, 4, 0.5f}, {15, 8, 0.6f}, {10, 3, 1.0f}, {9, 8, 0.0f}, {5, 0, 0.5f}, {15, 1, 0.25f}};
+    bool all_ok = true, legacy_ok = true;
+    for (uint32_t H : {128u, 320u, 2048u}) {
+        MetalBuffer be, bi, bw, bx;
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * H * 2u, 128, &be));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * stride * 4u, 128, &bi));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * stride * 4u, 128, &bw));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * H * 2u, 128, &bx));
+        auto* e = static_cast<uint16_t*>(be.host_ptr);
+        for (size_t i = 0; i < size_t(V) * H; ++i) e[i] = f32_to_bf16_u16(nd(rng));
+        auto* ids = static_cast<int32_t*>(bi.host_ptr);
+        auto* ws = static_cast<float*>(bw.host_ptr);
+        for (uint32_t i = 0; i < rows * stride; ++i) {
+            ids[i] = int32_t(rng() % (V + 8u)) - 3;  // includes -3..-1 and >= V (skipped)
+            ws[i] = ud(rng);
+        }
+        for (uint32_t c = 0; c < stride; ++c) ws[3u * stride + c] = 0.0f;     // zero-sum row -> mask copy
+        ws[6u * stride + 0u] = 0.5f;                                          // cancelling row -> mask copy
+        ws[6u * stride + 1u] = -0.5f;                                         // (valid ids, k >= 2)
+        ids[6u * stride + 0u] = 11;
+        ids[6u * stride + 1u] = 12;
+        for (uint32_t c = 2; c < stride; ++c) ws[6u * stride + c] = 0.0f;
+        for (uint32_t c = 0; c < stride; ++c) {  // all-invalid ids with non-zero weights -> mask copy
+            ids[8u * stride + c] = (c % 2u) ? -1 : int32_t(V + c);
+            ws[8u * stride + c] = 0.7f;
+        }
+        const int32_t anchor = 42, mask = 7;
+        for (const Case& tc : cases) {
+            Qw4Nd16EmbedCarryParams prm{};
+            prm.rows = rows;
+            prm.H = H;
+            prm.V = V;
+            prm.anchor_tok = uint32_t(anchor);
+            prm.mask_id = uint32_t(mask);
+            prm.carry_rows = tc.carry_rows;
+            prm.k_carry = tc.k;
+            prm.carry_stride = stride;
+            prm.beta = tc.beta;
+            std::memset(bx.host_ptr, 0xCD, bx.size);
+            CHECK_OK(g.s->begin_frame());
+            const std::array<BufferView, 4> bufs = {be.view(), bi.view(), bw.view(), bx.view()};
+            g.s->dispatch_threadgroups(p, (H + 255u) / 256u, rows, 1u, 256u, 1u, 1u, bufs.data(), 4u, &prm, sizeof(prm),
+                                       0u);
+            uint64_t ev = 0;
+            CHECK_OK(g.s->commit(&ev));
+            CHECK_OK(g.s->wait_event(ev));
+            const std::vector<uint16_t> exp =
+                lt_carry_oracle(e, V, H, rows, anchor, mask, tc.carry_rows, tc.k, tc.beta, ids, ws, stride);
+            all_ok = all_ok && std::memcmp(bx.host_ptr, exp.data(), exp.size() * 2u) == 0;
+            // Rows 3 (zero weights), 6 (cancelling weights) and 8 (all ids invalid) must be exact mask copies.
+            for (uint32_t r : {3u, 6u, 8u}) {
+                if (r <= tc.carry_rows && (r != 6u || tc.k >= 2u)) {
+                    all_ok = all_ok && std::memcmp(static_cast<const uint16_t*>(bx.host_ptr) + size_t(r) * H,
+                                                   e + size_t(mask) * H, H * 2u) == 0;
+                }
+            }
+            if (tc.carry_rows == 0u || tc.beta == 0.0f || tc.k == 0u) {
+                // Legacy embed_rows([anchor, mask, mask, ...]) bit-equality.
+                const auto* x = static_cast<const uint16_t*>(bx.host_ptr);
+                bool lo = std::memcmp(x, e + size_t(anchor) * H, H * 2u) == 0;
+                for (uint32_t r = 1; r < rows; ++r) lo = lo && std::memcmp(x + size_t(r) * H, e + size_t(mask) * H, H * 2u) == 0;
+                legacy_ok = legacy_ok && lo;
+            }
+        }
+    }
+    CHECK(all_ok);
+    CHECK(legacy_ok);
+    std::printf("[p6t] qw4_nd16_embed_carry vs fma-chain oracle (H=128/320/2048, 6 cases) bit-exact %s; beta=0 / "
+                "carry_rows=0 / k=0 == legacy embed_rows %s\n",
+                all_ok ? "PASS" : "FAIL", legacy_ok ? "PASS" : "FAIL");
+}
+
+std::vector<BundleTensorSpec> lt_bundle_items(const LiteTreeConfig& c, const LiteTreeWeights& w, bool drop_last) {
+    std::vector<BundleTensorSpec> items;
+    const uint32_t n = drop_last ? kLiteTreeNumTensors - 1u : kLiteTreeNumTensors;
+    for (uint32_t i = 0; i < n; ++i) {
+        const LiteTreeTensorInfo ti = litetree_tensor_info(c, i);
+        const std::vector<float>& v = *litetree_tensor_slot(w, i);
+        BundleTensorSpec t{};
+        t.name = std::string("litetree.") + ti.name;
+        t.qkind = QuantKind::None;
+        for (uint32_t s = 0; s < ti.ndim; ++s) t.shape.push_back(ti.shape[s]);
+        if (i % 2u == 0u) {
+            t.dtype = DType::BF16;
+            t.data.resize(v.size() * 2u);
+            auto* p = reinterpret_cast<uint16_t*>(t.data.data());
+            for (size_t e = 0; e < v.size(); ++e) p[e] = f32_to_bf16_u16(v[e]);
+        } else {
+            t.dtype = DType::F32;
+            t.data.resize(v.size() * 4u);
+            std::memcpy(t.data.data(), v.data(), t.data.size());
+        }
+        items.push_back(std::move(t));
+    }
+    return items;
+}
+
+// `policy` (nullptr = valid default) replaces the plan-policy JSON tail (leading comma included).
+std::string lt_bundle_json(const LiteTreeConfig& c, uint32_t K_override = 0u, uint32_t d_override = 0u,
+                           const char* policy = nullptr) {
+    std::string ver = "[0";
+    for (uint32_t R = 1; R <= 16u; ++R) ver += "," + std::to_string(20.0 + 0.5 * R);
+    ver += "]";
+    const std::string pol = policy ? std::string(policy) : (",\"fixed_ms\":2.0,\"min_R\":2,\"ver_ms\":" + ver);
+    return ",\"litetree\":{\"d_embed\":" + std::to_string(d_override ? d_override : c.d_embed) +
+           ",\"max_depth\":" + std::to_string(c.max_depth) + ",\"K\":" + std::to_string(K_override ? K_override : c.K) +
+           ",\"r\":" + std::to_string(c.r) + ",\"m_h\":" + std::to_string(c.m_h) +
+           ",\"mlp_hid\":" + std::to_string(c.mlp_hid) + pol + "}";
+}
+
+void test_p6t_bundle_compat(Gpu& g, const std::filesystem::path& work_dir) {
+    std::filesystem::create_directories(work_dir);
+    constexpr uint32_t layers = 2, H = 128, nq = 1, nkv = 1, hd = 128, I = 256, Vs = 256, fin = 4u * H, P = 5;
+    const std::string sha = kNd16TestSha;
+    MetalBuffer taps;
+    CHECK_OK(g.dev->alloc_shared(uint64_t(P) * fin * 2ULL, 128ULL, &taps));
+    std::vector<uint16_t> x0_init(16u * H);
+    {
+        std::mt19937 rng(6060u);
+        std::normal_distribution<float> d(0.0f, 0.5f);
+        auto* p = static_cast<uint16_t*>(taps.host_ptr);
+        for (uint32_t i = 0; i < P * fin; ++i) p[i] = f32_to_bf16_u16(d(rng));
+        for (uint16_t& v : x0_init) v = f32_to_bf16_u16(d(rng));
+    }
+    auto run_block = [&](Qwen4NaxDraft16& nd) {
+        CHECK_OK(nd16_run_ingest(g, nd, 0, taps, fin, P, 0u));
+        std::memcpy(nd.x0_scratch().host_ptr, x0_init.data(), x0_init.size() * 2u);
+        std::vector<float> lg;
+        CHECK_OK(nd16_run_block(g, nd, 0, P, &lg));
+    };
+
+    // ---- (a) legacy v1 bundle: zero config change, no Phase T buffers (identical buffer set / scratch bytes) ----
+    const std::string p_v1 = (work_dir / "v1.dynamo").string();
+    write_synthetic_tiny_nd16_bundle(p_v1, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha);
+    NaxDraft16Options o1;
+    o1.path = p_v1;
+    o1.expected_target_config_sha256 = sha;
+    std::unique_ptr<Qwen4NaxDraft16> nd1;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o1, &nd1));
+    if (!nd1) return;
+    const NaxDraft16Config& c1 = nd1->config();
+    CHECK(c1.carry_topk == 0u && c1.carry_beta == 0.0f && !c1.has_litetree && nd1->litetree() == nullptr &&
+          !nd1->shortlist_topk_enabled() && !nd1->carry_enabled());
+    run_block(*nd1);
+    std::vector<float> lg_legacy(nd1->logits_host(), nd1->logits_host() + 16u * Vs);
+    std::vector<int32_t> ids_legacy(nd1->top_ids_host(), nd1->top_ids_host() + 32u);
+    std::vector<float> pr_legacy(nd1->top_probs_host(), nd1->top_probs_host() + 32u);
+    CHECK(nd1->top_k_ids_host() == nullptr && nd1->top_k_lp_host() == nullptr && nd1->none_lp_host() == nullptr &&
+          nd1->carry_ids_host() == nullptr && nd1->carry_weights_host() == nullptr);
+    nd1->set_shortlist_topk(true);  // no-op without Phase T buffers
+    CHECK(!nd1->shortlist_topk_enabled());
+    CHECK(nd1->stage_carry_from_topk(1u, 6u, 4u) == 0u);
+    CHECK(!nd1->encode_embed_carry(*g.s, nd1->x0_scratch(), 2u, 0, 16u, 0u, 0u, 0.0f).ok());
+    uint64_t v1_scratch = nd1->scratch_bytes();
+    uint32_t v1_bufs = 0;
+    nd1->for_each_buffer([](const MetalBuffer&, void* ctx) { ++(*static_cast<uint32_t*>(ctx)); }, &v1_bufs);
+
+    // ---- (b) SoloSpec bundle: carry keys + /litetree metadata + litetree.* tensors (BF16 and F32) ----
+    LiteTreeConfig lc;
+    lc.d_embed = H;
+    lc.r = 16;
+    lc.m_h = 8;
+    lc.mlp_hid = 32;
+    const LiteTreeWeights lw = lt_random_weights(lc, 99u, true);
+    Nd16V2Opts os;
+    os.extra_drafter_json = ",\"carry_topk\":4,\"carry_beta\":0.5";
+    os.extra_top_json = lt_bundle_json(lc);
+    os.extra_items = lt_bundle_items(lc, lw, false);
+    const std::string p_ss = (work_dir / "solospec.dynamo").string();
+    write_synthetic_tiny_nd16_bundle(p_ss, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &os);
+    NaxDraft16Options o2 = o1;
+    o2.path = p_ss;
+    std::unique_ptr<Qwen4NaxDraft16> nd2;
+    CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o2, &nd2));
+    if (!nd2) return;
+    const NaxDraft16Config& c2 = nd2->config();
+    CHECK(c2.carry_topk == 4u && c2.carry_beta == 0.5f && c2.has_litetree && nd2->litetree() != nullptr &&
+          nd2->shortlist_topk_enabled() && nd2->carry_enabled());
+    CHECK(c2.litetree.r == 16u && c2.litetree.m_h == 8u && c2.litetree.mlp_hid == 32u && c2.litetree_policy.min_R == 2u &&
+          c2.litetree_policy.ver_ms[16] == 28.0f && c2.litetree_policy.fixed_ms == 2.0f);
+    if (nd2->litetree() != nullptr) {
+        bool wok = true;
+        for (uint32_t i = 0; i < kLiteTreeNumTensors; ++i) {
+            wok = wok && *litetree_tensor_slot(nd2->litetree()->weights(), i) == *litetree_tensor_slot(lw, i);
+        }
+        CHECK(wok);
+    }
+    {
+        // Exactly the 5 Phase T buffers are added on top of the legacy set.
+        uint32_t ss_bufs = 0;
+        nd2->for_each_buffer([](const MetalBuffer&, void* ctx) { ++(*static_cast<uint32_t*>(ctx)); }, &ss_bufs);
+        CHECK(ss_bufs == v1_bufs + 5u && nd2->scratch_bytes() > v1_scratch);
+    }
+    // Base weights identical to v1 (extra tensors appended, no extra RNG draws): the topk kernel must reproduce v1's
+    // top2 top_ids / top_probs bit-for-bit, plus top-16 consistent with the CPU oracle over the same logits.
+    run_block(*nd2);
+    CHECK(std::memcmp(nd2->logits_host(), lg_legacy.data(), lg_legacy.size() * 4u) == 0);
+    CHECK(std::memcmp(nd2->top_ids_host(), ids_legacy.data(), 32u * 4u) == 0);
+    CHECK(std::memcmp(nd2->top_probs_host(), pr_legacy.data(), 32u * 4u) == 0);
+    {
+        bool ok = true;
+        lt_topk_oracle_check(nd2->logits_host(), 16u, Vs, Vs, nd2->shortlist_lut_host(), nd2->top_k_ids_host(),
+                             nd2->top_k_lp_host(), nd2->none_lp_host(), &ok);
+        for (uint32_t r = 0; r < 16u; ++r) {
+            ok = ok && nd2->top_k_ids_host()[r * 16u] == ids_legacy[r * 2u] &&
+                 nd2->top_k_ids_host()[r * 16u + 1u] == ids_legacy[r * 2u + 1u];
+        }
+        CHECK(ok);
+    }
+
+    // LiteTree end-to-end on real drafter outputs (hfinal rows + top-16).
+    constexpr uint32_t V = 1400;
+    MetalBuffer emb;
+    CHECK_OK(g.dev->alloc_shared(size_t(V) * H * 2u, 128, &emb));
+    {
+        std::mt19937 rng(8080u);
+        std::normal_distribution<float> d(0.0f, 0.05f);
+        auto* e = static_cast<uint16_t*>(emb.host_ptr);
+        for (size_t i = 0; i < size_t(V) * H; ++i) e[i] = f32_to_bf16_u16(d(rng));
+    }
+    if (Qwen4LiteTreeScorer* lt = nd2->litetree()) {
+        LiteTreeInputs in;
+        in.root_tok = 1000;
+        in.depth = 15u;
+        in.cand_ids = nd2->top_k_ids_host();
+        in.cand_lp = nd2->top_k_lp_host();
+        in.none_lp = nd2->none_lp_host();
+        in.hidden = nd2->hfinal_out_host();
+        in.hidden_stride = H;
+        in.embed = static_cast<const uint16_t*>(emb.host_ptr);
+        in.vocab = V;
+        CHECK_OK(lt->prepare(in));
+        const double err = lt_compare_oracle(*lt, in);
+        CHECK(err >= 0.0 && err <= 2e-3);
+        LiteTreePlanResult res;
+        CHECK_OK(lt->build_plan(c2.litetree_policy, &res));
+        CHECK(validate_tree_plan(res.plan).ok() && res.plan.token_ids[0] == 1000 && res.R >= 2u && res.R <= 16u);
+        std::printf("[p6t] SoloSpec bundle: LiteTree on drafter top-16 + hfinal: oracle max |dlogp| %.3g, plan R=%u "
+                    "(popped %u, is_tree %u, E[len] %.3f)\n",
+                    err, res.R, res.popped, unsigned(res.plan.is_tree), res.expected_len);
+    }
+
+    // Prediction Carry staging + GPU encode (bit-exact vs oracle), and legacy equality when carry_rows == 0.
+    {
+        CHECK(nd2->stage_carry_from_topk(1u, 6u, 4u) == 6u);
+        CHECK(nd2->stage_carry_from_topk(1u, 16u, 4u) == 0u);
+        CHECK(nd2->stage_carry_from_topk(1u, 6u, 9u) == 0u);
+        bool st_ok = true;
+        for (uint32_t j = 1; j <= 6u; ++j) {
+            double s = 0.0;
+            for (uint32_t cc = 0; cc < 4u; ++cc) {
+                st_ok = st_ok && nd2->carry_ids_host()[j * 8u + cc] == nd2->top_k_ids_host()[j * 16u + cc];
+                s += nd2->carry_weights_host()[j * 8u + cc];
+            }
+            for (uint32_t cc = 4; cc < 8u; ++cc) st_ok = st_ok && nd2->carry_ids_host()[j * 8u + cc] == -1;
+            st_ok = st_ok && std::fabs(s - 1.0) < 1e-5;
+        }
+        CHECK(st_ok);
+        const auto* e = static_cast<const uint16_t*>(emb.host_ptr);
+        const int32_t mask = c2.mask_token_id;
+        CHECK_OK(g.s->begin_frame());
+        CHECK_OK(nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 4u, 0.5f));
+        uint64_t ev = 0;
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+        std::vector<uint16_t> exp = lt_carry_oracle(e, V, H, 16u, 1000, mask, 6u, 4u, 0.5f, nd2->carry_ids_host(),
+                                                    nd2->carry_weights_host(), 8u);
+        CHECK(std::memcmp(nd2->x0_scratch().host_ptr, exp.data(), exp.size() * 2u) == 0);
+        CHECK_OK(g.s->begin_frame());
+        CHECK_OK(nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 0u, 4u, 0.5f));
+        CHECK_OK(g.s->commit(&ev));
+        CHECK_OK(g.s->wait_event(ev));
+        const auto* x = static_cast<const uint16_t*>(nd2->x0_scratch().host_ptr);
+        bool lo = std::memcmp(x, e + size_t(1000) * H, H * 2u) == 0;
+        for (uint32_t r = 1; r < 16u; ++r) lo = lo && std::memcmp(x + size_t(r) * H, e + size_t(mask) * H, H * 2u) == 0;
+        CHECK(lo);
+        // Argument validation.
+        CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 16u, 4u, 0.5f).ok());
+        CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, int32_t(V), 16u, 6u, 4u, 0.5f).ok());
+        CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 9u, 0.5f).ok());
+        CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 4u, 1.5f).ok());
+        CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V + 1u, 1000, 16u, 6u, 4u, 0.5f).ok());
+    }
+
+    // ---- (c) invalid SoloSpec metadata is rejected ----
+    auto expect_fail = [&](const char* tag, const Nd16V2Opts& ob) {
+        const std::string pb = (work_dir / (std::string("bad_") + tag + ".dynamo")).string();
+        write_synthetic_tiny_nd16_bundle(pb, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &ob);
+        NaxDraft16Options ob_o = o1;
+        ob_o.path = pb;
+        std::unique_ptr<Qwen4NaxDraft16> tmp;
+        const bool failed = !Qwen4NaxDraft16::load(*g.dev, ob_o, &tmp).ok();
+        if (!failed) std::fprintf(stderr, "  expected load failure: %s\n", tag);
+        CHECK(failed);
+    };
+    {
+        Nd16V2Opts ob;
+        ob.extra_drafter_json = ",\"carry_topk\":9";
+        expect_fail("carry_topk", ob);
+        ob.extra_drafter_json = ",\"carry_beta\":1.5";
+        expect_fail("carry_beta", ob);
+        ob.extra_drafter_json.clear();
+        ob.extra_top_json = lt_bundle_json(lc, 8u);
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        expect_fail("lt_k8", ob);
+        ob.extra_top_json = lt_bundle_json(lc, 0u, 256u);
+        expect_fail("lt_dembed", ob);
+        ob.extra_top_json = lt_bundle_json(lc);
+        ob.extra_items = lt_bundle_items(lc, lw, true);
+        expect_fail("lt_missing", ob);
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        ob.extra_items[3].data.resize(ob.extra_items[3].data.size() - 4u);
+        expect_fail("lt_size", ob);
+
+        // Exact shape validation: transposed Wh.weight [d, r] (same element count), 1-D w_tok.weight [d],
+        // and 2-D T [max_depth, slots * K].
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        std::swap(ob.extra_items[0].shape[0], ob.extra_items[0].shape[1]);
+        expect_fail("lt_wh_transposed", ob);
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        ob.extra_items[15].shape = {uint64_t(lc.d_embed)};
+        expect_fail("lt_wtok_1d", ob);
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        ob.extra_items[18].shape = {uint64_t(lc.max_depth), uint64_t(lc.slots()) * lc.K};
+        expect_fail("lt_T_2d", ob);
+
+        // Invalid plan policy metadata.
+        ob.extra_items = lt_bundle_items(lc, lw, false);
+        const std::pair<const char*, const char*> bad_pol[] = {
+            {"pol_ver_neg", ",\"ver_ms\":[0,20,-1.5]"},
+            {"pol_ver_nan", ",\"ver_ms\":[0,20,NaN]"},          // rejected by the JSON parser or the policy check
+            {"pol_ver_inf", ",\"ver_ms\":[0,20,1e400]"},        // overflow: rejected by the parser or finiteness
+            {"pol_minR_gt_maxR", ",\"min_R\":9,\"max_R\":4"},
+            {"pol_fixed_ms_zero", ",\"fixed_ms\":0"},
+            {"pol_fixed_ms_neg", ",\"fixed_ms\":-2.0"},
+        };
+        for (const auto& bp : bad_pol) {
+            ob.extra_top_json = lt_bundle_json(lc, 0u, 0u, bp.second);
+            expect_fail(bp.first, ob);
+        }
+        // Positive control: a policy with only valid overrides still loads.
+        {
+            ob.extra_top_json = lt_bundle_json(lc, 0u, 0u, ",\"min_R\":4,\"max_R\":4,\"fixed_ms\":0.5,\"ver_ms\":[0,1,2]");
+            const std::string pg = (work_dir / "good_policy.dynamo").string();
+            write_synthetic_tiny_nd16_bundle(pg, layers, H, nq, nkv, hd, I, Vs, 2u, {19u, 23u}, 1000u, sha, &ob);
+            NaxDraft16Options og = o1;
+            og.path = pg;
+            std::unique_ptr<Qwen4NaxDraft16> ndg;
+            CHECK_OK(Qwen4NaxDraft16::load(*g.dev, og, &ndg));
+            if (ndg) {
+                const LiteTreePlanPolicy& pp = ndg->config().litetree_policy;
+                CHECK(pp.min_R == 4u && pp.max_R == 4u && pp.fixed_ms == 0.5f && pp.ver_ms[2] == 2.0f && pp.ver_ms[3] == 0.0f);
+            }
+        }
+    }
+
+    // ---- (d) rollback flags ----
+    {
+        setenv("DYNAMO_NO_P6T_LITETREE", "1", 1);
+        std::unique_ptr<Qwen4NaxDraft16> nd3;
+        CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o2, &nd3));
+        unsetenv("DYNAMO_NO_P6T_LITETREE");
+        if (nd3) CHECK(nd3->litetree() == nullptr && nd3->carry_enabled() && nd3->shortlist_topk_enabled());
+
+        setenv("DYNAMO_NO_P6T_PRED_CARRY", "1", 1);
+        std::unique_ptr<Qwen4NaxDraft16> nd4;
+        CHECK_OK(Qwen4NaxDraft16::load(*g.dev, o2, &nd4));
+        unsetenv("DYNAMO_NO_P6T_PRED_CARRY");
+        if (nd4) {
+            CHECK(nd4->litetree() != nullptr && !nd4->carry_enabled() && nd4->shortlist_topk_enabled());
+            for (uint32_t i = 0; i < 16u * 8u; ++i) {
+                nd4->carry_ids_host()[i] = int32_t(i % V);
+                nd4->carry_weights_host()[i] = 0.25f;
+            }
+            CHECK_OK(g.s->begin_frame());
+            CHECK_OK(nd4->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 4u, 0.5f));
+            uint64_t ev = 0;
+            CHECK_OK(g.s->commit(&ev));
+            CHECK_OK(g.s->wait_event(ev));
+            const auto* e = static_cast<const uint16_t*>(emb.host_ptr);
+            const auto* x = static_cast<const uint16_t*>(nd4->x0_scratch().host_ptr);
+            bool lo = std::memcmp(x, e + size_t(1000) * H, H * 2u) == 0;
+            for (uint32_t r = 1; r < 16u; ++r) {
+                lo = lo && std::memcmp(x + size_t(r) * H, e + size_t(nd4->config().mask_token_id) * H, H * 2u) == 0;
+            }
+            CHECK(lo);
+        }
+    }
+    std::printf("[p6t] nd16 v1 bundle unchanged + topk legacy bit-exact; SoloSpec bundle (carry + litetree BF16/F32) "
+                "load, carry stage/encode bit-exact, 15 invalid bundles rejected (incl. wrong-shape tensors, bad ver_ms / "
+                "min_R > max_R / fixed_ms <= 0), rollback flags PASS\n");
+    std::error_code ec;
+    std::filesystem::remove_all(work_dir, ec);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2970,6 +4234,8 @@ int main(int argc, char** argv) {
     }
 
     test_p1c_tree_verify();
+    test_p6t_litetree_cpu();
+    test_p6t_litetree_latency();
 
     Gpu g;
     if (!open_gpu(&g)) {
@@ -2988,6 +4254,10 @@ int main(int argc, char** argv) {
     test_nd16_v2_direct_ingest_dyn_conv(g, repo_root / ".worktrees" / "nd16_v2_test");
     test_nd16_output_row_offset(g, repo_root / ".worktrees" / "nd16_off_test");
     test_nd16_build_plan_from_top2(g, repo_root / ".worktrees" / "nd16_plan_test");
+    test_p6t_shortlist_topk_kernel(g);
+    test_p6t_shortlist_topk_degenerate(g);
+    test_p6t_embed_carry_kernel(g);
+    test_p6t_bundle_compat(g, repo_root / ".worktrees" / "nd16_p6t_test");
     test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 

@@ -492,3 +492,208 @@ kernel void qw4_nd16_dyn_conv(
     }
     out[ulong(t) * p.H + ch] = nd16_f2bf(acc);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_nd16_shortlist_topk (Phase T / SoloSpec LiteTree, K = 16): single-pass exact top-16 + full-shortlist
+// log-softmax + none mass, plus the legacy top-2 outputs bit-identical to qw4_nd16_shortlist_top2.
+// Thread tid owns shortlist indices c = tid + 256 * j and keeps a register-sorted local top-16 (logit desc, index asc;
+// NaN skipped). 16 extraction rounds then pick the global winner (simd butterfly + 8-way threadgroup merge); the owner
+// thread (winner index & 255) pops its head. The softmax denominator reuses top2's exact strided sum + 128 -> 1 tree.
+// Buffers: 0 logits F32 [rows, logits_stride] | 1 lut U32 [V_s] | 2 top_ids I32 [rows, 2] | 3 top_probs F32 [rows, 2]
+//   4 top_k_ids I32 [rows, 16] | 5 top_k_lp F32 [rows, 16] | 6 none_lp F32 [rows] | 7 params. Grid (rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+static inline bool nd16_topk_better(float va, uint ia, float vb, uint ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+kernel void qw4_nd16_shortlist_topk(
+    device const float*             logits    [[buffer(0)]],
+    device const uint*              lut       [[buffer(1)]],
+    device int*                     top_ids   [[buffer(2)]],
+    device float*                   top_probs [[buffer(3)]],
+    device int*                     top_k_ids [[buffer(4)]],
+    device float*                   top_k_lp  [[buffer(5)]],
+    device float*                   none_lp   [[buffer(6)]],
+    constant Qw4Nd16ShortlistParams& p        [[buffer(7)]],
+    uint                            r         [[threadgroup_position_in_grid]],
+    uint                            tid       [[thread_index_in_threadgroup]],
+    uint                            sg        [[simdgroup_index_in_threadgroup]],
+    uint                            lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_sum[256];
+    threadgroup float tg_bv[8];
+    threadgroup uint  tg_bi[8];
+    threadgroup float tg_kv[QW4_ND16_TOPK];
+    threadgroup uint  tg_ki[QW4_ND16_TOPK];
+
+    if (r >= p.rows) {
+        return;
+    }
+    device const float* row = logits + ulong(r) * p.logits_stride;
+
+    float lv[QW4_ND16_TOPK];
+    uint  li[QW4_ND16_TOPK];
+    uint  n = 0u;
+    for (uint c = tid; c < p.V_s; c += 256u) {
+        const float v = row[c];
+        if (!(v == v)) {
+            continue;
+        }
+        // Indices arrive ascending per thread: an equal logit never displaces an earlier (lower-index) entry.
+        if (n == QW4_ND16_TOPK && !(v > lv[QW4_ND16_TOPK - 1u])) {
+            continue;
+        }
+        uint pos = (n < QW4_ND16_TOPK) ? n : (QW4_ND16_TOPK - 1u);
+        while (pos > 0u && v > lv[pos - 1u]) {
+            lv[pos] = lv[pos - 1u];
+            li[pos] = li[pos - 1u];
+            --pos;
+        }
+        lv[pos] = v;
+        li[pos] = c;
+        if (n < QW4_ND16_TOPK) {
+            ++n;
+        }
+    }
+
+    uint head = 0u;
+    for (uint k = 0u; k < QW4_ND16_TOPK; ++k) {
+        float hv = (head < n) ? lv[head] : -INFINITY;
+        uint  hi = (head < n) ? li[head] : 0xFFFFFFFFu;
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(hv, off);
+            const uint  oi = simd_shuffle_xor(hi, off);
+            if (nd16_topk_better(ov, oi, hv, hi)) {
+                hv = ov;
+                hi = oi;
+            }
+        }
+        if (lane == 0u) {
+            tg_bv[sg] = hv;
+            tg_bi[sg] = hi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float wv = tg_bv[0];
+        uint  wi = tg_bi[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (nd16_topk_better(tg_bv[s], tg_bi[s], wv, wi)) {
+                wv = tg_bv[s];
+                wi = tg_bi[s];
+            }
+        }
+        if (tid == 0u) {
+            tg_kv[k] = wv;
+            tg_ki[k] = wi;
+        }
+        if (wi != 0xFFFFFFFFu && (wi & 255u) == tid) {
+            ++head;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Softmax denominator: identical arithmetic + reduction order to qw4_nd16_shortlist_top2 whenever the row max is
+    // finite. Degenerate rows (V_s == 0, all NaN, max == -inf or +inf) skip the sum (Z = 0) and emit clean outputs:
+    // probabilities 0, top_k_lp -inf, none_lp 0 (all mass on `none`); ids still map every non-NaN candidate.
+    const float mx  = tg_kv[0];
+    const bool  fin = isfinite(mx);
+    float local_sum = 0.0f;
+    for (uint c = tid; fin && c < p.V_s; c += 256u) {
+        const float lvv = row[c];
+        if (lvv == lvv) {
+            local_sum += precise::exp(lvv - mx);
+        }
+    }
+    tg_sum[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            tg_sum[tid] += tg_sum[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const float Z    = tg_sum[0];
+        const float invZ = (Z > 0.0f) ? (1.0f / Z) : 0.0f;
+        const float logZ = precise::log(Z);
+        const uint si0 = tg_ki[0];
+        const uint si1 = (tg_ki[1] < p.V_s) ? tg_ki[1] : si0;
+        top_ids[ulong(r) * 2u + 0u] = (si0 < p.V_s) ? int(lut[si0]) : -1;
+        top_ids[ulong(r) * 2u + 1u] = (si1 < p.V_s) ? int(lut[si1]) : -1;
+        top_probs[ulong(r) * 2u + 0u] = (fin && si0 < p.V_s) ? (precise::exp(tg_kv[0] - mx) * invZ) : 0.0f;
+        top_probs[ulong(r) * 2u + 1u] =
+            (fin && tg_ki[1] < p.V_s) ? (precise::exp(tg_kv[1] - mx) * invZ) : 0.0f;
+
+        float mass = 0.0f;
+        for (uint k = 0u; k < QW4_ND16_TOPK; ++k) {
+            const ulong o = ulong(r) * QW4_ND16_TOPK + k;
+            if (tg_ki[k] < p.V_s) {
+                top_k_ids[o] = int(lut[tg_ki[k]]);
+                if (fin) {
+                    const float lp = (tg_kv[k] - mx) - logZ;
+                    top_k_lp[o]    = lp;
+                    mass += precise::exp(lp);
+                } else {
+                    top_k_lp[o] = -INFINITY;
+                }
+            } else {
+                top_k_ids[o] = -1;
+                top_k_lp[o]  = -INFINITY;
+            }
+        }
+        none_lp[r] = precise::log(max(QW4_ND16_NONE_FLOOR, 1.0f - mass));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// qw4_nd16_embed_carry (Phase T / SoloSpec Prediction Carry): x0 [rows, H] BF16 from embed [V, H] (see qw4_nd16.h).
+// Buffers: 0 embed BF16 [V, H] | 1 carry_id I32 [rows, carry_stride] | 2 carry_w F32 [rows, carry_stride]
+//   3 x0 BF16 [rows, H] | 4 params. Grid (ceil(H / 256), rows) x 256.
+// ---------------------------------------------------------------------------------------------------------
+kernel void qw4_nd16_embed_carry(
+    device const ushort*             embed    [[buffer(0)]],
+    device const int*                carry_id [[buffer(1)]],
+    device const float*              carry_w  [[buffer(2)]],
+    device ushort*                   x0       [[buffer(3)]],
+    constant Qw4Nd16EmbedCarryParams& p       [[buffer(4)]],
+    uint2                            tg       [[threadgroup_position_in_grid]],
+    uint                             tid      [[thread_index_in_threadgroup]])
+{
+    const uint h = tg.x * 256u + tid;
+    const uint r = tg.y;
+    if (h >= p.H || r >= p.rows) {
+        return;
+    }
+    device ushort* out = x0 + ulong(r) * p.H + h;
+    if (r == 0u) {
+        *out = embed[ulong(p.anchor_tok) * p.H + h];
+        return;
+    }
+    const ushort em_bits = embed[ulong(p.mask_id) * p.H + h];
+    if (r > p.carry_rows || p.beta == 0.0f) {
+        *out = em_bits;
+        return;
+    }
+    device const int*   ids = carry_id + ulong(r) * p.carry_stride;
+    device const float* ws  = carry_w + ulong(r) * p.carry_stride;
+    float wsum = 0.0f;
+    for (uint c = 0u; c < p.k_carry; ++c) {
+        const int id = ids[c];
+        if (id >= 0 && uint(id) < p.V) {
+            wsum += ws[c];
+        }
+    }
+    if (wsum == 0.0f) {
+        *out = em_bits;
+        return;
+    }
+    float acc = 0.0f;
+    for (uint c = 0u; c < p.k_carry; ++c) {
+        const int id = ids[c];
+        if (id >= 0 && uint(id) < p.V) {
+            acc = fma(ws[c], nd16_bf2f(embed[ulong(id) * p.H + h]), acc);
+        }
+    }
+    const float base = (1.0f - p.beta) * nd16_bf2f(em_bits);
+    *out = nd16_f2bf(fma(p.beta, acc, base));
+}
