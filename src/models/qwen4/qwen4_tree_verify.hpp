@@ -30,8 +30,9 @@ struct TreePlan {
 
 static_assert(std::is_trivially_copyable_v<TreePlan>, "TreePlan must remain a trivially copyable POD");
 
-// Validates DFS-preorder indexing, acyclic parent bounds, depth <= 15, branch points <= kMaxTreeBranchPoints (3),
-// ancestor_mask/child_count/children consistency, and trunk_leaf < R.
+// Validates DFS-preorder indexing, acyclic parent bounds, depth <= 15, branch points <= kMaxTreeBranchPoints (7, the
+// structural maximum at R <= 16), ancestor_mask/child_count/children consistency, and trunk_leaf < R. Distinct sibling
+// tokens are a drafter contract checked by tree_verify_mode_b_rrs (greedy takes the lowest matching child index).
 Status validate_tree_plan(const TreePlan& plan);
 
 // Builds a linear chain plan 0 -> 1 -> ... -> (R - 1) (`is_tree = 0`, `trunk_leaf = R - 1`).

@@ -28,6 +28,7 @@
 #include "../../../../shaders/qwen4/qw4_dq_moe.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -583,7 +584,53 @@ struct Qwen4KernelOpts {
     bool     p6r_fast_sampler   = true;
     // P6R uniform-INT2 grouped NAX MoE prefill (!DYNAMO_NO_P6R_MOE_NAX_I2 -> bfloat x int2b_format on P6P BM16/BM32).
     bool     p6r_moe_nax_i2     = true;
+    // P6T (OPT-IN: DYNAMO_P6T_GDN_TREE_FUSE=1 and !DYNAMO_NO_P6T_GDN_TREE_FUSE): routing hint for the engine — a tree /
+    // R = 9..16 verify GDN layer may run the single-dispatch qw4_gdn_conv_recurrent_tree_p6t
+    // (Qwen4Kernels::gdn_conv_recurrent_tree_ready()), 0-bit == the 4-dispatch chain. MEASURED LOSER (0.91..0.99x,
+    // see gdn_conv_recurrent_tree below), hence default OFF; the wrappers themselves are not gated.
+    bool     p6t_gdn_tree_fuse  = false;
 };
+
+// P6T qw4_gdn_conv_recurrent_tree_p6t inline params (defined in shaders/qwen4/qw4_gdn_tree_fuse.metal; layout mirrored
+// here and pinned by the static_asserts below: 32-bit scalars only, 64 B).
+struct Qw4GdnConvRecurrentTreeParams {
+    uint32_t rows;            // R (1..16)
+    uint32_t hv;
+    uint32_t hk;
+    uint32_t x_stride;        // elements between rows of mixed (>= C)
+    uint32_t a_stride;
+    uint32_t b_stride;
+    uint32_t write_tape;
+    uint32_t tape_row_bytes;
+    uint32_t tape_mixed_off;
+    uint32_t trunk_leaf;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t parent_packed[4];
+};
+static_assert(sizeof(Qw4GdnConvRecurrentTreeParams) == 64, "Qw4GdnConvRecurrentTreeParams ABI");
+static_assert(offsetof(Qw4GdnConvRecurrentTreeParams, trunk_leaf) == 36, "Qw4GdnConvRecurrentTreeParams ABI");
+static_assert(offsetof(Qw4GdnConvRecurrentTreeParams, parent_packed) == 48, "Qw4GdnConvRecurrentTreeParams ABI");
+
+// P6T qw4_gdn_conv_gates_tree_p6t inline params (shaders/qwen4/qw4_gdn_tree_fuse.metal; 64 B).
+struct Qw4GdnConvGatesTreeParams {
+    uint32_t rows;
+    uint32_t channels;
+    uint32_t x_stride;
+    uint32_t y_stride;
+    uint32_t hv;
+    uint32_t a_stride;
+    uint32_t b_stride;
+    uint32_t write_tape;
+    uint32_t tape_row_bytes;
+    uint32_t tape_mixed_off;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t parent_packed[4];
+};
+static_assert(sizeof(Qw4GdnConvGatesTreeParams) == 64, "Qw4GdnConvGatesTreeParams ABI");
+static_assert(offsetof(Qw4GdnConvGatesTreeParams, tape_mixed_off) == 36, "Qw4GdnConvGatesTreeParams ABI");
+static_assert(offsetof(Qw4GdnConvGatesTreeParams, parent_packed) == 48, "Qw4GdnConvGatesTreeParams ABI");
 
 inline constexpr uint32_t kQsaChunkGroups  = 4096;  // groups per qw4_qsa_select_chunk threadgroup
 inline constexpr uint32_t kQsaMaxChunks    = 64;    // 64 * 4096 groups = 1,048,576 tokens
@@ -2306,8 +2353,49 @@ public:
         uint32_t accepted = 1, cols = 0, src_stride = 0, dst_stride = 0;
         std::array<uint8_t, kMaxTreeRows> chain = {};
     };
+    // P6T fused tree GDN layer (qw4_gdn_conv_recurrent_tree_p6t, shaders/qwen4/qw4_gdn_tree_fuse.metal, IEEE-strict):
+    // ONE dispatch, grid (4, hv) x 128, for R = 1..16 DFS-preorder nodes (any parent[] with parent[0] = -1 and
+    // 0 <= parent[i] < i; the linear R = 9..16 route passes parent[i] = i - 1). Bitwise == gdn_conv_tree(mixed ->
+    // conv_out) + strided copy(raw mixed rows 0..R-1 -> tape @ tape_mixed_off) + gdn_gates | barrier |
+    // gdn_recurrent_tree(conv_out, beta, g): out [R, hv, 128], state_out (= node trunk_leaf's state; must not alias
+    // state_in) and, with write_tape, tape rows 0..R-1 (k | v | g | beta | raw mixed). conv_state_in is only read (the
+    // ring commit stays qw4_ring_commit_tree from the tape). C = 2 hk 128 + hv 128 (the default x_stride).
+    // MEASURED LOSER (fleetq #19546, paired ABBA, 30 layers, Hk 16 / Hv 32, tape on; base / cand): linear
+    // R = 8 / 9 / 12 / 16: 0.933 / 0.899 / 0.919 / 0.949x; trees R = 8 2bp 0.952x, R = 12 4bp 0.975x, R = 16 3bp
+    // 0.990x, R = 16 7bp 0.995x. Diagnosis (fleetq #19550 breakdown arms): gdn_recurrent_tree is ~85-90% of the chain and
+    // the whole parallel 3-dispatch prologue only ~150-165 us / 30 layers at R = 16, so fusion is capped near ~1.1x; the
+    // fused kernel instead runs 0.81-0.94x vs gdn_recurrent_tree ALONE — its in-threadgroup conv (q / k recomputed by all
+    // 4 slices x (Hv / Hk) heads = 8x redundant, serial on the critical path of only 128 threadgroups) costs MORE than
+    // the parallel prologue it removes. Recommendation: do NOT fuse conv into the recurrence; keep the 4-dispatch chain
+    // (the split prologue gdn_conv_gates_tree below is neutral, ~1.00x). Opt-in only (opts().p6t_gdn_tree_fuse).
+    struct GdnConvRecurrentTreeArgs {
+        BufferView mixed, conv_state_in, conv_w, a, b, a_log, dt_bias, state_in, state_out, out, tape;
+        uint32_t rows = 1, hv = 32, hk = 16, x_stride = 0, a_stride = 0, b_stride = 0, tape_row_bytes = 0,
+                 tape_mixed_off = 0, trunk_leaf = 0;
+        bool write_tape = false;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
     Status init_tree16(MetalDevice& dev);
     bool   tree16_ready() const noexcept { return tree16_ready_; }
+    // Pipeline resolved (optional, by init_tree16) AND not rolled back (DYNAMO_NO_P6T_GDN_TREE_FUSE=1).
+    bool   gdn_conv_recurrent_tree_ready() const noexcept {
+        return tree16_ready_ && p6t_gdn_tree_fuse_ok_ && opts_.p6t_gdn_tree_fuse;
+    }
+    Status gdn_conv_recurrent_tree(MetalCommandStream& s, const GdnConvRecurrentTreeArgs& a) const;
+    // P6T parallel tree prologue (qw4_gdn_conv_gates_tree_p6t): ONE dispatch, grid (ceil(C / 256), R) x 256, 0-bit ==
+    // gdn_conv_tree(mixed -> y) + strided copy(raw mixed rows 0..R-1 -> tape @ tape_mixed_off, write_tape only) +
+    // gdn_gates(a, b -> beta, g). The caller barriers and runs the unchanged gdn_recurrent_tree. MEASURED NEUTRAL
+    // (fleetq #19550: split2 vs 4-dispatch 0.92..1.06x, prologue-only 1-dispatch vs 3-dispatch 0.94..1.03x — un-barriered
+    // dispatches in one encoder are nearly free); not worth wiring unless a later ABBA shows >= 1.05x.
+    struct GdnConvGatesTreeArgs {
+        BufferView mixed, conv_state_in, conv_w, y, a, b, a_log, dt_bias, beta, g, tape;
+        uint32_t rows = 1, channels = 0, hv = 32, x_stride = 0, y_stride = 0, a_stride = 0, b_stride = 0,
+                 tape_row_bytes = 0, tape_mixed_off = 0;
+        bool write_tape = false;
+        std::array<int8_t, kMaxTreeRows> parent = {};
+    };
+    bool   gdn_conv_gates_tree_ready() const noexcept { return tree16_ready_ && p6t_conv_gates_ok_; }
+    Status gdn_conv_gates_tree(MetalCommandStream& s, const GdnConvGatesTreeArgs& a) const;
     Status gdn_conv_tree(MetalCommandStream& s, const GdnConvTreeArgs& a) const;
     Status gdn_recurrent_tree(MetalCommandStream& s, const GdnRecurrentTreeArgs& a) const;
     Status gdn_replay_tree(MetalCommandStream& s, const GdnReplayTreeArgs& a) const;
@@ -2386,6 +2474,10 @@ private:
     bool                         p6r_mtg_ok_ = false;
     std::array<MetalPipeline, kTree16KernelCount> tree16_pipes_{};
     bool tree16_ready_ = false;
+    MetalPipeline p6t_gdn_tree_fuse_{};  // qw4_gdn_conv_recurrent_tree_p6t (optional, init_tree16)
+    bool          p6t_gdn_tree_fuse_ok_ = false;
+    MetalPipeline p6t_conv_gates_{};     // qw4_gdn_conv_gates_tree_p6t (optional, init_tree16)
+    bool          p6t_conv_gates_ok_ = false;
     std::array<MetalPipeline, 4> mtp_topk_pipes_{};  // P6Q: prep, stage 2, stage 1 (nr = 1), stage 1 (nr = 2)
     uint32_t mtp_topk_d_ = 0, mtp_topk_b_ = 0;
     bool     mtp_topk_ready_ = false;

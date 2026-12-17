@@ -287,6 +287,8 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
     opts_.p6r_moe_i2_opt       = !env_flag("DYNAMO_NO_P6R_MOE_I2_OPT");
     opts_.p6r_fast_sampler     = !env_flag("DYNAMO_NO_P6R_FAST_SAMPLER");
     opts_.p6r_moe_nax_i2       = !env_flag("DYNAMO_NO_P6R_MOE_NAX_I2");
+    // Measured loser (fleetq #19546 / #19550): opt-in only, like p6o_moe_gu_wht.
+    opts_.p6t_gdn_tree_fuse    = env_flag("DYNAMO_P6T_GDN_TREE_FUSE") && !env_flag(kEnvNoP6tGdnTreeFuse);
     // P6o optional pipelines: resolved OUTSIDE the all-or-nothing kKernelNames table (a miss / undersized pipeline only
     // disables that route; the old dispatch is the exact fallback).
     {
@@ -3604,7 +3606,94 @@ Status Qwen4Kernels::init_tree16(MetalDevice& dev) {
     QW4_REQUIRE(tree16_pipes_[1].max_threads_per_threadgroup >= 128u &&
                     tree16_pipes_[2].max_threads_per_threadgroup >= 128u,
                 "init_tree16: GDN tree pipelines below 128 threads");
+    // P6T fused tree GDN: optional (a miss only keeps the 4-dispatch chain).
+    p6t_gdn_tree_fuse_ok_ = dev.get_pipeline("qw4_gdn_conv_recurrent_tree_p6t", &p6t_gdn_tree_fuse_).ok() &&
+                            p6t_gdn_tree_fuse_.valid() && p6t_gdn_tree_fuse_.max_threads_per_threadgroup >= 128u;
+    p6t_conv_gates_ok_ = dev.get_pipeline("qw4_gdn_conv_gates_tree_p6t", &p6t_conv_gates_).ok() &&
+                         p6t_conv_gates_.valid() && p6t_conv_gates_.max_threads_per_threadgroup >= 256u;
     tree16_ready_ = true;
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_conv_gates_tree(MetalCommandStream& s, const GdnConvGatesTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_ && p6t_conv_gates_ok_,
+                "gdn_conv_gates_tree: qw4_gdn_conv_gates_tree_p6t unavailable (call init_tree16)");
+    const uint32_t C = a.channels;
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && C > 0 && a.hv > 0 && a.hv <= C,
+                "gdn_conv_gates_tree: bad shape");
+    QW4_REQUIRE(a.parent[0] == -1, "gdn_conv_gates_tree: parent[0] must be -1");
+    for (uint32_t i = 1; i < a.rows; ++i) {
+        QW4_REQUIRE(a.parent[i] >= 0 && uint32_t(a.parent[i]) < i,
+                    "gdn_conv_gates_tree: parent[i] must satisfy 0 <= parent[i] < i");
+    }
+    const uint32_t xs = or_default(a.x_stride, C), ys = or_default(a.y_stride, C);
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    QW4_REQUIRE(xs >= C && ys >= C && as >= a.hv && bs >= a.hv, "gdn_conv_gates_tree: bad strides");
+    QW4_REQUIRE(has(a.mixed, span(a.rows, xs, C, 2)) && has(a.y, span(a.rows, ys, C, 2)) &&
+                    has(a.conv_state_in, uint64_t(3u) * C * 2u) && has(a.conv_w, uint64_t(C) * 4u * 2u),
+                "gdn_conv_gates_tree: conv views too small");
+    QW4_REQUIRE(has(a.a, span(a.rows, as, a.hv, 2)) && has(a.b, span(a.rows, bs, a.hv, 2)) &&
+                    has(a.a_log, uint64_t(a.hv) * 2u) && has(a.dt_bias, uint64_t(a.hv) * 2u) &&
+                    has(a.beta, uint64_t(a.rows) * a.hv * 4u) && has(a.g, uint64_t(a.rows) * a.hv * 4u),
+                "gdn_conv_gates_tree: gate views too small");
+    if (a.write_tape) {
+        QW4_REQUIRE(a.tape_row_bytes > 0 && (a.tape_mixed_off % 2u) == 0 && (a.tape_row_bytes % 2u) == 0 &&
+                        a.tape_row_bytes >= a.tape_mixed_off + C * 2u &&
+                        has(a.tape, uint64_t(a.rows) * a.tape_row_bytes),
+                    "gdn_conv_gates_tree: tape row / view too small");
+    }
+    Qw4GdnConvGatesTreeParams p{};
+    p.rows = a.rows; p.channels = C; p.x_stride = xs; p.y_stride = ys; p.hv = a.hv; p.a_stride = as; p.b_stride = bs;
+    p.write_tape = a.write_tape ? 1u : 0u; p.tape_row_bytes = a.tape_row_bytes; p.tape_mixed_off = a.tape_mixed_off;
+    pack_16_bytes(a.parent, p.parent_packed);
+    const std::array<BufferView, 11> bufs = {a.mixed, a.conv_state_in, a.conv_w, a.y,    a.a, a.b,
+                                             a.a_log, a.dt_bias,       a.beta,   a.g,
+                                             a.write_tape ? a.tape : a.mixed};
+    encode(s, p6t_conv_gates_, ceil_div(C, 256u), a.rows, 1, 256, bufs, p);
+    return Status::Ok();
+}
+
+Status Qwen4Kernels::gdn_conv_recurrent_tree(MetalCommandStream& s, const GdnConvRecurrentTreeArgs& a) const {
+    QW4_REQUIRE(tree16_ready_ && p6t_gdn_tree_fuse_ok_,
+                "gdn_conv_recurrent_tree: qw4_gdn_conv_recurrent_tree_p6t unavailable (call init_tree16)");
+    QW4_TRY(check_gdn_heads(a.hv, a.hk));
+    QW4_REQUIRE(a.rows > 0 && a.rows <= kMaxTreeRows && a.trunk_leaf < a.rows,
+                "gdn_conv_recurrent_tree: rows must be 1..16 and trunk_leaf < rows");
+    QW4_REQUIRE(a.parent[0] == -1, "gdn_conv_recurrent_tree: parent[0] must be -1");
+    for (uint32_t i = 1; i < a.rows; ++i) {
+        QW4_REQUIRE(a.parent[i] >= 0 && uint32_t(a.parent[i]) < i,
+                    "gdn_conv_recurrent_tree: parent[i] must satisfy 0 <= parent[i] < i");
+    }
+    const uint32_t width = 2u * a.hk * QW4_GDN_DK + a.hv * QW4_GDN_DV;
+    const uint32_t xs = or_default(a.x_stride, width);
+    const uint32_t as = or_default(a.a_stride, a.hv), bs = or_default(a.b_stride, a.hv);
+    const uint32_t trb = or_default(a.tape_row_bytes, gdn_tape_row_bytes(a.hk, a.hv));
+    const uint32_t tmo = or_default(a.tape_mixed_off, gdn_tape_mixed_off(a.hk, a.hv));
+    const uint64_t sbytes = uint64_t(a.hv) * QW4_GDN_DK * QW4_GDN_DV * 4u;
+    QW4_REQUIRE(xs >= width && as >= a.hv && bs >= a.hv, "gdn_conv_recurrent_tree: bad strides");
+    QW4_REQUIRE(has(a.mixed, span(a.rows, xs, width, 2)) && has(a.conv_state_in, uint64_t(3) * width * 2u) &&
+                    has(a.conv_w, uint64_t(width) * QW4_GDN_CONV_K * 2u),
+                "gdn_conv_recurrent_tree: conv views too small");
+    QW4_REQUIRE(has(a.a, span(a.rows, as, a.hv, 2)) && has(a.b, span(a.rows, bs, a.hv, 2)) &&
+                    has(a.a_log, uint64_t(a.hv) * 2u) && has(a.dt_bias, uint64_t(a.hv) * 2u),
+                "gdn_conv_recurrent_tree: gate views too small");
+    QW4_REQUIRE(has(a.state_in, sbytes) && has(a.state_out, sbytes), "gdn_conv_recurrent_tree: state views too small");
+    QW4_REQUIRE(!overlaps(a.state_in, a.state_out), "gdn_conv_recurrent_tree: state_out must not alias state_in");
+    QW4_REQUIRE(has(a.out, uint64_t(a.rows) * a.hv * QW4_GDN_DV * 2u), "gdn_conv_recurrent_tree: out view too small");
+    if (a.write_tape) {
+        QW4_REQUIRE(tmo >= gdn_tape_mixed_off(a.hk, a.hv) && (tmo % 2u) == 0 && trb >= tmo + width * 2u &&
+                        (trb % 4u) == 0,
+                    "gdn_conv_recurrent_tree: tape row too small / misaligned");
+        QW4_REQUIRE(has(a.tape, uint64_t(a.rows) * trb), "gdn_conv_recurrent_tree: tape view too small");
+    }
+    Qw4GdnConvRecurrentTreeParams p{};
+    p.rows = a.rows; p.hv = a.hv; p.hk = a.hk; p.x_stride = xs; p.a_stride = as; p.b_stride = bs;
+    p.write_tape = a.write_tape ? 1u : 0u; p.tape_row_bytes = trb; p.tape_mixed_off = tmo; p.trunk_leaf = a.trunk_leaf;
+    pack_16_bytes(a.parent, p.parent_packed);
+    const std::array<BufferView, 11> bufs = {a.mixed, a.conv_state_in, a.conv_w,   a.a,         a.b,
+                                             a.a_log, a.dt_bias,       a.state_in, a.state_out, a.out,
+                                             a.write_tape ? a.tape : a.mixed};
+    encode(s, p6t_gdn_tree_fuse_, 4, a.hv, 1, 128, bufs, p);
     return Status::Ok();
 }
 

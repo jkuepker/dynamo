@@ -150,7 +150,16 @@ inline constexpr uint32_t kDqMoeMaxPairs = 128;
 // ---------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kMaxTreeRows          = 16;   // R <= 16 tree verify exception (AGENTS.md §4)
 inline constexpr uint32_t kGdnTreeTapeRows      = 16;   // 16 rows in tree verify GDN tape buffer
-inline constexpr uint32_t kMaxTreeBranchPoints  = 3;    // <= 3 branch points, depth <= 15
+// P6T LiteTree: <= 7 branch points, depth <= 15. A tree with b branch points has >= 2b + 1 nodes, so 7 is the
+// structural maximum at R <= 16 (the cap no longer rejects any well-formed R <= 16 tree). The pre-P6T bound is kept as
+// kMaxTreeBranchPointsLegacy for planners that must reproduce pre-P6T trees bit-for-bit (DYNAMO_NO_P6T_LITETREE=1).
+inline constexpr uint32_t kMaxTreeBranchPoints       = 7;
+inline constexpr uint32_t kMaxTreeBranchPointsLegacy = 3;
+static_assert(2u * kMaxTreeBranchPoints + 1u <= kMaxTreeRows, "kMaxTreeBranchPoints must be reachable at R <= 16");
+static_assert(kMaxTreeBranchPointsLegacy <= kMaxTreeBranchPoints, "legacy branch cap must stay inside the P6T cap");
+inline constexpr const char* kEnvNoP6tLiteTree    = "DYNAMO_NO_P6T_LITETREE";     // planners: legacy 3-branch cap
+inline constexpr const char* kEnvNoP6tGdnTreeFuse = "DYNAMO_NO_P6T_GDN_TREE_FUSE"; // 4-dispatch GDN tree verify
+inline constexpr const char* kEnvNoP6tVerifyR16   = "DYNAMO_NO_P6T_VERIFY_R16";    // dc_p6p capped at R <= 8
 inline constexpr uint32_t kNd16BlockSize        = 16;   // 1 anchor + 15 mask/tree nodes = 1 NAX BM=16 tile wave
 inline constexpr uint32_t kNd16NumLayers        = 4;
 inline constexpr uint32_t kNd16Hidden           = 2048;
