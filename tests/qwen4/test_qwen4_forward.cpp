@@ -7813,7 +7813,9 @@ void test_p6r_dynamoq(const fs::path& repo, const fs::path& fx) {
             CHECK(r_fv.spec_steps > 0 && cf.r16_steps > 0 && r_fv.gen_tokens.size() == want.gen_tokens.size());
             if (qf.fast_verify_steps > 0) {
                 CHECK(cl.finite && cl.rows > 0 && cl.cos >= 0.995 && cl.top1 == cl.rows);
-                if (c0.fv_a8_hook_on) CHECK(cf.fv_a8_calls > 0);
+                // Under kDqP6uPlan, tiny-dq's i8 class-7 shapes ([<=1024 <- <=4096]) stay Gemv through R <= 15 and
+                // cross to A8 S4 at R = 16 (kk = 15).
+                if (c0.fv_a8_hook_on && kk >= 15u) CHECK(cf.fv_a8_calls > 0);
             } else {
                 CHECK(p6o_same_fwd(r_fv, want));
             }
