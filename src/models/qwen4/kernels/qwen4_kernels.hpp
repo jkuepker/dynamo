@@ -589,6 +589,17 @@ struct Qwen4KernelOpts {
     // (Qwen4Kernels::gdn_conv_recurrent_tree_ready()), 0-bit == the 4-dispatch chain. MEASURED LOSER (0.91..0.99x,
     // see gdn_conv_recurrent_tree below), hence default OFF; the wrappers themselves are not gated.
     bool     p6t_gdn_tree_fuse  = false;
+    // P6U single-K-pass exact-BF16 routed-MoE gate_up (pipelines resolve OPTIONALLY in init_dq_nax; a miss keeps P6P):
+    //   p6u_moe_nax_1pass : !DYNAMO_NO_P6U_MOE_NAX_1PASS -> the BF16 dq_moe_nax gate_up (P6P route, d_model <= 2048)
+    //                       runs qw4_dq_moe_nax_gate_up_gather_{bm16,bm16k1,bm32}_p6u_{i8,i4} (gate + up from ONE staged
+    //                       x~ K-group; hs / y 0-bit == the two-pass P6P gate_up) where it measured faster
+    //                       (dq_moe_nax_p6u_gu_bm). Off => qw4_dq_moe_nax_gate_up_gather_bm16_p6p_{i8,i4}.
+    //   p6u_gu_bm         : 0 = auto (= BM 16 at every size: the measured winner, gate_up 1.02x..1.08x / routed MoE
+    //                       1.02x..1.05x vs P6P at T >= 1024), 16 | 17 (= BM 16, one K-group per barrier) | 32 forced
+    //                       (ABBA / parity knobs; BM 32 = measured loser on gu i4, 0.78x..0.99x). BM 32 runs
+    //                       scan_p6o | QW4_DQ_P6U_GU_BM32 (scan_p6k | DQ_MODE_NO_P6K_OPT without P6O) for BM 32 lists.
+    bool     p6u_moe_nax_1pass  = true;
+    uint32_t p6u_gu_bm          = 0;
 };
 
 // P6T qw4_gdn_conv_recurrent_tree_p6t inline params (defined in shaders/qwen4/qw4_gdn_tree_fuse.metal; layout mirrored
@@ -2261,6 +2272,10 @@ public:
     // P6r: tile rows of the V2 A8 gate_up dq_moe_nax(a8) runs for this routing size (16 | 32), 0 = P6Q gate_up (V2
     // rolled back / unavailable).
     uint32_t dq_moe_nax_a8_v2_bm(uint32_t n_assign, uint32_t n_experts) const noexcept;
+    // P6u: gate_up variant the BF16 dq_moe_nax (a8 = false, non-INT2) runs for this routing size: 0 = P6P / earlier
+    // route (P6U rolled back / unavailable / d_model > 2048 / not on the measured win range), 16 = bm16_p6u,
+    // 17 = bm16k1_p6u (BM 16, one K-group per barrier), 32 = bm32_p6u.
+    uint32_t dq_moe_nax_p6u_gu_bm(uint32_t n_assign, uint32_t n_experts, uint32_t d_model) const noexcept;
     // P6r shared expert on the NAX MoE prefill kernels (see DqSharedNaxArgs). y = the workspace's y_sorted view.
     Status dq_shared_nax(MetalCommandStream& s, const DqSharedNaxArgs& a, BufferView* y) const;
     bool   dq_shared_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
@@ -2446,6 +2461,10 @@ private:
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu16_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8v2_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu32_{};  // qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_{i8,i4} (init_dq_nax)
     bool                         dq_nax_p6r_a8_ok_ = false;
+    std::array<MetalPipeline, 2> dq_nax_p6u_gu16_{};    // qw4_dq_moe_nax_gate_up_gather_bm16_p6u_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6u_gu16k1_{};  // qw4_dq_moe_nax_gate_up_gather_bm16k1_p6u_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6u_gu32_{};    // qw4_dq_moe_nax_gate_up_gather_bm32_p6u_{i8,i4} (init_dq_nax)
+    bool                         dq_nax_p6u_ok_ = false;
     MetalPipeline                dq_nax_p6r_i2_gu_{}, dq_nax_p6r_i2_dn_{}; // qw4_dq_moe_nax_{gate_up_gather_bm16,down_bm32_bn128}_p6p_i2
     bool                         dq_nax_p6r_i2_ok_ = false;
     std::array<MetalPipeline, 2> p6r_gu_i2_{};  // qw4_dq_moe_gu_p6r_i2_n1 (NRO 1), qw4_dq_moe_gu_p6r_i2 (NRO 2) (init)
