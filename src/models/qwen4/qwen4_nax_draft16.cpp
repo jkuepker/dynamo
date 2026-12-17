@@ -1227,7 +1227,7 @@ Status Qwen4NaxDraft16::build_plan_from_top2(int32_t anchor_tok, uint32_t max_k,
     }
     const uint32_t B = max_k;
 
-    const uint32_t branch_cap = std::min(max_branches, kMaxTreeBranchPoints);
+    const uint32_t branch_cap = std::min(max_branches, kMaxTreeBranchPointsLegacy);
     if (branch_cap == 0u || B <= 2u) {
         int32_t linear_toks[kMaxTreeRows] = {};
         linear_toks[0] = anchor_tok;
