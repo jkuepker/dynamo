@@ -435,6 +435,34 @@ public:
         Hash256     ring_hash{};
     };
     DrafterFacts       debug_drafter_facts(uint32_t slot) const;
+    // P6T Stage 2 engagement (tests / A-B). Every T = 0 output is 0-bit vs the rollbacks (drafts / plans only).
+    //   litetree_plans / _fallbacks : ND16 greedy plans from the LiteTree scorer / scorer misses that kept the top-2 planner
+    //                                 (DYNAMO_NO_P6T_LITETREE=1)
+    //   carry_blocks / carry_rows   : ND16 draft blocks (rows) embedded with Prediction Carry   (DYNAMO_NO_P6T_PRED_CARRY=1)
+    //   solospec_*                  : SoloSpec self-speculative steps / drafts / accepted        (DYNAMO_NO_P6T_SOLOSPEC=1)
+    //   *_on                        : effective switches (env + bundle / adapter availability)
+    struct P6tCounters {
+        uint64_t litetree_plans = 0, litetree_fallbacks = 0, carry_blocks = 0, carry_rows = 0;
+        uint64_t solospec_steps = 0, solospec_drafted = 0, solospec_accepted = 0;
+        bool     litetree_on = false, carry_on = false, solospec_on = false, verify_r16_on = false;
+    };
+    P6tCounters        debug_p6t_counters() const noexcept;
+
+    // P6T `dynamo-bench --mode nd16-rollout-dump`: greedy NAX-Draft-16 spec generation of `gen_tokens` tokens (the
+    // prompt-end pick included) on a fresh slot; every ND16 spec step S records (root_tok, top_k_ids [D, 16],
+    // top_k_lp [D, 16], none_lp [D], hfinal_bf16 [D, H]) and, once generation ends, target_tokens[d] =
+    // full_seq[S + 1 + d] (-1 past the end) — no extra verify passes. Writes one `nd16_rollout_v1` shard (manifest.json
+    // + root_tok.bin, cand_ids.bin, cand_lp.bin, none_lp.bin, hfinal_bf16.bin, target_tokens.bin; the exact layout read
+    // by tools/train/solospec/train_litetree.py) into `shard_dir`. D = min(block_size - 1, output rows, 15), fixed per
+    // engine. Requires the effective spec mode nax-draft-16; a prompt whose generation took no ND16 step returns
+    // Unsupported without writing anything. Legacy (non-SoloSpec) drafter bundles get their top-16 on the CPU from the
+    // shortlist logits (same contract as qw4_nd16_shortlist_topk).
+    struct Nd16RolloutStats {
+        uint32_t prompt_tokens = 0, gen_tokens = 0, samples = 0, depth = 0, k = 0, d_embed = 0;
+        uint32_t spec_steps = 0, spec_accepted = 0;
+    };
+    Status             dump_nd16_rollout(const std::vector<int32_t>& prompt_tokens, uint32_t gen_tokens,
+                                         const std::string& shard_dir, Nd16RolloutStats* stats = nullptr);
 
     struct Impl;
 

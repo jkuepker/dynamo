@@ -8,8 +8,11 @@
 #include "dynamo/model_registry.hpp"
 #include "dynamo/tokenizer.hpp"
 #include "dynamo/types.hpp"
-#include "format/fitq_container.hpp"   // family-agnostic FITQ container (no src/models/<family>/ headers here)
+#include "format/fitq_container.hpp"   // family-agnostic FITQ container
 #include "kernels/fitq_kernels.hpp"    // family-agnostic shared FITQ/WHT/NAX kernels (nax-probe mode)
+// The ONE family header here: `--mode nd16-rollout-dump` is a Qwen4 NAX-Draft-16 training-data tool
+// (Qwen4Engine::dump_nd16_rollout, reached through family() == Qwen4 + static_cast; no RTTI, no Metal types).
+#include "models/qwen4/qwen4_graph.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1040,6 +1043,10 @@ void print_usage() {
               << "  --mode gen-dump --prompts-file <jsonl> --out <tokens.jsonl> --gen N --max-prompts N [--tokenizer-dir d]\n"
               << "      greedy generation per chat prompt (cut after the first assistant marker); the token file is\n"
               << "      timing-free so `cmp` of a spec-off vs spec-on run proves 0-bit T=0 parity\n"
+              << "  --mode nd16-rollout-dump --spec nax-draft-16 --draft-model <nd16.dynamo> --prompts-file <jsonl|txt>\n"
+              << "      --out <dir> --gen N [--tokenizer-dir d] [--max-prompt-tokens N] [--min-prompt-tokens N]\n"
+              << "      [--skip-existing]   Qwen4: greedy ND16 rollouts -> <out>/shard_NNNN/ (nd16_rollout_v1, LiteTree\n"
+              << "      training data for tools/train/solospec/train_litetree.py; shard index == input line index)\n"
               << "  --int8-qk  --no-macro-fused  --strict-rows-exact  --json-out <file.json>\n";
 }
 
@@ -2184,6 +2191,141 @@ int run_gen_dump(dynamo::Engine& engine, const BenchCli& cli) {
     return n > 0 ? 0 : 5;
 }
 
+// `--mode nd16-rollout-dump` (P6T): ONE engine load, one `nd16_rollout_v1` shard per prompt line
+// (`<out>/shard_%04zu/`, index == 0-based line index like tap-dump batch, so `--skip-existing` reruns stay aligned).
+// A prompt that fails (tokenizer, engine error) or whose generation took no ND16 spec step is reported, its partial
+// shard removed, and the batch continues; rc != 0 only if no shard was written or skipped.
+int run_nd16_rollout_dump(dynamo::Engine& engine, const BenchCli& cli) {
+    if (cli.prompts_file.empty() || cli.out_dir.empty()) {
+        std::cerr << "--mode nd16-rollout-dump requires --prompts-file <jsonl|txt> and --out <dir>\n";
+        return 2;
+    }
+    if (engine.family() != dynamo::ModelFamily::Qwen4) {
+        std::cerr << "--mode nd16-rollout-dump: Qwen4 bundles only\n";
+        return 2;
+    }
+    auto& q4 = static_cast<dynamo::qwen4::Qwen4Engine&>(engine);
+    std::ifstream in(cli.prompts_file);
+    if (!in) {
+        std::cerr << "nd16-rollout-dump: cannot open " << cli.prompts_file << "\n";
+        return 2;
+    }
+    const uint32_t gen = cli.gen_tokens;
+    const size_t min_tokens = cli.min_prompt_tokens > 0 ? cli.min_prompt_tokens : 1u;
+    std::unique_ptr<dynamo::Tokenizer> tokenizer;  // created lazily on the first text prompt
+    auto ensure_tokenizer = [&]() -> bool {
+        if (tokenizer) return true;
+        if (cli.engine_cfg.tokenizer_dir.empty()) {
+            std::cerr << "nd16-rollout-dump: text prompts need --tokenizer-dir <dir> (or use token-id prompts)\n";
+            return false;
+        }
+        dynamo::BundleInfo binfo;
+        dynamo::Status st = dynamo::ModelRegistry::peek_bundle(cli.engine_cfg.model_path, &binfo);
+        const dynamo::ModelBackend* be = st.ok() ? dynamo::ModelRegistry::find(binfo.family) : nullptr;
+        if (be == nullptr || !(st = be->create_tokenizer(cli.engine_cfg.tokenizer_dir, binfo, &tokenizer)).ok() ||
+            !tokenizer) {
+            std::cerr << "nd16-rollout-dump: tokenizer load failed: " << st.message << "\n";
+            tokenizer.reset();
+            return false;
+        }
+        return true;
+    };
+    const std::filesystem::path out_root(cli.out_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(out_root, ec);
+    if (ec) {
+        std::cerr << "nd16-rollout-dump: create_directories(" << cli.out_dir << ") failed: " << ec.message() << "\n";
+        return 5;
+    }
+
+    const auto t_all = Clock::now();
+    size_t line_no = 0, ok_shards = 0, skipped = 0, failed = 0, total_samples = 0, total_gen = 0;
+    uint64_t total_steps = 0, total_acc = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t shard_idx = line_no++;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        size_t first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        if (first == line.size()) { --line_no; continue; }
+
+        char shard_name[32];
+        std::snprintf(shard_name, sizeof(shard_name), "shard_%04zu", shard_idx);
+        const std::filesystem::path shard_dir = out_root / shard_name;
+        if (cli.skip_existing && std::filesystem::exists(shard_dir / "manifest.json")) {
+            ++skipped;
+            continue;
+        }
+        std::vector<int32_t> prompt;
+        bool parsed = false;
+        if (line[first] == '{') {
+            BatchPrompt bp;
+            if (parse_prompt_json_line(line, &bp)) {
+                if (bp.has_tokens) {
+                    prompt = std::move(bp.tokens);
+                    parsed = true;
+                } else if (ensure_tokenizer()) {
+                    parsed = tokenizer->encode(bp.text, true, &prompt).ok();
+                } else {
+                    return 2;
+                }
+            }
+        } else if (ensure_tokenizer()) {
+            parsed = tokenizer->encode(line, true, &prompt).ok();
+        } else {
+            return 2;
+        }
+        if (!parsed || prompt.empty()) {
+            std::cerr << "[nd16-rollout " << shard_name << "] FAILED to parse/tokenize input line " << (shard_idx + 1)
+                      << "\n";
+            ++failed;
+            continue;
+        }
+        if (cli.max_prompt_tokens > 0 && prompt.size() > cli.max_prompt_tokens) prompt.resize(cli.max_prompt_tokens);
+        const bool neg = std::any_of(prompt.begin(), prompt.end(), [](int32_t t) { return t < 0; });
+        if (neg || prompt.size() < min_tokens) {
+            std::cerr << "[nd16-rollout " << shard_name << "] skipped: "
+                      << (neg ? "negative token id" : "fewer than min-prompt-tokens") << " (tokens=" << prompt.size()
+                      << ")\n";
+            ++skipped;
+            continue;
+        }
+        const auto t0 = Clock::now();
+        dynamo::qwen4::Qwen4Engine::Nd16RolloutStats rs{};
+        const dynamo::Status st = q4.dump_nd16_rollout(prompt, gen, shard_dir.string(), &rs);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (!st.ok()) {
+            std::filesystem::remove_all(shard_dir, ec);  // never leave a half-written shard for the trainer
+            if (st.code == dynamo::ErrorCode::Unsupported && rs.prompt_tokens > 0) {
+                std::cerr << "[nd16-rollout " << shard_name << "] skipped: " << st.message << "\n";
+                ++skipped;
+                continue;
+            }
+            std::cerr << "[nd16-rollout " << shard_name << "] FAILED tokens=" << prompt.size() << ": " << st.message
+                      << "\n";
+            ++failed;
+            continue;
+        }
+        ++ok_shards;
+        total_samples += rs.samples;
+        total_gen += rs.gen_tokens;
+        total_steps += rs.spec_steps;
+        total_acc += rs.spec_accepted;
+        std::cout << "[nd16-rollout " << shard_name << "] prompt=" << rs.prompt_tokens << " gen=" << rs.gen_tokens
+                  << " samples=" << rs.samples << " depth=" << rs.depth << " accept_len=" << std::fixed
+                  << std::setprecision(2)
+                  << (rs.spec_steps > 0 ? 1.0 + double(rs.spec_accepted) / double(rs.spec_steps) : 0.0)
+                  << " elapsed_ms=" << std::setprecision(1) << ms << std::endl;
+    }
+    const double total_s = std::chrono::duration<double>(Clock::now() - t_all).count();
+    std::cout << "ND16 ROLLOUT DUMP " << (ok_shards > 0 || skipped > 0 ? "PASS" : "FAIL") << " shards_ok=" << ok_shards
+              << " skipped=" << skipped << " failed=" << failed << " samples=" << total_samples
+              << " gen_tokens=" << total_gen << " avg_accept_len=" << std::fixed << std::setprecision(3)
+              << (total_steps > 0 ? 1.0 + double(total_acc) / double(total_steps) : 0.0) << " elapsed_s="
+              << std::setprecision(1) << total_s << " out=" << cli.out_dir << "\n";
+    return (ok_shards > 0 || skipped > 0) ? 0 : 5;
+}
+
 int run_tap_dump(dynamo::Engine& engine, const BenchCli& cli) {
     if (cli.out_dir.empty()) {
         std::cerr << "--mode tap-dump requires --out <dir>\n";
@@ -2267,6 +2409,8 @@ int main(int argc, char** argv) {
             rc = run_tap_dump(*engine, cli);
         } else if (cli.mode == "gen-dump") {
             rc = run_gen_dump(*engine, cli);
+        } else if (cli.mode == "nd16-rollout-dump") {
+            rc = run_nd16_rollout_dump(*engine, cli);
         } else {
             std::cerr << "Unknown --mode: " << cli.mode << "\n";
             rc = 2;

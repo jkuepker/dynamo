@@ -1171,6 +1171,36 @@ void section_litetree_props() {
 // ---------------------------------------------------------------------------------------------------------
 // f0. NAX-Draft-16 expected-throughput adaptive-K properties
 // ---------------------------------------------------------------------------------------------------------
+// P6T Stage 2 host wiring: SpecMode::SoloSpec name / resolution (adapter present, missing, rolled back) and the
+// unchanged resolution of every pre-P6T mode under the same inputs.
+void section_p6t_spec_mode() {
+    std::printf("[f1] p6t_spec_mode: qwen4_spec_mode_name / resolve_spec_mode for SoloSpec\n");
+    CHECK(std::string(qwen4_spec_mode_name(SpecMode::SoloSpec)) == "solospec");
+    CHECK(std::string(qwen4_spec_mode_name(SpecMode::NaxDraft16)) == "nax-draft16");
+    SpecResolveInputs ri{};
+    ri.requested = SpecMode::SoloSpec;
+    ri.drafter_available = true;
+    SpecResolution r = resolve_spec_mode(ri);
+    CHECK(r.effective == SpecMode::SoloSpec && !r.warn);
+    ri.drafter_available = false;  // no adapter (or DYNAMO_NO_P6T_SOLOSPEC=1): suffix tier when enabled, one warning
+    r = resolve_spec_mode(ri);
+    CHECK(r.effective == SpecMode::SuffixOnly && r.warn && !r.message.empty());
+    ri.suffix_enabled = false;
+    r = resolve_spec_mode(ri);
+    CHECK(r.effective == SpecMode::Off && r.warn);
+    // MTP availability never turns a SoloSpec request into MTP (the adapter IS the drafter).
+    ri.drafter_available = true;
+    ri.mtp_available = true;
+    CHECK(resolve_spec_mode(ri).effective == SpecMode::SoloSpec);
+    // Pre-P6T modes resolve exactly as before with the same inputs.
+    ri.requested = SpecMode::NaxDraft16;
+    CHECK(resolve_spec_mode(ri).effective == SpecMode::NaxDraft16);
+    ri.requested = SpecMode::Mtp;
+    CHECK(resolve_spec_mode(ri).effective == SpecMode::Mtp);
+    ri.requested = SpecMode::Off;
+    CHECK(resolve_spec_mode(ri).effective == SpecMode::Off);
+}
+
 void section_nd16_adaptive_k() {
     std::printf("[f0] nd16_adaptive_k: clamping, boundary/NaN/Inf handling, tie-break, monotonicity, and smart tree\n");
 
@@ -1725,6 +1755,7 @@ int main(int argc, char** argv) {
     section_mode_b_chi2();
     section_litetree_props();
     section_nd16_adaptive_k();
+    section_p6t_spec_mode();
     {
         Gpu g;
         if (!gpu_open(&g)) {
