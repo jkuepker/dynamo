@@ -29,6 +29,31 @@ class NaxDraft16Spec:
     pre_mixer_streams: int = 4
     mask_token_id: int = 0
     target_config_sha256: str = "0" * 64
+    # DFlash2-NAX (v2) extensions; every default reproduces the v1 NAX-Draft-16 graph exactly.
+    direct_kv_ingest: bool = False  # ingest = fc -> hidden_norm -> per-layer k_proj/v_proj only (no layer stack)
+    use_group_rms: bool = True      # False: raw taps feed `fc` (no per-chunk RMS)
+    has_dyn_conv: bool = False      # dynamic 2-tap grouped conv around attention / MLP (`qwen4_dflash.cpp::ref_conv`)
+    conv_group_size: int = 16       # CHANNELS per conv group; G = hidden / conv_group_size
+    conv_kp_dim: int = 512          # kernel_projection rows == 4 * G (2 branches x 2 taps x G)
+
+    def __post_init__(self) -> None:
+        if self.has_dyn_conv:
+            if not self.direct_kv_ingest:
+                raise ValueError("has_dyn_conv requires direct_kv_ingest (conv is block-local; ingest has no layer stack)")
+            if self.conv_group_size <= 0 or self.hidden % self.conv_group_size != 0:
+                raise ValueError(f"hidden={self.hidden} must be divisible by conv_group_size={self.conv_group_size}")
+            want = 4 * (self.hidden // self.conv_group_size)
+            if self.conv_kp_dim != want:
+                raise ValueError(f"conv_kp_dim={self.conv_kp_dim} != 4 * hidden / conv_group_size = {want}")
+
+    @property
+    def is_v2(self) -> bool:
+        """True for any DFlash2-NAX variant (drives the extra `/drafter/` JSON fields)."""
+        return bool(self.direct_kv_ingest or self.has_dyn_conv or not self.use_group_rms)
+
+    @property
+    def conv_groups(self) -> int:
+        return self.hidden // self.conv_group_size
 
     @property
     def fusion_chunks(self) -> int:
@@ -37,6 +62,29 @@ class NaxDraft16Spec:
     @property
     def fusion_in(self) -> int:
         return self.fusion_chunks * self.target_hidden
+
+
+def nd16_seed_indices(spec: NaxDraft16Spec) -> dict[str, int]:
+    """Single source of truth for per-tensor WHT sign-seed indices (shared by `torch_model` and `pack_nd16`).
+
+    v1 order is unchanged (`fc`, then `{l}.qkv/o/gu/down`, then `head`); the DFlash2 conv-projection seeds are appended
+    AFTER `head`, so every v1 seed is identical whether or not `has_dyn_conv` is set.
+    """
+    plan: dict[str, int] = {"fc": 1}
+    i = 2
+    for l in range(spec.layers):
+        for key in ("qkv", "o", "gu", "down"):
+            plan[f"{l}.{key}"] = i
+            i += 1
+    plan["head"] = i
+    i += 1
+    if spec.has_dyn_conv:
+        for l in range(spec.layers):
+            plan[f"{l}.attn_kp"] = i
+            i += 1
+            plan[f"{l}.mlp_kp"] = i
+            i += 1
+    return plan
 
 
 def _group_rms_np(x_bf: np.ndarray, n_chunks: int, chunk_dim: int, eps: float) -> np.ndarray:
@@ -84,6 +132,44 @@ def _qk_rope_np(
         return rne_bf16_np(out).reshape(rows, n_h * hd)
 
     return _apply(q_bf, heads, qn_bf), _apply(k_bf, kv_heads, kn_bf)
+
+
+def _k_rope_np(
+    k_bf: np.ndarray, kn_bf: np.ndarray, pos: np.ndarray, theta: float, eps: float, kv_heads: int, hd: int
+) -> np.ndarray:
+    """K-only twin of `_qk_rope_np` (direct KV ingest): per-head RMSNorm(k_norm) + NeoX RoPE -> BF16 `[rows, kv*hd]`."""
+    _, kr = _qk_rope_np(
+        np.zeros((k_bf.shape[0], hd), dtype=np.float32), k_bf, np.ones(hd, dtype=np.float32), kn_bf, pos, theta, eps, 1,
+        kv_heads, hd,
+    )
+    return kr
+
+
+def _dyn_conv_np(
+    x_bf: np.ndarray,
+    dyn_bf: np.ndarray,
+    base_bf: np.ndarray,
+    branch: int,
+    res_bf: np.ndarray | None,
+    gsize: int,
+) -> np.ndarray:
+    """Twin of `qwen4_dflash.cpp::ref_conv`: FP32 2-tap grouped conv over the block-local row axis.
+
+    `dyn_bf` `[R, 4G]` is `kernel_projection(norm(x))` laid out `[branch][tap][g]`; `base_bf` is the flat `[4H]`
+    `[branch][tap][ch]` BF16 base kernel. Row 0 has no previous-tap term; `res_bf` (branch 1) is added last.
+    """
+    rows, hid = x_bf.shape
+    g = hid // gsize
+    base = np.asarray(base_bf, dtype=np.float32).reshape(4, hid)
+    dyn = np.asarray(dyn_bf, dtype=np.float32).reshape(rows, 4, g)
+    cur_w = base[2 * branch][None, :] + np.repeat(dyn[:, 2 * branch, :], gsize, axis=1)
+    prv_w = base[2 * branch + 1][None, :] + np.repeat(dyn[:, 2 * branch + 1, :], gsize, axis=1)
+    acc = (cur_w * x_bf).astype(np.float32)
+    if rows > 1:
+        acc[1:] = acc[1:] + (prv_w[1:] * x_bf[:-1]).astype(np.float32)
+    if res_bf is not None:
+        acc = acc + np.asarray(res_bf, dtype=np.float32)
+    return rne_bf16_np(acc.astype(np.float32))
 
 
 def _linear_q4_ref(
@@ -143,6 +229,10 @@ def nax_draft16_forward_np(
         for l in range(spec.layers):
             pfx = f"layers.{l}."
             xn = _rmsnorm_np(h, weights[pfx + "input_layernorm.weight"], spec.rms_eps)
+            if spec.has_dyn_conv:  # branch 0 (no residual) feeds q/k/v; `dyn_a` is reused by branch 1 after o_proj
+                a_base = rne_bf16_np(weights[pfx + "attention_conv.base_kernel"])
+                dyn_a = _linear_q4_ref(xn, **weights[pfx + "attention_conv.kernel_projection.weight"])
+                xn = _dyn_conv_np(xn, dyn_a, a_base, 0, None, spec.conv_group_size)
             ql = _linear_q4_ref(xn, **weights[pfx + "self_attn.q_proj.weight"])
             kl = _linear_q4_ref(xn, **weights[pfx + "self_attn.k_proj.weight"])
             vl = _linear_q4_ref(xn, **weights[pfx + "self_attn.v_proj.weight"])
@@ -200,24 +290,52 @@ def nax_draft16_forward_np(
                     ao[r, hq, :] = w_soft @ v_all[:, hk, :]
             attn_bf = rne_bf16_np(ao.reshape(R, nq * hd).astype(np.float32))
             o_res = _linear_q4_ref(attn_bf, **weights[pfx + "self_attn.o_proj.weight"])
-            h = rne_bf16_np(h + o_res)
+            if spec.has_dyn_conv:  # branch 1 folds the residual add
+                h = _dyn_conv_np(o_res, dyn_a, a_base, 1, h, spec.conv_group_size)
+            else:
+                h = rne_bf16_np(h + o_res)
 
             pn = _rmsnorm_np(h, weights[pfx + "post_attention_layernorm.weight"], spec.rms_eps)
+            if spec.has_dyn_conv:
+                m_base = rne_bf16_np(weights[pfx + "mlp_conv.base_kernel"])
+                dyn_m = _linear_q4_ref(pn, **weights[pfx + "mlp_conv.kernel_projection.weight"])
+                pn = _dyn_conv_np(pn, dyn_m, m_base, 0, None, spec.conv_group_size)
             g_bf = _linear_q4_ref(pn, **weights[pfx + "mlp.gate_proj.weight"])
             u_bf = _linear_q4_ref(pn, **weights[pfx + "mlp.up_proj.weight"])
             g32 = g_bf.astype(np.float32)
             sg = rne_bf16_np(g32 / (1.0 + np.exp(-g32)))
             sw = rne_bf16_np(sg * u_bf)
             dn = _linear_q4_ref(sw, **weights[pfx + "mlp.down_proj.weight"])
-            h = rne_bf16_np(h + dn)
+            if spec.has_dyn_conv:
+                h = _dyn_conv_np(dn, dyn_m, m_base, 1, h, spec.conv_group_size)
+            else:
+                h = rne_bf16_np(h + dn)
         return h
 
     if taps_ingest_bf is not None and taps_ingest_bf.shape[0] > 0:
         r_ing = taps_ingest_bf.shape[0]
-        f_hat = _group_rms_np(taps_ingest_bf, spec.fusion_chunks, spec.target_hidden, spec.rms_eps)
+        if spec.use_group_rms:
+            f_hat = _group_rms_np(taps_ingest_bf, spec.fusion_chunks, spec.target_hidden, spec.rms_eps)
+        else:
+            f_hat = rne_bf16_np(taps_ingest_bf)
         x_ing = _linear_q4_ref(f_hat, **weights["fc.weight"])
         x_ing = _rmsnorm_np(x_ing, weights["hidden_norm.weight"], spec.rms_eps)
-        _run_layers(x_ing, kv_len, in_block=False)
+        if spec.direct_kv_ingest:
+            # DFlash2 `ref_ingest_rows`: hidden_norm(fc(taps)) feeds every layer's K/V projection directly
+            # (no input_layernorm / conv / attention / MLP); K gets k_norm + NeoX RoPE, V is stored raw.
+            pos_ing = np.arange(kv_len, kv_len + r_ing, dtype=np.int32)
+            for l in range(spec.layers):
+                pfx = f"layers.{l}."
+                kl = _linear_q4_ref(x_ing, **weights[pfx + "self_attn.k_proj.weight"])
+                vl = _linear_q4_ref(x_ing, **weights[pfx + "self_attn.v_proj.weight"])
+                kr = _k_rope_np(kl, weights[pfx + "self_attn.k_norm.weight"], pos_ing, spec.rope_theta, spec.rms_eps, nkv, hd)
+                rk, rv = ring_kv[l]
+                for r in range(r_ing):
+                    slot = (kv_len + r) % cap
+                    rk[slot] = kr[r]
+                    rv[slot] = vl[r]
+        else:
+            _run_layers(x_ing, kv_len, in_block=False)
         kv_len += r_ing
 
     if x0_block_bf is None:

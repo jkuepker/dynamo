@@ -15,7 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools.common import dynamo_format as df  # noqa: E402
-from tools.train.nax_draft16.model import NaxDraft16Spec  # noqa: E402
+from tools.train.nax_draft16.model import NaxDraft16Spec, nd16_seed_indices  # noqa: E402
 from tools.train.nax_draft16.qat import pack_bf16_np, quantize_wht_int4_g128  # noqa: E402
 
 QW4_FLAG_DRAFTER_BUNDLE = 1 << 5
@@ -117,26 +117,31 @@ def pack_nax_draft16_bundle(
 
     H, I = spec.hidden, spec.inter
     qd, kvd = spec.heads * spec.head_dim, spec.kv_heads * spec.head_dim
-    seed_i = 1
-    add_q4("fc.weight", (H, spec.fusion_in), seed_i); seed_i += 1
+    plan = nd16_seed_indices(spec)  # shared with `torch_model.NaxDraft16TorchModel`
+    add_q4("fc.weight", (H, spec.fusion_in), plan["fc"])
     add_bf16("hidden_norm.weight", (H,))
     for l in range(spec.layers):
         p = f"layers.{l}."
         add_bf16(p + "input_layernorm.weight", (H,))
-        qkv_seed = seed_i; seed_i += 1
+        qkv_seed = plan[f"{l}.qkv"]
         add_q4(p + "self_attn.q_proj.weight", (qd, H), qkv_seed)
         add_q4(p + "self_attn.k_proj.weight", (kvd, H), qkv_seed)
         add_q4(p + "self_attn.v_proj.weight", (kvd, H), qkv_seed)
-        add_q4(p + "self_attn.o_proj.weight", (H, qd), seed_i); seed_i += 1
+        add_q4(p + "self_attn.o_proj.weight", (H, qd), plan[f"{l}.o"])
         add_bf16(p + "self_attn.q_norm.weight", (spec.head_dim,))
         add_bf16(p + "self_attn.k_norm.weight", (spec.head_dim,))
         add_bf16(p + "post_attention_layernorm.weight", (H,))
-        gu_seed = seed_i; seed_i += 1
+        gu_seed = plan[f"{l}.gu"]
         add_q4(p + "mlp.gate_proj.weight", (I, H), gu_seed)
         add_q4(p + "mlp.up_proj.weight", (I, H), gu_seed)
-        add_q4(p + "mlp.down_proj.weight", (H, I), seed_i); seed_i += 1
+        add_q4(p + "mlp.down_proj.weight", (H, I), plan[f"{l}.down"])
+        if spec.has_dyn_conv:
+            add_bf16(p + "attention_conv.base_kernel", (4 * H,))  # flat [branch][tap][ch]
+            add_q4(p + "attention_conv.kernel_projection.weight", (spec.conv_kp_dim, H), plan[f"{l}.attn_kp"])
+            add_bf16(p + "mlp_conv.base_kernel", (4 * H,))
+            add_q4(p + "mlp_conv.kernel_projection.weight", (spec.conv_kp_dim, H), plan[f"{l}.mlp_kp"])
     add_bf16("norm.weight", (H,))
-    add_q4("shortlist_head.weight", (spec.shortlist_size, H), seed_i); seed_i += 1
+    add_q4("shortlist_head.weight", (spec.shortlist_size, H), plan["head"])
     tensors.append(
         df.TensorInput(
             name="shortlist_lut",
@@ -174,6 +179,16 @@ def pack_nax_draft16_bundle(
             "mask_token_id": int(spec.mask_token_id),
         },
     }
+    if spec.is_v2:  # v1 bundles stay byte-identical: the DFlash2-NAX fields are emitted only for v2 specs
+        meta_json["drafter"].update(
+            {
+                "direct_kv_ingest": bool(spec.direct_kv_ingest),
+                "use_group_rms": bool(spec.use_group_rms),
+                "has_dyn_conv": bool(spec.has_dyn_conv),
+                "conv_group_size": int(spec.conv_group_size),
+                "conv_kp_dim": int(spec.conv_kp_dim),
+            }
+        )
 
     h_obj = hashlib.blake2b(digest_size=32)
     h_obj.update(b"dynamo.nax_draft16.model_fp")
@@ -222,6 +237,14 @@ def make_synthetic_weights(spec: NaxDraft16Spec, rng: np.random.Generator) -> di
         w[p + "mlp.gate_proj.weight"] = mat(I, H)
         w[p + "mlp.up_proj.weight"] = mat(I, H)
         w[p + "mlp.down_proj.weight"] = mat(H, I)
+        if spec.has_dyn_conv:
+            # Identity-like base kernel ([branch][tap][ch]: cur=1, prev~0) so the conv stays well-conditioned.
+            for tag in ("attention_conv", "mlp_conv"):
+                base = np.zeros((4, H), dtype=np.float32)
+                base[0] = base[2] = 1.0 + 0.05 * (rng.random(H).astype(np.float32) - 0.5)
+                base[1] = base[3] = 0.05 * (rng.random(H).astype(np.float32) - 0.5)
+                w[p + f"{tag}.base_kernel"] = base.reshape(-1)
+                w[p + f"{tag}.kernel_projection.weight"] = mat(spec.conv_kp_dim, H, 0.01)
     w["norm.weight"] = ones(H)
     w["shortlist_head.weight"] = mat(spec.shortlist_size, H, 0.05)
     return w

@@ -402,7 +402,19 @@ def test_bf16_bits_widening_matches_numpy_bit_for_bit() -> None:
         assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
-def _write_tap_shard(tap_dir: Path, *, vocab: int, hidden: int, n_tok: int, top_k: int, seed: int) -> None:
+def _write_tap_shard(
+    tap_dir: Path,
+    *,
+    vocab: int,
+    hidden: int,
+    n_tok: int,
+    top_k: int,
+    seed: int,
+    n_chunks: int = 3,
+    tap_layers: tuple[int, ...] = (0, 1),
+    sha: str = "cd" * 32,
+    pre_mixer: bool = True,
+) -> None:
     import json
 
     from tools.train.nax_draft16 import pack_bf16_np
@@ -416,7 +428,7 @@ def _write_tap_shard(tap_dir: Path, *, vocab: int, hidden: int, n_tok: int, top_
         tgt = (t * 7 + 5) % vocab
         top_ids[t] = [(tgt + j) % vocab for j in range(top_k)]
         top_logits[t, 0] = 6.0
-    fusion_in = 3 * hidden
+    fusion_in = n_chunks * hidden
     f_t = np.frombuffer(
         pack_bf16_np(rng.standard_normal((n_tok, fusion_in)).astype(np.float32) * 0.1), dtype=np.uint16
     ).reshape(n_tok, fusion_in)
@@ -431,13 +443,13 @@ def _write_tap_shard(tap_dir: Path, *, vocab: int, hidden: int, n_tok: int, top_
                 "num_tokens": n_tok,
                 "hidden": hidden,
                 "hc_count": 1,
-                "num_taps": 2,
-                "tap_layers": [0, 1],
-                "pre_mixer": True,
+                "num_taps": len(tap_layers),
+                "tap_layers": list(tap_layers),
+                "pre_mixer": pre_mixer,
                 "fusion_in": fusion_in,
                 "vocab": vocab,
                 "top_k": top_k,
-                "target_config_sha256": "cd" * 32,
+                "target_config_sha256": sha,
                 "files": {
                     "f_t": "f_t.bf16",
                     "top_ids": f"top{top_k}_ids.i32",
@@ -782,3 +794,708 @@ def test_quantize_wht_int4_tiny_and_zero_scale_safe() -> None:
             assert np.all(np.isfinite(s_f16)) and np.all(s_f16 >= 1e-4 - 1e-5)
             assert np.all(np.isfinite(w_dq))
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+# ====================================================================================================================
+# DFlash2-NAX (direct_kv_ingest + dyn_conv + raw taps) -- spec, reference forward, torch parity, pack, convert, train
+# ====================================================================================================================
+def _v2_spec(**kw) -> NaxDraft16Spec:
+    base = dict(
+        layers=2, hidden=128, heads=2, kv_heads=1, head_dim=128, inter=256, block_size=16, shortlist_size=256,
+        sliding_window=512, tap_layers=(19, 23), pre_mixer=False, target_hidden=128, target_config_sha256="ab" * 32,
+        direct_kv_ingest=True, use_group_rms=False, has_dyn_conv=True, conv_group_size=16, conv_kp_dim=32,
+    )
+    base.update(kw)
+    return NaxDraft16Spec(**base)
+
+
+def _quant_weights(raw: dict, seed: int = 17) -> dict:
+    """Quantize every 2-D weight (reference dict form for `nax_draft16_forward_np`), BF16-round the vectors."""
+    out = {}
+    for k, arr in raw.items():
+        if arr.ndim == 2:
+            _, _, _, w_deq = quantize_wht_int4_g128(arr, sign_seed=seed, sign_mode=2, rotate=True)
+            out[k] = {"w_dequant": w_deq, "sign_seed": seed, "sign_mode": 2, "rotate": True}
+        else:
+            out[k] = rne_bf16_np(arr)
+    return out
+
+
+def test_v2_spec_defaults_validation_and_seed_plan() -> None:
+    from tools.train.nax_draft16.model import nd16_seed_indices
+
+    v1 = _tiny_spec()
+    assert (v1.direct_kv_ingest, v1.use_group_rms, v1.has_dyn_conv) == (False, True, False)
+    assert (v1.conv_group_size, v1.conv_kp_dim) == (16, 512) and not v1.is_v2
+    v2 = _v2_spec()
+    assert v2.is_v2 and v2.conv_groups == 8
+    with pytest.raises(ValueError):
+        _v2_spec(direct_kv_ingest=False)  # conv is block-local: needs the direct-ingest graph
+    with pytest.raises(ValueError):
+        _v2_spec(conv_kp_dim=512)  # must equal 4 * hidden / conv_group_size
+    with pytest.raises(ValueError):
+        _v2_spec(conv_group_size=48)  # hidden % group != 0
+    # v1 seeds are identical with / without the conv-projection seeds (those are appended after the head).
+    p1 = nd16_seed_indices(_v2_spec(has_dyn_conv=False))
+    p2 = nd16_seed_indices(v2)
+    assert all(p2[k] == v for k, v in p1.items())
+    assert p1["fc"] == 1 and p1["0.qkv"] == 2 and p1["head"] == 2 + 4 * v2.layers
+    extra = sorted(set(p2) - set(p1))
+    assert extra == ["0.attn_kp", "0.mlp_kp", "1.attn_kp", "1.mlp_kp"]
+    assert sorted(p2[k] for k in extra) == list(range(p1["head"] + 1, p1["head"] + 5))
+
+
+def _ref_conv_scalar(x, dyn, base, branch, res, gs):
+    """Literal scalar port of `qwen4_dflash.cpp::ref_conv` (float32 arithmetic, one BF16 round at the end)."""
+    t_n, h = x.shape
+    g_n = h // gs
+    out = np.zeros((t_n, h), dtype=np.float32)
+    f32 = np.float32
+    for t in range(t_n):
+        for ch in range(h):
+            g = ch // gs
+            acc = f32(base[2 * branch * h + ch] + dyn[t, 2 * branch * g_n + g]) * x[t, ch]
+            if t > 0:
+                acc = acc + f32(base[2 * branch * h + h + ch] + dyn[t, 2 * branch * g_n + g_n + g]) * x[t - 1, ch]
+            if res is not None:
+                acc = acc + res[t, ch]
+            out[t, ch] = acc
+    return rne_bf16_np(out)
+
+
+@pytest.mark.parametrize("branch", [0, 1])
+@pytest.mark.parametrize("with_res", [False, True])
+def test_dyn_conv_np_matches_cpp_ref_conv(branch: int, with_res: bool) -> None:
+    from tools.train.nax_draft16.model import _dyn_conv_np
+
+    rng = np.random.default_rng(100 + branch)
+    t_n, h, gs = 6, 64, 16
+    x = rne_bf16_np(rng.standard_normal((t_n, h)).astype(np.float32))
+    dyn = rne_bf16_np(rng.standard_normal((t_n, 4 * (h // gs))).astype(np.float32) * 0.3)
+    base = rne_bf16_np(rng.standard_normal(4 * h).astype(np.float32))
+    res = rne_bf16_np(rng.standard_normal((t_n, h)).astype(np.float32)) if with_res else None
+    got = _dyn_conv_np(x, dyn, base, branch, res, gs)
+    want = _ref_conv_scalar(x, dyn, base, branch, res, gs)
+    assert np.array_equal(got, want)
+
+
+def test_identity_dyn_conv_equals_plain_direct_ingest_forward() -> None:
+    """base = [1, 0, 1, 0] and a zero kernel_projection make both conv branches the plain (residual) path, bit-exact."""
+    from tools.train.nax_draft16.model import nax_draft16_forward_np as fwd
+
+    spec_a = _v2_spec(has_dyn_conv=False)
+    spec_b = _v2_spec()
+    rng = np.random.default_rng(31)
+    raw_a = make_synthetic_weights(spec_a, rng)
+    raw_b = dict(raw_a)
+    ident = np.repeat(np.array([1.0, 0.0, 1.0, 0.0], dtype=np.float32), spec_b.hidden)
+    for l in range(spec_b.layers):
+        for tag in ("attention_conv", "mlp_conv"):
+            raw_b[f"layers.{l}.{tag}.base_kernel"] = ident.copy()
+            raw_b[f"layers.{l}.{tag}.kernel_projection.weight"] = np.zeros((spec_b.conv_kp_dim, spec_b.hidden), np.float32)
+    taps = rne_bf16_np(rng.standard_normal((5, spec_a.fusion_in)).astype(np.float32) * 0.1)
+    x0 = rne_bf16_np(rng.standard_normal((16, spec_a.hidden)).astype(np.float32) * 0.1)
+    la, _, kv_a = fwd(spec_a, _quant_weights(raw_a), taps_ingest_bf=taps, x0_block_bf=x0)
+    lb, _, kv_b = fwd(spec_b, _quant_weights(raw_b), taps_ingest_bf=taps, x0_block_bf=x0)
+    assert kv_a == kv_b == 5
+    assert np.array_equal(la, lb)
+    # ... and the dyn conv really does something once the kernel departs from the identity.
+    raw_c = dict(raw_b)
+    raw_c["layers.0.attention_conv.base_kernel"] = ident * np.float32(0.5)
+    lc, _, _ = fwd(spec_b, _quant_weights(raw_c), taps_ingest_bf=taps, x0_block_bf=x0)
+    assert not np.array_equal(la, lc)
+
+
+def test_direct_kv_ingest_np_writes_only_kv_rows_and_is_incremental() -> None:
+    """Direct ingest = hidden_norm(fc(raw taps)) -> k_norm+RoPE(k_proj) / v_proj per layer; deterministic ring writes."""
+    spec = _v2_spec(has_dyn_conv=False)
+    rng = np.random.default_rng(41)
+    q_w = _quant_weights(make_synthetic_weights(spec, rng))
+    taps = rne_bf16_np(rng.standard_normal((7, spec.fusion_in)).astype(np.float32) * 0.1)
+    _, ring, kv_len = nax_draft16_forward_np(spec, q_w, taps_ingest_bf=taps)
+    assert kv_len == 7
+    for rk, rv in ring:
+        assert np.abs(rk[:7]).sum() > 0 and np.abs(rv[:7]).sum() > 0
+        assert not rk[7:].any() and not rv[7:].any()
+    # Ingesting in two pieces equals one shot (positions continue from kv_len).
+    _, r1, n1 = nax_draft16_forward_np(spec, q_w, taps_ingest_bf=taps[:3])
+    _, r2, n2 = nax_draft16_forward_np(spec, q_w, taps_ingest_bf=taps[3:], ring_kv=r1, kv_len=n1)
+    assert n2 == 7 and all(np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) for a, b in zip(ring, r2))
+
+
+def _perturb_v2_model(model, torch, seed: int = 9) -> None:
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for layer in model.layers:
+            for base in (layer.attn_conv_base, layer.mlp_conv_base):
+                base.add_(0.05 * torch.randn(base.shape, generator=g))
+            for kp in (layer.attn_kp, layer.mlp_kp):
+                kp.weight.copy_(0.02 * torch.randn(kp.weight.shape, generator=g))
+
+
+def test_torch_v2_matches_numpy_reference_and_grads(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
+
+    spec = _v2_spec()
+    torch.manual_seed(5)
+    model = NaxDraft16TorchModel(spec)
+    _perturb_v2_model(model, torch)
+    model.init_qat_scales()
+
+    rng = np.random.default_rng(17)
+    taps_np = rne_bf16_np(rng.standard_normal((4, spec.fusion_in)).astype(np.float32) * 0.1)
+    x0_np = rne_bf16_np(rng.standard_normal((spec.block_size, spec.hidden)).astype(np.float32) * 0.1)
+    with torch.no_grad():
+        logits_torch = model(torch.from_numpy(taps_np)[None], torch.from_numpy(x0_np)[None], qat_enabled=True)[0].numpy()
+
+    raw, scales = model.export_for_pack()
+    lut = np.arange(spec.shortlist_size, dtype=np.uint32)
+    _, q_ref = pack_nax_draft16_bundle(tmp_path / "v2.dynamo", spec, raw, lut, scales_override=scales)
+    logits_np, _, kv_len = nax_draft16_forward_np(
+        spec, {**raw, **q_ref}, taps_ingest_bf=taps_np, x0_block_bf=x0_np
+    )
+    assert kv_len == 4
+    rel = float(np.linalg.norm(logits_torch - logits_np) / max(np.linalg.norm(logits_np), 1e-8))
+    assert rel < 3e-2, rel
+
+    # Gradients reach the conv base kernels, the kernel projections and the (K/V-only) ingest path.
+    model.zero_grad()
+    out = model(torch.from_numpy(taps_np)[None], torch.from_numpy(x0_np)[None], qat_enabled=True)
+    out.square().mean().backward()
+    l0 = model.layers[0]
+    for p in (l0.attn_conv_base, l0.mlp_conv_base, l0.attn_kp.weight, l0.mlp_kp.weight, l0.k_proj.weight, model.fc.weight):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and float(p.grad.abs().sum()) > 0.0
+    assert l0.q_proj.weight.grad is not None  # block path
+    assert model.layers[0].input_layernorm_weight.grad is not None
+
+
+def test_torch_v2_left_pad_invariance() -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.torch_model import NaxDraft16TorchModel
+
+    spec = _v2_spec()
+    torch.manual_seed(3)
+    model = NaxDraft16TorchModel(spec)
+    _perturb_v2_model(model, torch)
+    model.init_qat_scales()
+    rng = np.random.default_rng(5)
+    l_real, l_pad = 5, 24
+    taps = rne_bf16_np(rng.standard_normal((l_real, spec.fusion_in)).astype(np.float32) * 0.1)
+    x0 = torch.from_numpy(rne_bf16_np(rng.standard_normal((spec.block_size, spec.hidden)).astype(np.float32) * 0.1))[None]
+    padded = np.zeros((1, l_pad, spec.fusion_in), dtype=np.float32)
+    padded[:, : l_pad - l_real] = rng.standard_normal((1, l_pad - l_real, spec.fusion_in)) * 3.0
+    padded[0, l_pad - l_real :] = taps
+    valid = torch.zeros(1, l_pad, dtype=torch.bool)
+    valid[0, l_pad - l_real :] = True
+    with torch.no_grad():
+        for qat in (False, True):
+            ref = model(torch.from_numpy(taps)[None], x0, ctx_pos0=0, block_pos0=l_real, qat_enabled=qat)
+            got = model(
+                torch.from_numpy(padded), x0, ctx_valid=valid, ctx_pos0=-(l_pad - l_real), block_pos0=l_real,
+                qat_enabled=qat,
+            )
+            assert float((got - ref).abs().max()) <= 1e-5
+
+
+def test_pack_v2_bundle_roundtrip_fields_and_seed_alignment(tmp_path: Path) -> None:
+    from tools.train.nax_draft16.model import nd16_seed_indices
+
+    spec = _v2_spec()
+    rng = np.random.default_rng(51)
+    w = make_synthetic_weights(spec, rng)
+    lut = np.arange(spec.shortlist_size, dtype=np.uint32)
+    out_file = tmp_path / "nd16_v2.dynamo"
+    hdr, q_ref = pack_nax_draft16_bundle(out_file, spec, w, lut)
+    assert (hdr.flags & QW4_FLAG_DRAFTER_BUNDLE) != 0
+    d = df.read_json_meta(out_file)["drafter"]
+    assert d["direct_kv_ingest"] is True and d["use_group_rms"] is False and d["has_dyn_conv"] is True
+    assert d["conv_group_size"] == 16 and d["conv_kp_dim"] == 32 and d["pre_mixer"] is False
+    assert d["taps"] == [19, 23] and d["block"] == 16
+
+    descs = {t.name: t for t in df.read_tensor_table(out_file)}
+    plan = nd16_seed_indices(spec)
+    for l in range(spec.layers):
+        for tag, key in (("attention_conv", "attn_kp"), ("mlp_conv", "mlp_kp")):
+            base = descs[f"layers.{l}.{tag}.base_kernel"]
+            assert base.dtype == int(df.DTypeId.BF16) and tuple(base.shape) == (4 * spec.hidden,)
+            kp = descs[f"layers.{l}.{tag}.kernel_projection.weight"]
+            assert kp.quant_kind == int(df.QuantKind.DynamoQ_WHT_Int4) and tuple(kp.shape) == (32, spec.hidden)
+            want_seed = (0x5157344E44313600 + plan[f"{l}.{key}"] * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+            assert df.unpack_dynamoq_meta(kp.reserved)["sign_seed"] == want_seed
+            assert q_ref[f"layers.{l}.{tag}.kernel_projection.weight"]["sign_seed"] == want_seed
+
+    # v1 bundles keep their exact JSON (no v2 keys) and tensor set.
+    v1_file = tmp_path / "nd16_v1.dynamo"
+    pack_nax_draft16_bundle(v1_file, _tiny_spec(), make_synthetic_weights(_tiny_spec(), np.random.default_rng(2)),
+                            np.arange(256, dtype=np.uint32))
+    d1 = df.read_json_meta(v1_file)["drafter"]
+    assert not any(k in d1 for k in ("direct_kv_ingest", "use_group_rms", "has_dyn_conv", "conv_group_size", "conv_kp_dim"))
+    assert not any("conv" in t.name for t in df.read_tensor_table(v1_file))
+
+
+def test_torch_sign_seeds_match_pack_seeds_v1_and_v2() -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16.model import nd16_seed_indices
+    from tools.train.nax_draft16.torch_model import DEFAULT_SIGN_SEED_BASE, NaxDraft16TorchModel
+
+    for spec in (_tiny_spec(), _v2_spec()):
+        model = NaxDraft16TorchModel(spec)
+        plan = nd16_seed_indices(spec)
+        for name, mod in model._named_q4_modules():
+            if name == "fc.weight":
+                idx = plan["fc"]
+            elif name == "shortlist_head.weight":
+                idx = plan["head"]
+            else:
+                l = int(name.split(".")[1])
+                idx = plan[
+                    f"{l}."
+                    + (
+                        "qkv" if any(s in name for s in ("q_proj", "k_proj", "v_proj"))
+                        else "o" if "o_proj" in name
+                        else "gu" if any(s in name for s in ("gate_proj", "up_proj"))
+                        else "down" if "down_proj" in name
+                        else "attn_kp" if "attention_conv" in name
+                        else "mlp_kp"
+                    )
+                ]
+            seed = (DEFAULT_SIGN_SEED_BASE + idx * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+            want = df.splitmix64_signs(seed, mod.weight.shape[1]).astype(np.float32)
+            assert np.array_equal(mod.signs.numpy(), want), name
+
+
+# ----------------------------------------------------------------------------------------------- convert_dflash2
+def _write_safetensors(path: Path, tensors: dict) -> None:
+    import json
+    import struct
+
+    from tools.train.nax_draft16 import pack_bf16_np
+
+    header, blobs, off = {}, [], 0
+    for name, arr in tensors.items():
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        b = pack_bf16_np(a)
+        header[name] = {"dtype": "BF16", "shape": list(a.shape), "data_offsets": [off, off + len(b)]}
+        blobs.append(b)
+        off += len(b)
+    hj = json.dumps(header).encode("utf-8")
+    hj += b" " * (-len(hj) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hj)))
+        f.write(hj)
+        for b in blobs:
+            f.write(b)
+
+
+_CONV_VOCAB, _CONV_H, _CONV_MASK = 512, 128, 450
+
+
+def _make_dflash2_fixture(tmp_path: Path) -> tuple[Path, Path, dict, np.ndarray, bytes]:
+    import json
+
+    rng = np.random.default_rng(77)
+    h, inter, layers, kv, heads, taps = _CONV_H, 256, 2, 1, 2, [3, 7]
+
+    def bf(*shape, std=0.05):
+        return rne_bf16_np(rng.standard_normal(shape).astype(np.float32) * std)
+
+    def nrm(n):  # BF16-exact norm weights around 1 (the checkpoint dtype is BF16: round-trips bit-exactly)
+        return rne_bf16_np(np.float32(1.0) + bf(n, std=0.01))
+
+    t: dict[str, np.ndarray] = {
+        "fc.weight": bf(h, len(taps) * h), "hidden_norm.weight": nrm(h), "norm.weight": nrm(h),
+        "candidate_selector.hidden_projection.weight": bf(4, h),
+        "candidate_selector.predecessor_codebook": bf(_CONV_VOCAB, 4),
+        "candidate_selector.successor_codebook": bf(_CONV_VOCAB, 4),
+    }
+    for l in range(layers):
+        p = f"layers.{l}."
+        t[p + "input_layernorm.weight"] = nrm(h)
+        t[p + "post_attention_layernorm.weight"] = nrm(h)
+        t[p + "self_attn.q_norm.weight"] = nrm(128)
+        t[p + "self_attn.k_norm.weight"] = nrm(128)
+        t[p + "self_attn.q_proj.weight"] = bf(heads * 128, h)
+        t[p + "self_attn.k_proj.weight"] = bf(kv * 128, h)
+        t[p + "self_attn.v_proj.weight"] = bf(kv * 128, h)
+        t[p + "self_attn.o_proj.weight"] = bf(h, heads * 128)
+        t[p + "mlp.gate_proj.weight"] = bf(inter, h)
+        t[p + "mlp.up_proj.weight"] = bf(inter, h)
+        t[p + "mlp.down_proj.weight"] = bf(h, inter)
+        for tag in ("attention_conv", "mlp_conv"):
+            t[p + f"{tag}.kernel_projection.weight"] = bf(32, h, std=0.02)
+            base = np.zeros((2, 2, h), dtype=np.float32)
+            base[:, 0, :] = 1.0
+            t[p + f"{tag}.base_kernel"] = rne_bf16_np(base + bf(2, 2, h, std=0.02))
+    ddir = tmp_path / "dflash2"
+    ddir.mkdir()
+    _write_safetensors(ddir / "model.safetensors", t)
+    (ddir / "config.json").write_text(
+        json.dumps(
+            {
+                "hidden_size": h, "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv,
+                "head_dim": 128, "intermediate_size": inter, "vocab_size": _CONV_VOCAB, "rope_theta": 1.0e7,
+                "rms_norm_eps": 1.0e-6, "sliding_window": 512,
+                "dflash_config": {"block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 4,
+                                  "selector_top_k": 16, "mask_token_id": _CONV_MASK, "target_layer_ids": taps},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Target: sharded HF layout; lm_head lives in the 2nd shard behind another tensor (non-zero offset).
+    tdir = tmp_path / "target"
+    tdir.mkdir()
+    lm_head = bf(_CONV_VOCAB, h, std=0.1)
+    _write_safetensors(tdir / "model-00001-of-00002.safetensors", {"model.norm.weight": bf(h)})
+    _write_safetensors(tdir / "model-00002-of-00002.safetensors", {"lm_head.weight": lm_head})
+    (tdir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.norm.weight": "model-00001-of-00002.safetensors",
+                                   "lm_head.weight": "model-00002-of-00002.safetensors"}}),
+        encoding="utf-8",
+    )
+    cfg_bytes = b'{ "model_type":  "qwen4",\n  "hidden_size": 128 }\n'  # odd whitespace: hash must be of the raw bytes
+    (tdir / "config.json").write_bytes(cfg_bytes)
+    return ddir, tdir, t, lm_head, cfg_bytes
+
+
+def test_convert_dflash2_fixture_roundtrip_bundle_and_ckpt(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    import hashlib
+    import json
+
+    from tools.train.nax_draft16 import convert_dflash2 as cv
+    from tools.train.nax_draft16.pack_nd16 import pack_from_checkpoint
+
+    ddir, tdir, src, lm_head, cfg_bytes = _make_dflash2_fixture(tmp_path)
+    out, ckpt = tmp_path / "d2.dynamo", tmp_path / "d2.pt"
+    rc = cv.main(["--drafter", str(ddir), "--target", str(tdir), "--out", str(out), "--save-ckpt", str(ckpt),
+                  "--shortlist", "384", "--block-size", "8"])
+    assert rc == 0
+
+    sha = hashlib.sha256(cfg_bytes).hexdigest()
+    d = df.read_json_meta(out)["drafter"]
+    assert d["target_config_sha256"] == sha and d["kind"] == "nax-draft-16"
+    assert d["shortlist"] == 384 and d["block"] == 8 and d["mask_token_id"] == _CONV_MASK
+    assert d["taps"] == [3, 7] and d["layers"] == 2 and d["pre_mixer"] is False
+    assert d["direct_kv_ingest"] is True and d["use_group_rms"] is False and d["has_dyn_conv"] is True
+    assert d["conv_group_size"] == 16 and d["conv_kp_dim"] == 32 and d["target_hidden"] == _CONV_H
+
+    ck = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+    assert ck["format"] == "nax_draft16_ckpt_v1" and ck["qat_initialized"] is False and ck["step"] == 0
+    assert ck["spec"]["block_size"] == 8 and ck["spec"]["has_dyn_conv"] is True
+    lut = ck["shortlist_lut"].numpy()
+    # forced = 256 single bytes + mask; the rest are the lowest remaining ids (no frequency file).
+    assert lut.tolist() == list(range(383)) + [_CONV_MASK]
+    sd = ck["model"]
+    assert np.array_equal(sd["fc.weight"].numpy(), src["fc.weight"])
+    assert np.array_equal(sd["shortlist_head.weight"].numpy(), lm_head[lut])
+    assert np.array_equal(sd["layers.1.attn_conv_base"].numpy(), src["layers.1.attention_conv.base_kernel"].reshape(-1))
+    assert np.array_equal(sd["layers.0.mlp_kp.weight"].numpy(), src["layers.0.mlp_conv.kernel_projection.weight"])
+    assert np.array_equal(sd["hidden_norm_weight"].numpy(), src["hidden_norm.weight"])
+
+    # The checkpoint packs to exactly the bundle `--out` wrote.
+    packed = tmp_path / "from_ckpt.dynamo"
+    pack_from_checkpoint(ckpt, packed)
+    assert packed.read_bytes() == out.read_bytes()
+
+
+def test_convert_dflash2_shortlist_specials_freq_and_sha_canonicalization(tmp_path: Path) -> None:
+    import json
+
+    from tools.train.nax_draft16 import convert_dflash2 as cv
+
+    # Full-size Qwen4 vocab: 33 chat specials + mask + 256 byte tokens always survive, whatever the frequencies say.
+    vocab = 248320
+    counts = np.zeros(vocab, dtype=np.int64)
+    counts[200_000:200_100] = 10_000  # far above the lowest-id range even for a 65536 shortlist
+    counts[list(QWEN4_CHAT_SPECIALS) + [248077] + list(range(256))] = 0
+    for size in (32768, 65536):
+        lut = cv.build_dflash2_shortlist(vocab, size, 248077, counts)
+        assert lut.shape == (size,) and lut.dtype == np.uint32 and len(np.unique(lut)) == size
+        assert np.all(np.diff(lut.astype(np.int64)) > 0)
+        s = set(lut.tolist())
+        assert set(QWEN4_CHAT_SPECIALS) <= s and 248077 in s and set(range(256)) <= s
+        assert set(range(200_000, 200_100)) <= s  # frequent tokens outrank the lowest-id fill
+    lo = cv.build_dflash2_shortlist(vocab, 32768, 248077)  # no freq: lowest ids + forced
+    assert set(range(32768 - 34)) <= set(lo.tolist()) and 248077 in set(lo.tolist())
+
+    # freq-file loaders: JSON {token: count}, JSON list, .npy
+    (tmp_path / "f.json").write_text(json.dumps({"7": 5, "300": 9}), encoding="utf-8")
+    c = cv.load_freq_file(tmp_path / "f.json", 512)
+    assert c[7] == 5 and c[300] == 9 and c.sum() == 14
+    np.save(tmp_path / "f.npy", np.arange(512, dtype=np.int64))
+    assert np.array_equal(cv.load_freq_file(tmp_path / "f.npy", 512), np.arange(512))
+    with pytest.raises(ValueError):
+        (tmp_path / "bad.json").write_text(json.dumps({"hello": 1}), encoding="utf-8")
+        cv.load_freq_file(tmp_path / "bad.json", 512)
+
+    # Pairing hash: raw bytes, FP8 config hash canonicalised exactly like the C++ helper.
+    assert cv.canonical_target_config_sha256(cv.K35B_FP8_TARGET_CONFIG_SHA256) == cv.K35B_TARGET_CONFIG_SHA256
+    assert cv.canonical_target_config_sha256("ab" * 32) == "ab" * 32
+    assert cv.K35B_TARGET_CONFIG_SHA256.startswith("14f1a743") and cv.K35B_FP8_TARGET_CONFIG_SHA256.startswith("fd8c8182")
+
+
+def test_convert_dflash2_freq_file_and_dims_checks(tmp_path: Path) -> None:
+    import json
+
+    from tools.train.nax_draft16 import convert_dflash2 as cv
+
+    ddir, tdir, _, lm_head, _ = _make_dflash2_fixture(tmp_path)
+    freq = tmp_path / "freq.json"
+    freq.write_text(json.dumps({str(i): 1000 + i for i in range(480, 500)}), encoding="utf-8")
+    info = cv.convert(ddir, tdir, out=tmp_path / "f.dynamo", shortlist=300, block_size=16, freq_file=freq)
+    assert info["block_size"] == 16 and info["shortlist"] == 300
+    # 256 bytes + mask 450 forced; 43 more by frequency rank (the 20 frequent ids 480..499, then lowest ids 256..278).
+    meta = df.read_json_meta(tmp_path / "f.dynamo")["drafter"]
+    assert meta["block"] == 16 and meta["shortlist"] == 300
+    with pytest.raises(ValueError):
+        cv.convert(ddir, tdir, out=tmp_path / "x.dynamo", shortlist=300, block_size=12)
+    with pytest.raises(ValueError):
+        cv.convert(ddir, tdir, shortlist=300)  # neither --out nor --save-ckpt
+
+
+# --------------------------------------------------------------------------------------------- embed loader / train
+def test_load_dynamo_embed_tokens_bf16_and_fitq_int8row_u8(tmp_path: Path) -> None:
+    from tools.train.nax_draft16 import pack_bf16_np
+    from tools.train.nax_draft16.train import load_dynamo_embed_tokens
+
+    rng = np.random.default_rng(6)
+    vocab, hid = 40, 16
+    emb = rne_bf16_np(rng.standard_normal((vocab, hid)).astype(np.float32))
+    kw = dict(model_family=int(df.ModelFamily.QWEN4), tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON))
+    name = "model.language_model.embed_tokens.weight"
+    p_bf = tmp_path / "bf16.dynamo"
+    df.write_v2_bundle(
+        p_bf,
+        [df.TensorInput(name="other", dtype=int(df.DTypeId.BF16), quant_kind=int(df.QuantKind.NONE), shape=(3,),
+                        data=pack_bf16_np(np.ones(3, np.float32))),
+         df.TensorInput(name=name, dtype=int(df.DTypeId.BF16), quant_kind=int(df.QuantKind.NONE), shape=(vocab, hid),
+                        data=pack_bf16_np(emb))],
+        **kw,
+    )
+    ids = np.array([5, 0, 39, 5])
+    assert np.array_equal(load_dynamo_embed_tokens(p_bf, token_ids=ids), emb[ids])
+    assert np.array_equal(load_dynamo_embed_tokens(p_bf), emb)
+    with pytest.raises(IndexError):
+        load_dynamo_embed_tokens(p_bf, token_ids=[vocab])
+
+    # Fitq_Int8Row as written by fitq_to_dynamo / dynamoq: U8 payload biased by +128, F16 scale per row in aux.
+    scales = (np.abs(emb).max(axis=1) / 127.0).astype(np.float16)
+    q = np.clip(np.rint(emb / scales.astype(np.float32)[:, None]), -128, 127).astype(np.int16)
+    u8 = (q + 128).astype(np.uint8)
+    p_i8 = tmp_path / "int8row.dynamo"
+    df.write_v2_bundle(
+        p_i8,
+        [df.TensorInput(name=name, dtype=int(df.DTypeId.U8), quant_kind=int(df.QuantKind.Fitq_Int8Row),
+                        shape=(vocab, hid), data=u8.tobytes(), aux=scales.tobytes())],
+        **kw,
+    )
+    want = q.astype(np.float32) * scales.astype(np.float32)[:, None]
+    assert np.array_equal(load_dynamo_embed_tokens(p_i8, token_ids=ids), want[ids])
+    assert np.array_equal(load_dynamo_embed_tokens(p_i8), want)
+
+
+def test_train_init_ckpt_warm_start_block16_extension_and_metrics(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from tools.train.nax_draft16 import convert_dflash2 as cv
+    from tools.train.nax_draft16 import pack_bf16_np, train_from_taps
+    from tools.train.nax_draft16.pack_nd16 import pack_from_checkpoint
+
+    ddir, tdir, _, _, cfg_bytes = _make_dflash2_fixture(tmp_path)
+    ckpt0 = tmp_path / "init.pt"
+    cv.convert(ddir, tdir, save_ckpt=ckpt0, shortlist=384, block_size=8)
+    sha = cv.target_config_sha256(tdir / "config.json")
+
+    emb = np.random.default_rng(4).standard_normal((_CONV_VOCAB, _CONV_H)).astype(np.float32) * 0.1
+    tgt = tmp_path / "target.dynamo"
+    df.write_v2_bundle(
+        tgt,
+        [df.TensorInput(name="model.language_model.embed_tokens.weight", dtype=int(df.DTypeId.BF16),
+                        quant_kind=int(df.QuantKind.NONE), shape=(_CONV_VOCAB, _CONV_H), data=pack_bf16_np(emb))],
+        model_family=int(df.ModelFamily.QWEN4), tokenizer_kind=int(df.TokenizerKind.QWEN4_HF_TOKENIZER_JSON),
+    )
+    root = tmp_path / "taps"
+    for i in range(3):
+        _write_tap_shard(root / f"shard_{i:04d}", vocab=_CONV_VOCAB, hidden=_CONV_H, n_tok=40, top_k=16, seed=60 + i,
+                         n_chunks=2, tap_layers=(3, 7), sha=sha, pre_mixer=False)
+
+    ckpt_dir, out = tmp_path / "ck", tmp_path / "trained_v2.dynamo"
+    m = train_from_taps(
+        [root], tgt, out, init_ckpt=ckpt0, block_size=16, steps=8, batch_size=2, max_ctx=8, lr=1e-3,
+        qat_start_frac=0.5, device="cpu", seed=1, val_frac=0.2, eval_every=4, save_every=4, ckpt_dir=ckpt_dir,
+        warmup_steps=2, head_lr_mult=3.0, amp=False,
+    )
+    assert m["qat_steps"] > 0 and m["block_size"] == 16 and m["init_ckpt"] == str(ckpt0)
+    v = m["val"]
+    assert all(f"val_top1_d{d}" in v and 0.0 <= v[f"val_top1_d{d}"] <= 1.0 for d in range(1, 16))
+    assert "val_top1_d16" not in v
+    assert 0.0 <= v["val_expected_accept_greedy"] <= 15.0 and 0.0 <= v["val_expected_accept_len"] <= 15.0 + 1e-6
+    d = df.read_json_meta(out)["drafter"]
+    assert d["block"] == 16 and d["direct_kv_ingest"] is True and d["has_dyn_conv"] is True
+    assert d["mask_token_id"] == _CONV_MASK and d["target_config_sha256"] == sha and d["shortlist"] == 384
+
+    ck = torch.load(str(ckpt_dir / "ckpt_last.pt"), map_location="cpu", weights_only=True)
+    assert ck["spec"]["block_size"] == 16 and len(ck["optimizer"]["param_groups"]) == 3
+    assert ck["shortlist_lut"].numpy().tolist() == list(range(383)) + [_CONV_MASK]  # LUT comes from the init ckpt
+    packed = tmp_path / "last.dynamo"
+    pack_from_checkpoint(ckpt_dir / "ckpt_last.pt", packed)
+    assert packed.read_bytes() == out.read_bytes()
+
+    # Resume restores the 3-group optimizer; mismatching head_lr_mult is rejected with a clear error.
+    m2 = train_from_taps(
+        [root], tgt, tmp_path / "resumed.dynamo", init_ckpt=ckpt0, block_size=16, steps=10, batch_size=2, max_ctx=8,
+        lr=1e-3, qat_start_frac=0.5, device="cpu", seed=1, val_frac=0.2, resume=ckpt_dir / "ckpt_last.pt",
+        head_lr_mult=3.0, amp=False,
+    )
+    assert m2["steps"] == 10
+    with pytest.raises(ValueError, match="param groups"):
+        train_from_taps(
+            [root], tgt, tmp_path / "bad.dynamo", init_ckpt=ckpt0, block_size=16, steps=10, batch_size=2, max_ctx=8,
+            lr=1e-3, device="cpu", val_frac=0.2, resume=ckpt_dir / "ckpt_last.pt", head_lr_mult=1.0, amp=False,
+        )
+    # An init checkpoint paired with a different target is refused.
+    bad_ck = torch.load(str(ckpt0), map_location="cpu", weights_only=True)
+    bad_ck["spec"]["target_config_sha256"] = "ee" * 32
+    torch.save(bad_ck, tmp_path / "other_target.pt")
+    with pytest.raises(ValueError, match="target"):
+        train_from_taps([root], tgt, tmp_path / "bad2.dynamo", init_ckpt=tmp_path / "other_target.pt", block_size=16,
+                        steps=2, batch_size=2, max_ctx=8, device="cpu", amp=False)
+
+
+def test_streaming_token_counts_and_truncated_tap_dump_rejected(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from tools.train.nax_draft16.train import _accumulate_token_counts, load_tap_dumps
+
+    shard_dir = tmp_path / "s"
+    _write_tap_shard(shard_dir, vocab=64, hidden=128, n_tok=50, top_k=4, seed=3)
+    shards = load_tap_dumps([shard_dir])
+    got = _accumulate_token_counts(shards, 64, chunk_rows=7)  # tiny chunks exercise the streaming path
+    want = np.zeros(64, dtype=np.int64)
+    sh = shards[0]
+    np.add.at(want, np.asarray(sh.prompt_ids), 1)
+    np.add.at(want, np.asarray(sh.top_ids[:, 0]), 4)
+    np.add.at(want, np.asarray(sh.top_ids[:, 1:]).reshape(-1), 1)
+    assert np.array_equal(got, want)
+    # truncated dumps are rejected up front instead of silently mis-sized
+    (shard_dir / "f_t.bf16").write_bytes(b"\x00" * 10)
+    with pytest.raises(ValueError, match="truncated"):
+        load_tap_dumps([shard_dir])
+
+
+# ------------------------------------------------------------------------------------- gen_onpolicy_corpus.py
+def test_gen_onpolicy_prompts_are_diverse_unique_and_deterministic() -> None:
+    from collections import Counter
+
+    from tools.train.nax_draft16 import gen_onpolicy_corpus as g
+
+    rows = g.build_prompts(1200, seed=0)
+    assert len(rows) == 1200
+    users = [r["user"] for r in rows]
+    assert len({g.normalize(u) for u in users}) == 1200
+    cats = Counter(g.category_of(r["kind"]) for r in rows)
+    assert set(cats) == {"code", "math", "json_api", "diff_edit", "summarization", "logic", "prose", "chat"}
+    assert all(n >= 100 for n in cats.values())
+    assert {r["kind"] for r in rows if r["kind"].startswith("code_")} == {"code_rust", "code_python", "code_cpp", "code_ts"}
+    assert g.build_prompts(1200, seed=0) == rows and g.build_prompts(1200, seed=1) != rows
+
+
+def test_gen_onpolicy_leakage_guard_aborts_on_overlap(tmp_path: Path) -> None:
+    import json
+
+    from tools.train.nax_draft16 import gen_onpolicy_corpus as g
+
+    rows = g.build_prompts(1200, seed=0)
+    users = [r["user"] for r in rows]
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "bench.jsonl").write_text(
+        json.dumps({"question": "How many moons does the planet Neptune have, and what are their names called?"}) + "\n",
+        encoding="utf-8",
+    )
+    g.check_leakage(users, [clean])  # nothing overlaps
+    assert g.main(["--dry-run", "--no-default-leak-roots", "--leak-root", str(clean)]) == 0
+
+    target = max(users, key=len)  # long enough for the 8-word-window path (short prompts are matched exactly)
+    assert len(g.normalize(target).split()) >= 20
+    variants = {
+        "a.jsonl": json.dumps({"id": 1, "prompt": target}) + "\n",                         # exact, nested jsonl field
+        "b.json": json.dumps({"items": [{"q": "Question: " + target + " Answer:"}]}),      # embedded in a bigger string
+        "c.txt": "header line\n" + target.upper() + "\nfooter\n",                          # case / whitespace insensitive
+    }
+    for fname, content in variants.items():
+        d = tmp_path / ("dirty_" + fname.replace(".", "_"))
+        d.mkdir()
+        (d / fname).write_text(content, encoding="utf-8")
+        with pytest.raises(g.LeakageError):
+            g.check_leakage(users, [d])
+        out = tmp_path / f"out_{fname}.jsonl"
+        assert g.main(["--out", str(out), "--no-default-leak-roots", "--leak-root", str(d)]) == 3  # abort, no requests
+        assert not out.exists()
+
+
+def test_gen_onpolicy_transcripts_and_fake_server_run(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from tools.train.nax_draft16 import gen_onpolicy_corpus as g
+
+    assert g.split_thinking({"content": "<think>\nplan it\n</think>\n\nThe answer."}) == ("plan it", "The answer.")
+    assert g.split_thinking({"reasoning_content": " why ", "content": " ans "}) == ("why", "ans")
+    assert g.split_thinking({"content": "just text"}) == (None, "just text")
+    assert g.build_transcript("hi", "yo", "think") == (
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nthink\n</think>\n\nyo<|im_end|>\n"
+    )
+    assert g.build_transcript("hi /no_think", "yo", None, empty_think=True).endswith(
+        "<|im_start|>assistant\n<think>\n\n</think>\n\nyo<|im_end|>\n"
+    )
+    assert g.build_transcript("hi", "yo") == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nyo<|im_end|>\n"
+
+    import itertools
+
+    calls: list[str] = []
+    counter = itertools.count(1)  # next() is atomic under the GIL: every call gets a unique ordinal
+
+    def fake(base_url, user, **kw):
+        calls.append(base_url)
+        n = next(counter)
+        if n % 7 == 0:  # a truncated generation is dropped by default
+            return {"choices": [{"message": {"content": "cut"}, "finish_reason": "length"}]}
+        return {"choices": [{"message": {"content": f"answer {n}", "reasoning_content": f"reason {n}"},
+                             "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(g, "chat_completion", fake)
+    out = tmp_path / "corpus.jsonl"
+    rc = g.main(["--out", str(out), "--n-prompts", "40", "--concurrency", "4", "--no-default-leak-roots",
+                 "--base-url", "http://127.0.0.1:1/v1", "--no-think-frac", "0.0", "--retries", "0"])
+    assert rc == 0 and len(calls) == 40 and all(c == "http://127.0.0.1:1/v1" for c in calls)
+    got = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines()]
+    assert len(got) == 40 - 40 // 7 and set(got[0]) == {"prompt", "kind"}  # every 7th (length-truncated) call dropped
+    for r in got:
+        assert r["prompt"].startswith("<|im_start|>user\n") and r["prompt"].endswith("<|im_end|>\n")
+        assert "<|im_start|>assistant\n<think>\nreason " in r["prompt"] and "</think>\n\nanswer " in r["prompt"]
+
+
+def test_gen_onpolicy_http_client_posts_chat_completions(monkeypatch) -> None:
+    import io
+    import json
+
+    from tools.train.nax_draft16 import gen_onpolicy_corpus as g
+
+    seen = {}
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        seen["url"], seen["body"], seen["timeout"] = req.full_url, json.loads(req.data.decode()), timeout
+        return _Resp(json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode())
+
+    monkeypatch.setattr(g.urllib.request, "urlopen", fake_urlopen)
+    resp = g.chat_completion("http://127.0.0.1:18287/v1/", "hello", model="m", max_tokens=5, temperature=0.5, top_p=0.9,
+                             timeout=7.0)
+    assert resp["choices"][0]["message"]["content"] == "ok"
+    assert seen["url"] == "http://127.0.0.1:18287/v1/chat/completions" and seen["timeout"] == 7.0
+    assert seen["body"]["messages"] == [{"role": "user", "content": "hello"}] and seen["body"]["max_tokens"] == 5
