@@ -131,6 +131,12 @@ FitqOpts fitq_opts_from_env() noexcept {
     o.a8_prefill = env_on("DYNAMO_P6_A8_PREFILL");
     o.gemv_ro1 = !env_on("DYNAMO_NO_P6H_GEMV_RO1");
     o.bm16 = !env_on("DYNAMO_NO_P6H_NAX_BM16");
+    // P6V: the integration names, OR'd with the lane-native names read by the P6V kernel headers.
+    o.p6v_dense_dec = !env_on("DYNAMO_NO_P6V_FITQ_DENSE_DEC") && !env_on("DYNAMO_NO_P6V_FITQ_DENSE");
+    o.p6v_moe_dec = !env_on("DYNAMO_NO_P6V_FITQ_MOE_DEC");
+    o.p6v_moe_pf = !env_on("DYNAMO_NO_P6V_FITQ_MOE_PF") && !env_on("DYNAMO_NO_P6V_MOE_PREFILL");
+    o.p6v_dense_nax = !env_on("DYNAMO_NO_P6V_FITQ_DENSE_NAX") && !env_on("DYNAMO_NO_P6V_FITQ_NAX");
+    o.p6v_fv = !env_on("DYNAMO_NO_P6V_FITQ_FV");
     return o;
 }
 
