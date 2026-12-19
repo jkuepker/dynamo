@@ -170,7 +170,13 @@ struct BuildFpInputs {
     // ---- P6Q (salted ONLY when active: DynamoQ, !strict_rows_exact, not rolled back; every earlier fp unchanged) ----
     bool        p6q_a8_dense      = false; // "P6QD": A8 dense prefill (hc_read_nax a8 -> DqKernels::gemm_nax_a8)
     bool        p6q_a8_moe        = false; // "P6QM": A8 routed-MoE NAX prefill (DqMoeNaxArgs::a8)
+    // ---- P6V FITQ (salted ONLY when != 0, FITQ bundles only: every earlier fingerprint is unchanged) ----
+    // "P6VF" + mask of the live P6V paths that change prompt-pass numerics: 1 dense STRICT GEMV (FitqGemvP6v: other FP32
+    // association; < 16-row / no-NAX prompt passes) | 2 dense NAX (FitqNaxP6vKernels plan) | 4 routed-MoE NAX prefill
+    // (FitqMoePrefillP6v). The routed-MoE decode (FitqMoeP6v) is 0-bit vs the chain it replaces and is never salted.
+    uint32_t    p6v_fitq          = 0;
 };
+inline constexpr uint32_t kP6vFpDenseDec = 1u, kP6vFpDenseNax = 2u, kP6vFpMoePf = 4u;
 Hash256 compute_build_fp(const BuildFpInputs& in);
 
 // P6 spec-mode resolution (§2.4.6 / §2.5): what a requested SpecMode becomes for a given bundle + drafter setup.
@@ -204,8 +210,12 @@ uint32_t qwen4_next_adaptive_k(uint32_t cur, uint32_t proposed, uint32_t accepte
 
 // Expected-throughput optimal draft length k* in [min_k, cap_k] for NAX-Draft-16 given top-2 shortlist
 // probabilities [block_size, 2] (rollback DYNAMO_NO_P6S_ND16_ADAPTIVE_K=1, bounds DYNAMO_P6S_ND16_{MIN,MAX}_K).
+// `ver_ms` (optional, [kMaxTreeRows + 1] indexed by R): the verify-frame cost table; nullptr = the DynamoQ / FP8 M5 Max
+// table (qwen4_nd16_ver_ms(false)).
 uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_size, uint32_t cap_k,
-                                    uint32_t min_k = 3u);
+                                    uint32_t min_k = 3u, const float* ver_ms = nullptr);
+// M5 Max ND16 verify-frame cost (ms) per R = 0..kMaxTreeRows: `fitq` = the FITQ (P6V Fast-Verify) table.
+const float* qwen4_nd16_ver_ms(bool fitq) noexcept;
 
 // Builds a smart greedy TreePlan from ND16 top-2 shortlist candidates (k_star <= 7 prefers linear unless an early
 // branch r <= 2 meets max(branch_thresh, 0.28f); k_star >= 8 allows up to max_br branches at branch_thresh).
@@ -447,6 +457,21 @@ public:
         bool     litetree_on = false, carry_on = false, solospec_on = false, verify_r16_on = false;
     };
     P6tCounters        debug_p6t_counters() const noexcept;
+    // P6V FITQ engagement (tests / A-B). Every counter stays 0 under its rollback (FitqOpts::p6v_*):
+    //   dense_dec   : STRICT dense GEMV dispatches on FitqGemvP6v (hc_fused: with the fused HcWrite epilogue)
+    //   lm_argmax   : greedy plain8 lm_head argmax chunks on FitqGemvP6v (lm_logits: FP32 logits chunks)
+    //   dense_nax   : dense NAX projections on a P6V Stg / Dev route (nax_hc_fused: with the fused HcWrite)
+    //   lm_nax      : greedy plain8 lm_head BM=16 NAX argmax calls (FitqNaxP6vKernels::lm_head_argmax, Dev16)
+    //   moe_dec     : routed-MoE decode / verify row blocks on FitqMoeP6v
+    //   moe_pf      : routed-MoE NAX prefill calls on FitqMoePrefillP6v
+    //   fv_frames   : FITQ verify frames with Fast-Verify open (Fwd::batch_nax)
+    //   *_on        : effective switches after env + bundle / pipeline availability (create)
+    struct P6vCounters {
+        uint64_t dense_dec = 0, hc_fused = 0, lm_argmax = 0, lm_logits = 0, dense_nax = 0, nax_hc_fused = 0;
+        uint64_t lm_nax = 0, moe_dec = 0, moe_pf = 0, fv_frames = 0;
+        bool     dense_dec_on = false, dense_nax_on = false, moe_dec_on = false, moe_pf_on = false, fv_on = false;
+    };
+    P6vCounters        debug_p6v_counters() const noexcept;
 
     // P6T `dynamo-bench --mode nd16-rollout-dump`: greedy NAX-Draft-16 spec generation of `gen_tokens` tokens (the
     // prompt-end pick included) on a fresh slot; every ND16 spec step S records (root_tok, top_k_ids [D, 16],

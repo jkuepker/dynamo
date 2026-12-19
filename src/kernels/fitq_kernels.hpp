@@ -24,6 +24,15 @@
 //   DYNAMO_NO_P6B_FITQ_OPT=1      : disables Phase B opt pack (GPU NAX MoE prefill, coalesced plain8 GEMV split-K,
 //                                   and indirect/split-K/prerot fast MoE decode).
 //   DYNAMO_P6_A8_PREFILL=1        : opt-in A8 prefill (spec §1.6): `int8 x int8 -> int32` for M >= 64 rows.
+//
+// Phase V (P6V) integration switches (parsed here so every consumer — the Qwen4 graph wiring of FitqGemvP6v /
+// FitqMoeP6v / FitqMoePrefillP6v / FitqNaxP6vKernels — reads ONE place; the lane-native names of the kernel headers are
+// honoured as aliases):
+//   DYNAMO_NO_P6V_FITQ_DENSE_DEC=1 (alias DYNAMO_NO_P6V_FITQ_DENSE)  : STRICT dense GEMV + plain8 lm_head stay on gemv()
+//   DYNAMO_NO_P6V_FITQ_MOE_DEC=1                                       : routed-MoE decode/verify stays on moe_decode_fast
+//   DYNAMO_NO_P6V_FITQ_MOE_PF=1    (alias DYNAMO_NO_P6V_MOE_PREFILL)  : routed-MoE prefill stays on moe_nax_gpu
+//   DYNAMO_NO_P6V_FITQ_DENSE_NAX=1 (alias DYNAMO_NO_P6V_FITQ_NAX)     : dense NAX prefill / verify stays on gemm_nax
+//   DYNAMO_NO_P6V_FITQ_FV=1                                            : no FITQ Fast-Verify (verify frames rows-exact)
 
 #include "dynamo/format.hpp"
 #include "dynamo/kernels.hpp"
@@ -92,6 +101,12 @@ struct FitqOpts {
     bool a8_prefill = false;  // DYNAMO_P6_A8_PREFILL
     bool gemv_ro1   = true;   // !DYNAMO_NO_P6H_GEMV_RO1: rot_out == 1 packed GEMV via the barrier-free dyn_fitq_gemv_ro1_* (0-bit)
     bool bm16       = true;   // !DYNAMO_NO_P6H_NAX_BM16: linear() uses the BM=16 tile for rot_out == 1 when M <= 64
+    // P6V integration switches (consumed by the model graph; FitqKernels' own dispatch never reads them).
+    bool p6v_dense_dec = true;  // !DYNAMO_NO_P6V_FITQ_DENSE_DEC (| _FITQ_DENSE)
+    bool p6v_moe_dec   = true;  // !DYNAMO_NO_P6V_FITQ_MOE_DEC
+    bool p6v_moe_pf    = true;  // !DYNAMO_NO_P6V_FITQ_MOE_PF (| DYNAMO_NO_P6V_MOE_PREFILL)
+    bool p6v_dense_nax = true;  // !DYNAMO_NO_P6V_FITQ_DENSE_NAX (| _FITQ_NAX)
+    bool p6v_fv        = true;  // !DYNAMO_NO_P6V_FITQ_FV
 };
 
 FitqOpts fitq_opts_from_env() noexcept;

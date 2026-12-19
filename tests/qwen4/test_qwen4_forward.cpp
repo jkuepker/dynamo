@@ -4163,6 +4163,9 @@ void test_p6_spec_parity(const fs::path& fx) {
             c.spec.mode = m;
             c.spec.sampled_spec = true;
             if (drafter) c.draft_model_path = F.drafter.string();
+            // P6V: FITQ Fast-Verify (tolerance-equal, like P6Q) opens on !strict_rows_exact; the 0-bit off == spec
+            // contract is asserted under strict_rows_exact (the P6Q convention). Engagement: the P6V FV arm below.
+            if (is_fitq) c.strict_rows_exact = true;
             return c;
         };
         std::unique_ptr<Qwen4Engine> off;
@@ -4318,6 +4321,35 @@ void test_p6_spec_parity(const fs::path& fx) {
             CHECK_OK(open_any_engine(cfg_for(SpecMode::Mtp, true), &e));
             if (e) CHECK(e->effective_spec_mode() == SpecMode::SuffixDFlash2);
         }
+        // P6V FITQ Fast-Verify arm (!strict_rows_exact, tolerance-equal): suffix verify frames (R = 8 on the planted
+        // fixed point) open the kFitqNaxP6vPlan cells; DYNAMO_NO_P6V_FITQ_FV=1 keeps every frame rows-exact.
+        if (is_fitq) {
+            // The whole suite may itself run under a P6V rollback (FV, or dense NAX which FV needs): then FV stays off.
+            const char* ev_fv = std::getenv("DYNAMO_NO_P6V_FITQ_FV");
+            const bool fv_rolled_back = ev_fv != nullptr && ev_fv[0] != '\0' && std::strcmp(ev_fv, "0") != 0;
+            for (const bool rollback : {false, true}) {
+                std::unique_ptr<ScopedEnv> se;
+                if (rollback) se = std::make_unique<ScopedEnv>("DYNAMO_NO_P6V_FITQ_FV", "1");
+                EngineConfig c = cfg_for(SpecMode::SuffixOnly, false);
+                c.strict_rows_exact = false;
+                std::unique_ptr<Qwen4Engine> e;
+                CHECK_OK(open_any_engine(c, &e));
+                if (!e) continue;
+                DebugForwardResult got;
+                CHECK_OK(e->debug_forward(ids, o, &got));
+                const Qwen4Engine::P6vCounters vc = e->debug_p6v_counters();
+                std::printf("  [P1a fitq/p6v_fv%s] fv_on %d, fv frames %llu, dense_dec %llu, dense_nax %llu, moe_dec %llu, "
+                            "%zu tokens\n", rollback ? " rollback" : "", int(vc.fv_on),
+                            (unsigned long long)vc.fv_frames, (unsigned long long)vc.dense_dec,
+                            (unsigned long long)vc.dense_nax, (unsigned long long)vc.moe_dec, got.gen_tokens.size());
+                CHECK(got.gen_tokens.size() == 41u);
+                if (rollback || fv_rolled_back || !vc.dense_nax_on) {
+                    CHECK(!vc.fv_on && vc.fv_frames == 0);
+                } else {
+                    CHECK(vc.fv_on && vc.fv_frames > 0);
+                }
+            }
+        }
         // Serving path: greedy == off, metrics; T > 0 sparse Mode B (seeded, deterministic).
         {
             std::unique_ptr<Qwen4Engine> e;
@@ -4465,6 +4497,9 @@ void test_p6i_df_fuse(const fs::path& fx) {
             c.spec.mode = m;
             c.spec.sampled_spec = true;
             if (drafter) c.draft_model_path = F.drafter.string();
+            // P6V: FITQ Fast-Verify (tolerance-equal, like P6Q) opens on !strict_rows_exact; the 0-bit contract is
+            // asserted under strict_rows_exact (the P6Q convention). Engagement: test_p6_spec_parity's FV arm.
+            if (target == F.fitq) c.strict_rows_exact = true;
             return c;
         };
         std::unique_ptr<Qwen4Engine> off;

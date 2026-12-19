@@ -17,6 +17,10 @@
 #include "../../../shaders/qwen4/qw4_nd16.h"
 #include "kernels/qwen4_kernels.hpp"
 #include "kernels/qwen4_nax_kernels.hpp"
+#include "kernels/fitq_gemv_p6v.hpp"
+#include "kernels/fitq_moe_p6v.hpp"
+#include "kernels/fitq_moe_prefill_p6v.hpp"
+#include "kernels/fitq_nax_p6v.hpp"
 
 #include "cache/kv_pool_views.hpp"
 #include "format/fitq_container.hpp"
@@ -331,6 +335,10 @@ Hash256 compute_build_fp(const BuildFpInputs& in) {
         if (in.fitq_nax) salt(kSaltP6FitqNax);
         if (in.fitq_u8direct) salt(kSaltP6FitqU8Direct);
         if (in.a8_prefill) salt(kSaltP6A8);
+        if (in.p6v_fitq != 0u) {
+            salt(0x50365646u);  // "P6VF": P6V FITQ kernels that change prompt-pass numerics (mask)
+            salt(in.p6v_fitq);
+        }
     }
     if (in.dynamoq) {
         salt(kSaltP6DynamoQ);
@@ -418,17 +426,28 @@ constexpr float kNd16VerMs[kMaxTreeRows + 1] = {
     0.0f,  0.0f,  12.4f, 13.8f, 15.2f, 17.0f, 19.1f, 20.8f, 22.2f,
     25.7f, 27.1f, 28.2f, 29.2f, 30.8f, 32.3f, 33.8f, 35.3f,
 };
+// FITQ (P6V wiring: FitqGemvP6v rows-exact R <= 3, FitqNaxP6vKernels Fast-Verify plan R >= 4, FitqMoeP6v routed MoE)
+// verify-frame cost (ms) by R; the adaptive-k picker / LiteTree R* objective use it on FITQ bundles so the chosen k
+// tracks the FITQ verify curve instead of the DynamoQ one. Measured (35B FITQ-5.00bpw, nax-draft-16 v2, M5 Max,
+// DYNAMO_QW4_PROFILE=1 nd16_ver_R wall, fleetq #20241): R = 2 17.67, 4 24.71, 5 28.19, 8 37.63 ms; R = 3 / 6 / 7 linearly
+// interpolated; R = 9..16 extrapolated from R = 8 with the DynamoQ table's per-row increments scaled by 37.6 / 22.2.
+constexpr float kNd16VerMsFitq[kMaxTreeRows + 1] = {
+    0.0f,  0.0f,  17.7f, 21.2f, 24.7f, 28.2f, 31.3f, 34.5f, 37.6f,
+    43.6f, 46.0f, 47.9f, 49.6f, 52.3f, 54.8f, 57.4f, 59.9f,
+};
 } // namespace
 
+const float* qwen4_nd16_ver_ms(bool fitq) noexcept { return fitq ? kNd16VerMsFitq : kNd16VerMs; }
+
 uint32_t qwen4_nd16_pick_adaptive_k(const float* top_probs_2col, uint32_t block_size, uint32_t cap_k,
-                                    uint32_t min_k) {
+                                    uint32_t min_k, const float* ver_ms_in) {
     if (cap_k == 0u || block_size < 2u) return 0u;
     const uint32_t hi = std::min<uint32_t>({cap_k, block_size - 1u, kMaxTreeRows - 1u});
     const uint32_t lo = std::clamp<uint32_t>(min_k, 1u, cap_k);
     if (hi <= lo) return hi;
 
     static constexpr float kFixedMs = 2.0f;
-    const float* ver_ms = kNd16VerMs;
+    const float* ver_ms = ver_ms_in != nullptr ? ver_ms_in : kNd16VerMs;
 
     float p_cum = 1.0f;
     float e_tok = 1.0f;
@@ -616,6 +635,26 @@ struct Qwen4Engine::Impl {
     Qwen4NaxKernels                     nax;     // declared after dev => destroyed before the MetalDevice
     FitqKernels                         fq;      // P6 FITQ kernels (initialised for FITQ bundles only)
     bool                                fitq = false;
+    // ---- P6V FITQ wiring (FITQ bundles only; switches = FitqOpts::p6v_* && pipelines resolved, decided in create) --------
+    //   p6v_dense_dec : STRICT rot_out = 128 dense GEMV (+ fused HcWrite) and the plain8 lm_head (fused greedy argmax /
+    //                   FP32 logits) on FitqGemvP6v (rows-exact R = 1..8; 8-row chunks beyond)
+    //   p6v_moe_dec   : routed-MoE decode / verify on FitqMoeP6v (gu_k4 | gu_k1 mirroring moe_decode_fast's split, 0-bit)
+    //                   with the shared expert * sigmoid(sh_gate) + HcWrite fused into its combine
+    //   p6v_moe_pf    : routed-MoE NAX prefill on FitqMoePrefillP6v (unified mixed-code tiles) + qw4 moe_combine_inv
+    //   p6v_dense_nax : dense NAX projections (prompt passes, Fast-Verify R >= 4) routed by kFitqNaxP6vPlan (Stg / Dev
+    //                   tiles with fused HcWrite; Gemv / Base cells keep the rows-exact / pre-P6V chains), plus the BM=16
+    //                   plain8 lm_head argmax (kFitqNaxP6vLmPlan, R >= 6) in Fast-Verify frames. A8 never (not in plan).
+    //   p6v_fv        : FITQ Fast-Verify frames (needs p6v_dense_nax; !strict_rows_exact; DYNAMO_NO_P6Q_FAST_VERIFY too)
+    FitqGemvP6v                         fq_p6v_dec;
+    FitqMoeP6v                          fq_p6v_moe;
+    FitqMoePrefillP6v                   fq_p6v_pf;
+    FitqNaxP6vKernels                   fq_p6v_nax;
+    bool p6v_dense_dec = false, p6v_moe_dec = false, p6v_moe_pf = false, p6v_dense_nax = false, p6v_fv = false;
+    uint32_t p6v_ws_next = 0, p6v_ws_live = 0;  // FitqGemvP6v workspace ring cursor / slots used since the last barrier
+    bool p6v_wdec_live = false;                 // the decode-once scratch is read by a GEMM encoded since the last barrier
+    std::atomic<uint64_t> c_p6v_dense_dec{0}, c_p6v_hc_fused{0}, c_p6v_lm_argmax{0}, c_p6v_lm_logits{0};
+    std::atomic<uint64_t> c_p6v_dense_nax{0}, c_p6v_nax_hc_fused{0}, c_p6v_lm_nax{0}, c_p6v_moe_dec{0}, c_p6v_moe_pf{0};
+    std::atomic<uint64_t> c_p6v_fv_frames{0};
     DqKernels                           dq;      // P6 Phase C DynamoQ kernels (initialised for DynamoQ bundles only)
     bool                                dynamoq = false;
     bool                                no_dq_shared_rot = false;  // DYNAMO_NO_P6C_DQ_SHARED_ROT=1
@@ -902,6 +941,10 @@ struct Qwen4Engine::Impl {
         MetalBuffer ple_dump;           // lazily allocated: [R, W] BF16 stream after the PLE block (collect)
         MetalBuffer fq_ws;              // P6 FITQ linear workspace (rotated activations + split-K partials)
         MetalBuffer fq_moe_dec_ws;      // P6b fast MoE decode workspace (plan + h_rot + split-K part_gu)
+        // P6V FITQ: FitqGemvP6v workspace ring (self-resetting arrival counters + split partials; zeroed ONCE by alloc_rt,
+        // never shared with any other kernel), plain8 lm_head argmax workspace, decode-once int8 scratch (Dev routes),
+        // BM=16 lm_head NAX argmax workspace, FitqMoeP6v gu [P, 2 d_ff] / y [P, d_model] scratch.
+        MetalBuffer fq_p6v_ws[8], fq_p6v_head_ws, fq_p6v_wdec, fq_p6v_lm_nax_ws, fq_p6v_gu, fq_p6v_y;
         MetalBuffer taps, df_ids;       // P6 DFlash2: AttnNext taps [RX, taps * D] + block ids [8] (drafter only)
         MetalBuffer df_t16_bval, df_t16_bid, df_t16_val, df_t16_id; // P6b DFlash2 GPU top-16 scratch + outputs
         // Phase D Stage D-3 branched tree verify scratch + compacted commit buffers
@@ -1032,6 +1075,15 @@ struct Qwen4Engine::Impl {
     ~Impl() {
         pool_stop(); // joins the PLE workers before any member they read is destroyed
         p6o_print_shadow();
+        if (fitq) {
+            auto u = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load()); };
+            std::fprintf(stderr,
+                         "qwen4: P6V FITQ engagement: dense_dec=%llu (hc_fused %llu) lm_argmax=%llu lm_logits=%llu "
+                         "dense_nax=%llu (hc_fused %llu) lm_nax=%llu moe_dec=%llu moe_pf=%llu fv_frames=%llu\n",
+                         u(c_p6v_dense_dec), u(c_p6v_hc_fused), u(c_p6v_lm_argmax), u(c_p6v_lm_logits),
+                         u(c_p6v_dense_nax), u(c_p6v_nax_hc_fused), u(c_p6v_lm_nax), u(c_p6v_moe_dec),
+                         u(c_p6v_moe_pf), u(c_p6v_fv_frames));
+        }
         if (prof_mode > 0 && (!prof_frames.empty() || !prof_stages.empty())) {
             std::fprintf(stderr, "\n=== DYNAMO_QW4_PROFILE (mode=%d) ===\n", prof_mode);
             if (!prof_frames.empty()) {
@@ -1566,6 +1618,48 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // P6V FITQ wiring (create, after fq.init and before build_fp): effective switches = FitqOpts::p6v_* && the P6V
+    // pipelines resolve (one representative probe per wrapper: every P6V kernel ships in the same shaders/common AIR).
+    Status init_p6v() {
+        const FitqOpts& o = fq.opts();
+        Q4_TRY(fq_p6v_dec.init(*dev));
+        Q4_TRY(fq_p6v_moe.init(*dev));
+        Q4_TRY(fq_p6v_pf.init(*dev, &fq));
+        FitqNaxP6vOpts no = fitq_nax_p6v_opts_from_env();
+        no.enable = no.enable && o.p6v_dense_nax;
+        no.a8 = false;  // A8 misses the 5e-3 gate: never reachable from the graph (no plan cell selects it either)
+        Q4_TRY(fq_p6v_nax.init(*dev, &fq, no));
+        auto has = [this](const char* name) {
+            MetalPipeline p;
+            return dev->get_pipeline(name, &p).ok();
+        };
+        const uint32_t ct8 = fitq_code_info(FitqCode::Plain8)->ct;
+        p6v_dense_dec = o.p6v_dense_dec && fq_p6v_dec.has_kernel(static_cast<FitqP6vKernel>(ct8 * 4u)) &&
+                        fq_p6v_dec.has_kernel(FitqP6vKernel::HeadArgmaxR1) &&
+                        fq_p6v_dec.has_kernel(FitqP6vKernel::HeadLogitsR1);
+        {
+            MetalPipeline p;
+            p6v_moe_dec = o.p6v_moe_dec && fq_p6v_moe.opts().enable &&
+                          fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuK4, &p).ok() &&
+                          fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuK1, &p).ok() &&
+                          fq_p6v_moe.pipeline(FitqMoeP6vKernel::Dn, &p).ok() &&
+                          fq_p6v_moe.pipeline(FitqMoeP6vKernel::Cb, &p).ok();
+            p6v_dense_nax = o.p6v_dense_nax && no.enable && o.nax && nax_ready && !no_nax &&
+                            fq_p6v_nax.pipeline(FitqNaxP6vKernel::BfU8Bm64n128, &p).ok() &&
+                            fq_p6v_nax.pipeline(FitqNaxP6vKernel::BfStgT6Bm16n128, &p).ok();
+        }
+        p6v_moe_pf = o.p6v_moe_pf && o.nax && o.opt && nax_ready && !no_nax &&
+                     has("dyn_fitq_moe_prefill_nax_scan_p6v") && has("dyn_fitq_moe_prefill_nax_gu_m32_p6v");
+        p6v_fv = o.p6v_fv && p6v_dense_nax && !cfg.strict_rows_exact && !no_p6q_fast_verify;
+        std::fprintf(stderr, "qwen4: P6V FITQ dense_dec=%d dense_nax=%d moe_dec=%d moe_pf=%d fast_verify=%d\n",
+                     int(p6v_dense_dec), int(p6v_dense_nax), int(p6v_moe_dec), int(p6v_moe_pf), int(p6v_fv));
+        return Status::Ok();
+    }
+    uint32_t p6v_fp_mask() const noexcept {
+        return (p6v_dense_dec ? kP6vFpDenseDec : 0u) | (p6v_dense_nax ? kP6vFpDenseNax : 0u) |
+               (p6v_moe_pf ? kP6vFpMoePf : 0u);
+    }
+
     void p6_fill_build_fp(BuildFpInputs* b) const {
         b->fitq_container = fitq;
         if (fitq) {
@@ -1573,6 +1667,7 @@ struct Qwen4Engine::Impl {
             b->fitq_nax = o.nax && nax_ready && !no_nax;
             b->fitq_u8direct = o.u8direct;
             b->a8_prefill = o.a8_prefill;
+            b->p6v_fitq = p6v_fp_mask();
         }
         b->dynamoq = dynamoq;
         if (dynamoq) {
@@ -1789,6 +1884,55 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // P6V FITQ scratch (FITQ bundles; every buffer from alloc_rt, i.e. host-zeroed once: the FitqGemvP6v arrival
+    // counters start at 0 and self-reset afterwards). Sized from the loaded FITQ projections:
+    //   fq_p6v_ws[8]      : FitqGemvP6v counters + split partials, max over STRICT rot_out = 128 shapes (plan split)
+    //   fq_p6v_head_ws    : plain8 lm_head fused-argmax counter + per-block (value, id)
+    //   fq_p6v_wdec       : decode-once int8 [n, k] of the largest packed dense weight (Dev64 / Dev16 routes)
+    //   fq_p6v_lm_nax_ws  : BM=16 lm_head NAX argmax workspace for kMaxTreeRows rows (Fast-Verify)
+    //   fq_p6v_gu         : FitqMoeP6v gate_up output [kMaxDecodeBatch * top_k, 2 d_ff] BF16 (y reuses sc.m_ye)
+    Status init_p6v_scratch() {
+        uint64_t gemv_ws = 0, wdec = 0;
+        auto size_lin = [&](const FitqLin& q) {
+            if (!q.valid()) return;
+            const FitqCodeInfo* ci = fitq_code_info(q.w.code);
+            if (ci == nullptr) return;
+            if (p6v_dense_dec && q.w.rot_out == 128u && (q.w.n % kFitqP6vBlock) == 0u) {
+                const FitqP6vPlan pl = fq_p6v_dec.plan(q.w.code, q.w.n, q.w.k);
+                if (pl.split_k != 0u) gemv_ws = std::max(gemv_ws, fitq_p6v_gemv_workspace_bytes(q.w.n, pl.split_k));
+            }
+            if (p6v_dense_nax && !ci->plain) wdec = std::max<uint64_t>(wdec, uint64_t(q.w.n) * q.w.k);
+        };
+        auto size_layer = [&](const LayerWeights& L) {
+            for (const FitqLin* q : {&L.gdn.fq_qkv, &L.gdn.fq_z, &L.gdn.fq_b, &L.gdn.fq_a, &L.gdn.fq_out, &L.attn.fq_q,
+                                     &L.attn.fq_k, &L.attn.fq_v, &L.attn.fq_o, &L.attn.fq_idx_qk, &L.moe.fq_router,
+                                     &L.moe.fq_sh_gate, &L.moe.fq_sh_up, &L.moe.fq_sh_down, &L.moe.fq_sh_gate_scalar}) {
+                size_lin(*q);
+            }
+        };
+        for (const LayerWeights& L : w->layers) size_layer(L);
+        if (w->mtp.present) size_layer(w->mtp.layer);
+        const uint64_t before = scratch_bytes;
+        if (gemv_ws != 0u) {
+            for (MetalBuffer& b : sc.fq_p6v_ws) Q4_TRY(alloc_rt(gemv_ws, &b));
+        }
+        const FitqLin& h = w->fq_lm_head;
+        if (p6v_dense_dec && h.valid() && h.w.code == FitqCode::Plain8 && h.w.rot_out == 1u) {
+            Q4_TRY(alloc_rt(fitq_p6v_head_workspace_bytes(h.w.n), &sc.fq_p6v_head_ws));
+        }
+        if (wdec != 0u) Q4_TRY(alloc_rt(wdec, &sc.fq_p6v_wdec));
+        if (p6v_fv && h.valid() && h.w.code == FitqCode::Plain8 && h.w.rot_out == 1u) {
+            Q4_TRY(alloc_rt(fitq_nax_p6v_argmax_workspace_bytes(kMaxTreeRows, h.w.k, h.w.n), &sc.fq_p6v_lm_nax_ws));
+        }
+        if (p6v_moe_dec) {
+            Q4_TRY(alloc_rt(fitq_moe_p6v_gu_bytes(kMaxDecodeBatch, mc.top_k, mc.moe_inter), &sc.fq_p6v_gu));
+        }
+        std::fprintf(stderr, "qwen4: P6V FITQ scratch %.1f MiB (gemv ring 8 x %.2f MiB, wdec %.1f MiB)\n",
+                     double(scratch_bytes - before) / 1048576.0, double(gemv_ws) / 1048576.0,
+                     double(wdec) / 1048576.0);
+        return Status::Ok();
+    }
+
     Status init_scratch() {
         const uint64_t r = RX;
         const uint64_t Hv = mc.lin_v_heads, C = mc.gdn_conv_dim(), Hq = mc.num_heads, Hk = mc.num_kv_heads;
@@ -1880,6 +2024,15 @@ struct Qwen4Engine::Impl {
         if (nax_ready && !no_nax) {
             uint64_t ws = nax_moe_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter);
             if (fitq) ws = std::max(ws, fitq_moe_workspace_bytes(RX, mc.top_k, D, mc.moe_inter, mc.num_experts));
+            if (fitq && p6v_moe_pf) {
+                // P6V unified-tile MoE prefill (x' FP32, hi/lo BF16 activations, gu, hs, y_sorted for RX rows).
+                const uint64_t pf = fitq_moe_prefill_p6v_workspace_bytes(RX, mc.top_k, D, mc.moe_inter, mc.num_experts);
+                if (pf > ws) {
+                    std::fprintf(stderr, "qwen4: P6V FITQ MoE prefill grows the NAX workspace %.1f -> %.1f MiB\n",
+                                 double(ws) / 1048576.0, double(pf) / 1048576.0);
+                }
+                ws = std::max(ws, pf);
+            }
             if (dynamoq && dq_moe_nax_ready) {
                 ws = std::max(ws, dq_moe_nax_workspace_bytes(RX, mc.top_k, mc.num_experts, D, mc.moe_inter));
             }
@@ -1898,6 +2051,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(alloc_rt(fitq_moe_decode_ws_bytes(std::max<uint32_t>(kMaxTokensPerStep, kMaxDecodeBatch),
                                                      mc.top_k, mc.moe_inter, 4),
                             &sc.fq_moe_dec_ws));
+            Q4_TRY(init_p6v_scratch());
         }
         if (dynamoq) {
             // Rotation slots sized for the widest DynamoQ K; split-K partial slots for the widest fixed split (the
@@ -2555,7 +2709,13 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     // Encoding helpers
     // =========================================================================================================
-    void barrier(StageBarrier b = StageBarrier::DispatchToDispatch) { stream->stage_barrier(b); }
+    void barrier(StageBarrier b = StageBarrier::DispatchToDispatch) {
+        stream->stage_barrier(b);
+        if (b == StageBarrier::DispatchToDispatch) {
+            p6v_ws_live = 0;      // every P6V workspace slot / decode scratch is free again after a dispatch barrier
+            p6v_wdec_live = false;
+        }
+    }
 
     Status commit_wait() {
         uint64_t v = 0;
@@ -2824,17 +2984,90 @@ struct Qwen4Engine::Impl {
         for (DqRot& r : dq_a8_rot) r.valid = false;
     }
 
+    // ---- P6V FITQ helpers ----------------------------------------------------------------------------------------
+    static constexpr uint32_t kP6vWsSlots = 8u;  // == size of Scratch::fq_p6v_ws
+    // STRICT rot_out = 128 dense GEMV on FitqGemvP6v (rows-exact R = 1..8 per dispatch; the plan is fixed per shape).
+    bool p6v_gemv_ok(const FitqLin& q) noexcept {
+        if (!p6v_dense_dec || q.w.rot_out != 128u || (q.w.n % kFitqP6vBlock) != 0u || (q.w.k % 16u) != 0u ||
+            !q.w.out_signs.valid() || fitq_code_info(q.w.code) == nullptr || !sc.fq_p6v_ws[0].valid()) {
+            return false;
+        }
+        const FitqP6vPlan pl = fq_p6v_dec.plan(q.w.code, q.w.n, q.w.k);
+        return pl.split_k != 0u && fitq_p6v_plan_ok(q.w.k, pl) &&
+               sc.fq_p6v_ws[0].size >= fitq_p6v_gemv_workspace_bytes(q.w.n, pl.split_k);
+    }
+    // A FitqGemvP6v workspace slot not touched by any dispatch encoded since the last DispatchToDispatch barrier (two
+    // dispatches that may run concurrently — one projection group, or the 8-row chunks of one projection — must never
+    // share the self-resetting arrival counters / split partials). Wraps with a barrier.
+    BufferView p6v_ws_take() {
+        if (p6v_ws_live >= kP6vWsSlots) barrier();
+        const uint32_t i = p6v_ws_next;
+        p6v_ws_next = (p6v_ws_next + 1u) % kP6vWsSlots;
+        ++p6v_ws_live;
+        return sc.fq_p6v_ws[i].view();
+    }
+    // Greedy plain8 lm_head (rot_out = 1) on FitqGemvP6v: fused argmax / FP32 logits (same logit expression: 0-bit).
+    bool p6v_head_ok() const noexcept {
+        const FitqLin& h = w->fq_lm_head;
+        return p6v_dense_dec && h.valid() && h.w.code == FitqCode::Plain8 && h.w.rot_out == 1u && (h.w.n % 16u) == 0u &&
+               (h.w.k % 16u) == 0u && h.w.k <= fq_kmax && sc.fq_p6v_head_ws.valid() &&
+               sc.fq_p6v_head_ws.size >= fitq_p6v_head_workspace_bytes(h.w.n);
+    }
+    bool can_fq_lm_head_argmax(uint32_t rows) const noexcept {
+        return p6v_head_ok() && rows >= 1u && rows <= kMaxDecodeBatch && rows * 4u <= sc.am_ids.size;
+    }
+    // BM=16 NAX greedy plain8 lm_head argmax (Fast-Verify frames only; kFitqNaxP6vLmPlan Dev16 cells, R >= 6).
+    bool can_fq_nax_lm_head_argmax(uint32_t rows) const noexcept {
+        const FitqLin& h = w->fq_lm_head;
+        return p6v_fv && p6v_dense_nax && fq_p6v_nax.opts().lm_argmax && !cfg.strict_rows_exact && rows >= 6u &&
+               rows <= kMaxTreeRows && rows * 4u <= sc.am_ids.size &&
+               kFitqNaxP6vLmPlan[fitq_nax_p6v_row_class(rows)] == static_cast<uint8_t>(FitqNaxP6vRoute::Dev16) &&
+               h.valid() && h.w.code == FitqCode::Plain8 && h.w.rot_out == 1u && (h.w.k % 128u) == 0u &&
+               sc.fq_p6v_lm_nax_ws.valid() &&
+               sc.fq_p6v_lm_nax_ws.size >= fitq_nax_p6v_argmax_workspace_bytes(rows, h.w.k, h.w.n);
+    }
+    static FitqNaxP6vTile p6v_tile(FitqNaxP6vRoute r, uint32_t rot_out) noexcept {
+        const bool bm16 = r == FitqNaxP6vRoute::Stg16 || r == FitqNaxP6vRoute::Dev16;
+        if (rot_out == 128u) return bm16 ? FitqNaxP6vTile::Bm16n128 : FitqNaxP6vTile::Bm64n128;
+        return bm16 ? FitqNaxP6vTile::Bm16n64 : FitqNaxP6vTile::Bm64n64;
+    }
+    static bool p6v_nax_route(FitqNaxP6vRoute r) noexcept {
+        return r == FitqNaxP6vRoute::Stg64 || r == FitqNaxP6vRoute::Stg16 || r == FitqNaxP6vRoute::Dev64 ||
+               r == FitqNaxP6vRoute::Dev16;
+    }
+    FitqNaxP6vHc p6v_hc() const noexcept {
+        FitqNaxP6vHc hc{};
+        hc.x = sc.X.view(); hc.inj = sc.inj.view(); hc.hc_count = HC; hc.hc_row_stride = W; hc.inj_stride = HC;
+        return hc;
+    }
+
     // y[rows, n] = W x for a FITQ projection. `strict` forces the STRICT rows-exact GEMV (<= 8-row chunks; bitwise
     // equal to 1-row decode); otherwise the FAST NAX tier (A8 under DYNAMO_P6_A8_PREFILL for >= 64 rows).
     // hc_fuse: HcWrite of y into sc.X afterwards (== the BF16 fused epilogue, which shares qw4_hc_write_elem).
+    // P6V: the STRICT GEMV runs on FitqGemvP6v (rot_out = 128; HcWrite fused into its epilogue); NAX passes (and, with
+    // `fv`, Fast-Verify frames of a strict call site) take the kFitqNaxP6vPlan route: Stg / Dev cells run the P6V BF16
+    // GEMMs on the shared tier-1 rotation (HcWrite fused), Gemv cells the rows-exact chain, Base cells the pre-P6V chain.
     Status fq_linear(bool strict, const BufferView& x, const FitqLin& q, const BufferView& y, uint32_t rows,
-                     bool hc_fuse = false, bool out_f32 = false, uint32_t y_stride = 0) {
+                     bool hc_fuse = false, bool out_f32 = false, uint32_t y_stride = 0, bool fv = false) {
         const FitqOpts& o = fq.opts();
         const uint32_t K = q.w.k, N = q.w.n;
         if (K > fq_kmax || N > fq_nmax || rows > RX) return Status::Err(ErrorCode::InvalidArgument, "qwen4 fitq: workspace");
         if (!o.nax) strict = true;
         const bool a8 = !strict && o.a8_prefill && rows >= kFitqA8MinRows && K % kFitqA8Block == 0 &&
                         (q.rot_in == 256 || q.rot_in == 2048);
+        FitqNaxP6vRoute p6r = FitqNaxP6vRoute::Base;
+        if (p6v_dense_nax && !a8 && (!strict || (fv && p6v_fv))) {
+            FitqNaxP6vLinearArgs la{};
+            la.w = q.w; la.rows = rows; la.rot_in = q.rot_in; la.out_f32 = out_f32;
+            if (hc_fuse) la.hc = p6v_hc();
+            p6r = fq_p6v_nax.resolve_route(la);
+            if (p6v_nax_route(p6r)) {
+                strict = false;                       // P6V BF16 NAX GEMM (prompt pass or Fast-Verify cell)
+            } else if (p6r == FitqNaxP6vRoute::Gemv) {
+                strict = true;                        // measured rows-exact cell: the STRICT GEMV chain
+            }                                         // Base: keep the caller's tier (pre-P6V chain)
+        }
+        const bool p6nax = !strict && p6v_nax_route(p6r);
         const uint32_t tier = strict ? 0u : (a8 ? 2u : 1u);
         const FqWs ws = fq_carve(rows, K);
         const bool hit = fq_rot.valid && fq_rot.x_addr == x.gpu_addr && fq_rot.sign_id == q.sign_id &&
@@ -2860,7 +3093,34 @@ struct Qwen4Engine::Impl {
         }
         const uint32_t ys = y_stride ? y_stride : N;
         const uint32_t esz = out_f32 ? 4u : 2u;
-        if (tier == 0) {
+        bool hc_done = false;
+        if (tier == 0 && p6v_gemv_ok(q) && (ys % 4u) == 0u) {
+            // P6V STRICT GEMV: one dispatch per <= 8-row chunk, each on its own workspace slot (no barrier between
+            // chunks); the HcWrite residual writers (gdn_out / attn_o) fuse X += y * inj into the epilogue.
+            const bool hc = hc_fuse && !out_f32;
+            const FitqCodeInfo* ci = fitq_code_info(q.w.code);
+            for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
+                const uint32_t Rr = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
+                FitqP6vGemvArgs g{};
+                g.code = q.w.code; g.streams = q.w.streams; g.s_row = q.w.s_row; g.out_signs = q.w.out_signs;
+                g.x_rot = ws.x_rot.slice(uint64_t(t0) * K * 4, uint64_t(Rr) * K * 4);
+                g.y = y.slice(uint64_t(t0) * ys * esz, uint64_t(Rr) * ys * esz);
+                g.rows = Rr; g.n = N; g.k = K; g.x_stride = K; g.y_stride = ys;
+                g.unit = ci->plain ? 1.0f : q.w.unit;  // plain8 carries no unit (== FitqKernels::gemv)
+                g.out_f32 = out_f32;
+                g.epilogue = hc ? FitqEpilogueMode::HcWrite : FitqEpilogueMode::Store;
+                if (hc) {
+                    g.hc_x = sc.X.view(uint64_t(t0) * W * 2u, uint64_t(Rr) * W * 2u);
+                    g.hc_inj = sc.inj.view(uint64_t(t0) * HC * 2u, uint64_t(Rr) * HC * 2u);
+                    g.hc_count = HC; g.hc_x_stride = W; g.inj_stride = HC;
+                }
+                g.workspace = p6v_ws_take();
+                Q4_TRY(fq_p6v_dec.gemv(*stream, g));
+            }
+            c_p6v_dense_dec.fetch_add(1, std::memory_order_relaxed);
+            if (hc) c_p6v_hc_fused.fetch_add(1, std::memory_order_relaxed);
+            hc_done = hc;
+        } else if (tier == 0) {
             // Fixed per-(N, K) split-K (never depends on Rr) to saturate 40 GPU cores on R=1..8 decode without
             // breaking rows-exact parity.
             uint32_t sk = 1u;
@@ -2887,6 +3147,41 @@ struct Qwen4Engine::Impl {
             g.w = q.w; g.act = FitqA8Act{ws.q, ws.s_x, ws.qsum, K}; g.y = y; g.rows = rows; g.y_stride = ys;
             g.out_f32 = out_f32;
             Q4_TRY(fq.gemm_nax_a8(*stream, g));
+        } else if (p6nax) {
+            // P6V BF16 NAX GEMM on the tier-1 rotation (x' BF16 + row sums, identical producer to the pre-P6V chain).
+            const FitqCodeInfo* ci = fitq_code_info(q.w.code);
+            FitqNaxP6vRoute r = p6r;
+            bool dev = r == FitqNaxP6vRoute::Dev64 || r == FitqNaxP6vRoute::Dev16;
+            FitqNaxP6vGemmArgs g{};
+            g.w = q.w.streams;
+            if (dev && !ci->plain) {
+                if (!sc.fq_p6v_wdec.valid() || sc.fq_p6v_wdec.size < uint64_t(N) * K) {
+                    r = r == FitqNaxP6vRoute::Dev64 ? FitqNaxP6vRoute::Stg64 : FitqNaxP6vRoute::Stg16;  // same BM
+                    dev = false;
+                } else {
+                    // Decode-once int8 scratch: a GEMM of this group may still read it -> barrier before rewriting.
+                    if (p6v_wdec_live) barrier();
+                    const BufferView wd = sc.fq_p6v_wdec.view(0, uint64_t(N) * K);
+                    Q4_TRY(fq_p6v_nax.decode_i8(*stream, q.w, wd));
+                    barrier();
+                    g.w = wd;
+                    p6v_wdec_live = true;
+                }
+            }
+            g.op = !dev ? FitqNaxP6vOp::BfStg : (ci->plain ? FitqNaxP6vOp::BfU8 : FitqNaxP6vOp::BfI8);
+            g.tile = p6v_tile(r, q.w.rot_out);
+            g.code = q.w.code; g.s_row = q.w.s_row; g.out_signs = q.w.out_signs;
+            g.a = ws.x_bf16; g.rs = ws.row_sums; g.y = y;
+            if (hc_fuse && !out_f32 && fq_p6v_nax.opts().hc_fuse) {
+                g.hc = p6v_hc();
+                hc_done = true;
+            }
+            g.rows = rows; g.n = N; g.k = K; g.x_stride = K; g.y_stride = ys; g.rot_out = q.w.rot_out;
+            g.unit = q.w.unit; g.out_f32 = out_f32;
+            Q4_TRY(fq_p6v_nax.gemm(*stream, g));
+            c_p6v_dense_nax.fetch_add(1, std::memory_order_relaxed);
+            if (hc_done) c_p6v_nax_hc_fused.fetch_add(1, std::memory_order_relaxed);
+            if (p6q_fv_frame) p6q_fv_hit = true;
         } else {
             const FitqCodeInfo* ci = fitq_code_info(q.w.code);
             FitqGemmNaxArgs g{};
@@ -2896,7 +3191,7 @@ struct Qwen4Engine::Impl {
             g.u8_direct = ci != nullptr && ci->plain && o.u8direct && K % 128 == 0;
             Q4_TRY(fq.gemm_nax(*stream, g, out_f32, K, ys));
         }
-        if (hc_fuse) {
+        if (hc_fuse && !hc_done) {
             barrier();
             HcWriteArgs hw{};
             hw.x = sc.X.view(); hw.y = y; hw.inj = sc.inj.view(); hw.rows = rows; hw.d_model = D; hw.hc_count = HC;
@@ -2909,7 +3204,8 @@ struct Qwen4Engine::Impl {
     // Projection dispatch: FITQ when the bundle quantised this projection, else the BF16 proj() (NAX | GEMV).
     Status lin(const Fwd& f, const BufferView& x, const FitqLin& q, const BufferView& wt, const BufferView& y,
                uint32_t rows, uint32_t n, uint32_t kk, bool hc_fuse = false) {
-        if (q.valid()) return fq_linear(!f.nax, x, q, y, rows, hc_fuse);
+        // f.batch_nax on a FITQ bundle == a P6V Fast-Verify frame (p6q_fast_verify_on's FITQ arm).
+        if (q.valid()) return fq_linear(!f.nax, x, q, y, rows, hc_fuse, false, 0, f.batch_nax);
         return proj(f, x, wt, y, rows, n, kk, hc_fuse);
     }
     // Rows-exact (never NAX) variant: router / shared gate scalar / any GEMV-only site.
@@ -3152,7 +3448,9 @@ struct Qwen4Engine::Impl {
     }
 
     // F32 lm_head logits of `rows` rows of x (BF16 [rows, D]) -> out [rows, V] (rows-exact on both tiers).
+    // (FITQ bundles: the P6V BM=16 plain8 NAX argmax, Fast-Verify frames only — see can_fq_nax_lm_head_argmax.)
     bool can_dq_nax_lm_head_argmax(uint32_t rows) noexcept {
+        if (w->fitq) return p6q_fv_frame && can_fq_nax_lm_head_argmax(rows);
         return !no_p6j_batch_lm_nax && !dq.opts().strict_rows_exact && dq.opts().nax && dq.opts().p6f_dq_nax_bm16 &&
                rows >= 6u && rows <= kMaxDecodeBatch && w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u &&
                dq.has_kernel(DqKernel::NaxBm16ArgmaxI8) &&
@@ -3161,6 +3459,18 @@ struct Qwen4Engine::Impl {
     Status head_nax_argmax_greedy(const BufferView& x, uint32_t rows) {
         if (p6q_fv_frame) p6q_fv_hit = true;  // P6Q fast verify: BM=16 NAX lm_head argmax
         fq_reset();
+        if (w->fitq) {
+            // P6V: plain8 lm_head BM=16 NAX tile with the fused per-tile argmax + block reduce (lowest id on ties).
+            FitqNaxP6vArgmaxArgs a{};
+            a.w = w->fq_lm_head.w; a.x = x; a.sign_in = w->fq_lm_head.sign_in;
+            a.out_id = sc.am_ids.view(0, uint64_t(rows) * 4u); a.out_val = sc.am_vals.view(0, uint64_t(rows) * 4u);
+            a.workspace = sc.fq_p6v_lm_nax_ws.view();
+            a.rows = rows; a.x_stride = D; a.rot_in = w->fq_lm_head.rot_in; a.route = FitqNaxP6vRoute::Dev16;
+            const Status s = fq_p6v_nax.lm_head_argmax(*stream, a);
+            if (s.ok()) c_p6v_lm_nax.fetch_add(1, std::memory_order_relaxed);
+            fq_reset();
+            return s;
+        }
         BufferView xt;
         Q4_TRY(dq_rotate(x, w->dq_lm_head, rows, 1u, &xt));
         DqGemmNaxArgmaxArgs a{};
@@ -3176,14 +3486,52 @@ struct Qwen4Engine::Impl {
         fq_reset();
         return s;
     }
+    // (FITQ bundles: the P6V fused plain8 argmax, rows-exact; a Fast-Verify frame whose BM=16 NAX head applies skips it.)
     bool can_dq_lm_head_argmax(uint32_t rows) const noexcept {
+        if (w->fitq) return can_fq_lm_head_argmax(rows) && !(p6q_fv_frame && can_fq_nax_lm_head_argmax(rows));
         const uint32_t max_r = (!no_p6m_lm_argmax_r8 && k.opts().p6m_lm_argmax_r8 && k.opts().p6h_decode_fuse) ? 8u : 4u;
         return !no_p6h_decode_fuse && k.opts().p6h_decode_fuse && rows >= 1u && rows <= max_r &&
                w->dq_lm_head.valid() && w->dq_lm_head.w.bits == 8u && dq_gemv_split_k(V, D, 8u) == 1u &&
                dq_gemv_sg_split(V, D, 8u, 1u) == 1u &&
                sc.logits.size >= dq_lm_head_argmax_scratch_bytes(rows, V);
     }
+    // FITQ plain8 lm_head on FitqGemvP6v: STRICT σ rotation, then <= 8-row chunks of the fused argmax kernel (one
+    // shared workspace -> a barrier between chunks) or of the FP32 logits kernel (same logit expression).
+    Status fq_head_p6v(const BufferView& x, uint32_t rows, const BufferView* logits_out) {
+        const FitqLin& h = w->fq_lm_head;
+        const uint32_t K = h.w.k, N = h.w.n;
+        fq_reset();
+        const FqWs ws = fq_carve(rows, K);
+        FitqRotInArgs r{};
+        r.x = x; r.sign_bits = h.sign_in; r.x_rot = ws.x_rot; r.rows = rows; r.cols = K; r.rot_in = h.rot_in;
+        r.x_stride = D; r.out_stride = K;
+        Q4_TRY(fq.rot_in(*stream, r));
+        barrier();
+        for (uint32_t t0 = 0; t0 < rows; t0 += kMaxTokensPerStep) {
+            const uint32_t Rr = std::min<uint32_t>(kMaxTokensPerStep, rows - t0);
+            if (t0 > 0 && logits_out == nullptr) barrier();  // the argmax counter / block slots are reused
+            FitqP6vHeadArgs a{};
+            a.streams = h.w.streams; a.s_row = h.w.s_row;
+            a.x_rot = ws.x_rot.slice(uint64_t(t0) * K * 4, uint64_t(Rr) * K * 4);
+            a.rows = Rr; a.n = N; a.k = K; a.x_stride = K; a.y_stride = N;
+            a.unit = 1.0f;  // plain8: no unit scale (the kernel passes a.unit through verbatim)
+            if (logits_out != nullptr) {
+                a.logits = logits_out->slice(uint64_t(t0) * N * 4, uint64_t(Rr) * N * 4);
+                Q4_TRY(fq_p6v_dec.lm_head_logits(*stream, a));
+                c_p6v_lm_logits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                a.workspace = sc.fq_p6v_head_ws.view();
+                a.out_id = sc.am_ids.view(uint64_t(t0) * 4u, uint64_t(Rr) * 4u);
+                a.out_val = sc.am_vals.view(uint64_t(t0) * 4u, uint64_t(Rr) * 4u);
+                Q4_TRY(fq_p6v_dec.lm_head_argmax(*stream, a));
+                c_p6v_lm_argmax.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        fq_reset();
+        return Status::Ok();
+    }
     Status head_argmax_greedy(const BufferView& x, uint32_t rows) {
+        if (w->fitq) return fq_head_p6v(x, rows, nullptr);
         fq_reset();
         BufferView xt;
         Q4_TRY(dq_rotate(x, w->dq_lm_head, rows, 0u, &xt));
@@ -3214,6 +3562,8 @@ struct Qwen4Engine::Impl {
             return s;
         }
         if (w->fq_lm_head.valid()) {
+            // P6V: the same logit expression as the fused greedy argmax (logits + argmax == fused argmax, 0-bit).
+            if (p6v_head_ok() && rows * uint64_t(V) * 4u <= out.size) return fq_head_p6v(x, rows, &out);
             fq_reset();
             const Status s = fq_linear(true, x, w->fq_lm_head, out, rows, false, /*out_f32=*/true);
             fq_reset();
@@ -3231,7 +3581,12 @@ struct Qwen4Engine::Impl {
     // P6R: the frame gate is p6r_fv_min_rows (default 4, DYNAMO_P6R_FV_MIN_ROWS; P6Q shipped 6). It only opens the frame:
     // each route below still applies its own crossover (dq_nax_bm16_min_rows, hc_batch_min_eff(), the BM=16 lm_head's
     // R >= 6), so R = 4 / 5 frames stay exact until a route's crossover reaches them.
+    // P6V FITQ arm: p6v_fv (FitqOpts::p6v_fv && p6v_dense_nax && !cfg.strict_rows_exact && !DYNAMO_NO_P6Q_FAST_VERIFY,
+    // decided in init_p6v — NOT dq.opts(), whose strict_rows_exact defaults to true on non-DynamoQ bundles). It opens the
+    // trunk dense projections to the kFitqNaxP6vPlan Fast-Verify cells (R >= 4), the BM=16 plain8 lm_head argmax
+    // (R >= 6) and the T16x64 NAX HcRead past its crossover; router / shared / routed experts stay rows-exact.
     bool p6q_fast_verify_on(uint32_t rows) const noexcept {
+        if (fitq) return p6v_fv && !no_nax && rows >= p6r_fv_min_rows && rows <= kMaxTreeRows;
         return dynamoq && !no_p6q_fast_verify && !no_nax && !no_p6i_batch_nax && !dq.opts().strict_rows_exact &&
                dq.opts().nax && dq.opts().p6f_dq_nax_bm16 && !no_dq_shared_rot && !dq.opts().a8_prefill &&
                rows >= p6r_fv_min_rows && rows <= kMaxDecodeBatch;
@@ -3263,6 +3618,7 @@ struct Qwen4Engine::Impl {
     void p6q_fv_begin(bool on) noexcept {
         p6q_fv_frame = on;
         p6q_fv_hit = false;
+        if (on && fitq) c_p6v_fv_frames.fetch_add(1, std::memory_order_relaxed);
     }
     void p6q_fv_end() noexcept {
         if (p6q_fv_frame && p6q_fv_hit) c_p6q_fast_verify.fetch_add(1, std::memory_order_relaxed);
@@ -3273,10 +3629,16 @@ struct Qwen4Engine::Impl {
     // FITQ routed MoE (STRICT, <= 8-row chunks, any pass size): router -> route -> shared expert -> fused gate_up
     // (σ_gu rotation shared with the shared expert when the sign record is the same) -> per-expert down ->
     // Qwen4 moe_combine (ascending expert id + shared + HcWrite), identical combine semantics to the FP8 path.
-    Status encode_moe_fitq(const Fwd& f, const LayerWeights& L, uint32_t l) {
+    // P6V: prompt passes on FitqMoePrefillP6v (unified mixed-code tiles) and decode / verify blocks on FitqMoeP6v (gate_up
+    // + down + combine with the shared expert * sigmoid(sh_gate) + HcWrite fused); DYNAMO_QW4_PROFILE=2 splits the layer
+    // into "moe_fq_sh" (router + shared expert) and "moe_fq" (routed experts + combine) instead of leaking it into the
+    // next layer's hc_read_1 (or the final mixer).
+    Status encode_moe_fitq(const Fwd& f_in, const LayerWeights& L, uint32_t l) {
         const MoeWeights& Mw = L.moe;
         const FitqMoeWeights& X = Mw.fq_experts;
-        const uint32_t rows = f.rows, E = mc.num_experts, K = mc.top_k, Is = mc.shared_inter, Iff = mc.moe_inter;
+        const uint32_t rows = f_in.rows, E = mc.num_experts, K = mc.top_k, Is = mc.shared_inter, Iff = mc.moe_inter;
+        Fwd f = f_in;
+        f.batch_nax = false;  // Fast-Verify covers the trunk projections only: the shared expert stays rows-exact
         fq_reset();
         Q4_TRY(lin_strict(sc.x_in.view(), Mw.fq_router, Mw.router, sc.m_logits.view(), rows, E, D));
         Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
@@ -3291,20 +3653,37 @@ struct Qwen4Engine::Impl {
         fq_reset();
         Q4_TRY(lin(f, sc.m_shh.view(), Mw.fq_sh_down, Mw.sh_down, sc.m_sho.view(), rows, D, Is));
         barrier();
+        Q4_TRY(prof_split("moe_fq_sh"));
         // Shared/routed experts: GPU-driven NAX prefill on >= 16-row passes when opt is active,
         // else rows-exact <= 8-row decode (fast indirect/split-K/prerot or legacy P6b loop under NO_P6B_FITQ_OPT).
         if (f.nax && fq.opts().nax && fq.opts().opt && E <= 1024u && (Iff % 256u) == 0u && (D % 128u) == 0u &&
             sc.nax_ws.valid()) {
             fq_reset();
-            FitqMoeNaxGpuArgs ga{};
-            ga.x = sc.x_in.view(); ga.sign_gu = X.sign_gu; ga.ids = sc.m_ids.view(); ga.weights = sc.m_w.view();
-            ga.gate_up_refs = X.gate_up_refs; ga.down_refs = X.down_refs; ga.out = sc.y.view();
-            ga.workspace = sc.nax_ws.view(); ga.tokens = rows; ga.top_k = K; ga.n_experts = E;
-            ga.d_model = D; ga.d_ff = Iff; ga.x_stride = D; ga.out_stride = D; ga.rot_gu = X.rot_gu;
-            ga.ct_mask_gu = X.ct_mask_gu; ga.ct_mask_dn = X.ct_mask_dn; ga.act = FitqMoeActivation::SiluSwiglu;
-            ga.skip_combine = true;
             BufferView y_sorted, inv;
-            Q4_TRY(fq.moe_nax_gpu(*stream, ga, &y_sorted, &inv));
+            const bool pf_p6v = p6v_moe_pf && (D % 256u) == 0u && X.rot_gu != 0u && (D % X.rot_gu) == 0u &&
+                                sc.nax_ws.size >= fitq_moe_prefill_p6v_workspace_bytes(rows, K, D, Iff, E);
+            if (pf_p6v) {
+                FitqMoePrefillP6vArgs pa{};
+                pa.x = sc.x_in.view(); pa.sign_gu = X.sign_gu; pa.ids = sc.m_ids.view(); pa.weights = sc.m_w.view();
+                pa.gate_up_refs = X.gate_up_refs; pa.down_refs = X.down_refs; pa.out = sc.y.view();
+                pa.workspace = sc.nax_ws.view(); pa.tokens = rows; pa.top_k = K; pa.n_experts = E;
+                pa.d_model = D; pa.d_ff = Iff; pa.x_stride = D; pa.out_stride = D; pa.rot_gu = X.rot_gu;
+                pa.act = FitqMoeActivation::SiluSwiglu; pa.skip_combine = true;  // shared + HcWrite: moe_combine_inv
+                FitqMoePrefillP6vViews v{};
+                Q4_TRY(fq_p6v_pf.run(*stream, pa, &v));
+                y_sorted = v.y_sorted;
+                inv = v.inv;
+                c_p6v_moe_pf.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                FitqMoeNaxGpuArgs ga{};
+                ga.x = sc.x_in.view(); ga.sign_gu = X.sign_gu; ga.ids = sc.m_ids.view(); ga.weights = sc.m_w.view();
+                ga.gate_up_refs = X.gate_up_refs; ga.down_refs = X.down_refs; ga.out = sc.y.view();
+                ga.workspace = sc.nax_ws.view(); ga.tokens = rows; ga.top_k = K; ga.n_experts = E;
+                ga.d_model = D; ga.d_ff = Iff; ga.x_stride = D; ga.out_stride = D; ga.rot_gu = X.rot_gu;
+                ga.ct_mask_gu = X.ct_mask_gu; ga.ct_mask_dn = X.ct_mask_dn; ga.act = FitqMoeActivation::SiluSwiglu;
+                ga.skip_combine = true;
+                Q4_TRY(fq.moe_nax_gpu(*stream, ga, &y_sorted, &inv));
+            }
             barrier();
             NaxMoeCombineInvArgs ca{};
             ca.y_sorted = y_sorted; ca.inv = inv; ca.ids = sc.m_ids.view();
@@ -3319,6 +3698,7 @@ struct Qwen4Engine::Impl {
                 barrier(StageBarrier::BlitToDispatch);
             }
             barrier();
+            Q4_TRY(prof_split("moe_fq"));
             return Status::Ok();
         }
         // Routed experts decode / verify: σ_gu rotation of x (STRICT FP32).
@@ -3336,8 +3716,45 @@ struct Qwen4Engine::Impl {
         const uint32_t dec_sk = (D >= 1024u && ((D / 16u) % 4u) == 0u) ? 4u : 1u;
         const uint32_t blk = fast_dec ? std::min<uint32_t>(kMaxDecodeBatch, std::max<uint32_t>(1u, 128u / K))
                                       : kMaxTokensPerStep;
+        // P6V: gate_up k4 mirrors moe_decode_fast(split_k = 4) and gate_up k1 the per-code strict chain, both 0-bit with
+        // the qw4 moe_combine (expert order + shared * sigmoid(sh_gate) + HcWrite) fused into the third dispatch. A block
+        // whose pre-P6V chain was moe_decode_fast with split_k = 1 keeps it (no bitwise twin).
+        const bool p6v_dec_geom = p6v_moe_dec && K <= 8u && (Iff % 256u) == 0u && Iff <= 512u && (D % 128u) == 0u &&
+                                  sc.fq_p6v_gu.valid();
         for (uint32_t t0 = 0; t0 < rows; t0 += blk) {
             const uint32_t n = std::min<uint32_t>(blk, rows - t0);
+            if (p6v_dec_geom && sc.fq_p6v_gu.size >= fitq_moe_p6v_gu_bytes(n, K, Iff) &&
+                sc.m_ye.size >= fitq_moe_p6v_y_bytes(n, K, D)) {
+                const bool fast_blk = fast_dec && n * K <= 128u;
+                if (!fast_blk || dec_sk == 4u) {
+                    const FitqMoeP6vKernel gk = (fast_blk && !fq_p6v_moe.opts().strict) ? FitqMoeP6vKernel::GuK4
+                                                                                        : FitqMoeP6vKernel::GuK1;
+                    FitqMoeP6vArgs a{};
+                    a.x_rot = ws.x_rot.slice(uint64_t(t0) * D * 4, uint64_t(n) * D * 4);
+                    a.ids = sc.m_ids.view(uint64_t(t0) * K * 4, uint64_t(n) * K * 4);
+                    a.weights = sc.m_w.view(uint64_t(t0) * K * 2, uint64_t(n) * K * 2);
+                    a.gate_up_refs = X.gate_up_refs; a.down_refs = X.down_refs;
+                    a.gu = sc.fq_p6v_gu.view(0, fitq_moe_p6v_gu_bytes(n, K, Iff));
+                    a.y = sc.m_ye.view(0, fitq_moe_p6v_y_bytes(n, K, D));
+                    a.out = sc.y.view(uint64_t(t0) * D * 2, uint64_t(n) * D * 2);
+                    a.shared = sc.m_sho.view(uint64_t(t0) * D * 2, uint64_t(n) * D * 2);
+                    a.shared_gate = sc.m_shgate.view(uint64_t(t0) * 2, uint64_t(n) * 2);
+                    a.hc_x = sc.X.view(uint64_t(t0) * W * 2, uint64_t(n) * W * 2);
+                    a.hc_inj = sc.inj.view(uint64_t(t0) * HC * 2, uint64_t(n) * HC * 2);
+                    a.rows = n; a.top_k = K; a.d_model = D; a.d_ff = Iff; a.x_stride = D; a.out_stride = D;
+                    a.shared_stride = D; a.gate_stride = 1; a.hc_count = HC; a.hc_row_stride = W; a.inj_stride = HC;
+                    a.expert_order = true; a.has_shared = true; a.hc_fuse = true;
+                    a.act = FitqMoeActivation::SiluSwiglu;
+                    Q4_TRY(fq_p6v_moe.gate_up(*stream, a, gk));
+                    barrier();
+                    Q4_TRY(fq_p6v_moe.down(*stream, a, FitqMoeP6vKernel::Dn));
+                    barrier();
+                    Q4_TRY(fq_p6v_moe.combine(*stream, a));
+                    barrier();
+                    c_p6v_moe_dec.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+            }
             FitqMoeDecodeArgs d{};
             d.x_rot = ws.x_rot.slice(uint64_t(t0) * D * 4, uint64_t(n) * D * 4);
             d.h = sc.m_h.view(0, uint64_t(n) * K * Iff * 2);
@@ -3383,6 +3800,7 @@ struct Qwen4Engine::Impl {
             barrier(StageBarrier::BlitToDispatch);
         }
         fq_reset();
+        Q4_TRY(prof_split("moe_fq"));
         return Status::Ok();
     }
 
@@ -6471,7 +6889,7 @@ struct Qwen4Engine::Impl {
             if (std::isfinite(cut) && cut >= 1.0f) {
                 k_star = static_cast<uint32_t>(std::clamp(std::lround(cut), 1L, static_cast<long>(eff_cap_k)));
             } else {
-                k_star = qwen4_nd16_pick_adaptive_k(tprobs, B, eff_cap_k, p6s_nd16_min_k);
+                k_star = qwen4_nd16_pick_adaptive_k(tprobs, B, eff_cap_k, p6s_nd16_min_k, qwen4_nd16_ver_ms(fitq));
             }
             k_star = std::clamp<uint32_t>(k_star, 1u, eff_cap_k);
         }
@@ -6662,7 +7080,8 @@ struct Qwen4Engine::Impl {
         bool calibrated = false;
         for (uint32_t r = 2; r <= kMaxTreeRows; ++r) calibrated = calibrated || pol.ver_ms[r] > 0.0f;
         if (!calibrated) {
-            for (uint32_t r = 0; r <= kMaxTreeRows; ++r) pol.ver_ms[r] = kNd16VerMs[r];
+            const float* vm = qwen4_nd16_ver_ms(fitq);
+            for (uint32_t r = 0; r <= kMaxTreeRows; ++r) pol.ver_ms[r] = vm[r];
         }
         pol.max_branch_points = kMaxTreeBranchPoints;
         const uint32_t r_cap = std::clamp<uint32_t>(max_nodes, 2u, kMaxTreeRows);
@@ -8535,6 +8954,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     }
     I.nax_ready = !I.no_nax && I.nax.init(*I.dev).ok();
     if (is_fitq) Q4_TRY(I.fq.init(*I.dev));  // parses DYNAMO_NO_P6B_FITQ_NAX / _U8DIRECT / DYNAMO_P6_A8_PREFILL
+    if (is_fitq) Q4_TRY(I.init_p6v());       // P6V switches (FitqOpts::p6v_*) + pipeline probes (salted into build_fp)
     // P6 Phase C: DynamoQ bundles (weight_tier 2). DqKernels::init parses DYNAMO_NO_P6C_DQ_{NAX,FUSED_WHT,I2_NAX} /
     // DYNAMO_P6_A8_PREFILL; this lane owns DYNAMO_NO_P6C_DQ_SHARED_ROT. Initialised BEFORE the weights load.
     I.dynamoq = !is_fitq && info.weight_tier == static_cast<uint8_t>(WeightTier::DynamoQ);
@@ -9240,6 +9660,27 @@ Qwen4Engine::P6tCounters Qwen4Engine::debug_p6t_counters() const noexcept {
     c.carry_on = I.p6_nd16_ready() && I.nd16_carry_on();
     c.solospec_on = I.solospec != nullptr && I.p6_has_solospec();
     c.verify_r16_on = !I.no_p6t_verify_r16;
+    return c;
+}
+
+Qwen4Engine::P6vCounters Qwen4Engine::debug_p6v_counters() const noexcept {
+    const Impl& I = *impl_;
+    P6vCounters c{};
+    c.dense_dec = I.c_p6v_dense_dec.load();
+    c.hc_fused = I.c_p6v_hc_fused.load();
+    c.lm_argmax = I.c_p6v_lm_argmax.load();
+    c.lm_logits = I.c_p6v_lm_logits.load();
+    c.dense_nax = I.c_p6v_dense_nax.load();
+    c.nax_hc_fused = I.c_p6v_nax_hc_fused.load();
+    c.lm_nax = I.c_p6v_lm_nax.load();
+    c.moe_dec = I.c_p6v_moe_dec.load();
+    c.moe_pf = I.c_p6v_moe_pf.load();
+    c.fv_frames = I.c_p6v_fv_frames.load();
+    c.dense_dec_on = I.p6v_dense_dec;
+    c.dense_nax_on = I.p6v_dense_nax;
+    c.moe_dec_on = I.p6v_moe_dec;
+    c.moe_pf_on = I.p6v_moe_pf;
+    c.fv_on = I.p6v_fv;
     return c;
 }
 
