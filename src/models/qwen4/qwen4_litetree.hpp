@@ -117,6 +117,12 @@ struct LiteTreeInputs {
     uint32_t        hidden_stride = 0;    // 0 => d_embed
     const uint16_t* embed = nullptr;      // BF16 [vocab, d_embed]
     uint32_t        vocab = 0;
+    // P6V Wave 3: FITQ `int8row` embed table, used iff embed == nullptr and both are non-null. Row t is read as the
+    // FitqKernels::gather row (dyn_fitq_int8row_elem): e[t, j] = rA((u8[t * d_embed + j] - 128) * f16(scale[t])) with
+    // exact fp16 -> fp32, an exact FP32 product and BF16 RNE (NaN -> (bits >> 16) | 0x40) => bit-identical scores /
+    // plans to `embed` = the gather-materialised BF16 table.
+    const uint8_t*  embed_u8 = nullptr;         // u8 [vocab, d_embed]
+    const uint16_t* embed_scale_f16 = nullptr;  // fp16 [vocab]
 };
 
 struct LiteTreePlanPolicy {
@@ -234,6 +240,7 @@ private:
     std::vector<const float*> uniq_ptr_;  // entry pointer per unique id
     std::vector<float>    overflow_;      // entries for ids whose cache slot collides within this call
     std::vector<float>    xbuf_;          // packed rms rows for GEMM
+    std::vector<uint16_t> ebuf_;          // [d_embed] BF16 row dequantised from a FITQ int8row embed (cache misses)
     std::vector<float>    ybuf_;          // GEMM outputs
     std::vector<const float*> cand_ptr_;  // [D * K] entry per candidate (nullptr invalid)
     const float*          root_ptr_ = nullptr;

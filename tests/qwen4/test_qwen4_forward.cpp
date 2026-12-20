@@ -4350,6 +4350,54 @@ void test_p6_spec_parity(const fs::path& fx) {
                 }
             }
         }
+        // P6V Wave 3 (FITQ): (1) FitqMoePrefillP6v split_gu off by default, salted into build_fp (P6VF mask bit 8) iff
+        // the P6V MoE prefill is live; DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU=1 restores the Wave 2 numerics. (2) BF16-router
+        // prompt passes on router_gemv: 0-bit vs DYNAMO_NO_P6N_ROUTER_GEMM=1. (3) DYNAMO_NO_P6V_FITQ_ND16_EXT=1 is
+        // build_fp-inert (draft-side only).
+        if (is_fitq) {
+            const char* ev_sg = std::getenv("DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU");
+            const bool suite_split = ev_sg != nullptr && ev_sg[0] == '1';
+            auto open_with = [&](const char* env, std::unique_ptr<Qwen4Engine>* e) {
+                std::unique_ptr<ScopedEnv> se;
+                if (env != nullptr) se = std::make_unique<ScopedEnv>(env, "1");
+                EngineConfig c = cfg_for(SpecMode::Off, false);
+                c.strict_rows_exact = false;
+                CHECK_OK(open_any_engine(c, e));
+            };
+            std::unique_ptr<Qwen4Engine> e_def, e_sg, e_ext, e_norg;
+            open_with(nullptr, &e_def);
+            open_with("DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU", &e_sg);
+            open_with("DYNAMO_NO_P6V_FITQ_ND16_EXT", &e_ext);
+            open_with("DYNAMO_NO_P6N_ROUTER_GEMM", &e_norg);
+            if (e_def && e_sg && e_ext && e_norg) {
+                DebugForwardOptions oa;
+                oa.all_logits = true;
+                oa.greedy_tokens = 8;
+                DebugForwardResult r_def, r_sg, r_norg;
+                CHECK_OK(e_def->debug_forward(ids, oa, &r_def));
+                CHECK_OK(e_sg->debug_forward(ids, oa, &r_sg));
+                CHECK_OK(e_norg->debug_forward(ids, oa, &r_norg));
+                const Qwen4Engine::P6vCounters vd = e_def->debug_p6v_counters(), vs = e_sg->debug_p6v_counters();
+                const auto rg_def = e_def->debug_p6n_counters().router_gemm;
+                const auto rg_no = e_norg->debug_p6n_counters().router_gemm;
+                const bool fp_split_diff = !(e_def->debug_build_fp() == e_sg->debug_build_fp());
+                const size_t sg_bits = bit_diff(r_def.logits, r_sg.logits);
+                const size_t rg_bits = bit_diff(r_def.logits, r_norg.logits) + bit_diff(r_def.gen_logits, r_norg.gen_logits);
+                std::printf("  [P6V W3 fitq] moe_pf_on %d (calls %llu / %llu split): build_fp default %s SPLIT_GU; prompt "
+                            "logits split vs no-split %zu-bit diff (%zu logits); router_gemm %llu (rollback %llu), "
+                            "vs NO_P6N_ROUTER_GEMM %zu-bit diff; NO_P6V_FITQ_ND16_EXT build_fp %s\n",
+                            int(vd.moe_pf_on), (unsigned long long)vd.moe_pf, (unsigned long long)vs.moe_pf,
+                            fp_split_diff ? "!=" : "==", sg_bits, r_def.logits.size(), (unsigned long long)rg_def,
+                            (unsigned long long)rg_no, rg_bits,
+                            e_ext->debug_build_fp() == e_def->debug_build_fp() ? "==" : "!=");
+                CHECK(!r_def.logits.empty() && r_def.logits.size() == r_sg.logits.size());
+                CHECK(fp_split_diff == (vd.moe_pf_on && !suite_split));
+                CHECK(vd.moe_pf_on == vs.moe_pf_on && vd.moe_pf == vs.moe_pf);
+                if (suite_split) CHECK(sg_bits == 0);
+                CHECK(rg_no == 0 && rg_bits == 0 && r_def.gen_tokens == r_norg.gen_tokens);
+                CHECK(e_ext->debug_build_fp() == e_def->debug_build_fp());
+            }
+        }
         // Serving path: greedy == off, metrics; T > 0 sparse Mode B (seeded, deterministic).
         {
             std::unique_ptr<Qwen4Engine> e;

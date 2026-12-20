@@ -650,6 +650,12 @@ struct Qwen4Engine::Impl {
     FitqMoePrefillP6v                   fq_p6v_pf;
     FitqNaxP6vKernels                   fq_p6v_nax;
     bool p6v_dense_dec = false, p6v_moe_dec = false, p6v_moe_pf = false, p6v_dense_nax = false, p6v_fv = false;
+    // ---- P6V Wave 3 (FITQ only) ----------------------------------------------------------------------------------------
+    //   p6v_moe_pf_split_gu  : DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU=1 -> FitqMoePrefillP6v gate_up keeps the two-op split
+    //                          activation rA(x') + rA(x' - rA(x')) (Wave 2 numerics); default false = single bfloat op
+    //                          (salted into build_fp: kP6vFpMoePfNoSplitGu)
+    //   no_p6v_fitq_nd16_ext : DYNAMO_NO_P6V_FITQ_ND16_EXT=1 -> no LiteTree / Prediction Carry over the FITQ int8row embed
+    bool p6v_moe_pf_split_gu = false, no_p6v_fitq_nd16_ext = false;
     uint32_t p6v_ws_next = 0, p6v_ws_live = 0;  // FitqGemvP6v workspace ring cursor / slots used since the last barrier
     bool p6v_wdec_live = false;                 // the decode-once scratch is read by a GEMM encoded since the last barrier
     std::atomic<uint64_t> c_p6v_dense_dec{0}, c_p6v_hc_fused{0}, c_p6v_lm_argmax{0}, c_p6v_lm_logits{0};
@@ -1180,14 +1186,25 @@ struct Qwen4Engine::Impl {
     Nd16Rollout* nd16_rollout = nullptr;
     std::atomic<uint64_t> c_p6t_lt_plans{0}, c_p6t_lt_fallback{0}, c_p6t_carry_blocks{0}, c_p6t_carry_rows{0};
     std::atomic<uint64_t> c_p6t_ss_steps{0}, c_p6t_ss_drafted{0}, c_p6t_ss_accepted{0};
-    // Prediction Carry is live: bundle carry_topk / carry_beta > 0, env not rolled back, a host-readable BF16 embed table.
+    // Prediction Carry is live: bundle carry_topk / carry_beta > 0, env not rolled back, a host-readable embed table
+    // (BF16, or FITQ int8row under P6V Wave 3).
     bool nd16_carry_on() const noexcept {
         return nd16 != nullptr && !no_p6t_pred_carry && nd16->carry_enabled() && nd16->carry_weights_view().valid() &&
-               embed_host_ok();
+               nd16_embed_host_ok();
     }
+    // BF16 `w->embed` only (callers index it directly as BF16 [V, D]).
     bool embed_host_ok() const noexcept {
         return !w->fitq && w->embed.valid() && w->embed.host_ptr != nullptr && w->embed.size >= uint64_t(V) * D * 2u;
     }
+    // P6V Wave 3: FITQ int8row embed (u8 [V, D] + fp16 scale [V]) host-readable for the LiteTree scorer / Prediction
+    // Carry (DYNAMO_NO_P6V_FITQ_ND16_EXT=1 rolls back to the pre-Wave-3 FITQ state: top-2 planner, plain MASK rows).
+    bool fitq_embed_host_ok() const noexcept {
+        return w->fitq && !no_p6v_fitq_nd16_ext && w->fq_embed_u8.valid() && w->fq_embed_u8.host_ptr != nullptr &&
+               w->fq_embed_u8.size >= uint64_t(V) * D && w->fq_embed_scale.valid() &&
+               w->fq_embed_scale.host_ptr != nullptr && w->fq_embed_scale.size >= uint64_t(V) * 2u;
+    }
+    // ND16 LiteTree / Prediction Carry embed source: BF16 table, else (FITQ) the int8row table.
+    bool nd16_embed_host_ok() const noexcept { return embed_host_ok() || fitq_embed_host_ok(); }
     bool nd16_need_topk() const noexcept { return lt_scorer != nullptr || nd16_carry_on() || nd16_rollout != nullptr; }
     bool nd16_need_hfinal() const noexcept { return lt_scorer != nullptr || nd16_rollout != nullptr; }
 
@@ -1313,8 +1330,12 @@ struct Qwen4Engine::Impl {
         if (carry_rows > 0u) {
             c_p6t_carry_blocks.fetch_add(1, std::memory_order_relaxed);
             c_p6t_carry_rows.fetch_add(carry_rows, std::memory_order_relaxed);
-            return nd16->encode_embed_carry(*stream, w->embed, V, anchor, c.block_size, carry_rows,
-                                            std::min<uint32_t>(c.carry_topk, QW4_ND16_CARRY_MAX), c.carry_beta);
+            const uint32_t kc = std::min<uint32_t>(c.carry_topk, QW4_ND16_CARRY_MAX);
+            if (w->fitq) {  // carry_rows > 0 => nd16_carry_on() => fitq_embed_host_ok()
+                return nd16->encode_embed_carry_fitq(*stream, w->fq_embed_u8, w->fq_embed_scale, V, anchor,
+                                                     c.block_size, carry_rows, kc, c.carry_beta);
+            }
+            return nd16->encode_embed_carry(*stream, w->embed, V, anchor, c.block_size, carry_rows, kc, c.carry_beta);
         }
         return embed_rows(sc.df_ids.view(), nd16->x0_scratch(), c.block_size, 1);
     }
@@ -1527,19 +1548,21 @@ struct Qwen4Engine::Impl {
             tap_pre_mixer = c.pre_mixer;
             tap_row_stride = c.fusion_in();
             // P6T LiteTree: an engine-owned scorer over the bundle's weights (16384-entry per-token projection cache).
-            // Needs the target's BF16 embed table on the host (FITQ int8-row tables and mismatched d_embed fall back to
-            // the top-2 planner with one warning).
+            // Needs the target's embed table on the host: BF16, or (P6V Wave 3) the FITQ int8-row table dequantised
+            // per cache miss exactly like FitqKernels::gather (DYNAMO_NO_P6V_FITQ_ND16_EXT=1 and mismatched d_embed
+            // fall back to the top-2 planner with one warning).
             if (!no_p6t_litetree && nd16->litetree() != nullptr) {
                 const Qwen4LiteTreeScorer& base = *nd16->litetree();
-                if (base.config().d_embed == D && embed_host_ok()) {
+                if (base.config().d_embed == D && nd16_embed_host_ok()) {
                     LiteTreeWeights lw = base.weights();
                     if (!Qwen4LiteTreeScorer::create(base.config(), std::move(lw), &lt_scorer, 16384u).ok()) {
                         lt_scorer.reset();
                     }
                 }
                 if (lt_scorer == nullptr) {
-                    std::fprintf(stderr, "warning: qwen4: NAX-Draft-16 LiteTree unavailable (needs a host BF16 embed "
-                                         "table with d_embed == hidden); using the top-2 tree planner\n");
+                    std::fprintf(stderr, "warning: qwen4: NAX-Draft-16 LiteTree unavailable (needs a host BF16 or FITQ "
+                                         "int8row embed table with d_embed == hidden; FITQ: unset "
+                                         "DYNAMO_NO_P6V_FITQ_ND16_EXT); using the top-2 tree planner\n");
                 }
             }
             nd16->for_each_buffer([](const MetalBuffer& b, void* ctx) { static_cast<Impl*>(ctx)->w->track_buffer(b); },
@@ -1655,9 +1678,12 @@ struct Qwen4Engine::Impl {
                      int(p6v_dense_dec), int(p6v_dense_nax), int(p6v_moe_dec), int(p6v_moe_pf), int(p6v_fv));
         return Status::Ok();
     }
+    // P6V Wave 3: the no-split gate_up activation (new default) changes MoE prefill numerics vs Wave 2 (split_gu = true),
+    // so it carries its own bit: DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU=1 reproduces the Wave 2 mask (and SSD prefix caches).
+    static constexpr uint32_t kP6vFpMoePfNoSplitGu = 8u;  // next free bit after qwen4_graph.hpp's kP6vFp* (1 / 2 / 4)
     uint32_t p6v_fp_mask() const noexcept {
         return (p6v_dense_dec ? kP6vFpDenseDec : 0u) | (p6v_dense_nax ? kP6vFpDenseNax : 0u) |
-               (p6v_moe_pf ? kP6vFpMoePf : 0u);
+               (p6v_moe_pf ? kP6vFpMoePf : 0u) | (p6v_moe_pf && !p6v_moe_pf_split_gu ? kP6vFpMoePfNoSplitGu : 0u);
     }
 
     void p6_fill_build_fp(BuildFpInputs* b) const {
@@ -3640,7 +3666,13 @@ struct Qwen4Engine::Impl {
         Fwd f = f_in;
         f.batch_nax = false;  // Fast-Verify covers the trunk projections only: the shared expert stays rows-exact
         fq_reset();
-        Q4_TRY(lin_strict(sc.x_in.view(), Mw.fq_router, Mw.router, sc.m_logits.view(), rows, E, D));
+        // P6V Wave 3: a BF16 router (no FITQ router weight) goes through router_gemv = the P6n register-tiled router
+        // GEMM on rows >= 16 (0-bit == the IEEE GEMV lin_strict used; ~3.3x on prefill), the same GEMV below 16 rows.
+        if (Mw.fq_router.valid()) {
+            Q4_TRY(lin_strict(sc.x_in.view(), Mw.fq_router, Mw.router, sc.m_logits.view(), rows, E, D));
+        } else {
+            Q4_TRY(router_gemv(Mw.router, rows));
+        }
         Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_gate, Mw.sh_gate, sc.m_shg.view(), rows, Is, D));
         Q4_TRY(lin(f, sc.x_in.view(), Mw.fq_sh_up, Mw.sh_up, sc.m_shu.view(), rows, Is, D));
         Q4_TRY(lin_strict(sc.x_in.view(), Mw.fq_sh_gate_scalar, Mw.sh_gate_scalar, sc.m_shgate.view(), rows, 1, D));
@@ -3669,6 +3701,7 @@ struct Qwen4Engine::Impl {
                 pa.workspace = sc.nax_ws.view(); pa.tokens = rows; pa.top_k = K; pa.n_experts = E;
                 pa.d_model = D; pa.d_ff = Iff; pa.x_stride = D; pa.out_stride = D; pa.rot_gu = X.rot_gu;
                 pa.act = FitqMoeActivation::SiluSwiglu; pa.skip_combine = true;  // shared + HcWrite: moe_combine_inv
+                pa.split_gu = p6v_moe_pf_split_gu;  // Wave 3: single-op gate_up (DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU=1 reverts)
                 FitqMoePrefillP6vViews v{};
                 Q4_TRY(fq_p6v_pf.run(*stream, pa, &v));
                 y_sorted = v.y_sorted;
@@ -7075,11 +7108,20 @@ struct Qwen4Engine::Impl {
         in.root_tok = t0; in.depth = depth;
         in.cand_ids = nc.top_k_ids.data(); in.cand_lp = nc.top_k_lp.data(); in.cand_stride = kLiteTreeMaxK;
         in.none_lp = nc.none_lp.data(); in.hidden = nc.hfinal.data(); in.hidden_stride = c.hidden;
-        in.embed = static_cast<const uint16_t*>(w->embed.host_ptr); in.vocab = V;
+        in.vocab = V;
+        if (w->fitq) {  // lt_scorer != nullptr on FITQ => fitq_embed_host_ok() (P6V Wave 3)
+            in.embed = nullptr;
+            in.embed_u8 = static_cast<const uint8_t*>(w->fq_embed_u8.host_ptr);
+            in.embed_scale_f16 = static_cast<const uint16_t*>(w->fq_embed_scale.host_ptr);
+        } else {
+            in.embed = static_cast<const uint16_t*>(w->embed.host_ptr);
+        }
         LiteTreePlanPolicy pol = c.litetree_policy;
         bool calibrated = false;
         for (uint32_t r = 2; r <= kMaxTreeRows; ++r) calibrated = calibrated || pol.ver_ms[r] > 0.0f;
-        if (!calibrated) {
+        // FITQ always uses the FITQ verify curve: a bundle's calibrated /litetree/ver_ms was measured on the DynamoQ
+        // target, whose verify frames are ~1.4-1.7x cheaper than FITQ's (kNd16VerMsFitq, fleetq #20241).
+        if (!calibrated || fitq) {
             const float* vm = qwen4_nd16_ver_ms(fitq);
             for (uint32_t r = 0; r <= kMaxTreeRows; ++r) pol.ver_ms[r] = vm[r];
         }
@@ -8760,6 +8802,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     // matching --mtp-sidecar), the P6 suffix / DFlash2 tiers when configured, else Off (never a hard failure).
     // An FP8 bundle with the default request (Cascade) and no drafter resolves exactly as M5 did.
     I.fitq = is_fitq;
+    // P6V Wave 3 (FITQ only; parsed before init_p6v / p6_load_drafter).
+    I.p6v_moe_pf_split_gu = env_flag("DYNAMO_P6V_FITQ_MOE_PF_SPLIT_GU");
+    I.no_p6v_fitq_nd16_ext = env_flag("DYNAMO_NO_P6V_FITQ_ND16_EXT");
     I.p6_suffix_on  = !env_flag(kEnvNoSuffix);
     I.p6_dflash2_on = !env_flag(kEnvNoDFlash2) && !I.cfg.draft_model_path.empty();
     I.p6_df_warm    = !env_flag(kEnvNoDfWarm);

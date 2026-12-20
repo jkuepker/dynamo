@@ -43,7 +43,7 @@ std::string lower_str(std::string s) {
     return s;
 }
 
-constexpr const char* kNd16KernelNames[15] = {
+constexpr const char* kNd16KernelNames[16] = {
     "qw4_nd16_group_rms",
     "qw4_nd16_rmsnorm",
     "qw4_nd16_qk_rope_kv",
@@ -59,6 +59,7 @@ constexpr const char* kNd16KernelNames[15] = {
     "qw4_nd16_dyn_conv",
     "qw4_nd16_shortlist_topk",
     "qw4_nd16_embed_carry",
+    "qw4_nd16_embed_carry_fitq",  // shaders/qwen4/qw4_nax_draft16.metal (P6V Wave 3, FITQ int8row embed)
 };
 
 bool env_flag(const char* name) noexcept {
@@ -1193,6 +1194,50 @@ Status Qwen4NaxDraft16::encode_embed_carry(MetalCommandStream& s, const BufferVi
     p.beta = beta;
     const std::array<BufferView, 4> bufs = {embed, carry_ids_.view(), carry_w_.view(), out};
     s.dispatch_threadgroups(pipes_[PipeEmbedCarry], div_up(H, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 4u, &p,
+                            sizeof(p), 0u);
+    return Status::Ok();
+}
+
+Status Qwen4NaxDraft16::encode_embed_carry_fitq(MetalCommandStream& s, const BufferView& u8_table,
+                                                const BufferView& scales_f16, uint32_t vocab, int32_t anchor_tok,
+                                                uint32_t rows, uint32_t carry_rows, uint32_t k_carry, float beta,
+                                                const BufferView* x0_out) const {
+    const uint32_t H = cfg_.hidden;
+    if (!carry_ids_.valid()) {
+        return nd16_err(ErrorCode::Unsupported,
+                        "encode_embed_carry_fitq: bundle has no Prediction Carry / LiteTree buffers");
+    }
+    if (rows == 0u || rows > cfg_.block_size) return nd16_bad("encode_embed_carry_fitq: rows must be in 1..block_size");
+    if (vocab == 0u || !u8_table.valid() || u8_table.size < uint64_t(vocab) * H) {
+        return nd16_bad("encode_embed_carry_fitq: u8 table smaller than [vocab, hidden] u8");
+    }
+    if (!scales_f16.valid() || scales_f16.size < uint64_t(vocab) * 2ULL) {
+        return nd16_bad("encode_embed_carry_fitq: scale view smaller than [vocab] fp16");
+    }
+    if (anchor_tok < 0 || uint32_t(anchor_tok) >= vocab) {
+        return nd16_bad("encode_embed_carry_fitq: anchor out of range");
+    }
+    if (cfg_.mask_token_id < 0 || uint32_t(cfg_.mask_token_id) >= vocab) {
+        return nd16_bad("encode_embed_carry_fitq: mask_token_id out of range");
+    }
+    if (carry_rows >= rows) return nd16_bad("encode_embed_carry_fitq: carry_rows must be <= rows - 1");
+    if (k_carry > QW4_ND16_CARRY_MAX) return nd16_bad("encode_embed_carry_fitq: k_carry must be <= 8");
+    if (!(beta >= 0.0f && beta <= 1.0f)) return nd16_bad("encode_embed_carry_fitq: beta must be in [0, 1]");
+    const BufferView out = (x0_out != nullptr) ? *x0_out : x0_.view();
+    if (out.size < uint64_t(rows) * H * 2ULL) return nd16_bad("encode_embed_carry_fitq: x0 view too small");
+
+    Qw4Nd16EmbedCarryParams p{};
+    p.rows = rows;
+    p.H = H;
+    p.V = vocab;
+    p.anchor_tok = static_cast<uint32_t>(anchor_tok);
+    p.mask_id = static_cast<uint32_t>(cfg_.mask_token_id);
+    p.carry_rows = (carry_env_off_ || k_carry == 0u) ? 0u : carry_rows;
+    p.k_carry = k_carry;
+    p.carry_stride = QW4_ND16_CARRY_MAX;
+    p.beta = beta;
+    const std::array<BufferView, 5> bufs = {u8_table, scales_f16, carry_ids_.view(), carry_w_.view(), out};
+    s.dispatch_threadgroups(pipes_[PipeEmbedCarryFitq], div_up(H, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 5u, &p,
                             sizeof(p), 0u);
     return Status::Ok();
 }

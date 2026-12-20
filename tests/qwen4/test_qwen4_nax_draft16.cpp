@@ -3899,6 +3899,267 @@ void test_p6t_embed_carry_kernel(Gpu& g) {
                 all_ok ? "PASS" : "FAIL", legacy_ok ? "PASS" : "FAIL");
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// P6V Wave 3: LiteTree / Prediction Carry over a FITQ `int8row` embed table (u8 [V, d] + fp16 scale [V]).
+// Reference row = dyn_fitq_int8row_elem (shaders/common/dyn_fitq_gather.metal) = FitqKernels::gather:
+//   rA((u8 - 128) * f16(scale)) with BF16 RNE and dyn_f2bf NaN quieting ((bits >> 16) | 0x40).
+// Independent host implementation (_Float16 conversion instead of the integer decoder).
+// ---------------------------------------------------------------------------------------------------------
+inline uint16_t fitq_gather_bf16_ref(uint8_t q, uint16_t scale) noexcept {
+    const float f = float(int32_t(q) - 128) * f16_u16_to_f32(scale);
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+struct FitqEmbedTable {
+    std::vector<uint8_t>  u8;     // [V, d]
+    std::vector<uint16_t> scale;  // fp16 [V]
+    std::vector<uint16_t> bf16;   // gather-materialised BF16 [V, d]
+};
+
+// Random int8row table with edge-case scales: zero, fp16 subnormals, min normal, negative, plain magnitudes.
+FitqEmbedTable fitq_make_embed_table(uint32_t V, uint32_t d, uint32_t seed) {
+    FitqEmbedTable t;
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> us(2e-4f, 1e-3f);
+    t.u8.resize(size_t(V) * d);
+    for (uint8_t& q : t.u8) q = static_cast<uint8_t>(rng() & 0xFFu);
+    t.scale.resize(V);
+    for (uint32_t v = 0; v < V; ++v) {
+        uint16_t s = f32_to_f16_u16(us(rng));
+        if (v % 97u == 5u) s = 0x0000u;                                    // zero scale -> +-0 row
+        else if (v % 89u == 7u) s = static_cast<uint16_t>(1u + rng() % 1023u);  // fp16 subnormal
+        else if (v % 61u == 11u) s = 0x0400u;                              // min fp16 normal
+        else if (v % 53u == 3u) s = static_cast<uint16_t>(s | 0x8000u);    // negative scale
+        t.scale[v] = s;
+    }
+    t.bf16.resize(size_t(V) * d);
+    for (uint32_t v = 0; v < V; ++v) {
+        for (uint32_t j = 0; j < d; ++j) {
+            t.bf16[size_t(v) * d + j] = fitq_gather_bf16_ref(t.u8[size_t(v) * d + j], t.scale[v]);
+        }
+    }
+    return t;
+}
+
+// G0: Qwen4LiteTreeScorer over (embed = nullptr, embed_u8, embed_scale_f16) == over the gather-materialised BF16
+// table, bit-for-bit (dense scores, none scores, lazy best-first plan), across cache on / off / tiny (in-call
+// collisions -> overflow entries) / warm, invalid and out-of-vocab candidates; plus null-safety / bounds checks.
+void test_p6v_litetree_fitq_cpu() {
+    LiteTreeConfig c;
+    c.d_embed = 128;
+    c.r = 16;
+    c.m_h = 8;
+    c.mlp_hid = 32;
+    constexpr uint32_t V = 600;
+    const FitqEmbedTable tab = fitq_make_embed_table(V, c.d_embed, 4242u);
+    bool scores_ok = true, plan_ok = true;
+    uint32_t cases = 0;
+    for (uint32_t t = 0; t < 6; ++t) {
+        const LiteTreeWeights w = lt_random_weights(c, 300u + t, false);
+        const uint32_t D = (t == 5u) ? 1u : 15u - t;
+        LtCase lc = lt_make_case(c.d_embed, V, D, (t % 2u) ? 40u : 500u, 700u + t, t >= 2u);
+        lc.embed = tab.bf16;  // BF16 path reads the materialised FITQ table
+        if (D >= 3u) {
+            lc.ids[2u * 16u + 15u] = int32_t(V + 5u);  // out-of-vocab candidate: skipped by both paths
+            lc.ids[1u * 16u + 14u] = -7;
+        }
+        if (t == 4u) lc.root = 5;  // root on a zero-scale row
+        const LiteTreeInputs in_bf = lc.inputs();
+        LiteTreeInputs in_fq = in_bf;
+        in_fq.embed = nullptr;
+        in_fq.embed_u8 = tab.u8.data();
+        in_fq.embed_scale_f16 = tab.scale.data();
+        for (uint32_t cap : {8192u, 0u, 4u}) {
+            std::unique_ptr<Qwen4LiteTreeScorer> sb, sf;
+            CHECK_OK(Qwen4LiteTreeScorer::create(c, w, &sb, cap));
+            CHECK_OK(Qwen4LiteTreeScorer::create(c, w, &sf, cap));
+            if (!sb || !sf) return;
+            const size_t n = size_t(D) * c.slots() * c.K, nn = size_t(D) * c.slots();
+            std::vector<float> a(n), b(n), an(nn), bn(nn);
+            for (uint32_t pass = 0; pass < 2u; ++pass) {  // pass 1: warm cache (every token hits when cap > 0)
+                CHECK_OK(sb->prepare(in_bf));
+                CHECK_OK(sb->score_all(a.data(), an.data()));
+                CHECK_OK(sf->prepare(in_fq));
+                CHECK_OK(sf->score_all(b.data(), bn.data()));
+                scores_ok = scores_ok && std::memcmp(a.data(), b.data(), n * 4u) == 0 &&
+                            std::memcmp(an.data(), bn.data(), nn * 4u) == 0;
+                LiteTreePlanPolicy pol;
+                for (uint32_t R = 1; R <= 16u; ++R) pol.ver_ms[R] = 17.0f + 2.6f * float(R);
+                LiteTreePlanResult rb, rf;
+                CHECK_OK(sb->build_plan(pol, &rb));
+                CHECK_OK(sf->build_plan(pol, &rf));
+                plan_ok = plan_ok && std::memcmp(&rb.plan, &rf.plan, sizeof(TreePlan)) == 0 && rb.R == rf.R &&
+                          rb.popped == rf.popped && rb.objective == rf.objective &&
+                          rb.expected_len == rf.expected_len &&
+                          std::memcmp(rb.tokens_lo, rf.tokens_lo, sizeof(rb.tokens_lo)) == 0 &&
+                          std::memcmp(rb.cum_lp, rf.cum_lp, sizeof(rb.cum_lp)) == 0;
+            }
+            if (cap == 8192u) CHECK(sf->cache_hits() > 0u);
+            ++cases;
+        }
+    }
+    CHECK(scores_ok);
+    CHECK(plan_ok);
+
+    // Null-safety / bounds.
+    {
+        std::unique_ptr<Qwen4LiteTreeScorer> s;
+        CHECK_OK(Qwen4LiteTreeScorer::create(c, lt_random_weights(c, 1u, false), &s));
+        if (!s) return;
+        LtCase lc = lt_make_case(c.d_embed, V, 15u, 500u, 9u, true);
+        LiteTreeInputs in = lc.inputs();
+        in.embed = nullptr;
+        in.embed_u8 = tab.u8.data();
+        in.embed_scale_f16 = nullptr;
+        CHECK(!s->prepare(in).ok());  // incomplete FITQ pair
+        in.embed_u8 = nullptr;
+        in.embed_scale_f16 = tab.scale.data();
+        CHECK(!s->prepare(in).ok());
+        in.embed_u8 = tab.u8.data();
+        in.root_tok = int32_t(V);
+        CHECK(!s->prepare(in).ok());  // root out of range
+        in.root_tok = lc.root;
+        in.vocab = 0u;
+        CHECK(!s->prepare(in).ok());
+        in.vocab = V;
+        CHECK_OK(s->prepare(in));
+        // BF16 `embed` takes precedence when both are set.
+        LiteTreeInputs in2 = lc.inputs();
+        in2.embed = tab.bf16.data();
+        in2.embed_u8 = tab.u8.data();
+        in2.embed_scale_f16 = tab.scale.data();
+        CHECK_OK(s->prepare(in2));
+    }
+    std::printf("[p6v] LiteTree FITQ int8row embed vs gather-materialised BF16 (%u cases, cache 8192/0/4 + warm): "
+                "scores %s, plans %s\n",
+                cases, scores_ok ? "bit-exact" : "DIFF", plan_ok ? "identical" : "DIFF");
+}
+
+// Host mirror of DynFitqGatherParams (shaders/common/dyn_fitq_gather.metal).
+struct DynFitqGatherParamsHost {
+    uint32_t tokens, dim, table_rows, copies, out_stride, pad0, pad1, pad2;
+};
+
+// G0: qw4_nd16_embed_carry_fitq (int8row table) == qw4_nd16_embed_carry (strict) on the gather-materialised BF16 table,
+// bit-for-bit, for carry_rows = 0 / beta = 0 / beta = 0.5 / beta = 1 / k = 0 / invalid + out-of-vocab ids / zero-sum
+// rows; the materialised table itself comes from the real dyn_fitq_int8row_gather kernel (== host reference), so the
+// carry_rows == 0 output equals embed_rows([anchor, MASK ...]) on FITQ.
+void test_p6v_embed_carry_fitq_kernel(Gpu& g) {
+    MetalPipeline p_bf, p_fq, p_ga;
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_embed_carry", &p_bf));
+    CHECK_OK(g.dev->get_pipeline("qw4_nd16_embed_carry_fitq", &p_fq));
+    CHECK_OK(g.dev->get_pipeline("dyn_fitq_int8row_gather", &p_ga));
+    if (!p_bf.valid() || !p_fq.valid() || !p_ga.valid()) return;
+    constexpr uint32_t V = 300, rows = 16, stride = QW4_ND16_CARRY_MAX;
+    std::mt19937 rng(4711u);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    struct Case {
+        uint32_t carry_rows, k;
+        float    beta;
+    };
+    const Case cases[] = {{0, 4, 0.5f}, {15, 8, 0.5f}, {10, 3, 1.0f}, {9, 8, 0.0f},
+                          {5, 0, 0.5f}, {15, 1, 0.25f}, {12, 8, 0.6f}};
+    bool gather_ok = true, all_ok = true, oracle_ok = true, legacy_ok = true;
+    uint32_t n_cmp = 0;
+    for (uint32_t H : {128u, 320u, 2048u}) {
+        const FitqEmbedTable tab = fitq_make_embed_table(V, H, 1000u + H);
+        MetalBuffer bu, bs, bgi, be, bi, bw, bx_bf, bx_fq;
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * H, 128, &bu));
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * 2u, 128, &bs));
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * 4u, 128, &bgi));
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * H * 2u, 128, &be));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * stride * 4u, 128, &bi));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * stride * 4u, 128, &bw));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * H * 2u, 128, &bx_bf));
+        CHECK_OK(g.dev->alloc_shared(size_t(rows) * H * 2u, 128, &bx_fq));
+        if (!bx_fq.valid()) return;
+        std::memcpy(bu.host_ptr, tab.u8.data(), tab.u8.size());
+        std::memcpy(bs.host_ptr, tab.scale.data(), tab.scale.size() * 2u);
+        auto* gi = static_cast<int32_t*>(bgi.host_ptr);
+        for (uint32_t v = 0; v < V; ++v) gi[v] = int32_t(v);
+        // Materialise the BF16 table with the production gather kernel (embed_rows' FITQ path).
+        {
+            DynFitqGatherParamsHost gp{V, H, V, 1u, H, 0u, 0u, 0u};
+            std::memset(be.host_ptr, 0xCD, be.size);
+            CHECK_OK(g.s->begin_frame());
+            const std::array<BufferView, 4> gb = {bu.view(), bs.view(), bgi.view(), be.view()};
+            g.s->dispatch_threadgroups(p_ga, V, 1u, 1u, 256u, 1u, 1u, gb.data(), 4u, &gp, sizeof(gp), 0u);
+            uint64_t ev = 0;
+            CHECK_OK(g.s->commit(&ev));
+            CHECK_OK(g.s->wait_event(ev));
+            gather_ok = gather_ok && std::memcmp(be.host_ptr, tab.bf16.data(), tab.bf16.size() * 2u) == 0;
+        }
+        const auto* e = static_cast<const uint16_t*>(be.host_ptr);
+        auto* ids = static_cast<int32_t*>(bi.host_ptr);
+        auto* ws = static_cast<float*>(bw.host_ptr);
+        for (uint32_t i = 0; i < rows * stride; ++i) {
+            ids[i] = int32_t(rng() % (V + 8u)) - 3;  // includes -3..-1 and >= V (skipped)
+            ws[i] = ud(rng);
+        }
+        for (uint32_t cc = 0; cc < stride; ++cc) ws[3u * stride + cc] = 0.0f;  // zero-sum row -> mask copy
+        for (uint32_t cc = 0; cc < stride; ++cc) {                             // all-invalid ids -> mask copy
+            ids[8u * stride + cc] = (cc % 2u) ? -1 : int32_t(V + cc);
+            ws[8u * stride + cc] = 0.7f;
+        }
+        ids[4u * stride + 0u] = 5;  // zero-scale row as a candidate
+        ids[4u * stride + 1u] = 7;  // subnormal-scale row as a candidate
+        for (const int32_t mask : {7, 5}) {  // subnormal-scale / zero-scale MASK rows
+            const int32_t anchor = 42;
+            for (const Case& tc : cases) {
+                Qw4Nd16EmbedCarryParams prm{};
+                prm.rows = rows;
+                prm.H = H;
+                prm.V = V;
+                prm.anchor_tok = uint32_t(anchor);
+                prm.mask_id = uint32_t(mask);
+                prm.carry_rows = tc.carry_rows;
+                prm.k_carry = tc.k;
+                prm.carry_stride = stride;
+                prm.beta = tc.beta;
+                std::memset(bx_bf.host_ptr, 0xCD, bx_bf.size);
+                std::memset(bx_fq.host_ptr, 0xAB, bx_fq.size);
+                CHECK_OK(g.s->begin_frame());
+                const std::array<BufferView, 4> b4 = {be.view(), bi.view(), bw.view(), bx_bf.view()};
+                g.s->dispatch_threadgroups(p_bf, (H + 255u) / 256u, rows, 1u, 256u, 1u, 1u, b4.data(), 4u, &prm,
+                                           sizeof(prm), 0u);
+                const std::array<BufferView, 5> b5 = {bu.view(), bs.view(), bi.view(), bw.view(), bx_fq.view()};
+                g.s->dispatch_threadgroups(p_fq, (H + 255u) / 256u, rows, 1u, 256u, 1u, 1u, b5.data(), 5u, &prm,
+                                           sizeof(prm), 0u);
+                uint64_t ev = 0;
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+                const size_t nb = size_t(rows) * H * 2u;
+                all_ok = all_ok && std::memcmp(bx_bf.host_ptr, bx_fq.host_ptr, nb) == 0;
+                const std::vector<uint16_t> exp = lt_carry_oracle(tab.bf16.data(), V, H, rows, anchor, mask,
+                                                                  tc.carry_rows, tc.k, tc.beta, ids, ws, stride);
+                oracle_ok = oracle_ok && std::memcmp(bx_fq.host_ptr, exp.data(), nb) == 0;
+                if (tc.carry_rows == 0u || tc.beta == 0.0f || tc.k == 0u) {
+                    const auto* x = static_cast<const uint16_t*>(bx_fq.host_ptr);
+                    bool lo = std::memcmp(x, e + size_t(anchor) * H, H * 2u) == 0;
+                    for (uint32_t r = 1; r < rows; ++r) {
+                        lo = lo && std::memcmp(x + size_t(r) * H, e + size_t(mask) * H, H * 2u) == 0;
+                    }
+                    legacy_ok = legacy_ok && lo;
+                }
+                ++n_cmp;
+            }
+        }
+    }
+    CHECK(gather_ok);
+    CHECK(all_ok);
+    CHECK(oracle_ok);
+    CHECK(legacy_ok);
+    std::printf("[p6v] dyn_fitq_int8row_gather == host int8row reference %s; qw4_nd16_embed_carry_fitq vs "
+                "qw4_nd16_embed_carry on the gathered table (H=128/320/2048, %u cases) bit-exact %s, vs fma oracle %s; "
+                "carry_rows=0 / beta=0 / k=0 == FITQ embed_rows %s\n",
+                gather_ok ? "PASS" : "FAIL", n_cmp, all_ok ? "PASS" : "FAIL", oracle_ok ? "PASS" : "FAIL",
+                legacy_ok ? "PASS" : "FAIL");
+}
+
 std::vector<BundleTensorSpec> lt_bundle_items(const LiteTreeConfig& c, const LiteTreeWeights& w, bool drop_last) {
     std::vector<BundleTensorSpec> items;
     const uint32_t n = drop_last ? kLiteTreeNumTensors - 1u : kLiteTreeNumTensors;
@@ -3980,6 +4241,8 @@ void test_p6t_bundle_compat(Gpu& g, const std::filesystem::path& work_dir) {
     CHECK(!nd1->shortlist_topk_enabled());
     CHECK(nd1->stage_carry_from_topk(1u, 6u, 4u) == 0u);
     CHECK(!nd1->encode_embed_carry(*g.s, nd1->x0_scratch(), 2u, 0, 16u, 0u, 0u, 0.0f).ok());
+    CHECK(nd1->encode_embed_carry_fitq(*g.s, nd1->x0_scratch(), nd1->x0_scratch(), 2u, 0, 16u, 0u, 0u, 0.0f).code ==
+          ErrorCode::Unsupported);
     uint64_t v1_scratch = nd1->scratch_bytes();
     uint32_t v1_bufs = 0;
     nd1->for_each_buffer([](const MetalBuffer&, void* ctx) { ++(*static_cast<uint32_t*>(ctx)); }, &v1_bufs);
@@ -4109,6 +4372,47 @@ void test_p6t_bundle_compat(Gpu& g, const std::filesystem::path& work_dir) {
         CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 9u, 0.5f).ok());
         CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V, 1000, 16u, 6u, 4u, 1.5f).ok());
         CHECK(!nd2->encode_embed_carry(*g.s, emb.view(), V + 1u, 1000, 16u, 6u, 4u, 0.5f).ok());
+
+        // P6V Wave 3: encode_embed_carry_fitq over an int8row table == encode_embed_carry over its gather-materialised
+        // BF16 table (same staged carry rows), for carry_rows = 6 / 0 and beta = 0.5 / 0; argument validation.
+        const FitqEmbedTable tab = fitq_make_embed_table(V, H, 2026u);
+        MetalBuffer fu, fs, fe, xf;
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * H, 128, &fu));
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * 2u, 128, &fs));
+        CHECK_OK(g.dev->alloc_shared(size_t(V) * H * 2u, 128, &fe));
+        CHECK_OK(g.dev->alloc_shared(size_t(16u) * H * 2u, 128, &xf));
+        if (xf.valid()) {
+            std::memcpy(fu.host_ptr, tab.u8.data(), tab.u8.size());
+            std::memcpy(fs.host_ptr, tab.scale.data(), tab.scale.size() * 2u);
+            std::memcpy(fe.host_ptr, tab.bf16.data(), tab.bf16.size() * 2u);
+            const BufferView xfv = xf.view();
+            bool fq_ok = true;
+            struct FqCase {
+                uint32_t carry_rows;
+                float    beta;
+            };
+            for (const FqCase fc : {FqCase{6u, 0.5f}, FqCase{0u, 0.5f}, FqCase{6u, 0.0f}, FqCase{15u, 1.0f}}) {
+                std::memset(xf.host_ptr, 0xAB, xf.size);
+                CHECK_OK(g.s->begin_frame());
+                CHECK_OK(nd2->encode_embed_carry(*g.s, fe.view(), V, 1000, 16u, fc.carry_rows, 4u, fc.beta));
+                CHECK_OK(nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V, 1000, 16u, fc.carry_rows, 4u,
+                                                      fc.beta, &xfv));
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+                fq_ok = fq_ok && std::memcmp(nd2->x0_scratch().host_ptr, xf.host_ptr, size_t(16u) * H * 2u) == 0;
+            }
+            CHECK(fq_ok);
+            std::printf("[p6v] Qwen4NaxDraft16::encode_embed_carry_fitq == encode_embed_carry on the gathered table "
+                        "(4 cases) %s\n", fq_ok ? "PASS" : "FAIL");
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V, 1000, 16u, 16u, 4u, 0.5f).ok());
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V, int32_t(V), 16u, 6u, 4u, 0.5f).ok());
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V, 1000, 16u, 6u, 9u, 0.5f).ok());
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V, 1000, 16u, 6u, 4u, 1.5f).ok());
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(), V + 1u, 1000, 16u, 6u, 4u, 0.5f).ok());
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), fs.view(V * 2u - 2u, 2u), V, 1000, 16u, 6u, 4u,
+                                                0.5f).ok());  // scale view too small
+            CHECK(!nd2->encode_embed_carry_fitq(*g.s, fu.view(), BufferView{}, V, 1000, 16u, 6u, 4u, 0.5f).ok());
+        }
     }
 
     // ---- (c) invalid SoloSpec metadata is rejected ----
@@ -4260,6 +4564,7 @@ int main(int argc, char** argv) {
 
     test_p1c_tree_verify();
     test_p6t_litetree_cpu();
+    test_p6v_litetree_fitq_cpu();
     test_p6t_litetree_latency();
 
     Gpu g;
@@ -4282,6 +4587,7 @@ int main(int argc, char** argv) {
     test_p6t_shortlist_topk_kernel(g);
     test_p6t_shortlist_topk_degenerate(g);
     test_p6t_embed_carry_kernel(g);
+    test_p6v_embed_carry_fitq_kernel(g);
     test_p6t_bundle_compat(g, repo_root / ".worktrees" / "nd16_p6t_test");
     test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");

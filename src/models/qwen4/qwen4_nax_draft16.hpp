@@ -164,6 +164,15 @@ public:
                               uint32_t rows, uint32_t carry_rows, uint32_t k_carry, float beta,
                               const BufferView* x0_out = nullptr) const;
 
+    // P6V Wave 3: encode_embed_carry over a FITQ `int8row` embed table (qw4_nd16_embed_carry_fitq). Every embedding
+    // row is read as the FitqKernels::gather row rA((u8[t, :] - 128) * f16(scales_f16[t])), so the output is
+    // bit-identical to encode_embed_carry on the gather-materialised BF16 table (and, for carry_rows == 0 / beta == 0
+    // / k_carry == 0, to embed_rows([anchor, MASK x (rows - 1)]) on FITQ). `u8_table` u8 [vocab, hidden],
+    // `scales_f16` fp16 [vocab]; same argument contract / DYNAMO_NO_P6T_PRED_CARRY handling as encode_embed_carry.
+    Status encode_embed_carry_fitq(MetalCommandStream& s, const BufferView& u8_table, const BufferView& scales_f16,
+                                   uint32_t vocab, int32_t anchor_tok, uint32_t rows, uint32_t carry_rows,
+                                   uint32_t k_carry, float beta, const BufferView* x0_out = nullptr) const;
+
     // Encodes context tap ingest into `slot` starting at `pos0` (`rows <= kNd16MaxIngestRows`).
     // `taps` is BF16 [rows, fusion_in] (row stride `tap_row_stride_elems`, 0 = dense `fusion_in`).
     Status encode_ingest(MetalCommandStream& s, uint32_t slot, const BufferView& taps, uint32_t tap_row_stride_elems,
@@ -259,6 +268,7 @@ private:
         PipeDynConv,
         PipeShortlistTopK,
         PipeEmbedCarry,
+        PipeEmbedCarryFitq,
         PipeCount,
     };
 
