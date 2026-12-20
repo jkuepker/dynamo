@@ -410,8 +410,8 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
         case TokenizerKind::Qwen4Tiktoken:
         case TokenizerKind::Qwen4HfTokenizerJson:
             return load_qwen4_tokenizer(spec.kind, spec.dir, out);
-        case TokenizerKind::MuseGlimmerHfJson: // wired in Wave 1 mg-tokenizer
-            return Status::Err(ErrorCode::Unsupported, "MuseGlimmerHfJson tokenizer not yet wired");
+        case TokenizerKind::MuseGlimmerHfJson:
+            return load_muse_glimmer_tokenizer(spec.dir, out);
         case TokenizerKind::Unknown:
             break;
     }
