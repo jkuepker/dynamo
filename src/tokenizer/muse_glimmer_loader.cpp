@@ -216,6 +216,11 @@ public:
             }
         }
 
+        constexpr uint64_t kMaxSafeVocabSize = 1u << 22;  // 4M guard against corrupt ids in test mode
+        if (static_cast<uint64_t>(max_id) + 1u > kMaxSafeVocabSize) {
+            return Status::Err(ErrorCode::FormatError,
+                               "Muse-Glimmer vocabulary id out of bounds in " + src);
+        }
         const uint32_t vocab_size = static_cast<uint32_t>(max_id) + 1u;
         if (require_canonical_vocab && vocab_size != mg::kCanonicalVocabSize) {
             return Status::Err(ErrorCode::FormatError,

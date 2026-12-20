@@ -26,13 +26,19 @@
 //
 // FIX vs stator: stator emitted only `Reasoning strength: none` (no period, no non-thinking instruction, and still
 // ended the generation prompt at `<|start|>assistant`, so Muse-Glimmer-1.5 always continued with ` to=self<|message|>`
-// and ignored `enable_thinking=false`). When thinking is disabled (`enable_thinking == false`, or explicit effort
-// `"none"` / `"off"` / `0` when `enable_thinking` is not `true`), this renderer now:
-//   1. Emits `Reasoning strength: none.` plus an explicit non-thinking directive in the leading system block, and
-//   2. When `opts.tools` is empty, prefills the generation prompt with `<|start|>assistant to=user<|message|>` so the
-//      model cannot enter the `to=self` reasoning channel (with tools present, `<|start|>assistant` is kept so
-//      `to=<tool_name>` remains reachable).
-// Default behavior when `enable_thinking == true` or unset (with no disabling effort) is preserved unchanged.
+// and ignored `enable_thinking=false`). Precedence is now:
+//   1. `enable_thinking == false` always disables thinking (`Reasoning strength: none.` + directive, even if an
+//      explicit effort string/number was also supplied).
+//   2. `enable_thinking == true` always keeps thinking enabled (explicit effort is rendered verbatim without a
+//      period, and disabling strings like `"none"`/`"off"`/`"0"` do NOT suppress the prompt).
+//   3. When `enable_thinking` is unset, explicit `"none"`/`"off"`/`"0"` (case-insensitive) or numeric `0` disables
+//      thinking; any other explicit effort renders verbatim as `Reasoning strength: <effort>` (no period, matching
+//      stator).
+// When thinking is disabled:
+//   - Leading system block emits `Reasoning strength: none.` plus an explicit non-thinking directive, and
+//   - When `opts.tools` is empty, prefills the generation prompt with `<|start|>assistant to=user<|message|>` so the
+//     model cannot enter the `to=self` reasoning channel (with tools present, `<|start|>assistant` is kept so
+//     `to=<tool_name>` remains reachable).
 //
 // `encode_chat` builds an ordered segment list `[(text, is_control_token)]`: control tokens are emitted by id, every run
 // of plain text between them (header words, `<atem:…>` tags AND user / tool / model data) is COALESCED into ONE segment
@@ -331,7 +337,16 @@ public:
 
 private:
     static bool is_disabled_effort_str(std::string_view s) noexcept {
-        return s == "none" || s == "off" || s == "0";
+        auto ieq = [](std::string_view a, std::string_view b) noexcept {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                char ca = a[i];
+                if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+                if (ca != b[i]) return false;
+            }
+            return true;
+        };
+        return ieq(s, "none") || ieq(s, "off") || s == "0";
     }
 
     struct ThinkingSettings {
@@ -339,14 +354,22 @@ private:
         bool                       disabled = false;
     };
 
-    // Resolve effort and thinking-disabled state.
-    // Precedence: explicit string > numeric > `enable_thinking == false` -> "none" (disabled).
+    // Resolve effort and thinking-disabled state:
+    //   1. `enable_thinking == false` always wins -> effort="none", disabled=true.
+    //   2. `enable_thinking == true` keeps disabled=false even if an explicit effort is "none"/"off"/"0"/0.
+    //   3. `enable_thinking` unset -> case-insensitive "none"/"off"/"0" or numeric 0 sets disabled=true.
     // Default (`enable_thinking == true` or unset, no explicit effort): no effort line, thinking enabled.
     static ThinkingSettings resolve_thinking(const ChatRenderOptions& opts) {
         ThinkingSettings out;
+        if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
+            out.effort = std::string("none");
+            out.disabled = true;
+            return out;
+        }
+        const bool force_enabled = opts.enable_thinking.has_value() && *opts.enable_thinking;
         if (opts.reasoning_effort_str.has_value() && !opts.reasoning_effort_str->empty()) {
             out.effort = *opts.reasoning_effort_str;
-            out.disabled = is_disabled_effort_str(*opts.reasoning_effort_str);
+            out.disabled = !force_enabled && is_disabled_effort_str(*opts.reasoning_effort_str);
             return out;
         }
         if (opts.reasoning_effort_num.has_value()) {
@@ -356,12 +379,8 @@ private:
             } else {
                 out.effort = detail::format_python_float(v);
             }
-            out.disabled = (v == 0.0);
+            out.disabled = !force_enabled && (v == 0.0);
             return out;
-        }
-        if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
-            out.effort = std::string("none");
-            out.disabled = true;
         }
         return out;
     }
@@ -444,7 +463,11 @@ private:
             }
             if (thinking.effort.has_value()) {
                 if (any) sl.pl("\n\n");
-                sl.pl("Reasoning strength: " + *thinking.effort + ".");
+                if (thinking.disabled) {
+                    sl.pl("Reasoning strength: " + *thinking.effort + ".");
+                } else {
+                    sl.pl("Reasoning strength: " + *thinking.effort);
+                }
                 any = true;
             }
             if (thinking.disabled) {

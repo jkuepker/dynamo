@@ -1867,10 +1867,11 @@ bool write_muse_glimmer_fixture(const fs::path& dir, bool canonical_vocab_size, 
     std::ofstream j(dir / "tokenizer.json");
     if (!j) return false;
     // Byte vocab 0..255 + merges 256..263 (valid rank order unless bad_merge_order).
-    // Include whole-piece token "ab" at rank 256 and "cd" at 257, "abcd" at 258,
-    // "he" at 259, "ll" at 260, "llo" at 261, "hello" at 262, "er" at 263.
+    // Include whole-piece token "ab" at rank 256, "cd" at 257, "abcd" at 258,
+    // "he" at 259, "ll" at 260, "llo" at 261, "hello" at 262, "er" at 263,
+    // plus an unreachable whole-piece token "xyz" at 264 (no merge produces it; tests ignore_merges=true).
     const std::vector<std::string> mg_merges = {
-        "he", "ll", "llo", "hello", "ab", "cd", "abcd", "er",
+        "he", "ll", "llo", "hello", "ab", "cd", "abcd", "er", "xyz",
     };
     j << "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{";
     for (int32_t b = 0; b < 256; ++b) {
@@ -1965,6 +1966,11 @@ void test_muse_glimmer_loader(const fs::path& dir) {
     CHECK(tok->encode("abcd", false, &ids).ok());
     CHECK_EQ(ids, (std::vector<int32_t>{262}));
 
+    // Unreachable via merges: only ignore_merges=true whole-piece lookup returns 264.
+    CHECK(tok->encode("xyz", false, &ids).ok());
+    CHECK_EQ(ids, (std::vector<int32_t>{264}));
+    CHECK_EQ(tok->decode(ids.data(), ids.size(), false), std::string("xyz"));
+
     const std::string sample = "Hello, world! I'm in Z\xC3\xBCrich 12345 \xF0\x9F\x9A\x80\n";
     CHECK(tok->encode(sample, false, &ids).ok());
     CHECK(!ids.empty() && ids.front() != 200000);  // encode() never prepends BOS; template emits it
@@ -2029,22 +2035,45 @@ void test_muse_glimmer_template(const dynamo::Tokenizer& tok) {
     CHECK(ids_on != ids_off);
     CHECK_EQ(ids_off.back(), 200023);  // <|message|> prefills to=user<|message|>
 
-    // Explicit effort strings: "none"/"off" disable thinking; "high" keeps thinking prompt.
-    dynamo::ChatRenderOptions opt_none_str, opt_off_str, opt_high, opt_num0;
+    // Explicit effort strings: "none"/"off"/"None"/"OFF" disable thinking when enable_thinking is unset;
+    // "high" renders verbatim without a period (matching stator) and keeps thinking prompt.
+    dynamo::ChatRenderOptions opt_none_str, opt_off_str, opt_cap_none, opt_cap_off, opt_high, opt_num0;
     opt_none_str.reasoning_effort_str = "none";
     opt_off_str.reasoning_effort_str  = "off";
+    opt_cap_none.reasoning_effort_str = "None";
+    opt_cap_off.reasoning_effort_str  = "OFF";
     opt_high.reasoning_effort_str     = "high";
     opt_num0.reasoning_effort_num     = 0.0;
-    std::string r_none_str, r_off_str, r_high, r_num0;
+    std::string r_none_str, r_off_str, r_cap_none, r_cap_off, r_high, r_num0;
     CHECK(tmpl->render(simple, opt_none_str, &r_none_str).ok());
     CHECK(tmpl->render(simple, opt_off_str, &r_off_str).ok());
+    CHECK(tmpl->render(simple, opt_cap_none, &r_cap_none).ok());
+    CHECK(tmpl->render(simple, opt_cap_off, &r_cap_off).ok());
     CHECK(tmpl->render(simple, opt_high, &r_high).ok());
     CHECK(tmpl->render(simple, opt_num0, &r_num0).ok());
     CHECK(r_none_str.ends_with("<|start|>assistant to=user<|message|>"));
     CHECK(r_off_str.ends_with("<|start|>assistant to=user<|message|>"));
+    CHECK(r_cap_none.ends_with("<|start|>assistant to=user<|message|>"));
+    CHECK(r_cap_off.ends_with("<|start|>assistant to=user<|message|>"));
     CHECK(r_num0.ends_with("<|start|>assistant to=user<|message|>"));
-    CHECK(r_high.find("Reasoning strength: high.") != std::string::npos);
+    CHECK(r_high.find("Reasoning strength: high\n") == std::string::npos);
+    CHECK(r_high.find("Reasoning strength: high<|eot|>") != std::string::npos);
+    CHECK(r_high.find("Reasoning strength: high.") == std::string::npos);
     CHECK(r_high.ends_with("<|start|>assistant"));
+
+    // Conflicting combos: explicit enable_thinking takes precedence.
+    dynamo::ChatRenderOptions opt_true_none, opt_false_high;
+    opt_true_none.enable_thinking       = true;
+    opt_true_none.reasoning_effort_str  = "none";
+    opt_false_high.enable_thinking      = false;
+    opt_false_high.reasoning_effort_str = "high";
+    std::string r_true_none, r_false_high;
+    CHECK(tmpl->render(simple, opt_true_none, &r_true_none).ok());
+    CHECK(tmpl->render(simple, opt_false_high, &r_false_high).ok());
+    CHECK(r_true_none.find("Reasoning strength: none<|eot|>") != std::string::npos);
+    CHECK(r_true_none.ends_with("<|start|>assistant"));  // enable_thinking=true NOT overridden by "none"
+    CHECK(r_false_high.find("Reasoning strength: none.") != std::string::npos);
+    CHECK(r_false_high.ends_with("<|start|>assistant to=user<|message|>"));  // enable_thinking=false ALWAYS disables
 
     // Multi-turn with tools, commentary, parallel tool calls, tool responses, and enable_thinking=false with tools.
     dynamo::ToolDeclaration tool;
@@ -2157,16 +2186,59 @@ void test_muse_glimmer_parser(const dynamo::Tokenizer& tok) {
     }
     CHECK_EQ(eos_content, std::string("Bye"));
 
-    // Prefilled non-thinking bare content stream (after `<|start|>assistant to=user<|message|>`) emits as Content.
-    p->reset();
-    std::vector<dynamo::ParsedStreamDelta> bare_d;
-    bf->feed_bytes("4 is the answer.<|eot|>", &bare_d);
-    p->flush(&bare_d);
-    std::string bare_content;
-    for (const auto& d : bare_d) {
-        if (d.channel == dynamo::DeltaChannel::Content) bare_content += d.text;
+    // Prefilled non-thinking bare content stream (after `<|start|>assistant to=user<|message|>`) emits as Content,
+    // including replies starting with "assistant" (not treated as a header unless preceded by <|start|>).
+    for (std::string_view reply : {std::string_view("4 is the answer.<|eot|>"),
+                                   std::string_view("assistant is a helpful word<|eot|>"),
+                                   std::string_view("a<|eot|>")}) {
+        p->reset();
+        std::vector<dynamo::ParsedStreamDelta> bare_d;
+        for (size_t i = 0; i < reply.size(); ++i) bf->feed_bytes(reply.substr(i, 1), &bare_d);
+        p->flush(&bare_d);
+        std::string bare_content;
+        for (const auto& d : bare_d) {
+            if (d.channel == dynamo::DeltaChannel::Content) bare_content += d.text;
+        }
+        const std::string_view want = reply.substr(0, reply.find("<|eot|>"));
+        CHECK_EQ(bare_content, std::string(want));
     }
-    CHECK_EQ(bare_content, std::string("4 is the answer."));
+
+    // Mid-body <|start|> switches cleanly back to header mode (without <|eom|>).
+    p->reset();
+    std::vector<dynamo::ParsedStreamDelta> mid_d;
+    bf->feed_bytes(" to=self<|message|>plan<|start|>assistant to=user<|message|>ok<|eot|>", &mid_d);
+    p->flush(&mid_d);
+    std::string mid_r, mid_c;
+    for (const auto& d : mid_d) {
+        if (d.channel == dynamo::DeltaChannel::Reasoning) mid_r += d.text;
+        if (d.channel == dynamo::DeltaChannel::Content) mid_c += d.text;
+    }
+    CHECK_EQ(mid_r, std::string("plan"));
+    CHECK_EQ(mid_c, std::string("ok"));
+
+    // Truncated header (no <|message|>) is dropped on flush instead of leaking.
+    p->reset();
+    std::vector<dynamo::ParsedStreamDelta> trunc_d;
+    bf->feed_bytes(" to=self", &trunc_d);
+    p->flush(&trunc_d);
+    CHECK(trunc_d.empty());
+
+    // starts_in_reasoning = true starts directly inside a Reasoning body (no header expected).
+    auto rp = dynamo::ReasoningStreamParser::create(tok, /*starts_in_reasoning=*/true);
+    auto* rbf = dynamic_cast<dynamo::detail::ByteFeedable*>(rp.get());
+    CHECK(rbf != nullptr);
+    if (rbf) {
+        std::vector<dynamo::ParsedStreamDelta> rd;
+        rbf->feed_bytes("step 1<|eom|><|start|>assistant to=user<|message|>final<|eot|>", &rd);
+        rp->flush(&rd);
+        std::string rr, rc;
+        for (const auto& d : rd) {
+            if (d.channel == dynamo::DeltaChannel::Reasoning) rr += d.text;
+            if (d.channel == dynamo::DeltaChannel::Content) rc += d.text;
+        }
+        CHECK_EQ(rr, std::string("step 1"));
+        CHECK_EQ(rc, std::string("final"));
+    }
 
     // Token-level feed(): dropped non-grammar special (201818) is swallowed; reasoning tokens flagged.
     p->reset();

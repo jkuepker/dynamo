@@ -185,6 +185,7 @@ public:
 
     void reset() override {
         state_ = initial_state_;
+        allow_role_prefix_ = false;
         in_.clear();
         tool_.clear();
         tool_name_.clear();
@@ -308,12 +309,18 @@ private:
                 end_turn();
                 return true;
             }
+            if (hit->act == Act::Start) {
+                allow_role_prefix_ = true;  // `assistant` header word is only valid after `<|start|>`
+            }
             in_.erase(0, hit->lit.size());  // swallow / stray end / `<|start|>`
         }
         if (is_proper_prefix_of_marker(in_)) return false;
-        if (!(starts_with(in_, kAssistant) || starts_with(in_, kTo))) {
-            if ((in_.size() < kAssistant.size() && starts_with(kAssistant, in_)) ||
-                (in_.size() < kTo.size() && starts_with(kTo, in_))) {
+        const bool match_role = allow_role_prefix_ && starts_with(in_, kAssistant);
+        if (!(match_role || starts_with(in_, kTo))) {
+            const bool partial_role =
+                allow_role_prefix_ && (in_.size() < kAssistant.size() && starts_with(kAssistant, in_));
+            const bool partial_to = in_.size() < kTo.size() && starts_with(kTo, in_);
+            if (partial_role || partial_to) {
                 return false;  // may still become a header
             }
             state_ = State::Content;  // not a header: bare content body
@@ -345,6 +352,7 @@ private:
             name = std::string(rest.substr(0, e));
         }
         in_.erase(0, m + mg::kLitMessage.size());
+        allow_role_prefix_ = false;
         if (name == mg::kRouteSelf) {
             state_ = State::Reasoning;
         } else if (name.empty() || name == mg::kRouteUser || name == mg::kRouteCommentary) {
@@ -391,12 +399,14 @@ private:
                 return true;
             case Act::End:
                 in_.erase(0, def->lit.size());
+                allow_role_prefix_ = false;
                 state_ = State::Header;
                 return true;
             case Act::Stop:
                 end_turn();
                 return true;
             case Act::Start:
+                allow_role_prefix_ = true;
                 state_ = State::Header;  // `<|start|>` stays in the buffer; the header step strips it
                 return true;
         }
@@ -523,6 +533,7 @@ private:
     const detail::VocabFastView* fast_view_ = nullptr;
     State                        initial_state_ = State::Header;
     State                        state_ = State::Header;
+    bool                         allow_role_prefix_ = false;
     std::string                  in_;
     std::string                  tool_;
     std::string                  tool_name_;
