@@ -90,7 +90,7 @@ target_link_libraries(dynamo_metal_frameworks INTERFACE
 #   *{nax,prefill,screen}*.metal => -ffast-math; everything else IEEE-strict -fno-fast-math.
 # -----------------------------------------------------------------------------
 set(DYNAMO_METALLIB_DIR "${CMAKE_BINARY_DIR}/metallib")
-set(DYNAMO_MODEL_FAMILIES inkling2 qwen4)
+set(DYNAMO_MODEL_FAMILIES inkling2 qwen4 muse_glimmer)
 
 file(GLOB _dyn_common_metal CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common/*.metal")
 dynamo_add_common_air(
@@ -152,7 +152,7 @@ endforeach()
 
 # Registry: src/models/*.cpp only (NON-recursive; family sources belong to dynamo_model_<family>).
 dynamo_add_module(dynamo_models src/models
-    DEPS dynamo_model_inkling2 dynamo_model_qwen4)
+    DEPS dynamo_model_inkling2 dynamo_model_qwen4 dynamo_model_muse_glimmer)
 
 # Server depends on tokenizer + public engine/model_registry headers; it does NOT link model libraries.
 dynamo_add_module(dynamo_server src/server

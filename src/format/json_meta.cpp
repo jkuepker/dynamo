@@ -30,16 +30,18 @@ bool json_meta_backend_available() noexcept {
 
 std::string_view model_family_name(ModelFamily family) noexcept {
     switch (family) {
-        case ModelFamily::Inkling2: return "inkling2";
-        case ModelFamily::Qwen4:    return "qwen4";
-        case ModelFamily::Unknown:  return "";
+        case ModelFamily::Inkling2:    return "inkling2";
+        case ModelFamily::Qwen4:       return "qwen4";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case ModelFamily::Unknown:     return "";
     }
     return "";
 }
 
 ModelFamily model_family_from_name(std::string_view name) noexcept {
-    if (name == "inkling2") return ModelFamily::Inkling2;
-    if (name == "qwen4")    return ModelFamily::Qwen4;
+    if (name == "inkling2")                               return ModelFamily::Inkling2;
+    if (name == "qwen4")                                  return ModelFamily::Qwen4;
+    if (name == "muse_glimmer" || name == "glimmer")      return ModelFamily::MuseGlimmer;
     return ModelFamily::Unknown;
 }
 

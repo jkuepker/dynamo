@@ -88,6 +88,7 @@ class ModelFamily(IntEnum):
     UNKNOWN = 0
     INKLING2 = 1
     QWEN4 = 2
+    MUSE_GLIMMER = 3
 
 
 class TokenizerKind(IntEnum):
@@ -95,6 +96,7 @@ class TokenizerKind(IntEnum):
     INKLING_TIKTOKEN_O200K = 1
     QWEN4_TIKTOKEN = 2
     QWEN4_HF_TOKENIZER_JSON = 3
+    MUSE_GLIMMER_HF_JSON = 4
 
 
 class DTypeId(IntEnum):

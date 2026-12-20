@@ -32,9 +32,10 @@ namespace {
 
 const char* family_label(ModelFamily f) noexcept {
     switch (f) {
-        case ModelFamily::Unknown:  return "unknown";
-        case ModelFamily::Inkling2: return "inkling2";
-        case ModelFamily::Qwen4:    return "qwen4";
+        case ModelFamily::Unknown:     return "unknown";
+        case ModelFamily::Inkling2:    return "inkling2";
+        case ModelFamily::Qwen4:       return "qwen4";
+        case ModelFamily::MuseGlimmer: return "muse_glimmer";
     }
     return "unknown";
 }
@@ -128,9 +129,10 @@ Status ModelRegistry::peek_bundle(const std::string& path, BundleInfo* out) {
 
 const ModelBackend* ModelRegistry::find(ModelFamily family) noexcept {
     switch (family) {
-        case ModelFamily::Inkling2: return &inkling2::backend();
-        case ModelFamily::Qwen4:    return &qwen4::backend();
-        case ModelFamily::Unknown:  return nullptr;
+        case ModelFamily::Inkling2:    return &inkling2::backend();
+        case ModelFamily::Qwen4:       return &qwen4::backend();
+        case ModelFamily::MuseGlimmer: return nullptr; // wired in Wave 2
+        case ModelFamily::Unknown:     return nullptr;
     }
     return nullptr;
 }

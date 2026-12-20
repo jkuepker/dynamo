@@ -42,6 +42,7 @@ enum class TokenizerKind : uint8_t {
     InklingTiktokenO200k = 1,  // tiktoken/tokenizer.model, o200k regex + 60 specials split out
     Qwen4Tiktoken        = 2,  // tiktoken.model
     Qwen4HfTokenizerJson = 3,  // tokenizer-compat/tokenizer.json (BPE merges + added_tokens)
+    MuseGlimmerHfJson    = 4,  // Muse Glimmer 1.5 tokenizer.json (o200k + ByteLevel)
 };
 
 // ============================================================================

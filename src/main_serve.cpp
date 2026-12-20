@@ -301,8 +301,10 @@ int main(int argc, char** argv) {
                 forced_family = dynamo::ModelFamily::Inkling2;
             } else if (val == "qwen4") {
                 forced_family = dynamo::ModelFamily::Qwen4;
+            } else if (val == "muse_glimmer" || val == "glimmer") {
+                forced_family = dynamo::ModelFamily::MuseGlimmer;
             } else {
-                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4): {}\n", val);
+                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|muse_glimmer|glimmer): {}\n", val);
                 return 2;
             }
         } else if (flag == "--tokenizer-dir") {

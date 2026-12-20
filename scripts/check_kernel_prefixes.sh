@@ -47,11 +47,12 @@ check_dir() {
     done
 }
 
-check_dir shaders/common dyn_
-check_dir shaders/qwen4  qw4_
+check_dir shaders/common       dyn_
+check_dir shaders/qwen4        qw4_
+check_dir shaders/muse_glimmer mg_
 
 if [ "$violations" -gt 0 ]; then
     echo "check_kernel_prefixes: FAIL ($violations violation(s) in $checked kernel declaration(s))" >&2
     exit 1
 fi
-echo "check_kernel_prefixes: OK ($checked kernel declaration(s) checked in shaders/common, shaders/qwen4)"
+echo "check_kernel_prefixes: OK ($checked kernel declaration(s) checked in shaders/common, shaders/qwen4, shaders/muse_glimmer)"

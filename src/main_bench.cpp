@@ -85,6 +85,13 @@ const char* weight_tier_name(dynamo::ModelFamily f, uint8_t t) {
         }
         return "unknown";
     }
+    if (f == dynamo::ModelFamily::MuseGlimmer) {
+        switch (t) {
+            case 0: return "nvfp4";
+            default: break;
+        }
+        return "unknown";
+    }
     switch (t) {
         case 0: return "native";
         case 1: return "p12";
@@ -112,9 +119,10 @@ constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noe
 
 const char* family_name(dynamo::ModelFamily f) {
     switch (f) {
-        case dynamo::ModelFamily::Inkling2: return "inkling2";
-        case dynamo::ModelFamily::Qwen4: return "qwen4";
-        case dynamo::ModelFamily::Unknown: return "unknown";
+        case dynamo::ModelFamily::Inkling2:    return "inkling2";
+        case dynamo::ModelFamily::Qwen4:       return "qwen4";
+        case dynamo::ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case dynamo::ModelFamily::Unknown:     return "unknown";
     }
     return "unknown";
 }
@@ -1095,6 +1103,7 @@ BenchCli parse_cli(int argc, char** argv) {
             if (f == "auto") c.engine_cfg.family = dynamo::ModelFamily::Unknown;
             else if (f == "inkling2") c.engine_cfg.family = dynamo::ModelFamily::Inkling2;
             else if (f == "qwen4") c.engine_cfg.family = dynamo::ModelFamily::Qwen4;
+            else if (f == "muse_glimmer" || f == "glimmer") c.engine_cfg.family = dynamo::ModelFamily::MuseGlimmer;
             else throw std::invalid_argument("Unknown --family: " + f);
         } else if (a == "--prefault-unwired") {
             c.engine_cfg.prefault_unwired = true;

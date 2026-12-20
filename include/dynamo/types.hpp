@@ -35,9 +35,10 @@ using Hash256 = std::array<uint8_t, 32>;
 // Re-exported by `dynamo/format.hpp` (roadmap §4.1); defined here so EngineConfig can default it.
 // ============================================================================
 enum class ModelFamily : uint16_t {
-    Unknown  = 0,  // auto-detect (EngineConfig) / invalid (bundle)
-    Inkling2 = 1,  // thinkingmachines/Inkling-2-Mini (`inkling2_loop`); every `.dynamo` v1 bundle
-    Qwen4    = 2,  // Qwen/Qwen4-35B-A3B-FP8 (`.dynamo` v2 only)
+    Unknown     = 0,  // auto-detect (EngineConfig) / invalid (bundle)
+    Inkling2    = 1,  // thinkingmachines/Inkling-2-Mini (`inkling2_loop`); every `.dynamo` v1 bundle
+    Qwen4       = 2,  // Qwen/Qwen4-35B-A3B-FP8 (`.dynamo` v2 only)
+    MuseGlimmer = 3,  // meta-models/Muse-Glimmer-1.5-30B-NVFP4 (`.dynamo` v2 only)
 };
 
 // ============================================================================
