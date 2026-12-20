@@ -156,30 +156,8 @@ struct PrefixMatch {
 //   - The (backed-off) resume must stay inside `[snapshot_len - max_backoff, snapshot_len]`, else 0 (cold).
 // Inkling2 (`min_pass_rows = 17`, `max_backoff = kRingMargin = 16`) is identical to v0.18.0.
 // Qwen4 (`0`, `0`) resumes only exactly at the snapshot (callers pass grid-floored candidates, §6.6).
-constexpr uint32_t align_resume_len_bitwise(uint32_t prompt_len,
-                                            uint32_t candidate_resume,
-                                            uint32_t snapshot_len,
-                                            uint32_t max_backoff,
-                                            uint32_t min_pass_rows) noexcept {
-    if (candidate_resume == 0 || prompt_len == 0 || prompt_len <= min_pass_rows) return 0;
-    uint32_t resume = candidate_resume;
-    if (resume >= prompt_len) {
-        resume = prompt_len - 1;
-    }
-    const uint32_t rem = prompt_len - resume;
-    if (rem < min_pass_rows) {
-        const uint32_t needed_backoff = min_pass_rows - rem;
-        if (resume <= needed_backoff) return 0;
-        resume -= needed_backoff;
-    }
-    // Verify the backed-off resume remains inside [snapshot_len - max_backoff, snapshot_len].
-    if (snapshot_len > 0) {
-        if (resume > snapshot_len || (snapshot_len - resume) > max_backoff) {
-            return 0; // Outside ring margin: fall back cleanly to cold prefill
-        }
-    }
-    return resume;
-}
+// Implemented once, in `armature::cache` (byte-for-byte the same arithmetic); re-exported under its historical name.
+using armature::cache::align_resume_len_bitwise;
 
 // ============================================================================
 // KV cache manager (pool + RAM radix tree + SSD tier)

@@ -3,6 +3,10 @@
 // src/cache/scheduler.hpp — Continuous Batching Scheduler (`max_batch=16`, `busy_chunk=2048`),
 // Request Lifecycle State Machine, Prefix Match & Async SSD Prefetch Scheduling,
 // and Live Prometheus / Slot Telemetry for `dynamo-serve`.
+//
+// The scheduling algorithm is `armature::cache::ContinuousBatchScheduler` (GPU-free, keyed by logical `seq_id`).
+// This adapter owns the `SchedulerKVBackend` that maps `seq_id` -> `SequenceKVState*` over a `KVCacheManager`
+// (+ its `MetalCommandStream`) and re-attaches `kv_slot` to the plan tasks, so engines keep the same task types.
 
 #include "dynamo/engine.hpp"
 #include "dynamo/kv_cache.hpp"
@@ -22,13 +26,7 @@
 
 namespace dynamo::cache {
 
-enum class SeqPhase : uint8_t {
-    Idle       = 0,
-    Waiting    = 1,
-    Prefilling = 2,
-    Decoding   = 3,
-    Finished   = 4,
-};
+using SeqPhase = ::armature::cache::SeqPhase;
 
 // Describes one prefill chunk scheduled for the current GPU step.
 struct PrefillTask {
@@ -76,7 +74,7 @@ struct SchedulerFamilyHooks {
         h.eos_token_ids = std::move(eos_ids);
         if (codec != nullptr) {
             h.min_pass_rows      = codec->min_pass_rows();
-            h.resume_granularity = std::max<uint32_t>(1u, codec->resume_granularity());
+            h.resume_granularity = codec->resume_granularity() > 0 ? codec->resume_granularity() : 1u;
         }
         return h;
     }
@@ -88,7 +86,7 @@ public:
                              KVCacheManager& kv_mgr,
                              MetalCommandStream& stream,
                              SchedulerFamilyHooks hooks = {});
-    ~ContinuousBatchScheduler() = default;
+    ~ContinuousBatchScheduler();
 
     ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
     ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
@@ -129,52 +127,11 @@ public:
     bool     has_work() const noexcept;
 
 private:
-    struct ActiveSlot {
-        uint32_t          slot_id        = 0;
-        bool              occupied       = false;
-        SeqPhase          phase          = SeqPhase::Idle;
-        uint32_t          seq_id         = 0;
-        GenerationRequest req{};
-        TokenCallback     on_event{};
-        SequenceKVState*  kv_slot        = nullptr;
-        uint32_t          prefill_cursor = 0;
-        int32_t           last_token     = 0;
-        std::vector<int32_t> generated_tokens;
-        RequestMetrics    metrics{};
-        std::chrono::steady_clock::time_point t_admit{};
-        std::chrono::steady_clock::time_point t_prefill_done{};
-    };
+    class KVBackend;  // armature::cache::SchedulerKVBackend over KVCacheManager (scheduler.cpp)
 
-    struct WaitingEntry {
-        GenerationRequest req;
-        TokenCallback     on_event;
-    };
-
-    bool is_stop_token(const SamplingParams& sp, int32_t tok, uint32_t cur_gen_len) const noexcept;
-    void finish_slot_locked(ActiveSlot& s, FinishReason reason, const std::string& err_msg = "");
-
-    EngineConfig         cfg_;
-    KVCacheManager&      kv_mgr_;
-    MetalCommandStream&  stream_;
-    SchedulerFamilyHooks hooks_;
-
-    mutable std::mutex         mu_;
-    std::vector<ActiveSlot>    slots_;
-    std::deque<WaitingEntry>   waiting_queue_;
-    uint32_t                   next_seq_id_ = 1;
-
-    // Global Prometheus counters
-    std::atomic<uint64_t> prompt_tokens_total_{0};
-    std::atomic<uint64_t> generation_tokens_total_{0};
-    std::atomic<uint64_t> prefix_cache_hits_total_{0};
-    std::atomic<uint64_t> prefix_cache_queries_tot_{0};
-    std::atomic<uint64_t> spec_draft_tokens_total_{0};
-    std::atomic<uint64_t> spec_accepted_total_{0};
-    std::atomic<uint64_t> spec_drafts_total_{0};
-    std::atomic<uint64_t> suffix_draft_tokens_tot_{0};
-    std::atomic<uint64_t> suffix_accepted_tot_{0};
-    std::atomic<uint64_t> gpu_step_ns_sum_{0};
-    std::atomic<uint64_t> gpu_step_count_{0};
+    // Declaration order matters: `sched_` (which calls into `backend_`) is destroyed first.
+    std::unique_ptr<KVBackend>                                backend_;
+    std::unique_ptr<::armature::cache::ContinuousBatchScheduler> sched_;
 };
 
 } // namespace dynamo::cache

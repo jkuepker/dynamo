@@ -126,80 +126,10 @@ std::string sha256_hex(const void* data, size_t len) {
 }  // namespace format
 
 // =============================================================================================
-// Raw JSON value spans
-// =============================================================================================
-// `meta.weights_sha256` hashes the EXACT header bytes of `meta.tensor_sha256` and `tensors`, which a DOM parse
-// (armature::format::parse_fitq) does not expose. The header was already fully validated by parse_fitq, so this
-// is a minimal string/bracket-aware scanner that only locates member value spans of well-formed JSON.
-namespace {
-
-struct RawSpan {
-    size_t begin = 0, end = 0;
-};
-
-size_t json_skip_ws(std::string_view t, size_t i) noexcept {
-    while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) ++i;
-    return i;
-}
-
-// `i` at the opening quote; returns the index one past the closing quote (npos on truncation).
-size_t json_skip_string(std::string_view t, size_t i) noexcept {
-    for (++i; i < t.size(); ++i) {
-        if (t[i] == '\\') ++i;
-        else if (t[i] == '"') return i + 1;
-    }
-    return std::string_view::npos;
-}
-
-// `i` at the first byte of a value; returns the index one past it (npos on truncation).
-size_t json_skip_value(std::string_view t, size_t i) noexcept {
-    if (i >= t.size()) return std::string_view::npos;
-    if (t[i] == '"') return json_skip_string(t, i);
-    if (t[i] == '{' || t[i] == '[') {
-        size_t depth = 0;
-        while (i < t.size()) {
-            const char c = t[i];
-            if (c == '"') {
-                i = json_skip_string(t, i);
-                if (i == std::string_view::npos) return i;
-                continue;
-            }
-            if (c == '{' || c == '[') ++depth;
-            if ((c == '}' || c == ']') && --depth == 0) return i + 1;
-            ++i;
-        }
-        return std::string_view::npos;
-    }
-    while (i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && t[i] != ' ') ++i;  // number / true / false / null
-    return i;
-}
-
-// Span of the value of member `key` of the object starting at `obj_begin` (`t[obj_begin] == '{'`).
-// Keys are compared raw, so a key spelled with escapes is not found (fails closed).
-bool json_member_span(std::string_view t, size_t obj_begin, std::string_view key, RawSpan* out) noexcept {
-    size_t i = json_skip_ws(t, obj_begin + 1);
-    while (i < t.size() && t[i] == '"') {
-        const size_t key_end = json_skip_string(t, i);
-        if (key_end == std::string_view::npos) return false;
-        const bool match = t.substr(i + 1, key_end - i - 2) == key;
-        i = json_skip_ws(t, key_end);
-        if (i >= t.size() || t[i] != ':') return false;
-        const size_t vb = json_skip_ws(t, i + 1);
-        const size_t ve = json_skip_value(t, vb);
-        if (ve == std::string_view::npos) return false;
-        if (match) {
-            *out = {vb, ve};
-            return true;
-        }
-        i = json_skip_ws(t, ve);
-        if (i < t.size() && t[i] == ',') i = json_skip_ws(t, i + 1);
-    }
-    return false;
-}
-
-// =============================================================================================
 // Helpers
 // =============================================================================================
+namespace {
+
 Status fmt_err(const std::string& path, const std::string& msg) {
     return Status::Err(ErrorCode::FormatError, msg + " (" + path + ")");
 }
@@ -414,36 +344,36 @@ Status FitqContainer::open(const std::string& path, const FitqContainerOptions& 
     c.rebuild_index();
     const FitqMetaSummary& m = c.meta_;
 
+    // parse_fitq exposes the exact raw header spans (`FitqInfo::raw`, ABSOLUTE offsets: the 16-byte prefix is
+    // included) and has already enforced that `"signature":"` occurs exactly once, at meta.signature. Re-map them
+    // onto the prefix-less trimmed `text` and keep both SHA-256 integrity checks dynamo-side and always on.
+    constexpr uint64_t kPrefix = armature::format::kFitqPrefixBytes;
+    const armature::format::FitqRawSpans& rs = finfo.raw;
+    auto in_text = [&](const armature::format::JsonSpan& s) noexcept {
+        return s.begin >= kPrefix && s.end >= s.begin && s.end - kPrefix <= text.size();
+    };
+
     // meta.signature: SHA-256 of the (trimmed) header text with the 64 signature hex bytes zeroed.
     {
-        const std::string_view marker = "\"signature\":\"";
-        const size_t           first  = text.find(marker);
-        if (first == std::string_view::npos || text.find(marker, first + 1) != std::string_view::npos) {
-            return fmt_err(path, "FITQ: header must contain \"signature\":\" exactly once");
+        if (!in_text(rs.signature_hex) || rs.signature_hex.size() != 64) {
+            return fmt_err(path, "FITQ: cannot locate meta.signature span in the header");
         }
-        const size_t hex_off = first + marker.size();
-        if (hex_off + 64 >= text.size() || text[hex_off + 64] != '"') return fmt_err(path, "FITQ: malformed signature field");
         std::string zeroed(text);
-        std::memset(zeroed.data() + hex_off, '0', 64);
+        std::memset(zeroed.data() + (rs.signature_hex.begin - kPrefix), '0', 64);
         if (format::sha256_hex(zeroed.data(), zeroed.size()) != m.signature) {
             return fmt_err(path, "FITQ: meta.signature mismatch");
         }
     }
     // meta.weights_sha256: SHA-256 of {"tensor_sha256":T,"tensors":R} over the raw spans.
     {
-        RawSpan tensors_span, meta_span, tsha_span;
-        const size_t root_begin = json_skip_ws(text, 0);
-        if (root_begin >= text.size() || text[root_begin] != '{' ||
-            !json_member_span(text, root_begin, "tensors", &tensors_span) ||
-            !json_member_span(text, root_begin, "meta", &meta_span) || text[meta_span.begin] != '{' ||
-            !json_member_span(text, meta_span.begin, "tensor_sha256", &tsha_span)) {
+        if (!in_text(rs.tensor_sha256_json) || !in_text(rs.tensors_json)) {
             return fmt_err(path, "FITQ: cannot locate meta.tensor_sha256 / tensors spans in the header");
         }
         format::Sha256 wh;
         wh.update("{\"tensor_sha256\":", 17);
-        wh.update(text.data() + tsha_span.begin, tsha_span.end - tsha_span.begin);
+        wh.update(text.data() + (rs.tensor_sha256_json.begin - kPrefix), rs.tensor_sha256_json.size());
         wh.update(",\"tensors\":", 11);
-        wh.update(text.data() + tensors_span.begin, tensors_span.end - tensors_span.begin);
+        wh.update(text.data() + (rs.tensors_json.begin - kPrefix), rs.tensors_json.size());
         wh.update("}", 1);
         if (wh.final_hex() != m.weights_sha256) return fmt_err(path, "FITQ: meta.weights_sha256 mismatch");
     }

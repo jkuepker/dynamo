@@ -1,11 +1,14 @@
 #pragma once
 
-// src/cache/blake3.hpp — Forwards the BLAKE3 core to `armature` (`third_party/armature/src/cache/blake3.hpp`)
-// while preserving Dynamo's content-addressed cache-key helper functions (byte-identical hashing).
+// src/cache/blake3.hpp — Forwards the BLAKE3 core and the content-addressed cache-key helpers to `armature`
+// (`third_party/armature/src/cache/blake3.hpp`, `armature/cache.hpp`). Dynamo's historical helper names are
+// kept so `kv_pool.cpp` and the tests compile unchanged; the keys themselves are now armature's
+// (`hash_prefix_page` / `hash_leaf_entry`), which is what `armature::cache::RadixPrefixTree` chains.
 
 #include "dynamo/kv_cache.hpp"
 #include "../../third_party/armature/src/cache/blake3.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -17,43 +20,22 @@ using Blake3Hasher = armature::cache::detail::Blake3Hasher;
 using armature::cache::blake3_hash;
 using armature::cache::hash_to_hex;
 
-// Fast 16 KiB page-strided BLAKE3 checksum for multi-MB SSD payloads (.ips / .idt):
-// hashes the first 256 bytes of every 16 KiB (kSsdFileAlign) hardware NVMe page.
-inline Hash256 blake3_ssd_payload_checksum(const void* data, uint64_t len) noexcept {
-    constexpr uint64_t kSamplePerPage = 256;
-    if (len <= kSsdFileAlign) {
-        return blake3_hash(data, static_cast<size_t>(len));
-    }
-    Blake3Hasher h;
-    h.update_u32(static_cast<uint32_t>(len));
-    const auto* base = static_cast<const uint8_t*>(data);
-    for (uint64_t off = 0; off < len; off += kSsdFileAlign) {
-        const uint64_t take = (len - off < kSamplePerPage) ? (len - off) : kSamplePerPage;
-        h.update(base + off, static_cast<size_t>(take));
-    }
-    return h.finalize();
-}
-
-// Chained page hash: BLAKE3(parent_hash || page_tokens[0..page_token_count-1] || build_fp)
+// Chained page hash. armature seeds the chain with `build_fp` (so two builds never alias); callers keep
+// starting from an all-zero `parent_hash` for page 0, which is mapped onto that seed here.
 inline Hash256 compute_page_hash(const Hash256& parent_hash,
                                  const int32_t* page_tokens,
                                  uint32_t page_token_count,
                                  const Hash256& build_fp) noexcept {
-    Blake3Hasher h;
-    h.update(parent_hash.data(), parent_hash.size());
-    h.update(page_tokens, static_cast<size_t>(page_token_count) * sizeof(int32_t));
-    h.update(build_fp.data(), build_fp.size());
-    return h.finalize();
+    const bool is_root = std::all_of(parent_hash.begin(), parent_hash.end(),
+                                     [](uint8_t b) noexcept { return b == 0; });
+    return armature::cache::hash_prefix_page(is_root ? build_fp : parent_hash, page_tokens, page_token_count);
 }
 
-// Prompt-boundary leaf tail entry hash: BLAKE3(token_ids[0..prompt_len) || build_fp)
+// Prompt-boundary leaf tail entry hash over `token_ids[0..prompt_len)` salted with `build_fp`.
 inline Hash256 compute_leaf_tail_hash(const int32_t* token_ids,
                                       uint32_t prompt_len,
                                       const Hash256& build_fp) noexcept {
-    Blake3Hasher h;
-    h.update(token_ids, static_cast<size_t>(prompt_len) * sizeof(int32_t));
-    h.update(build_fp.data(), build_fp.size());
-    return h.finalize();
+    return armature::cache::hash_leaf_entry(build_fp, token_ids, prompt_len);
 }
 
 inline bool hex_to_hash(std::string_view hex, Hash256* out) noexcept {
