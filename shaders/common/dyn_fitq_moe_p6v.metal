@@ -24,6 +24,13 @@
 // (shape, variant) — never on R or other rows => row r of an R-row dispatch == the 1-row dispatch (P2a).
 // Raw tile words of PF consecutive k-tiles are loaded back to back before any decode (PF loads in flight); the decode
 // uses 3 coarse-word shuffles (not 4) and a branchless f = 3 fine gather — same words, same integer ops, same bits.
+//
+// Expert-grouped verify (R >= 2, FitqMoeP6v::run): dyn_fitq_moe_group_p6v (1 threadgroup) buckets the P pairs by
+// expert per stage into chunks of 2..4 pairs + single-pair lists and writes the indirect args (no CPU sync);
+// dyn_fitq_moe_{gu_grp_p6v_k4,gu_grp_p6v_k1,dn_grp_p6v} decode each 16x16 tile of chunk.expert ONCE and run the
+// per-pair chains above for every row of the chunk (dyn_p6v_dotm: same fma order per row), and
+// dyn_fitq_moe_{gu_one_p6v_k4,gu_one_p6v_k1,dn_one_p6v} run the ungrouped bodies on the single pairs => gu, y and the
+// combine are 0-bit identical to the ungrouped chain (and rows-exact).
 
 #include "dyn_fitq.h"
 
@@ -49,8 +56,36 @@ struct DynFitqMoeP6vParams {
     uint hc_count;       // cb: hyper-connection streams
     uint hc_row_stride;  // cb: hc_x BF16 row stride (>= hc_count * D)
     uint inj_stride;     // cb: hc_inj BF16 row stride
-    uint pad0, pad1, pad2;
+    uint gx_gu;          // group: indirect grid x of gu_grp (2I / 128)
+    uint gx_dn;          // group: indirect grid x of dn_grp (D / 128)
+    uint n_experts;      // group: ids outside [0, n_experts) are skipped (like -1)
 };
+
+// Expert-grouped verify (R >= 2): dyn_fitq_moe_group_p6v writes the group workspace (host twin
+// fitq_moe_p6v_group_ws_bytes, 4160 B), separately for the gate_up (gu) and down (dn) stage:
+//   indirect args (uint3, bytes): gu_grp @ 0, dn_grp @ 12, gu_one @ 24, dn_one @ 36
+//   multi-pair chunks (2..4 pairs routed to one expert; <= P / 2 of them): gu @ 64, dn @ 1600
+//   single-pair lists (experts with one pair, the 1-pair tail of 4k+1 experts, and every pair of an expert whose
+//   matrix for that stage is plain8): gu @ 3136, dn @ 3648
+// Singles run the lean ungrouped kernel body (no 4-row registers / threadgroup memory => no occupancy loss when
+// U ~ P). plain8 is DRAM / L2-bound (a duplicate expert's lines already hit in cache) and gains nothing from sharing a
+// decode, while a 4-row plain8 threadgroup is a long serial tail => plain8 matrices always take the single path.
+#define DYN_P6V_GRP_M         4u    // pairs per chunk
+#define DYN_P6V_GRP_MAX_P     128u  // R * top_k
+#define DYN_P6V_GRP_CHUNK_GU  64u
+#define DYN_P6V_GRP_CHUNK_DN  (DYN_P6V_GRP_CHUNK_GU + 24u * (DYN_P6V_GRP_MAX_P / 2u))  // 1600
+#define DYN_P6V_GRP_ONE_GU    (DYN_P6V_GRP_CHUNK_DN + 24u * (DYN_P6V_GRP_MAX_P / 2u))  // 3136
+#define DYN_P6V_GRP_ONE_DN    (DYN_P6V_GRP_ONE_GU + 4u * DYN_P6V_GRP_MAX_P)            // 3648
+#define DYN_P6V_CT_PLAIN8     7u
+struct DynFitqMoeP6vChunk {
+    uint expert;
+    uint count;  // 1..4
+    uint pairs[DYN_P6V_GRP_M];
+};
+
+static inline device const DynFitqMoeP6vChunk* dyn_p6v_chunks(device const uint* ws, uint off) {
+    return reinterpret_cast<device const DynFitqMoeP6vChunk*>(ws + off / 4u);
+}
 
 // qw4_sigmoid twin (IEEE precise; family-agnostic copy, AGENTS.md §2.3).
 static inline float dyn_p6v_sigmoid(float x) { return precise::divide(1.0f, 1.0f + precise::exp(-x)); }
@@ -176,6 +211,91 @@ static inline float dyn_p6v_dot(device const uint* streams, uint K, uint nt, uin
     return acc + simd_shuffle_xor(acc, ushort(16));
 }
 
+// Grouped twin of dyn_p6v_dot: ONE tile decode feeds M rows x + xo[m] (m < M). Per row m the op sequence is exactly
+// dyn_p6v_dot's (acc_m = fma(w, x_m, acc_m) in the same order, then acc_m + shuffle_xor 16) => out[m] is bit-identical
+// to dyn_p6v_dot on row m alone.
+template <int CT, uint PF, uint M, typename XP>
+static inline void dyn_p6v_dotm(device const uint* streams, uint K, uint nt, uint kt0, uint kt1, XP x,
+                                thread const uint* xo, uint lane, thread float* out) {
+    const FitqLaneMap m = fitq_lane_map<CT>(lane);
+    const uint kh8 = 8u * (lane >> 4);
+    const float c = fitq_centre<CT>();
+    float acc[M];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < M; ++r) {
+        acc[r] = 0.0f;
+    }
+    for (uint kt = kt0; kt < kt1; kt += PF) {
+        uint2 rw[PF];
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < PF; ++q) {
+            rw[q] = dyn_p6v_raw<CT>(streams, K, nt, kt + q, lane);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < PF; ++q) {
+            const uint2 v = dyn_p6v_decode<CT>(rw[q], m, lane);
+            const uint k = (kt + q) * 16u + kh8;
+            const float4 w0 = dyn_p6v_qmc4(v.x, c);
+            const float4 w1 = dyn_p6v_qmc4(v.y, c);
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < M; ++r) {
+                const float4 x0 = dyn_p6v_ld4(x + xo[r] + k);
+                const float4 x1 = dyn_p6v_ld4(x + xo[r] + k + 4u);
+                float a = acc[r];
+                a = fma(w0.x, x0.x, a);
+                a = fma(w0.y, x0.y, a);
+                a = fma(w0.z, x0.z, a);
+                a = fma(w0.w, x0.w, a);
+                a = fma(w1.x, x1.x, a);
+                a = fma(w1.y, x1.y, a);
+                a = fma(w1.z, x1.z, a);
+                a = fma(w1.w, x1.w, a);
+                acc[r] = a;
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < M; ++r) {
+        out[r] = acc[r] + simd_shuffle_xor(acc[r], ushort(16));
+    }
+}
+
+template <int CT, uint PF, typename XP>
+static inline void dyn_p6v_dotm_n(uint cnt, device const uint* streams, uint K, uint nt, uint kt0, uint kt1, XP x,
+                                  thread const uint* xo, uint lane, thread float* out) {
+    switch (cnt) {
+        case 1u: dyn_p6v_dotm<CT, PF, 1u>(streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 2u: dyn_p6v_dotm<CT, PF, 2u>(streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 3u: dyn_p6v_dotm<CT, PF, 3u>(streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        default: dyn_p6v_dotm<CT, PF, 4u>(streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+    }
+}
+
+// cnt (1..4) rows; ct and cnt are threadgroup-uniform.
+template <uint PF, uint PFP, typename XP>
+static inline void dyn_p6v_dotm_ct(uint ct, uint cnt, device const uint* streams, uint K, uint nt, uint kt0, uint kt1,
+                                   XP x, thread const uint* xo, uint lane, thread float* out) {
+    switch (ct) {
+        case 0u: dyn_p6v_dotm_n<0, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 1u: dyn_p6v_dotm_n<1, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 2u: dyn_p6v_dotm_n<2, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 3u: dyn_p6v_dotm_n<3, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 4u: dyn_p6v_dotm_n<4, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 5u: dyn_p6v_dotm_n<5, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 6u: dyn_p6v_dotm_n<6, PF>(cnt, streams, K, nt, kt0, kt1, x, xo, lane, out); break;
+        case 7u:  // plain8 matrices are routed to the single path by the group pass; kept correct (row by row at
+                  // depth PFP, no 4-row plain8 register footprint) for direct callers.
+            _Pragma("clang loop unroll(full)")
+            for (uint r = 0u; r < DYN_P6V_GRP_M; ++r) {
+                if (r < cnt) {
+                    dyn_p6v_dotm<7, PFP, 1u>(streams, K, nt, kt0, kt1, x, &xo[r], lane, &out[r]);
+                }
+            }
+            break;
+        default: break;
+    }
+}
+
 // PF: tile loads in flight for the packed codes; PFP: for plain8 (memory-bound, wants deeper prefetch).
 template <uint PF, uint PFP, typename XP>
 static inline float dyn_p6v_dot_ct(uint ct, device const uint* streams, uint K, uint nt, uint kt0, uint kt1, XP x,
@@ -199,9 +319,8 @@ static inline float dyn_p6v_dot_ct(uint ct, device const uint* streams, uint K, 
 // =========================================================================================================
 template <uint KS, uint PF, uint PFP>
 static inline void dyn_p6v_gu_impl(device const DynFitqExpertRef* refs, device const float* xr, device const int* ids,
-                                   device ushort* gu, constant DynFitqMoeP6vParams& p, uint2 tg, uint sg, uint lane,
-                                   uint tid, threadgroup float* part, threadgroup float* b) {
-    const uint pair = tg.y;
+                                   device ushort* gu, constant DynFitqMoeP6vParams& p, uint pair, uint2 tg, uint sg,
+                                   uint lane, uint tid, threadgroup float* part, threadgroup float* b) {
     const int e = ids[pair];
     if (e < 0) {
         return;  // threadgroup-uniform, before any barrier
@@ -251,9 +370,8 @@ static inline void dyn_p6v_gu_impl(device const DynFitqExpertRef* refs, device c
 // =========================================================================================================
 template <uint PF, uint PFP>
 static inline void dyn_p6v_dn_impl(device const DynFitqExpertRef* refs, device const ushort* gu, device const int* ids,
-                                   device const ushort* w, device ushort* y, constant DynFitqMoeP6vParams& p, uint2 tg,
-                                   uint sg, uint lane, threadgroup float* hs, threadgroup float* buf) {
-    const uint pair = tg.y;
+                                   device const ushort* w, device ushort* y, constant DynFitqMoeP6vParams& p, uint pair,
+                                   uint2 tg, uint sg, uint lane, threadgroup float* hs, threadgroup float* buf) {
     const int e = ids[pair];
     if (e < 0) {
         return;
@@ -289,6 +407,250 @@ static inline void dyn_p6v_dn_impl(device const DynFitqExpertRef* refs, device c
         _Pragma("clang loop unroll(full)")
         for (uint i = 0u; i < 4u; ++i) {
             v[i] = buf[4u * lane + i];
+        }
+        dyn_wht_sg<128u, true>(v, lane);
+        const uint sb = dyn_wht_lane_sign_bits<128u>(ref.out_signs, n0, lane);
+        const float wt = dyn_bf2f(w[pair]);
+        device ushort* o = y + ulong(pair) * ulong(p.D) + n0 + 4u * lane;
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            o[i] = dyn_f2bf(dyn_rA(dyn_sign_apply(v[i], (sb >> i) & 1u)) * wt);
+        }
+    }
+}
+
+// =========================================================================================================
+// Expert grouping: grid 1 x 256. Buffers: 0 ids [P] | 1 ws (group workspace) | 2 gate_up refs | 3 down refs |
+// 4 params. P = R * top_k <= 128.
+// Pair a with a valid id e: rank = #{a' < a : ids[a'] == e}, tot = #{a' : ids[a'] == e}, lead = first a' with e.
+// Per stage, expert e's pairs (ascending a) form tot / 4 full chunks + a tail of tot % 4: a tail of 2..3 is one more
+// chunk, a tail of 1 is a single; a plain8 matrix makes all tot pairs singles. Chunks and singles of all experts are
+// laid out in first-appearance order (prefix sum over leaders of 4 packed 8-bit counts, each total <= 128).
+// Deterministic, no atomics. Invalid ids (< 0 or >= n_experts) are skipped: the ungrouped kernels never write their
+// gu / y rows either, and cb never reads them.
+// =========================================================================================================
+static inline void dyn_p6v_grp_place(device uint* ws, uint chunk_off, uint one_off, uint base_m, uint base_s, uint nm,
+                                     uint rank, uint tot, uint e, uint pair) {
+    const uint q = rank / DYN_P6V_GRP_M;
+    if (q < nm) {
+        device DynFitqMoeP6vChunk* ch = reinterpret_cast<device DynFitqMoeP6vChunk*>(ws + chunk_off / 4u) + base_m + q;
+        const uint slot = rank % DYN_P6V_GRP_M;
+        ch->pairs[slot] = pair;
+        if (slot == 0u) {
+            ch->expert = e;
+            ch->count = min(DYN_P6V_GRP_M, tot - rank);
+        }
+    } else {
+        ws[one_off / 4u + base_s + (rank - DYN_P6V_GRP_M * nm)] = pair;
+    }
+}
+
+kernel void dyn_fitq_moe_group_p6v(device const int* ids [[buffer(0)]], device uint* ws [[buffer(1)]],
+                                   device const DynFitqExpertRef* refs_gu [[buffer(2)]],
+                                   device const DynFitqExpertRef* refs_dn [[buffer(3)]],
+                                   constant DynFitqMoeP6vParams& p [[buffer(4)]],
+                                   uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup int4 sid4[DYN_P6V_GRP_MAX_P / 4u];
+    threadgroup uint excl[DYN_P6V_GRP_MAX_P];
+    threadgroup uint sgt[8];
+    threadgroup int* sid = reinterpret_cast<threadgroup int*>(sid4);
+    const uint P = min(p.R * p.top_k, DYN_P6V_GRP_MAX_P);
+    int e = -1;
+    if (tid < P) {
+        e = ids[tid];
+        e = (e >= 0 && uint(e) < p.n_experts) ? e : -1;
+    }
+    if (tid < DYN_P6V_GRP_MAX_P) {
+        sid[tid] = e;  // slots >= P hold -1 and never match a valid id
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank = 0u, tot = 0u, lead = tid;
+    bool p8g = false, p8d = false;
+    if (e >= 0) {
+        p8g = refs_gu[e].ct == DYN_P6V_CT_PLAIN8;
+        p8d = refs_dn[e].ct == DYN_P6V_CT_PLAIN8;
+        for (uint q = 0u; q < (P + 3u) / 4u; ++q) {
+            const bool4 eq = sid4[q] == int4(e);
+            _Pragma("clang loop unroll(full)")
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint b = 4u * q + i;
+                if (eq[i]) {
+                    lead = min(lead, b);
+                    rank += b < tid ? 1u : 0u;
+                    ++tot;
+                }
+            }
+        }
+    }
+    const uint tail = tot % DYN_P6V_GRP_M;
+    const uint nm = tot / DYN_P6V_GRP_M + (tail >= 2u ? 1u : 0u);
+    const uint ns = tail == 1u ? 1u : 0u;
+    const uint nm_g = p8g ? 0u : nm, ns_g = p8g ? tot : ns;
+    const uint nm_d = p8d ? 0u : nm, ns_d = p8d ? tot : ns;
+    // 4 packed 8-bit counts per leader: [gu chunks | gu singles | dn chunks | dn singles]; every total <= 128.
+    const uint c4 = (e >= 0 && rank == 0u) ? (nm_g | (ns_g << 8) | (nm_d << 16) | (ns_d << 24)) : 0u;
+    const uint ex = simd_prefix_exclusive_sum(c4);
+    if (lane == 31u) {
+        sgt[sg] = ex + c4;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sbase = 0u, total = 0u;
+    _Pragma("clang loop unroll(full)")
+    for (uint s = 0u; s < 8u; ++s) {
+        const uint t = sgt[s];
+        sbase += s < sg ? t : 0u;
+        total += t;
+    }
+    if (tid < DYN_P6V_GRP_MAX_P) {
+        excl[tid] = sbase + ex;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e >= 0) {
+        const uint base = excl[lead];
+        dyn_p6v_grp_place(ws, DYN_P6V_GRP_CHUNK_GU, DYN_P6V_GRP_ONE_GU, base & 0xFFu, (base >> 8) & 0xFFu, nm_g, rank,
+                          tot, uint(e), tid);
+        dyn_p6v_grp_place(ws, DYN_P6V_GRP_CHUNK_DN, DYN_P6V_GRP_ONE_DN, (base >> 16) & 0xFFu, base >> 24, nm_d, rank,
+                          tot, uint(e), tid);
+    }
+    if (tid == 0u) {
+        ws[0] = p.gx_gu;
+        ws[1] = total & 0xFFu;
+        ws[2] = 1u;
+        ws[3] = p.gx_dn;
+        ws[4] = (total >> 16) & 0xFFu;
+        ws[5] = 1u;
+        ws[6] = p.gx_gu;
+        ws[7] = (total >> 8) & 0xFFu;
+        ws[8] = 1u;
+        ws[9] = p.gx_dn;
+        ws[10] = total >> 24;
+        ws[11] = 1u;
+    }
+}
+
+// =========================================================================================================
+// Grouped gate_up: indirect grid (2I / 128, chunks) x (256 * KS). Buffers: 0 refs | 1 x' FP32 [R, x_stride] |
+// 2 ws (chunks) | 3 gu BF16 [P, 2I] | 4 params. TG memory: part [4][KS][128] (pair m's reduced row in part[m][0]).
+// Each 16x16 tile of chunk.expert is decoded once and applied to the cnt rows x'[pair_m / top_k]; per pair the
+// accumulation, reduction and epilogue are dyn_p6v_gu_impl's op for op (epilogue of pair m on simdgroup m).
+// =========================================================================================================
+template <uint KS, uint PF, uint PFP>
+static inline void dyn_p6v_gu_grp_impl(device const DynFitqExpertRef* refs, device const float* xr,
+                                       device const uint* ws, device ushort* gu, constant DynFitqMoeP6vParams& p,
+                                       uint2 tg, uint sg, uint lane, uint tid, threadgroup float* part) {
+    device const DynFitqMoeP6vChunk& ch = dyn_p6v_chunks(ws, DYN_P6V_GRP_CHUNK_GU)[tg.y];
+    const uint cnt = clamp(ch.count, 1u, DYN_P6V_GRP_M);
+    const DynFitqExpertRef ref = refs[ch.expert];
+    const uint K = p.D;
+    const uint n0 = tg.x * 128u;
+    uint xo[DYN_P6V_GRP_M];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < DYN_P6V_GRP_M; ++r) {
+        xo[r] = (ch.pairs[min(r, cnt - 1u)] / p.top_k) * p.x_stride;
+    }
+    const uint rt = sg & 7u;
+    const uint ks = sg >> 3;
+    const uint KT = K / 16u;
+    const uint kt0 = ks * (KT / KS);
+    float a[DYN_P6V_GRP_M];
+    dyn_p6v_dotm_ct<PF, PFP>(ref.ct, cnt, ref.streams, K, n0 / 16u + rt, kt0, kt0 + KT / KS, xr, xo, lane, a);
+    if (lane < 16u) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < DYN_P6V_GRP_M; ++r) {
+            if (r < cnt) {
+                part[(r * KS + ks) * 128u + rt * 16u + lane] = a[r];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < cnt * 128u; i += 256u * KS) {
+        const uint r = i / 128u, n = i % 128u;
+        float v = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0u; s < KS; ++s) {
+            v += part[(r * KS + s) * 128u + n];
+        }
+        part[r * KS * 128u + n] = (v * ref.unit) * fitq_f16(ref.s_row[n0 + n]);  // in place: only this thread
+    }                                                                              // touches column (r, n)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < cnt) {
+        const uint pair = ch.pairs[sg];
+        float v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            v[i] = part[sg * KS * 128u + 4u * lane + i];
+        }
+        dyn_wht_sg<128u, true>(v, lane);
+        const uint sb = dyn_wht_lane_sign_bits<128u>(ref.out_signs, n0, lane);
+        device ushort* o = gu + ulong(pair) * ulong(2u * p.I) + n0 + 4u * lane;
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            o[i] = dyn_f2bf(dyn_sign_apply(v[i], (sb >> i) & 1u));
+        }
+    }
+}
+
+// =========================================================================================================
+// Grouped down: indirect grid (D / 128, chunks) x 256. Buffers: 0 refs | 1 gu BF16 [P, 2I] | 2 ws (chunks) |
+// 3 w BF16 [P] | 4 y BF16 [P, D] | 5 params. TG memory: hs [4][I] + buf [4][128].
+// Prologue: the (pair m, 256-block) items of dyn_p6v_dn_impl spread over the 8 simdgroups; then one decode per tile
+// for the cnt rows h'_m; epilogue of pair m on simdgroup m. Per pair op for op == dyn_p6v_dn_impl.
+// =========================================================================================================
+template <uint PF, uint PFP>
+static inline void dyn_p6v_dn_grp_impl(device const DynFitqExpertRef* refs, device const ushort* gu,
+                                       device const uint* ws, device const ushort* w, device ushort* y,
+                                       constant DynFitqMoeP6vParams& p, uint2 tg, uint sg, uint lane,
+                                       threadgroup float* hs, threadgroup float* buf) {
+    device const DynFitqMoeP6vChunk& ch = dyn_p6v_chunks(ws, DYN_P6V_GRP_CHUNK_DN)[tg.y];
+    const uint cnt = clamp(ch.count, 1u, DYN_P6V_GRP_M);
+    const DynFitqExpertRef ref = refs[ch.expert];
+    const uint I = p.I;
+    const uint n0 = tg.x * 128u;
+    const uint nb = I / 256u;
+    for (uint it = sg; it < cnt * nb; it += 8u) {
+        const uint r = it / nb;
+        const uint base = (it % nb) * 256u;
+        device const ushort* gr = gu + ulong(ch.pairs[r]) * ulong(2u * I);
+        const uint sb = dyn_wht_lane_sign_bits<256u>(ref.sign_in, base, lane);
+        float v[8];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint k = base + 8u * lane + i;
+            const float hv = dyn_bf2f(dyn_f2bf(dyn_fitq_glu(dyn_bf2f(gr[k]), dyn_bf2f(gr[I + k]), p.act)));
+            v[i] = dyn_sign_apply(hv, (sb >> i) & 1u);
+        }
+        dyn_wht_sg<256u, true>(v, lane);
+        threadgroup float4* dst = reinterpret_cast<threadgroup float4*>(hs + r * I + base + 8u * lane);
+        dst[0] = float4(v[0], v[1], v[2], v[3]);
+        dst[1] = float4(v[4], v[5], v[6], v[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint xo[DYN_P6V_GRP_M];
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < DYN_P6V_GRP_M; ++r) {
+        xo[r] = min(r, cnt - 1u) * I;
+    }
+    float a[DYN_P6V_GRP_M];
+    dyn_p6v_dotm_ct<PF, PFP>(ref.ct, cnt, ref.streams, I, n0 / 16u + sg, 0u, I / 16u,
+                             static_cast<threadgroup const float*>(hs), xo, lane, a);
+    if (lane < 16u) {
+        const uint nl = sg * 16u + lane;
+        const float sr = fitq_f16(ref.s_row[n0 + nl]);
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < DYN_P6V_GRP_M; ++r) {
+            if (r < cnt) {
+                buf[r * 128u + nl] = (a[r] * ref.unit) * sr;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < cnt) {
+        const uint pair = ch.pairs[sg];
+        float v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            v[i] = buf[sg * 128u + 4u * lane + i];
         }
         dyn_wht_sg<128u, true>(v, lane);
         const uint sb = dyn_wht_lane_sign_bits<128u>(ref.out_signs, n0, lane);
@@ -369,7 +731,7 @@ kernel void dyn_fitq_moe_cb_p6v(device const ushort* y [[buffer(0)]], device con
         uint tid [[thread_index_in_threadgroup]]) {                                                                \
         threadgroup float part[128u * KS];                                                                         \
         threadgroup float b[128];                                                                                  \
-        dyn_p6v_gu_impl<KS, PF, PFP>(refs, xr, ids, gu, p, tg, sg, lane, tid, part, b);                            \
+        dyn_p6v_gu_impl<KS, PF, PFP>(refs, xr, ids, gu, p, tg.y, tg, sg, lane, tid, part, b);                      \
     }
 
 #define DYN_P6V_DN_KERNEL(PF, PFP)                                                                                 \
@@ -380,12 +742,69 @@ kernel void dyn_fitq_moe_cb_p6v(device const ushort* y [[buffer(0)]], device con
         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                     \
         threadgroup float hs[DYN_P6V_MAX_I];                                                                       \
         threadgroup float buf[128];                                                                                \
-        dyn_p6v_dn_impl<PF, PFP>(refs, gu, ids, w, y, p, tg, sg, lane, hs, buf);                                   \
+        dyn_p6v_dn_impl<PF, PFP>(refs, gu, ids, w, y, p, tg.y, tg, sg, lane, hs, buf);                             \
+    }
+
+#define DYN_P6V_GU_GRP_KERNEL(SUF, KS, PF, PFP)                                                                    \
+    [[max_total_threads_per_threadgroup(256 * KS)]] kernel void dyn_fitq_moe_gu_grp_p6v_##SUF(                     \
+        device const DynFitqExpertRef* refs [[buffer(0)]], device const float* xr [[buffer(1)]],                  \
+        device const uint* ws [[buffer(2)]], device ushort* gu [[buffer(3)]],                                      \
+        constant DynFitqMoeP6vParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],                  \
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                       \
+        uint tid [[thread_index_in_threadgroup]]) {                                                                \
+        threadgroup float part[DYN_P6V_GRP_M * KS * 128u];                                                         \
+        dyn_p6v_gu_grp_impl<KS, PF, PFP>(refs, xr, ws, gu, p, tg, sg, lane, tid, part);                            \
+    }
+
+#define DYN_P6V_DN_GRP_KERNEL(PF, PFP)                                                                             \
+    [[max_total_threads_per_threadgroup(256)]] kernel void dyn_fitq_moe_dn_grp_p6v(                                \
+        device const DynFitqExpertRef* refs [[buffer(0)]], device const ushort* gu [[buffer(1)]],                 \
+        device const uint* ws [[buffer(2)]], device const ushort* w [[buffer(3)]], device ushort* y [[buffer(4)]], \
+        constant DynFitqMoeP6vParams& p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],                  \
+        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                     \
+        threadgroup float hs[DYN_P6V_GRP_M * DYN_P6V_MAX_I];                                                       \
+        threadgroup float buf[DYN_P6V_GRP_M * 128u];                                                               \
+        dyn_p6v_dn_grp_impl<PF, PFP>(refs, gu, ws, w, y, p, tg, sg, lane, hs, buf);                                \
+    }
+
+// Single pairs of the grouped path: the ungrouped bodies on pair = ones[tg.y] (indirect grid (.., singles)).
+// Buffers as the ungrouped twins with the group workspace inserted before params (gu: 4, dn: 5).
+#define DYN_P6V_GU_ONE_KERNEL(SUF, KS, PF, PFP)                                                                    \
+    [[max_total_threads_per_threadgroup(256 * KS)]] kernel void dyn_fitq_moe_gu_one_p6v_##SUF(                     \
+        device const DynFitqExpertRef* refs [[buffer(0)]], device const float* xr [[buffer(1)]],                  \
+        device const int* ids [[buffer(2)]], device ushort* gu [[buffer(3)]],                                      \
+        device const uint* ws [[buffer(4)]], constant DynFitqMoeP6vParams& p [[buffer(5)]],                        \
+        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+        uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {                       \
+        threadgroup float part[128u * KS];                                                                         \
+        threadgroup float b[128];                                                                                  \
+        dyn_p6v_gu_impl<KS, PF, PFP>(refs, xr, ids, gu, p, ws[DYN_P6V_GRP_ONE_GU / 4u + tg.y], tg, sg, lane, tid,  \
+                                     part, b);                                                                     \
+    }
+
+#define DYN_P6V_DN_ONE_KERNEL(PF, PFP)                                                                             \
+    [[max_total_threads_per_threadgroup(256)]] kernel void dyn_fitq_moe_dn_one_p6v(                                \
+        device const DynFitqExpertRef* refs [[buffer(0)]], device const ushort* gu [[buffer(1)]],                 \
+        device const int* ids [[buffer(2)]], device const ushort* w [[buffer(3)]], device ushort* y [[buffer(4)]], \
+        device const uint* ws [[buffer(5)]], constant DynFitqMoeP6vParams& p [[buffer(6)]],                        \
+        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+        uint lane [[thread_index_in_simdgroup]]) {                                                                 \
+        threadgroup float hs[DYN_P6V_MAX_I];                                                                       \
+        threadgroup float buf[128];                                                                                \
+        dyn_p6v_dn_impl<PF, PFP>(refs, gu, ids, w, y, p, ws[DYN_P6V_GRP_ONE_DN / 4u + tg.y], tg, sg, lane, hs,     \
+                                 buf);                                                                             \
     }
 
 // Measured (paired ABBA, tests/test_fitq_p6v_moe_dec.mm): pf 2 for the packed codes (pf 4 / 8 spill and lose up to
 // 2x on the split codes), pf 8 for plain8 (DRAM-bound: +10-20%); split 4 beats split 1 at R = 1 (+5-12%), ties at R = 8.
-//                    suffix  split  pf  plain8 pf
-DYN_P6V_GU_KERNEL(k4,     4u,    2u, 8u)  // dyn_fitq_moe_gu_p6v_k4
-DYN_P6V_GU_KERNEL(k1,     1u,    2u, 8u)  // dyn_fitq_moe_gu_p6v_k1
-DYN_P6V_DN_KERNEL(2u, 8u)                 // dyn_fitq_moe_dn_p6v
+// The grouped kernels keep the same split / pf (PF never changes the arithmetic; split must match the ungrouped twin).
+//                        suffix  split  pf  plain8 pf
+DYN_P6V_GU_KERNEL(k4,         4u,    2u, 8u)  // dyn_fitq_moe_gu_p6v_k4
+DYN_P6V_GU_KERNEL(k1,         1u,    2u, 8u)  // dyn_fitq_moe_gu_p6v_k1
+DYN_P6V_DN_KERNEL(2u, 8u)                     // dyn_fitq_moe_dn_p6v
+DYN_P6V_GU_GRP_KERNEL(k4,     4u,    2u, 8u)  // dyn_fitq_moe_gu_grp_p6v_k4
+DYN_P6V_GU_GRP_KERNEL(k1,     1u,    2u, 8u)  // dyn_fitq_moe_gu_grp_p6v_k1
+DYN_P6V_DN_GRP_KERNEL(2u, 8u)                 // dyn_fitq_moe_dn_grp_p6v
+DYN_P6V_GU_ONE_KERNEL(k4,     4u,    2u, 8u)  // dyn_fitq_moe_gu_one_p6v_k4
+DYN_P6V_GU_ONE_KERNEL(k1,     1u,    2u, 8u)  // dyn_fitq_moe_gu_one_p6v_k1
+DYN_P6V_DN_ONE_KERNEL(2u, 8u)                 // dyn_fitq_moe_dn_one_p6v
