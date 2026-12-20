@@ -426,14 +426,15 @@ constexpr float kNd16VerMs[kMaxTreeRows + 1] = {
     0.0f,  0.0f,  12.4f, 13.8f, 15.2f, 17.0f, 19.1f, 20.8f, 22.2f,
     25.7f, 27.1f, 28.2f, 29.2f, 30.8f, 32.3f, 33.8f, 35.3f,
 };
-// FITQ (P6V wiring: FitqGemvP6v rows-exact R <= 3, FitqNaxP6vKernels Fast-Verify plan R >= 4, FitqMoeP6v routed MoE)
-// verify-frame cost (ms) by R; the adaptive-k picker / LiteTree R* objective use it on FITQ bundles so the chosen k
-// tracks the FITQ verify curve instead of the DynamoQ one. Measured (35B FITQ-5.00bpw, nax-draft-16 v2, M5 Max,
-// DYNAMO_QW4_PROFILE=1 nd16_ver_R wall, fleetq #20241): R = 2 17.67, 4 24.71, 5 28.19, 8 37.63 ms; R = 3 / 6 / 7 linearly
-// interpolated; R = 9..16 extrapolated from R = 8 with the DynamoQ table's per-row increments scaled by 37.6 / 22.2.
+// FITQ (P6V Wave 3: FitqGemvP6v rows-exact R <= 3, FitqNaxP6vKernels Fast-Verify plan R >= 4, FitqMoeP6v expert-grouped
+// verify R >= 2) verify-frame cost (ms) by R; the adaptive-k picker / LiteTree R* objective use it on FITQ bundles so the
+// chosen k tracks the FITQ verify curve instead of the DynamoQ one. Measured (35B FITQ-5.00bpw, nax-draft-16 v2, M5 Max,
+// DYNAMO_QW4_PROFILE=2 nd16_ver_R total_gpu, fleetq #20285): R = 2 17.16, 4 19.40, 5 22.31, 6 25.96, 7 28.40, 8 29.07 ms;
+// R = 3 linearly interpolated; R = 9..16 extrapolated from R = 8 with the DynamoQ table's per-row increments scaled by
+// 29.07 / 22.2.
 constexpr float kNd16VerMsFitq[kMaxTreeRows + 1] = {
-    0.0f,  0.0f,  17.7f, 21.2f, 24.7f, 28.2f, 31.3f, 34.5f, 37.6f,
-    43.6f, 46.0f, 47.9f, 49.6f, 52.3f, 54.8f, 57.4f, 59.9f,
+    0.0f,  0.0f,  17.2f, 18.3f, 19.4f, 22.3f, 26.0f, 28.4f, 29.1f,
+    33.7f, 35.5f, 36.9f, 38.2f, 40.3f, 42.3f, 44.3f, 46.2f,
 };
 } // namespace
 
@@ -1667,6 +1668,19 @@ struct Qwen4Engine::Impl {
                           fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuK1, &p).ok() &&
                           fq_p6v_moe.pipeline(FitqMoeP6vKernel::Dn, &p).ok() &&
                           fq_p6v_moe.pipeline(FitqMoeP6vKernel::Cb, &p).ok();
+            const bool p6v_moe_grp = p6v_moe_dec && fq_p6v_moe.opts().grouped &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::Group, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuGrpK4, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuGrpK1, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::DnGrp, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuOneK4, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::GuOneK1, &p).ok() &&
+                                     fq_p6v_moe.pipeline(FitqMoeP6vKernel::DnOne, &p).ok();
+            if (p6v_moe_dec && fq_p6v_moe.opts().grouped && !p6v_moe_grp) {
+                FitqMoeP6vOpts mo = fq_p6v_moe.opts();
+                mo.grouped = false;
+                fq_p6v_moe.set_opts(mo);
+            }
             p6v_dense_nax = o.p6v_dense_nax && no.enable && o.nax && nax_ready && !no_nax &&
                             fq_p6v_nax.pipeline(FitqNaxP6vKernel::BfU8Bm64n128, &p).ok() &&
                             fq_p6v_nax.pipeline(FitqNaxP6vKernel::BfStgT6Bm16n128, &p).ok();
@@ -1674,8 +1688,11 @@ struct Qwen4Engine::Impl {
         p6v_moe_pf = o.p6v_moe_pf && o.nax && o.opt && nax_ready && !no_nax &&
                      has("dyn_fitq_moe_prefill_nax_scan_p6v") && has("dyn_fitq_moe_prefill_nax_gu_m32_p6v");
         p6v_fv = o.p6v_fv && p6v_dense_nax && !cfg.strict_rows_exact && !no_p6q_fast_verify;
-        std::fprintf(stderr, "qwen4: P6V FITQ dense_dec=%d dense_nax=%d moe_dec=%d moe_pf=%d fast_verify=%d\n",
-                     int(p6v_dense_dec), int(p6v_dense_nax), int(p6v_moe_dec), int(p6v_moe_pf), int(p6v_fv));
+        std::fprintf(stderr, "qwen4: P6V FITQ dense_dec=%d dense_nax=%d moe_dec=%d moe_grp=%d moe_pf=%d "
+                             "pf_split_gu=%d fast_verify=%d\n",
+                     int(p6v_dense_dec), int(p6v_dense_nax), int(p6v_moe_dec),
+                     int(p6v_moe_dec && fq_p6v_moe.opts().grouped), int(p6v_moe_pf), int(p6v_moe_pf_split_gu),
+                     int(p6v_fv));
         return Status::Ok();
     }
     // P6V Wave 3: the no-split gate_up activation (new default) changes MoE prefill numerics vs Wave 2 (split_gu = true),
@@ -3778,10 +3795,23 @@ struct Qwen4Engine::Impl {
                     a.shared_stride = D; a.gate_stride = 1; a.hc_count = HC; a.hc_row_stride = W; a.inj_stride = HC;
                     a.expert_order = true; a.has_shared = true; a.hc_fuse = true;
                     a.act = FitqMoeActivation::SiluSwiglu;
-                    Q4_TRY(fq_p6v_moe.gate_up(*stream, a, gk));
-                    barrier();
-                    Q4_TRY(fq_p6v_moe.down(*stream, a, FitqMoeP6vKernel::Dn));
-                    barrier();
+                    a.n_experts = E;
+                    if (sc.fq_moe_dec_ws.valid()) a.group_ws = sc.fq_moe_dec_ws.view();
+                    if (fq_p6v_moe.grouped_ok(a)) {
+                        const FitqMoeP6vKernel grp_gk =
+                            (gk == FitqMoeP6vKernel::GuK4) ? FitqMoeP6vKernel::GuGrpK4 : FitqMoeP6vKernel::GuGrpK1;
+                        Q4_TRY(fq_p6v_moe.group(*stream, a));
+                        barrier();
+                        Q4_TRY(fq_p6v_moe.gate_up_grouped(*stream, a, grp_gk));
+                        barrier();
+                        Q4_TRY(fq_p6v_moe.down_grouped(*stream, a));
+                        barrier();
+                    } else {
+                        Q4_TRY(fq_p6v_moe.gate_up(*stream, a, gk));
+                        barrier();
+                        Q4_TRY(fq_p6v_moe.down(*stream, a, FitqMoeP6vKernel::Dn));
+                        barrier();
+                    }
                     Q4_TRY(fq_p6v_moe.combine(*stream, a));
                     barrier();
                     c_p6v_moe_dec.fetch_add(1, std::memory_order_relaxed);
