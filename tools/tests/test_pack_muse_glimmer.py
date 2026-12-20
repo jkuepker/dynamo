@@ -643,6 +643,66 @@ class PackerTests(unittest.TestCase):
             self.assertTrue(np.all((ref["dflash_draft_ids"] >= 0) & (ref["dflash_draft_ids"] < 512)))
             self.assertTrue(np.all((ref["dflash_draft_probs"] > 0.0) & (ref["dflash_draft_probs"] <= 1.0)))
 
+    def test_ws2_and_input_scale_validated_at_pack_time(self):
+        for bad_val in (float("nan"), float("inf"), 0.0, -0.1):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "c"
+                make_checkpoint(
+                    root,
+                    0,
+                    extra={"lm_head.weight_scale_2": ("F32", (1,), struct.pack("<f", bad_val))},
+                )
+                with self.assertRaises(pk.PackError):
+                    pk.pack(root, Path(tmp) / "out.dynamo")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            key = "model.language_model.layers.0.mlp.gate_proj.input_scale"
+            make_checkpoint(root, 0, extra={key: ("F32", (), struct.pack("<f", float("nan")))})
+            with self.assertRaises(pk.PackError):
+                pk.pack(root, Path(tmp) / "out.dynamo")
+
+    def test_vision_unsupported_dtype_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            make_checkpoint(
+                root,
+                1,
+                vision=True,
+                extra={
+                    "model.vision_tower.pos_ids": ("I64", (4,), struct.pack("<4q", 0, 1, 2, 3)),
+                    "model.vision_adapter.mask": ("BOOL", (2,), b"\x00\x01"),
+                },
+            )
+            out = Path(tmp) / "t.dynamo"
+            hdr = pk.pack(root, out)
+            for d in df.read_tensor_table(out, hdr):
+                self.assertNotIn("vision", d.name)
+
+    def test_target_shape_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            make_checkpoint(root, 0)
+            cfg = json.loads((root / "config.json").read_text())
+            cfg["text_config"]["hidden_size"] = H + 16
+            (root / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaises(pk.PackError):
+                pk.pack(root, Path(tmp) / "out.dynamo")
+
+    def test_assistant_dims_sliding_window_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a_dir = Path(tmp) / "assistant"
+            make_assistant_checkpoint(a_dir, 2)
+            a_out = Path(tmp) / "a.dynamo"
+            hdr = pk.pack_assistant(a_dir, a_out)
+            dims = df.read_json_meta(a_out, hdr)["dims"]
+            self.assertEqual(dims["layer_types"], ["sliding_attention"] * ASST_L)
+            self.assertTrue(dims["use_sliding_window"])
+            self.assertEqual(dims["max_window_layers"], ASST_L)
+
+    def test_json_meta_rejects_nan(self):
+        with self.assertRaises(ValueError):
+            pk.compute_layout([], {"bad": float("nan")}, b"\x00" * 32)
+
     def test_cli_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(pk.main([str(Path(tmp) / "nope"), "-o", str(Path(tmp) / "x.dynamo")]), 2)

@@ -262,7 +262,11 @@ class SrcTensor:
         return math.prod(self.shape)
 
 
-def read_safetensors_header(path: Path) -> list[SrcTensor]:
+def read_safetensors_header(
+    path: Path,
+    *,
+    skip_prefixes: tuple[str, ...] = VISION_PREFIXES,
+) -> list[SrcTensor]:
     size = path.stat().st_size
     with open(path, "rb") as f:
         raw_len = f.read(8)
@@ -275,7 +279,7 @@ def read_safetensors_header(path: Path) -> list[SrcTensor]:
     base = 8 + hlen
     out = []
     for name, v in hdr.items():
-        if name == "__metadata__":
+        if name == "__metadata__" or (skip_prefixes and name.startswith(skip_prefixes)):
             continue
         dt = v["dtype"]
         if dt not in ST_DTYPES:
@@ -303,7 +307,11 @@ def read_scalar_f32(t: SrcTensor) -> float:
     return struct.unpack("<f", read_bytes(t))[0]
 
 
-def index_checkpoint(input_dir: Path) -> tuple[dict[str, SrcTensor], bytes]:
+def index_checkpoint(
+    input_dir: Path,
+    *,
+    skip_prefixes: tuple[str, ...] = VISION_PREFIXES,
+) -> tuple[dict[str, SrcTensor], bytes]:
     """Map tensor name -> SrcTensor via model.safetensors.index.json (or a lone model.safetensors)."""
     idx = input_dir / "model.safetensors.index.json"
     if idx.exists():
@@ -318,14 +326,15 @@ def index_checkpoint(input_dir: Path) -> tuple[dict[str, SrcTensor], bytes]:
         raise PackError(f"{input_dir}: no model.safetensors.index.json / model.safetensors")
     tensors: dict[str, SrcTensor] = {}
     for sh in shards:
-        for t in read_safetensors_header(input_dir / sh):
+        for t in read_safetensors_header(input_dir / sh, skip_prefixes=skip_prefixes):
             if t.name in tensors:
                 raise PackError(f"duplicate tensor {t.name}")
             if wm is not None and wm.get(t.name) != sh:
                 raise PackError(f"{t.name}: found in {sh} but index says {wm.get(t.name)}")
             tensors[t.name] = t
     if wm is not None:
-        missing = sorted(set(wm) - set(tensors))
+        expected = {n for n in wm if not (skip_prefixes and n.startswith(skip_prefixes))}
+        missing = sorted(expected - set(tensors))
         if missing:
             raise PackError(f"index lists tensors absent from shards: {missing[:5]}")
     return tensors, raw
@@ -528,11 +537,21 @@ def _plan_nvfp4_group(base: str, g: dict[str, SrcTensor]) -> PlanItem:
             f"{name}: weight_scale must be F8_E4M3 [{n}, {k // NVFP4_GROUP}], got {s.dtype}{list(s.shape)}"
         )
     ws2 = read_scalar_f32(g["weight_scale_2"])
+    if not math.isfinite(ws2) or ws2 <= 0.0:
+        raise PackError(f"{name}: weight_scale_2 must be finite and > 0, got {ws2!r}")
     isc = read_scalar_f32(g["input_scale"]) if "input_scale" in g else None
+    if isc is not None and not math.isfinite(isc):
+        raise PackError(f"{name}: input_scale must be finite, got {isc!r}")
     return PlanItem(name, "nvfp4", (n, k), w, s, ws2, isc)
 
 
-def plan_items(tensors: dict[str, SrcTensor], num_layers: int, *, skip_unknown: bool = False) -> list[PlanItem]:
+def plan_items(
+    tensors: dict[str, SrcTensor],
+    num_layers: int,
+    *,
+    skip_unknown: bool = False,
+    cfg: Optional[dict[str, Any]] = None,
+) -> list[PlanItem]:
     groups: dict[str, dict[str, SrcTensor]] = {}
     norms: dict[str, SrcTensor] = {}
     unknown: list[str] = []
@@ -562,11 +581,11 @@ def plan_items(tensors: dict[str, SrcTensor], num_layers: int, *, skip_unknown: 
         items.append(PlanItem(cn, "bf16", t.shape, t))
     items.sort(key=lambda i: sort_key(i.name))
 
-    have = {i.name for i in items}
+    by_name = {i.name: i for i in items}
     need = ["embed_tokens.weight", "lm_head.weight", "norm.weight"]
     for l in range(num_layers):
         need += [x.replace("{l}", str(l)) for x in CANONICAL_SCHEMA[3:]]
-    missing = [n for n in need if n not in have]
+    missing = [n for n in need if n not in by_name]
     if missing:
         raise PackError(f"missing {len(missing)} required tensors, e.g. {missing[:5]}")
     extra = sorted(
@@ -579,6 +598,41 @@ def plan_items(tensors: dict[str, SrcTensor], num_layers: int, *, skip_unknown: 
     )
     if extra:
         raise PackError(f"checkpoint has layers beyond num_hidden_layers={num_layers}: {extra[:5]}")
+
+    if cfg is not None:
+        H = int(cfg["hidden_size"])
+        I = int(cfg["intermediate_size"])
+        Hq = int(cfg["num_attention_heads"])
+        Hkv = int(cfg["num_key_value_heads"])
+        Dh = int(cfg["head_dim"])
+        V = int(cfg["vocab_size"])
+        expected_shapes: dict[str, tuple[int, ...]] = {
+            "embed_tokens.weight": (V, H),
+            "lm_head.weight": (V, H),
+            "norm.weight": (H,),
+        }
+        for l in range(num_layers):
+            p = f"layers.{l}."
+            expected_shapes.update(
+                {
+                    p + "input_layernorm.weight": (H,),
+                    p + "post_attention_layernorm.weight": (H,),
+                    p + "pre_feedforward_layernorm.weight": (H,),
+                    p + "post_feedforward_layernorm.weight": (H,),
+                    p + "self_attn.q_proj.weight": (Hq * Dh, H),
+                    p + "self_attn.k_proj.weight": (Hkv * Dh, H),
+                    p + "self_attn.v_proj.weight": (Hkv * Dh, H),
+                    p + "self_attn.gate_proj.weight": (Hq * Dh, H),
+                    p + "self_attn.o_proj.weight": (H, Hq * Dh),
+                    p + "mlp.gate_proj.weight": (I, H),
+                    p + "mlp.up_proj.weight": (I, H),
+                    p + "mlp.down_proj.weight": (H, I),
+                }
+            )
+        for name, want in expected_shapes.items():
+            got = by_name[name].shape
+            if got != want:
+                raise PackError(f"{name}: expected logical shape {want}, got {got}")
     return items
 
 
@@ -790,6 +844,9 @@ def build_assistant_metadata(
             "max_position_embeddings": int(cfg["max_position_embeddings"]),
             "num_target_layers": int(cfg["num_target_layers"]),
             "is_causal": bool(cfg.get("is_causal", False)),
+            "use_sliding_window": bool(cfg.get("use_sliding_window", True)),
+            "max_window_layers": int(cfg.get("max_window_layers", num_layers)),
+            "layer_types": list(cfg.get("layer_types") or ["sliding_attention"] * num_layers),
             "tie_word_embeddings": False,
         },
         "dflash_config": {
@@ -854,7 +911,7 @@ def compute_layout(
                 scalar_scale=it.scalar_scale,
             )
         )
-    json_raw = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    json_raw = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode("utf-8")
     table_bytes = len(items) * df.DYNAMO_TENSOR_DESC_BYTES
     data_offset = df.align_up(df.DYNAMO_HEADER_BYTES + table_bytes + len(json_raw), df.DYNAMO_PAGE_ALIGN)
     data_bytes = df.align_up(cursor, df.DYNAMO_PAGE_ALIGN)
@@ -930,7 +987,7 @@ def pack(
     tensors, idx_raw = index_checkpoint(input_dir)
     cfg = load_config(input_dir, overrides)
     layer_types, lrt = derive_layer_info(cfg, int(cfg["num_hidden_layers"]))
-    items = plan_items(tensors, len(layer_types), skip_unknown=skip_unknown)
+    items = plan_items(tensors, len(layer_types), skip_unknown=skip_unknown, cfg=cfg)
     idx_sha = hashlib.sha256(idx_raw).hexdigest() if idx_raw else ""
     meta = build_metadata(items, cfg, layer_types, lrt, idx_sha)
     lay = compute_layout(
@@ -1085,7 +1142,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 items = plan_assistant_items(tensors, cfg, skip_unknown=a.skip_unknown)
             else:
                 cfg = load_config(Path(a.input_dir))
-                items = plan_items(tensors, int(cfg["num_hidden_layers"]), skip_unknown=a.skip_unknown)
+                items = plan_items(tensors, int(cfg["num_hidden_layers"]), skip_unknown=a.skip_unknown, cfg=cfg)
             n_layers = int(cfg["num_hidden_layers"])
             if a.verify_layers:
                 layers = [int(x) for x in a.verify_layers.split(",") if x]
