@@ -28,6 +28,10 @@ namespace qwen4 {
 const ModelBackend& backend() noexcept; // src/models/qwen4/qwen4_backend.cpp
 } // namespace qwen4
 
+namespace muse_glimmer {
+const ModelBackend& backend() noexcept; // src/models/muse_glimmer/mg_backend.cpp
+} // namespace muse_glimmer
+
 namespace {
 
 const char* family_label(ModelFamily f) noexcept {
@@ -131,7 +135,7 @@ const ModelBackend* ModelRegistry::find(ModelFamily family) noexcept {
     switch (family) {
         case ModelFamily::Inkling2:    return &inkling2::backend();
         case ModelFamily::Qwen4:       return &qwen4::backend();
-        case ModelFamily::MuseGlimmer: return nullptr; // wired in Wave 2
+        case ModelFamily::MuseGlimmer: return &muse_glimmer::backend();
         case ModelFamily::Unknown:     return nullptr;
     }
     return nullptr;

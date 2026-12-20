@@ -88,6 +88,7 @@ const char* weight_tier_name(dynamo::ModelFamily f, uint8_t t) {
     if (f == dynamo::ModelFamily::MuseGlimmer) {
         switch (t) {
             case 0: return "nvfp4";
+            case 1: return "nvfp4";  // pack_muse_glimmer.py WEIGHT_TIER_NVFP4 = 1
             default: break;
         }
         return "unknown";
@@ -791,7 +792,7 @@ int run_nax_probe(const dynamo::EngineConfig& cfg_in) {
     }
     std::string lib;
     std::string lib_err;
-    for (const char* name : {"qwen4.metallib", "inkling2.metallib"}) {
+    for (const char* name : {"qwen4.metallib", "inkling2.metallib", "muse_glimmer.metallib"}) {
         std::string p;
         const Status rs = resolve_metallib_path(cfg, name, &p);
         if (rs.ok() && std::filesystem::exists(p)) {

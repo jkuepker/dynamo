@@ -200,6 +200,45 @@ int main(int argc, char** argv) {
             CHECK(!st.ok() && st.code == ErrorCode::Unsupported);
             CHECK(eng == nullptr);
         }
+        // Muse-Glimmer-1.5 (Wave 2): explicit switch entry, identity, defaults, KV geometry.
+        const ModelBackend* mg = ModelRegistry::find(ModelFamily::MuseGlimmer);
+        CHECK(mg != nullptr);
+        CHECK(mg == ModelRegistry::find(ModelFamily::MuseGlimmer));
+        CHECK(mg != qw && mg != ink);
+        if (mg) {
+            CHECK(mg->family() == ModelFamily::MuseGlimmer);
+            CHECK(mg->family_name() == "muse_glimmer");
+            BundleInfo bi;
+            bi.family = ModelFamily::MuseGlimmer;
+            KVGeometrySpec s{};
+            CHECK(mg->kv_geometry_spec(bi, EngineConfig{}, &s).ok());
+            CHECK(s.num_full_layers == 13 && s.num_kv_heads == 2 && s.head_dim == 128);
+            CHECK(s.index_key_dim == 0 && s.index_compress_ratio == 0);
+            ModelDefaults d;
+            CHECK(mg->defaults(bi, &d).ok());
+            CHECK(d.metallib_name == "muse_glimmer.metallib");
+            CHECK(d.served_model_name == "muse-glimmer-1.5-30b");
+            CHECK(!d.tokenizer_dir_candidates.empty());
+            CHECK(d.default_spec == SpecMode::SuffixDFlash2);
+            for (SpecMode m : {SpecMode::Off, SpecMode::SuffixOnly, SpecMode::DFlash2, SpecMode::SuffixDFlash2}) {
+                CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(m))) != 0);
+            }
+            for (SpecMode m : {SpecMode::Mtp, SpecMode::DSpark, SpecMode::SuffixMtp, SpecMode::NaxDraft16}) {
+                CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(m))) == 0);
+            }
+            CHECK(d.default_kv_dtype == KVDtype::BF16);
+            CHECK(d.supported_kv_mask == (1u << static_cast<uint32_t>(KVDtype::BF16)));
+            CHECK(d.max_model_len_cap == 1048576u);
+            BundleInfo wrong;
+            wrong.family = ModelFamily::Qwen4;
+            CHECK(!mg->kv_geometry_spec(wrong, EngineConfig{}, &s).ok());
+            CHECK(!mg->defaults(wrong, &d).ok());
+            // A non-v2 / peeked-only info is rejected before any Metal work.
+            std::unique_ptr<Engine> eng;
+            const Status st = mg->create_engine(EngineConfig{}, bi, &eng);
+            CHECK(!st.ok() && st.code == ErrorCode::Unsupported);
+            CHECK(eng == nullptr);
+        }
     }
 
     // ---- peek_bundle(): synthetic v1 (always Inkling2; bytes 18..19 ignored) ----
@@ -232,6 +271,51 @@ int main(int argc, char** argv) {
         CHECK(info.format_version == kDynamoFormatVersionV2);
         CHECK(info.tokenizer_kind == TokenizerKind::Qwen4Tiktoken);
         CHECK(info.json_meta == json);
+    }
+
+    // ---- peek_bundle() / resolve(): synthetic v2 Muse-Glimmer (header + JSON metadata) ----
+    const std::string mg_json =
+        R"({"schema":"dynamo.bundle/v2","family":"muse_glimmer","family_config_version":1,"bundle_kind":"target",)"
+        R"("tokenizer":{"kind":"muse_glimmer_hf_json"}})";
+    const fs::path v2mg = tmp / "v2_mg.dynamo";
+    write_bundle(v2mg, make_header(kDynamoFormatVersionV2, ModelFamily::MuseGlimmer, TokenizerKind::MuseGlimmerHfJson,
+                                   mg_json.size()),
+                 mg_json);
+    {
+        BundleInfo info;
+        const Status st = ModelRegistry::peek_bundle(v2mg.string(), &info);
+        CHECK(st.ok());
+        CHECK(info.family == ModelFamily::MuseGlimmer);
+        CHECK(info.format_version == kDynamoFormatVersionV2);
+        CHECK(info.tokenizer_kind == TokenizerKind::MuseGlimmerHfJson);
+        CHECK(info.json_meta == mg_json);
+        const ModelBackend* be = nullptr;
+        BundleInfo ri;
+        CHECK(ModelRegistry::resolve(v2mg.string(), ModelFamily::Unknown, &be, &ri).ok());
+        CHECK(be == ModelRegistry::find(ModelFamily::MuseGlimmer));
+        CHECK(ri.family == ModelFamily::MuseGlimmer);
+        be = nullptr;
+        CHECK(ModelRegistry::resolve(v2mg.string(), ModelFamily::MuseGlimmer, &be, &ri).ok() && be != nullptr);
+        be = nullptr;
+        const Status mm = ModelRegistry::resolve(v2mg.string(), ModelFamily::Qwen4, &be, &ri);
+        CHECK(!mm.ok() && mm.code == ErrorCode::InvalidArgument && be == nullptr);
+        // Without "dims" the backend falls back to the canonical 30B geometry.
+        if (const ModelBackend* mg = ModelRegistry::find(ModelFamily::MuseGlimmer)) {
+            KVGeometrySpec s{};
+            CHECK(mg->kv_geometry_spec(ri, EngineConfig{}, &s).ok());
+            CHECK(s.num_full_layers == 13 && s.num_kv_heads == 2 && s.head_dim == 128);
+            // Header-only bundle (no tensors / payload): engine creation fails cleanly, never crashes.
+            EngineConfig ec;
+            ec.model_path = v2mg.string();
+            std::unique_ptr<Engine> eng;
+            CHECK(!mg->create_engine(ec, ri, &eng).ok());
+            CHECK(eng == nullptr);
+        }
+        // The v0.18.0 shim resolves the same backend (and fails cleanly on the header-only bundle).
+        EngineConfig ec;
+        ec.model_path = v2mg.string();
+        std::unique_ptr<Engine> eng;
+        CHECK(!Engine::create(ec, &eng).ok() && eng == nullptr);
     }
 
     // ---- peek_bundle(): bad magic / truncated / missing ----

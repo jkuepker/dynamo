@@ -1,0 +1,81 @@
+#pragma once
+// src/models/muse_glimmer/mg_tree_spec.hpp — flat32 verify trees (#1 chain + #2 comb), acceptance, Mode B sampling.
+//
+// flat32 (`#1+#2` comb, R <= 31; NO SVD S = 256 head screen — a proven acceptance regression in stator):
+//   row 0            = the anchor (last committed token, position pos0)
+//   rows 1 .. k      = the #1 draft chain (depth t, parent t - 1)
+//   rows k + 1 .. R-1 = #2 "teeth": at depth d the runner-up candidate, child of chain row d - 1 (a leaf)
+// Row r lives in KV slot pos0 + r but is RoPE'd / windowed at its logical position pos0 + depth(r); its visibility
+// mask (bit j = tree row j) is its ancestor set + itself, so a chain row t sees exactly the key list of an R = 1
+// decode at pos0 + t (mg_attn_decode with use_mask is bit-identical to decode for it).
+//
+// Greedy acceptance walks from row 0: the child whose token equals the target argmax of the current row (chain child
+// first, then the tooth) is accepted; the walk ends at a leaf or a miss, and the target argmax of the last accepted
+// row is the bonus token. An accepted tooth is the only non-contiguous row: the commit moves its KV (+ drafter tap)
+// row from slot pos0 + row to pos0 + depth.
+//
+// Mode B (T > 0, sampled_spec): chains only (teeth are not used), drafts are point masses (greedy selector picks /
+// suffix copies), so draft d_t is accepted with probability p_t(d_t) and a rejection resamples from p_t with d_t
+// removed (renormalised) — exact samples from the target distribution p (softcapped logits, logit_bias, temperature,
+// top-k -> top-p -> min-p).
+
+#include "mg_constants.hpp"
+
+#include "dynamo/types.hpp"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace dynamo::muse_glimmer {
+
+struct MgTreePlan {
+    uint32_t rows  = 0;  // R (1 + chain + teeth)
+    uint32_t chain = 0;  // k
+    std::array<int32_t, kMaxTreeRows>  token{};
+    std::array<uint32_t, kMaxTreeRows> depth{};
+    std::array<int32_t, kMaxTreeRows>  parent{};
+    std::array<uint32_t, kMaxTreeRows> mask{};
+    std::array<int32_t, kMaxDraftK + 1> tooth{};  // tooth row at depth d (index d), -1 if none
+};
+
+// Build a flat32 plan: `chain` = #1 drafts (k <= 15), `alt` (nullable) = #2 candidate per depth (-1 = none; an alt
+// equal to the chain token is skipped). Teeth are added by ascending depth while rows < max_rows (<= 31).
+// Returns InvalidArgument on k == 0 / k > 15 / max_rows outside [k + 1, 31].
+Status mg_build_flat32(int32_t anchor, const int32_t* chain, uint32_t k, const int32_t* alt, uint32_t max_rows,
+                       MgTreePlan* out);
+// Structural validity: masks = ancestors + self, parents precede children, depths consistent, teeth are leaves.
+bool mg_plan_valid(const MgTreePlan& p) noexcept;
+
+struct MgAcceptResult {
+    uint32_t m = 1;                                 // committed rows (accepted drafts + 1)
+    std::array<uint32_t, kMaxDraftK + 1> path{};   // tree rows of the accepted path (path[0] = 0)
+    std::array<int32_t, kMaxDraftK + 1>  emit{};   // m emitted tokens (accepted drafts then the bonus)
+    bool tooth = false;                             // path ends with a tooth (needs the KV fix-up)
+};
+
+// Greedy acceptance from the target argmax of every tree row (`target[r]`, r < rows).
+MgAcceptResult mg_accept_greedy(const MgTreePlan& p, const int32_t* target) noexcept;
+
+// ---- sampling ---------------------------------------------------------------------------------------------------
+// Philox4x32-10 counter RNG (exact T > 0 reproducibility); uniform in [0, 1) with 53 random bits.
+double mg_philox_uniform(uint64_t seed, uint64_t stream, uint64_t counter) noexcept;
+
+// Distribution of one row: softcapped logits (+ logit_bias) / temperature, top-k -> top-p -> min-p. Scratch is
+// sized to the vocabulary once (no per-step allocation after the first call).
+struct MgSampler {
+    std::vector<int32_t> ids;   // kept ids
+    std::vector<double>  prob;  // normalised probabilities of `ids`
+    std::vector<float>   work;  // biased logits
+    uint32_t             n = 0;
+
+    void   build(const float* logits, uint32_t vocab, const SamplingParams& sp);
+    int32_t sample(double u) const noexcept;                       // inverse CDF over ids order
+    double  prob_of(int32_t tok) const noexcept;                   // 0 if filtered out
+    int32_t sample_excluding(int32_t tok, double u) const noexcept;  // residual of a point-mass draft at `tok`
+};
+
+// Lowest-id argmax (NaN never wins) of `n` logits with optional additive bias.
+int32_t mg_argmax_biased(const float* logits, uint32_t n, const std::vector<std::pair<int32_t, float>>& bias) noexcept;
+
+} // namespace dynamo::muse_glimmer
