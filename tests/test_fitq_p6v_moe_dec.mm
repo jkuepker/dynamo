@@ -18,7 +18,16 @@
 // dyn_fitq_moe_combine vs p6v gu + dn + cb (same semantics); production form = baseline + qw4_moe_combine (shared +
 // HcWrite) vs p6v production form; R = 1, 2, 4, 5, 8 (+ correlated routing at R = 8); k4 vs k1 sweep; stage breakdown.
 //
-// Usage: test_fitq_p6v_moe_dec [path/x.metallib] [check|bench|sweep]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX device.
+// Expert-grouped verify (FitqMoeP6v::run with opts.grouped, rows >= 2: group + gu_grp + dn_grp + cb):
+//   G0 (check): grouped == ungrouped run(), 0-bit on out, hc_x AND the gu / y scratch, every code config (+ cfg 9:
+//               gate_up / down codes over t3..plain8, offset => per-stage chunk / single lists diverge) x variant
+//               (k4, k1) x routing {uniform (one -1 slot), hot-pool correlated, disjoint, tail (an expert in 16 / 9 / 5 /
+//               4 / 3 / 2 / 1 rows => chunk counts 1..4 + multi-chunk experts, one -1 slot)} x R = 2, 4, 8, 12, 16;
+//               rows-exact: grouped R = 2, 4, 8, 12, 16 == R = 1 per row, 0-bit.
+//   grp (bench): paired ABBA ungrouped vs grouped run() (production form), hot-pool correlated R = 4, 8, 12, 16
+//               (P / U ~ 2.2-2.4), disjoint R = 8 (U == P), uniform R = 8, + the group pass alone.
+//
+// Usage: test_fitq_p6v_moe_dec [path/x.metallib] [check|bench|sweep|grp]. Exit 0 pass, 1 fail, 77 no Metal 4 / NAX.
 
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -157,7 +166,8 @@ Rel rel_bf16(const uint16_t* got, const uint16_t* ref, size_t n) {
 // =====================================================================================================================
 // Fixture: E = 256 experts, D = 2048, I = 512, top_k = 8
 // =====================================================================================================================
-constexpr uint32_t E = 256, D = 2048, I = 512, TOPK = 8, RMAX = 8, HC = 4;
+constexpr uint32_t E = 256, D = 2048, I = 512, TOPK = 8, RMAX = 16, HC = 4;
+constexpr uint32_t R0 = 8;  // legacy checks (strict / production / rows) run at R <= 8
 constexpr uint32_t NSET = 16;                                   // routing sets (bench rotates through them)
 constexpr uint64_t kGuBytesMax = uint64_t(2 * I) * D;          // plain8 gate_up [1024, 2048]
 constexpr uint64_t kDnBytesMax = uint64_t(D) * I;              // plain8 down [2048, 512]
@@ -173,6 +183,7 @@ const char* const kCodeName[8] = {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", 
 struct Fx {
     Buf pool, srow, osig, sdn, sgu, x, xrot, ids, ids_corr, wts, shared, shg, hcx0, hcx, inj;
     Buf refs_gu, refs_dn, h_a, h_b, y, y_b, ws_dec, out_a, out_b, out_c, hcx_a, hcx_b, cat_out, cat_hcx;
+    Buf ids_g, gws, gu_g, y_g;  // grouped: generated routing [NSET, RMAX, TOPK], group workspace, 2nd gu / y scratch
     FitqExpertRef hg[E], hd[E];
     uint32_t mask_gu = 0, mask_dn = 0;
 };
@@ -254,17 +265,109 @@ void fx_init() {
     f.hcx_b = make_buf(uint64_t(RMAX) * HC * D * 2);
     f.cat_out = make_buf(uint64_t(RMAX) * D * 2);
     f.cat_hcx = make_buf(uint64_t(RMAX) * HC * D * 2);
+    f.ids_g = make_buf(uint64_t(NSET) * RMAX * TOPK * 4);
+    f.gws = make_buf(fitq_moe_p6v_group_ws_bytes(RMAX * TOPK, E));
+    std::memset(f.gws.as<uint8_t>(), 0xCD, size_t(f.gws.mb.size));  // stale garbage: the group pass must not rely on 0s
+    f.gu_g = make_buf(fitq_moe_p6v_gu_bytes(RMAX, TOPK, I));
+    f.y_g = make_buf(fitq_moe_p6v_y_bytes(RMAX, TOPK, D));
 }
 
-// Code config: cfg 0..7 = one code everywhere; cfg 8 = mixed t3 / t3p5 / t4 / t5 / t6.
-const char* cfg_name(int cfg) { return cfg < 8 ? kCodeName[cfg] : "mixed"; }
+// ---- Generated routing for the grouped path (f.ids_g, all NSET sets; rows distinct within a row) ----
+enum RouteMode : int { kRouteUniform = 0, kRouteCorr = 1, kRouteDisjoint = 2, kRouteTail = 3 };
+const char* route_name(int m) {
+    static const char* const n[4] = {"uniform", "corr", "disjoint", "tail"};
+    return n[m];
+}
+
+// Partial Fisher-Yates: the first k entries of a seeded permutation of [0, n).
+void sample_distinct(uint32_t n, uint32_t k, uint64_t seed, uint32_t* out) {
+    std::vector<uint32_t> perm(n);
+    for (uint32_t i = 0; i < n; ++i) perm[i] = i;
+    for (uint32_t j = 0; j < k; ++j) {
+        const uint32_t q = j + uint32_t(splitmix(seed + j * 0x9E37ull) % (n - j));
+        std::swap(perm[j], perm[q]);
+        out[j] = perm[j];
+    }
+}
+
+// Fills all NSET sets for an R-row block (rows >= R are filled too, unused). Returns mean P / U (valid pairs / distinct
+// experts) of the R-row blocks.
+double gen_routing(int mode, uint32_t R) {
+    Fx& f = *g_fx;
+    double ratio = 0;
+    for (uint32_t set = 0; set < NSET; ++set) {
+        int32_t* blk = f.ids_g.as<int32_t>() + uint64_t(set) * RMAX * TOPK;
+        const uint64_t sd = 0xA11CEull + uint64_t(mode) * 0x1000003ull + uint64_t(R) * 0x10001ull + set * 7919ull;
+        if (mode == kRouteUniform) {
+            std::memcpy(blk, f.ids.as<int32_t>() + uint64_t(set) * RMAX * TOPK, size_t(RMAX) * TOPK * 4);
+        } else if (mode == kRouteCorr) {
+            // Hot pool of H ~ P / 2.2 experts; every row draws top_k distinct experts from it (verify-block locality).
+            const uint32_t H = std::max<uint32_t>(TOPK, uint32_t(double(R * TOPK) / 2.2 + 0.5));
+            std::vector<uint32_t> pool(H), pick(TOPK);
+            sample_distinct(E, H, sd, pool.data());
+            for (uint32_t t = 0; t < RMAX; ++t) {
+                sample_distinct(H, TOPK, sd ^ (0x5157ull + t * 131ull), pick.data());
+                for (uint32_t j = 0; j < TOPK; ++j) blk[t * TOPK + j] = int32_t(pool[pick[j]]);
+            }
+        } else if (mode == kRouteDisjoint) {
+            std::vector<uint32_t> all(RMAX * TOPK);
+            sample_distinct(E, RMAX * TOPK, sd, all.data());  // 128 distinct experts: U == P for every R
+            for (uint32_t i = 0; i < RMAX * TOPK; ++i) blk[i] = int32_t(all[i]);
+        } else {
+            // Tail: X in rows 0..15 (16 = 4 full chunks), A rows 0..8 (9 = 4+4+1), B rows 0..4 (5 = 4+1), C rows 5..8 (4),
+            // Dd rows 9..11 (3), Ee rows 12..13 (2), F row 14 (1); filler from a 40-expert pool; -1 at row 3 slot 7.
+            const int32_t X = 3, A = 17, B = 42, C = 99, Dd = 128, Ee = 200, F = 255;
+            const int32_t special[7] = {X, A, B, C, Dd, Ee, F};
+            std::vector<uint32_t> pool(48);
+            sample_distinct(E, 48, sd, pool.data());
+            std::vector<int32_t> filler;
+            for (uint32_t e : pool) {
+                if (std::find(special, special + 7, int32_t(e)) == special + 7 && filler.size() < 40) filler.push_back(int32_t(e));
+            }
+            for (uint32_t t = 0; t < RMAX; ++t) {
+                int32_t* row = blk + t * TOPK;
+                for (uint32_t j = 0; j < TOPK; ++j) row[j] = -2;  // unassigned
+                row[0] = X;
+                if (t <= 8) row[1] = A;
+                if (t <= 4) row[2] = B;
+                else if (t <= 8) row[2] = C;
+                else if (t <= 11) row[2] = Dd;
+                else if (t <= 13) row[2] = Ee;
+                else if (t == 14) row[2] = F;
+                for (uint32_t j = 1, q = 0; j < TOPK; ++j) {
+                    if (row[j] != -2) continue;
+                    int32_t e;
+                    do {
+                        e = filler[size_t(splitmix(sd + t * 977ull + j * 31ull + q++) % filler.size())];
+                    } while (std::find(row, row + TOPK, e) != row + TOPK);
+                    row[j] = e;
+                }
+            }
+            if (set == 0 || set == 5) blk[3 * TOPK + 7] = -1;
+        }
+        std::vector<int32_t> v;
+        for (uint32_t i = 0; i < R * TOPK; ++i) {
+            if (blk[i] >= 0) v.push_back(blk[i]);
+        }
+        const size_t n = v.size();
+        std::sort(v.begin(), v.end());
+        const size_t u = size_t(std::unique(v.begin(), v.end()) - v.begin());
+        ratio += u ? double(n) / double(u) : 0.0;
+    }
+    return ratio / NSET;
+}
+
+// Code config: cfg 0..7 = one code everywhere; cfg 8 = mixed t3 / t3p5 / t4 / t5 / t6; cfg 9 (grouped G0 only) =
+// mixed t3 .. plain8 with gate_up and down codes offset, so an expert's gu and dn often differ in plain8-ness (the
+// grouped per-stage chunk / single lists diverge: e.g. tail expert 17 = plain8 gu (9 singles), t4 dn (4+4+1)).
+const char* cfg_name(int cfg) { return cfg < 8 ? kCodeName[cfg] : cfg == 8 ? "mixed" : "mix+p8"; }
 
 void set_config(int cfg) {
     Fx& f = *g_fx;
     f.mask_gu = f.mask_dn = 0;
     for (uint32_t e = 0; e < E; ++e) {
-        const uint32_t cg = cfg < 8 ? uint32_t(cfg) : 2u + e % 5u;
-        const uint32_t cd = cfg < 8 ? uint32_t(cfg) : 2u + (e + 2u) % 5u;
+        const uint32_t cg = cfg < 8 ? uint32_t(cfg) : cfg == 8 ? 2u + e % 5u : 2u + e % 6u;
+        const uint32_t cd = cfg < 8 ? uint32_t(cfg) : cfg == 8 ? 2u + (e + 2u) % 5u : 2u + (e + 3u) % 6u;
         const uint64_t base = uint64_t(e) * kExpertStride;
         FitqExpertRef& g = f.hg[e];
         g = FitqExpertRef{};
@@ -461,24 +564,24 @@ bool check_config(int cfg) {
     Fx& f = *g_fx;
     set_config(cfg);
     const char* cn = cfg_name(cfg);
-    const size_t nout = size_t(RMAX) * D;
-    const size_t nhc = size_t(RMAX) * HC * D;
+    const size_t nout = size_t(R0) * D;
+    const size_t nhc = size_t(R0) * HC * D;
     const Mode slot{false}, prod{true};
 
     // ---- 1. strict reference (R = 8, set 0 with one -1 slot) and every variant vs it. The production chain
     //         (moe_decode_fast split_k = 4) is measured against the same reference: its rel_l2 is the BF16 rounding
     //         floor of ANY FP32 re-association (single-ulp flips at the rA points), reported next to each variant.
     zero(f.out_a);
-    RUN_OK("strict", { return enc_strict(s, RMAX, 0, 0, f.out_a.view()); });
+    RUN_OK("strict", { return enc_strict(s, R0, 0, 0, f.out_a.view()); });
     zero(f.y);
-    RUN_OK("base slot", { return enc_base(s, RMAX, 0, 0, slot, f.out_c.view(), f.hcx_a.view()); });
+    RUN_OK("base slot", { return enc_base(s, R0, 0, 0, slot, f.out_c.view(), f.hcx_a.view()); });
     const Rel floor_r = rel_bf16(f.out_c.as<uint16_t>(), f.out_a.as<uint16_t>(), nout);
     std::printf("  [info] %-6s production moe_decode_fast(sk=4)+combine vs strict per-code: rel_l2 %.3e (%zu/%zu bf16 "
                 "diffs) = BF16 re-association floor\n", cn, floor_r.rel(), floor_r.diff, floor_r.n);
     for (int vi = 0; vi < kNumVariants; ++vi) {
         const Variant& v = kVariants[vi];
         std::memset(f.out_b.as<uint8_t>(), 0xFF, nout * 2);
-        RUN_OK("p6v slot", { return enc_p6v(s, v, RMAX, 0, 0, slot, f.out_b.view(), f.hcx.view()); });
+        RUN_OK("p6v slot", { return enc_p6v(s, v, R0, 0, 0, slot, f.out_b.view(), f.hcx.view()); });
         const Rel r = rel_bf16(f.out_b.as<uint16_t>(), f.out_a.as<uint16_t>(), nout);
         if (is_leg_k1(vi)) {
             report(r.diff == 0 && r.rel() <= 1e-4, "%-6s %-10s vs strict per-code dyn_fitq_moe (R=8, -1 slot): rel_l2 "
@@ -494,11 +597,11 @@ bool check_config(int cfg) {
     // ---- 2. production form (expert order + shared expert + HcWrite) == moe_decode_fast(sk=4) + qw4_moe_combine
     zero(f.y);
     reset_hcx(f.hcx_a);
-    RUN_OK("base prod", { return enc_base(s, RMAX, 0, 0, prod, f.out_a.view(), f.hcx_a.view()); });
+    RUN_OK("base prod", { return enc_base(s, R0, 0, 0, prod, f.out_a.view(), f.hcx_a.view()); });
     for (int vi = 0; vi < kNumVariants; ++vi) {
         if (!is_leg_k4(vi)) continue;
         reset_hcx(f.hcx_b);
-        RUN_OK("p6v prod", { return enc_p6v(s, kVariants[vi], RMAX, 0, 0, prod, f.out_b.view(), f.hcx_b.view()); });
+        RUN_OK("p6v prod", { return enc_p6v(s, kVariants[vi], R0, 0, 0, prod, f.out_b.view(), f.hcx_b.view()); });
         const Rel r = rel_bf16(f.out_b.as<uint16_t>(), f.out_a.as<uint16_t>(), nout);
         const Rel rx = rel_bf16(f.hcx_b.as<uint16_t>(), f.hcx_a.as<uint16_t>(), nhc);
         report(r.diff == 0 && rx.diff == 0, "%-6s %-10s (expert order + shared + HcWrite) == moe_decode_fast(sk=4) + "
@@ -509,7 +612,7 @@ bool check_config(int cfg) {
     for (int vi = 0; vi < kNumVariants; ++vi) {
         const Variant& v = kVariants[vi];
         reset_hcx(f.cat_hcx);
-        for (uint32_t t = 0; t < RMAX; ++t) {
+        for (uint32_t t = 0; t < R0; ++t) {
             RUN_OK("rows R=1", {
                 return enc_p6v(s, v, 1, t, 0, prod, f.cat_out.from(uint64_t(t) * D * 2),
                                f.cat_hcx.from(uint64_t(t) * HC * D * 2));
@@ -530,6 +633,131 @@ bool check_config(int cfg) {
         std::snprintf(msg, sizeof msg, exact ? "0-bit" : "MISMATCH at R=%u", bad_r);
         report(exact, "%-6s %-14s rows-exact R=1 == R=2,4,5,8 (out + hc_x, shared + HcWrite): %s", cn, v.name, msg);
     }
+    return true;
+}
+
+// =====================================================================================================================
+// Grouped verify: FitqMoeP6v::run() with opts.grouped on / off (production form), routing from f.ids_g
+// =====================================================================================================================
+FitqMoeP6vArgs grp_args(uint32_t R, uint32_t t0, uint32_t set, const BufferView& out, const BufferView& hcx,
+                        const BufferView& gu, const BufferView& y) {
+    Fx& f = *g_fx;
+    FitqMoeP6vArgs a;
+    a.x_rot = f.xrot.from(uint64_t(t0) * D * 4);
+    a.ids = f.ids_g.from((uint64_t(set) * RMAX + t0) * TOPK * 4);
+    a.weights = wts_view(set, t0);
+    a.gate_up_refs = f.refs_gu.view();
+    a.down_refs = f.refs_dn.view();
+    a.gu = gu;
+    a.y = y;
+    a.out = out;
+    a.rows = R;
+    a.top_k = TOPK;
+    a.d_model = D;
+    a.d_ff = I;
+    a.x_stride = D;
+    a.out_stride = D;
+    a.expert_order = true;
+    a.has_shared = true;
+    a.hc_fuse = true;
+    a.shared = f.shared.from(uint64_t(t0) * D * 2);
+    a.shared_gate = f.shg.from(uint64_t(t0) * 2);
+    a.hc_x = hcx;
+    a.hc_inj = f.inj.from(uint64_t(t0) * HC * 2);
+    a.hc_count = HC;
+    a.group_ws = f.gws.view();
+    a.n_experts = E;
+    return a;
+}
+
+Status enc_run(MetalCommandStream& s, bool grouped, bool strict, const FitqMoeP6vArgs& a) {
+    FitqMoeP6v& k = g_gpu->p6v;
+    FitqMoeP6vOpts o = k.opts();
+    o.grouped = grouped;
+    o.strict = strict;
+    k.set_opts(o);
+    return k.run(s, a);
+}
+
+void fill(const Buf& b, uint8_t v) { std::memset(b.as<uint8_t>(), v, size_t(b.mb.size)); }
+
+bool check_grouped(int cfg) {
+    Fx& f = *g_fx;
+    set_config(cfg);
+    const char* cn = cfg_name(cfg);
+    const uint32_t kRs[5] = {2, 4, 8, 12, 16};
+    for (int vi = 0; vi < kNumVariants; ++vi) {
+        const bool strict = is_leg_k1(vi);
+        for (int mode = 0; mode < 4; ++mode) {
+            bool exact = true, took = true;
+            char where[96] = "";
+            double pu[5] = {0, 0, 0, 0, 0};
+            for (int ri = 0; ri < 5; ++ri) {
+                const uint32_t R = kRs[ri];
+                pu[ri] = gen_routing(mode, R);
+                const uint32_t P = R * TOPK;
+                for (uint32_t set : {0u, 5u}) {
+                    // A: ungrouped run() -> out_a / hcx_a / h_b / y_b ; B: grouped -> out_b / hcx_b / gu_g / y_g
+                    fill(f.h_b, 0x5A); fill(f.gu_g, 0x5A); fill(f.y_b, 0xA5); fill(f.y_g, 0xA5);
+                    fill(f.out_a, 0xEE); fill(f.out_b, 0xEE);
+                    reset_hcx(f.hcx_a);
+                    reset_hcx(f.hcx_b);
+                    const FitqMoeP6vArgs aa = grp_args(R, 0, set, f.out_a.view(), f.hcx_a.view(), f.h_b.view(), f.y_b.view());
+                    const FitqMoeP6vArgs ab = grp_args(R, 0, set, f.out_b.view(), f.hcx_b.view(), f.gu_g.view(), f.y_g.view());
+                    RUN_OK("grp A", { return enc_run(s, false, strict, aa); });
+                    RUN_OK("grp B", { return enc_run(s, true, strict, ab); });
+                    {
+                        FitqMoeP6vOpts o = g_gpu->p6v.opts();
+                        o.grouped = true;
+                        g_gpu->p6v.set_opts(o);
+                        took = took && g_gpu->p6v.grouped_ok(ab);
+                    }
+                    const bool o_ok = std::memcmp(f.out_a.as<uint8_t>(), f.out_b.as<uint8_t>(), size_t(R) * D * 2) == 0;
+                    const bool h_ok = std::memcmp(f.hcx_a.as<uint8_t>(), f.hcx_b.as<uint8_t>(), size_t(R) * HC * D * 2) == 0;
+                    const bool g_ok = std::memcmp(f.h_b.as<uint8_t>(), f.gu_g.as<uint8_t>(), size_t(P) * 2 * I * 2) == 0;
+                    const bool y_ok = std::memcmp(f.y_b.as<uint8_t>(), f.y_g.as<uint8_t>(), size_t(P) * D * 2) == 0;
+                    if (!(o_ok && h_ok && g_ok && y_ok) && exact) {
+                        std::snprintf(where, sizeof where, " MISMATCH R=%u set %u (out %d hc_x %d gu %d y %d)", R, set,
+                                      int(o_ok), int(h_ok), int(g_ok), int(y_ok));
+                    }
+                    exact = exact && o_ok && h_ok && g_ok && y_ok;
+                }
+            }
+            report(exact && took, "%-6s %-3s grouped == ungrouped run() [%-8s P/U %.2f %.2f %.2f %.2f %.2f @ R=2,4,8,12,16]: "
+                   "out + hc_x + gu + y %s%s", cn, kVariants[vi].name, route_name(mode), pu[0], pu[1], pu[2], pu[3], pu[4],
+                   exact ? "0-bit" : "", took ? where : " (grouped path NOT taken)");
+        }
+        // rows-exact: R = 1 per row (direct chain) == rows of grouped R = 2, 4, 8, 12, 16 (correlated + tail routing)
+        for (int mode : {int(kRouteCorr), int(kRouteTail)}) {
+            gen_routing(mode, RMAX);
+            reset_hcx(f.cat_hcx);
+            for (uint32_t t = 0; t < RMAX; ++t) {
+                const FitqMoeP6vArgs a1 = grp_args(1, t, 0, f.cat_out.from(uint64_t(t) * D * 2),
+                                                   f.cat_hcx.from(uint64_t(t) * HC * D * 2), f.h_b.view(), f.y_b.view());
+                RUN_OK("grp rows R=1", { return enc_run(s, true, strict, a1); });
+            }
+            bool exact = true;
+            uint32_t bad_r = 0;
+            for (uint32_t R : kRs) {
+                reset_hcx(f.hcx_b);
+                fill(f.out_b, 0xFF);
+                const FitqMoeP6vArgs ab = grp_args(R, 0, 0, f.out_b.view(), f.hcx_b.view(), f.gu_g.view(), f.y_g.view());
+                RUN_OK("grp rows R", { return enc_run(s, true, strict, ab); });
+                const bool ok = std::memcmp(f.out_b.as<uint8_t>(), f.cat_out.as<uint8_t>(), size_t(R) * D * 2) == 0 &&
+                                std::memcmp(f.hcx_b.as<uint8_t>(), f.cat_hcx.as<uint8_t>(), size_t(R) * HC * D * 2) == 0;
+                if (!ok && exact) bad_r = R;
+                exact = exact && ok;
+            }
+            char msg[48];
+            std::snprintf(msg, sizeof msg, exact ? "0-bit" : "MISMATCH at R=%u", bad_r);
+            report(exact, "%-6s %-3s grouped rows-exact [%-8s] R=1 == R=2,4,8,12,16 (out + hc_x): %s", cn,
+                   kVariants[vi].name, route_name(mode), msg);
+        }
+    }
+    FitqMoeP6vOpts o = g_gpu->p6v.opts();
+    o.grouped = true;
+    o.strict = false;
+    g_gpu->p6v.set_opts(o);
     return true;
 }
 
@@ -680,6 +908,139 @@ bool bench(bool full) {
     return true;
 }
 
+// Median per-rep GPU us of `enc(s, rep)` (kReps per frame, 6 frames after 1 warm-up); < 0 on error.
+template <typename F> double time_reps(F&& enc) {
+    std::vector<double> ts;
+    for (int i = 0; i < 7; ++i) {
+        const Status st = run_frame([&](MetalCommandStream& s) -> Status {
+            for (uint32_t rep = 0; rep < kReps; ++rep) {
+                const Status e = enc(s, rep);
+                if (!e.ok()) return e;
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            return Status::Ok();
+        });
+        if (!st.ok()) {
+            report(false, "timing frame: %s", st.message.c_str());
+            return -1.0;
+        }
+        if (i > 0) ts.push_back(g_gpu->stream->last_gpu_duration_us() / kReps);
+    }
+    return median(ts);
+}
+
+// Bench config list: P6V_GRP_CFGS="8,4,7" (default mixed, t4, t5, t3, t2, t6, plain8).
+std::vector<int> grp_cfgs() {
+    std::vector<int> v;
+    const char* e = std::getenv("P6V_GRP_CFGS");
+    if (e != nullptr && *e) {
+        for (const char* q = e; *q;) {
+            v.push_back(std::atoi(q));
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+        }
+        return v;
+    }
+    return {8, 4, 5, 2, 0, 6, 7};
+}
+
+// Stage breakdown (k4): ungrouped gu | dn vs group | group+gu_grp | group+dn_grp, per layer.
+bool bench_grp_parts(int cfg) {
+    Fx& f = *g_fx;
+    FitqMoeP6v& k = g_gpu->p6v;
+    set_config(cfg);
+    struct Case {
+        int mode;
+        uint32_t R;
+    };
+    for (const Case c : {Case{kRouteCorr, 4}, Case{kRouteCorr, 8}, Case{kRouteCorr, 16}, Case{kRouteDisjoint, 8}}) {
+        gen_routing(c.mode, c.R);
+        auto args = [&](uint32_t rep) {
+            return grp_args(c.R, 0, rep % NSET, f.out_b.view(), f.hcx_b.view(), f.gu_g.view(), f.y_g.view());
+        };
+        const double gu = time_reps([&](MetalCommandStream& s, uint32_t rep) {
+            return k.gate_up(s, args(rep), FitqMoeP6vKernel::GuK4);
+        });
+        const double dn = time_reps([&](MetalCommandStream& s, uint32_t rep) {
+            return k.down(s, args(rep), FitqMoeP6vKernel::Dn);
+        });
+        const double gr = time_reps([&](MetalCommandStream& s, uint32_t rep) { return k.group(s, args(rep)); });
+        const double ggu = time_reps([&](MetalCommandStream& s, uint32_t rep) {
+            Status st = k.group(s, args(rep));
+            if (!st.ok()) return st;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            return k.gate_up_grouped(s, args(rep), FitqMoeP6vKernel::GuGrpK4);
+        });
+        const double gdn = time_reps([&](MetalCommandStream& s, uint32_t rep) {
+            Status st = k.group(s, args(rep));
+            if (!st.ok()) return st;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            return k.down_grouped(s, args(rep));
+        });
+        if (gu < 0 || dn < 0 || gr < 0 || ggu < 0 || gdn < 0) return false;
+        std::printf("[grp-parts] %-6s %-8s R=%-2u | gu %7.1f  dn %7.1f | group %5.1f  group+gu_grp %7.1f (gu_grp ~%7.1f)  "
+                    "group+dn_grp %7.1f (dn_grp ~%7.1f) us\n", cfg_name(cfg), route_name(c.mode), c.R, gu, dn, gr, ggu,
+                    ggu - gr, gdn, gdn - gr);
+    }
+    return true;
+}
+
+// Grouped verify ABBA: A = ungrouped run(), B = grouped run(), production form, routing set rotates per rep.
+bool bench_grp() {
+    Fx& f = *g_fx;
+    std::printf("\n-- Grouped verify paired ABBA (A = ungrouped gu+dn+cb, B = group+gu_grp+dn_grp+cb; production form; "
+                "%d cycles, %u layer reps/frame; GPU us per layer, median)\n", kCycles - 1, kReps);
+    struct Case {
+        int mode;
+        uint32_t R;
+    };
+    const Case cases[] = {{kRouteCorr, 2},  {kRouteCorr, 4},     {kRouteCorr, 8},    {kRouteCorr, 12},
+                          {kRouteCorr, 16}, {kRouteDisjoint, 8}, {kRouteUniform, 8}, {kRouteUniform, 16}};
+    double geo[2] = {0, 0};
+    int ngeo = 0;
+    bool no_regress = true;
+    const std::vector<int> cfgs = grp_cfgs();
+    for (int cfg : cfgs) {
+        if (!bench_grp_parts(cfg)) return false;
+    }
+    for (int cfg : cfgs) {
+        set_config(cfg);
+        for (const Case& c : cases) {
+            const double pu = gen_routing(c.mode, c.R);
+            for (int vi = 0; vi < kNumVariants; ++vi) {
+                if (vi != kVarDefault && cfg != 8) continue;  // k1 (strict) only on the mixed layer
+                const bool strict = is_leg_k1(vi);
+                AbResult r;
+                if (!abba([&](MetalCommandStream& s, int which, uint32_t rep) -> Status {
+                        const uint32_t set = rep % NSET;
+                        const FitqMoeP6vArgs a = which == 0
+                            ? grp_args(c.R, 0, set, f.out_a.view(), f.hcx_a.view(), f.h_b.view(), f.y_b.view())
+                            : grp_args(c.R, 0, set, f.out_b.view(), f.hcx_b.view(), f.gu_g.view(), f.y_g.view());
+                        return enc_run(s, which == 1, strict, a);
+                    }, &r)) {
+                    return false;
+                }
+                std::printf("[grp] %-6s %-3s %-8s R=%-2u P/U %.2f | ungrouped %8.1f us -> grouped %8.1f us = %.3fx "
+                            "[%.3f..%.3f]\n", cfg_name(cfg), kVariants[vi].name, route_name(c.mode), c.R, pu, r.a_us,
+                            r.b_us, r.ratio, r.rmin, r.rmax);
+                if (vi == kVarDefault && c.mode == kRouteCorr && c.R >= 4) {
+                    geo[0] += std::log(r.ratio);
+                    ++ngeo;
+                }
+                if (c.mode == kRouteDisjoint && r.ratio < 0.97) no_regress = false;
+            }
+        }
+    }
+    geo[1] = ngeo ? std::exp(geo[0] / ngeo) : 0.0;
+    std::printf("[grp] geomean speedup k4 correlated R=4,8,12,16 over %d (code, R) cases: %.3fx\n", ngeo, geo[1]);
+    report(no_regress, "grouped not slower than ungrouped (> 3%%) on disjoint routing (U == P), R = 8");
+    FitqMoeP6vOpts o = g_gpu->p6v.opts();
+    o.grouped = true;
+    o.strict = false;
+    g_gpu->p6v.set_opts(o);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -751,13 +1112,19 @@ int main(int argc, char** argv) {
         const bool do_check = only == nullptr || std::strcmp(only, "check") == 0;
         const bool do_sweep = only != nullptr && std::strcmp(only, "sweep") == 0;
         const bool do_bench = only == nullptr || std::strcmp(only, "bench") == 0 || do_sweep;
+        const bool do_grp = only != nullptr && std::strcmp(only, "grp") == 0;
         if (do_check) {
             std::printf("\n-- G0: strict tolerance, LEG 0-bit, rows-exact (E=%u D=%u I=%u top_k=%u)\n", E, D, I, TOPK);
             for (int c = 0; c < 9; ++c) {
                 if (!check_config(c)) break;
             }
+            std::printf("\n-- G0 grouped verify: grouped == ungrouped run(), 0-bit; grouped rows-exact\n");
+            for (int c = 0; c < 10; ++c) {
+                if (!check_grouped(c)) break;
+            }
         }
         if (do_bench) bench(!do_sweep);
+        if (do_grp) bench_grp();
         std::printf("\n=== FITQ p6v summary: %d checks, %d failures ===\n", g_checks, g_failures);
         g_gpu = nullptr;
         g_fx = nullptr;
