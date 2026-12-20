@@ -1,0 +1,1738 @@
+// src/models/muse_glimmer/mg_graph.cpp — MuseGlimmerEngine: frames, prompt passes, batched decode, flat32 spec,
+// prefix cache, scheduler, prompt logprobs, profiling and test hooks. See mg_graph.hpp for the design.
+
+#include "mg_graph.hpp"
+
+#include "mg_dflash.hpp"
+#include "mg_kv_state.hpp"
+#include "mg_tree_spec.hpp"
+#include "mg_weights.hpp"
+#include "kernels/mg_kernels.hpp"
+
+#include "cache/cache_internal.hpp"
+#include "cache/kv_pool_views.hpp"
+#include "cache/suffix_automaton.hpp"
+#include "format/hash.hpp"
+
+#include "dynamo/kv_cache.hpp"
+#include "dynamo/metal_ctx.hpp"
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <random>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace dynamo::muse_glimmer {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+#define MG_TRY(expr)                \
+    do {                            \
+        const Status _s = (expr);   \
+        if (!_s.ok()) return _s;    \
+    } while (0)
+
+Status err(ErrorCode c, const std::string& m) {
+    return Status::Err(c, "muse_glimmer: " + m);
+}
+
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::string_view(v) != "0";
+}
+
+double ms_since(Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+bool file_exists(const std::string& p) {
+    struct stat sb {};
+    return ::stat(p.c_str(), &sb) == 0 && S_ISREG(sb.st_mode);
+}
+
+constexpr bool has_suffix_mode(SpecMode m) noexcept {
+    return m == SpecMode::SuffixOnly || m == SpecMode::SuffixDFlash2;
+}
+constexpr bool has_dflash_mode(SpecMode m) noexcept {
+    return m == SpecMode::DFlash2 || m == SpecMode::SuffixDFlash2;
+}
+
+} // namespace
+
+const char* mg_spec_mode_name(SpecMode m) noexcept {
+    switch (m) {
+        case SpecMode::Off:           return "off";
+        case SpecMode::SuffixOnly:    return "suffix";
+        case SpecMode::DFlash2:       return "dflash2";
+        case SpecMode::SuffixDFlash2: return "suffix+dflash2";
+        default:                      break;
+    }
+    return "unsupported";
+}
+
+Status mg_resolve_spec_mode(SpecMode requested, bool drafter_available, SpecMode* out) {
+    switch (requested) {
+        case SpecMode::Off:
+        case SpecMode::SuffixOnly:
+            *out = requested;
+            return Status::Ok();
+        case SpecMode::Cascade:  // SpecConfig's generic default => the family default
+            *out = drafter_available ? SpecMode::SuffixDFlash2 : SpecMode::SuffixOnly;
+            return Status::Ok();
+        case SpecMode::DFlash2:
+        case SpecMode::SuffixDFlash2:
+            if (!drafter_available) {
+                return err(ErrorCode::InvalidArgument, std::string("--spec ") + mg_spec_mode_name(requested) +
+                                                           " needs the DFlash-2 assistant bundle (--draft-model or a "
+                                                           "sibling <target>-assistant.dynamo)");
+            }
+            *out = requested;
+            return Status::Ok();
+        default:
+            break;
+    }
+    return err(ErrorCode::Unsupported, "spec mode not supported by Muse-Glimmer (off | suffix | dflash2 | suffix+dflash2)");
+}
+
+std::string mg_default_assistant_path(const std::string& target_path) {
+    const size_t slash = target_path.find_last_of('/');
+    const size_t dot = target_path.find_last_of('.');
+    const bool has_ext = dot != std::string::npos && (slash == std::string::npos || dot > slash);
+    const std::string stem = has_ext ? target_path.substr(0, dot) : target_path;
+    return stem + "-assistant.dynamo";
+}
+
+// =====================================================================================================================
+// Impl
+// =====================================================================================================================
+struct MuseGlimmerEngine::Impl {
+    // ---- identity / config -------------------------------------------------------------------------------------
+    EngineConfig cfg;
+    BundleInfo   info;
+    MgConfig     mc;
+    uint32_t     G = 256;       // pass grid = kv_page_tokens = resume granularity
+    uint32_t     M = 256;       // max rows per frame
+    uint32_t     max_len = 0;
+    SpecMode     spec_mode = SpecMode::Off;
+    bool         strict = false, nax_ok = false, fused_qkvg = true, profile = false;
+    std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true};
+    float        post_eps = 1e-8f;
+    Hash256      fp{};
+
+    // ---- Metal / weights / cache -----------------------------------------------------------------------------
+    std::unique_ptr<MetalDevice>        dev;
+    std::unique_ptr<MetalCommandStream> stream;
+    MgKernels                           kern;
+    std::unique_ptr<MgWeights>          w;
+    std::unique_ptr<MgDrafter>          df;
+    MgRingGeometry                      rg{};
+    KVPoolGeometry                      geom{};
+    std::unique_ptr<MgStateCodec>       codec;
+    std::unique_ptr<KVCacheManager>     mgr;
+    std::vector<std::unique_ptr<MgSlotState>> states;
+    uint32_t                            next_state = 0;
+    std::vector<BufferView>             full_k, full_v;  // pool planes per full layer
+    uint32_t                            pages_total = 0;
+
+    // ---- scratch ------------------------------------------------------------------------------------------------
+    struct Scratch {
+        // masks: tree visibility (ancestors + self) for full layers; masks_swa: the same restricted to ancestors
+        // inside the sliding window (depth(j) > depth(r) - window), so a chain row t has exactly the key list of an
+        // R = 1 decode at pos0 + t on SWA layers too.
+        MetalBuffer ids, pos, slot, masks, masks_swa, fixpos;
+        MetalBuffer h, xn, q, k, v, g, ao, ag, o, mg, mu, act, md, fn, logits, am_ids, am_vals, inv_freq, taps, dump;
+    } sc;
+    MgSampler sampler;
+
+    // ---- frames ---------------------------------------------------------------------------------------------------
+    struct Group {
+        SequenceKVState* kv = nullptr;
+        MgSlotState*     st = nullptr;
+        uint32_t         row0 = 0, rows = 0, pos0 = 0;
+        bool             tree = false;
+    };
+    struct Frame {
+        uint32_t                        rows = 0;
+        std::array<Group, kMaxBatch>    g{};
+        uint32_t                        ng = 0;
+        bool nax_gemm = false, nax_attn = false, taps = false, collect = false, ingest = false;
+        uint32_t head_row0 = 0, head_rows = 0;
+    };
+    struct KvBind {
+        BufferView k, v, table;
+        uint32_t   pt = 0, window = 0;
+    };
+
+    // ---- profiling ------------------------------------------------------------------------------------------------
+    std::array<double, static_cast<size_t>(Phase::Count)>   prof_ms{};
+    std::array<uint64_t, static_cast<size_t>(Phase::Count)> prof_n{};
+    Clock::time_point prof_t{};
+
+    // ---- serving --------------------------------------------------------------------------------------------------
+    struct Active {
+        uint64_t          req_id = 0;
+        uint32_t          seq_id = 0;
+        GenerationRequest req;
+        TokenCallback     cb;
+        SequenceKVState*  kv = nullptr;
+        MgSlotState*      st = nullptr;
+        uint32_t          state_idx = 0;
+        uint32_t          P = 0, pos = 0, start = 0, cap_at = 0;
+        bool              decoding = false, done = false;
+        int32_t           next_tok = 0;
+        uint32_t          gen = 0;
+        uint64_t          seed = 0, rng = 0;
+        RequestMetrics    m;
+        Clock::time_point t_admit{}, t_dec{};
+        std::unique_ptr<SuffixAutomaton> sa;
+        uint32_t          adaptive_k = kMaxDraftK;
+        std::vector<int32_t> out;  // tokens emitted this step (reserved once)
+    };
+    struct Pending {
+        GenerationRequest req;
+        TokenCallback     cb;
+    };
+    struct SpecOut {
+        uint32_t m = 0, proposed = 0;
+        std::array<int32_t, kMaxDraftK + 1> emit{};
+        bool from_suffix = false, tooth = false;
+        uint32_t rows = 0;
+    };
+    struct Oracle {
+        const std::vector<int32_t>* ids = nullptr;
+        uint32_t gen = 0, force_accept = 0xFFFFFFFFu;
+        bool tooth = false;
+    };
+
+    std::mutex                exec_mu;   // GPU / slot work (worker + test hooks + eval)
+    mutable std::mutex        q_mu;
+    std::condition_variable   q_cv;
+    std::deque<Pending>       waiting;
+    std::vector<std::unique_ptr<Active>> active;  // worker-owned
+    std::atomic<bool>         running{false};
+    std::thread               worker;
+    std::atomic<uint32_t>     next_seq{1};
+    std::atomic<uint64_t>     n_active{0};
+
+    mutable std::mutex        state_mu;
+    PrometheusSnapshot        metrics{};
+    std::vector<SlotStatus>   status;
+    MgCounters                ctr{};
+
+    // =================================================================================================================
+    // creation
+    // =================================================================================================================
+    Status alloc(uint64_t bytes, MetalBuffer* b) {
+        MG_TRY(dev->alloc_shared(std::max<uint64_t>(bytes, 256u), 256, b));
+        std::memset(b->host_ptr, 0, b->size);
+        return Status::Ok();
+    }
+
+    Status alloc_scratch() {
+        const uint64_t R = M, H = mc.hidden, Q = mc.q_dim(), KV = mc.kv_dim(), I = mc.inter, V = mc.vocab;
+        MG_TRY(alloc(R * 4u, &sc.ids));
+        MG_TRY(alloc(R * 4u, &sc.pos));
+        MG_TRY(alloc(R * 4u, &sc.slot));
+        MG_TRY(alloc(R * 4u, &sc.masks));
+        MG_TRY(alloc(R * 4u, &sc.masks_swa));
+        MG_TRY(alloc(64u, &sc.fixpos));
+        MG_TRY(alloc(R * H * 2u, &sc.h));
+        MG_TRY(alloc(R * H * 2u, &sc.xn));
+        MG_TRY(alloc(R * Q * 2u, &sc.q));
+        MG_TRY(alloc(R * KV * 2u, &sc.k));
+        MG_TRY(alloc(R * KV * 2u, &sc.v));
+        MG_TRY(alloc(R * Q * 2u, &sc.g));
+        MG_TRY(alloc(R * Q * 2u, &sc.ao));
+        MG_TRY(alloc(R * Q * 2u, &sc.ag));
+        MG_TRY(alloc(R * H * 2u, &sc.o));
+        MG_TRY(alloc(R * I * 2u, &sc.mg));
+        MG_TRY(alloc(R * I * 2u, &sc.mu));
+        MG_TRY(alloc(R * I * 2u, &sc.act));
+        MG_TRY(alloc(R * H * 2u, &sc.md));
+        MG_TRY(alloc(uint64_t(kMaxStepRows) * H * 2u, &sc.fn));
+        MG_TRY(alloc(uint64_t(kMaxStepRows) * V * 4u, &sc.logits));
+        MG_TRY(alloc(uint64_t(kMaxStepRows) * 4u, &sc.am_ids));
+        MG_TRY(alloc(uint64_t(kMaxStepRows) * 4u, &sc.am_vals));
+        MG_TRY(alloc(64u * 4u, &sc.inv_freq));
+        mg_rope_inv_freq_fp32(mc.rope_theta, static_cast<float*>(sc.inv_freq.host_ptr));
+        if (df != nullptr) MG_TRY(alloc(uint64_t(df->config().num_taps) * R * H * 2u, &sc.taps));
+        return Status::Ok();
+    }
+
+    Status ensure_dump() {
+        if (sc.dump.valid()) return Status::Ok();
+        return alloc(uint64_t(mc.layers) * M * mc.hidden * 2u, &sc.dump);
+    }
+
+    // Prefix-cache build fingerprint: family, bundle format / tier, KV dtype, pass grid, codec layout, ring geometry,
+    // model_fp + json_meta hash and every knob that changes cached KV numerics (NAX prompt passes).
+    void compute_build_fp() {
+        format::Blake3Hasher h;
+        const char tag[8] = {'M', 'G', '1', '5', 'F', 'P', '0', '1'};
+        h.update(tag, sizeof(tag));
+        const uint32_t ints[] = {static_cast<uint32_t>(ModelFamily::MuseGlimmer),
+                                 info.format_version,
+                                 info.weight_tier,
+                                 static_cast<uint32_t>(KVDtype::BF16),
+                                 G,
+                                 kCodecLayoutVersion,
+                                 mc.window,
+                                 rg.capacity,
+                                 prefill_nax.load() ? 1u : 0u};  // NAX prompt passes change cached KV numerics
+        h.update(ints, sizeof(ints));
+        h.update(info.model_fp.data(), info.model_fp.size());
+        const Hash256 js = format::blake3_hash(info.json_meta.data(), info.json_meta.size());
+        h.update(js.data(), js.size());
+        fp = h.finalize();
+    }
+
+    Status create(const EngineConfig& c, const BundleInfo& bi) {
+        cfg = c;
+        info = bi;
+        MG_TRY(parse_mg_config(bi.json_meta, &mc));
+        post_eps = mc.post_eps;
+        if (cfg.kv_dtype != KVDtype::BF16) return err(ErrorCode::Unsupported, "only the BF16 KV pool is supported");
+        G = cfg.kv_page_tokens;
+        if (G < 32 || G > kMaxPassGrid || (G % 32u) != 0) {
+            return err(ErrorCode::InvalidArgument, "kv_page_tokens must be a multiple of 32 in [32, 1024] (pass grid)");
+        }
+        M = std::max(G, kMaxStepRows);
+        max_len = std::min(cfg.max_model_len, mc.max_positions);
+        if (max_len < 2) return err(ErrorCode::InvalidArgument, "max_model_len too small");
+        cfg.max_model_len = max_len;
+        cfg.max_num_seqs = std::max<uint32_t>(1u, cfg.max_num_seqs);
+        strict = cfg.strict_rows_exact;
+        profile = env_on(kEnvProfile);
+        fused_qkvg = !env_on(kEnvNoFusedQkvg);
+
+        MG_TRY(MetalDevice::create(&dev));
+        MG_TRY(load_muse_glimmer_metallib(*dev, cfg));
+        MG_TRY(kern.init(*dev));
+        MG_TRY(MetalCommandStream::create(*dev, kMaxArgTableSlots, &stream));
+        nax_ok = dev->caps().supports_nax;
+        prefill_nax = nax_ok && !env_on(kEnvNoPrefillNax);
+        fast_verify = nax_ok && !strict && !env_on(kEnvNoFastVerify);
+
+        BundleLoadOptions lo{};
+        lo.wire_weights_on_start = cfg.wire_weights_on_start;
+        MG_TRY(MgWeights::load(bi.path.empty() ? cfg.model_path : bi.path, dev.get(), lo, mc, &w));
+
+        // ---- spec mode + DFlash-2 companion ------------------------------------------------------------------
+        const SpecMode req = cfg.spec.mode;
+        std::string dpath = cfg.draft_model_path;
+        if (dpath.empty()) {
+            const std::string sib = mg_default_assistant_path(bi.path.empty() ? cfg.model_path : bi.path);
+            if (file_exists(sib)) dpath = sib;
+        }
+        const bool want_drafter = has_dflash_mode(req) || req == SpecMode::Cascade;
+        std::unique_ptr<MgDraftWeights> dw;
+        MgDraftConfig dcfg;
+        if (want_drafter && !dpath.empty()) {
+            // Parse the assistant config from its header (pread, no mmap), then map + wire it.
+            BundleInfo dinfo;
+            MG_TRY(peek_bundle_info(dpath, &dinfo));
+            if (dinfo.family != ModelFamily::MuseGlimmer) return err(ErrorCode::InvalidArgument, dpath + " is not a Muse-Glimmer bundle");
+            MG_TRY(parse_mg_draft_config(dinfo.json_meta, &dcfg));
+            MG_TRY(validate_mg_draft_pair(mc, dcfg));
+            BundleLoadOptions dlo{};
+            dlo.wire_weights_on_start = cfg.wire_weights_on_start;
+            MG_TRY(MgDraftWeights::load(dpath, dev.get(), dlo, dcfg, &dw));
+        }
+        MG_TRY(mg_resolve_spec_mode(req, dw != nullptr, &spec_mode));
+        if (dw != nullptr && has_dflash_mode(spec_mode)) {
+            MG_TRY(MgDrafter::create(*dev, kern, mc, *w, std::move(dw), dcfg, M, &df));
+        }
+
+        // ---- KV: SWA rings + paged full layers --------------------------------------------------------------------
+        MG_TRY(mg_ring_geometry(mc, df ? &df->config() : nullptr, max_len, M, &rg));
+        KVGeometrySpec gs{};
+        gs.num_full_layers = std::max<uint32_t>(1u, mc.num_full);
+        gs.num_kv_heads = mc.hkv;
+        gs.head_dim = kHeadDim;
+        MG_TRY(KVPoolGeometry::compute(gs, KVDtype::BF16, G, &geom));
+        compute_build_fp();
+        codec = std::make_unique<MgStateCodec>(mc, rg, G);
+        MG_TRY(KVCacheManager::create(*dev, cfg, geom, codec.get(), fp, &mgr));
+        pages_total = mgr->pages_total();
+        {
+            SequenceKVState probe;
+            for (uint32_t f = 0; f < mc.num_full; ++f) {
+                const FullLayerKVViews v = get_full_layer_kv_views(*mgr, probe, f);
+                if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return err(ErrorCode::MetalError, "KV pool planes");
+                full_k.push_back(v.kv_cache_k);
+                full_v.push_back(v.kv_cache_v);
+            }
+        }
+        states.resize(cfg.max_num_seqs);
+        for (auto& s : states) MG_TRY(MgSlotState::create(*dev, rg, &s));
+        status.resize(cfg.max_num_seqs);
+        for (uint32_t i = 0; i < status.size(); ++i) {
+            status[i].id = i;
+            status[i].n_ctx = max_len;
+        }
+        MG_TRY(alloc_scratch());
+        sampler.build(static_cast<const float*>(sc.logits.host_ptr), mc.vocab, SamplingParams{});  // size once
+        metrics.spec_enabled = spec_mode != SpecMode::Off;
+        metrics.kv_pages_total = pages_total;
+        return Status::Ok();
+    }
+
+    // =================================================================================================================
+    // frames
+    // =================================================================================================================
+    inline void barrier() { stream->stage_barrier(StageBarrier::DispatchToDispatch); }
+
+    Status begin() {
+        MG_TRY(stream->begin_frame());
+        if (profile) prof_t = Clock::now();
+        return Status::Ok();
+    }
+    Status end() {
+        uint64_t v = 0;
+        MG_TRY(stream->commit(&v));
+        return stream->wait_event(v);
+    }
+    // DYNAMO_MG_PROFILE=1: close the frame, attribute its wall time to `p`, open a new one.
+    Status pmark(Phase p) {
+        if (!profile) return Status::Ok();
+        MG_TRY(end());
+        const auto now = Clock::now();
+        prof_ms[static_cast<size_t>(p)] += std::chrono::duration<double, std::milli>(now - prof_t).count();
+        prof_n[static_cast<size_t>(p)] += 1;
+        MG_TRY(stream->begin_frame());
+        prof_t = Clock::now();
+        return Status::Ok();
+    }
+
+    KvBind bind(uint32_t l, const Group& G_) const {
+        KvBind b;
+        if (mc.full[l] != 0) {
+            const uint32_t f = static_cast<uint32_t>(mc.full_index[l]);
+            b.k = full_k[f];
+            b.v = full_v[f];
+            b.table = G_.kv->full_page_table_gpu;
+            b.pt = geom.page_tokens;
+            b.window = 0;
+        } else {
+            const uint32_t i = static_cast<uint32_t>(mc.swa_index[l]);
+            b.k = G_.st->swa_k_plane(i);
+            b.v = G_.st->swa_v_plane(i);
+            b.table = G_.st->table();
+            b.pt = rg.capacity;
+            b.window = mc.window;
+        }
+        return b;
+    }
+
+    // Host-side bounds checks of every group (Finding 4): ring capacity + table, paged coverage + page ids.
+    Status check_frame(const Frame& F) const {
+        if (F.rows == 0 || F.rows > M || F.ng == 0) return err(ErrorCode::InvalidArgument, "frame: bad row count");
+        if (!F.nax_gemm && F.rows > kMaxStepRows) return err(ErrorCode::InvalidArgument, "frame: strict frames are <= 32 rows");
+        if (F.nax_attn && (F.ng != 1 || F.g[0].tree)) return err(ErrorCode::InvalidArgument, "frame: NAX attention is single-group causal");
+        if (F.head_rows > kMaxStepRows || F.head_row0 + F.head_rows > F.rows) return err(ErrorCode::InvalidArgument, "frame: head rows");
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < F.ng; ++i) {
+            const Group& G_ = F.g[i];
+            if (G_.kv == nullptr || G_.st == nullptr || G_.rows == 0 || G_.row0 != next) {
+                return err(ErrorCode::InvalidArgument, "frame: groups must tile the rows");
+            }
+            next += G_.rows;
+            const uint32_t end_slot = G_.pos0 + G_.rows;
+            if (end_slot > max_len) return err(ErrorCode::ContextOverflow, "frame: positions beyond max_model_len");
+            if (mc.num_swa > 0 && !mg_ring_fits(rg.capacity, rg.table_len, mc.window, G_.rows, end_slot)) {
+                return err(ErrorCode::InvalidArgument, "frame: SWA ring bounds");
+            }
+            if (mc.num_full > 0 && !mg_paged_fits(*G_.kv, geom.page_tokens, pages_total, end_slot)) {
+                return err(ErrorCode::InvalidArgument, "frame: paged KV not allocated / page id out of range");
+            }
+        }
+        if (next != F.rows) return err(ErrorCode::InvalidArgument, "frame: groups do not cover the rows");
+        return Status::Ok();
+    }
+
+    Status linear(bool nax, const BufferView& x, uint32_t rows, uint32_t xs, const NvFp4Weight& wt, const BufferView& y,
+                  bool out_f32 = false) {
+        return mg_linear(kern, *stream, nax, x, rows, xs, wt, y, 0, out_f32);
+    }
+
+    Status encode_head(uint32_t row0, uint32_t n, bool nax) {
+        const uint32_t H = mc.hidden;
+        barrier();
+        MG_TRY(kern.standard_rmsnorm(*stream, sc.h.view(uint64_t(row0) * H * 2u), w->final_norm, sc.fn.view(), n, H, mc.rms_eps));
+        barrier();
+        MG_TRY(linear(nax && n >= kFastVerifyMinR, sc.fn.view(), n, H, w->lm_head, sc.logits.view(), true));
+        barrier();
+        MG_TRY(kern.softcap(*stream, sc.logits.view(), sc.logits.view(), n, mc.vocab, mc.out_mult, mc.softcap));
+        barrier();
+        MG_TRY(kern.argmax(*stream, sc.logits.view(), n, mc.vocab, sc.am_ids.view(), sc.am_vals.view()));
+        return pmark(Phase::LmHead);
+    }
+
+    Status encode_frame(const Frame& F) {
+        MG_TRY(check_frame(F));
+        MetalCommandStream& s = *stream;
+        MgKernels& k = kern;
+        const uint32_t R = F.rows, H = mc.hidden, Q = mc.q_dim(), KV = mc.kv_dim(), I = mc.inter;
+        const bool nax = F.nax_gemm;
+        MG_TRY(k.embed_nvfp4(s, sc.ids.view(), w->embed, mc.vocab, sc.h.view(), R, true, mc.rms_eps));
+        barrier();
+        MG_TRY(k.centered_rmsnorm(s, sc.h.view(), w->layers[0].in_norm, sc.xn.view(), R, H, mc.rms_eps));
+        MG_TRY(pmark(Phase::Embed));
+        const MgDraftConfig* dcfg = df ? &df->config() : nullptr;
+        for (uint32_t l = 0; l < mc.layers; ++l) {
+            const MgLayerWeights& L = w->layers[l];
+            const bool swa = mc.full[l] == 0;
+            barrier();
+            if (nax || !fused_qkvg) {
+                MG_TRY(linear(nax, sc.xn.view(), R, H, L.q, sc.q.view()));
+                MG_TRY(linear(nax, sc.xn.view(), R, H, L.k, sc.k.view()));
+                MG_TRY(linear(nax, sc.xn.view(), R, H, L.v, sc.v.view()));
+                MG_TRY(linear(nax, sc.xn.view(), R, H, L.g, sc.g.view()));
+            } else {
+                const NvFp4Weight mats[4] = {L.q, L.k, L.v, L.g};
+                const BufferView ys[4] = {sc.q.view(), sc.k.view(), sc.v.view(), sc.g.view()};
+                MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, mats, ys, 4));
+            }
+            MG_TRY(pmark(Phase::AttnProj));
+            barrier();
+            MG_TRY(k.qk_norm_rope(s, sc.q.view(), sc.q.view(), sc.pos.view(), R, mc.hq, QkNorm::NoScale, mc.qk_scale, swa,
+                                  sc.inv_freq.view(), BufferView{}, mc.rms_eps));
+            MG_TRY(k.qk_norm_rope(s, sc.k.view(), sc.k.view(), sc.pos.view(), R, mc.hkv, QkNorm::NoScale, 1.0f, swa,
+                                  sc.inv_freq.view(), BufferView{}, mc.rms_eps));
+            barrier();
+            for (uint32_t i = 0; i < F.ng; ++i) {
+                const Group& G_ = F.g[i];
+                const KvBind b = bind(l, G_);
+                MG_TRY(k.kv_append(s, sc.k.view(uint64_t(G_.row0) * KV * 2u), sc.v.view(uint64_t(G_.row0) * KV * 2u),
+                                   b.k, b.v, b.table, sc.slot.view(uint64_t(G_.row0) * 4u), G_.rows, mc.hkv, b.pt));
+            }
+            barrier();
+            for (uint32_t i = 0; i < F.ng; ++i) {
+                const Group& G_ = F.g[i];
+                const KvBind b = bind(l, G_);
+                if (F.nax_attn) {
+                    AttnPrefillArgs pa{};
+                    pa.q = sc.q.view(uint64_t(G_.row0) * Q * 2u);
+                    pa.k_pool = b.k; pa.v_pool = b.v; pa.page_table = b.table;
+                    pa.out = sc.ao.view(uint64_t(G_.row0) * Q * 2u);
+                    pa.rows = G_.rows; pa.pos0 = G_.pos0; pa.hq = mc.hq; pa.hkv = mc.hkv; pa.page_tokens = b.pt;
+                    pa.window = b.window; pa.causal = true;
+                    MG_TRY(k.attn_prefill_nax(s, pa));
+                } else {
+                    AttnArgs aa{};
+                    aa.q = sc.q.view(uint64_t(G_.row0) * Q * 2u);
+                    aa.k_pool = b.k; aa.v_pool = b.v; aa.page_table = b.table;
+                    aa.positions = sc.pos.view(uint64_t(G_.row0) * 4u);
+                    aa.masks = (swa ? sc.masks_swa : sc.masks).view(uint64_t(G_.row0) * 4u);
+                    aa.out = sc.ao.view(uint64_t(G_.row0) * Q * 2u);
+                    aa.rows = G_.rows; aa.hq = mc.hq; aa.hkv = mc.hkv; aa.pos0 = G_.pos0; aa.window = b.window;
+                    aa.page_tokens = b.pt; aa.use_mask = G_.tree; aa.window_from_pos0 = false;
+                    MG_TRY(k.attn_decode(s, aa));
+                }
+            }
+            barrier();
+            MG_TRY(k.attn_gate(s, sc.ao.view(), sc.g.view(), sc.ag.view(), R, Q));
+            barrier();
+            MG_TRY(linear(nax, sc.ag.view(), R, Q, L.o, sc.o.view()));
+            barrier();
+            MG_TRY(k.add_rmsnorm(s, sc.o.view(), L.post_attn_norm, sc.h.view(), R, H, post_eps, L.pre_ff_norm, sc.xn.view(),
+                                 mc.rms_eps));
+            MG_TRY(pmark(Phase::Attn));
+            barrier();
+            if (nax) {
+                MG_TRY(linear(true, sc.xn.view(), R, H, L.gate, sc.mg.view()));
+                MG_TRY(linear(true, sc.xn.view(), R, H, L.up, sc.mu.view()));
+            } else {
+                const NvFp4Weight mats[2] = {L.gate, L.up};
+                const BufferView ys[2] = {sc.mg.view(), sc.mu.view()};
+                MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, mats, ys, 2));
+            }
+            barrier();
+            MG_TRY(k.swiglu(s, sc.mg.view(), sc.mu.view(), sc.act.view(), R, I));
+            barrier();
+            MG_TRY(linear(nax, sc.act.view(), R, I, L.down, sc.md.view()));
+            barrier();
+            const bool last = l + 1u == mc.layers;
+            MG_TRY(k.add_rmsnorm(s, sc.md.view(), L.post_ff_norm, sc.h.view(), R, H, post_eps,
+                                 last ? BufferView{} : w->layers[l + 1].in_norm, last ? BufferView{} : sc.xn.view(),
+                                 mc.rms_eps));
+            const uint64_t hb = uint64_t(R) * H * 2u;
+            if (F.taps && dcfg != nullptr) {
+                for (uint32_t t = 0; t < dcfg->num_taps; ++t) {
+                    if (dcfg->taps[t] != l) continue;
+                    s.stage_barrier(StageBarrier::AllToAll);
+                    s.copy_buffer(sc.h.view(0, hb), sc.taps.view(uint64_t(t) * M * H * 2u, hb), hb);
+                    s.stage_barrier(StageBarrier::AllToAll);
+                }
+            }
+            if (F.collect) {
+                s.stage_barrier(StageBarrier::AllToAll);
+                s.copy_buffer(sc.h.view(0, hb), sc.dump.view(uint64_t(l) * M * H * 2u, hb), hb);
+                s.stage_barrier(StageBarrier::AllToAll);
+            }
+            MG_TRY(pmark(Phase::Mlp));
+        }
+        if (F.head_rows > 0) MG_TRY(encode_head(F.head_row0, F.head_rows, nax));
+        if (F.ingest && df != nullptr) {
+            std::array<MgIngestGroup, kMaxBatch> ig{};
+            for (uint32_t i = 0; i < F.ng; ++i) ig[i] = MgIngestGroup{F.g[i].st, F.g[i].row0, F.g[i].rows, F.g[i].pos0};
+            s.stage_barrier(StageBarrier::AllToAll);
+            MG_TRY(df->encode_ingest(s, sc.taps.view(), M, ig.data(), F.ng, nax && R >= kNaxMinRows));
+            ctr.ingest_rows += R;
+            MG_TRY(pmark(Phase::Draft));
+        }
+        return Status::Ok();
+    }
+
+    Status run_frame(const Frame& F) {
+        MG_TRY(begin());
+        const Status st = encode_frame(F);
+        if (!st.ok()) {
+            (void)end();
+            return st;
+        }
+        return end();
+    }
+
+    // Tree rows [0, R) of one group: ids / logical positions pos0 + depth / KV slots pos0 + r / full + SWA masks.
+    void fill_tree(uint32_t pos0, uint32_t R, const int32_t* tok, const uint32_t* depth, const uint32_t* mask) {
+        auto* hid = static_cast<int32_t*>(sc.ids.host_ptr);
+        auto* hpos = static_cast<int32_t*>(sc.pos.host_ptr);
+        auto* hslot = static_cast<int32_t*>(sc.slot.host_ptr);
+        auto* hm = static_cast<uint32_t*>(sc.masks.host_ptr);
+        auto* hs = static_cast<uint32_t*>(sc.masks_swa.host_ptr);
+        for (uint32_t r = 0; r < R; ++r) {
+            hid[r] = tok[r];
+            hpos[r] = static_cast<int32_t>(pos0 + depth[r]);
+            hslot[r] = static_cast<int32_t>(pos0 + r);
+            hm[r] = mask[r];
+            uint32_t sw = 0;
+            for (uint32_t j = 0; j < R; ++j) {
+                if (((mask[r] >> j) & 1u) != 0u && depth[j] + mc.window > depth[r]) sw |= 1u << j;
+            }
+            hs[r] = sw;
+        }
+    }
+
+    // Logits row r of the last head (softcapped, host-visible).
+    const float* logits_row(uint32_t r) const {
+        return static_cast<const float*>(sc.logits.host_ptr) + uint64_t(r) * mc.vocab;
+    }
+
+    // =================================================================================================================
+    // slots
+    // =================================================================================================================
+    Status acquire(uint32_t seq_id, SequenceKVState** kv, MgSlotState** st, uint32_t* idx) {
+        *kv = nullptr;
+        const Status as = mgr->acquire_slot(seq_id, kv);
+        if (!as.ok() || *kv == nullptr) {
+            *kv = nullptr;
+            return as.ok() ? err(ErrorCode::Busy, "no KV slot") : as;
+        }
+        if ((*kv)->family == nullptr) {
+            if (next_state >= states.size()) {
+                mgr->release_slot(seq_id);
+                *kv = nullptr;
+                return err(ErrorCode::Busy, "no free slot state");
+            }
+            (*kv)->family = states[next_state++].get();
+        }
+        *st = static_cast<MgSlotState*>((*kv)->family);
+        (*st)->reset();
+        *idx = 0;
+        for (uint32_t i = 0; i < states.size(); ++i) {
+            if (states[i].get() == *st) *idx = i;
+        }
+        return Status::Ok();
+    }
+
+    bool prefix_enabled() const noexcept { return cfg.enable_prefix_cache && cfg.enable_ring_snapshots; }
+
+    // Prefix lookup -> grid-aligned resume cursor (0 = cold). A match without a usable leaf snapshot is released and
+    // the slot re-acquired (cold).
+    Status lookup(uint32_t seq_id, SequenceKVState** kv, MgSlotState** st, uint32_t* idx, const int32_t* ids, uint32_t P,
+                  uint32_t* start) {
+        *start = 0;
+        if (!prefix_enabled() || P < 2) return Status::Ok();
+        PrefixMatch m;
+        MG_TRY(mgr->lookup_and_restore(**kv, *stream, ids, P - 1u, &m));
+        const uint32_t s = m.matched_tokens;
+        const bool usable = s > 0 && m.has_leaf_snapshot && (s % G) == 0 && s < P;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.prefix_cache_queries_tot += 1;
+            if (usable) metrics.prefix_cache_hits_total += 1;
+            if (m.from_ssd && usable) {
+                metrics.ssd_cache_hits_total += 1;
+                metrics.ssd_cache_read_bytes_tot += m.ssd_read_bytes;
+                metrics.ssd_cache_read_secs_tot += m.ssd_load_ms / 1000.0;
+            }
+        }
+        if (s > 0 && !usable) {
+            mgr->release_slot(seq_id);
+            *kv = nullptr;
+            MG_TRY(acquire(seq_id, kv, st, idx));
+            return Status::Ok();
+        }
+        *start = s;
+        return Status::Ok();
+    }
+
+    // Prompt rows [p0, p1) (p1 never crosses a grid point unless p0 is on it and p1 - p0 <= G): one NAX frame or
+    // strict <= 32-row frames. `last_head`: logits of row p1 - 1 (sc row 0). `all_rows`: on_rows(abs_row0, n)
+    // after each head block (logits rows 0..n-1 of sc.logits). `collect`: per-layer h / taps rows appended to dbg.
+    template <class OnRows>
+    Status prompt_rows(SequenceKVState* kv, MgSlotState* st, const int32_t* ids, uint32_t p0, uint32_t p1, bool last_head,
+                       bool all_rows, MgDebugResult* collect, OnRows&& on_rows) {
+        const bool nax = prefill_nax.load() && (p1 - p0) >= kNaxMinRows;
+        if (collect != nullptr) MG_TRY(ensure_dump());
+        for (uint32_t sub = p0; sub < p1;) {
+            const uint32_t n = nax ? (p1 - p0) : std::min(kMaxStepRows, p1 - sub);
+            kv->seq_len = sub;
+            MG_TRY(mgr->ensure_capacity(*kv, sub + n));
+            auto* hid = static_cast<int32_t*>(sc.ids.host_ptr);
+            auto* hpos = static_cast<int32_t*>(sc.pos.host_ptr);
+            auto* hslot = static_cast<int32_t*>(sc.slot.host_ptr);
+            for (uint32_t r = 0; r < n; ++r) {
+                hid[r] = ids[sub + r];
+                hpos[r] = hslot[r] = static_cast<int32_t>(sub + r);
+            }
+            Frame F;
+            F.rows = n;
+            F.ng = 1;
+            F.g[0] = Group{kv, st, 0, n, sub, false};
+            F.nax_gemm = nax;
+            F.nax_attn = nax;
+            F.taps = df != nullptr;
+            F.ingest = df != nullptr;
+            F.collect = collect != nullptr;
+            if (last_head && sub + n == p1) {
+                F.head_row0 = n - 1u;
+                F.head_rows = 1;
+            }
+            MG_TRY(run_frame(F));
+            ctr.prompt_passes += 1;
+            (nax ? ctr.nax_passes : ctr.strict_passes) += 1;
+            if (all_rows) {
+                for (uint32_t r0 = 0; r0 < n; r0 += kLogitRowBlock) {
+                    const uint32_t nb = std::min(kLogitRowBlock, n - r0);
+                    MG_TRY(begin());
+                    const Status hs = encode_head(r0, nb, false);
+                    MG_TRY(end());
+                    MG_TRY(hs);
+                    on_rows(sub + r0, nb);
+                }
+            }
+            if (collect != nullptr) {
+                // Per-layer / per-tap streams; debug_forward concatenates them into [L][rows][H] / [T][rows][H].
+                const uint64_t H = mc.hidden;
+                const auto* d = static_cast<const uint16_t*>(sc.dump.host_ptr);
+                dbg_layers_.resize(mc.layers);
+                for (uint32_t l = 0; l < mc.layers; ++l) {
+                    const uint16_t* src = d + uint64_t(l) * M * H;
+                    dbg_layers_[l].insert(dbg_layers_[l].end(), src, src + uint64_t(n) * H);
+                }
+                if (df != nullptr) {
+                    const uint32_t T = df->config().num_taps;
+                    dbg_taps_.resize(T);
+                    const auto* tp = static_cast<const uint16_t*>(sc.taps.host_ptr);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const uint16_t* src = tp + uint64_t(t) * M * H;
+                        dbg_taps_[t].insert(dbg_taps_[t].end(), src, src + uint64_t(n) * H);
+                    }
+                }
+            }
+            sub += n;
+            kv->seq_len = sub;
+        }
+        return Status::Ok();
+    }
+    std::vector<std::vector<uint16_t>> dbg_layers_, dbg_taps_;
+
+    // Next pass end for a prompt at cursor `pos`: the next grid point (or P).
+    uint32_t cell_end(uint32_t pos, uint32_t P) const noexcept {
+        return std::min(P, (pos / G + 1u) * G);
+    }
+
+    // Sample one token from head row r (softcapped logits); greedy uses the GPU argmax unless logit_bias is set.
+    int32_t pick(const SamplingParams& sp, uint32_t r, uint64_t seed, uint64_t* counter) {
+        if (!(sp.temperature > 0.0f)) {
+            if (sp.logit_bias.empty()) return static_cast<const int32_t*>(sc.am_ids.host_ptr)[r];
+            return mg_argmax_biased(logits_row(r), mc.vocab, sp.logit_bias);
+        }
+        sampler.build(logits_row(r), mc.vocab, sp);
+        const double u = mg_philox_uniform(seed, 0x4D47u, (*counter)++);
+        return sampler.sample(u);
+    }
+
+    // Run the remaining prompt passes of `a` up to (and including) the next grid point; captures the prefix
+    // snapshot at cap_at. Returns first token when the prompt completed.
+    Status prompt_cell(Active& a, bool* completed, int32_t* first) {
+        *completed = false;
+        const uint32_t end_pos = cell_end(a.pos, a.P);
+        const bool last = end_pos == a.P;
+        MG_TRY(prompt_rows(a.kv, a.st, a.req.prompt_tokens.data(), a.pos, end_pos, last, false, nullptr,
+                           [](uint32_t, uint32_t) {}));
+        a.pos = end_pos;
+        if (a.cap_at != 0 && end_pos == a.cap_at) {
+            a.kv->seq_len = end_pos;
+            MG_TRY(mgr->capture_prompt_snapshot(*a.kv, *stream, a.req.prompt_tokens.data(), a.cap_at));
+        }
+        if (last) {
+            *completed = true;
+            *first = pick(a.req.sampling, 0, a.seed, &a.rng);
+        }
+        return Status::Ok();
+    }
+
+    // One rows-exact decode frame over B <= 16 slots: feeds next_tok at pos, samples out[b], advances pos.
+    Status decode_core(Active* const* acts, uint32_t B, int32_t* out, std::vector<float>* rec_logits = nullptr) {
+        Frame F;
+        F.rows = B;
+        F.ng = B;
+        auto* hid = static_cast<int32_t*>(sc.ids.host_ptr);
+        auto* hpos = static_cast<int32_t*>(sc.pos.host_ptr);
+        auto* hslot = static_cast<int32_t*>(sc.slot.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *acts[b];
+            if (a.pos >= max_len) return err(ErrorCode::ContextOverflow, "decode beyond max_model_len");
+            a.kv->seq_len = a.pos;
+            MG_TRY(mgr->ensure_capacity(*a.kv, a.pos + 1u));
+            hid[b] = a.next_tok;
+            hpos[b] = hslot[b] = static_cast<int32_t>(a.pos);
+            F.g[b] = Group{a.kv, a.st, b, 1, a.pos, false};
+        }
+        F.head_rows = B;
+        F.taps = df != nullptr;
+        F.ingest = df != nullptr;
+        MG_TRY(run_frame(F));
+        ctr.decode_frames += 1;
+        ctr.max_batch = std::max<uint64_t>(ctr.max_batch, B);
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *acts[b];
+            if (rec_logits != nullptr) rec_logits[b].insert(rec_logits[b].end(), logits_row(b), logits_row(b) + mc.vocab);
+            out[b] = pick(a.req.sampling, b, a.seed, &a.rng);
+            a.pos += 1;
+            a.kv->seq_len = a.pos;
+        }
+        return Status::Ok();
+    }
+
+    // Copy the KV row of tree slot pos0 + row to pos0 + d in every layer (accepted #2 tooth) + its tap rows.
+    Status encode_tooth_fixup(Active& a, uint32_t pos0, uint32_t row, uint32_t d) {
+        const uint32_t KV = mc.kv_dim();
+        const uint64_t rb = uint64_t(KV) * 2u;
+        static_cast<int32_t*>(sc.fixpos.host_ptr)[0] = static_cast<int32_t>(pos0 + d);
+        const uint32_t src = pos0 + row;
+        for (uint32_t l = 0; l < mc.layers; ++l) {
+            Group G_{a.kv, a.st, 0, 1, pos0, true};
+            const KvBind b = bind(l, G_);
+            uint64_t off = 0;
+            if (mc.full[l] != 0) {
+                const uint32_t pi = src / geom.page_tokens;
+                if (pi >= a.kv->full_page_ids.size()) return err(ErrorCode::InvalidArgument, "fixup: page not allocated");
+                const int32_t pid = a.kv->full_page_ids[pi];
+                if (pid < 0 || static_cast<uint32_t>(pid) >= pages_total) return err(ErrorCode::InvalidArgument, "fixup: page id");
+                off = (uint64_t(pid) * geom.page_tokens + src % geom.page_tokens) * rb;
+            } else {
+                off = uint64_t(src % rg.capacity) * rb;
+            }
+            if (off + rb > b.k.size) return err(ErrorCode::InvalidArgument, "fixup: source row outside the KV plane");
+            MG_TRY(kern.kv_append(*stream, b.k.slice(off, rb), b.v.slice(off, rb), b.k, b.v, b.table, sc.fixpos.view(), 1,
+                                  mc.hkv, b.pt));
+        }
+        if (df != nullptr) {
+            const uint64_t H = mc.hidden;
+            stream->stage_barrier(StageBarrier::AllToAll);
+            for (uint32_t t = 0; t < df->config().num_taps; ++t) {
+                stream->copy_buffer(sc.taps.view((uint64_t(t) * M + row) * H * 2u, H * 2u),
+                                    sc.taps.view((uint64_t(t) * M + d) * H * 2u, H * 2u), H * 2u);
+            }
+        }
+        stream->stage_barrier(StageBarrier::AllToAll);
+        ctr.kv_fixups += 1;
+        return Status::Ok();
+    }
+
+    // One B = 1 speculative step. did = false when no draft was available (caller decodes instead).
+    Status spec_core(Active& a, const Oracle* oracle, bool* did, SpecOut* so) {
+        *did = false;
+        *so = SpecOut{};
+        const SamplingParams& sp = a.req.sampling;
+        const bool greedy = !(sp.temperature > 0.0f);
+        if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
+        const uint32_t pos0 = a.pos;
+        if (pos0 + 2u > max_len) return Status::Ok();
+        const uint32_t remaining = sp.max_tokens > a.gen ? sp.max_tokens - a.gen : 0u;
+        if (remaining < 2u) return Status::Ok();
+        uint32_t max_k = std::min<uint32_t>(kMaxDraftK, remaining - 1u);
+        max_k = std::min<uint32_t>(max_k, max_len - pos0 - 1u);
+        std::array<int32_t, kMaxDraftK> chain{};
+        std::array<int32_t, kMaxDraftK> alt{};
+        alt.fill(-1);
+        uint32_t k = 0;
+        bool from_suffix = false, from_df = false;
+        if (oracle != nullptr && oracle->ids != nullptr) {
+            const std::vector<int32_t>& o = *oracle->ids;
+            for (uint32_t d = 1; d <= max_k && oracle->gen + d - 1u < o.size(); ++d) {
+                const int32_t truth = o[oracle->gen + d - 1u];
+                const int32_t wrong = static_cast<int32_t>((uint32_t(truth) + 1u) % mc.vocab);
+                chain[k] = d <= oracle->force_accept ? truth : wrong;
+                if (oracle->tooth && d == oracle->force_accept + 1u) alt[k] = truth;
+                ++k;
+            }
+            from_df = true;
+        } else {
+            if (has_suffix_mode(spec_mode) && a.sa != nullptr) {
+                k = a.sa->propose(chain.data(), max_k);
+                from_suffix = k > 0;
+            }
+            if (k == 0 && has_dflash_mode(spec_mode) && df != nullptr && a.st->df_len == pos0) {
+                MG_TRY(begin());
+                const Status ds = df->encode_block(*stream, *a.st, a.next_tok, pos0);
+                MG_TRY(end());
+                MG_TRY(ds);
+                if (profile) {
+                    prof_ms[static_cast<size_t>(Phase::Draft)] += ms_since(prof_t);
+                    prof_n[static_cast<size_t>(Phase::Draft)] += 1;
+                }
+                const uint32_t kk = std::min<uint32_t>({df->k_rows(), max_k, std::max<uint32_t>(1u, a.adaptive_k)});
+                for (uint32_t s = 0; s < kk; ++s) {
+                    const int32_t p = df->picks()[s];
+                    if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
+                    chain[k] = p;
+                    if (greedy) alt[k] = df->alt(s);
+                    ++k;
+                }
+                from_df = k > 0;
+                ctr.dflash_steps += from_df ? 1u : 0u;
+            }
+        }
+        if (k == 0) return Status::Ok();
+        if (from_suffix) ctr.suffix_steps += 1;
+        const uint32_t max_rows = std::min<uint32_t>(kMaxTreeRows, max_len - pos0);
+        MgTreePlan plan;
+        MG_TRY(mg_build_flat32(a.next_tok, chain.data(), k, (greedy && from_df) ? alt.data() : nullptr,
+                               std::max(max_rows, k + 1u), &plan));
+        const uint32_t R = plan.rows;
+        // ---- verify frame -----------------------------------------------------------------------------------------
+        a.kv->seq_len = pos0;
+        MG_TRY(mgr->ensure_capacity(*a.kv, pos0 + R));
+        fill_tree(pos0, R, plan.token.data(), plan.depth.data(), plan.mask.data());
+        Frame F;
+        F.rows = R;
+        F.ng = 1;
+        F.g[0] = Group{a.kv, a.st, 0, R, pos0, true};
+        F.nax_gemm = fast_verify.load() && !strict && R >= kFastVerifyMinR;
+        F.taps = df != nullptr;
+        F.head_rows = R;
+        MG_TRY(run_frame(F));
+        (F.nax_gemm ? ctr.fast_verify_frames : ctr.strict_verify_frames) += 1;
+        // ---- accept -------------------------------------------------------------------------------------------------
+        const auto tv = Clock::now();
+        MgAcceptResult acc{};
+        if (greedy) {
+            std::array<int32_t, kMaxTreeRows> target{};
+            for (uint32_t r = 0; r < R; ++r) {
+                target[r] = sp.logit_bias.empty() ? static_cast<const int32_t*>(sc.am_ids.host_ptr)[r]
+                                                  : mg_argmax_biased(logits_row(r), mc.vocab, sp.logit_bias);
+            }
+            acc = mg_accept_greedy(plan, target.data());
+        } else {
+            // Mode B, chain only: accept d_t with probability p_t(d_t); on rejection resample p_t without d_t.
+            uint32_t m = 1;
+            bool rejected = false;
+            acc.path[0] = 0;
+            for (uint32_t d = 1; d <= k; ++d) {
+                sampler.build(logits_row(d - 1u), mc.vocab, sp);
+                const int32_t x = chain[d - 1u];
+                const double u = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
+                if (u < sampler.prob_of(x)) {
+                    acc.emit[m - 1u] = x;
+                    acc.path[m] = d;
+                    ++m;
+                    continue;
+                }
+                acc.emit[m - 1u] = sampler.sample_excluding(x, mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+                rejected = true;
+                break;
+            }
+            if (!rejected) {
+                sampler.build(logits_row(k), mc.vocab, sp);
+                acc.emit[m - 1u] = sampler.sample(mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+            }
+            acc.m = m;
+        }
+        // ---- commit: tooth KV fix-up + drafter ingest ----------------------------------------------------------------
+        const uint32_t m = acc.m;
+        if (acc.tooth || df != nullptr) {
+            MG_TRY(begin());
+            Status cs = Status::Ok();
+            if (acc.tooth) cs = encode_tooth_fixup(a, pos0, acc.path[m - 1u], m - 1u);
+            if (cs.ok() && df != nullptr) {
+                const MgIngestGroup ig{a.st, 0, m, pos0};
+                cs = df->encode_ingest(*stream, sc.taps.view(), M, &ig, 1, false);
+                ctr.ingest_rows += m;
+            }
+            MG_TRY(end());
+            MG_TRY(cs);
+        }
+        a.pos = pos0 + m;
+        a.kv->seq_len = a.pos;
+        if (profile) {
+            prof_ms[static_cast<size_t>(Phase::Verify)] += ms_since(tv);
+            prof_n[static_cast<size_t>(Phase::Verify)] += 1;
+        }
+        // adaptive draft length (DFlash-2): full accept -> +2, fewer than half -> shrink
+        const uint32_t accepted = m - 1u;
+        if (from_df && oracle == nullptr) {
+            if (accepted >= k) {
+                a.adaptive_k = std::min<uint32_t>(kMaxDraftK, k + 2u);
+            } else if (2u * accepted < k) {
+                a.adaptive_k = std::max<uint32_t>(1u, std::min(k - 1u, std::max(accepted + 2u, k / 2u)));
+            }
+        }
+        if (from_suffix && a.sa != nullptr) a.sa->record_outcome(k, accepted);
+        so->m = m;
+        so->proposed = k;
+        so->from_suffix = from_suffix;
+        so->tooth = acc.tooth;
+        so->rows = R;
+        for (uint32_t i = 0; i < m; ++i) so->emit[i] = acc.emit[i];
+        ctr.spec_steps += 1;
+        ctr.spec_drafted += k;
+        ctr.spec_accepted += accepted;
+        ctr.tooth_accepts += acc.tooth ? 1u : 0u;
+        *did = true;
+        return Status::Ok();
+    }
+
+    // =================================================================================================================
+    // serving
+    // =================================================================================================================
+    bool is_stop(int32_t tok, const SamplingParams& sp, uint32_t gen_after) const {
+        if (sp.ignore_eos || gen_after <= sp.min_tokens) return false;
+        for (int32_t s : mc.stop_ids) {
+            if (tok == s) return true;
+        }
+        for (int32_t s : sp.stop_token_ids) {
+            if (tok == s) return true;
+        }
+        return false;
+    }
+
+    void set_status(uint32_t idx, bool busy, uint32_t prompt, uint32_t cached, uint32_t decoded) {
+        std::lock_guard<std::mutex> lk(state_mu);
+        if (idx >= status.size()) return;
+        status[idx].is_processing = busy;
+        status[idx].prompt_tokens = prompt;
+        status[idx].cached_tokens = cached;
+        status[idx].decoded_tokens = decoded;
+    }
+
+    void finish(Active& a, FinishReason fr, std::string msg = {}) {
+        if (a.done) return;
+        a.m.completion_tokens = a.gen;
+        a.m.decode_ms = a.gen > 0 ? ms_since(a.t_dec) : 0.0;
+        if (a.kv != nullptr) {
+            mgr->release_slot(a.seq_id);
+            a.kv = nullptr;
+            set_status(a.state_idx, false, 0, 0, 0);
+        }
+        a.done = true;
+        TokenStreamEvent ev;
+        ev.token_ids = a.out;
+        a.out.clear();
+        ev.finish_reason = fr;
+        ev.metrics = a.m;
+        ev.error_message = std::move(msg);
+        if (a.cb) a.cb(ev);
+    }
+
+    // Append generated tokens (stop truncation); flushes one stream event. Returns true when the request finished.
+    bool emit(Active& a, const int32_t* toks, uint32_t n) {
+        FinishReason fr = FinishReason::None;
+        uint32_t used = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t t = toks[i];
+            a.out.push_back(t);
+            a.gen += 1;
+            used += 1;
+            if (a.sa != nullptr) a.sa->ingest(&t, 1);
+            if (is_stop(t, a.req.sampling, a.gen)) {
+                fr = FinishReason::Stop;
+                break;
+            }
+            if (a.gen >= a.req.sampling.max_tokens) {
+                fr = FinishReason::Length;
+                break;
+            }
+        }
+        if (fr == FinishReason::None && a.pos >= max_len) fr = FinishReason::Length;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.generation_tokens_total += used;
+        }
+        set_status(a.state_idx, true, a.P, a.start, a.gen);
+        if (fr != FinishReason::None) {
+            finish(a, fr);
+            return true;
+        }
+        a.next_tok = toks[used - 1u];
+        TokenStreamEvent ev;
+        ev.token_ids = a.out;
+        a.out.clear();
+        if (a.cb) a.cb(ev);
+        return false;
+    }
+
+    void admit() {
+        for (;;) {
+            Pending p;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (waiting.empty() || active.size() >= cfg.max_num_seqs) return;
+                p = std::move(waiting.front());
+                waiting.pop_front();
+            }
+            auto a = std::make_unique<Active>();
+            a->req = std::move(p.req);
+            a->cb = std::move(p.cb);
+            a->req_id = a->req.request_id;
+            a->seq_id = next_seq.fetch_add(1);
+            a->t_admit = Clock::now();
+            a->P = static_cast<uint32_t>(a->req.prompt_tokens.size());
+            a->m.prompt_tokens = a->P;
+            a->out.reserve(kMaxDraftK + 1u);
+            a->seed = a->req.sampling.has_seed ? a->req.sampling.seed : std::random_device{}() ^ (uint64_t(a->seq_id) << 32);
+            bool bad_tok = false;
+            for (int32_t t : a->req.prompt_tokens) bad_tok |= t < 0 || static_cast<uint32_t>(t) >= mc.vocab;
+            if (a->P == 0 || bad_tok || a->P >= max_len || a->req.sampling.max_tokens == 0) {
+                finish(*a, FinishReason::Error, a->P == 0 ? "empty prompt" : (bad_tok ? "token id outside the vocabulary"
+                                                          : (a->P >= max_len ? "prompt exceeds max_model_len" : "max_tokens == 0")));
+                continue;
+            }
+            Status st = acquire(a->seq_id, &a->kv, &a->st, &a->state_idx);
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(q_mu);
+                waiting.push_front(Pending{std::move(a->req), std::move(a->cb)});
+                return;
+            }
+            st = lookup(a->seq_id, &a->kv, &a->st, &a->state_idx, a->req.prompt_tokens.data(), a->P, &a->start);
+            if (!st.ok()) {
+                finish(*a, FinishReason::Error, st.message);
+                continue;
+            }
+            a->pos = a->start;
+            a->m.cached_tokens = a->start;
+            const uint32_t cap = (a->P / G) * G;
+            a->cap_at = (prefix_enabled() && cap > a->start) ? cap : 0u;
+            if (spec_mode != SpecMode::Off && has_suffix_mode(spec_mode)) {
+                a->sa = cache::create_suffix_automaton(cfg.spec.suffix_min_ngram, cfg.spec.suffix_confident_match,
+                                                       std::min<uint32_t>(cfg.spec.suffix_max_k, kMaxDraftK),
+                                                       cfg.spec.suffix_cooldown_steps, mc.stop_ids);
+                a->sa->ingest(a->req.prompt_tokens.data(), a->P);
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_mu);
+                metrics.prompt_tokens_total += a->P;
+            }
+            set_status(a->state_idx, true, a->P, a->start, 0);
+            active.push_back(std::move(a));
+            n_active = active.size();
+        }
+    }
+
+    bool cancelled(const Active& a) const {
+        return a.req.cancel_flag != nullptr && a.req.cancel_flag->load();
+    }
+
+    void step() {
+        for (auto& a : active) {
+            if (!a->done && cancelled(*a)) finish(*a, FinishReason::Cancelled);
+        }
+        const auto t0 = Clock::now();
+        // ---- one prompt cell (oldest prefilling request) ----------------------------------------------------------
+        for (auto& ap : active) {
+            Active& a = *ap;
+            if (a.done || a.decoding) continue;
+            bool completed = false;
+            int32_t first = 0;
+            const Status st = prompt_cell(a, &completed, &first);
+            if (!st.ok()) {
+                finish(a, FinishReason::Error, st.message);
+            } else if (completed) {
+                a.decoding = true;
+                a.m.prompt_ms = ms_since(a.t_admit);
+                a.t_dec = Clock::now();
+                emit(a, &first, 1);
+            }
+            break;
+        }
+        // ---- decode / spec -------------------------------------------------------------------------------------------
+        std::array<Active*, kMaxBatch> dec{};
+        uint32_t nd = 0;
+        for (auto& ap : active) {
+            if (!ap->done && ap->decoding && nd < kMaxBatch) dec[nd++] = ap.get();
+        }
+        if (nd == 1 && spec_mode != SpecMode::Off && spec_runtime.load()) {
+            Active& a = *dec[0];
+            bool did = false;
+            SpecOut so;
+            const Status st = spec_core(a, nullptr, &did, &so);
+            if (!st.ok()) {
+                finish(a, FinishReason::Error, st.message);
+                nd = 0;
+            } else if (did) {
+                a.m.spec_steps += 1;
+                a.m.spec_proposed += so.proposed;
+                a.m.spec_accepted += so.m - 1u;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu);
+                    metrics.spec_drafts_total += 1;
+                    metrics.spec_draft_tokens_total += so.proposed;
+                    metrics.spec_accepted_total += so.m - 1u;
+                    if (so.from_suffix) {
+                        metrics.suffix_draft_tokens_tot += so.proposed;
+                        metrics.suffix_accepted_tot += so.m - 1u;
+                    } else {
+                        metrics.dflash2_draft_tokens_tot += so.proposed;
+                        metrics.dflash2_accepted_tot += so.m - 1u;
+                    }
+                }
+                emit(a, so.emit.data(), so.m);
+                nd = 0;
+            }
+        }
+        if (nd > 0) {
+            std::array<int32_t, kMaxBatch> toks{};
+            const Status st = decode_core(dec.data(), nd, toks.data());
+            for (uint32_t b = 0; b < nd; ++b) {
+                if (!st.ok()) {
+                    finish(*dec[b], FinishReason::Error, st.message);
+                } else {
+                    emit(*dec[b], &toks[b], 1);
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.gpu_step_seconds_sum += ms_since(t0) / 1000.0;
+            metrics.gpu_step_count += 1;
+            metrics.kv_pages_used = mgr->pages_used();
+        }
+        active.erase(std::remove_if(active.begin(), active.end(), [](const std::unique_ptr<Active>& a) { return a->done; }),
+                     active.end());
+        n_active = active.size();
+    }
+
+    void worker_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(q_mu);
+                q_cv.wait(lk, [&] { return !running.load() || !waiting.empty() || !active.empty(); });
+                if (!running.load()) break;
+            }
+            std::lock_guard<std::mutex> ex(exec_mu);
+            admit();
+            if (!active.empty()) step();
+        }
+        std::lock_guard<std::mutex> ex(exec_mu);
+        for (auto& a : active) finish(*a, FinishReason::Cancelled, "engine stopped");
+        active.clear();
+        std::deque<Pending> rest;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            rest.swap(waiting);
+        }
+        for (Pending& p : rest) {
+            TokenStreamEvent ev;
+            ev.finish_reason = FinishReason::Cancelled;
+            ev.error_message = "engine stopped";
+            if (p.cb) p.cb(ev);
+        }
+        n_active = 0;
+    }
+
+    std::string profile_report() const {
+        std::string s = "muse_glimmer profile (DYNAMO_MG_PROFILE=1):\n";
+        double total = 0.0;
+        for (double v : prof_ms) total += v;
+        char line[160];
+        for (uint32_t i = 0; i < static_cast<uint32_t>(Phase::Count); ++i) {
+            std::snprintf(line, sizeof(line), "  %-14s %10.3f ms  %8llu marks  %5.1f%%\n", kPhaseNames[i], prof_ms[i],
+                          static_cast<unsigned long long>(prof_n[i]), total > 0.0 ? 100.0 * prof_ms[i] / total : 0.0);
+            s += line;
+        }
+        std::snprintf(line, sizeof(line), "  %-14s %10.3f ms\n", "total", total);
+        s += line;
+        return s;
+    }
+};
+
+// =====================================================================================================================
+// Engine facade
+// =====================================================================================================================
+MuseGlimmerEngine::MuseGlimmerEngine() : impl_(std::make_unique<Impl>()) {}
+
+MuseGlimmerEngine::~MuseGlimmerEngine() {
+    stop();
+    if (impl_ && impl_->profile) std::fputs(impl_->profile_report().c_str(), stderr);
+    if (impl_ && impl_->mgr) cache::flush_kv_cache_async_writes(*impl_->mgr);
+}
+
+Status MuseGlimmerEngine::create(const EngineConfig& cfg, const BundleInfo& info,
+                                 std::unique_ptr<MuseGlimmerEngine>* out) {
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "create: null out");
+    out->reset();
+    if (info.family != ModelFamily::MuseGlimmer || info.format_version != kDynamoFormatVersionV2 ||
+        info.container != BundleContainer::Dynamo) {
+        return err(ErrorCode::Unsupported, "engine requires a Muse-Glimmer .dynamo v2 bundle");
+    }
+    std::unique_ptr<MuseGlimmerEngine> e(new MuseGlimmerEngine());
+    MG_TRY(e->impl_->create(cfg, info));
+    *out = std::move(e);
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::start() {
+    Impl& I = *impl_;
+    if (I.running.exchange(true)) return Status::Ok();
+    I.worker = std::thread([&I] { I.worker_loop(); });
+    return Status::Ok();
+}
+
+void MuseGlimmerEngine::stop() {
+    if (!impl_) return;
+    Impl& I = *impl_;
+    if (!I.running.exchange(false)) return;
+    I.q_cv.notify_all();
+    if (I.worker.joinable()) I.worker.join();
+}
+
+bool MuseGlimmerEngine::is_ready() const noexcept {
+    return impl_ && impl_->running.load();
+}
+
+Status MuseGlimmerEngine::submit(GenerationRequest req, TokenCallback on_event) {
+    Impl& I = *impl_;
+    if (!I.running.load()) return err(ErrorCode::InvalidArgument, "submit: engine not started");
+    {
+        std::lock_guard<std::mutex> lk(I.q_mu);
+        I.waiting.push_back(Impl::Pending{std::move(req), std::move(on_event)});
+    }
+    I.q_cv.notify_one();
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt, uint32_t top_k,
+                                               PromptLogprobsResult* out) {
+    Impl& I = *impl_;
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: null out");
+    const uint32_t P = static_cast<uint32_t>(prompt.size());
+    if (P == 0 || P >= I.max_len) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty / oversized prompt");
+    for (int32_t t : prompt) {
+        if (t < 0 || static_cast<uint32_t>(t) >= I.mc.vocab) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: token outside vocab");
+    }
+    const auto t0 = Clock::now();
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    const uint32_t seq = I.next_seq.fetch_add(1);
+    SequenceKVState* kv = nullptr;
+    MgSlotState* st = nullptr;
+    uint32_t idx = 0;
+    MG_TRY(I.acquire(seq, &kv, &st, &idx));
+    out->prompt_token_ids = prompt;
+    out->rows.assign(P, {});
+    const uint32_t V = I.mc.vocab;
+    const uint32_t K = std::min(top_k, V);
+    std::vector<int32_t> order(V);
+    // log_softmax (T = 1) of the softcapped logits of row j - 1 -> entries of prompt row j.
+    auto on_rows = [&](uint32_t row0, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t j = row0 + i + 1u;
+            if (j >= P) continue;
+            const float* l = I.logits_row(i);
+            double mx = -INFINITY;
+            for (uint32_t v = 0; v < V; ++v) mx = std::max(mx, double(l[v]));
+            double z = 0.0;
+            for (uint32_t v = 0; v < V; ++v) z += std::exp(double(l[v]) - mx);
+            const double lse = mx + std::log(z);
+            std::vector<LogprobEntry>& e = out->rows[j];
+            if (K > 0) {
+                for (uint32_t v = 0; v < V; ++v) order[v] = static_cast<int32_t>(v);
+                std::partial_sort(order.begin(), order.begin() + K, order.end(), [l](int32_t a, int32_t b) {
+                    return l[a] > l[b] || (l[a] == l[b] && a < b);
+                });
+                for (uint32_t r = 0; r < K; ++r) {
+                    e.push_back(LogprobEntry{order[r], float(double(l[order[r]]) - lse), static_cast<int32_t>(r + 1u)});
+                }
+            }
+            const int32_t act = prompt[j];
+            bool in_top = false;
+            for (const LogprobEntry& x : e) in_top |= x.token_id == act;
+            if (!in_top) {
+                int32_t rank = 1;
+                for (uint32_t v = 0; v < V; ++v) {
+                    rank += (l[v] > l[act] || (l[v] == l[act] && static_cast<int32_t>(v) < act)) ? 1 : 0;
+                }
+                e.push_back(LogprobEntry{act, float(double(l[act]) - lse), rank});
+            }
+        }
+    };
+    Status s = Status::Ok();
+    for (uint32_t p = 0; p < P && s.ok();) {
+        const uint32_t e = I.cell_end(p, P);
+        s = I.prompt_rows(kv, st, prompt.data(), p, e, false, true, nullptr, on_rows);
+        p = e;
+    }
+    I.mgr->release_slot(seq);
+    out->eval_ms = ms_since(t0);
+    return s;
+}
+
+Status MuseGlimmerEngine::set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) {
+    (void)head_screen_enabled;  // no S = 256 head screen (acceptance regression in stator): flat32 only
+    (void)cut_override;
+    impl_->spec_runtime = spec_enabled;
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    impl_->metrics.spec_enabled = spec_enabled && impl_->spec_mode != SpecMode::Off;
+    return Status::Ok();
+}
+
+PrometheusSnapshot MuseGlimmerEngine::metrics_snapshot() const {
+    const Impl& I = *impl_;
+    std::lock_guard<std::mutex> lk(I.state_mu);
+    PrometheusSnapshot s = I.metrics;
+    s.requests_running = I.n_active.load();
+    {
+        std::lock_guard<std::mutex> q(I.q_mu);
+        s.requests_waiting = I.waiting.size();
+    }
+    s.kv_pages_total = I.pages_total;
+    return s;
+}
+
+std::vector<SlotStatus> MuseGlimmerEngine::slots_status() const {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    return impl_->status;
+}
+
+ServerInfo MuseGlimmerEngine::server_info() const {
+    const Impl& I = *impl_;
+    ServerInfo s;
+    s.model_id = I.cfg.served_model_name.empty() ? "muse-glimmer-1.5-30b" : I.cfg.served_model_name;
+    s.model_root = I.info.path;
+    s.system_fingerprint = "fp_" + format::hex_encode(I.fp.data(), 8);
+    s.weight_tier = "nvfp4";
+    s.draft_tier = I.df ? "nvfp4" : "none";
+    s.kv_dtype = "bf16";
+    s.spec_mode = mg_spec_mode_name(I.spec_mode);
+    s.dflash_prec = I.df ? "nvfp4" : "none";
+    s.model_family = "muse_glimmer";
+    s.bundle_format_version = I.info.format_version;
+    s.max_model_len = I.max_len;
+    s.max_num_seqs = I.cfg.max_num_seqs;
+    s.prefill_chunk = I.G;
+    s.busy_chunk = I.G;
+    s.spec_max_k = kMaxDraftK;
+    s.ssd_cache_on = !I.cfg.ssd_cache_dir.empty();
+    return s;
+}
+
+// ---- test hooks ---------------------------------------------------------------------------------------------------
+Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const MgDebugOptions& o, MgDebugResult* out) {
+    Impl& I = *impl_;
+    if (out == nullptr) return err(ErrorCode::InvalidArgument, "debug_forward: null out");
+    *out = MgDebugResult{};
+    const uint32_t P = static_cast<uint32_t>(ids.size());
+    if (P == 0 || P >= I.max_len) return err(ErrorCode::InvalidArgument, "debug_forward: bad prompt");
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    Impl::Active a;
+    a.seq_id = I.next_seq.fetch_add(1);
+    a.req.prompt_tokens = ids;
+    a.req.sampling.max_tokens = std::max<uint32_t>(o.greedy_tokens, 1u);
+    a.req.sampling.ignore_eos = true;
+    a.P = P;
+    MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
+    struct Release {
+        Impl* I;
+        uint32_t seq;
+        ~Release() { I->mgr->release_slot(seq); }
+    } rel{&I, a.seq_id};
+    if (o.use_prefix_cache) MG_TRY(I.lookup(a.seq_id, &a.kv, &a.st, &a.state_idx, ids.data(), P, &a.start));
+    out->cached_tokens = a.start;
+    a.pos = a.start;
+    const uint32_t cap = (P / I.G) * I.G;
+    a.cap_at = (o.use_prefix_cache && I.prefix_enabled() && cap > a.start) ? cap : 0u;
+    I.dbg_layers_.clear();
+    I.dbg_taps_.clear();
+    const uint32_t V = I.mc.vocab;
+    auto on_rows = [&](uint32_t, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) out->logits.insert(out->logits.end(), I.logits_row(i), I.logits_row(i) + V);
+    };
+    int32_t first = 0;
+    while (a.pos < P) {
+        const uint32_t e = I.cell_end(a.pos, P);
+        const bool last = e == P;
+        MG_TRY(I.prompt_rows(a.kv, a.st, ids.data(), a.pos, e, last, o.all_logits, o.collect_layers ? out : nullptr, on_rows));
+        if (last && !o.all_logits) out->logits.assign(I.logits_row(0), I.logits_row(0) + V);
+        if (last) first = I.pick(a.req.sampling, 0, 0, &a.rng);
+        if (o.all_logits && last) {
+            // the all-rows head overwrote row 0: recompute the last row's argmax from its logits
+            first = mg_argmax_biased(out->logits.data() + uint64_t(P - a.start - 1u) * V, V, {});
+        }
+        a.pos = e;
+        if (a.cap_at != 0 && e == a.cap_at) {
+            a.kv->seq_len = e;
+            MG_TRY(I.mgr->capture_prompt_snapshot(*a.kv, *I.stream, ids.data(), a.cap_at));
+        }
+    }
+    if (o.collect_layers) {
+        for (auto& l : I.dbg_layers_) out->layer_h.insert(out->layer_h.end(), l.begin(), l.end());
+        for (auto& t : I.dbg_taps_) out->taps.insert(out->taps.end(), t.begin(), t.end());
+    }
+    if (o.greedy_tokens == 0) return Status::Ok();
+    out->gen_tokens.push_back(first);
+    a.next_tok = first;
+    a.gen = 1;
+    if (o.spec && I.spec_mode != SpecMode::Off && has_suffix_mode(I.spec_mode) && o.oracle.empty()) {
+        a.sa = cache::create_suffix_automaton(I.cfg.spec.suffix_min_ngram, I.cfg.spec.suffix_confident_match,
+                                              std::min<uint32_t>(I.cfg.spec.suffix_max_k, kMaxDraftK),
+                                              I.cfg.spec.suffix_cooldown_steps, I.mc.stop_ids);
+        a.sa->ingest(ids.data(), P);
+        a.sa->ingest(&first, 1);
+    }
+    while (a.gen < o.greedy_tokens && a.pos < I.max_len) {
+        bool did = false;
+        if (o.spec && I.spec_mode != SpecMode::Off) {
+            Impl::SpecOut so;
+            Impl::Oracle orc;
+            orc.ids = &o.oracle;
+            orc.gen = a.gen;
+            orc.force_accept = o.force_accept;
+            orc.tooth = o.oracle_tooth;
+            a.req.sampling.max_tokens = o.greedy_tokens;
+            MG_TRY(I.spec_core(a, o.oracle.empty() ? nullptr : &orc, &did, &so));
+            if (did) {
+                out->spec_steps += 1;
+                out->spec_proposed += so.proposed;
+                out->spec_accepted += so.m - 1u;
+                out->tooth_accepts += so.tooth ? 1u : 0u;
+                out->max_verify_rows = std::max(out->max_verify_rows, so.rows);
+                for (uint32_t i = 0; i < so.m && a.gen < o.greedy_tokens; ++i) {
+                    out->gen_tokens.push_back(so.emit[i]);
+                    if (a.sa) a.sa->ingest(&so.emit[i], 1);
+                    a.gen += 1;
+                }
+                a.next_tok = so.emit[so.m - 1u];
+            }
+        }
+        if (!did) {
+            Impl::Active* p = &a;
+            int32_t t = 0;
+            std::vector<float> rec;
+            MG_TRY(I.decode_core(&p, 1, &t, o.gen_logits ? &rec : nullptr));
+            if (o.gen_logits) out->gen_logits.insert(out->gen_logits.end(), rec.begin(), rec.end());
+            out->gen_tokens.push_back(t);
+            if (a.sa) a.sa->ingest(&t, 1);
+            a.next_tok = t;
+            a.gen += 1;
+        }
+    }
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::debug_eval_rows(const std::vector<int32_t>& prefix, const std::vector<int32_t>& rows,
+                                          bool as_verify, std::vector<float>* logits) {
+    Impl& I = *impl_;
+    const uint32_t P = static_cast<uint32_t>(prefix.size()), R = static_cast<uint32_t>(rows.size());
+    if (logits == nullptr || P == 0 || R == 0 || R > kMaxStepRows || P + R > I.max_len) {
+        return err(ErrorCode::InvalidArgument, "debug_eval_rows: bad arguments");
+    }
+    logits->clear();
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    Impl::Active a;
+    a.seq_id = I.next_seq.fetch_add(1);
+    MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
+    struct Release {
+        Impl* I;
+        uint32_t seq;
+        ~Release() { I->mgr->release_slot(seq); }
+    } rel{&I, a.seq_id};
+    for (uint32_t p = 0; p < P;) {
+        const uint32_t e = I.cell_end(p, P);
+        MG_TRY(I.prompt_rows(a.kv, a.st, prefix.data(), p, e, false, false, nullptr, [](uint32_t, uint32_t) {}));
+        p = e;
+    }
+    a.pos = P;
+    const uint32_t V = I.mc.vocab;
+    if (!as_verify) {
+        std::vector<float> rec;
+        for (uint32_t r = 0; r < R; ++r) {
+            a.next_tok = rows[r];
+            Impl::Active* p = &a;
+            int32_t t = 0;
+            MG_TRY(I.decode_core(&p, 1, &t, &rec));
+        }
+        *logits = std::move(rec);
+        return Status::Ok();
+    }
+    a.kv->seq_len = P;
+    MG_TRY(I.mgr->ensure_capacity(*a.kv, P + R));
+    std::array<uint32_t, kMaxStepRows> depth{}, mask{};
+    for (uint32_t r = 0; r < R; ++r) {
+        depth[r] = r;
+        mask[r] = (r >= 31u) ? 0xFFFFFFFFu : ((2u << r) - 1u);  // causal chain
+    }
+    I.fill_tree(P, R, rows.data(), depth.data(), mask.data());
+    Impl::Frame F;
+    F.rows = R;
+    F.ng = 1;
+    F.g[0] = Impl::Group{a.kv, a.st, 0, R, P, true};
+    F.nax_gemm = I.fast_verify.load() && !I.strict && R >= kFastVerifyMinR;
+    F.head_rows = R;
+    MG_TRY(I.run_frame(F));
+    logits->assign(I.logits_row(0), I.logits_row(0) + uint64_t(R) * V);
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::debug_draft(const std::vector<int32_t>& ctx, int32_t anchor_tok, MgDraftDebug* out) {
+    Impl& I = *impl_;
+    if (out == nullptr || I.df == nullptr) return err(ErrorCode::InvalidArgument, "debug_draft: no drafter loaded");
+    const uint32_t P = static_cast<uint32_t>(ctx.size());
+    if (P == 0 || P + I.df->block() > I.max_len) return err(ErrorCode::InvalidArgument, "debug_draft: bad context");
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    Impl::Active a;
+    a.seq_id = I.next_seq.fetch_add(1);
+    MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
+    struct Release {
+        Impl* I;
+        uint32_t seq;
+        ~Release() { I->mgr->release_slot(seq); }
+    } rel{&I, a.seq_id};
+    const uint32_t H = I.mc.hidden;
+    for (uint32_t p = 0; p < P;) {
+        const uint32_t e = I.cell_end(p, P);
+        MG_TRY(I.prompt_rows(a.kv, a.st, ctx.data(), p, e, false, false, nullptr, [](uint32_t, uint32_t) {}));
+        p = e;
+    }
+    MG_TRY(I.begin());
+    const Status bs = I.df->encode_block(*I.stream, *a.st, anchor_tok, P, true);
+    MG_TRY(I.end());
+    MG_TRY(bs);
+    const MgDrafter& d = *I.df;
+    const uint32_t K = d.k_rows(), B = d.block(), L = d.config().layers, V = I.mc.vocab;
+    out->picks.assign(d.picks(), d.picks() + K);
+    out->top_ids.assign(d.cand_ids(), d.cand_ids() + uint64_t(K) * kTopK);
+    out->top_vals.assign(d.cand_vals(), d.cand_vals() + uint64_t(K) * kTopK);
+    out->sel.assign(d.sel(), d.sel() + uint64_t(K) * kTopK);
+    out->logits.assign(d.debug_logits(), d.debug_logits() + uint64_t(K) * V);
+    out->layer_x.assign(d.debug_layer_x(), d.debug_layer_x() + uint64_t(L) * B * H);
+    out->hidden.assign(d.debug_hidden(), d.debug_hidden() + uint64_t(B) * H);
+    // fc_out rows of the LAST ingest = the final prompt frame: positions [P - last_rows, P).
+    const uint32_t cell = P - ((P - 1u) / I.G) * I.G;  // rows of the last grid cell
+    const uint32_t last_rows =
+        (I.prefill_nax.load() && cell >= kNaxMinRows) ? cell : ((cell - 1u) % kMaxStepRows) + 1u;
+    out->fc_out.assign(d.debug_fc_out(), d.debug_fc_out() + uint64_t(last_rows) * H);
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::debug_decode_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t steps,
+                                             std::vector<MgDebugResult>* out) {
+    Impl& I = *impl_;
+    const uint32_t B = static_cast<uint32_t>(prompts.size());
+    if (out == nullptr || B == 0 || B > kMaxBatch || B > I.cfg.max_num_seqs) {
+        return err(ErrorCode::InvalidArgument, "debug_decode_batch: 1..16 prompts");
+    }
+    out->assign(B, MgDebugResult{});
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    std::vector<std::unique_ptr<Impl::Active>> acts(B);
+    std::vector<uint32_t> seqs;
+    struct Release {
+        Impl* I;
+        std::vector<uint32_t>* seqs;
+        ~Release() {
+            for (uint32_t s : *seqs) I->mgr->release_slot(s);
+        }
+    } rel{&I, &seqs};
+    std::array<Impl::Active*, kMaxBatch> ap{};
+    for (uint32_t b = 0; b < B; ++b) {
+        acts[b] = std::make_unique<Impl::Active>();
+        Impl::Active& a = *acts[b];
+        a.seq_id = I.next_seq.fetch_add(1);
+        a.req.prompt_tokens = prompts[b];
+        a.P = static_cast<uint32_t>(prompts[b].size());
+        if (a.P == 0 || a.P + steps + 1u > I.max_len) return err(ErrorCode::InvalidArgument, "debug_decode_batch: prompt length");
+        MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
+        seqs.push_back(a.seq_id);
+        for (uint32_t p = 0; p < a.P;) {
+            const uint32_t e = I.cell_end(p, a.P);
+            MG_TRY(I.prompt_rows(a.kv, a.st, a.req.prompt_tokens.data(), p, e, e == a.P, false, nullptr,
+                                 [](uint32_t, uint32_t) {}));
+            p = e;
+        }
+        a.pos = a.P;
+        a.next_tok = static_cast<const int32_t*>(I.sc.am_ids.host_ptr)[0];
+        (*out)[b].gen_tokens.push_back(a.next_tok);
+        ap[b] = &a;
+    }
+    std::vector<std::vector<float>> rec(B);
+    for (uint32_t s = 0; s < steps; ++s) {
+        std::array<int32_t, kMaxBatch> toks{};
+        std::vector<float> tmp[kMaxBatch];
+        MG_TRY(I.decode_core(ap.data(), B, toks.data(), tmp));
+        for (uint32_t b = 0; b < B; ++b) {
+            (*out)[b].gen_tokens.push_back(toks[b]);
+            (*out)[b].gen_logits.insert((*out)[b].gen_logits.end(), tmp[b].begin(), tmp[b].end());
+            ap[b]->next_tok = toks[b];
+        }
+    }
+    return Status::Ok();
+}
+
+const MgConfig& MuseGlimmerEngine::config() const noexcept { return impl_->mc; }
+SpecMode MuseGlimmerEngine::effective_spec_mode() const noexcept { return impl_->spec_mode; }
+bool MuseGlimmerEngine::drafter_loaded() const noexcept { return impl_->df != nullptr; }
+bool MuseGlimmerEngine::fast_verify_enabled() const noexcept { return impl_->fast_verify.load() && !impl_->strict; }
+bool MuseGlimmerEngine::prefill_nax_enabled() const noexcept { return impl_->prefill_nax.load(); }
+const Hash256& MuseGlimmerEngine::build_fp() const noexcept { return impl_->fp; }
+
+MgCounters MuseGlimmerEngine::debug_counters() const noexcept {
+    std::lock_guard<std::mutex> ex(impl_->exec_mu);
+    return impl_->ctr;
+}
+void MuseGlimmerEngine::debug_reset_counters() noexcept {
+    std::lock_guard<std::mutex> ex(impl_->exec_mu);
+    impl_->ctr = MgCounters{};
+}
+void MuseGlimmerEngine::debug_set_fast_verify(bool on) noexcept {
+    impl_->fast_verify = on && impl_->nax_ok && !impl_->strict;
+}
+void MuseGlimmerEngine::debug_set_prefill_nax(bool on) noexcept {
+    impl_->prefill_nax = on && impl_->nax_ok;
+}
+void MuseGlimmerEngine::debug_set_post_eps(float eps) noexcept {
+    std::lock_guard<std::mutex> ex(impl_->exec_mu);
+    impl_->post_eps = eps > 0.0f ? eps : impl_->mc.post_eps;
+}
+std::string MuseGlimmerEngine::profile_report() const {
+    return impl_->profile_report();
+}
+
+} // namespace dynamo::muse_glimmer

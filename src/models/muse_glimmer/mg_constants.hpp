@@ -1,0 +1,67 @@
+#pragma once
+// src/models/muse_glimmer/mg_constants.hpp — Muse-Glimmer-1.5 runtime limits, canonical 30B geometry and env flags.
+//
+// Family-scoped (AGENTS.md §2.3): nothing here leaks into include/dynamo/. Kernel-side constants (eps, qk scale,
+// softcap, ...) live in kernels/mg_kernels.hpp; the runtime always takes the bundle's json_meta values (the tiny
+// G0 fixture uses a reduced geometry) and only uses the kCanon* values below for audits / defaults.
+// Contract: docs/plans/2026-12-19-muse-glimmer-15-dynamo.md.
+
+#include <cstdint>
+
+namespace dynamo::muse_glimmer {
+
+// ---- canonical Muse-Glimmer-1.5-30B (contract §1, §6) ------------------------------------------------------------
+inline constexpr uint32_t kCanonVocab        = 202048;
+inline constexpr uint32_t kCanonHidden       = 6656;
+inline constexpr uint32_t kCanonInter        = 19968;
+inline constexpr uint32_t kCanonLayers       = 52;
+inline constexpr uint32_t kCanonHq           = 32;
+inline constexpr uint32_t kCanonHkv          = 2;
+inline constexpr uint32_t kCanonWindow       = 2048;
+inline constexpr uint32_t kCanonDraftLayers  = 5;
+inline constexpr uint32_t kCanonDraftHkv     = 8;
+inline constexpr int32_t  kCanonDflashMaskId = 201818;
+
+// ---- runtime limits ----------------------------------------------------------------------------------------------
+inline constexpr uint32_t kHeadDim        = 128;  // Dh (MG_HEAD_DIM): target + DFlash-2
+inline constexpr uint32_t kMaxLayers      = 64;   // target layers (52 real)
+inline constexpr uint32_t kMaxDraftLayers = 8;    // DFlash-2 layers (5 real)
+inline constexpr uint32_t kMaxTaps        = 8;    // DFlash-2 target_layer_ids (5 real)
+inline constexpr uint32_t kMaxBatch       = 16;   // decode slots per frame (B = 1..16)
+inline constexpr uint32_t kMaxStepRows    = 32;   // rows-exact GEMV / attention decode (MG_MAX_ROWS)
+inline constexpr uint32_t kMaxTreeRows    = 31;   // flat32 verify (#1 chain + #2 comb teeth), R <= 31
+inline constexpr uint32_t kMaxBlock       = 16;   // DFlash-2 block_size (anchor + 15 masks)
+inline constexpr uint32_t kMaxDraftK      = 15;   // drafts per spec step (block_size - 1)
+inline constexpr uint32_t kTopK           = 16;   // DFlash-2 selector_top_k (MG_TOPK)
+inline constexpr uint32_t kMaxSelRank     = 256;  // DFlash-2 selector_rank (MG_SEL_MAX_RANK)
+inline constexpr uint32_t kNaxMinRows     = 32;   // prompt passes with >= 32 rows use the NAX GEMM / attention path
+inline constexpr uint32_t kFastVerifyMinR = 4;    // verify frames with R >= 4 rows use the NAX bf16 GEMM (Fast-Verify)
+inline constexpr uint32_t kMaxPassGrid    = 1024; // largest prompt pass (= kv_page_tokens, the resume grid)
+inline constexpr uint32_t kSpecRowMargin  = 32;   // ring slack for in-flight verify / block rows
+inline constexpr uint32_t kLogitRowBlock  = 32;   // lm_head rows per GEMV block (eval_prompt_logprobs / all-rows)
+
+// Prefix-cache codec layout (MgStateCodec): v1 = one unrolled SWA ring section per sliding layer group.
+inline constexpr uint16_t kCodecLayoutVersion = 1;
+
+// ---- rollback / profiling env flags (value "1" / any non-"0" non-empty string enables) ----------------------------
+inline constexpr const char* kEnvNoFastVerify = "DYNAMO_NO_MG_FAST_VERIFY";  // strict GEMV verify for every R
+inline constexpr const char* kEnvNoPrefillNax = "DYNAMO_NO_MG_PREFILL_NAX";  // strict GEMV prompt passes
+inline constexpr const char* kEnvNoFusedQkvg  = "DYNAMO_NO_MG_FUSED_QKVG";   // separate q / k / v / g GEMVs
+inline constexpr const char* kEnvProfile      = "DYNAMO_MG_PROFILE";         // per-phase timing breakdown
+
+// Per-phase profile buckets (DYNAMO_MG_PROFILE=1).
+enum class Phase : uint32_t {
+    Embed = 0,
+    AttnProj,   // input norm + q / k / v / g projections
+    Attn,       // QK norm / RoPE / KV append / attention / gate / o_proj / post-attn norm
+    Mlp,        // gate / up / down + post-ff norm
+    LmHead,     // final norm + lm_head + softcap + argmax / readback
+    Draft,      // DFlash-2 ingest + block draft + selector
+    Verify,     // tree verify bookkeeping (accept / commit / KV fix-up)
+    Count
+};
+inline constexpr const char* kPhaseNames[static_cast<uint32_t>(Phase::Count)] = {
+    "embed", "attn_proj", "attn", "mlp", "lm_head", "dflash2_draft", "verify",
+};
+
+} // namespace dynamo::muse_glimmer
