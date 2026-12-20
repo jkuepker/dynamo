@@ -160,6 +160,44 @@ inline uint32_t cache_slot(int32_t id, uint32_t cap) noexcept {
     return (uint32_t(id) * 2654435761u) & (cap - 1u);
 }
 
+// Exact IEEE fp16 -> fp32, integer-only: a bit-for-bit mirror of fitq_f16 (shaders/common/dyn_fitq.h).
+inline float lt_fitq_f16(uint16_t h) noexcept {
+    const uint32_t s = uint32_t(h >> 15) << 31;
+    const uint32_t e = (uint32_t(h) >> 10) & 31u;
+    const uint32_t m = uint32_t(h) & 1023u;
+    uint32_t f;
+    if (e == 31u) {
+        f = s | 0x7F800000u | (m << 13);
+    } else if (e != 0u) {
+        f = s | ((e + 112u) << 23) | (m << 13);
+    } else if (m == 0u) {
+        f = s;
+    } else {
+        const uint32_t p = 31u - uint32_t(__builtin_clz(m));  // MSB position 0..9
+        f = s | ((p + 103u) << 23) | ((m << (23u - p)) & 0x7FFFFFu);
+    }
+    float out;
+    std::memcpy(&out, &f, 4);
+    return out;
+}
+
+// FP32 -> BF16 bits: a bit-for-bit mirror of dyn_f2bf (shaders/common/dyn_fitq.h): RNE, NaN quieted keeping payload.
+inline uint16_t lt_dyn_f2bf(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// FITQ int8row embed row t -> BF16 [d]: exactly dyn_fitq_int8row_elem (FitqKernels::gather / embed_rows on FITQ),
+// rA((u8[t, j] - 128) * f16(scale[t])). The FP32 product is exact (8 x 11 significant bits) => one RNE.
+void fitq_int8row_row(const uint8_t* u8, const uint16_t* scale, uint32_t t, uint32_t d, uint16_t* out) noexcept {
+    const float s = lt_fitq_f16(scale[t]);
+    const uint8_t* row = u8 + size_t(t) * d;
+    for (uint32_t j = 0; j < d; ++j) out[j] = lt_dyn_f2bf(float(int32_t(row[j]) - 128) * s);
+}
+
 } // namespace
 
 // ------------------------------------------------------------------------------------------------------------
@@ -457,6 +495,7 @@ Status Qwen4LiteTreeScorer::create(const LiteTreeConfig& cfg, LiteTreeWeights we
     const size_t max_tok = 1u + size_t(cfg.max_depth) * cfg.K;
     self->overflow_.resize(max_tok * self->entry_floats_);
     self->xbuf_.resize(max_tok * d);
+    self->ebuf_.resize(d);
     self->ybuf_.resize(max_tok * std::max(2u * r + 1u, r + cfg.m_h));
     self->hbuf_.resize(H1);
     *out = std::move(self);
@@ -478,7 +517,9 @@ Status Qwen4LiteTreeScorer::prepare(const LiteTreeInputs& in) {
     const LiteTreeConfig& c = cfg_;
     const uint32_t K = c.K, d = c.d_embed, r = c.r, S = c.slots(), H1 = c.mlp_hid;
     if (in.depth > c.max_depth) return lt_bad("depth exceeds max_depth");
-    if (in.embed == nullptr || in.vocab == 0u) return lt_bad("null embed table");
+    // BF16 `embed` wins; else the FITQ int8row pair (u8 + fp16 scale) must be complete.
+    const bool fitq_embed = in.embed == nullptr && in.embed_u8 != nullptr && in.embed_scale_f16 != nullptr;
+    if ((in.embed == nullptr && !fitq_embed) || in.vocab == 0u) return lt_bad("null embed table");
     if (in.root_tok < 0 || uint32_t(in.root_tok) >= in.vocab) return lt_bad("root token out of range");
     if (in.depth > 0u && (in.cand_ids == nullptr || in.cand_lp == nullptr || in.none_lp == nullptr ||
                           in.hidden == nullptr || in.cand_stride < K)) {
@@ -538,7 +579,15 @@ Status Qwen4LiteTreeScorer::prepare(const LiteTreeInputs& in) {
 
     if (n_miss > 0u) {
         for (uint32_t m = 0; m < n_miss; ++m) {
-            rms_bf16_row(in.embed + size_t(miss_id[m]) * d, d, c.rms_eps, xbuf_.data() + size_t(m) * d);
+            // miss ids are unique valid ids (root checked above, candidates filtered to [0, vocab)).
+            const uint16_t* row = nullptr;
+            if (fitq_embed) {
+                fitq_int8row_row(in.embed_u8, in.embed_scale_f16, uint32_t(miss_id[m]), d, ebuf_.data());
+                row = ebuf_.data();
+            } else {
+                row = in.embed + size_t(miss_id[m]) * d;
+            }
+            rms_bf16_row(row, d, c.rms_eps, xbuf_.data() + size_t(m) * d);
         }
         const uint32_t O = 2u * r + 1u;
         gemm_nt(xbuf_.data(), n_miss, Wtok_.data(), O, d, ybuf_.data());
