@@ -426,7 +426,8 @@ void test_decode_header() {
         h.total_file_bytes    = h.data_offset + h.data_bytes;
         TEST_ASSERT(decode_bundle_header(h, &bi).ok() && bi.unwired_data_bytes == 0, "v2 w/o unwired slab");
     }
-    TEST_ASSERT(!decode_bundle_header(v2.hdr, nullptr).ok(), "null out");
+    // DynamoHeader is armature::format::BundleHeader, so ADL also finds armature's overload: type the null.
+    TEST_ASSERT(!decode_bundle_header(v2.hdr, static_cast<BundleInfo*>(nullptr)).ok(), "null out");
     std::printf("  -> PASS\n");
 }
 

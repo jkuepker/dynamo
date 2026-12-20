@@ -1,7 +1,8 @@
 #pragma once
 
-// src/format/fitq_codes.hpp — FITQ v1.0 trellis code table (7 codes), copied verbatim from the
-// reference `kFitqCodeSpecs` (FITQ FORMAT.md §6.6) and cross-checked by `static_assert`s.
+// src/format/fitq_codes.hpp — FITQ v1.0 trellis code table (7 codes): the container fields derive from
+// `armature::format::kFitqCodeSpecs` (FITQ FORMAT.md §6.6), extended with the split-trellis geometry the
+// kernels need, and cross-checked by `static_assert`s.
 //
 //   monolithic SyAv codes  t2 / t2p5 / t3 : r = (x*K_syav[t&3] & 0x87878787)*0x11 + x*K_syav[t&3]
 //   split codes            t3p5 (Q2) / t4 / t5 / t6 (Q3):  r = sc*coarse(x,t) + delta*fine(t)
@@ -50,29 +51,33 @@ struct FitqCodeSpec {
     constexpr uint32_t kStepsPerTile() const noexcept { return kFitqStepsPerTile; }
 };
 
+// The container-level fields (code, name, V, L, kS, W, centre256) come from `armature::format::kFitqCodeSpecs`
+// (the table `parse_fitq` validates records against); only the split-trellis geometry that the kernels need
+// (coarse/fine words, multipliers) is added here, and the static_asserts below pin both halves.
+constexpr FitqCodeSpec fitq_make_spec(const armature::format::FitqCodeSpec& a, uint32_t kS_c, uint32_t f_bits, bool is_q2,
+                                      uint32_t sc, uint32_t delta, uint32_t W_c, uint32_t W_f) noexcept {
+    return {a.code, a.name, a.V, a.L, a.kS, a.W, a.centre256, kS_c, f_bits, is_q2, sc, delta, W_c, W_f};
+}
+
 inline constexpr std::array<FitqCodeSpec, kFitqNumTrellisCodes> kFitqCodeSpecs = {{
-    //            code            name    V   L   kS   W  centre256 kS_c f  q2     sc dl  W_c W_f
-    {FitqCode::T2,   "t2",   4, 32,  8, 16, 32347, 0, 0, false, 0, 0, 16,  0},
-    {FitqCode::T2p5, "t2p5", 4, 32, 10, 20, 32347, 0, 0, false, 0, 0, 20,  0},
-    {FitqCode::T3,   "t3",   4, 32, 12, 24, 32347, 0, 0, false, 0, 0, 24,  0},
-    {FitqCode::T3p5, "t3p5", 4, 24, 14, 28,  5376, 6, 2, true,  1, 4, 12, 16},
-    {FitqCode::T4,   "t4",   4, 32, 16, 32,  7296, 8, 2, false, 1, 4, 16, 16},
-    {FitqCode::T5,   "t5",   4, 32, 20, 40, 29312, 8, 3, false, 4, 7, 16, 24},
-    {FitqCode::T6,   "t6",   4, 32, 24, 48, 28800, 8, 4, false, 4, 3, 16, 32},
+    //                                          kS_c f  q2     sc dl  W_c W_f
+    fitq_make_spec(armature::format::kFitqCodeSpecs[0], 0, 0, false, 0, 0, 16,  0),  // t2
+    fitq_make_spec(armature::format::kFitqCodeSpecs[1], 0, 0, false, 0, 0, 20,  0),  // t2p5
+    fitq_make_spec(armature::format::kFitqCodeSpecs[2], 0, 0, false, 0, 0, 24,  0),  // t3
+    fitq_make_spec(armature::format::kFitqCodeSpecs[3], 6, 2, true,  1, 4, 12, 16),  // t3p5
+    fitq_make_spec(armature::format::kFitqCodeSpecs[4], 8, 2, false, 1, 4, 16, 16),  // t4
+    fitq_make_spec(armature::format::kFitqCodeSpecs[5], 8, 3, false, 4, 7, 16, 24),  // t5
+    fitq_make_spec(armature::format::kFitqCodeSpecs[6], 8, 4, false, 4, 3, 16, 32),  // t6
 }};
 
 // Spec for a trellis code (T2..T6); nullptr for Unknown / Plain8 / Int8Row / Bf16 / I64 / SignBits.
+// (Qualify calls as `format::fitq_code_spec`: an unqualified call is ambiguous with armature's through ADL.)
 constexpr const FitqCodeSpec* fitq_code_spec(FitqCode c) noexcept {
     const uint32_t i = static_cast<uint32_t>(c);
     return (i >= 1 && i <= kFitqNumTrellisCodes) ? &kFitqCodeSpecs[i - 1] : nullptr;
 }
 
-constexpr FitqCode fitq_code_from_name(std::string_view name) noexcept {
-    for (const auto& s : kFitqCodeSpecs) {
-        if (name == s.name) return s.code;
-    }
-    return FitqCode::Unknown;
-}
+using armature::format::fitq_code_from_name;  // same entity: ADL-safe
 
 // Compile-time traits, one specialization per trellis code.
 template <FitqCode C>
@@ -165,6 +170,7 @@ static_assert(static_cast<uint8_t>(FitqCode::T2) == 1 && static_cast<uint8_t>(Fi
               static_cast<uint8_t>(FitqCode::Bf16) == 10 && static_cast<uint8_t>(FitqCode::I64) == 11 &&
               static_cast<uint8_t>(FitqCode::SignBits) == 12, "FitqCode on-disk values");
 static_assert(fitq_code_from_name("t3p5") == FitqCode::T3p5 && fitq_code_from_name("t7") == FitqCode::Unknown, "name lookup");
-static_assert(fitq_code_spec(FitqCode::Plain8) == nullptr && fitq_code_spec(FitqCode::T6) == &kFitqCodeSpecs[6], "spec lookup");
+static_assert(format::fitq_code_spec(FitqCode::Plain8) == nullptr &&
+              format::fitq_code_spec(FitqCode::T6) == &kFitqCodeSpecs[6], "spec lookup");
 
 }  // namespace dynamo::format

@@ -30,10 +30,8 @@ inline uint64_t align_up_u64(uint64_t v, uint64_t align) noexcept {
     return (v + align - 1ULL) & ~(align - 1ULL);
 }
 
-// Overflow-safe `offset + bytes <= limit`.
-constexpr bool range_within(uint64_t offset, uint64_t bytes, uint64_t limit) noexcept {
-    return offset <= limit && bytes <= limit - offset;
-}
+// Overflow-safe `offset + bytes <= limit` (shared with armature::format's validators).
+using armature::format::range_within;
 
 Status fmt_err(const std::string& path, const std::string& msg) {
     return Status::Err(ErrorCode::FormatError, msg + " (" + path + ")");

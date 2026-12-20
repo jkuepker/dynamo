@@ -3,8 +3,9 @@
 // src/format/fitq_container.hpp — FITQ v1.0 container reader, residency planner, dual-fd `FitqMmap`, and the
 // load-time `WeightSource` / `open_any_bundle` abstraction (spec §2.2).
 //
-//   fitq_container.cpp   strict header-only parse (`pread`), record validation (FORMAT.md §3-§5, §11.1),
-//                        signature + weights_sha256 integrity (always on), optional payload verification,
+//   fitq_container.cpp   header-only `pread`; prefix / header / record validation (FORMAT.md §3-§5, §11.1) is
+//                        `armature::format::parse_fitq` (it never recomputes hashes), so dynamo keeps
+//                        signature + weights_sha256 integrity (always on) and optional payload verification,
 //                        byte-disjoint residency planner (§2.2.4), `BundleInfo` synthesis.
 //   fitq_mmap.mm         `FitqMmap`: wired fd (F_NOCACHE + F_RDAHEAD=0) spans + host-only unwired fd spans.
 //   bundle_open.cpp      `open_any_bundle` / `peek_any_bundle_info` magic sniffing.
@@ -33,8 +34,8 @@
 
 namespace dynamo {
 
-inline constexpr uint64_t kFitqMaxHeaderBytes   = 128ULL << 20;
-inline constexpr uint64_t kFitqPartAlign        = 64;
+using armature::format::kFitqMaxHeaderBytes;
+using armature::format::kFitqPartAlign;
 inline constexpr uint32_t kFitqMaxUnwiredSpans  = 8;
 inline constexpr uint64_t kFitqMaxWiredWasteBytes = 1ULL << 20;  // Skip bytes tolerated inside wired spans
 
@@ -65,48 +66,11 @@ std::string sha256_hex(const void* data, size_t len);
 // ----------------------------------------------------------------------------------------------
 // Parsed container
 // ----------------------------------------------------------------------------------------------
-struct FitqPartRec {
-    std::string name;
-    uint64_t    offset = 0;  // relative to data_start
-    uint64_t    nbytes = 0;
-};
-
-struct FitqRecord {
-    std::string    name;
-    FitqRecordKind kind = FitqRecordKind::Unknown;
-    FitqCode       code = FitqCode::Unknown;
-    int32_t        layer = -1;
-    std::string    role;
-    std::string    kind_raw;
-    std::string    code_raw;
-    std::vector<uint64_t> shape;
-    float          unit = 1.0f;
-    uint32_t       rot_in = 1, rot_out = 1;
-    std::string    sign_in;                  // empty iff null
-    uint64_t       signs_n = 0;              // signs
-    uint32_t       signs_block = 0;          // signs
-    std::string    exact_dtype;              // exact (FITQ dtype spelling, e.g. "BF16")
-    uint32_t       exact_elem_bytes = 0;
-    std::string    tensor_sha256;            // 64 hex
-    std::vector<FitqPartRec> parts;          // code-point order of part names
-    int32_t        primary = -1, s_row = -1, out_signs = -1;  // indices into `parts`
-    bool           is_unknown = false;       // forward-compat record (unknown kind / key / part / code)
-    std::string    unknown_reason;
-};
-
-// Generic metadata strings lifted from the header (never interpreted here).
-struct FitqMetaSummary {
-    std::string snapshot, activation_route;
-    std::string signature, weights_sha256;
-    std::string model_type;                  // meta.model.model_type, else meta.model.config.model_type
-    std::string model_config_sha256;
-    std::string names_layers, names_experts, names_embedding, names_head;  // meta.names (non-empty strings)
-    std::vector<std::string> source_files;   // meta.source_files keys
-    bool        partial = false;
-    bool        has_drafter = false;
-    std::string drafter_target_model_type, drafter_target_config_sha256, drafter_target_weights_sha256;
-    std::string drafter_linear;
-};
+// Record / metadata shapes come from armature::format (parse_fitq); `parts` is sorted by part name,
+// `tensor_sha256` is the 64-hex value from meta.tensor_sha256, `sign_in` is empty iff null.
+using FitqPartRec     = armature::format::FitqPartRec;      // offset relative to data_start
+using FitqRecord      = armature::format::FitqRecord;
+using FitqMetaSummary = armature::format::FitqMetaSummary;  // generic header strings, never interpreted here
 
 struct FitqContainerOptions {
     bool verify_payload = false;  // full payload checks (zero gaps, tensor_sha256, scales, pad bits)

@@ -152,8 +152,11 @@ if(TARGET dynamo_metal)
         DYNAMO_DEFAULT_METALLIB="${DYNAMO_METALLIB_DIR}/inkling2.metallib")
 endif()
 
+# `armature::format` (frozen DYNAMO01/STATOR01 header + FITQ container parsers) is PUBLIC: `dynamo/format.hpp`
+# aliases its types and re-exports its out-of-line accessors (`dynamoq_meta`, `fitq_meta`), so every consumer of
+# dynamo_format links it transitively (plain C++20 target; no Objective-C++ flags reach it).
 dynamo_add_module(dynamo_format src/format
-    DEPS dynamo_metal
+    DEPS dynamo_metal armature::format
     PRIVATE_DEPS dynamo::SIMDJSON)
 
 dynamo_add_module(dynamo_kernels_common src/kernels
