@@ -2203,6 +2203,20 @@ void test_muse_glimmer_parser(const dynamo::Tokenizer& tok) {
         CHECK_EQ(bare_content, std::string(want));
     }
 
+    // Header-mode `<|eom|>` and `<|message|>` after `<|start|>` must clear allow_role_prefix_.
+    for (std::string_view seq : {std::string_view("<|start|><|message|>assistant is a word<|eot|>"),
+                                 std::string_view("<|start|><|eom|>assistant is a word<|eot|>")}) {
+        p->reset();
+        std::vector<dynamo::ParsedStreamDelta> clr_d;
+        bf->feed_bytes(seq, &clr_d);
+        p->flush(&clr_d);
+        std::string clr_content;
+        for (const auto& d : clr_d) {
+            if (d.channel == dynamo::DeltaChannel::Content) clr_content += d.text;
+        }
+        CHECK_EQ(clr_content, std::string("assistant is a word"));
+    }
+
     // Mid-body <|start|> switches cleanly back to header mode (without <|eom|>).
     p->reset();
     std::vector<dynamo::ParsedStreamDelta> mid_d;

@@ -311,6 +311,8 @@ private:
             }
             if (hit->act == Act::Start) {
                 allow_role_prefix_ = true;  // `assistant` header word is only valid after `<|start|>`
+            } else if (hit->act == Act::End || hit->lit == mg::kLitMessage) {
+                allow_role_prefix_ = false;
             }
             in_.erase(0, hit->lit.size());  // swallow / stray end / `<|start|>`
         }
