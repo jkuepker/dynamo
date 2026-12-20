@@ -1214,6 +1214,15 @@ Status KVCacheManager::create(MetalDevice& device,
     if (geom.page_tokens == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "KVCacheManager::create: page_tokens must be > 0");
     }
+    // `armature::KVPoolGeometry::compute` also accepts armature-only dtypes (FP8_E4M3 / FP4_E2M1_G16) that
+    // Dynamo's plane layout cannot express; reject them here instead of silently building 0-byte planes.
+    {
+        cache::KVRowBytes probe{};
+        if (!cache::kv_row_bytes(geom.kv_dtype, 2ULL, &probe)) {
+            return Status::Err(ErrorCode::Unsupported,
+                               "KVCacheManager::create: KVDtype is not supported by Dynamo's KV pool");
+        }
+    }
     auto mgr = std::make_unique<cache::KVCacheManagerImpl>(device, cfg, geom, codec, build_fp);
     Status st = mgr->init();
     if (!st.ok()) return st;

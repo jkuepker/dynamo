@@ -560,6 +560,19 @@ void test_open_verify_and_views() {
     TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &codec, fp, &mgr).ok(), "KVCacheManager::create failed");
     TEST_ASSERT(kv_pool_geometry(*mgr).page_bytes == geom.page_bytes, "kv_pool_geometry round-trips");
 
+    // armature-only KV dtypes pass `KVPoolGeometry::compute` but must be rejected by the manager (Unsupported).
+    for (KVDtype unsupported : {KVDtype::FP8_E4M3, KVDtype::FP4_E2M1_G16}) {
+        KVPoolGeometry ug{};
+        ug.spec      = inkling2_spec();
+        ug.kv_dtype  = unsupported;
+        ug.page_tokens = cfg.kv_page_tokens;
+        ug.page_bytes  = 1ULL << 20;
+        std::unique_ptr<KVCacheManager> umgr;
+        TEST_ASSERT(KVCacheManager::create(dev, cfg, ug, &codec, fp, &umgr).code == ErrorCode::Unsupported,
+                    "KVCacheManager::create must reject armature-only KVDtypes with Unsupported");
+        TEST_ASSERT(!umgr, "no manager on rejected dtype");
+    }
+
     SequenceKVState* slot = nullptr;
     TEST_ASSERT(mgr->acquire_slot(101, &slot).ok() && slot != nullptr, "acquire_slot failed");
     TEST_ASSERT(slot->kv_dtype == cfg.kv_dtype, "slot kv_dtype");

@@ -160,7 +160,7 @@ dynamo_add_module(dynamo_kernels_common src/kernels
     DEPS dynamo_metal
     DEFINITIONS DYNAMO_DEFAULT_METALLIB_DIR="${DYNAMO_METALLIB_DIR}")
 
-dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal armature_cache)
+dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal armature::cache)
 target_include_directories(dynamo_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # Tokenizer module is provided directly by `armature::tokenizer` (third_party/armature); `src/tokenizer/` keeps
@@ -181,7 +181,7 @@ dynamo_add_module(dynamo_models src/models
 # Server depends on tokenizer + public engine/model_registry headers; it does NOT link model libraries.
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via the thin `dynamo_server_bridge.cpp`.
 dynamo_add_module(dynamo_server src/server
-    DEPS dynamo_tokenizer armature_server dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
+    DEPS dynamo_tokenizer armature::server dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
 target_include_directories(dynamo_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # -----------------------------------------------------------------------------
