@@ -10,6 +10,7 @@
 //   - `/slots` status & `/server_info` redacted launch metadata
 //   - Stage-0 Suffix Automaton + Stage-1 DSpark MTP7 adaptive confidence controller
 
+#include "armature/engine.hpp"
 #include "dynamo/types.hpp"
 
 #include <atomic>
@@ -21,38 +22,17 @@
 
 namespace dynamo {
 
-struct GenerationRequest {
-    uint64_t             request_id     = 0;
-    std::vector<int32_t> prompt_tokens;
-    SamplingParams       sampling;
-    std::string          json_schema;        // Non-empty enables constrained JSON grammar mask
-    bool                 stream         = true;
-    std::shared_ptr<std::atomic<bool>> cancel_flag;
-};
-
-struct TokenStreamEvent {
-    std::vector<int32_t> token_ids;          // 1..16 newly accepted tokens emitted this step
-    FinishReason         finish_reason = FinishReason::None;
-    RequestMetrics       metrics;            // Populated on final event (finish_reason != None)
-    std::string          error_message;
-};
-
-using TokenCallback = std::function<void(const TokenStreamEvent&)>;
-
-// Teacher-forced `POST /v1/completions` (`prompt_logprobs: K`) result for `localeval accuracy` KL21 gate.
-struct LogprobEntry {
-    int32_t token_id = 0;
-    float   logprob  = 0.0f; // Raw temperature-1.0 log-softmax after final_logit_softcap=30
-    int32_t rank     = 0;    // 1-based rank
-};
-
-struct PromptLogprobsResult {
-    std::vector<int32_t>                  prompt_token_ids;
-    // Length == prompt_token_ids.size(); index 0 is empty (serialized as JSON `null`).
-    // Index j >= 1 holds top-K entries PLUS the actual prompt_token_ids[j] entry if outside top-K.
-    std::vector<std::vector<LogprobEntry>> rows;
-    double                                 eval_ms = 0.0;
-};
+// Shared pure-CPU engine contract types provided by `armature` (third_party/armature).
+//   GenerationRequest: `json_schema` non-empty enables the constrained JSON grammar mask.
+//   TokenStreamEvent:  1..16 newly accepted tokens per step; `metrics` populated on the final event.
+//   LogprobEntry:      raw temperature-1.0 log-softmax (after final_logit_softcap=30), 1-based rank.
+//   PromptLogprobsResult: `rows` length == prompt_token_ids.size(); index 0 is empty (JSON `null`);
+//                      index j >= 1 holds top-K entries PLUS the actual prompt_token_ids[j] if outside top-K.
+using GenerationRequest    = armature::GenerationRequest;
+using TokenStreamEvent     = armature::TokenStreamEvent;
+using TokenCallback        = armature::TokenCallback;
+using LogprobEntry         = armature::LogprobEntry;
+using PromptLogprobsResult = armature::PromptLogprobsResult;
 
 // Snapshot serialized verbatim by `GET /metrics` (src/server/metrics.cpp).
 // NOTE: When `spec_enabled == false`, server MUST OMIT `vllm:spec_decode_*` lines so `localeval`'s
@@ -88,14 +68,7 @@ struct PrometheusSnapshot {
 };
 
 // Per-slot snapshot serialized by `GET /slots` (llama.cpp-compatible idle check backup).
-struct SlotStatus {
-    uint32_t id             = 0;
-    bool     is_processing  = false;
-    uint32_t n_ctx          = 0;
-    uint32_t prompt_tokens  = 0;
-    uint32_t cached_tokens  = 0;
-    uint32_t decoded_tokens = 0;
-};
+using SlotStatus = armature::SlotStatus;
 
 // Redacted server metadata for `GET /server_info`, `GET /v1/models`, and `system_fingerprint`.
 struct ServerInfo {
@@ -119,28 +92,8 @@ struct ServerInfo {
 };
 
 // Stage-0 <5 us CPU Suffix-Automaton / Context-Copy Prompt-Lookup Drafter.
-class SuffixAutomaton {
-public:
-    virtual ~SuffixAutomaton() = default;
-
-    static std::unique_ptr<SuffixAutomaton> create(uint32_t min_ngram = 6,
-                                                   uint32_t confident_match = 24,
-                                                   uint32_t max_copy_k = 16,
-                                                   uint32_t cooldown_steps = 16);
-
-    virtual void reset() = 0;
-    virtual void ingest(const int32_t* tokens, size_t count) = 0;
-
-    // Proposes up to `max_k` continuation tokens if current suffix (>= min_ngram) appears earlier.
-    // Returns number of proposed tokens (0 if no match or parked by hysteresis).
-    virtual uint32_t propose(int32_t* out_draft_ids, uint32_t max_k) const = 0;
-
-    // Feedback from verify step to enable hysteresis (if copy fails twice consecutively, raise min_ngram).
-    virtual void record_outcome(uint32_t proposed, uint32_t accepted) = 0;
-
-    // Length of longest active suffix match (0 when none / unimplemented).
-    virtual size_t last_match_len() const noexcept { return 0; }
-};
+// Implemented by `armature::cache` (create / reset / ingest / propose / record_outcome / last_match_len).
+using SuffixAutomaton = armature::SuffixAutomaton;
 
 // Online adaptive confidence cutoff controller (`cut(r) = clamp(1.34 * sqrt(r), 0.30, 0.80)`).
 struct AdaptiveSpecState {

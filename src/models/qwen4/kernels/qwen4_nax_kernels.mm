@@ -167,7 +167,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
             return Status::Err(st.code, std::string("Qwen4NaxKernels::init: ") + st.message);
         }
         if (!pipes_[i].valid()) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("Qwen4NaxKernels::init: invalid pipeline ") + kNaxKernelNames[i]);
         }
     }

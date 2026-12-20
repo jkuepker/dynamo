@@ -98,7 +98,7 @@ public:
             queue_ = [dev newMTL4CommandQueueWithDescriptor:q_desc error:&err];
             if (queue_ == nil) {
                 std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-                return Status::Err(ErrorCode::MetalError, "newMTL4CommandQueueWithDescriptor failed: " + msg);
+                return Status::Err(ErrorCode::BackendError, "newMTL4CommandQueueWithDescriptor failed: " + msg);
             }
 
             MTL4ArgumentTableDescriptor* at_desc = [[MTL4ArgumentTableDescriptor alloc] init];
@@ -114,13 +114,13 @@ public:
             arg_table_ = [dev newArgumentTableWithDescriptor:at_desc error:&err];
             if (arg_table_ == nil) {
                 std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-                return Status::Err(ErrorCode::MetalError, "newArgumentTableWithDescriptor failed: " + msg);
+                return Status::Err(ErrorCode::BackendError, "newArgumentTableWithDescriptor failed: " + msg);
             }
 
             frame_event_ = [dev newSharedEvent];
             io_event_ = [dev newSharedEvent];
             if (frame_event_ == nil || io_event_ == nil) {
-                return Status::Err(ErrorCode::MetalError, "Failed to create MTLSharedEvent instances");
+                return Status::Err(ErrorCode::BackendError, "Failed to create MTLSharedEvent instances");
             }
             frame_event_.label = @"dynamo.event.frame";
             io_event_.label = @"dynamo.event.io";
@@ -145,12 +145,12 @@ public:
                 ring_[i].allocator = [dev newCommandAllocatorWithDescriptor:ca_desc error:&err];
                 if (ring_[i].allocator == nil) {
                     std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-                    return Status::Err(ErrorCode::MetalError, "newCommandAllocatorWithDescriptor failed: " + msg);
+                    return Status::Err(ErrorCode::BackendError, "newCommandAllocatorWithDescriptor failed: " + msg);
                 }
 
                 ring_[i].cmd_buf = [dev newCommandBuffer];
                 if (ring_[i].cmd_buf == nil) {
-                    return Status::Err(ErrorCode::MetalError, "MTLDevice newCommandBuffer failed");
+                    return Status::Err(ErrorCode::BackendError, "MTLDevice newCommandBuffer failed");
                 }
                 ring_[i].cmd_buf.label = [NSString stringWithFormat:@"dynamo.mtl4.cb.%u", i];
 
@@ -194,7 +194,7 @@ public:
 
             enc_ = [slot.cmd_buf computeCommandEncoder];
             if (enc_ == nil) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "MTL4CommandBuffer computeCommandEncoder returned nil");
             }
             enc_.label = @"dynamo.mtl4.unified_compute_encoder";
@@ -410,7 +410,7 @@ public:
             if (!signaled && completed_event_value() < event_value) {
                 Status err_st = check_gpu_error();
                 if (!err_st.ok()) return err_st;
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "Timed out waiting for Metal 4 frame MTLSharedEvent value " +
                                        std::to_string(event_value));
             }
@@ -452,7 +452,7 @@ private:
     Status check_gpu_error() {
         if (telemetry_ && telemetry_->has_gpu_error.exchange(false, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lk(telemetry_->err_mu);
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "GPU execution error: " + telemetry_->last_error_msg);
         }
         return Status::Ok();

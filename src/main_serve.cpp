@@ -172,6 +172,7 @@ const char* kv_dtype_name(dynamo::KVDtype d) {
         case dynamo::KVDtype::Q8_B32:            return "q8";
         case dynamo::KVDtype::WHT_KQ8B16_VQ8B32: return "wht-q8";
         case dynamo::KVDtype::WHT_KQ8B16_VQ4B32: return "wht-q4";
+        default: break;  // armature-only dtypes (FP8_E4M3 / FP4_E2M1_G16) are not supported by Dynamo
     }
     return "?";
 }

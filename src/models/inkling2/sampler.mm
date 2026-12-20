@@ -937,18 +937,18 @@ struct LocalMetalRunner {
     Status init(const std::string& metallib_path) {
         @autoreleasepool {
             dev = MTLCreateSystemDefaultDevice();
-            if (!dev) return Status::Err(ErrorCode::MetalError, "MTLCreateSystemDefaultDevice returned nil");
+            if (!dev) return Status::Err(ErrorCode::BackendError, "MTLCreateSystemDefaultDevice returned nil");
 
             NSError* err = nil;
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path.c_str()]];
             lib = [dev newLibraryWithURL:url error:&err];
             if (!lib) {
                 std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown";
-                return Status::Err(ErrorCode::MetalError, "Failed to load metallib " + metallib_path + ": " + msg);
+                return Status::Err(ErrorCode::BackendError, "Failed to load metallib " + metallib_path + ": " + msg);
             }
 
             q4 = [dev newMTL4CommandQueue];
-            if (!q4) return Status::Err(ErrorCode::MetalError, "Failed to create MTL4CommandQueue");
+            if (!q4) return Status::Err(ErrorCode::BackendError, "Failed to create MTL4CommandQueue");
 
             alloc = [dev newCommandAllocator];
             cb4   = [dev newCommandBuffer];
@@ -957,12 +957,12 @@ struct LocalMetalRunner {
             atd.maxTextureBindCount = 0;
             atd.maxSamplerStateBindCount = 0;
             argt = [dev newArgumentTableWithDescriptor:atd error:&err];
-            if (!argt) return Status::Err(ErrorCode::MetalError, "Failed to create MTL4ArgumentTable");
+            if (!argt) return Status::Err(ErrorCode::BackendError, "Failed to create MTL4ArgumentTable");
 
             MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
             rsd.initialCapacity = 64;
             res = [dev newResidencySetWithDescriptor:rsd error:&err];
-            if (!res) return Status::Err(ErrorCode::MetalError, "Failed to create MTLResidencySet");
+            if (!res) return Status::Err(ErrorCode::BackendError, "Failed to create MTLResidencySet");
 
             ev = [dev newSharedEvent];
             param_slab = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
@@ -991,13 +991,13 @@ struct LocalMetalRunner {
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
         if (!fn) {
-            *st = Status::Err(ErrorCode::MetalError, std::string("Missing shader function: ") + name);
+            *st = Status::Err(ErrorCode::BackendError, std::string("Missing shader function: ") + name);
             return nil;
         }
         id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!ps) {
             std::string msg = err ? [[err localizedDescription] UTF8String] : "unknown";
-            *st = Status::Err(ErrorCode::MetalError, std::string("PSO compile failed for ") + name + ": " + msg);
+            *st = Status::Err(ErrorCode::BackendError, std::string("PSO compile failed for ") + name + ": " + msg);
             return nil;
         }
         return ps;
@@ -1104,7 +1104,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
 
             const auto* slot = static_cast<const TokenFeedbackSlot*>(b_slot.contents);
             if (slot->num_emitted != 1 || slot->token_ids[0] != 42 || (slot->flags & 2u) == 0u) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "GPU greedy tie-break/ignore_eos failed: got id=" +
                                    std::to_string(slot->token_ids[0]));
             }
@@ -1124,7 +1124,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             r.submit_and_wait(enc);
 
             if (slot->token_ids[0] != 123) {
-                return Status::Err(ErrorCode::MetalError, "GPU logit_bias failed: expected 123");
+                return Status::Err(ErrorCode::BackendError, "GPU logit_bias failed: expected 123");
             }
         }
 
@@ -1196,13 +1196,13 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             const auto* gpu_sids = static_cast<const int32_t*>(b_sid.contents);
             for (uint32_t row = 0; row < R; ++row) {
                 if (gpu_sids[row] != cpu_toks[row]) {
-                    return Status::Err(ErrorCode::MetalError,
+                    return Status::Err(ErrorCode::BackendError,
                                        "GPU Philox4x32-10 Gumbel-Max mismatch on row " + std::to_string(row));
                 }
             }
             const auto* slot = static_cast<const TokenFeedbackSlot*>(b_slot.contents);
             if (slot->num_emitted != 2 || slot->token_ids[0] != cpu_toks[0] || slot->token_ids[1] != cpu_toks[1]) {
-                return Status::Err(ErrorCode::MetalError, "GPU SampledSpec::Match verify emit mismatch");
+                return Status::Err(ErrorCode::BackendError, "GPU SampledSpec::Match verify emit mismatch");
             }
         }
 
@@ -1243,7 +1243,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
 
             // Top-1 MUST be 5024 (rank 1), actual=5002 MUST be at slot 20 with rank 23!
             if (oi[0] != 5024 || ork[0] != 1 || oi[K] != actual || ork[K] != 23) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "GPU PromptLogprobs rank/top-1 mismatch: top1=" +
                                    std::to_string(oi[0]) + " actual_rank=" + std::to_string(ork[K]));
             }
@@ -1255,7 +1255,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             double lse_ref = m_ref + std::log(s_ref);
             double lp_actual_ref = double(softcap_30(raw[actual])) - lse_ref;
             if (std::abs(double(olp[K]) - lp_actual_ref) > 1e-4) {
-                return Status::Err(ErrorCode::MetalError, "GPU PromptLogprobs logprob value mismatch");
+                return Status::Err(ErrorCode::BackendError, "GPU PromptLogprobs logprob value mismatch");
             }
         }
 
@@ -1335,13 +1335,13 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             const double expected_l1 = (e_hit * 7.0 + double(P + 8u - 1u) * 1.0) / (e_hit + double(P + 8u - 1u));
             if (std::abs(double(out_l1_h0) - expected_l1) > 0.04 ||
                 std::abs(double(out_l1_h6) - expected_l1) > 0.04) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "DSpark Layer 1 unbounded attention failed! Expected " +
                                    std::to_string(expected_l1) + ", got h0=" + std::to_string(out_l1_h0) +
                                    " h6=" + std::to_string(out_l1_h6));
             }
             if (std::abs(out_l0_h0 - 1.0f) > 0.02f || std::abs(out_l0_h6 - 1.0f) > 0.02f) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "DSpark Layer 0/2 1024+8 window failed! Expected 1.0, got h0=" +
                                    std::to_string(out_l0_h0) + " h6=" + std::to_string(out_l0_h6));
             }
@@ -1394,7 +1394,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             const float   prob   = static_cast<const float*>(b_dprobs.contents)[0];
             const uint32_t dk    = static_cast<const uint32_t*>(b_dk.contents)[0];
             if (picked != 107 || dk != 1 || prob < 0.99f) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "GPU Top-64 Markov fold/pick mismatch: picked=" + std::to_string(picked) +
                                    " dk=" + std::to_string(dk) + " prob=" + std::to_string(prob));
             }
@@ -1424,7 +1424,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             r.submit_and_wait(enc);
             const int32_t picked_t1 = static_cast<const int32_t*>(b_dids.contents)[0];
             if (picked_t1 != expected_vid) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "DSpark T=1.0 Philox Gumbel coupling mismatch: expected " +
                                    std::to_string(expected_vid) + " got " + std::to_string(picked_t1));
             }
@@ -1502,7 +1502,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             const auto* of4 = static_cast<const float*>(b_ofp4.contents);
             for (uint32_t i = 0; i < M * N; ++i) {
                 if (std::abs(obf[i] - of8[i]) > 1e-4f || std::abs(obf[i] - of4[i]) > 1e-4f) {
-                    return Status::Err(ErrorCode::MetalError,
+                    return Status::Err(ErrorCode::BackendError,
                                        "DSpark BF16/FP8/NVFP4 GEMV parity mismatch at idx " + std::to_string(i));
                 }
             }
@@ -1545,7 +1545,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             if (std::abs(bf16_to_f32(ok[0]) - exp_y0) > 2e-2f ||
                 std::abs(bf16_to_f32(ok[64]) - exp_y64) > 2e-2f ||
                 std::abs(bf16_to_f32(ov[7]) - 0.875f) > 1e-4f) {
-                return Status::Err(ErrorCode::MetalError, "DSpark NeoX RoPE / raw-V write mismatch");
+                return Status::Err(ErrorCode::BackendError, "DSpark NeoX RoPE / raw-V write mismatch");
             }
         }
 
@@ -1575,7 +1575,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
             const auto* cids = static_cast<const int32_t*>(b_cids.contents);
             for (uint32_t j = 0; j < 64; ++j) {
                 if (cids[j] != static_cast<int32_t>(63 - j)) {
-                    return Status::Err(ErrorCode::MetalError,
+                    return Status::Err(ErrorCode::BackendError,
                                        "Adversarial GPU Top-64 mismatch at rank " + std::to_string(j));
                 }
             }
@@ -1634,7 +1634,7 @@ Status run_gpu_kernel_selftests(const std::string& metallib_path) {
 
             const auto* slot = static_cast<const TokenFeedbackSlot*>(b_slot.contents);
             if (slot->num_emitted != 1 || slot->token_ids[0] < 10 || slot->token_ids[0] > 12) {
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "GPU Mode B Prob Reject + top_k=3 failed: emitted=" +
                                    std::to_string(slot->num_emitted) + " tok=" + std::to_string(slot->token_ids[0]));
             }

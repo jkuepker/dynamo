@@ -260,6 +260,7 @@ const char* kv_dtype_name(KVDtype dtype) noexcept {
         case KVDtype::Q8_B32:            return "q8_b32";
         case KVDtype::WHT_KQ8B16_VQ8B32: return "wht_kq8b16_vq8b32";
         case KVDtype::WHT_KQ8B16_VQ4B32: return "wht_kq8b16_vq4b32";
+        default: break;  // armature-only dtypes (FP8_E4M3 / FP4_E2M1_G16) are not supported by Inkling2
     }
     return "unknown";
 }

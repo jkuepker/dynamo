@@ -10,6 +10,8 @@
 // `namespace dynamo::qwen4` (`src/models/qwen4/`). Geometry flows in via `KVPoolGeometry`,
 // `BundleInfo`, and `Tokenizer::special_ids()`.
 
+#include "armature/types.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,15 @@
 
 namespace dynamo {
 
+// Shared pure-C++20 core value types provided by `armature` (third_party/armature).
+using Hash256        = armature::Hash256;
+using KVDtype        = armature::KVDtype;
+using FinishReason   = armature::FinishReason;
+using ErrorCode      = armature::ErrorCode;
+using Status         = armature::Status;
+using SamplingParams = armature::SamplingParams;
+using RequestMetrics = armature::RequestMetrics;
+
 // ============================================================================
 // Engine-wide generic limits
 // ============================================================================
@@ -26,9 +37,6 @@ namespace dynamo {
 // holds for R = 1..kMaxTokensPerStep in every family (Inkling P12 R<=8, Qwen4 MTP R = 1 + k <= 8).
 // Sole exception: Inkling's migrated R = 12 tree verify (family-internal).
 inline constexpr uint32_t kMaxTokensPerStep = 8;
-
-// BLAKE3 content-addressed key / fingerprint (bundle model_fp, SSD build_fp, radix page hashes).
-using Hash256 = std::array<uint8_t, 32>;
 
 // ============================================================================
 // Model family identity (on-disk value of DynamoHeader::model_family in `.dynamo` v2).
@@ -65,13 +73,6 @@ enum class DType : uint16_t {
     U4_PACKED       = 17,  // 2 elements / byte, LSB-first unsigned (Metal 4 uint4b_format)
 };
 
-enum class KVDtype : uint8_t {
-    BF16              = 0,  // Exact BF16 K & V
-    Q8_B32            = 1,  // Symmetric int8 block-32
-    WHT_KQ8B16_VQ8B32 = 2,  // Near-lossless: WHT-128 K-Q8_b16 + V-Q8_b32 (+ sink anchor & hot tail BF16)
-    WHT_KQ8B16_VQ4B32 = 3,  // Long-ctx / high-conc: WHT-128 K-Q8_b16 + V-Q4_b32 (+ sink anchor & hot tail BF16)
-};
-
 enum class SpecMode : uint8_t {
     Off        = 0,
     SuffixOnly = 1,  // Stage 0: <5 us CPU Suffix-Automaton prompt lookup
@@ -85,53 +86,11 @@ enum class SpecMode : uint8_t {
     SoloSpec   = 9,  // Phase T Qwen4 self-speculative row-selective LoRA (+ LiteTree) drafter
 };
 
-enum class FinishReason : uint8_t {
-    None      = 0,
-    Stop      = 1,
-    Length    = 2,
-    ToolCalls = 3,
-    Cancelled = 4,
-    Error     = 5,
-};
-
-enum class ErrorCode : int32_t {
-    Ok                  = 0,
-    InvalidArgument     = 1,
-    IoError             = 2,
-    FormatError         = 3,
-    OutOfMemory         = 4,
-    MetalError          = 5,
-    ContextOverflow     = 6,
-    Cancelled           = 7,
-    Unsupported         = 8,
-    Busy                = 9,
-};
-
-struct Status {
-    ErrorCode code = ErrorCode::Ok;
-    std::string message;
-
-    bool ok() const noexcept { return code == ErrorCode::Ok; }
-    static Status Ok() { return {}; }
-    static Status Err(ErrorCode c, std::string msg) { return {c, std::move(msg)}; }
-};
-
 // ============================================================================
 // Runtime Configuration & Sampling Structs
+// (FinishReason / ErrorCode / Status / SamplingParams / RequestMetrics are aliased from `armature` above;
+//  `ErrorCode::BackendError` (== 5) is the former `MetalError`.)
 // ============================================================================
-struct SamplingParams {
-    float    temperature = 0.0f;       // 0.0 = strictly deterministic greedy (lowest-id tie break)
-    float    top_p       = 1.0f;
-    int32_t  top_k       = 0;          // 0 = disabled
-    float    min_p       = 0.0f;
-    uint64_t seed        = 0;          // Philox4x32-10 PRNG seed (exact T>0 reproducibility)
-    bool     has_seed    = false;
-    uint32_t max_tokens  = 8192;
-    uint32_t min_tokens  = 0;
-    bool     ignore_eos  = false;
-    std::vector<int32_t> stop_token_ids;
-    std::vector<std::pair<int32_t, float>> logit_bias; // token_id -> additive bias before softmax
-};
 
 struct SpecConfig {
     SpecMode mode                   = SpecMode::Cascade; // Backend ModelDefaults::default_spec overrides when not explicit
@@ -177,20 +136,6 @@ struct EngineConfig {
     std::string draft_model_path;               // Explicit drafter checkpoint override (--draft-model)
     std::string mtp_sidecar_path;               // Optional MTP sidecar bundle (--mtp-sidecar)
     bool        verify_fitq_payload    = false; // Verify full FITQ payload SHA-256 at startup (--verify-fitq-payload)
-};
-
-struct RequestMetrics {
-    uint32_t prompt_tokens      = 0;
-    uint32_t cached_tokens      = 0;
-    uint32_t completion_tokens  = 0;
-    uint32_t reasoning_tokens   = 0;
-    double   prompt_ms          = 0.0;
-    double   decode_ms          = 0.0;
-    double   ssd_load_ms        = 0.0;
-    uint64_t ssd_read_bytes     = 0;
-    uint32_t spec_proposed      = 0;
-    uint32_t spec_accepted      = 0;
-    uint32_t spec_steps         = 0;
 };
 
 } // namespace dynamo

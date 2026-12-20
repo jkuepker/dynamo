@@ -3909,7 +3909,7 @@ Status p6m_attn_encode(MetalCommandStream& s, const AttnArgs& a, P6mSparse which
         const uint32_t t_lo = a.pos0 + n_dense, t_hi = a.pos0 + a.rows - 1u;
         switch (which) {
         case P6mSparse::Bq4g8:
-            if (!p6m_pipes().ok) return Status::Err(ErrorCode::MetalError, "bq4g8 pipeline unavailable");
+            if (!p6m_pipes().ok) return Status::Err(ErrorCode::BackendError, "bq4g8 pipeline unavailable");
             p6i_dispatch(s, p6m_pipes().bq4g8, (t_hi >> 2) - (t_lo >> 2) + 1u, a.hk, 256u, bufs, p);
             break;
         case P6mSparse::Bq2g8:
@@ -4167,7 +4167,7 @@ void test_p6m_qsa_bq4g8() {
 Status nax_gdn_p6m_encode(MetalCommandStream& s, const BufferView& qkv, const BufferView& beta, const BufferView& g,
                           const BufferView& ws, const BufferView& sin, const BufferView& sout, const BufferView& out,
                           uint32_t T, uint32_t hv, uint32_t hk) {
-    if (!p6m_pipes().ok) return Status::Err(ErrorCode::MetalError, "prep_p6m pipeline unavailable");
+    if (!p6m_pipes().ok) return Status::Err(ErrorCode::BackendError, "prep_p6m pipeline unavailable");
     const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u, width = 2u * hk * kDk + hv * kDk;
     if (ws.size < nax_gdn_workspace_bytes(T, hv, hk)) return Status::Err(ErrorCode::InvalidArgument, "p6m gdn: workspace");
     const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};
@@ -4700,7 +4700,7 @@ P6nGdnPipes& p6n_gdn_pipes() {
 Status nax_gdn_p6n_encode(MetalCommandStream& s, const BufferView& qkv, const BufferView& beta, const BufferView& g,
                           const BufferView& ws, const BufferView& sin, const BufferView& sout, const BufferView& out,
                           uint32_t T, uint32_t hv, uint32_t hk, bool p6n_prep, bool p6n_scan) {
-    if (!p6n_gdn_pipes().ok) return Status::Err(ErrorCode::MetalError, "p6n gdn pipelines unavailable");
+    if (!p6n_gdn_pipes().ok) return Status::Err(ErrorCode::BackendError, "p6n gdn pipelines unavailable");
     const uint32_t nch = (T + 63u) / 64u, tp = nch * 64u, width = 2u * hk * kDk + hv * kDk;
     if (ws.size < nax_gdn_workspace_bytes(T, hv, hk)) return Status::Err(ErrorCode::InvalidArgument, "p6n gdn: workspace");
     const Qw4NaxGdnParams p{T, nch, hv, hk, width, tp, 0, 0};

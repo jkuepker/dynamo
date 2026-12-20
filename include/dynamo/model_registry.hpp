@@ -9,6 +9,8 @@
 // Virtual dispatch here is allowed ONLY at coarse boundaries (AGENTS.md §2.1): every ModelBackend method is
 // called at startup or request admission, never per layer / per kernel.
 
+#include "armature/cache.hpp"
+#include "armature/tokenizer.hpp"
 #include "dynamo/format.hpp"  // BundleInfo, ModelFamily, TokenizerKind
 #include "dynamo/types.hpp"   // Status, EngineConfig, SpecMode, KVDtype
 
@@ -36,12 +38,14 @@ struct ModelDefaults {
     uint64_t                 per_slot_wired_state_bytes = 0; // Family wired state per slot (0 => none)
 };
 
-class Tokenizer;
-class ChatTemplateRenderer;
-class ReasoningStreamParser;
+// Shared CPU types are provided by `armature` (re-declaring an identical alias is legal and keeps this header
+// self-contained; `dynamo/tokenizer.hpp` / `dynamo/kv_cache.hpp` declare the same aliases).
+using Tokenizer             = armature::Tokenizer;
+using ChatTemplateRenderer  = armature::ChatTemplateRenderer;
+using ReasoningStreamParser = armature::StreamDeltaParser;
+using KVPoolGeometry        = armature::KVPoolGeometry;
+using KVGeometrySpec        = armature::KVGeometrySpec;
 class Engine;
-struct KVPoolGeometry;
-struct KVGeometrySpec;
 
 // One immutable singleton per family. Every method is called at startup or admission, never per layer.
 class ModelBackend {

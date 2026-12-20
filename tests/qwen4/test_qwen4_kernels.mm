@@ -9208,7 +9208,7 @@ void test_p6m_shortlist() {
 
         // (b) Argmax parity on unsorted perm prefixes (V_s % 64 != 0 included; one out-of-range id when V_s >= 64).
         set_x(-1.0f, 1.0f);
-        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::MetalError, "head_q4_gemv reference failed"));
+        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::BackendError, "head_q4_gemv reference failed"));
         for (uint32_t vs : {1u, 37u, 64u, 65u, 500u, 4099u, 32768u, 65536u}) {
             for (uint32_t i = 0; i < vs; ++i) ip[i] = perm[(i * 7u + ci) % V];
             if (vs >= 64u) ip[3] = V + 5u;
@@ -10365,7 +10365,7 @@ void test_p6n_coarse_head() {
             return gid == ref.id && vok;
         };
         p6m_fill_bf16(x.as<uint16_t>(), D, rng, -1.0f, 1.0f);
-        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::MetalError, "head_q4_gemv reference failed"));
+        REQUIRE_OK(ref_logits() ? Status::Ok() : Status::Err(ErrorCode::BackendError, "head_q4_gemv reference failed"));
         for (uint32_t n : {1u, 7u, 64u, 65u, 970u, 3880u, 4096u}) {
             for (uint32_t i = 0; i < n; ++i) ip[i] = (rng() % 31u == 0u) ? V + uint32_t(rng() % 100u) : uint32_t(rng() % V);
             if (n > 10u) ip[n - 1u] = ip[0];  // duplicate candidate

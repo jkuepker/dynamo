@@ -85,7 +85,7 @@ public:
         ids_.pad = id_of("<|endoftext|>");
         ids_.stop_ids = {ids_.eos};
     }
-    dynamo::TokenizerKind kind() const noexcept override { return dynamo::TokenizerKind::InklingTiktokenO200k; }
+    std::string kind() const override { return dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k); }
     uint32_t vocab_size_real() const noexcept override {
         return static_cast<uint32_t>(kFirstSpecial + static_cast<int32_t>(kSpecials.size()));
     }

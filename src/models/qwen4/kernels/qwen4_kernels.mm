@@ -243,7 +243,7 @@ Status Qwen4Kernels::init(MetalDevice& dev) {
             return Status::Err(st.code, std::string("Qwen4Kernels::init: ") + st.message);
         }
         if (!pipes_[i].valid()) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("Qwen4Kernels::init: invalid pipeline ") + kKernelNames[i]);
         }
     }
@@ -3172,7 +3172,7 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
             return Status::Err(st.code, std::string("Qwen4Kernels::init_dq_nax: ") + st.message);
         }
         if (!dq_nax_pipes_[i].valid()) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("Qwen4Kernels::init_dq_nax: invalid pipeline ") + kDqMoeNaxKernelNames[i]);
         }
     }
@@ -3639,7 +3639,7 @@ Status Qwen4Kernels::init_tree16(MetalDevice& dev) {
             return Status::Err(st.code, std::string("Qwen4Kernels::init_tree16: ") + st.message);
         }
         if (!tree16_pipes_[i].valid()) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                std::string("Qwen4Kernels::init_tree16: invalid pipeline ") + kTree16KernelNames[i]);
         }
     }

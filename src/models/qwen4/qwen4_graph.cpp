@@ -1919,7 +1919,7 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     Status alloc_rt(uint64_t bytes, MetalBuffer* out) {
         Q4_TRY(dev->alloc_shared(std::max<uint64_t>(bytes, 256), 16384, out));
-        if (out->host_ptr == nullptr) return Status::Err(ErrorCode::MetalError, "qwen4: scratch not host visible");
+        if (out->host_ptr == nullptr) return Status::Err(ErrorCode::BackendError, "qwen4: scratch not host visible");
         std::memset(out->host_ptr, 0, static_cast<size_t>(out->size));
         runtime_buffers.push_back(*out);
         w->track_buffer(*out);

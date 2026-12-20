@@ -16,6 +16,7 @@
 //
 // FAMILY ISOLATION: no family constant (vocab, head_dim, layer counts, token ids) appears here.
 
+#include "armature/cache.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
@@ -28,110 +29,26 @@
 
 namespace dynamo {
 
-inline constexpr uint32_t kDefaultGlobalPageTokens = 256;
-inline constexpr uint32_t kRingMargin              = 16;    // Spec rollback + resume backoff slack for every ring
-inline constexpr uint64_t kSsdFileAlign            = 16384; // 16 KiB Apple Silicon PAGE_SIZE (MANDATORY for XNU F_NOCACHE + F_RDAHEAD=0)
-inline constexpr uint32_t kSsdFormatVersionV2      = 2;     // .ips / .idt header format_version written by v2
-inline constexpr uint32_t kMaxSnapshotSections     = 16;
-
-inline constexpr char kSsdGlobalPageMagic[4] = {'I', 'D', 'K', 'P'}; // Global page-token page (.ips)
-inline constexpr char kSsdLeafTailMagic[4]   = {'I', 'D', 'K', 'T'}; // Prompt-boundary Leaf Tail snapshot (.idt)
-
-// Little-endian FourCC for SnapshotSectionDesc::tag (e.g. snapshot_tag('G','D','N','S')).
-constexpr uint32_t snapshot_tag(char a, char b, char c, char d) noexcept {
-    return static_cast<uint32_t>(static_cast<uint8_t>(a))
-         | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8)
-         | (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16)
-         | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
+// Shared logical KV geometry, SSD header layouts and 16 KiB-aligned host buffers come from `armature`
+// (third_party/armature `armature_cache`): constants, `snapshot_tag`, `KVGeometrySpec`, `KVPoolGeometry`
+// (+ `compute`), `SnapshotSectionDesc`, `SsdGlobalPageHeader`, `SsdLeafTailHeaderV2`, `cache::AlignedBuffer`.
+using armature::kDefaultGlobalPageTokens;
+using armature::kRingMargin;
+using armature::kSsdFileAlign;           // 16 KiB Apple Silicon PAGE_SIZE (XNU F_NOCACHE + F_RDAHEAD=0)
+using armature::kSsdFormatVersionV2;
+using armature::kMaxSnapshotSections;
+using armature::kSsdGlobalPageMagic;     // "IDKP" (.ips)
+using armature::kSsdLeafTailMagic;       // "IDKT" (.idt)
+using armature::snapshot_tag;            // Little-endian FourCC, e.g. snapshot_tag('G','D','N','S')
 
 // ============================================================================
 // 6.1 Geometry
 // ============================================================================
-struct KVGeometrySpec {                 // supplied by ModelBackend::kv_geometry_spec
-    uint32_t num_full_layers      = 0;  // paged full-attention KV planes: Inkling2 8 (full *visits*), Qwen4 10 (+1 MTP)
-    uint32_t num_kv_heads         = 0;  // Inkling2 8   | Qwen4 2
-    uint32_t head_dim             = 0;  // Inkling2 128 | Qwen4 256
-    uint32_t sink_anchor_tokens   = 0;  // Inkling2 4 (quantized KV only) | Qwen4 0
-    uint32_t hot_tail_tokens      = 0;  // Inkling2 64 (quantized KV only) | Qwen4 0
-    uint32_t index_key_dim        = 0;  // Inkling2 0 | Qwen4 128: QSA compressed-key row (BF16), one per group
-    uint32_t index_compress_ratio = 0;  // Inkling2 0 | Qwen4 4: tokens per compressed group (page_tokens % ratio == 0)
-};
-
-struct KVPoolGeometry {
-    KVGeometrySpec spec{};
-    KVDtype  kv_dtype          = KVDtype::BF16;
-    uint32_t page_tokens       = kDefaultGlobalPageTokens; // 1:1 with SSD global pages (.ips)
-    uint64_t layer_token_bytes = 0;    // K+V (+scales) (+ index_key_dim*2/index_compress_ratio) per token per full layer
-    uint64_t token_bytes       = 0;    // layer_token_bytes * num_full_layers
-    uint64_t page_bytes        = 0;    // token_bytes * page_tokens
-    uint64_t page_disk_bytes   = 0;    // align_up(page_bytes, 16 KiB) (+16 KiB header on disk)
-
-    // Validates `spec` (e.g. WHT dtypes require head_dim == 128; page_tokens % index_compress_ratio == 0)
-    // and fills every byte count. For E = num_kv_heads * head_dim elements per K or V row:
-    //   BF16: 2*E*2 | Q8_B32: 2*(E + E/32*2) | WHT-Q8: (E + E/16*2) + (E + E/32*2) | WHT-Q4: (E + E/16*2) + (E/2 + E/32*2)
-    static Status compute(const KVGeometrySpec& spec, KVDtype kv_dtype, uint32_t page_tokens, KVPoolGeometry* out);
-
-    // Unwired RAM pool bytes needed to hold `max_model_len` tokens (whole pages).
-    uint64_t ram_bytes_for(uint32_t max_model_len) const noexcept {
-        return ((uint64_t(max_model_len) + page_tokens - 1) / page_tokens) * page_bytes;
-    }
-};
+using KVGeometrySpec = armature::KVGeometrySpec;  // supplied by ModelBackend::kv_geometry_spec
+using KVPoolGeometry = armature::KVPoolGeometry;  // `compute()` validates spec and fills every byte count
 
 namespace cache {
-
-// RAII 16 KiB-aligned UNWIRED host buffer (`posix_memalign(16384, ...)`), mandatory for XNU F_NOCACHE +
-// F_RDAHEAD=0. Large buffers (>= kPoolMinBytes) are pooled & pre-faulted so snapshot capture and SSD pread
-// never trigger vm_map_lock page-fault storms (v0.10 opt; rollback `DYNAMO_NO_V010_SNAP_OPT=1`).
-// Out-of-line members are implemented in `src/cache/` (`dynamo_cache`).
-struct AlignedBuffer {
-    uint8_t* ptr      = nullptr;
-    uint64_t size     = 0; // Logical aligned size for the current request (multiple of kSsdFileAlign)
-    uint64_t capacity = 0; // Actual allocated capacity (>= size)
-
-    static constexpr uint64_t kPoolMinBytes   = 1ULL * 1024 * 1024;
-    static constexpr uint64_t kPoolMaxTotal   = 3072ULL * 1024 * 1024;
-    static constexpr size_t   kPoolMaxEntries = 128;
-
-    AlignedBuffer() noexcept = default;
-    ~AlignedBuffer() noexcept { reset(); }
-
-    AlignedBuffer(const AlignedBuffer&) = delete;
-    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
-
-    AlignedBuffer(AlignedBuffer&& other) noexcept
-        : ptr(other.ptr), size(other.size), capacity(other.capacity) {
-        other.ptr      = nullptr;
-        other.size     = 0;
-        other.capacity = 0;
-    }
-
-    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr            = other.ptr;
-            size           = other.size;
-            capacity       = other.capacity;
-            other.ptr      = nullptr;
-            other.size     = 0;
-            other.capacity = 0;
-        }
-        return *this;
-    }
-
-    // Allocate (or recycle from the pool) >= `bytes` rounded up to 16 KiB; tail bytes are zeroed.
-    static Status   allocate(uint64_t bytes, AlignedBuffer* out) noexcept;
-    // Canonical pooled slab capacity bucket for a logical byte size.
-    static uint64_t bucket_capacity(uint64_t bytes) noexcept;
-    // Pre-fault `count` pooled buffers of `bytes` each.
-    static void     prewarm(uint64_t bytes, uint32_t count) noexcept;
-    static size_t   pooled_entry_count() noexcept;
-
-    // Return the allocation to the pool (if eligible) or free it.
-    void reset() noexcept;
-    bool valid() const noexcept { return ptr != nullptr && size > 0; }
-};
-
+using AlignedBuffer = armature::cache::AlignedBuffer;  // pooled, pre-faulted (rollback `DYNAMO_NO_V010_SNAP_OPT=1`)
 } // namespace cache
 
 // ============================================================================
@@ -158,12 +75,8 @@ struct SequenceKVState {
 // ============================================================================
 // 6.3 Opaque sectioned snapshots
 // ============================================================================
-struct SnapshotSectionDesc {
-    uint32_t tag;     // snapshot_tag(...) FourCC, family-defined (e.g. SWA, CONV, GDN_STATE, PARTIAL_KV)
-    uint32_t flags;   // family-defined
-    uint64_t offset;  // byte offset into the payload (16 KiB aligned)
-    uint64_t bytes;   // section byte length
-};
+// tag: snapshot_tag(...) FourCC (family-defined); flags: family-defined; offset: 16 KiB-aligned payload offset.
+using SnapshotSectionDesc = armature::SnapshotSectionDesc;
 static_assert(sizeof(SnapshotSectionDesc) == 24, "SnapshotSectionDesc frozen at 24 B");
 
 struct RecurrentStateSnapshot {            // RAM form (L1); also the .idt payload
@@ -198,23 +111,9 @@ public:
 // 6.4 SSD headers v2 (16 KiB, F_NOCACHE + F_RDAHEAD=0, all I/O 16 KiB-aligned)
 // Readers reject format_version != 2 or a model_family / layout_version mismatch as a cache MISS.
 // ============================================================================
-#pragma pack(push, 1)
-
+// Layouts are defined by `armature` (byte-identical to the frozen v1/v2 headers; proven below).
 // Shared content-addressed global page (<dir>/<fp>/pages/<hex>.ips). Same byte layout as v1.
-struct SsdGlobalPageHeader {
-    char     magic[4];           //  0 "IDKP"
-    uint32_t format_version;     //  4 2
-    uint32_t page_tokens;        //  8 256
-    uint8_t  kv_dtype;           // 12 KVDtype
-    uint8_t  num_full_layers;    // 13 (v1: num_full_visits) — 8 | 10 | 11
-    uint16_t model_family;       // 14 (v1: reserved_u16) ModelFamily
-    uint32_t kv_heads;           // 16 8 | 2
-    uint32_t head_dim;           // 20 128 | 256
-    uint64_t payload_bytes;      // 24 16 KiB multiple
-    uint8_t  build_fp[32];       // 32 build fingerprint (family/format/tier/dtype/chunk/layout salted)
-    uint8_t  prefix_hash[32];    // 64 BLAKE3(parent_hash || page_tokens ids || build_fp)
-    uint8_t  padding[16384 - 96];
-};
+using SsdGlobalPageHeader = armature::SsdGlobalPageHeader;
 static_assert(sizeof(SsdGlobalPageHeader) == 16384,                "SsdGlobalPageHeader frozen at 16 KiB");
 static_assert(sizeof(SsdGlobalPageHeader) == kSsdFileAlign,        "SsdGlobalPageHeader frozen at 16 KiB");
 static_assert(offsetof(SsdGlobalPageHeader, kv_dtype)       == 12, "v1 layout");
@@ -227,20 +126,7 @@ static_assert(offsetof(SsdGlobalPageHeader, padding)        == 96, "v1 layout");
 
 // Prompt-boundary leaf tail snapshot (<dir>/<fp>/tails/<hex>.idt), format_version 2. Payload is the
 // RecurrentStateSnapshot sections (stored UNROLLED, never raw ring cursors).
-struct SsdLeafTailHeaderV2 {
-    char     magic[4];           //   0 "IDKT"
-    uint32_t format_version;     //   4 2
-    uint32_t prompt_len;         //   8 (Qwen4: multiple of 64)
-    uint16_t model_family;       //  12 ModelFamily
-    uint16_t layout_version;     //  14 codec layout version
-    uint32_t num_sections;       //  16
-    uint32_t reserved_u32;       //  20
-    uint64_t payload_bytes;      //  24 16 KiB multiple
-    uint8_t  build_fp[32];       //  32
-    uint8_t  entry_hash[32];     //  64 BLAKE3(full prompt token_ids[0..N) || build_fp)
-    SnapshotSectionDesc sections[kMaxSnapshotSections]; // 96 .. 479
-    uint8_t  padding[16384 - 480];
-};
+using SsdLeafTailHeaderV2 = armature::SsdLeafTailHeaderV2;
 static_assert(sizeof(SsdLeafTailHeaderV2) == 16384,               "SsdLeafTailHeaderV2 frozen at 16 KiB");
 static_assert(sizeof(SsdLeafTailHeaderV2) == kSsdFileAlign,       "SsdLeafTailHeaderV2 frozen at 16 KiB");
 static_assert(offsetof(SsdLeafTailHeaderV2, model_family)   == 12, "v2 layout");
@@ -248,8 +134,6 @@ static_assert(offsetof(SsdLeafTailHeaderV2, payload_bytes)  == 24, "v2 layout");
 static_assert(offsetof(SsdLeafTailHeaderV2, entry_hash)     == 64, "v2 layout");
 static_assert(offsetof(SsdLeafTailHeaderV2, sections)       == 96, "v2 layout");
 static_assert(offsetof(SsdLeafTailHeaderV2, padding)        == 480, "v2 layout");
-
-#pragma pack(pop)
 
 // ============================================================================
 // Prefix lookup result & bitwise resume alignment

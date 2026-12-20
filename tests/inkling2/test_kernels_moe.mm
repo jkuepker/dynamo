@@ -66,7 +66,7 @@ public:
 
     Status init_local(const std::string& metallib_path) {
         dev_ = MTLCreateSystemDefaultDevice();
-        if (!dev_) return Status::Err(ErrorCode::MetalError, "MTLCreateSystemDefaultDevice returned nil");
+        if (!dev_) return Status::Err(ErrorCode::BackendError, "MTLCreateSystemDefaultDevice returned nil");
 
         caps_.name                          = [[dev_ name] UTF8String];
         caps_.recommended_working_set_bytes = [dev_ recommendedMaxWorkingSetSize];
@@ -81,7 +81,7 @@ public:
         rdesc.initialCapacity = 512;
         res_set_ = [dev_ newResidencySetWithDescriptor:rdesc error:&err];
         if (!res_set_) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                err ? [[err localizedDescription] UTF8String] : "newResidencySet failed");
         }
         return load_metallib(metallib_path);
@@ -96,7 +96,7 @@ public:
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
         lib_ = [dev_ newLibraryWithURL:url error:&err];
         if (!lib_) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                err ? [[err localizedDescription] UTF8String] : "newLibraryWithURL failed");
         }
         return Status::Ok();
@@ -108,12 +108,12 @@ public:
                                               encoding:NSUTF8StringEncoding];
         id<MTLFunction> fn = [lib_ newFunctionWithName:ns];
         if (!fn) {
-            return Status::Err(ErrorCode::MetalError, "Missing Metal shader function: " + std::string(fn_name));
+            return Status::Err(ErrorCode::BackendError, "Missing Metal shader function: " + std::string(fn_name));
         }
         NSError* err = nil;
         id<MTLComputePipelineState> pso = [dev_ newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                err ? [[err localizedDescription] UTF8String] : "newComputePipelineState failed");
         }
         auto* holder = new LocalPipeHolder{pso};
@@ -188,7 +188,7 @@ public:
         alloc_ = [d.dev_ newCommandAllocator];
         cb_    = [d.dev_ newCommandBuffer];
         if (!queue_ || !alloc_ || !cb_) {
-            return Status::Err(ErrorCode::MetalError, "Failed to create Metal 4 queue/allocator/cb");
+            return Status::Err(ErrorCode::BackendError, "Failed to create Metal 4 queue/allocator/cb");
         }
 
         NSError* err = nil;
@@ -199,12 +199,12 @@ public:
         adesc.initializeBindings       = YES;
         arg_tbl_ = [d.dev_ newArgumentTableWithDescriptor:adesc error:&err];
         if (!arg_tbl_) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                err ? [[err localizedDescription] UTF8String] : "newArgumentTable failed");
         }
 
         done_event_ = [d.dev_ newSharedEvent];
-        if (!done_event_) return Status::Err(ErrorCode::MetalError, "newSharedEvent failed");
+        if (!done_event_) return Status::Err(ErrorCode::BackendError, "newSharedEvent failed");
 
         Status st = d.alloc_shared(4ULL * 1024ULL * 1024ULL, 256ULL, &inline_ring_);
         if (!st.ok()) return st;
@@ -224,7 +224,7 @@ public:
         [alloc_ reset];
         [cb_ beginCommandBufferWithAllocator:alloc_];
         enc_ = [cb_ computeCommandEncoder];
-        if (!enc_) return Status::Err(ErrorCode::MetalError, "computeCommandEncoder failed");
+        if (!enc_) return Status::Err(ErrorCode::BackendError, "computeCommandEncoder failed");
         [enc_ setArgumentTable:arg_tbl_];
         inline_off_ = 0;
         dispatches_ = 0;

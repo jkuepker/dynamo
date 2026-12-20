@@ -50,7 +50,7 @@ endif()
 # Public, family-agnostic frozen contracts (include/dynamo/)
 add_library(dynamo_headers INTERFACE)
 target_include_directories(dynamo_headers INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(dynamo_headers INTERFACE dynamo_compile_opts)
+target_link_libraries(dynamo_headers INTERFACE dynamo_compile_opts armature::headers)
 
 # -----------------------------------------------------------------------------
 # Optional Homebrew C/C++ dependencies (simdjson, llhttp, fmt)
@@ -76,6 +76,25 @@ endfunction()
 _dynamo_find_brew_lib(SIMDJSON simdjson simdjson.h simdjson)
 _dynamo_find_brew_lib(LLHTTP   llhttp   llhttp.h   llhttp)
 _dynamo_find_brew_lib(FMT      fmt      fmt/core.h fmt)
+
+# -----------------------------------------------------------------------------
+# Shared pure-C++20 CPU runtime: third_party/armature (pinned git submodule).
+#   - Reuses dynamo's simdjson/llhttp/fmt (pre-defines the `armature::{SIMDJSON,LLHTTP,FMT}` targets that
+#     ArmatureDeps.cmake otherwise discovers itself; absent => armature's own system/FetchContent fallback).
+#   - Armature targets never link `dynamo_compile_opts` / OBJCXX flags (-fobjc-arc, -mcpu=native stay Dynamo-only);
+#     armature is built as plain C++20 with its own flags (`ARMATURE_WERROR` follows `DYNAMO_WERROR`).
+# -----------------------------------------------------------------------------
+foreach(_arm_dep IN ITEMS SIMDJSON LLHTTP FMT)
+    if(TARGET dynamo::${_arm_dep} AND NOT TARGET armature::${_arm_dep})
+        add_library(armature::${_arm_dep} INTERFACE IMPORTED GLOBAL)
+        target_link_libraries(armature::${_arm_dep} INTERFACE dynamo::${_arm_dep})
+        target_compile_definitions(armature::${_arm_dep} INTERFACE ARMATURE_HAS_${_arm_dep}=1)
+    endif()
+endforeach()
+set(ARMATURE_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+set(ARMATURE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ARMATURE_WERROR ${DYNAMO_WERROR} CACHE BOOL "" FORCE)
+add_subdirectory(third_party/armature)
 
 # Metal 4 frameworks interface
 add_library(dynamo_metal_frameworks INTERFACE)
@@ -141,9 +160,14 @@ dynamo_add_module(dynamo_kernels_common src/kernels
     DEPS dynamo_metal
     DEFINITIONS DYNAMO_DEFAULT_METALLIB_DIR="${DYNAMO_METALLIB_DIR}")
 
-dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal)
+dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal armature_cache)
+target_include_directories(dynamo_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
-dynamo_add_module(dynamo_tokenizer src/tokenizer RECURSE PRIVATE_DEPS dynamo::SIMDJSON)
+# Tokenizer module is provided directly by `armature::tokenizer` (third_party/armature); `src/tokenizer/` keeps
+# only the thin `tokenizer_internal.hpp` re-export, so no Dynamo-side library is built.
+add_library(dynamo_tokenizer INTERFACE)
+target_link_libraries(dynamo_tokenizer INTERFACE dynamo_headers armature::tokenizer)
+target_include_directories(dynamo_tokenizer INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
     dynamo_add_module(dynamo_model_${_fam} src/models/${_fam} RECURSE
@@ -155,8 +179,10 @@ dynamo_add_module(dynamo_models src/models
     DEPS dynamo_model_inkling2 dynamo_model_qwen4 dynamo_model_muse_glimmer)
 
 # Server depends on tokenizer + public engine/model_registry headers; it does NOT link model libraries.
+# Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via the thin `dynamo_server_bridge.cpp`.
 dynamo_add_module(dynamo_server src/server
-    DEPS dynamo_tokenizer dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
+    DEPS dynamo_tokenizer armature_server dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
+target_include_directories(dynamo_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # -----------------------------------------------------------------------------
 # Executables (link only targets that exist; depend on every family metallib)

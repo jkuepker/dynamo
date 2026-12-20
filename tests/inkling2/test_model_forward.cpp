@@ -22819,7 +22819,7 @@ int test_v016_spec_sched(const std::string& metallib_path) {
     }
 
     std::unique_ptr<Tokenizer> tok;
-    CHECK(Tokenizer::load(TokenizerLoadSpec{TokenizerKind::InklingTiktokenO200k, tok_dir}, &tok).ok());
+    CHECK(Tokenizer::load(TokenizerLoadSpec{tokenizer_kind_name(TokenizerKind::InklingTiktokenO200k), tok_dir}, &tok).ok());
     std::unique_ptr<ChatTemplateRenderer> chat_tmpl;
     CHECK(tok != nullptr && inkling2::backend().create_chat_template(*tok, BundleInfo{}, &chat_tmpl).ok());
     if (!tok || !chat_tmpl) return 1;
@@ -23153,7 +23153,7 @@ int test_v017_batch_spec(const std::string& metallib_path) {
 
     // 2. End-to-end Engine B=4 & B=16 exact parity (`off == dflash`) & paired ABBA (`v016` vs `v017`)!
     std::unique_ptr<Tokenizer> tok;
-    CHECK(Tokenizer::load(TokenizerLoadSpec{TokenizerKind::InklingTiktokenO200k, tok_dir}, &tok).ok());
+    CHECK(Tokenizer::load(TokenizerLoadSpec{tokenizer_kind_name(TokenizerKind::InklingTiktokenO200k), tok_dir}, &tok).ok());
     std::unique_ptr<ChatTemplateRenderer> chat_tmpl;
     CHECK(tok != nullptr && inkling2::backend().create_chat_template(*tok, BundleInfo{}, &chat_tmpl).ok());
     if (!tok || !chat_tmpl) return 1;

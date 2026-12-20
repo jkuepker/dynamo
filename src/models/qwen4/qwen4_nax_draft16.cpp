@@ -341,7 +341,7 @@ Status Qwen4NaxDraft16::init_pipelines_and_scratch(MetalDevice& dev, uint32_t sl
     for (size_t i = 0; i < PipeCount; ++i) {
         ND16_TRY(dev.get_pipeline(kNd16KernelNames[i], &pipes_[i]));
         if (!pipes_[i].valid()) {
-            return nd16_err(ErrorCode::MetalError, std::string("missing pipeline ") + kNd16KernelNames[i]);
+            return nd16_err(ErrorCode::BackendError, std::string("missing pipeline ") + kNd16KernelNames[i]);
         }
     }
 

@@ -301,7 +301,7 @@ void test_bpe_core() {
 // ============================================================================
 void test_loader(const fs::path& fixture, const dynamo::Tokenizer& tok) {
     std::printf("[TEST] InklingTiktokenO200k loader: special split, golden ids, fallbacks, dispatch...\n");
-    CHECK(tok.kind() == dynamo::TokenizerKind::InklingTiktokenO200k);
+    CHECK(tok.kind() == dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k));
     CHECK_EQ(tok.vocab_size_real(), kFixtureVocab);
     const int32_t eos = sid(tok, "<|content_model_end_sampling|>");
     const int32_t pad = sid(tok, "<|endoftext|>");
@@ -374,7 +374,7 @@ void test_loader(const fs::path& fixture, const dynamo::Tokenizer& tok) {
 
     // tokenizer.json fallback produces identical ids.
     std::unique_ptr<dynamo::Tokenizer> json_tok;
-    dynamo::Status st = dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k,
+    dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k),
                                                  (fixture / "tokenizer.json").string()}, &json_tok);
     CHECK(st.ok());
     if (st.ok()) {
@@ -406,21 +406,21 @@ void test_loader(const fs::path& fixture, const dynamo::Tokenizer& tok) {
     // Kind dispatch. Qwen4 kinds forward to `load_qwen4_tokenizer`, which rejects the Inkling fixture cleanly: there is
     // no `tiktoken.model` (IoError), and its `tokenizer.json` has no `model.merges` (FormatError). Never Unsupported.
     std::unique_ptr<dynamo::Tokenizer> other;
-    dynamo::Status qst = dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, fixture.string()}, &other);
+    dynamo::Status qst = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::Qwen4Tiktoken), fixture.string()}, &other);
     CHECK(qst.code == dynamo::ErrorCode::IoError);
     CHECK(!other);
-    qst = dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4HfTokenizerJson, fixture.string()}, &other);
+    qst = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::Qwen4HfTokenizerJson), fixture.string()}, &other);
     CHECK(qst.code == dynamo::ErrorCode::FormatError);
     CHECK(!other);
-    CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, (fixture / "does-not-exist").string()},
+    CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::Qwen4Tiktoken), (fixture / "does-not-exist").string()},
                                   &other).code == dynamo::ErrorCode::IoError);
-    CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Qwen4Tiktoken, fixture.string()}, nullptr).code ==
+    CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::Qwen4Tiktoken), fixture.string()}, nullptr).code ==
           dynamo::ErrorCode::InvalidArgument);
-    CHECK(dynamo::Tokenizer::load({dynamo::TokenizerKind::Unknown, fixture.string()}, &other).code ==
+    CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::Unknown), fixture.string()}, &other).code ==
           dynamo::ErrorCode::InvalidArgument);
-    CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k,
+    CHECK(!dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k),
                                     (fixture / "does-not-exist").string()}, &other).ok());
-    CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k, fixture.string()}, nullptr).ok());
+    CHECK(!dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k), fixture.string()}, nullptr).ok());
 }
 
 // ============================================================================
@@ -740,7 +740,7 @@ void test_real_checkpoint() {
     }
     std::printf("[TEST] Real Inkling-2-Mini tokenizer @ %s (v0.18.0 golden facts)...\n", dir.c_str());
     std::unique_ptr<dynamo::Tokenizer> tok;
-    dynamo::Status st = dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k, dir}, &tok);
+    dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k), dir}, &tok);
     CHECK(st.ok());
     if (!st.ok()) return;
     CHECK_EQ(tok->vocab_size_real(), 200058u);
@@ -1281,7 +1281,7 @@ void test_qwen4_pretokenizer() {
 void test_qwen4_loaders(const fs::path& qdir, const dynamo::Tokenizer& tok) {
     std::printf("[TEST] Qwen4 loaders (synthetic): tiktoken.model / tokenizer.json / vocab.json+merges.txt...\n");
     using dynamo::TokenizerKind;
-    CHECK(tok.kind() == TokenizerKind::Qwen4Tiktoken);
+    CHECK(tok.kind() == dynamo::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken));
     CHECK_EQ(tok.vocab_size_real(), kQwenFixtureVocab);
     const int32_t eot = kQwenBase, im_start = kQwenBase + 1, im_end = kQwenBase + 2;
     const int32_t tc_b = kQwenBase + 14, tc_e = kQwenBase + 15, th_b = kQwenBase + 24, th_e = kQwenBase + 25;
@@ -1365,7 +1365,7 @@ void test_qwen4_loaders(const fs::path& qdir, const dynamo::Tokenizer& tok) {
             std::fprintf(stderr, "  hf load %s: %s\n", p.string().c_str(), st.message.c_str());
             continue;
         }
-        CHECK(hf->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+        CHECK(hf->kind() == dynamo::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
         CHECK_EQ(hf->vocab_size_real(), kQwenFixtureVocab);
         CHECK_EQ(hf->special_ids().stop_ids, sp.stop_ids);
         CHECK_EQ(sid(*hf, "<|reserved_token_400|>"), 400);
@@ -1393,7 +1393,7 @@ void test_qwen4_loaders(const fs::path& qdir, const dynamo::Tokenizer& tok) {
     // rejected with the loader's FormatError (vocab size), never Unsupported; success is checked on the real vocab.
     for (TokenizerKind k : {TokenizerKind::Qwen4Tiktoken, TokenizerKind::Qwen4HfTokenizerJson}) {
         std::unique_ptr<dynamo::Tokenizer> via_load;
-        const dynamo::Status st = dynamo::Tokenizer::load({k, qdir.string()}, &via_load);
+        const dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(k), qdir.string()}, &via_load);
         CHECK(st.code == dynamo::ErrorCode::FormatError);
         CHECK(st.message.find("vocabulary size 549") != std::string::npos);
         CHECK(!via_load);
@@ -1701,22 +1701,22 @@ void test_qwen4_real_checkpoint() {
     using dynamo::TokenizerKind;
     std::unique_ptr<dynamo::Tokenizer> tik, hf_json, hf_vocab;
     // Public `Tokenizer::load` dispatch for both Qwen4 kinds (directory and file entry points).
-    dynamo::Status st = dynamo::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir}, &tik);
+    dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken), dir}, &tik);
     CHECK(st.ok());
     if (!st.ok()) {
         std::fprintf(stderr, "  tiktoken load: %s\n", st.message.c_str());
         return;
     }
-    CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir}, &hf_json).ok());
-    CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4HfTokenizerJson, dir + "/tokenizer-compat/vocab.json"},
+    CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson), dir}, &hf_json).ok());
+    CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson), dir + "/tokenizer-compat/vocab.json"},
                                   &hf_vocab).ok());
     if (!hf_json || !hf_vocab) return;
-    CHECK(tik->kind() == TokenizerKind::Qwen4Tiktoken);
-    CHECK(hf_json->kind() == TokenizerKind::Qwen4HfTokenizerJson);
-    CHECK(hf_vocab->kind() == TokenizerKind::Qwen4HfTokenizerJson);
+    CHECK(tik->kind() == dynamo::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken));
+    CHECK(hf_json->kind() == dynamo::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
+    CHECK(hf_vocab->kind() == dynamo::tokenizer_kind_name(TokenizerKind::Qwen4HfTokenizerJson));
     {
         std::unique_ptr<dynamo::Tokenizer> by_file;
-        CHECK(dynamo::Tokenizer::load({TokenizerKind::Qwen4Tiktoken, dir + "/tiktoken.model"}, &by_file).ok());
+        CHECK(dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(TokenizerKind::Qwen4Tiktoken), dir + "/tiktoken.model"}, &by_file).ok());
         CHECK(by_file && by_file->vocab_size_real() == 248320u);
     }
 
@@ -1924,13 +1924,13 @@ void test_muse_glimmer_loader(const fs::path& dir) {
 
     // Canonical load through Tokenizer::load dispatch (enforces vocab == 202048 and contract ids).
     std::unique_ptr<dynamo::Tokenizer> tok;
-    dynamo::Status st = dynamo::Tokenizer::load({dynamo::TokenizerKind::MuseGlimmerHfJson, canon_dir.string()}, &tok);
+    dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::MuseGlimmerHfJson), canon_dir.string()}, &tok);
     CHECK(st.ok());
     if (!st.ok()) {
         std::fprintf(stderr, "  muse_glimmer canon load failed: %s\n", st.message.c_str());
         return;
     }
-    CHECK(tok->kind() == dynamo::TokenizerKind::MuseGlimmerHfJson);
+    CHECK(tok->kind() == dynamo::tokenizer_kind_name(dynamo::TokenizerKind::MuseGlimmerHfJson));
     CHECK_EQ(tok->vocab_size_real(), 202048u);
 
     const dynamo::SpecialTokenIds& sp = tok->special_ids();
@@ -1989,7 +1989,7 @@ void test_muse_glimmer_loader(const fs::path& dir) {
 
     // Non-canonical size rejected by Tokenizer::load, accepted with require_canonical_vocab = false.
     std::unique_ptr<dynamo::Tokenizer> other;
-    CHECK(!dynamo::Tokenizer::load({dynamo::TokenizerKind::MuseGlimmerHfJson, short_dir.string()}, &other).ok());
+    CHECK(!dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::MuseGlimmerHfJson), short_dir.string()}, &other).ok());
     CHECK(dynamo::load_muse_glimmer_tokenizer(short_dir.string(), &other, /*require_canonical_vocab=*/false).ok());
     CHECK(!dynamo::load_muse_glimmer_tokenizer(bad_dir.string(), &other, /*require_canonical_vocab=*/false).ok());
     CHECK(!dynamo::load_muse_glimmer_tokenizer((dir / "missing").string(), &other, false).ok());
@@ -2280,7 +2280,7 @@ void test_muse_glimmer(const fs::path& bin_dir) {
     const fs::path mgdir = bin_dir / "test_tokenizer_muse_glimmer_fixture";
     test_muse_glimmer_loader(mgdir);
     std::unique_ptr<dynamo::Tokenizer> tok;
-    if (dynamo::Tokenizer::load({dynamo::TokenizerKind::MuseGlimmerHfJson, (mgdir / "canon").string()}, &tok).ok()) {
+    if (dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::MuseGlimmerHfJson), (mgdir / "canon").string()}, &tok).ok()) {
         test_muse_glimmer_template(*tok);
         test_muse_glimmer_parser(*tok);
     }
@@ -2301,7 +2301,7 @@ int main(int argc, char** argv) {
     test_bpe_core();
 
     std::unique_ptr<dynamo::Tokenizer> tok;
-    dynamo::Status st = dynamo::Tokenizer::load({dynamo::TokenizerKind::InklingTiktokenO200k, fixture.string()}, &tok);
+    dynamo::Status st = dynamo::Tokenizer::load({dynamo::tokenizer_kind_name(dynamo::TokenizerKind::InklingTiktokenO200k), fixture.string()}, &tok);
     if (!st.ok()) {
         std::fprintf(stderr, "FATAL: synthetic fixture load failed: %s\n", st.message.c_str());
         return 1;

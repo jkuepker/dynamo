@@ -101,14 +101,14 @@ Status MgKernels::init(MetalDevice& dev) {
             return Status::Err(st.code, std::string("MgKernels::init: ") + st.message);
         }
         if (!pipes_[i].valid()) {
-            return Status::Err(ErrorCode::MetalError, std::string("MgKernels::init: invalid pipeline ") +
+            return Status::Err(ErrorCode::BackendError, std::string("MgKernels::init: invalid pipeline ") +
                                                           kMgKernelNames[i]);
         }
     }
     const auto need = [&](MgKernel k, uint32_t threads) -> Status {
         const MetalPipeline& p = pipes_[static_cast<size_t>(k)];
         if (p.max_threads_per_threadgroup != 0 && p.max_threads_per_threadgroup < threads) {
-            return Status::Err(ErrorCode::MetalError, std::string("MgKernels::init: ") +
+            return Status::Err(ErrorCode::BackendError, std::string("MgKernels::init: ") +
                                                           kMgKernelNames[static_cast<size_t>(k)] +
                                                           " cannot run " + std::to_string(threads) + " threads");
         }

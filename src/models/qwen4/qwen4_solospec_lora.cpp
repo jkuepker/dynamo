@@ -266,7 +266,7 @@ Status Qwen4SoloSpecLora::load(MetalDevice& dev, const SoloSpecLoraOptions& opts
     SS_TRY(dev.get_pipeline("qw4_lora_down_bf16", &self->pipe_down_));
     SS_TRY(dev.get_pipeline("qw4_lora_up_add_bf16", &self->pipe_up_));
     if (!self->pipe_down_.valid() || !self->pipe_up_.valid()) {
-        return ss_err(ErrorCode::MetalError, "missing qw4_lora_* pipelines");
+        return ss_err(ErrorCode::BackendError, "missing qw4_lora_* pipelines");
     }
     const uint64_t scratch_bytes =
         uint64_t(kSoloSpecScratchSlots) * kSoloSpecMaxRows * kSoloSpecMaxRank * sizeof(float);

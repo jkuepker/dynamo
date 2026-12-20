@@ -92,7 +92,7 @@ Status ConcreteMetalDevice::init() {
             device_ = MTLCreateSystemDefaultDevice();
         }
         if (device_ == nil) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "No Metal GPU device available (headless or restricted session)");
         }
 
@@ -112,7 +112,7 @@ Status ConcreteMetalDevice::init() {
         // Verify we can instantiate a Metal 4 command queue cleanly.
         id<MTL4CommandQueue> probe_q = [device_ newMTL4CommandQueue];
         if (probe_q == nil) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "Device '" + caps_.name + "' failed newMTL4CommandQueue()");
         }
         probe_q = nil;
@@ -169,7 +169,7 @@ Status ConcreteMetalDevice::load_metallib(const std::string& path) {
         id<MTLLibrary> lib = [device_ newLibraryWithURL:url error:&err];
         if (lib == nil) {
             std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "Failed to load metallib '" + resolved + "': " + msg);
         }
 
@@ -226,7 +226,7 @@ Status ConcreteMetalDevice::get_pipeline(std::string_view fn_name, MetalPipeline
         id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
         if (pso == nil) {
             std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "Failed to build MTLComputePipelineState for '" + key + "': " + msg);
         }
 
@@ -424,7 +424,7 @@ Status ConcreteMetalDevice::wrap_mmap_readonly(void* page_aligned_ptr, uint64_t 
                                                           options:MTLResourceStorageModeShared
                                                       deallocator:nil];
         if (mtl_buf == nil) {
-            return Status::Err(ErrorCode::MetalError,
+            return Status::Err(ErrorCode::BackendError,
                                "wrap_mmap_readonly: newBufferWithBytesNoCopy returned nil");
         }
 
@@ -471,7 +471,7 @@ Status ConcreteMetalDevice::warmup_wire_buffer(const BufferView& buf) {
         id<MTLBuffer> sink = [device_ newBufferWithLength:kDynamoPageAlign options:MTLResourceStorageModeShared];
         id<MTLSharedEvent> ev = [device_ newSharedEvent];
         if (q == nil || alloc == nil || cb == nil || sink == nil || ev == nil) {
-            return Status::Err(ErrorCode::MetalError, "warmup_wire_buffer: failed to allocate Metal 4 warmup objects");
+            return Status::Err(ErrorCode::BackendError, "warmup_wire_buffer: failed to allocate Metal 4 warmup objects");
         }
 
         uint64_t seen_gen = 0;
@@ -496,7 +496,7 @@ Status ConcreteMetalDevice::warmup_wire_buffer(const BufferView& buf) {
 
         id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
-            return Status::Err(ErrorCode::MetalError, "warmup_wire_buffer: computeCommandEncoder failed");
+            return Status::Err(ErrorCode::BackendError, "warmup_wire_buffer: computeCommandEncoder failed");
         }
 
         // Sample 64-byte reads spaced every 4 MiB (plus head & tail) through the GPU DMA unit.
@@ -529,7 +529,7 @@ Status ConcreteMetalDevice::warmup_wire_buffer(const BufferView& buf) {
         [q signalEvent:ev value:1];
 
         if (![ev waitUntilSignaledValue:1 timeoutMS:30000]) {
-            return Status::Err(ErrorCode::MetalError, "warmup_wire_buffer: timed out waiting for GPU warmup");
+            return Status::Err(ErrorCode::BackendError, "warmup_wire_buffer: timed out waiting for GPU warmup");
         }
     }
     return Status::Ok();

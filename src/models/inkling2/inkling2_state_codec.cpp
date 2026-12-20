@@ -178,8 +178,10 @@ InklingRingGeometry InklingRingGeometry::compute(KVDtype kv_dtype) noexcept {
             g.k_scale_tok_bytes = (kKVDim / 16ULL) * sizeof(uint16_t);  // 128 B
             g.v_scale_tok_bytes = (kKVDim / 32ULL) * sizeof(uint16_t);  // 64 B
             break;
+        default:
+            break;  // armature-only dtypes (FP8_E4M3 / FP4_E2M1_G16) are not supported by Inkling2
     }
-    g.visit_token_bytes   = g.k_data_tok_bytes + g.v_data_tok_bytes + g.k_scale_tok_bytes + g.v_scale_tok_bytes;
+    g.visit_token_bytes  = g.k_data_tok_bytes + g.v_data_tok_bytes + g.k_scale_tok_bytes + g.v_scale_tok_bytes;
     g.swa_rings_bytes     = static_cast<uint64_t>(kNumLocalVisits) * g.swa_ring_cap * g.visit_token_bytes;
     g.conv_rings_bytes    = static_cast<uint64_t>(kNumVisits) * g.conv_ring_rows * g.conv_row_elems * sizeof(uint16_t);
     g.dspark_f_rnn_bytes  = static_cast<uint64_t>(kDsparkFRnnRingLen) * kHiddenSize * sizeof(uint16_t);

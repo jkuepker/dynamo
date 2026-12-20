@@ -374,7 +374,7 @@ struct MuseGlimmerEngine::Impl {
             SequenceKVState probe;
             for (uint32_t f = 0; f < mc.num_full; ++f) {
                 const FullLayerKVViews v = get_full_layer_kv_views(*mgr, probe, f);
-                if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return err(ErrorCode::MetalError, "KV pool planes");
+                if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return err(ErrorCode::BackendError, "KV pool planes");
                 full_k.push_back(v.kv_cache_k);
                 full_v.push_back(v.kv_cache_v);
             }

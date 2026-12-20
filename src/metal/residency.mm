@@ -52,7 +52,7 @@ Status ResidencyManager::init(id<MTLDevice> device, uint64_t wired_budget_bytes)
         state_.ephemeral_set = [device_ newResidencySetWithDescriptor:eph_desc error:&err];
         if (state_.ephemeral_set == nil) {
             std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-            return Status::Err(ErrorCode::MetalError, "Failed to create ephemeral MTLResidencySet: " + msg);
+            return Status::Err(ErrorCode::BackendError, "Failed to create ephemeral MTLResidencySet: " + msg);
         }
 
         for (uint32_t i = 0; i < kMaxResidencyShards; ++i) {
@@ -63,7 +63,7 @@ Status ResidencyManager::init(id<MTLDevice> device, uint64_t wired_budget_bytes)
             state_.shards[i] = [device_ newResidencySetWithDescriptor:desc error:&err];
             if (state_.shards[i] == nil) {
                 std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-                return Status::Err(ErrorCode::MetalError,
+                return Status::Err(ErrorCode::BackendError,
                                    "Failed to create MTLResidencySet shard " + std::to_string(i) + ": " + msg);
             }
             state_.shard_dirty[i] = false;

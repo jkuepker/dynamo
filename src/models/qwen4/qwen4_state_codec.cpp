@@ -34,7 +34,7 @@ constexpr uint64_t kKeyRowBytes = QW4_QSA_DIM * 2u;
 Status alloc_zeroed(MetalDevice& dev, uint64_t bytes, MetalBuffer* out) {
     Status st = dev.alloc_shared(std::max<uint64_t>(bytes, 16), 16384, out);
     if (!st.ok()) return st;
-    if (out->host_ptr == nullptr) return Status::Err(ErrorCode::MetalError, "qwen4 slot state: buffer not host visible");
+    if (out->host_ptr == nullptr) return Status::Err(ErrorCode::BackendError, "qwen4 slot state: buffer not host visible");
     std::memset(out->host_ptr, 0, static_cast<size_t>(out->size));
     return Status::Ok();
 }
@@ -71,7 +71,7 @@ Status Qwen4SlotState::create(MetalDevice& dev, const Qwen4Config& c, uint32_t m
     for (auto& kb : s->qsa_keys) {
         st = dev.alloc_unwired_shared(((uint64_t(s->qsa_groups_cap) * kKeyRowBytes + 16383u) / 16384u) * 16384u, &kb);
         if (!st.ok()) return st;
-        if (kb.host_ptr == nullptr) return Status::Err(ErrorCode::MetalError, "qwen4 slot state: qsa keys not host visible");
+        if (kb.host_ptr == nullptr) return Status::Err(ErrorCode::BackendError, "qwen4 slot state: qsa keys not host visible");
     }
     s->reset(c.eos_id);
     *out = std::move(s);
