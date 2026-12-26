@@ -204,6 +204,83 @@ struct Qw4Nd16DynConvParams {
     qw4_nd16_u32 pad1;
 };
 
+// P6W fused ND16 kernels (rollback DYNAMO_NO_P6W_ND16_OPT=1):
+// 1. qw4_nd16_rmsnorm_wht128: RMSNorm + optional y store + WHT-128 -> rot_out (0-bit == rmsnorm + wht128_rows).
+struct Qw4Nd16RmsNormWhtParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 dim;
+    qw4_nd16_u32 x_stride;
+    qw4_nd16_u32 y_stride;
+    qw4_nd16_u32 rot_stride;
+    qw4_nd16_f32 eps;
+    qw4_nd16_u32 add_one;
+    qw4_nd16_u32 write_y;    // 1: also write normalized BF16 y; 0: rot_out only
+    qw4_nd16_u32 sign_mode;
+    qw4_nd16_u32 seed_lo;
+    qw4_nd16_u32 seed_hi;
+    qw4_nd16_u32 _pad0;
+};
+
+// 2. qw4_nd16_dyn_conv_wht128: branch-0 dyn_conv + WHT-128 -> rot_out (0-bit == dyn_conv + wht128_rows).
+struct Qw4Nd16DynConvWhtParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 H;
+    qw4_nd16_u32 group_size;
+    qw4_nd16_u32 G;
+    qw4_nd16_u32 branch;
+    qw4_nd16_u32 rot_stride;
+    qw4_nd16_u32 sign_mode;
+    qw4_nd16_u32 seed_lo;
+    qw4_nd16_u32 seed_hi;
+    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 _pad1;
+    qw4_nd16_u32 _pad2;
+};
+
+// 3. qw4_nd16_swiglu_wht128: SwiGLU + WHT-128 -> rot_out (0-bit == swiglu + wht128_rows).
+struct Qw4Nd16SwigluWhtParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 dim;
+    qw4_nd16_u32 rot_stride;
+    qw4_nd16_u32 sign_mode;
+    qw4_nd16_u32 seed_lo;
+    qw4_nd16_u32 seed_hi;
+    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 _pad1;
+};
+
+// 4. qw4_nd16_shortlist_nax_top2 + qw4_nd16_shortlist_top2_reduce: fused sg128 shortlist GEMM + block top-2 / sum_exp.
+// Each (row, block) writes one 32-byte summary into the existing logits_ buffer (n_blocks = ceil(V_s / 128)).
+struct Qw4Nd16ShortlistBlock {
+    qw4_nd16_f32 v0;
+    qw4_nd16_f32 v1;
+    qw4_nd16_f32 sum_exp;
+    qw4_nd16_u32 i0;
+    qw4_nd16_u32 i1;
+    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 _pad1;
+    qw4_nd16_u32 _pad2;
+};
+
+struct Qw4Nd16ShortlistReduceParams {
+    qw4_nd16_u32 rows;
+    qw4_nd16_u32 V_s;
+    qw4_nd16_u32 n_blocks;
+    qw4_nd16_u32 _pad0;
+};
+
+// 5. qw4_nd16_sk_reduce: reduces split-K FP32 partials [S, M, N] -> BF16/F32/RESIDUAL y [M, y_stride].
+struct Qw4Nd16SkReduceParams {
+    qw4_nd16_u32 M;
+    qw4_nd16_u32 N;
+    qw4_nd16_u32 S;
+    qw4_nd16_u32 y_stride;
+    qw4_nd16_u32 mode;
+    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 _pad1;
+    qw4_nd16_u32 _pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Qw4Nd16GroupRmsParams) == 16, "Qw4Nd16GroupRmsParams layout");
 static_assert(sizeof(Qw4Nd16RmsNormParams) == 32, "Qw4Nd16RmsNormParams layout");
@@ -217,6 +294,12 @@ static_assert(sizeof(Qw4Nd16WhtParams) == 32, "Qw4Nd16WhtParams layout");
 static_assert(sizeof(Qw4Nd16CopyParams) == 16, "Qw4Nd16CopyParams layout");
 static_assert(sizeof(Qw4Nd16DynConvParams) == 32, "Qw4Nd16DynConvParams layout");
 static_assert(sizeof(Qw4Nd16EmbedCarryParams) == 48, "Qw4Nd16EmbedCarryParams layout");
+static_assert(sizeof(Qw4Nd16RmsNormWhtParams) == 48, "Qw4Nd16RmsNormWhtParams layout");
+static_assert(sizeof(Qw4Nd16DynConvWhtParams) == 48, "Qw4Nd16DynConvWhtParams layout");
+static_assert(sizeof(Qw4Nd16SwigluWhtParams) == 32, "Qw4Nd16SwigluWhtParams layout");
+static_assert(sizeof(Qw4Nd16ShortlistBlock) == 32, "Qw4Nd16ShortlistBlock layout");
+static_assert(sizeof(Qw4Nd16ShortlistReduceParams) == 16, "Qw4Nd16ShortlistReduceParams layout");
+static_assert(sizeof(Qw4Nd16SkReduceParams) == 32, "Qw4Nd16SkReduceParams layout");
 #endif
 
 QW4_ND16_NS_END

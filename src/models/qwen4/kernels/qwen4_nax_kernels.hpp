@@ -185,6 +185,9 @@ struct Qwen4NaxOpts {
     //               to bq2g8 run qw4_attn_prefill_nax_sparse_bq2g8_p6r instead — bit-identical outputs, parallel
     //               union + prefetched gather (off: bq2g8).
     bool     p6r_qsa16k_v2      = true;  // !DYNAMO_NO_P6R_QSA16K_V2
+    //   p6w_hc_d16: (0-bit == T64x64) widen 16-row HcDownAct16x64 to R <= 512, HcInjActR1 to R <= 256, and
+    //               HcUpMix16x64 to R <= 128 so short prompt passes (pf_128 / pf_256) fill all 40 M5 Max cores.
+    bool     p6w_hc_d16         = true;  // !DYNAMO_NO_P6W_HC_D16
 };
 
 // ---------------------------------------------------------------------------------------------------------

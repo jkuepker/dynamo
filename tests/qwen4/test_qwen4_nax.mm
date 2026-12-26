@@ -7921,6 +7921,99 @@ void test_p6u_bf16_1pass() {
     }
 }
 
+// =========================================================================================================
+// P6W (test `p6w_a8_gu_only` (G0)): A8 gate_up -> exact BF16 h~ -> exact BF16 down_proj
+// (`qw4_dq_moe_nax_gate_up_gather_bm{16,32}_a8bf_{i8,i4}` + `dq_nax_p6p_dn_`).
+// Property test against the 0xFF-poisoned workspace (guarantees both hs AND ys are 100% written & finite —
+// prevents the duplicate-branch down_proj-skip bug class forever) and checks numerical agreement vs BF16 P6U.
+// =========================================================================================================
+void test_p6w_a8_gu_only() {
+    std::printf("\n== P6W A8 gate_up-only -> exact BF16 down_proj (bm16 / bm32 a8bf) G0 + property tests ==\n");
+    if (!K().init_dq_nax(*g_gpu->dev).ok() || !K().dq_moe_nax_uses_a8_gu_only(2048u, 512u)) {
+        skip("dq_moe_nax P6W a8bf route unavailable (no Metal 4 NAX metallib)");
+        return;
+    }
+    report(!K().dq_moe_nax_uses_a8_gu_only(4096u, 512u),
+           "p6w_a8_gu_only gated off for d_model = 4096 (KG > 16)");
+    const P6uCfg cases[] = {
+        {16u, 384u, 256u, 37u, 448u, 8u, 4u, 4u, 8u, 1u, true, true},   // odd KG=3, x_stride > D, mixed i8/i4
+        {8u, 128u, 128u, 21u, 128u, 4u, 8u, 8u, 4u, 2u, true, true},    // KG=1, sign_mode=2
+        {64u, 2048u, 512u, 64u, 2048u, 4u, 4u, 8u, 8u, 2u, true, false},// Qwen4-35B DynamoQ (gu i4, dn i8)
+        {64u, 2048u, 512u, 256u, 2048u, 8u, 8u, 8u, 8u, 2u, false, false}, // uniform i8
+    };
+    for (const P6uCfg& c : cases) {
+        for (bool bf : {false, true}) {
+            DqMoeSet S;
+            make_dq_moe(&S, c.E, c.D, c.I, c.gu_a, c.gu_b, c.dn_a, c.dn_b, bf);
+            const DqMoeRoute r = make_dq_route(c.T, c.E, c.D, c.xs, c.hot, c.invalid);
+            DqMoeRun R;
+            setup_dq_run(&R, S, r, c.sign_mode);
+
+            // Reference: exact BF16 dq_moe_nax.
+            KOptsGuard og;
+            P6uOut ref;
+            if (!p6u_run(R, S, &ref)) return;
+
+            // Quantize r.xt (BF16 [T, xs]) -> per-128-block int8 x_q + float x_sx (exact recipe of wht128_i8s_prefill).
+            const uint32_t KG = c.D / 128u;
+            Buf xq = make_buf(size_t(c.T) * c.xs);
+            Buf xsx = make_buf(size_t(c.T) * KG * sizeof(float));
+            const auto* xt = r.xt.as<uint16_t>();
+            auto* qp = xq.as<int8_t>();
+            auto* sp = xsx.as<float>();
+            for (uint32_t t = 0; t < c.T; ++t) {
+                for (uint32_t b = 0; b < KG; ++b) {
+                    float amax = 0.0f;
+                    for (uint32_t j = 0; j < 128u; ++j) {
+                        amax = std::max(amax, std::fabs(bf2f(xt[size_t(t) * c.xs + b * 128u + j])));
+                    }
+                    const float sc = amax / 127.0f;
+                    sp[size_t(t) * KG + b] = sc;
+                    for (uint32_t j = 0; j < 128u; ++j) {
+                        const float v = bf2f(xt[size_t(t) * c.xs + b * 128u + j]);
+                        const float qf = sc > 0.0f ? std::clamp(std::rint(v / sc), -127.0f, 127.0f) : 0.0f;
+                        qp[size_t(t) * c.xs + b * 128u + j] = static_cast<int8_t>(qf);
+                    }
+                }
+            }
+
+            R.a.a8 = true;
+            R.a.a8_gu_only = true;
+            R.a.x_q = xq.view();
+            R.a.x_sx = xsx.view();
+            R.a.xq_stride = c.xs;
+
+            for (uint32_t bm : {16u, 32u}) {
+                Qwen4KernelOpts o = K().opts();
+                o.p6r_a8_gu_bm = bm;
+                K().set_opts(o);
+                P6uOut got;
+                if (!p6u_run(R, S, &got)) return;
+                size_t unw_hs = 0, unw_ys = 0, nonfin = 0;
+                double d2 = 0.0, n2 = 0.0, dot = 0.0, g2 = 0.0;
+                for (size_t i = 0; i < size_t(got.nvalid) * c.I; ++i) unw_hs += got.hs[i] == 0xFFFFu;
+                for (size_t i = 0; i < size_t(got.nvalid) * c.D; ++i) {
+                    unw_ys += got.ys[i] == 0xFFFFu;
+                    const float rf = bf2f(ref.ys[i]);
+                    const float gf = bf2f(got.ys[i]);
+                    if (!std::isfinite(gf)) ++nonfin;
+                    const double df = double(gf) - double(rf);
+                    d2 += df * df;
+                    n2 += double(rf) * double(rf);
+                    g2 += double(gf) * double(gf);
+                    dot += double(rf) * double(gf);
+                }
+                const double rel = n2 > 0.0 ? std::sqrt(d2 / n2) : std::sqrt(d2);
+                const double cos = (n2 > 0.0 && g2 > 0.0) ? (dot / std::sqrt(n2 * g2)) : 1.0;
+                const bool idx_ok = got.inv == ref.inv && got.sorted == ref.sorted && got.nvalid == ref.nvalid;
+                report(idx_ok && unw_hs == 0u && unw_ys == 0u && nonfin == 0u && rel < 3.5e-2 && cos > 0.999,
+                       "p6w_a8_gu_only bm=%u E=%u D=%u I=%u T=%u bf=%d: unw_hs=%zu unw_ys=%zu nonfin=%zu rel=%.4e cos=%.6f",
+                       bm, c.E, c.D, c.I, c.T, int(bf), unw_hs, unw_ys, nonfin, rel, cos);
+            }
+        }
+    }
+}
+
 // Paired ABBA (`test_qwen4_nax p6u_bf16_1pass_bench`): Qwen4-35B-A3B routed MoE (E = 256, top-8, D = 2048, I = 512,
 // dn = i8), uniform gate_up i8 | i4, FP16 / BF16 scales, M = 128 .. 4096. gate_up alone: P6P (B) vs bm16_p6u /
 // bm16k1_p6u / bm32_p6u (A) on their own scanned tile lists; full routed MoE (scan + bucket + gate_up + down) via
@@ -8113,6 +8206,7 @@ int main(int argc, char** argv) {
             {"p6r_gdn", test_p6r_gdn, false},
             {"p6u_bf16_1pass", test_p6u_bf16_1pass, false},
             {"p6u_bf16_1pass_bench", test_p6u_bf16_1pass_bench, true},
+            {"p6w_a8_gu_only", test_p6w_a8_gu_only, false},
         };
         int ran = 0;
         for (const T& t : tests) {

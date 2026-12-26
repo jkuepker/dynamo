@@ -1773,7 +1773,10 @@ struct DqMoeNaxArgs {
     uint32_t   bucket_mask_dn = 0;  // 0 => use bucket_mask
     // P6q native A8 (int8 activations; LOSSY, FAST tier). Used only when dq_moe_nax_uses_a8(d_model, d_ff); otherwise
     // the call runs the BF16 route on `xt` (which therefore stays REQUIRED, the rollback input).
-    bool       a8        = false;
+    // P6w a8_gu_only: A8 int8 x {i8, i4} on routed gate_up ONLY, writing exact BF16 h~ into the exact BF16 down_proj
+    // (eliminates post-SwiGLU h~ outlier quantization while keeping the gate_up A8 speedup).
+    bool       a8         = false;
+    bool       a8_gu_only = false;
     BufferView x_q;            // INT8 [tokens, xq_stride] x~ quantized per 128-block (dyn_dq_wht128_i8s_prefill recipe)
     BufferView x_sx;           // F32  [tokens, d_model / 128] per-block scales (max|x~| / 127)
     uint32_t   xq_stride = 0;  // 0 => d_model (bytes, % 16 == 0)
@@ -2269,6 +2272,7 @@ public:
     // P6q: dq_moe_nax(a.a8 = true) runs the native A8 gate_up + A8 down on the P6K BM 16 gate_up + P6J BM 32 down tile
     // route (d_model <= 2048, d_ff <= 1024).
     bool dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noexcept;
+    bool dq_moe_nax_uses_a8_gu_only(uint32_t d_model, uint32_t d_ff) const noexcept;
     // P6r: tile rows of the V2 A8 gate_up dq_moe_nax(a8) runs for this routing size (16 | 32), 0 = P6Q gate_up (V2
     // rolled back / unavailable).
     uint32_t dq_moe_nax_a8_v2_bm(uint32_t n_assign, uint32_t n_experts) const noexcept;
@@ -2461,6 +2465,9 @@ private:
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu16_{};  // qw4_dq_moe_nax_gate_up_gather_bm16_a8v2_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6r_a8_gu32_{};  // qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_{i8,i4} (init_dq_nax)
     bool                         dq_nax_p6r_a8_ok_ = false;
+    std::array<MetalPipeline, 2> dq_nax_p6w_a8bf_gu16_{}; // qw4_dq_moe_nax_gate_up_gather_bm16_a8bf_{i8,i4} (init_dq_nax)
+    std::array<MetalPipeline, 2> dq_nax_p6w_a8bf_gu32_{}; // qw4_dq_moe_nax_gate_up_gather_bm32_a8bf_{i8,i4} (init_dq_nax)
+    bool                         dq_nax_p6w_a8bf_ok_ = false;
     std::array<MetalPipeline, 2> dq_nax_p6u_gu16_{};    // qw4_dq_moe_nax_gate_up_gather_bm16_p6u_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6u_gu16k1_{};  // qw4_dq_moe_nax_gate_up_gather_bm16k1_p6u_{i8,i4} (init_dq_nax)
     std::array<MetalPipeline, 2> dq_nax_p6u_gu32_{};    // qw4_dq_moe_nax_gate_up_gather_bm32_p6u_{i8,i4} (init_dq_nax)

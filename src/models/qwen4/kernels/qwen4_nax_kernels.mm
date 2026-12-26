@@ -192,6 +192,7 @@ Status Qwen4NaxKernels::init(MetalDevice& dev) {
     opts_.p6r_qsa16k = env_flag("DYNAMO_P6R_QSA16K") && !env_flag("DYNAMO_NO_P6R_QSA16K");
     // Default on (0-bit == bq2g8, faster at every measured overlap); rollback DYNAMO_NO_P6R_QSA16K_V2=1.
     opts_.p6r_qsa16k_v2 = !env_flag("DYNAMO_NO_P6R_QSA16K_V2");
+    opts_.p6w_hc_d16 = !env_flag("DYNAMO_NO_P6W_HC_D16");
     // Opt-in DYNAMO_P6R_GDN_MIXED=1: FP16 intra-chunk NAX regressed tiny long330 max_abs (1.56e-2 > 1.398e-2); test live
     // before promoting.
     opts_.p6r_gdn_mixed = env_flag("DYNAMO_P6R_GDN_MIXED") && !env_flag("DYNAMO_NO_P6R_GDN_MIXED");
@@ -873,10 +874,11 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
         const std::array<BufferView, 3> b = {a.normed, a.w_down, a.ws};
         encode(s, pipeline(NaxKernel::HcDownPart16x64), ceil_div(a.rank, 64u), tiles_m, S, 128, b, p);
     } else {
-        // Single-pass down. Small passes (rows <= kHcNaxSmallRows) use the 16-row tile even when T64x64 is pinned:
-        // 4x the threadgroups, same per-row bits (G0: 0-bit vs the dense 64x64 down + row invariance across the
-        // threshold, M = 64 vs M = 101).
-        const bool d16 = t16 || R <= kHcNaxSmallRows;
+        // Single-pass down. Small passes use the 16-row tile even when T64x64 is pinned: 4x the threadgroups, same
+        // per-row bits (G0: 0-bit vs the dense 64x64 down + row invariance across the threshold). P6W widens this to
+        // R <= 512 so pf_128 (32 vs 8 TGs) / pf_256 (64 vs 16 TGs) / pf_512 (128 vs 32 TGs) saturate 40 cores.
+        const uint32_t d16_max = opts_.p6w_hc_d16 ? 512u : kHcNaxSmallRows;
+        const bool d16 = t16 || R <= d16_max;
         const uint32_t dtm = ceil_div(R, d16 ? 16u : 64u);
         p.swz_log = dtm >= 8u ? 3u : (dtm >= 4u ? 2u : 0u);
         const std::array<BufferView, 3> b = {a.normed, a.w_down, a.a};
@@ -886,13 +888,13 @@ Status Qwen4NaxKernels::hc_read_nax(MetalCommandStream& s, const Qwen4Kernels& k
     if (a.has_inj) {
         // Same inputs as down_act, disjoint outputs: no barrier between the two.
         const std::array<BufferView, 3> b = {a.normed, a.w_inj, a.inj};
-        const bool r1 = R <= kHcNaxSmallRows;
+        const bool r1 = R <= (opts_.p6w_hc_d16 ? 256u : kHcNaxSmallRows);
         encode(s, pipeline(r1 ? NaxKernel::HcInjActR1 : NaxKernel::HcInjAct), r1 ? R : ceil_div(R, kHcNaxInjRows), 1, 1,
                a.hc_count * 32u, b, p);
     }
     barrier(s);
     // Up-mix variant by pass size (bit-identical either way): 16-row tiles for small passes, 32-row tiles otherwise.
-    const bool u16 = R <= kHcNaxSmallRows;
+    const bool u16 = R <= (opts_.p6w_hc_d16 ? 128u : kHcNaxSmallRows);
     // Producer / consumer up-mix: BM x 128 tiles (BM = 16 | 32), (producers + 4 consumers) simdgroups.
     const uint32_t ubm = u16 ? kHcNaxUpBm16 : kHcNaxUpBm64;
     const uint32_t utm = ceil_div(R, ubm);

@@ -4592,6 +4592,76 @@ int main(int argc, char** argv) {
     test_torch_to_cpp_nd16_parity(g, repo_root, repo_root / ".worktrees" / "nd16_parity_test");
     test_engine_nax_draft16_and_tap_dump(repo_root, repo_root / ".worktrees" / "nd16_e2e_test");
 
+    // P6W property test: fused shortlist_nax_top2 + A8/Split-K block parity vs exact-BF16 oracle (v1 & v2 dyn-conv).
+    {
+        for (bool dyn_conv : {false, true}) {
+            NaxDraft16Config cfg{};
+            cfg.layers = 2u;
+            cfg.hidden = 512u;
+            cfg.heads = 4u;
+            cfg.kv_heads = 2u;
+            cfg.inter = 1024u;
+            cfg.shortlist_size = 512u;
+            cfg.block_size = 16u;
+            cfg.has_dyn_conv = dyn_conv;
+            cfg.conv_kp_dim = dyn_conv ? 256u : 0u;
+            cfg.conv_group_size = dyn_conv ? 8u : 0u;
+            cfg.direct_kv_ingest = dyn_conv;
+            std::unique_ptr<Qwen4NaxDraft16> nd;
+            CHECK_OK(Qwen4NaxDraft16::create_synthetic_for_bench(*g.dev, cfg, false, &nd));
+            auto* x0p = static_cast<uint16_t*>(nd->x0_scratch().host_ptr);
+            std::mt19937 rng(dyn_conv ? 6021u : 6011u);
+            std::normal_distribution<float> dist(0.0f, 0.5f);
+            for (size_t i = 0; i < size_t(cfg.block_size) * cfg.hidden; ++i) {
+                x0p[i] = f32_to_bf16_u16(dist(rng));
+            }
+            auto run_blk = [&](bool fused_top2, bool use_a8, std::vector<int32_t>* ids, std::vector<float>* probs,
+                               std::vector<uint16_t>* hf) {
+                nd->reset_slot(0, 0);
+                CHECK_OK(g.s->begin_frame());
+                CHECK_OK(nd->encode_block(*g.s, 0, nd->x0_scratch(), 0, cfg.block_size, nullptr, nullptr, fused_top2,
+                                          use_a8));
+                uint64_t ev = 0;
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+                const uint32_t out_r = cfg.block_size - cfg.output_row_offset;
+                ids->assign(nd->top_ids_host(), nd->top_ids_host() + size_t(out_r) * 2u);
+                probs->assign(nd->top_probs_host(), nd->top_probs_host() + size_t(out_r) * 2u);
+                const uint16_t* hp = nd->hfinal_host();
+                hf->assign(hp, hp + size_t(cfg.block_size) * cfg.hidden);
+            };
+            std::vector<int32_t> id_ref, id_ft2, id_a8;
+            std::vector<float> pr_ref, pr_ft2, pr_a8;
+            std::vector<uint16_t> hf_ref, hf_ft2, hf_a8;
+            run_blk(false, false, &id_ref, &pr_ref, &hf_ref);
+            run_blk(true,  false, &id_ft2, &pr_ft2, &hf_ft2);
+            run_blk(true,  true,  &id_a8,  &pr_a8,  &hf_a8);
+
+            // Fused shortlist_nax_top2 (BF16) must preserve hfinal bit-exact and match top_ids / top_probs tightly.
+            float max_dp = 0.0f;
+            for (size_t i = 0; i < pr_ref.size(); ++i) max_dp = std::max(max_dp, std::fabs(pr_ref[i] - pr_ft2[i]));
+            CHECK(hf_ref == hf_ft2 && id_ref == id_ft2 && max_dp <= 1e-4f);
+
+            // A8 + Split-K S=4 must be finite, non-degenerate, and numerically close to exact BF16 (catches sk_part_ races).
+            double d2 = 0.0, n2 = 0.0, g2 = 0.0, dot = 0.0;
+            size_t nonfin = 0;
+            for (size_t i = 0; i < hf_ref.size(); ++i) {
+                const float rf = bf16_u16_to_f32(hf_ref[i]);
+                const float gf = bf16_u16_to_f32(hf_a8[i]);
+                if (!std::isfinite(gf)) ++nonfin;
+                const double df = double(gf) - double(rf);
+                d2 += df * df; n2 += double(rf) * double(rf); g2 += double(gf) * double(gf); dot += double(rf) * double(gf);
+            }
+            const double rel = n2 > 0.0 ? std::sqrt(d2 / n2) : std::sqrt(d2);
+            const double cos = (n2 > 0.0 && g2 > 0.0) ? (dot / std::sqrt(n2 * g2)) : 1.0;
+            size_t top1_match = 0;
+            for (size_t r = 0; r < id_ref.size(); r += 2u) top1_match += (id_ref[r] == id_a8[r]);
+            std::printf("[p6w] nd16 dyn=%d: fused_top2 max|dp|=%.2e | a8+sk rel=%.4e cos=%.5f top1=%zu/%zu nonfin=%zu\n",
+                        int(dyn_conv), max_dp, rel, cos, top1_match, id_ref.size() / 2u, nonfin);
+            CHECK(nonfin == 0u && rel < 8e-2 && cos > 0.997);
+        }
+    }
+
     if (do_bench) {
         bench_nd16_35b(g);
     }

@@ -409,6 +409,221 @@ kernel void qw4_nd16_shortlist_top2(
     }
 }
 
+// =========================================================================================================
+// P6W fused ND16 ops (IEEE-strict): rmsnorm_wht128, dyn_conv_wht128, swiglu_wht128, shortlist_top2_reduce
+// =========================================================================================================
+kernel void qw4_nd16_rmsnorm_wht128(
+    device const ushort*             x         [[buffer(0)]],
+    device const ushort*             w         [[buffer(1)]],
+    device const uint*               sign_bits [[buffer(2)]],
+    device ushort*                   y         [[buffer(3)]],
+    device ushort*                   rot_out   [[buffer(4)]],
+    constant Qw4Nd16RmsNormWhtParams& p        [[buffer(5)]],
+    uint                             r         [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]],
+    uint                             sg        [[simdgroup_index_in_threadgroup]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_ss[8];
+    if (r >= p.rows) {
+        return;
+    }
+    device const ushort* xr = x + ulong(r) * p.x_stride;
+    device ushort*       yr = y + ulong(r) * p.y_stride;
+    device ushort*       rr = rot_out + ulong(r) * p.rot_stride;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < p.dim; c += 256u) {
+        const float v = nd16_bf2f(xr[c]);
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        tg_ss[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) {
+        tot += tg_ss[s];
+    }
+    const float inv = precise::rsqrt(tot / float(p.dim) + p.eps);
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint nblk = p.dim / 128u;
+    for (uint b = sg; b < nblk; b += 8u) {
+        const uint k0 = b * 128u + 4u * lane;
+        const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+        const ushort4 x4 = *reinterpret_cast<device const ushort4*>(xr + k0);
+        const ushort4 w4 = *reinterpret_cast<device const ushort4*>(w + k0);
+        const ushort xv[4] = {x4.x, x4.y, x4.z, x4.w};
+        const ushort wv[4] = {w4.x, w4.y, w4.z, w4.w};
+        ushort yv[4];
+        float  v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            const float wt = (p.add_one != 0u) ? (1.0f + nd16_bf2f(wv[i])) : nd16_bf2f(wv[i]);
+            const ushort yb = nd16_f2bf(nd16_rA(nd16_bf2f(xv[i]) * inv) * wt);
+            yv[i] = yb;
+            v[i] = dq_sign_apply(nd16_bf2f(yb), (sb >> i) & 1u);
+        }
+        if (p.write_y != 0u) {
+            *reinterpret_cast<device ushort4*>(yr + k0) = ushort4(yv[0], yv[1], yv[2], yv[3]);
+        }
+        dyn_wht128_sg<false>(v, lane);
+        *reinterpret_cast<device ushort4*>(rr + k0) = ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
+    }
+}
+
+kernel void qw4_nd16_dyn_conv_wht128(
+    device const ushort*             x         [[buffer(0)]],
+    device const ushort*             dyn       [[buffer(1)]],
+    device const ushort*             base      [[buffer(2)]],
+    device const uint*               sign_bits [[buffer(3)]],
+    device ushort*                   rot_out   [[buffer(4)]],
+    constant Qw4Nd16DynConvWhtParams& p        [[buffer(5)]],
+    uint2                            tg        [[threadgroup_position_in_grid]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    const uint k0 = tg.x * 128u + 4u * lane;
+    const uint t  = tg.y;
+    if (t >= p.rows || k0 >= p.H) {
+        return;
+    }
+    const ulong drow = ulong(t) * 4u * p.G + ulong(2u * p.branch) * p.G;
+    const ulong brow = ulong(2u * p.branch) * p.H;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    float v[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint ch = k0 + i;
+        const uint g  = ch / p.group_size;
+        const float k_0 = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
+        float acc = k_0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
+        if (t > 0u) {
+            const float k_1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
+            acc = acc + k_1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
+        }
+        v[i] = dq_sign_apply(nd16_rA(acc), (sb >> i) & 1u);
+    }
+    dyn_wht128_sg<false>(v, lane);
+    *reinterpret_cast<device ushort4*>(rot_out + ulong(t) * ulong(p.rot_stride) + k0) =
+        ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
+}
+
+kernel void qw4_nd16_swiglu_wht128(
+    device const ushort*            g         [[buffer(0)]],
+    device const ushort*            u         [[buffer(1)]],
+    device const uint*              sign_bits [[buffer(2)]],
+    device ushort*                  rot_out   [[buffer(3)]],
+    constant Qw4Nd16SwigluWhtParams& p        [[buffer(4)]],
+    uint2                           tg        [[threadgroup_position_in_grid]],
+    uint                            lane      [[thread_index_in_simdgroup]])
+{
+    const uint k0 = tg.x * 128u + 4u * lane;
+    const uint r  = tg.y;
+    if (r >= p.rows || k0 >= p.dim) {
+        return;
+    }
+    const ulong idx  = ulong(r) * p.dim + k0;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    const ushort4 g4 = *reinterpret_cast<device const ushort4*>(g + idx);
+    const ushort4 u4 = *reinterpret_cast<device const ushort4*>(u + idx);
+    const ushort gv_arr[4] = {g4.x, g4.y, g4.z, g4.w};
+    const ushort uv_arr[4] = {u4.x, u4.y, u4.z, u4.w};
+    float v[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        const float gv = nd16_bf2f(gv_arr[i]);
+        const float sg = nd16_rA(gv / (1.0f + precise::exp(-gv)));
+        const float h  = nd16_rA(sg * nd16_bf2f(uv_arr[i]));
+        v[i] = dq_sign_apply(h, (sb >> i) & 1u);
+    }
+    dyn_wht128_sg<false>(v, lane);
+    *reinterpret_cast<device ushort4*>(rot_out + ulong(r) * ulong(p.rot_stride) + k0) =
+        ushort4(dq_f2bf(v[0]), dq_f2bf(v[1]), dq_f2bf(v[2]), dq_f2bf(v[3]));
+}
+
+kernel void qw4_nd16_shortlist_top2_reduce(
+    device const Qw4Nd16ShortlistBlock* blocks    [[buffer(0)]],
+    device const uint*                  lut       [[buffer(1)]],
+    device int*                         top_ids   [[buffer(2)]],
+    device float*                       top_probs [[buffer(3)]],
+    constant Qw4Nd16ShortlistReduceParams& p      [[buffer(4)]],
+    uint                                r         [[threadgroup_position_in_grid]],
+    uint                                tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup float tg_v0[256];
+    threadgroup uint  tg_i0[256];
+    threadgroup float tg_v1[256];
+    threadgroup uint  tg_i1[256];
+    threadgroup float tg_sum[256];
+
+    if (r >= p.rows) {
+        return;
+    }
+    device const Qw4Nd16ShortlistBlock* row_blk = blocks + ulong(r) * ulong(p.n_blocks);
+
+    float v0 = -INFINITY, v1 = -INFINITY;
+    uint  i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu;
+    auto push = [&](float v, uint idx) {
+        if (v > v0 || (v == v0 && idx < i0)) {
+            v1 = v0; i1 = i0;
+            v0 = v;  i0 = idx;
+        } else if (v > v1 || (v == v1 && idx < i1)) {
+            v1 = v;  i1 = idx;
+        }
+    };
+
+    for (uint b = tid; b < p.n_blocks; b += 256u) {
+        const Qw4Nd16ShortlistBlock blk = row_blk[b];
+        if (blk.i0 < p.V_s) push(blk.v0, blk.i0);
+        if (blk.i1 < p.V_s) push(blk.v1, blk.i1);
+    }
+    tg_v0[tid] = v0; tg_i0[tid] = i0;
+    tg_v1[tid] = v1; tg_i1[tid] = i1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            push(tg_v0[tid + stride], tg_i0[tid + stride]);
+            push(tg_v1[tid + stride], tg_i1[tid + stride]);
+            tg_v0[tid] = v0; tg_i0[tid] = i0;
+            tg_v1[tid] = v1; tg_i1[tid] = i1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float mx = tg_v0[0];
+    float local_sum = 0.0f;
+    if (mx > -INFINITY) {
+        for (uint b = tid; b < p.n_blocks; b += 256u) {
+            const Qw4Nd16ShortlistBlock blk = row_blk[b];
+            if (blk.sum_exp > 0.0f && blk.v0 > -INFINITY) {
+                local_sum += blk.sum_exp * precise::exp(blk.v0 - mx);
+            }
+        }
+    }
+    tg_sum[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            tg_sum[tid] += tg_sum[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const float invZ = (tg_sum[0] > 0.0f) ? (1.0f / tg_sum[0]) : 0.0f;
+        const uint si0 = tg_i0[0];
+        const uint si1 = (tg_i1[0] < p.V_s) ? tg_i1[0] : si0;
+        top_ids[ulong(r) * 2u + 0u] = (si0 < p.V_s) ? int(lut[si0]) : -1;
+        top_ids[ulong(r) * 2u + 1u] = (si1 < p.V_s) ? int(lut[si1]) : -1;
+        top_probs[ulong(r) * 2u + 0u] = (si0 < p.V_s) ? (precise::exp(tg_v0[0] - mx) * invZ) : 0.0f;
+        top_probs[ulong(r) * 2u + 1u] = (tg_i1[0] < p.V_s) ? (precise::exp(tg_v1[0] - mx) * invZ) : 0.0f;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // qw4_nd16_wht128_rows: pre-rotates [rows, cols] BF16 -> [rows, out_stride] rA(H_128(sigma * x)) BF16.
 // Grid (cols / 128, rows) x 32 threads (1 simdgroup per 128-col chunk, zero threadgroup barriers).
@@ -696,4 +911,213 @@ kernel void qw4_nd16_embed_carry(
     }
     const float base = (1.0f - p.beta) * nd16_bf2f(em_bits);
     *out = nd16_f2bf(fma(p.beta, acc, base));
+}
+
+// =========================================================================================================
+// Phase W (P6W): A8 (int8 x int4 -> int32) ND16 activation quantizers & split-K reduce (IEEE-strict).
+// Exact same per-128-block symmetric int8 recipe as dyn_dq_wht128_i8s_prefill (s = max|v| / 127, [-127, 127]).
+// =========================================================================================================
+static inline void nd16_store_q8_block(thread const float* v, device char* q_out, device float* sx_out,
+                                       ulong q_row_off, ulong sx_row_off, uint b, uint lane) {
+    const float amax = simd_max(max(max(fabs(v[0]), fabs(v[1])), max(fabs(v[2]), fabs(v[3]))));
+    const float s = amax / 127.0f;
+    char o[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        o[i] = (s > 0.0f) ? char(clamp(rint(v[i] / s), -127.0f, 127.0f)) : char(0);
+    }
+    *reinterpret_cast<device char4*>(q_out + q_row_off + ulong(b) * 128ul + 4ul * lane) =
+        char4(o[0], o[1], o[2], o[3]);
+    if (lane == 0u) {
+        sx_out[sx_row_off + b] = s;
+    }
+}
+
+kernel void qw4_nd16_wht128_q8_rows(
+    device const ushort*       x         [[buffer(0)]],
+    device const uint*         sign_bits [[buffer(1)]],
+    device char*               q_out     [[buffer(2)]],
+    device float*              sx_out    [[buffer(3)]],
+    constant Qw4Nd16WhtParams& p         [[buffer(4)]],
+    uint2                      tg        [[threadgroup_position_in_grid]],
+    uint                       lane      [[thread_index_in_simdgroup]])
+{
+    const uint kb = tg.x;
+    const uint r  = tg.y;
+    const uint k0 = kb * 128u;
+    if (r >= p.rows || k0 >= p.cols) {
+        return;
+    }
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    dq_wht_load_rotate<128u>(v, x, false, ulong(r) * ulong(p.x_stride), k0, p.sign_mode, sign_bits, seed, lane);
+    const uint nblk = p.cols / 128u;
+    nd16_store_q8_block(v, q_out, sx_out, ulong(r) * ulong(p.out_stride), ulong(r) * ulong(nblk), kb, lane);
+}
+
+kernel void qw4_nd16_rmsnorm_wht128_q8(
+    device const ushort*             x         [[buffer(0)]],
+    device const ushort*             w         [[buffer(1)]],
+    device const uint*               sign_bits [[buffer(2)]],
+    device ushort*                   y         [[buffer(3)]],
+    device char*                     q_out     [[buffer(4)]],
+    device float*                    sx_out    [[buffer(5)]],
+    constant Qw4Nd16RmsNormWhtParams& p        [[buffer(6)]],
+    uint                             r         [[threadgroup_position_in_grid]],
+    uint                             tid       [[thread_index_in_threadgroup]],
+    uint                             sg        [[simdgroup_index_in_threadgroup]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_ss[8];
+    if (r >= p.rows) {
+        return;
+    }
+    device const ushort* xr = x + ulong(r) * p.x_stride;
+    device ushort*       yr = y + ulong(r) * p.y_stride;
+
+    float ss = 0.0f;
+    for (uint c = tid; c < p.dim; c += 256u) {
+        const float v = nd16_bf2f(xr[c]);
+        ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        tg_ss[sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) {
+        tot += tg_ss[s];
+    }
+    const float inv = precise::rsqrt(tot / float(p.dim) + p.eps);
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint nblk = p.dim / 128u;
+    const ulong q_off = ulong(r) * ulong(p.rot_stride);
+    const ulong sx_off = ulong(r) * ulong(nblk);
+    for (uint b = sg; b < nblk; b += 8u) {
+        const uint k0 = b * 128u + 4u * lane;
+        const uint sb = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+        const ushort4 x4 = *reinterpret_cast<device const ushort4*>(xr + k0);
+        const ushort4 w4 = *reinterpret_cast<device const ushort4*>(w + k0);
+        const ushort xv[4] = {x4.x, x4.y, x4.z, x4.w};
+        const ushort wv[4] = {w4.x, w4.y, w4.z, w4.w};
+        ushort yv[4];
+        float  v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint i = 0u; i < 4u; ++i) {
+            const float wt = (p.add_one != 0u) ? (1.0f + nd16_bf2f(wv[i])) : nd16_bf2f(wv[i]);
+            const ushort yb = nd16_f2bf(nd16_rA(nd16_bf2f(xv[i]) * inv) * wt);
+            yv[i] = yb;
+            v[i] = dq_sign_apply(nd16_bf2f(yb), (sb >> i) & 1u);
+        }
+        if (p.write_y != 0u) {
+            *reinterpret_cast<device ushort4*>(yr + k0) = ushort4(yv[0], yv[1], yv[2], yv[3]);
+        }
+        dyn_wht128_sg<false>(v, lane);
+        nd16_store_q8_block(v, q_out, sx_out, q_off, sx_off, b, lane);
+    }
+}
+
+kernel void qw4_nd16_dyn_conv_wht128_q8(
+    device const ushort*             x         [[buffer(0)]],
+    device const ushort*             dyn       [[buffer(1)]],
+    device const ushort*             base      [[buffer(2)]],
+    device const uint*               sign_bits [[buffer(3)]],
+    device char*                     q_out     [[buffer(4)]],
+    device float*                    sx_out    [[buffer(5)]],
+    constant Qw4Nd16DynConvWhtParams& p        [[buffer(6)]],
+    uint2                            tg        [[threadgroup_position_in_grid]],
+    uint                             lane      [[thread_index_in_simdgroup]])
+{
+    const uint kb = tg.x;
+    const uint k0 = kb * 128u + 4u * lane;
+    const uint t  = tg.y;
+    if (t >= p.rows || k0 >= p.H) {
+        return;
+    }
+    const ulong drow = ulong(t) * 4u * p.G + ulong(2u * p.branch) * p.G;
+    const ulong brow = ulong(2u * p.branch) * p.H;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    float v[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint ch = k0 + i;
+        const uint g  = ch / p.group_size;
+        const float k_0 = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
+        float acc = k_0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
+        if (t > 0u) {
+            const float k_1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
+            acc = acc + k_1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
+        }
+        v[i] = dq_sign_apply(nd16_rA(acc), (sb >> i) & 1u);
+    }
+    dyn_wht128_sg<false>(v, lane);
+    const uint nblk = p.H / 128u;
+    nd16_store_q8_block(v, q_out, sx_out, ulong(t) * ulong(p.rot_stride), ulong(t) * ulong(nblk), kb, lane);
+}
+
+kernel void qw4_nd16_swiglu_wht128_q8(
+    device const ushort*            g         [[buffer(0)]],
+    device const ushort*            u         [[buffer(1)]],
+    device const uint*              sign_bits [[buffer(2)]],
+    device char*                    q_out     [[buffer(3)]],
+    device float*                   sx_out    [[buffer(4)]],
+    constant Qw4Nd16SwigluWhtParams& p        [[buffer(5)]],
+    uint2                           tg        [[threadgroup_position_in_grid]],
+    uint                            lane      [[thread_index_in_simdgroup]])
+{
+    const uint kb = tg.x;
+    const uint k0 = kb * 128u + 4u * lane;
+    const uint r  = tg.y;
+    if (r >= p.rows || k0 >= p.dim) {
+        return;
+    }
+    const ulong idx  = ulong(r) * p.dim + k0;
+    const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
+    const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    const ushort4 g4 = *reinterpret_cast<device const ushort4*>(g + idx);
+    const ushort4 u4 = *reinterpret_cast<device const ushort4*>(u + idx);
+    const ushort gv_arr[4] = {g4.x, g4.y, g4.z, g4.w};
+    const ushort uv_arr[4] = {u4.x, u4.y, u4.z, u4.w};
+    float v[4];
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0u; i < 4u; ++i) {
+        const float gv = nd16_bf2f(gv_arr[i]);
+        const float sg = nd16_rA(gv / (1.0f + precise::exp(-gv)));
+        const float h  = nd16_rA(sg * nd16_bf2f(uv_arr[i]));
+        v[i] = dq_sign_apply(h, (sb >> i) & 1u);
+    }
+    dyn_wht128_sg<false>(v, lane);
+    const uint nblk = p.dim / 128u;
+    nd16_store_q8_block(v, q_out, sx_out, ulong(r) * ulong(p.rot_stride), ulong(r) * ulong(nblk), kb, lane);
+}
+
+kernel void qw4_nd16_sk_reduce(
+    device const float*            part [[buffer(0)]],
+    device void*                   y    [[buffer(1)]],
+    constant Qw4Nd16SkReduceParams& p   [[buffer(2)]],
+    uint2                          tg   [[threadgroup_position_in_grid]],
+    uint                           tid  [[thread_index_in_threadgroup]])
+{
+    const uint n = tg.x * 256u + tid;
+    const uint m = tg.y;
+    if (n >= p.N || m >= p.M) {
+        return;
+    }
+    const ulong stride_s = ulong(p.M) * ulong(p.N);
+    const ulong off = ulong(m) * ulong(p.N) + n;
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.S; ++s) {
+        acc += part[ulong(s) * stride_s + off];
+    }
+    const ulong yidx = ulong(m) * ulong(p.y_stride) + n;
+    if ((p.mode & QW4_ND16_MODE_OUT_F32) != 0u) {
+        reinterpret_cast<device float*>(y)[yidx] = acc;
+    } else if ((p.mode & QW4_ND16_MODE_RESIDUAL) != 0u) {
+        device ushort* yb = reinterpret_cast<device ushort*>(y);
+        yb[yidx] = nd16_f2bf(nd16_bf2f(yb[yidx]) + nd16_rA(acc));
+    } else {
+        reinterpret_cast<device ushort*>(y)[yidx] = nd16_f2bf(acc);
+    }
 }

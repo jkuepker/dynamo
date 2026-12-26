@@ -2747,9 +2747,11 @@ static inline void qw4_dq_p6r_a8_swiglu(thread const CT& ct, thread const float*
 }
 
 // BM 16, two K-groups per barrier. tbl = [2][KG][128] raw (gate table, then up table at + 16 * 128).
-template <typename TB, bool BF, uint KGC>
+// OUT_BF16 == false: quantizes h~ to int8 hq + hsx (P6R full A8 MoE).
+// OUT_BF16 == true : stores exact BF16 h~ into h_out (P6W A8 gate_up-only + BF16 down_proj; hsx unused).
+template <typename TB, bool BF, uint KGC, bool OUT_BF16 = false>
 static inline void qw4_dq_p6r_gu16_a8_tile(device const Qw4DqExpertRef& ref, device const char* xq,
-                                           device const float* xsx, device const uint* sorted, device char* hq,
+                                           device const float* xsx, device const uint* sorted, device void* h_out,
                                            device float* hsx, device const uint* sign_bits,
                                            constant Qw4DqMoeNaxParams& p, uint row0, uint mrows, uint n0, uint tid,
                                            threadgroup uint4* st_x8, threadgroup ushort* tbl, threadgroup float* tsx) {
@@ -2827,13 +2829,17 @@ static inline void qw4_dq_p6r_gu16_a8_tile(device const Qw4DqExpertRef& ref, dev
     threadgroup ushort* st_h = reinterpret_cast<threadgroup ushort*>(st_x8);
     qw4_dq_p6r_a8_swiglu<CAP>(pg, ag, au, mrows, st_h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qw4_dq_p6q_wht_q8_store<4u>(hq, hsx, sign_bits, p, row0, mrows, n0, tid, st_h);
+    if constexpr (OUT_BF16) {
+        qw4_dq_nax_gu_wht_store_bm16(reinterpret_cast<device ushort*>(h_out), sign_bits, p, row0, mrows, n0, tid, st_h);
+    } else {
+        qw4_dq_p6q_wht_q8_store<4u>(reinterpret_cast<device char*>(h_out), hsx, sign_bits, p, row0, mrows, n0, tid, st_h);
+    }
 }
 
 // BM 32, one K-group per barrier, p reused for gate then up (3 x 32-float tensors).
-template <typename TB, bool BF, uint KGC>
+template <typename TB, bool BF, uint KGC, bool OUT_BF16 = false>
 static inline void qw4_dq_p6r_gu32_a8_tile(device const Qw4DqExpertRef& ref, device const char* xq,
-                                           device const float* xsx, device const uint* sorted, device char* hq,
+                                           device const float* xsx, device const uint* sorted, device void* h_out,
                                            device float* hsx, device const uint* sign_bits,
                                            constant Qw4DqMoeNaxParams& p, uint row0, uint mrows, uint n0, uint tid,
                                            threadgroup uint4* st_x8, threadgroup ushort* tbl, threadgroup float* tsx) {
@@ -2898,7 +2904,11 @@ static inline void qw4_dq_p6r_gu32_a8_tile(device const Qw4DqExpertRef& ref, dev
     threadgroup ushort* st_h = tbl;
     qw4_dq_p6r_a8_swiglu<CAP>(p0, ag, au, mrows, st_h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qw4_dq_p6q_wht_q8_store<8u>(hq, hsx, sign_bits, p, row0, mrows, n0, tid, st_h);
+    if constexpr (OUT_BF16) {
+        qw4_dq_p6m_wht_store<8u>(reinterpret_cast<device ushort*>(h_out), sign_bits, p, row0, mrows, n0, tid, st_h);
+    } else {
+        qw4_dq_p6q_wht_q8_store<8u>(reinterpret_cast<device char*>(h_out), hsx, sign_bits, p, row0, mrows, n0, tid, st_h);
+    }
 }
 
 // gate_up A8 V2. ABI == qw4_dq_moe_nax_gate_up_gather_bm16_a8_* (buffers 0 refs | 1 x_q | 2 tiles | 3 sorted | 4 hs_q |
@@ -2950,6 +2960,55 @@ QW4_DQ_MOE_NAX_P6R_A8_GU_KERNEL(16, i4, int4b_format, 4u)
 QW4_DQ_MOE_NAX_P6R_A8_GU_KERNEL(32, i8, int8_t, 8u)
 QW4_DQ_MOE_NAX_P6R_A8_GU_KERNEL(32, i4, int4b_format, 4u)
 #undef QW4_DQ_MOE_NAX_P6R_A8_GU_KERNEL
+
+// Phase W (P6W): A8 gate_up -> exact BF16 h~ (preserves post-SwiGLU outlier precision for BF16 down_proj).
+// Buffers: 0 refs | 1 x_q | 2 tiles | 3 sorted | 4 hs BF16 [n_assign, d_ff] | 5 sign_bits | 6 x_sx | 7 params.
+#define QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL(BMV, SUF, TB, BITS)                                                       \
+    [[max_total_threads_per_threadgroup(128)]]                                                                      \
+    kernel void qw4_dq_moe_nax_gate_up_gather_bm##BMV##_a8bf_##SUF(                                                 \
+        device const Qw4DqExpertRef* refs [[buffer(0)]], device const char* xq [[buffer(1)]],                       \
+        device const uint4* tiles [[buffer(2)]], device const uint* sorted [[buffer(3)]],                           \
+        device ushort* hs [[buffer(4)]], device const uint* sign_bits [[buffer(5)]],                                \
+        device const float* xsx [[buffer(6)]], constant Qw4DqMoeNaxParams& p [[buffer(7)]],                         \
+        uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {                      \
+        threadgroup uint4 st_x8[256u];                                                                              \
+        threadgroup uint4 tbq[2u * QW4_DQ_P6P_GU_TAB_KG * QW4_DQ_NAX_GU_BN / 8u];                                   \
+        threadgroup float4 tsx4[BMV * QW4_DQ_P6P_GU_TAB_KG / 4u];                                                   \
+        const uint4 t = tiles[tg.x];                                                                                \
+        if (t.z == 0u || t.y >= p.n_assign || t.x >= p.n_experts || p.d_model > 128u * QW4_DQ_P6P_GU_TAB_KG) {      \
+            return;                                                                                                 \
+        }                                                                                                           \
+        device const Qw4DqExpertRef& ref = refs[t.x];                                                               \
+        if (ref.bits_gu != BITS || ref.group_gu != 128u) {                                                          \
+            return;                                                                                                 \
+        }                                                                                                           \
+        const uint mrows = min(min(t.z, uint(BMV)), p.n_assign - t.y);                                              \
+        const uint n0 = tg.y * QW4_DQ_NAX_GU_BN;                                                                    \
+        threadgroup ushort* tbl = reinterpret_cast<threadgroup ushort*>(tbq);                                       \
+        threadgroup float* tsx = reinterpret_cast<threadgroup float*>(tsx4);                                        \
+        const bool bf = (ref.scale_flags & QW4_DQ_SCALE_GU_BF16) != 0u;                                             \
+        if (p.d_model == 2048u) {                                                                                   \
+            if (bf) {                                                                                               \
+                qw4_dq_p6r_gu##BMV##_a8_tile<TB, true, 16u, true>(ref, xq, xsx, sorted, hs, nullptr, sign_bits, p,  \
+                                                                  t.y, mrows, n0, tid, st_x8, tbl, tsx);            \
+            } else {                                                                                                \
+                qw4_dq_p6r_gu##BMV##_a8_tile<TB, false, 16u, true>(ref, xq, xsx, sorted, hs, nullptr, sign_bits, p, \
+                                                                   t.y, mrows, n0, tid, st_x8, tbl, tsx);           \
+            }                                                                                                       \
+        } else if (bf) {                                                                                            \
+            qw4_dq_p6r_gu##BMV##_a8_tile<TB, true, 0u, true>(ref, xq, xsx, sorted, hs, nullptr, sign_bits, p, t.y,  \
+                                                             mrows, n0, tid, st_x8, tbl, tsx);                      \
+        } else {                                                                                                    \
+            qw4_dq_p6r_gu##BMV##_a8_tile<TB, false, 0u, true>(ref, xq, xsx, sorted, hs, nullptr, sign_bits, p, t.y, \
+                                                              mrows, n0, tid, st_x8, tbl, tsx);                     \
+        }                                                                                                           \
+    }
+
+QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL(16, i8, int8_t, 8u)
+QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL(16, i4, int4b_format, 4u)
+QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL(32, i8, int8_t, 8u)
+QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL(32, i4, int4b_format, 4u)
+#undef QW4_DQ_MOE_NAX_P6W_A8BF_GU_KERNEL
 
 // =========================================================================================================
 // Phase U (P6U): single-K-pass EXACT-BF16 routed-MoE gate_up (rollback DYNAMO_NO_P6U_MOE_NAX_1PASS=1 -> P6P gate_up).

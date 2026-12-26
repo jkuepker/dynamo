@@ -5632,6 +5632,8 @@ void test_e2e_p6j_wiring(const fs::path& fx) {
 
 void test_e2e_p6k_wiring(const fs::path& fx) {
     std::printf("[TEST] P6k DynamoQ wiring & rollback flags (DQ_NAX / DQ_MOE_ZCG16 / DECODE_FUSE)\n");
+    // Isolate P6K BF16 ZCG16 vs gather+BM32 from P6W default-ON A8 gate_up (which requires ZCG16).
+    ScopedEnv no_p6w_a8("DYNAMO_NO_P6W_A8_MOE_GU", "1");
     const fs::path bundle = fx / "tiny-dq.dynamo";
     auto cfg_for = [&](uint32_t nseq) {
         EngineConfig c = make_cfg(bundle, 128, false);

@@ -5344,10 +5344,11 @@ void print_p6o(const char* tag, const P6oC& c) {
                 (unsigned long long)c.batch_moe_nax, (unsigned long long)c.dq_gemv_p6o, c.hc_batch_min);
 }
 
-// Every exact P6O rollback flag: the all-P6O-off baseline (opt-in DYNAMO_P6O_BATCH_MOE_NAX stays unset).
+// Every exact P6O rollback flag: the all-P6O-off baseline (also disables P6W default-ON batch_moe_nax).
 const EnvList kP6oAllOff = {{"DYNAMO_NO_P6O_HC_NAX", "1"},         {"DYNAMO_NO_P6O_HC_SPLITK", "1"},
                             {"DYNAMO_NO_P6O_MOE_SCAN", "1"},       {"DYNAMO_NO_P6O_DQ_GEMV_TGX", "1"},
-                            {"DYNAMO_NO_P6O_LM_HEAD_ARGMAX", "1"}, {"DYNAMO_NO_P6O_MOE_GU_WHT", "1"}};
+                            {"DYNAMO_NO_P6O_LM_HEAD_ARGMAX", "1"}, {"DYNAMO_NO_P6O_MOE_GU_WHT", "1"},
+                            {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}};
 
 // Opens an engine with `env` set for the duration of create (every P6O flag is read once at create).
 std::unique_ptr<Qwen4Engine> open_p6o(const EngineConfig& c, const EnvList& env) {
@@ -5456,12 +5457,13 @@ void test_p6o_wiring_flags(const fs::path& repo, const fs::path& fx) {
         auto e8r = open_p6o(c, {{"DYNAMO_P6O_HC_BATCH_MIN", "8"}, {"DYNAMO_NO_P6O_HC_NAX", "1"}});
         if (e_def && e8 && e0 && e99 && e8r) {
             const bool nax = e_def->nax_available();
-            CHECK(e_def->debug_p6o_counters().hc_batch_min == 12u);
+            CHECK(e_def->debug_p6o_counters().hc_batch_min == (nax ? 9u : 12u));
             CHECK(e8->debug_p6o_counters().hc_batch_min == (nax ? 8u : 12u));
             CHECK(e0->debug_p6o_counters().hc_batch_min == (nax ? 1u : 12u));
             CHECK(e99->debug_p6o_counters().hc_batch_min == (nax ? 64u : 12u));
             CHECK(e8r->debug_p6o_counters().hc_batch_min == 12u);
-            std::printf("  [P6o HC_BATCH_MIN] default 12 | 8 -> %u | 0 -> %u | 99 -> %u | 8 + NO_HC_NAX -> %u (nax %d)\n",
+            std::printf("  [P6o HC_BATCH_MIN] default %u | 8 -> %u | 0 -> %u | 99 -> %u | 8 + NO_HC_NAX -> %u (nax %d)\n",
+                        e_def->debug_p6o_counters().hc_batch_min,
                         e8->debug_p6o_counters().hc_batch_min, e0->debug_p6o_counters().hc_batch_min,
                         e99->debug_p6o_counters().hc_batch_min, e8r->debug_p6o_counters().hc_batch_min, int(nax));
         }
@@ -5605,14 +5607,15 @@ void test_p6o_wiring_flags(const fs::path& repo, const fs::path& fx) {
         EngineConfig c = make_cfg(dq4, 64, false);
         c.max_model_len = 256;
         c.max_num_seqs = 16;
-        auto on = open_p6o(c, {});
-        auto no_gemv = open_p6o(c, {{"DYNAMO_NO_P6O_DQ_GEMV_TGX", "1"}});
-        auto no_lm = open_p6o(c, {{"DYNAMO_NO_P6O_LM_HEAD_ARGMAX", "1"}});
-        auto no_hc = open_p6o(c, {{"DYNAMO_NO_P6O_HC_NAX", "1"}});
-        auto no_sk = open_p6o(c, {{"DYNAMO_NO_P6O_HC_SPLITK", "1"}});
-        auto min8 = open_p6o(c, {{"DYNAMO_P6O_HC_BATCH_MIN", "8"}});
-        auto bmoe = open_p6o(c, {{"DYNAMO_P6O_BATCH_MOE_NAX", "1"}});
-        auto bmoe_ns = open_p6o(c, {{"DYNAMO_P6O_BATCH_MOE_NAX", "1"}, {"DYNAMO_NO_P6O_MOE_SCAN", "1"}});
+        auto on = open_p6o(c, {{"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        auto no_gemv = open_p6o(c, {{"DYNAMO_NO_P6O_DQ_GEMV_TGX", "1"}, {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        auto no_lm = open_p6o(c, {{"DYNAMO_NO_P6O_LM_HEAD_ARGMAX", "1"}, {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        auto no_hc = open_p6o(c, {{"DYNAMO_NO_P6O_HC_NAX", "1"}, {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        auto no_sk = open_p6o(c, {{"DYNAMO_NO_P6O_HC_SPLITK", "1"}, {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        auto min8 = open_p6o(c, {{"DYNAMO_P6O_HC_BATCH_MIN", "8"}, {"DYNAMO_NO_P6W_BATCH_MOE_NAX", "1"}});
+        // P6W promoted R >= 12 grouped NAX MoE to default ON (rollback DYNAMO_NO_P6W_BATCH_MOE_NAX=1).
+        auto bmoe = open_p6o(c, {});
+        auto bmoe_ns = open_p6o(c, {{"DYNAMO_NO_P6O_MOE_SCAN", "1"}});
         auto all_off = open_p6o(c, kP6oAllOff);
         if (on && no_gemv && no_lm && no_hc && no_sk && min8 && bmoe && bmoe_ns && all_off) {
             const bool nax = on->nax_available();
@@ -7843,12 +7846,14 @@ void test_p6r_dynamoq(const fs::path& repo, const fs::path& fx) {
         c.spec.max_draft_k = 7;
         return c;
     };
-    const EnvList base = p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}});
+    const EnvList base = p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"}, {"DYNAMO_NO_P6W_A8_MOE_GU", "1"}});
     auto e_off = open_p6o(cfg(SpecMode::Off), base);
     auto e_fv = open_p6o(cfg(SpecMode::Mtp), base);
     auto e_nofv = open_p6o(cfg(SpecMode::Mtp), p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                                                        {"DYNAMO_NO_P6W_A8_MOE_GU", "1"},
                                                         {"DYNAMO_NO_P6Q_FAST_VERIFY", "1"}}));
     auto e_noa8 = open_p6o(cfg(SpecMode::Mtp), p6r_env({{"DYNAMO_NO_P6Q_A8_DENSE_PREFILL", "1"},
+                                                        {"DYNAMO_NO_P6W_A8_MOE_GU", "1"},
                                                         {"DYNAMO_NO_P6R_FV_A8", "1"}}));
     if (!e_off || !e_fv || !e_nofv || !e_noa8) return;
     const P6rC c0 = e_fv->debug_p6r_counters();

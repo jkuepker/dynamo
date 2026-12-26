@@ -3222,6 +3222,12 @@ Status Qwen4Kernels::init_dq_nax(MetalDevice& dev) {
                  &dq_nax_p6r_a8_gu16_) &&
         p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i8", "qw4_dq_moe_nax_gate_up_gather_bm32_a8v2_i4",
                  &dq_nax_p6r_a8_gu32_);
+    // P6w A8 gate_up -> exact BF16 h~ (BM 16 + BM 32): optional, all-or-nothing (a miss keeps exact BF16 gate_up).
+    dq_nax_p6w_a8bf_ok_ =
+        p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm16_a8bf_i8", "qw4_dq_moe_nax_gate_up_gather_bm16_a8bf_i4",
+                 &dq_nax_p6w_a8bf_gu16_) &&
+        p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm32_a8bf_i8", "qw4_dq_moe_nax_gate_up_gather_bm32_a8bf_i4",
+                 &dq_nax_p6w_a8bf_gu32_);
     // P6u single-K-pass exact-BF16 gate_up (BM 16 / BM 16 k1 / BM 32): optional, all-or-nothing (a miss keeps P6P).
     dq_nax_p6u_ok_ =
         p6p_pair("qw4_dq_moe_nax_gate_up_gather_bm16_p6u_i8", "qw4_dq_moe_nax_gate_up_gather_bm16_p6u_i4",
@@ -3276,6 +3282,12 @@ bool Qwen4Kernels::dq_moe_nax_uses_a8(uint32_t d_model, uint32_t d_ff) const noe
     // BM 16 gate_up tiles (P6K scan lists) + BM 32 down tiles (P6J lists); raw-table capacities KG <= 16 / <= 8.
     return dq_nax_ready_ && dq_nax_p6q_a8_ok_ && opts_.p6q_a8_moe_nax && dq_moe_nax_p6k_gu(opts_) &&
            d_model >= 128u && d_model <= 2048u && d_ff >= 128u && d_ff <= 1024u;
+}
+
+bool Qwen4Kernels::dq_moe_nax_uses_a8_gu_only(uint32_t d_model, uint32_t d_ff) const noexcept {
+    // P6W A8 gate_up -> exact BF16 h~ -> exact BF16 down_proj (KG <= 16).
+    return dq_nax_ready_ && dq_nax_p6w_a8bf_ok_ && opts_.p6q_a8_moe_nax && dq_moe_nax_p6k_gu(opts_) &&
+           d_model >= 128u && d_model <= 2048u && d_ff >= 128u;
 }
 
 uint32_t Qwen4Kernels::dq_moe_nax_a8_v2_bm(uint32_t n_assign, uint32_t n_experts) const noexcept {
@@ -3406,10 +3418,12 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     QW4_REQUIRE(!overlaps(a.workspace, a.xt) && !overlaps(a.workspace, a.ids) && !overlaps(a.workspace, a.weights),
                 "dq_moe_nax: workspace overlaps inputs");
     QW4_REQUIRE(a.sign_mode != 1u || has(a.sign_bits, a.d_ff / 8u), "dq_moe_nax: sign_mode 1 needs sign_bits");
-    // P6q native A8 route: requested AND available; else the BF16 route on xt (bit-identical to a8 = false).
-    const bool use_a8 = a.a8 && dq_moe_nax_uses_a8(a.d_model, a.d_ff);
+    // P6q native A8 route (or P6w A8 gate_up-only -> exact BF16 h~ -> BF16 down_proj).
+    const bool use_a8_gu_only = a.a8 && a.a8_gu_only && dq_moe_nax_uses_a8_gu_only(a.d_model, a.d_ff);
+    const bool use_a8 = !use_a8_gu_only && a.a8 && dq_moe_nax_uses_a8(a.d_model, a.d_ff);
+    const bool any_a8 = use_a8 || use_a8_gu_only;
     const uint32_t xqs = or_default(a.xq_stride, a.d_model);
-    if (use_a8) {
+    if (any_a8) {
         QW4_REQUIRE(xqs >= a.d_model && (xqs % 16u) == 0 && a16(a.x_q) && has(a.x_q, span(a.tokens, xqs, a.d_model, 1)),
                     "dq_moe_nax: a8 x_q view too small / misaligned (xq_stride % 16 == 0)");
         QW4_REQUIRE(has(a.x_sx, uint64_t(a.tokens) * (a.d_model / 128u) * 4u) && (a.x_sx.gpu_addr & 3u) == 0,
@@ -3453,13 +3467,19 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
     // GRID_GROUPED / GU_DENSE32 flags => scan_p6k's ind grids; sorted / inv / tiles 0-bit).
     // P6r A8 V2: BM 32 gate_up tiles come from scan_p6k with DQ_MODE_NO_P6K_OPT (down tiles stay BM 32), so that
     // variant bypasses the p6o scan (which reproduces the BM 16 lists only).
-    const uint32_t a8_v2_bm = use_a8 ? dq_moe_nax_a8_v2_bm(p.n_assign, a.n_experts) : 0u;
+    const uint32_t a8_v2_bm =
+        use_a8 ? dq_moe_nax_a8_v2_bm(p.n_assign, a.n_experts)
+               : (use_a8_gu_only
+                      ? ((opts_.p6r_a8_gu_bm == 16u || opts_.p6r_a8_gu_bm == 32u)
+                             ? opts_.p6r_a8_gu_bm
+                             : (uint64_t(p.n_assign) >= 32ull * std::max<uint64_t>(a.n_experts, 1u) ? 32u : 16u))
+                      : 0u);
     const bool scan_gu32 = a8_v2_bm == 32u;
     const bool use_p6o_scan = uniform_i2 || (use_p6k_gu && !scan_gu32 && dq_moe_nax_uses_p6o_scan(a.n_experts));
     // P6u single-K-pass BF16 gate_up (0-bit == P6P): BM 32 gate_up lists from scan_p6o | QW4_DQ_P6U_GU_BM32 (or
     // scan_p6k | DQ_MODE_NO_P6K_OPT when P6O is unavailable); down lists stay BM 32 either way.
     const uint32_t p6u_bm =
-        (!use_a8 && !uniform_i2 && use_p6k_gu) ? dq_moe_nax_p6u_gu_bm(p.n_assign, a.n_experts, a.d_model) : 0u;
+        (!any_a8 && !uniform_i2 && use_p6k_gu) ? dq_moe_nax_p6u_gu_bm(p.n_assign, a.n_experts, a.d_model) : 0u;
     const bool p6u_gu32 = p6u_bm == 32u;
     {
         const std::array<BufferView, 9> bufs = {a.ids, a.refs, offsets, counts, tiles_gu, tiles_dn, ind_gu, ind_dn, invv};
@@ -3509,7 +3529,21 @@ Status Qwen4Kernels::dq_moe_nax(MetalCommandStream& s, const DqMoeNaxArgs& a, Bu
         *inv = invv;
         return Status::Ok();
     }
-    if (uniform_i2) {
+    if (use_a8_gu_only) {
+        Qw4DqMoeNaxParams pa = p;
+        pa.x_stride = xqs;
+        for (uint32_t b = 0; b < 2u; ++b) {
+            if (((mgu & 3u) & (1u << b)) == 0u) continue;
+            pa.bucket = b;
+            const std::array<BufferView, 7> bufs = {
+                a.refs, a.x_q, tiles_gu.slice(uint64_t(b) * L.max_tiles * 16u, uint64_t(L.max_tiles) * 16u),
+                sorted, hs, sb, a.x_sx};
+            const MetalPipeline& gu = a8_v2_bm == 32u ? dq_nax_p6w_a8bf_gu32_[b] : dq_nax_p6w_a8bf_gu16_[b];
+            s.dispatch_threadgroups_indirect(gu, ind_gu.gpu_addr + uint64_t(b) * 12u, 128, 1, 1, bufs.data(), 7u, &pa,
+                                             static_cast<uint32_t>(sizeof(pa)), 0);
+        }
+        // Fall through to barrier + exact BF16 down_proj (dq_nax_p6p_dn_) reading BF16 `hs`!
+    } else if (uniform_i2) {
         // Uniform INT2 P6R route: scan_p6o placed bits_{gu,dn} == 2 into bucket 1.
         p.bucket = 1u;
         const std::array<BufferView, 6> bufs = {

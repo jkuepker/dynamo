@@ -170,6 +170,7 @@ struct BuildFpInputs {
     // ---- P6Q (salted ONLY when active: DynamoQ, !strict_rows_exact, not rolled back; every earlier fp unchanged) ----
     bool        p6q_a8_dense      = false; // "P6QD": A8 dense prefill (hc_read_nax a8 -> DqKernels::gemm_nax_a8)
     bool        p6q_a8_moe        = false; // "P6QM": A8 routed-MoE NAX prefill (DqMoeNaxArgs::a8)
+    bool        p6w_a8_moe_gu     = false; // "P6WG": P6W A8 routed-MoE gate_up-only -> BF16 down_proj
     // ---- P6V FITQ (salted ONLY when != 0, FITQ bundles only: every earlier fingerprint is unchanged) ----
     // "P6VF" + mask of the live P6V paths that change prompt-pass numerics: 1 dense STRICT GEMV (FitqGemvP6v: other FP32
     // association; < 16-row / no-NAX prompt passes) | 2 dense NAX (FitqNaxP6vKernels plan) | 4 routed-MoE NAX prefill

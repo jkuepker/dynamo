@@ -43,7 +43,7 @@ std::string lower_str(std::string s) {
     return s;
 }
 
-constexpr const char* kNd16KernelNames[16] = {
+constexpr const char* kNd16KernelNames[30] = {
     "qw4_nd16_group_rms",
     "qw4_nd16_rmsnorm",
     "qw4_nd16_qk_rope_kv",
@@ -60,6 +60,20 @@ constexpr const char* kNd16KernelNames[16] = {
     "qw4_nd16_shortlist_topk",
     "qw4_nd16_embed_carry",
     "qw4_nd16_embed_carry_fitq",  // shaders/qwen4/qw4_nax_draft16.metal (P6V Wave 3, FITQ int8row embed)
+    "qw4_nd16_rmsnorm_wht128",
+    "qw4_nd16_dyn_conv_wht128",
+    "qw4_nd16_swiglu_wht128",
+    "qw4_nd16_shortlist_nax_top2",
+    "qw4_nd16_shortlist_top2_reduce",
+    "qw4_nd16_wht128_q8_rows",
+    "qw4_nd16_rmsnorm_wht128_q8",
+    "qw4_nd16_dyn_conv_wht128_q8",
+    "qw4_nd16_swiglu_wht128_q8",
+    "qw4_nd16_sk_reduce",
+    "qw4_nd16_gemm_nax_a8_i4_sg32",
+    "qw4_nd16_gemm_nax_a8_i4_sg128",
+    "qw4_nd16_gemm_nax_a8_i4_sk",
+    "qw4_nd16_shortlist_nax_a8_top2",
 };
 
 bool env_flag(const char* name) noexcept {
@@ -376,6 +390,9 @@ Status Qwen4NaxDraft16::init_pipelines_and_scratch(MetalDevice& dev, uint32_t sl
     {
         const uint32_t rot_cols = std::max({cfg_.fusion_in(), cfg_.hidden, cfg_.inter});
         ND16_TRY(alloc_wired(uint64_t(max_rows) * rot_cols * 2ULL, &rot_buf_));
+        ND16_TRY(alloc_wired(uint64_t(max_rows) * div_up(rot_cols, QW4_ND16_GK) * sizeof(float), &rot_sx_));
+        const uint32_t sk_n = std::max(cfg_.hidden, cfg_.has_dyn_conv ? cfg_.conv_kp_dim : 0u);
+        ND16_TRY(alloc_wired(4ULL * uint64_t(cfg_.block_size) * uint64_t(sk_n) * sizeof(float), &sk_part_));
     }
     ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.hidden * 2ULL, &hfinal_));
     ND16_TRY(alloc_wired(uint64_t(max_rows) * cfg_.hidden * 2ULL, &norm_buf_));
@@ -736,6 +753,27 @@ Status Qwen4NaxDraft16::encode_wht128_rows(MetalCommandStream& s, const BufferVi
     return Status::Ok();
 }
 
+Status Qwen4NaxDraft16::encode_wht128_q8_rows(MetalCommandStream& s, const BufferView& x, const BufferView& sign_bits,
+                                              const BufferView& q_out, const BufferView& sx_out, uint32_t rows,
+                                              uint32_t cols, uint32_t x_stride, uint32_t out_stride,
+                                              uint32_t sign_mode, uint64_t seed) const {
+    if (rows == 0u || cols == 0u || (cols % QW4_ND16_GK) != 0u) {
+        return nd16_bad("encode_wht128_q8_rows: invalid dimensions");
+    }
+    Qw4Nd16WhtParams p{};
+    p.rows = rows;
+    p.cols = cols;
+    p.x_stride = x_stride ? x_stride : cols;
+    p.out_stride = out_stride ? out_stride : cols;
+    p.sign_mode = sign_mode;
+    p.seed_lo = static_cast<uint32_t>(seed & 0xFFFFFFFFull);
+    p.seed_hi = static_cast<uint32_t>(seed >> 32);
+    const std::array<BufferView, 4> bufs = {x, sign_bits, q_out, sx_out};
+    s.dispatch_threadgroups(pipes_[PipeWht128Q8Rows], cols / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u, bufs.data(), 4u, &p,
+                            sizeof(p), 0u);
+    return Status::Ok();
+}
+
 Status Qwen4NaxDraft16::encode_gemm_prerot(MetalCommandStream& s, const Nd16Linear& lin, const BufferView& x_rot,
                                            const BufferView& y, uint32_t M, uint32_t x_stride, uint32_t y_stride,
                                            uint32_t extra_mode) const {
@@ -758,6 +796,54 @@ Status Qwen4NaxDraft16::encode_gemm_prerot(MetalCommandStream& s, const Nd16Line
     } else {
         s.dispatch_threadgroups(pipes_[PipeGemmNaxI4Sg32], div_up(lin.N, QW4_ND16_SG_BN), div_up(M, QW4_ND16_BM),
                                 1u, 32u, 1u, 1u, bufs.data(), 4u, &p, sizeof(p), 0u);
+    }
+    return Status::Ok();
+}
+
+Status Qwen4NaxDraft16::encode_gemm_a8_prerot(MetalCommandStream& s, const Nd16Linear& lin, const BufferView& x_q,
+                                              const BufferView& x_sx, const BufferView& y, uint32_t M,
+                                              uint32_t x_stride, uint32_t y_stride, uint32_t extra_mode,
+                                              bool allow_sk) const {
+    if (M == 0u || lin.N == 0u || lin.K == 0u || (lin.K % QW4_ND16_GK) != 0u) {
+        return nd16_bad("encode_gemm_a8_prerot: invalid dimensions");
+    }
+    const uint32_t KG = lin.K / QW4_ND16_GK;
+    const uint32_t ys = y_stride ? y_stride : lin.N;
+    Qw4Nd16NaxParams p{};
+    p.M = M;
+    p.N = lin.N;
+    p.K = lin.K;
+    p.x_stride = x_stride ? x_stride : lin.K;
+    p.y_stride = ys;
+    p.mode = extra_mode | (lin.scale_bf16 ? QW4_ND16_MODE_SCALE_BF16 : 0u);
+    p.amode = QW4_ND16_A_BF16;
+
+    // Split-K S=4 for standalone small-N GEMMs (a_kp/m_kp 512x2048, o_proj 2048x2048, down_proj 2048x6144).
+    // Never enabled on parallel groups (q/k/v) that share no barrier on sk_part_.
+    constexpr uint32_t kSkSplits = 4u;
+    const bool use_sk = allow_sk && !no_p6w_nd16_sk_ && M <= cfg_.block_size && lin.N <= 2048u && (KG >= 8u) &&
+                        ((KG % kSkSplits) == 0u) &&
+                        sk_part_.size >= uint64_t(kSkSplits) * uint64_t(M) * uint64_t(lin.N) * sizeof(float);
+    if (use_sk) {
+        p.seed_lo = kSkSplits;
+        const std::array<BufferView, 5> bufs = {lin.w, lin.s, x_q, x_sx, sk_part_.view()};
+        s.dispatch_threadgroups(pipes_[PipeGemmNaxA8I4Sk], div_up(lin.N, QW4_ND16_SG_BN), div_up(M, QW4_ND16_BM),
+                                kSkSplits, 32u, 1u, 1u, bufs.data(), 5u, &p, sizeof(p), 0u);
+        s.stage_barrier();
+        Qw4Nd16SkReduceParams rp{M, lin.N, kSkSplits, ys, p.mode, 0u, 0u, 0u};
+        const std::array<BufferView, 2> rbufs = {sk_part_.view(), y};
+        s.dispatch_threadgroups(pipes_[PipeSkReduce], div_up(lin.N, 256u), M, 1u, 256u, 1u, 1u, rbufs.data(), 2u, &rp,
+                                sizeof(rp), 0u);
+        return Status::Ok();
+    }
+
+    const std::array<BufferView, 5> bufs = {lin.w, lin.s, x_q, x_sx, y};
+    if (lin.N > 2048u) {
+        s.dispatch_threadgroups(pipes_[PipeGemmNaxA8I4Sg128], div_up(lin.N, QW4_ND16_SG128_BN),
+                                div_up(M, QW4_ND16_BM), 1u, 128u, 1u, 1u, bufs.data(), 5u, &p, sizeof(p), 0u);
+    } else {
+        s.dispatch_threadgroups(pipes_[PipeGemmNaxA8I4Sg32], div_up(lin.N, QW4_ND16_SG_BN), div_up(M, QW4_ND16_BM),
+                                1u, 32u, 1u, 1u, bufs.data(), 5u, &p, sizeof(p), 0u);
     }
     return Status::Ok();
 }
@@ -808,7 +894,7 @@ Status Qwen4NaxDraft16::encode_dyn_conv(MetalCommandStream& s, const BufferView&
 
 Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slot& sl, const BufferView& x_inout,
                                           uint32_t pos0, uint32_t rows, bool in_block, const uint32_t* anc_mask,
-                                          const uint8_t* depths) const {
+                                          const uint8_t* depths, bool use_a8) const {
     const Layer& L = layers_[l];
     const uint32_t H = cfg_.hidden;
     const uint32_t I = cfg_.inter;
@@ -824,34 +910,127 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
     // v2 (DFlash2-NAX): dynamic grouped 2-tap conv around attention and MLP (block / tree pass only).
     const bool dyn = cfg_.has_dyn_conv && in_block;
     const uint32_t kp = cfg_.conv_kp_dim;
+    const bool p6w = !no_p6w_nd16_opt_ && (H % QW4_ND16_GK == 0u);
+    const bool a8 = use_a8 && p6w && !no_p6w_nd16_a8_;
 
-    ND16_TRY(encode_rmsnorm(s, x_inout, L.in_norm, norm_buf_.view(), rows, H, H, H));
-    s.stage_barrier();
-
-    BufferView qkv_src = norm_buf_.view();
-    if (dyn) {
-        ND16_TRY(encode_linear(s, L.a_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+    if (dyn && p6w && !L.a_kp.identity_a) {
+        // P6W: fuse input RMSNorm + WHT-128 (+ optional Q8) for a_kp.
+        Qw4Nd16RmsNormWhtParams rp{};
+        rp.rows = rows; rp.dim = H; rp.x_stride = H; rp.y_stride = H; rp.rot_stride = H;
+        rp.eps = cfg_.rms_eps; rp.add_one = 0u; rp.write_y = 1u;
+        rp.sign_mode = L.a_kp.sign_mode;
+        rp.seed_lo = static_cast<uint32_t>(L.a_kp.sign_seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(L.a_kp.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 6> bufs = {x_inout, L.in_norm, L.a_kp.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128Q8], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 6u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.a_kp, rot_buf_.view(), rot_sx_.view(), dyn_buf_.view(), rows, H, kp, 0u,
+                                           /*allow_sk=*/true));
+        } else {
+            const std::array<BufferView, 5> bufs = {x_inout, L.in_norm, L.a_kp.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 5u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.a_kp, rot_buf_.view(), dyn_buf_.view(), rows, H, kp));
+        }
         s.stage_barrier();
-        ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.a_base, 0u, nullptr, conv_buf_.view(), rows));
-        s.stage_barrier();
-        qkv_src = conv_buf_.view();
-    }
-
-    if (L.qkv_shared_rot && !L.q_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, qkv_src, L.q_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
-                                    L.q_proj.sign_mode, L.q_proj.sign_seed));
-        s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.q_proj, rot_buf_.view(), q_buf_.view(), rows, H, qd));
-        ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
-        ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
-    } else if (L.q_proj.identity_a && L.k_proj.identity_a && L.v_proj.identity_a) {
-        ND16_TRY(encode_gemm_prerot(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
-        ND16_TRY(encode_gemm_prerot(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
-        ND16_TRY(encode_gemm_prerot(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
+        if (L.qkv_shared_rot && !L.q_proj.identity_a) {
+            Qw4Nd16DynConvWhtParams cp{};
+            cp.rows = rows; cp.H = H; cp.group_size = cfg_.conv_group_size; cp.G = cfg_.conv_groups();
+            cp.branch = 0u; cp.rot_stride = H; cp.sign_mode = L.q_proj.sign_mode;
+            cp.seed_lo = static_cast<uint32_t>(L.q_proj.sign_seed & 0xFFFFFFFFull);
+            cp.seed_hi = static_cast<uint32_t>(L.q_proj.sign_seed >> 32);
+            if (a8) {
+                const std::array<BufferView, 6> cbufs = {norm_buf_.view(), dyn_buf_.view(), L.a_base,
+                                                         L.q_proj.sign_bits, rot_buf_.view(), rot_sx_.view()};
+                s.dispatch_threadgroups(pipes_[PipeDynConvWht128Q8], H / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u,
+                                        cbufs.data(), 6u, &cp, sizeof(cp), 0u);
+                s.stage_barrier();
+                ND16_TRY(encode_gemm_a8_prerot(s, L.q_proj, rot_buf_.view(), rot_sx_.view(), q_buf_.view(), rows, H, qd));
+                ND16_TRY(encode_gemm_a8_prerot(s, L.k_proj, rot_buf_.view(), rot_sx_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_gemm_a8_prerot(s, L.v_proj, rot_buf_.view(), rot_sx_.view(), v_buf_.view(), rows, H, kvd));
+            } else {
+                const std::array<BufferView, 5> cbufs = {norm_buf_.view(), dyn_buf_.view(), L.a_base,
+                                                         L.q_proj.sign_bits, rot_buf_.view()};
+                s.dispatch_threadgroups(pipes_[PipeDynConvWht128], H / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u, cbufs.data(),
+                                        5u, &cp, sizeof(cp), 0u);
+                s.stage_barrier();
+                ND16_TRY(encode_gemm_prerot(s, L.q_proj, rot_buf_.view(), q_buf_.view(), rows, H, qd));
+                ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
+            }
+        } else {
+            ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.a_base, 0u, nullptr, conv_buf_.view(), rows));
+            s.stage_barrier();
+            if (L.q_proj.identity_a && L.k_proj.identity_a && L.v_proj.identity_a) {
+                ND16_TRY(encode_gemm_prerot(s, L.q_proj, conv_buf_.view(), q_buf_.view(), rows, H, qd));
+                ND16_TRY(encode_gemm_prerot(s, L.k_proj, conv_buf_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_gemm_prerot(s, L.v_proj, conv_buf_.view(), v_buf_.view(), rows, H, kvd));
+            } else {
+                ND16_TRY(encode_linear(s, L.q_proj, conv_buf_.view(), q_buf_.view(), rows, H, qd));
+                ND16_TRY(encode_linear(s, L.k_proj, conv_buf_.view(), k_buf_.view(), rows, H, kvd));
+                ND16_TRY(encode_linear(s, L.v_proj, conv_buf_.view(), v_buf_.view(), rows, H, kvd));
+            }
+        }
+    } else if (!dyn && p6w && L.qkv_shared_rot && !L.q_proj.identity_a) {
+        Qw4Nd16RmsNormWhtParams rp{};
+        rp.rows = rows; rp.dim = H; rp.x_stride = H; rp.y_stride = H; rp.rot_stride = H;
+        rp.eps = cfg_.rms_eps; rp.add_one = 0u; rp.write_y = 0u;
+        rp.sign_mode = L.q_proj.sign_mode;
+        rp.seed_lo = static_cast<uint32_t>(L.q_proj.sign_seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(L.q_proj.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 6> bufs = {x_inout, L.in_norm, L.q_proj.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128Q8], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 6u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.q_proj, rot_buf_.view(), rot_sx_.view(), q_buf_.view(), rows, H, qd));
+            ND16_TRY(encode_gemm_a8_prerot(s, L.k_proj, rot_buf_.view(), rot_sx_.view(), k_buf_.view(), rows, H, kvd));
+            ND16_TRY(encode_gemm_a8_prerot(s, L.v_proj, rot_buf_.view(), rot_sx_.view(), v_buf_.view(), rows, H, kvd));
+        } else {
+            const std::array<BufferView, 5> bufs = {x_inout, L.in_norm, L.q_proj.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 5u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.q_proj, rot_buf_.view(), q_buf_.view(), rows, H, qd));
+            ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
+            ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
+        }
     } else {
-        ND16_TRY(encode_linear(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
-        ND16_TRY(encode_linear(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
-        ND16_TRY(encode_linear(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
+        ND16_TRY(encode_rmsnorm(s, x_inout, L.in_norm, norm_buf_.view(), rows, H, H, H));
+        s.stage_barrier();
+
+        BufferView qkv_src = norm_buf_.view();
+        if (dyn) {
+            ND16_TRY(encode_linear(s, L.a_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+            s.stage_barrier();
+            ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.a_base, 0u, nullptr, conv_buf_.view(), rows));
+            s.stage_barrier();
+            qkv_src = conv_buf_.view();
+        }
+
+        if (L.qkv_shared_rot && !L.q_proj.identity_a) {
+            ND16_TRY(encode_wht128_rows(s, qkv_src, L.q_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
+                                        L.q_proj.sign_mode, L.q_proj.sign_seed));
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.q_proj, rot_buf_.view(), q_buf_.view(), rows, H, qd));
+            ND16_TRY(encode_gemm_prerot(s, L.k_proj, rot_buf_.view(), k_buf_.view(), rows, H, kvd));
+            ND16_TRY(encode_gemm_prerot(s, L.v_proj, rot_buf_.view(), v_buf_.view(), rows, H, kvd));
+        } else if (L.q_proj.identity_a && L.k_proj.identity_a && L.v_proj.identity_a) {
+            ND16_TRY(encode_gemm_prerot(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
+            ND16_TRY(encode_gemm_prerot(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
+            ND16_TRY(encode_gemm_prerot(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
+        } else {
+            ND16_TRY(encode_linear(s, L.q_proj, qkv_src, q_buf_.view(), rows, H, qd));
+            ND16_TRY(encode_linear(s, L.k_proj, qkv_src, k_buf_.view(), rows, H, kvd));
+            ND16_TRY(encode_linear(s, L.v_proj, qkv_src, v_buf_.view(), rows, H, kvd));
+        }
     }
     s.stage_barrier();
 
@@ -910,10 +1089,18 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
     const BufferView o_dst = dyn ? tmp_out_.view() : x_inout;
     const uint32_t   o_mode = dyn ? 0u : QW4_ND16_MODE_RESIDUAL;
     if (!L.o_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, attn_out_.view(), L.o_proj.sign_bits, rot_buf_.view(), rows, qd, qd, qd,
-                                    L.o_proj.sign_mode, L.o_proj.sign_seed));
-        s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.o_proj, rot_buf_.view(), o_dst, rows, qd, H, o_mode));
+        if (a8) {
+            ND16_TRY(encode_wht128_q8_rows(s, attn_out_.view(), L.o_proj.sign_bits, rot_buf_.view(), rot_sx_.view(),
+                                           rows, qd, qd, qd, L.o_proj.sign_mode, L.o_proj.sign_seed));
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.o_proj, rot_buf_.view(), rot_sx_.view(), o_dst, rows, qd, H, o_mode,
+                                           /*allow_sk=*/true));
+        } else {
+            ND16_TRY(encode_wht128_rows(s, attn_out_.view(), L.o_proj.sign_bits, rot_buf_.view(), rows, qd, qd, qd,
+                                        L.o_proj.sign_mode, L.o_proj.sign_seed));
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.o_proj, rot_buf_.view(), o_dst, rows, qd, H, o_mode));
+        }
     } else {
         ND16_TRY(encode_gemm_prerot(s, L.o_proj, attn_out_.view(), o_dst, rows, qd, H, o_mode));
     }
@@ -924,48 +1111,158 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
         s.stage_barrier();
     }
 
-    ND16_TRY(encode_rmsnorm(s, x_inout, L.post_norm, norm_buf_.view(), rows, H, H, H));
-    s.stage_barrier();
-
-    BufferView gu_src = norm_buf_.view();
-    if (dyn) {
-        ND16_TRY(encode_linear(s, L.m_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+    if (dyn && p6w && !L.m_kp.identity_a) {
+        Qw4Nd16RmsNormWhtParams rp{};
+        rp.rows = rows; rp.dim = H; rp.x_stride = H; rp.y_stride = H; rp.rot_stride = H;
+        rp.eps = cfg_.rms_eps; rp.add_one = 0u; rp.write_y = 1u;
+        rp.sign_mode = L.m_kp.sign_mode;
+        rp.seed_lo = static_cast<uint32_t>(L.m_kp.sign_seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(L.m_kp.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 6> bufs = {x_inout, L.post_norm, L.m_kp.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128Q8], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 6u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.m_kp, rot_buf_.view(), rot_sx_.view(), dyn_buf_.view(), rows, H, kp, 0u,
+                                           /*allow_sk=*/true));
+        } else {
+            const std::array<BufferView, 5> bufs = {x_inout, L.post_norm, L.m_kp.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 5u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.m_kp, rot_buf_.view(), dyn_buf_.view(), rows, H, kp));
+        }
         s.stage_barrier();
-        ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.m_base, 0u, nullptr, conv_buf_.view(), rows));
-        s.stage_barrier();
-        gu_src = conv_buf_.view();
-    }
-
-    if (L.gu_shared_rot && !L.gate_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, gu_src, L.gate_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
-                                    L.gate_proj.sign_mode, L.gate_proj.sign_seed));
-        s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.gate_proj, rot_buf_.view(), gate_buf_.view(), rows, H, I));
-        ND16_TRY(encode_gemm_prerot(s, L.up_proj, rot_buf_.view(), up_buf_.view(), rows, H, I));
-    } else if (L.gate_proj.identity_a && L.up_proj.identity_a) {
-        ND16_TRY(encode_gemm_prerot(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
-        ND16_TRY(encode_gemm_prerot(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
+        if (L.gu_shared_rot && !L.gate_proj.identity_a) {
+            Qw4Nd16DynConvWhtParams cp{};
+            cp.rows = rows; cp.H = H; cp.group_size = cfg_.conv_group_size; cp.G = cfg_.conv_groups();
+            cp.branch = 0u; cp.rot_stride = H; cp.sign_mode = L.gate_proj.sign_mode;
+            cp.seed_lo = static_cast<uint32_t>(L.gate_proj.sign_seed & 0xFFFFFFFFull);
+            cp.seed_hi = static_cast<uint32_t>(L.gate_proj.sign_seed >> 32);
+            if (a8) {
+                const std::array<BufferView, 6> cbufs = {norm_buf_.view(), dyn_buf_.view(), L.m_base,
+                                                         L.gate_proj.sign_bits, rot_buf_.view(), rot_sx_.view()};
+                s.dispatch_threadgroups(pipes_[PipeDynConvWht128Q8], H / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u,
+                                        cbufs.data(), 6u, &cp, sizeof(cp), 0u);
+                s.stage_barrier();
+                ND16_TRY(encode_gemm_a8_prerot(s, L.gate_proj, rot_buf_.view(), rot_sx_.view(), gate_buf_.view(), rows,
+                                               H, I));
+                ND16_TRY(encode_gemm_a8_prerot(s, L.up_proj, rot_buf_.view(), rot_sx_.view(), up_buf_.view(), rows, H,
+                                               I));
+            } else {
+                const std::array<BufferView, 5> cbufs = {norm_buf_.view(), dyn_buf_.view(), L.m_base,
+                                                         L.gate_proj.sign_bits, rot_buf_.view()};
+                s.dispatch_threadgroups(pipes_[PipeDynConvWht128], H / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u, cbufs.data(),
+                                        5u, &cp, sizeof(cp), 0u);
+                s.stage_barrier();
+                ND16_TRY(encode_gemm_prerot(s, L.gate_proj, rot_buf_.view(), gate_buf_.view(), rows, H, I));
+                ND16_TRY(encode_gemm_prerot(s, L.up_proj, rot_buf_.view(), up_buf_.view(), rows, H, I));
+            }
+        } else {
+            ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.m_base, 0u, nullptr, conv_buf_.view(), rows));
+            s.stage_barrier();
+            if (L.gate_proj.identity_a && L.up_proj.identity_a) {
+                ND16_TRY(encode_gemm_prerot(s, L.gate_proj, conv_buf_.view(), gate_buf_.view(), rows, H, I));
+                ND16_TRY(encode_gemm_prerot(s, L.up_proj, conv_buf_.view(), up_buf_.view(), rows, H, I));
+            } else {
+                ND16_TRY(encode_linear(s, L.gate_proj, conv_buf_.view(), gate_buf_.view(), rows, H, I));
+                ND16_TRY(encode_linear(s, L.up_proj, conv_buf_.view(), up_buf_.view(), rows, H, I));
+            }
+        }
+    } else if (!dyn && p6w && L.gu_shared_rot && !L.gate_proj.identity_a) {
+        Qw4Nd16RmsNormWhtParams rp{};
+        rp.rows = rows; rp.dim = H; rp.x_stride = H; rp.y_stride = H; rp.rot_stride = H;
+        rp.eps = cfg_.rms_eps; rp.add_one = 0u; rp.write_y = 0u;
+        rp.sign_mode = L.gate_proj.sign_mode;
+        rp.seed_lo = static_cast<uint32_t>(L.gate_proj.sign_seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(L.gate_proj.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 6> bufs = {x_inout, L.post_norm, L.gate_proj.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128Q8], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 6u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.gate_proj, rot_buf_.view(), rot_sx_.view(), gate_buf_.view(), rows, H, I));
+            ND16_TRY(encode_gemm_a8_prerot(s, L.up_proj, rot_buf_.view(), rot_sx_.view(), up_buf_.view(), rows, H, I));
+        } else {
+            const std::array<BufferView, 5> bufs = {x_inout, L.post_norm, L.gate_proj.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128], rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 5u, &rp,
+                                    sizeof(rp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.gate_proj, rot_buf_.view(), gate_buf_.view(), rows, H, I));
+            ND16_TRY(encode_gemm_prerot(s, L.up_proj, rot_buf_.view(), up_buf_.view(), rows, H, I));
+        }
     } else {
-        ND16_TRY(encode_linear(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
-        ND16_TRY(encode_linear(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
-    }
-    s.stage_barrier();
-
-    {
-        Qw4Nd16SwigluParams sp{rows, I, 0u, 0u};
-        const std::array<BufferView, 3> bufs = {gate_buf_.view(), up_buf_.view(), gate_buf_.view()};
-        s.dispatch_threadgroups(pipes_[PipeSwiglu], div_up(I, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 3u, &sp,
-                                sizeof(sp), 0u);
-    }
-    s.stage_barrier();
-
-    if (!L.down_proj.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, gate_buf_.view(), L.down_proj.sign_bits, rot_buf_.view(), rows, I, I, I,
-                                    L.down_proj.sign_mode, L.down_proj.sign_seed));
+        ND16_TRY(encode_rmsnorm(s, x_inout, L.post_norm, norm_buf_.view(), rows, H, H, H));
         s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, L.down_proj, rot_buf_.view(), o_dst, rows, I, H, o_mode));
+
+        BufferView gu_src = norm_buf_.view();
+        if (dyn) {
+            ND16_TRY(encode_linear(s, L.m_kp, norm_buf_.view(), dyn_buf_.view(), rows, H, kp));
+            s.stage_barrier();
+            ND16_TRY(encode_dyn_conv(s, norm_buf_.view(), dyn_buf_.view(), L.m_base, 0u, nullptr, conv_buf_.view(), rows));
+            s.stage_barrier();
+            gu_src = conv_buf_.view();
+        }
+
+        if (L.gu_shared_rot && !L.gate_proj.identity_a) {
+            ND16_TRY(encode_wht128_rows(s, gu_src, L.gate_proj.sign_bits, rot_buf_.view(), rows, H, H, H,
+                                        L.gate_proj.sign_mode, L.gate_proj.sign_seed));
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.gate_proj, rot_buf_.view(), gate_buf_.view(), rows, H, I));
+            ND16_TRY(encode_gemm_prerot(s, L.up_proj, rot_buf_.view(), up_buf_.view(), rows, H, I));
+        } else if (L.gate_proj.identity_a && L.up_proj.identity_a) {
+            ND16_TRY(encode_gemm_prerot(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
+            ND16_TRY(encode_gemm_prerot(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
+        } else {
+            ND16_TRY(encode_linear(s, L.gate_proj, gu_src, gate_buf_.view(), rows, H, I));
+            ND16_TRY(encode_linear(s, L.up_proj, gu_src, up_buf_.view(), rows, H, I));
+        }
+    }
+    s.stage_barrier();
+
+    if (p6w && !L.down_proj.identity_a && (I % QW4_ND16_GK == 0u)) {
+        Qw4Nd16SwigluWhtParams sp{};
+        sp.rows = rows; sp.dim = I; sp.rot_stride = I;
+        sp.sign_mode = L.down_proj.sign_mode;
+        sp.seed_lo = static_cast<uint32_t>(L.down_proj.sign_seed & 0xFFFFFFFFull);
+        sp.seed_hi = static_cast<uint32_t>(L.down_proj.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 5> bufs = {gate_buf_.view(), up_buf_.view(), L.down_proj.sign_bits,
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeSwigluWht128Q8], I / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u, bufs.data(),
+                                    5u, &sp, sizeof(sp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_a8_prerot(s, L.down_proj, rot_buf_.view(), rot_sx_.view(), o_dst, rows, I, H, o_mode,
+                                           /*allow_sk=*/true));
+        } else {
+            const std::array<BufferView, 4> bufs = {gate_buf_.view(), up_buf_.view(), L.down_proj.sign_bits,
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeSwigluWht128], I / QW4_ND16_GK, rows, 1u, 32u, 1u, 1u, bufs.data(), 4u,
+                                    &sp, sizeof(sp), 0u);
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.down_proj, rot_buf_.view(), o_dst, rows, I, H, o_mode));
+        }
     } else {
-        ND16_TRY(encode_gemm_prerot(s, L.down_proj, gate_buf_.view(), o_dst, rows, I, H, o_mode));
+        {
+            Qw4Nd16SwigluParams sp{rows, I, 0u, 0u};
+            const std::array<BufferView, 3> bufs = {gate_buf_.view(), up_buf_.view(), gate_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeSwiglu], div_up(I, 256u), rows, 1u, 256u, 1u, 1u, bufs.data(), 3u, &sp,
+                                    sizeof(sp), 0u);
+        }
+        s.stage_barrier();
+
+        if (!L.down_proj.identity_a) {
+            ND16_TRY(encode_wht128_rows(s, gate_buf_.view(), L.down_proj.sign_bits, rot_buf_.view(), rows, I, I, I,
+                                        L.down_proj.sign_mode, L.down_proj.sign_seed));
+            s.stage_barrier();
+            ND16_TRY(encode_gemm_prerot(s, L.down_proj, rot_buf_.view(), o_dst, rows, I, H, o_mode));
+        } else {
+            ND16_TRY(encode_gemm_prerot(s, L.down_proj, gate_buf_.view(), o_dst, rows, I, H, o_mode));
+        }
     }
     s.stage_barrier();
     if (dyn) {
@@ -979,7 +1276,9 @@ Status Qwen4NaxDraft16::encode_layer_pass(MetalCommandStream& s, uint32_t l, Slo
 Status Qwen4NaxDraft16::encode_ingest(MetalCommandStream& s, uint32_t slot, const BufferView& taps,
                                       uint32_t tap_row_stride_elems, uint32_t rows, uint32_t pos0) {
     if (slot >= slots_.size()) return nd16_bad("encode_ingest: slot out of range");
-    if (rows == 0u || rows > kNd16MaxIngestRows) return nd16_bad("encode_ingest: rows must be in 1..64");
+    if (rows == 0u || rows > kNd16MaxIngestRows) {
+        return nd16_bad("encode_ingest: rows must be in 1.." + std::to_string(kNd16MaxIngestRows));
+    }
     const uint32_t Fin = cfg_.fusion_in();
     const uint32_t H = cfg_.hidden;
     const uint32_t ts = tap_row_stride_elems ? tap_row_stride_elems : Fin;
@@ -1071,7 +1370,8 @@ Status Qwen4NaxDraft16::encode_ingest(MetalCommandStream& s, uint32_t slot, cons
 }
 
 Status Qwen4NaxDraft16::encode_block(MetalCommandStream& s, uint32_t slot, const BufferView& x0, uint32_t pos0,
-                                     uint32_t rows, const uint32_t* anc_mask, const uint8_t* depths) {
+                                     uint32_t rows, const uint32_t* anc_mask, const uint8_t* depths,
+                                     bool fused_shortlist_top2, bool use_a8) {
     if (slot >= slots_.size()) return nd16_bad("encode_block: slot out of range");
     if (rows == 0u || rows > cfg_.block_size) return nd16_bad("encode_block: rows must be in 1..block_size");
     if (rows <= cfg_.output_row_offset) {
@@ -1088,24 +1388,83 @@ Status Qwen4NaxDraft16::encode_block(MetalCommandStream& s, uint32_t slot, const
     s.copy_buffer(x0, hfinal_.view(), uint64_t(rows) * H * 2ULL);
     s.stage_barrier(StageBarrier::BlitToDispatch);
 
+    const bool p6w = !no_p6w_nd16_opt_ && (H % QW4_ND16_GK == 0u);
+    const bool a8 = use_a8 && p6w && !no_p6w_nd16_a8_;
+
     for (uint32_t l = 0; l < cfg_.layers; ++l) {
-        ND16_TRY(encode_layer_pass(s, l, sl, hfinal_.view(), pos0, rows, /*in_block=*/true, anc_mask, depths));
+        ND16_TRY(encode_layer_pass(s, l, sl, hfinal_.view(), pos0, rows, /*in_block=*/true, anc_mask, depths, a8));
     }
     const uint32_t out_off = cfg_.output_row_offset;
     const uint32_t out_rows = rows - out_off;
     const BufferView h_out = hfinal_.view(uint64_t(out_off) * H * 2ULL, uint64_t(out_rows) * H * 2ULL);
-    ND16_TRY(encode_rmsnorm(s, h_out, final_norm_, norm_buf_.view(), out_rows, H, H, H));
-    s.stage_barrier();
-
-    if (!shortlist_head_.identity_a) {
-        ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), shortlist_head_.sign_bits, rot_buf_.view(), out_rows, H, H, H,
-                                    shortlist_head_.sign_mode, shortlist_head_.sign_seed));
+    BufferView head_in = norm_buf_.view();
+    bool head_is_a8 = false;
+    if (!shortlist_head_.identity_a && p6w) {
+        Qw4Nd16RmsNormWhtParams rp{};
+        rp.rows = out_rows; rp.dim = H; rp.x_stride = H; rp.y_stride = H; rp.rot_stride = H;
+        rp.eps = cfg_.rms_eps; rp.add_one = 0u; rp.write_y = 0u;
+        rp.sign_mode = shortlist_head_.sign_mode;
+        rp.seed_lo = static_cast<uint32_t>(shortlist_head_.sign_seed & 0xFFFFFFFFull);
+        rp.seed_hi = static_cast<uint32_t>(shortlist_head_.sign_seed >> 32);
+        if (a8) {
+            const std::array<BufferView, 6> bufs = {h_out, final_norm_, shortlist_head_.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view(), rot_sx_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128Q8], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 6u, &rp,
+                                    sizeof(rp), 0u);
+            head_is_a8 = true;
+        } else {
+            const std::array<BufferView, 5> bufs = {h_out, final_norm_, shortlist_head_.sign_bits, norm_buf_.view(),
+                                                    rot_buf_.view()};
+            s.dispatch_threadgroups(pipes_[PipeRmsNormWht128], out_rows, 1u, 1u, 256u, 1u, 1u, bufs.data(), 5u, &rp,
+                                    sizeof(rp), 0u);
+        }
         s.stage_barrier();
-        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, rot_buf_.view(), logits_.view(), out_rows, H,
-                                    cfg_.shortlist_size, QW4_ND16_MODE_OUT_F32));
+        head_in = rot_buf_.view();
     } else {
-        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, norm_buf_.view(), logits_.view(), out_rows, H,
-                                    cfg_.shortlist_size, QW4_ND16_MODE_OUT_F32));
+        ND16_TRY(encode_rmsnorm(s, h_out, final_norm_, norm_buf_.view(), out_rows, H, H, H));
+        s.stage_barrier();
+        if (!shortlist_head_.identity_a) {
+            ND16_TRY(encode_wht128_rows(s, norm_buf_.view(), shortlist_head_.sign_bits, rot_buf_.view(), out_rows, H, H,
+                                        H, shortlist_head_.sign_mode, shortlist_head_.sign_seed));
+            s.stage_barrier();
+            head_in = rot_buf_.view();
+        }
+    }
+
+    const uint32_t n_blocks = div_up(cfg_.shortlist_size, QW4_ND16_SG128_BN);
+    const bool use_fused_top2 =
+        fused_shortlist_top2 && !topk_enabled_ && !no_p6w_nd16_opt_ && out_rows <= QW4_ND16_BM &&
+        logits_.size >= uint64_t(out_rows) * uint64_t(n_blocks) * sizeof(Qw4Nd16ShortlistBlock);
+    if (use_fused_top2) {
+        Qw4Nd16NaxParams np{};
+        np.M = out_rows; np.N = cfg_.shortlist_size; np.K = H;
+        np.x_stride = H; np.y_stride = cfg_.shortlist_size;
+        np.mode = QW4_ND16_MODE_OUT_F32 | (shortlist_head_.scale_bf16 ? QW4_ND16_MODE_SCALE_BF16 : 0u);
+        np.amode = QW4_ND16_A_BF16;
+        if (head_is_a8) {
+            const std::array<BufferView, 5> nbufs = {shortlist_head_.w, shortlist_head_.s, head_in, rot_sx_.view(),
+                                                     logits_.view()};
+            s.dispatch_threadgroups(pipes_[PipeShortlistNaxA8Top2], n_blocks, 1u, 1u, 128u, 1u, 1u, nbufs.data(), 5u,
+                                    &np, sizeof(np), 0u);
+        } else {
+            const std::array<BufferView, 4> nbufs = {shortlist_head_.w, shortlist_head_.s, head_in, logits_.view()};
+            s.dispatch_threadgroups(pipes_[PipeShortlistNaxTop2], n_blocks, 1u, 1u, 128u, 1u, 1u, nbufs.data(), 4u, &np,
+                                    sizeof(np), 0u);
+        }
+        s.stage_barrier();
+        Qw4Nd16ShortlistReduceParams rp{out_rows, cfg_.shortlist_size, n_blocks, 0u};
+        const std::array<BufferView, 4> rbufs = {logits_.view(), shortlist_lut_, top_ids_.view(), top_probs_.view()};
+        s.dispatch_threadgroups(pipes_[PipeShortlistTop2Reduce], out_rows, 1u, 1u, 256u, 1u, 1u, rbufs.data(), 4u, &rp,
+                                sizeof(rp), 0u);
+        return Status::Ok();
+    }
+
+    if (head_is_a8) {
+        ND16_TRY(encode_gemm_a8_prerot(s, shortlist_head_, head_in, rot_sx_.view(), logits_.view(), out_rows, H,
+                                       cfg_.shortlist_size, QW4_ND16_MODE_OUT_F32));
+    } else {
+        ND16_TRY(encode_gemm_prerot(s, shortlist_head_, head_in, logits_.view(), out_rows, H, cfg_.shortlist_size,
+                                    QW4_ND16_MODE_OUT_F32));
     }
     s.stage_barrier();
 

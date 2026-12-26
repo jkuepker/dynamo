@@ -181,8 +181,13 @@ public:
     // Encodes block/tree forward (`1 <= rows <= kNd16BlockSize`) starting from `x0` BF16 [rows, hidden].
     // When `anc_mask == nullptr`, uses lower-triangular causal mask (`anc_mask[r] = (1u << (r + 1)) - 1`).
     // When `depths == nullptr`, uses `depth[r] = r`.
+    // When `fused_shortlist_top2` is true (greedy T=0 with !topk_enabled_), fuses shortlist_head + block top-2/sum_exp
+    // without materializing full FP32 `logits_` (rollback: DYNAMO_NO_P6W_ND16_OPT=1).
+    // When `use_a8` is true (and !DYNAMO_NO_P6W_ND16_A8), runs int8 x int4 -> int32 NAX + split-K S=4 across all block
+    // GEMMs (preserves 0-bit target parity; default false so CPU-oracle unit tests stay exact-BF16).
     Status encode_block(MetalCommandStream& s, uint32_t slot, const BufferView& x0, uint32_t pos0, uint32_t rows,
-                        const uint32_t* anc_mask = nullptr, const uint8_t* depths = nullptr);
+                        const uint32_t* anc_mask = nullptr, const uint8_t* depths = nullptr,
+                        bool fused_shortlist_top2 = false, bool use_a8 = false);
 
     // Runs `encode_block` on `x0` (`cfg_.block_size` rows), synchronizes GPU, reads top-2 candidates per row,
     // and emits a validated DFS-preorder `TreePlan` (`R <= 16`, `<= min(max_branches, 3)` branch points).
@@ -269,6 +274,20 @@ private:
         PipeShortlistTopK,
         PipeEmbedCarry,
         PipeEmbedCarryFitq,
+        PipeRmsNormWht128,
+        PipeDynConvWht128,
+        PipeSwigluWht128,
+        PipeShortlistNaxTop2,
+        PipeShortlistTop2Reduce,
+        PipeWht128Q8Rows,
+        PipeRmsNormWht128Q8,
+        PipeDynConvWht128Q8,
+        PipeSwigluWht128Q8,
+        PipeSkReduce,
+        PipeGemmNaxA8I4Sg32,
+        PipeGemmNaxA8I4Sg128,
+        PipeGemmNaxA8I4Sk,
+        PipeShortlistNaxA8Top2,
         PipeCount,
     };
 
@@ -276,9 +295,15 @@ private:
     Status encode_wht128_rows(MetalCommandStream& s, const BufferView& x, const BufferView& sign_bits,
                               const BufferView& out, uint32_t rows, uint32_t cols, uint32_t x_stride,
                               uint32_t out_stride, uint32_t sign_mode, uint64_t seed) const;
+    Status encode_wht128_q8_rows(MetalCommandStream& s, const BufferView& x, const BufferView& sign_bits,
+                                 const BufferView& q_out, const BufferView& sx_out, uint32_t rows, uint32_t cols,
+                                 uint32_t x_stride, uint32_t out_stride, uint32_t sign_mode, uint64_t seed) const;
     Status encode_gemm_prerot(MetalCommandStream& s, const Nd16Linear& lin, const BufferView& x_rot,
                               const BufferView& y, uint32_t M, uint32_t x_stride, uint32_t y_stride,
                               uint32_t extra_mode = 0u) const;
+    Status encode_gemm_a8_prerot(MetalCommandStream& s, const Nd16Linear& lin, const BufferView& x_q,
+                                 const BufferView& x_sx, const BufferView& y, uint32_t M, uint32_t x_stride,
+                                 uint32_t y_stride, uint32_t extra_mode = 0u, bool allow_sk = false) const;
     Status encode_linear(MetalCommandStream& s, const Nd16Linear& lin, const BufferView& x, const BufferView& y,
                          uint32_t M, uint32_t x_stride, uint32_t y_stride, uint32_t extra_mode = 0u) const;
     Status encode_rmsnorm(MetalCommandStream& s, const BufferView& x, const BufferView& w, const BufferView& y,
@@ -286,12 +311,28 @@ private:
     Status encode_dyn_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn, const BufferView& base,
                            uint32_t branch, const BufferView* res, const BufferView& out, uint32_t rows) const;
     Status encode_layer_pass(MetalCommandStream& s, uint32_t l, Slot& sl, const BufferView& x_inout, uint32_t pos0,
-                             uint32_t rows, bool in_block, const uint32_t* anc_mask, const uint8_t* depths) const;
+                             uint32_t rows, bool in_block, const uint32_t* anc_mask, const uint8_t* depths,
+                             bool use_a8 = false) const;
 
     NaxDraft16Config cfg_;
     // DYNAMO_NO_P6G_ND16_ALIGN=1 (read at construction): legacy slot-reuse rule (only a forward pos0 jump drops ring K/V).
     bool             legacy_align_ = [] {
         const char* e = std::getenv("DYNAMO_NO_P6G_ND16_ALIGN");
+        return e != nullptr && e[0] == '1';
+    }();
+    // DYNAMO_NO_P6W_ND16_OPT=1: rollback fused rmsnorm/dyn_conv/swiglu WHT-128 and fused shortlist_nax_top2.
+    bool             no_p6w_nd16_opt_ = [] {
+        const char* e = std::getenv("DYNAMO_NO_P6W_ND16_OPT");
+        return e != nullptr && e[0] == '1';
+    }();
+    // DYNAMO_NO_P6W_ND16_A8=1: rollback int8 x int4 -> int32 NAX block GEMMs.
+    bool             no_p6w_nd16_a8_ = [] {
+        const char* e = std::getenv("DYNAMO_NO_P6W_ND16_A8");
+        return e != nullptr && e[0] == '1';
+    }();
+    // DYNAMO_NO_P6W_ND16_SK=1: rollback split-K S=4 on small-N A8 block GEMMs.
+    bool             no_p6w_nd16_sk_ = [] {
+        const char* e = std::getenv("DYNAMO_NO_P6W_ND16_SK");
         return e != nullptr && e[0] == '1';
     }();
     Hash256          model_fp_{};
@@ -316,7 +357,9 @@ private:
     MetalBuffer              inv_freq_;  // F32 [hd/2]
     MetalBuffer              x0_;        // BF16 [block_size, H]
     MetalBuffer              fused_;     // BF16 [max(max_ingest, block_size), fusion_in]
-    MetalBuffer              rot_buf_;   // BF16 [max_rows, max(fusion_in, H, I)]
+    MetalBuffer              rot_buf_;   // BF16 [max_rows, max(fusion_in, H, I)] (also aliases A8 int8 q_out)
+    MetalBuffer              rot_sx_;    // F32  [max_rows, max(fusion_in, H, I) / 128] (A8 per-128-block scales)
+    MetalBuffer              sk_part_;   // F32  [4, block_size, max(H, conv_kp_dim)] (A8 split-K partials)
     MetalBuffer              hfinal_;    // BF16 [max(max_ingest, block_size), H]
     MetalBuffer              norm_buf_;  // BF16 [max_rows, H]
     MetalBuffer              q_buf_;     // BF16 [max_rows, nq * hd]
