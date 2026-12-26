@@ -57,7 +57,7 @@ void print_usage(const char* argv0) {
         "\n"
         "Model & Runtime:\n"
         "  --model <path>              Path to packed .dynamo bundle (v1 or v2), FITQ .fitq container, or HF snapshot directory (required)\n"
-        "  --family <f>                auto|inkling2|qwen4 (default: auto = from bundle header)\n"
+        "  --family <f>                auto|inkling2|qwen4|muse_glimmer|nemochonk (default: auto = from bundle header)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: family candidates next to the bundle, then HF cache)\n"
         "  --metallib <path>           Explicit .metallib override (wins over --metallib-dir)\n"
         "  --metallib-dir <dir>        Directory holding <family>.metallib (default: build metallib dir)\n"
@@ -304,8 +304,10 @@ int main(int argc, char** argv) {
                 forced_family = dynamo::ModelFamily::Qwen4;
             } else if (val == "muse_glimmer" || val == "glimmer") {
                 forced_family = dynamo::ModelFamily::MuseGlimmer;
+            } else if (val == "nemochonk" || val == "chonk") {
+                forced_family = dynamo::ModelFamily::NemoChonk;
             } else {
-                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|muse_glimmer|glimmer): {}\n", val);
+                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|muse_glimmer|nemochonk): {}\n", val);
                 return 2;
             }
         } else if (flag == "--tokenizer-dir") {

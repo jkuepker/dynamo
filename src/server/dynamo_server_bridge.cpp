@@ -18,6 +18,7 @@ std::string family_to_string(ModelFamily f) {
         case ModelFamily::Inkling2:    return std::string(armature::families::kInkling2);
         case ModelFamily::Qwen4:       return std::string(armature::families::kQwen4);
         case ModelFamily::MuseGlimmer: return std::string(armature::families::kMuseGlimmer);
+        case ModelFamily::NemoChonk:   return std::string(armature::families::kNemoChonk);
         case ModelFamily::Unknown:     return {};
     }
     return {};

@@ -33,6 +33,7 @@ std::string_view model_family_name(ModelFamily family) noexcept {
         case ModelFamily::Inkling2:    return "inkling2";
         case ModelFamily::Qwen4:       return "qwen4";
         case ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case ModelFamily::NemoChonk:   return "nemochonk";
         case ModelFamily::Unknown:     return "";
     }
     return "";
@@ -42,6 +43,7 @@ ModelFamily model_family_from_name(std::string_view name) noexcept {
     if (name == "inkling2")                               return ModelFamily::Inkling2;
     if (name == "qwen4")                                  return ModelFamily::Qwen4;
     if (name == "muse_glimmer" || name == "glimmer")      return ModelFamily::MuseGlimmer;
+    if (name == "nemochonk" || name == "chonk")           return ModelFamily::NemoChonk;
     return ModelFamily::Unknown;
 }
 

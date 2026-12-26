@@ -318,6 +318,44 @@ int main(int argc, char** argv) {
         CHECK(!Engine::create(ec, &eng).ok() && eng == nullptr);
     }
 
+    // ---- peek_bundle() / resolve(): synthetic v2 NemoChonk (header + JSON metadata) ----
+    const std::string nc_json =
+        R"({"schema":"dynamo.bundle/v2","family":"nemochonk","family_config_version":1,)"
+        R"("tokenizer":{"kind":"hf_bpe_nemochonk"}})";
+    const fs::path v2nc = tmp / "v2_nc.dynamo";
+    write_bundle(v2nc, make_header(kDynamoFormatVersionV2, ModelFamily::NemoChonk, TokenizerKind::NemoChonkTekken,
+                                   nc_json.size()),
+                 nc_json);
+    {
+        BundleInfo info;
+        const Status st = ModelRegistry::peek_bundle(v2nc.string(), &info);
+        CHECK(st.ok());
+        CHECK(info.family == ModelFamily::NemoChonk);
+        CHECK(info.format_version == kDynamoFormatVersionV2);
+        CHECK(info.tokenizer_kind == TokenizerKind::NemoChonkTekken);
+        CHECK(info.json_meta == nc_json);
+        const ModelBackend* be = nullptr;
+        BundleInfo ri;
+        CHECK(ModelRegistry::resolve(v2nc.string(), ModelFamily::Unknown, &be, &ri).ok());
+        CHECK(be == ModelRegistry::find(ModelFamily::NemoChonk));
+        CHECK(ri.family == ModelFamily::NemoChonk);
+        be = nullptr;
+        CHECK(ModelRegistry::resolve(v2nc.string(), ModelFamily::NemoChonk, &be, &ri).ok() && be != nullptr);
+        be = nullptr;
+        const Status mm = ModelRegistry::resolve(v2nc.string(), ModelFamily::Qwen4, &be, &ri);
+        CHECK(!mm.ok() && mm.code == ErrorCode::InvalidArgument && be == nullptr);
+        if (const ModelBackend* nc = ModelRegistry::find(ModelFamily::NemoChonk)) {
+            KVGeometrySpec s{};
+            CHECK(nc->kv_geometry_spec(ri, EngineConfig{}, &s).ok());
+            CHECK(s.num_full_layers == 8 && s.num_kv_heads == 1 && s.head_dim == 256 && s.index_key_dim == 128);
+            EngineConfig ec;
+            ec.model_path = v2nc.string();
+            std::unique_ptr<Engine> eng;
+            CHECK(!nc->create_engine(ec, ri, &eng).ok());
+            CHECK(eng == nullptr);
+        }
+    }
+
     // ---- peek_bundle(): bad magic / truncated / missing ----
     {
         DynamoHeader bad = make_header(kDynamoFormatVersionV1, ModelFamily::Unknown, TokenizerKind::Unknown, 0);

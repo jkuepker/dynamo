@@ -47,6 +47,7 @@ enum class ModelFamily : uint16_t {
     Inkling2    = 1,  // thinkingmachines/Inkling-2-Mini (`inkling2_loop`); every `.dynamo` v1 bundle
     Qwen4       = 2,  // Qwen/Qwen4-35B-A3B-FP8 (`.dynamo` v2 only)
     MuseGlimmer = 3,  // meta-models/Muse-Glimmer-1.5-30B-NVFP4 (`.dynamo` v2 only)
+    NemoChonk   = 4,  // mistralai/NemoChonk-Nano-95B-A7B-Preview (`.dynamo` v2 only)
 };
 
 // ============================================================================

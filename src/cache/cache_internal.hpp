@@ -258,6 +258,7 @@ inline std::string_view family_string(ModelFamily f) noexcept {
         case ModelFamily::Inkling2:    return ::armature::families::kInkling2;
         case ModelFamily::Qwen4:       return ::armature::families::kQwen4;
         case ModelFamily::MuseGlimmer: return ::armature::families::kMuseGlimmer;
+        case ModelFamily::NemoChonk:   return ::armature::families::kNemoChonk;
     }
     return ::armature::families::kUnknown;
 }

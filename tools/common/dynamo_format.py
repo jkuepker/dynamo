@@ -89,6 +89,7 @@ class ModelFamily(IntEnum):
     INKLING2 = 1
     QWEN4 = 2
     MUSE_GLIMMER = 3
+    NEMOCHONK = 4
 
 
 class TokenizerKind(IntEnum):
@@ -97,6 +98,7 @@ class TokenizerKind(IntEnum):
     QWEN4_TIKTOKEN = 2
     QWEN4_HF_TOKENIZER_JSON = 3
     MUSE_GLIMMER_HF_JSON = 4
+    NEMOCHONK_TEKKEN = 5
 
 
 class DTypeId(IntEnum):
@@ -141,6 +143,7 @@ class QuantKind(IntEnum):
     FITQ_PACKED = 17
     FITQ_PLAIN8 = 18
     FITQ_INT8ROW = 19
+    MXFP4_G32 = 20
     # Aliases using the exact format.hpp spelling.
     P12_Lossless = 3
     FP8_Block128 = 11
@@ -152,6 +155,7 @@ class QuantKind(IntEnum):
     Fitq_Packed = 17
     Fitq_Plain8 = 18
     Fitq_Int8Row = 19
+    MXFP4_G32_Alias = 20
 
 
 class TensorLayoutFlags:
