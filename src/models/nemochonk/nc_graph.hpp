@@ -1,0 +1,195 @@
+#pragma once
+
+// src/models/nemochonk/nc_graph.hpp — Single-GPU Metal 4 / NAX forward graph and `dynamo::Engine`
+// implementation for NemoChonk-Nano-95B-A7B-Preview (+ built-in MTP depth=3).
+
+#include "nc_config.hpp"
+#include "nc_constants.hpp"
+#include "nc_state.hpp"
+#include "nc_weights.hpp"
+#include "kernels/nc_kernels.hpp"
+
+#include "dynamo/engine.hpp"
+#include "dynamo/format.hpp"
+#include "dynamo/metal_ctx.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace dynamo::nemochonk {
+
+struct NcSeqInput {
+    uint32_t                 slot        = 0;
+    std::span<const int32_t> tokens;
+    bool                     want_logits = true;   // last token logits
+    bool                     all_logits  = false;  // all tokens logits (prompt_logprobs / golden check)
+    bool                     verify      = false;  // speculative verify (writes row j>=1 into spec record j-1)
+};
+
+struct NcLogitRow {
+    uint32_t seq   = 0;
+    uint32_t token = 0;
+};
+
+struct NcForwardResult {
+    uint32_t                num_tokens     = 0;
+    uint32_t                num_logit_rows = 0;
+    std::vector<NcLogitRow> rows;
+};
+
+struct NcMtpSeq {
+    uint32_t                 slot       = 0;
+    uint32_t                 pos0       = 0;
+    std::span<const int32_t> tokens;
+    int32_t                  h_row      = 0;   // >= 0: row in last trunk h_final; < 0: previous mtp_hnext[prev_seq]
+    uint32_t                 prev_seq   = 0;
+    bool                     want_draft = true;
+};
+
+class NemoChonkGraph final {
+public:
+    static Status create(const EngineConfig& cfg,
+                         const BundleInfo& info,
+                         std::unique_ptr<NemoChonkGraph>* out);
+
+    // Run one forward step over `seqs`. `force_rows_exact` forces IEEE-strict GEMV + SIMT MoE
+    // (used for every decode / verify step so `off == mtp` is 0-bit identical).
+    Status forward(std::span<const NcSeqInput> seqs,
+                   bool greedy_only,
+                   bool force_rows_exact,
+                   NcForwardResult* out);
+
+    // Built-in MTP forward (catch-up or chained 1-row draft). Writes greedy draft ids for want_draft seqs.
+    Status mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int32_t> out_drafts);
+
+    // Commit accepted rows of a verify step in O(1) (no state copy).
+    void accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept {
+        pool_->accept_spec(slot, new_len, accepted_rows);
+    }
+
+    // Accessors for logits / greedy ids from the last forward()
+    const float*   logits_row_ptr(uint32_t row) const noexcept;
+    const int32_t* greedy_ids_ptr() const noexcept;
+    uint32_t       vocab_size() const noexcept { return cfg_.vocab_size; }
+    uint32_t       max_tokens() const noexcept { return max_tokens_; }
+    uint32_t       max_logits_rows() const noexcept { return max_logits_rows_; }
+    bool           mtp_enabled() const noexcept { return mtp_enabled_; }
+    uint32_t       mtp_depth() const noexcept { return mtp_depth_; }
+    const NcConfig& config() const noexcept { return cfg_; }
+    NcStatePool&    state_pool() noexcept { return *pool_; }
+    const NcStatePool& state_pool() const noexcept { return *pool_; }
+
+private:
+    NemoChonkGraph() = default;
+
+    Status alloc_workspace();
+    void encode_dsa_block(const NcBlockWeights& bw,
+                          uint32_t dsa_ordinal,
+                          BufferView x_in,
+                          BufferView out_buf,
+                          uint32_t T,
+                          uint32_t max_ctx,
+                          bool exact_rows);
+    void encode_shortcut_moe(const NcBlockWeights& bw,
+                             BufferView sc_norm_in,
+                             BufferView ffn_norm_in,
+                             BufferView routed_out,
+                             BufferView shared_out,
+                             uint32_t T,
+                             bool exact_rows);
+
+    NcConfig                             cfg_;
+    EngineConfig                         ecfg_;
+    BundleInfo                           binfo_;
+    std::unique_ptr<MetalDevice>         dev_;
+    std::unique_ptr<MetalCommandStream>  stream_;
+    std::unique_ptr<NcWeights>           weights_;
+    std::unique_ptr<NcStatePool>         pool_;
+    NcKernels                            kernels_;
+
+    uint32_t max_tokens_      = 2048;
+    uint32_t max_logits_rows_ = 64;
+    uint32_t moe_chunk_rows_  = 256;
+    uint32_t idx_chunk_rows_  = 64;
+    uint32_t idx_stride_      = 2048;
+    bool     mtp_enabled_     = false;
+    uint32_t mtp_depth_       = 0;
+
+    // Pre-allocated activation workspace (zero runtime allocations)
+    MetalBuffer ws_streams_;
+    MetalBuffer ws_x_norm_;
+    MetalBuffer ws_sc_norm_;
+    MetalBuffer ws_ffn_norm_;
+    MetalBuffer ws_mix_out_;
+    MetalBuffer ws_routed_out_;
+    MetalBuffer ws_shared_out_;
+
+    // GDP scratch
+    MetalBuffer ws_gdp_q_, ws_gdp_k_, ws_gdp_v_, ws_gdp_qkv_;
+    MetalBuffer ws_gdp_gate_, ws_gdp_dec_, ws_gdp_beta_, ws_gdp_o_;
+
+    // DSA + Indexer scratch
+    MetalBuffer ws_dsa_q_, ws_dsa_k_, ws_dsa_v_, ws_dsa_o_;
+    MetalBuffer ws_idx_qn_, ws_idx_q_, ws_idx_k_, ws_idx_w_;
+    MetalBuffer ws_idx_scores_, ws_idx_topk_;
+
+    // Dense / Shared FFN + MoE scratch
+    MetalBuffer ws_ffn_h_;
+    MetalBuffer ws_router_lg_, ws_topk_ids_, ws_topk_w_;
+    MetalBuffer ws_moe_z_, ws_moe_y_, ws_moe_scratch_;
+
+    // Final + Logits + MTP scratch
+    MetalBuffer ws_h_final_;
+    MetalBuffer ws_logit_in_;
+    MetalBuffer ws_logits_;
+    MetalBuffer ws_argmax_;
+    MetalBuffer ws_mtp_en_, ws_mtp_hn_, ws_mtp_cat_, ws_mtp_x0_, ws_mtp_h1_, ws_mtp_h2_, ws_mtp_hnext_;
+
+    // Step descriptors (CPU-written unified memory, zero H2D copy)
+    MetalBuffer desc_tok_ids_, desc_tok_pos_, desc_tok_slot_, desc_tok_state_out_;
+    MetalBuffer desc_cu_seqlens_, desc_seq_state_in_, desc_src_code_, desc_draft_code_;
+
+    uint32_t last_trunk_rows_   = 0;
+    uint32_t last_mtp_rows_     = 0;
+    uint32_t last_logit_rows_   = 0;
+    std::vector<uint32_t> mtp_prev_last_;
+};
+
+class NemoChonkEngine final : public Engine {
+public:
+    static Status create(const EngineConfig& cfg,
+                         const BundleInfo& info,
+                         std::unique_ptr<NemoChonkEngine>* out);
+
+    ~NemoChonkEngine() override;
+
+    ModelFamily family() const noexcept override { return ModelFamily::NemoChonk; }
+    Status start() override;
+    void   stop() override;
+    bool   is_ready() const noexcept override;
+
+    Status submit(GenerationRequest req, TokenCallback on_event) override;
+    Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens,
+                                uint32_t top_k,
+                                PromptLogprobsResult* out) override;
+    Status set_runtime_ab_flags(bool spec_enabled,
+                                bool head_screen_enabled,
+                                float cut_override) override;
+
+    PrometheusSnapshot      metrics_snapshot() const override;
+    std::vector<SlotStatus> slots_status() const override;
+    ServerInfo              server_info() const override;
+
+private:
+    struct Impl;
+    NemoChonkEngine() = default;
+    std::unique_ptr<Impl> impl_;
+};
+
+Status create_nemochonk_engine(const EngineConfig& cfg, const BundleInfo& info, std::unique_ptr<Engine>* out);
+
+} // namespace dynamo::nemochonk

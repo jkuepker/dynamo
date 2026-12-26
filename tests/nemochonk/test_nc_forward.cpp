@@ -1,0 +1,548 @@
+// tests/nemochonk/test_nc_forward.cpp — G1-NC end-to-end NemoChonk forward, FP64 golden parity,
+// rows-exact batched decode, built-in MTP depth=3 0-bit T=0 parity, and Engine contract tests.
+
+#include "models/nemochonk/nc_graph.hpp"
+#include "dynamo/format.hpp"
+#include "dynamo/model_registry.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace dynamo;
+using namespace dynamo::nemochonk;
+namespace fs = std::filesystem;
+
+namespace {
+
+#define NC_CHECK(cond, msg)                                                                           \
+    do {                                                                                              \
+        if (!(cond)) {                                                                                \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));                    \
+            std::exit(1);                                                                             \
+        }                                                                                             \
+    } while (0)
+
+struct TempWorkDir {
+    fs::path path;
+    explicit TempWorkDir(const fs::path& p) : path(p) {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        fs::create_directories(path, ec);
+    }
+    ~TempWorkDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+struct SfTensor {
+    std::string         dtype;
+    std::vector<size_t> shape;
+    uint64_t            begin = 0;
+    uint64_t            end   = 0;
+};
+
+struct SfFile {
+    uint64_t                        data_start = 0;
+    std::map<std::string, SfTensor> tensors;
+    std::vector<uint8_t>            bytes;
+
+    bool load(const fs::path& p) {
+        std::ifstream f(p, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        const auto sz = f.tellg();
+        if (sz < 8) return false;
+        f.seekg(0);
+        bytes.resize(static_cast<size_t>(sz));
+        f.read(reinterpret_cast<char*>(bytes.data()), sz);
+        uint64_t hlen = 0;
+        std::memcpy(&hlen, bytes.data(), 8);
+        if (8 + hlen > bytes.size()) return false;
+        data_start = 8 + hlen;
+        const std::string hdr(reinterpret_cast<const char*>(bytes.data() + 8), static_cast<size_t>(hlen));
+
+        // Minimal parser for flat safetensors header written by gen_nemochonk_tiny_golden.py
+        size_t pos = 0;
+        while ((pos = hdr.find("\"data_offsets\":[", pos)) != std::string::npos) {
+            // Walk back to tensor key name before `":{"dtype":`
+            const size_t obj_start = hdr.rfind('{', pos);
+            if (obj_start == std::string::npos || obj_start < 3) break;
+            const size_t key_end = hdr.rfind('"', obj_start - 1);
+            if (key_end == std::string::npos || key_end == 0) break;
+            const size_t key_start = hdr.rfind('"', key_end - 1);
+            if (key_start == std::string::npos) break;
+            const std::string name = hdr.substr(key_start + 1, key_end - key_start - 1);
+
+            SfTensor t;
+            const size_t off_s = pos + std::strlen("\"data_offsets\":[");
+            const size_t comma = hdr.find(',', off_s);
+            const size_t close = hdr.find(']', comma);
+            if (comma == std::string::npos || close == std::string::npos) break;
+            t.begin = std::stoull(hdr.substr(off_s, comma - off_s));
+            t.end   = std::stoull(hdr.substr(comma + 1, close - comma - 1));
+            tensors[name] = t;
+            pos = close;
+        }
+        return !tensors.empty();
+    }
+
+    std::vector<int32_t> read_i32(const std::string& name) const {
+        auto it = tensors.find(name);
+        NC_CHECK(it != tensors.end(), ("missing i32 tensor " + name).c_str());
+        const size_t n = static_cast<size_t>((it->second.end - it->second.begin) / 4u);
+        std::vector<int32_t> out(n);
+        std::memcpy(out.data(), bytes.data() + data_start + it->second.begin, n * 4u);
+        return out;
+    }
+
+    std::vector<float> read_f32(const std::string& name) const {
+        auto it = tensors.find(name);
+        NC_CHECK(it != tensors.end(), ("missing f32 tensor " + name).c_str());
+        const size_t n = static_cast<size_t>((it->second.end - it->second.begin) / 4u);
+        std::vector<float> out(n);
+        std::memcpy(out.data(), bytes.data() + data_start + it->second.begin, n * 4u);
+        return out;
+    }
+};
+
+int32_t argmax_row(const float* p, uint32_t V) {
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (uint32_t i = 0; i < V; ++i) {
+        const float v = std::isnan(p[i]) ? -INFINITY : p[i];
+        if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
+            best_v = v;
+            best_i = static_cast<int32_t>(i);
+        }
+    }
+    return best_i;
+}
+
+int run_cmd(const std::string& cmd) {
+    return std::system(cmd.c_str());
+}
+
+std::vector<int32_t> run_engine_gen(Engine& eng, const std::vector<int32_t>& prompt,
+                                    uint32_t max_tokens, float temp = 0.0f, uint64_t seed = 0) {
+    GenerationRequest req;
+    req.prompt_tokens        = prompt;
+    req.sampling.max_tokens  = max_tokens;
+    req.sampling.temperature = temp;
+    req.sampling.top_p       = temp > 0.0f ? 0.9f : 1.0f;
+    req.sampling.ignore_eos  = true;
+    req.sampling.has_seed    = (seed != 0);
+    req.sampling.seed        = seed;
+
+    std::vector<int32_t> out;
+    std::promise<FinishReason> done;
+    auto fut = done.get_future();
+    Status st = eng.submit(std::move(req), [&](const TokenStreamEvent& ev) {
+        for (int32_t t : ev.token_ids) out.push_back(t);
+        if (ev.finish_reason != FinishReason::None) {
+            done.set_value(ev.finish_reason);
+        }
+    });
+    NC_CHECK(st.ok(), st.message.c_str());
+    const FinishReason fr = fut.get();
+    NC_CHECK(fr == FinishReason::Length || fr == FinishReason::Stop, "unexpected finish reason");
+    return out;
+}
+
+void suite_golden_parity(const fs::path& repo_root, const fs::path& work) {
+    const fs::path gen_py = "/opt/code/magneto/tools/gen_nemochonk_tiny_golden.py";
+    if (!fs::exists(gen_py)) {
+        std::printf("[SKIP] suite_golden_parity: %s not found\n", gen_py.c_str());
+        return;
+    }
+
+    const fs::path golden_dir = work / "tiny_golden";
+    const fs::path bundle_path = work / "tiny_golden.dynamo";
+    NC_CHECK(run_cmd("python3 " + gen_py.string() + " --out " + golden_dir.string() +
+                     " --seed 0 --prompt-len 24 --decode-steps 8 >/dev/null") == 0,
+             "gen_nemochonk_tiny_golden.py failed");
+    NC_CHECK(run_cmd("cd " + repo_root.string() +
+                     " && python3 -m tools.packers.nemochonk.pack_nemochonk " +
+                     (golden_dir / "checkpoint").string() + " -o " + bundle_path.string() + " >/dev/null") == 0,
+             "pack_nemochonk.py failed on tiny_golden");
+
+    SfFile sf;
+    NC_CHECK(sf.load(golden_dir / "golden_tiny.safetensors"), "load golden_tiny.safetensors failed");
+    const std::vector<int32_t> prompt_ids = sf.read_i32("prompt_ids");
+    const std::vector<float>   prefill_ref = sf.read_f32("prefill_logits");
+    const std::vector<int32_t> decode_ids  = sf.read_i32("decode_ids");
+    const std::vector<float>   decode_ref  = sf.read_f32("decode_logits");
+
+    BundleInfo info;
+    Status st = peek_bundle_info(bundle_path.string(), &info);
+    NC_CHECK(st.ok(), st.message.c_str());
+    NC_CHECK(info.family == ModelFamily::NemoChonk, "wrong family");
+
+    EngineConfig ecfg;
+    ecfg.model_path       = bundle_path.string();
+    ecfg.max_model_len    = 512;
+    ecfg.max_num_seqs     = 4;
+    ecfg.prefill_chunk    = 64;
+    ecfg.spec.mode        = SpecMode::Off;
+    ecfg.strict_rows_exact = false;
+
+    std::unique_ptr<NemoChonkGraph> graph;
+    st = NemoChonkGraph::create(ecfg, info, &graph);
+    NC_CHECK(st.ok(), st.message.c_str());
+
+    const uint32_t P = static_cast<uint32_t>(prompt_ids.size());
+    const uint32_t D = static_cast<uint32_t>(decode_ids.size());
+    const uint32_t V = graph->vocab_size();
+    NC_CHECK(prefill_ref.size() == size_t(P) * V, "prefill_ref shape mismatch");
+    NC_CHECK(decode_ref.size() == size_t(D) * V, "decode_ref shape mismatch");
+
+    // 1. Strict prefill vs FP64 golden + 1-by-1 decode continuation vs FP64 golden
+    uint32_t slot = 0;
+    NC_CHECK(graph->state_pool().acquire_any_slot(&slot).ok(), "acquire_any_slot");
+    NcSeqInput pin{slot, prompt_ids, true, true, false};
+    NcForwardResult pres;
+    st = graph->forward(std::span<const NcSeqInput>(&pin, 1u), /*greedy_only=*/false,
+                        /*force_rows_exact=*/true, &pres);
+    NC_CHECK(st.ok(), st.message.c_str());
+    NC_CHECK(pres.num_logit_rows == P, "prefill logit row count");
+
+    std::vector<float> strict_pf_logits(size_t(P) * V);
+    double max_pf_err = 0.0;
+    uint32_t pf_top1_ok = 0;
+    for (uint32_t r = 0; r < P; ++r) {
+        const float* got = graph->logits_row_ptr(r);
+        const float* ref = prefill_ref.data() + size_t(r) * V;
+        std::memcpy(strict_pf_logits.data() + size_t(r) * V, got, V * sizeof(float));
+        for (uint32_t v = 0; v < V; ++v) {
+            NC_CHECK(std::isfinite(got[v]), "non-finite strict prefill logit");
+            max_pf_err = std::max(max_pf_err, std::abs(double(got[v]) - double(ref[v])));
+        }
+        if (argmax_row(got, V) == argmax_row(ref, V)) ++pf_top1_ok;
+    }
+
+    double max_dec_err = 0.0;
+    uint32_t dec_top1_ok = 0;
+    std::vector<float> single_dec_logits(size_t(D) * V);
+    for (uint32_t step = 0; step < D; ++step) {
+        const int32_t tok = decode_ids[step];
+        NcSeqInput din{slot, std::span<const int32_t>(&tok, 1u), true, false, false};
+        NcForwardResult dres;
+        st = graph->forward(std::span<const NcSeqInput>(&din, 1u), false, true, &dres);
+        NC_CHECK(st.ok(), st.message.c_str());
+        const float* got = graph->logits_row_ptr(0);
+        const float* ref = decode_ref.data() + size_t(step) * V;
+        std::memcpy(single_dec_logits.data() + size_t(step) * V, got, V * sizeof(float));
+        for (uint32_t v = 0; v < V; ++v) {
+            NC_CHECK(std::isfinite(got[v]), "non-finite decode logit");
+            max_dec_err = std::max(max_dec_err, std::abs(double(got[v]) - double(ref[v])));
+        }
+        if (argmax_row(got, V) == argmax_row(ref, V)) ++dec_top1_ok;
+    }
+    graph->state_pool().free_slot(slot);
+
+    // 2. NAX prefill (force_rows_exact = false) vs FP64 golden
+    NC_CHECK(graph->state_pool().acquire_any_slot(&slot).ok(), "acquire_any_slot nax");
+    NcSeqInput nax_in{slot, prompt_ids, true, true, false};
+    st = graph->forward(std::span<const NcSeqInput>(&nax_in, 1u), false, false, &pres);
+    NC_CHECK(st.ok(), st.message.c_str());
+    double max_nax_err = 0.0;
+    uint32_t nax_top1_ok = 0;
+    for (uint32_t r = 0; r < P; ++r) {
+        const float* got = graph->logits_row_ptr(r);
+        const float* ref = prefill_ref.data() + size_t(r) * V;
+        for (uint32_t v = 0; v < V; ++v) {
+            NC_CHECK(std::isfinite(got[v]), "non-finite NAX prefill logit");
+            max_nax_err = std::max(max_nax_err, std::abs(double(got[v]) - double(ref[v])));
+        }
+        if (argmax_row(got, V) == argmax_row(ref, V)) ++nax_top1_ok;
+    }
+    graph->state_pool().free_slot(slot);
+
+    // 3. 1-by-1 decode of prompt vs strict prefill (bit-identical / near-zero diff)
+    NC_CHECK(graph->state_pool().acquire_any_slot(&slot).ok(), "acquire_any_slot tokwise");
+    double max_pf_vs_tok = 0.0;
+    for (uint32_t r = 0; r < P; ++r) {
+        const int32_t tok = prompt_ids[r];
+        NcSeqInput tin{slot, std::span<const int32_t>(&tok, 1u), true, false, false};
+        NcForwardResult tres;
+        st = graph->forward(std::span<const NcSeqInput>(&tin, 1u), false, true, &tres);
+        NC_CHECK(st.ok(), st.message.c_str());
+        const float* got = graph->logits_row_ptr(0);
+        const float* pf  = strict_pf_logits.data() + size_t(r) * V;
+        for (uint32_t v = 0; v < V; ++v) {
+            max_pf_vs_tok = std::max(max_pf_vs_tok, std::abs(double(got[v]) - double(pf[v])));
+        }
+    }
+    graph->state_pool().free_slot(slot);
+
+    // 4. Batched 2-slot decode vs single-slot decode (0-bit exact!)
+    uint32_t s0 = 0, s1 = 0;
+    NC_CHECK(graph->state_pool().acquire_any_slot(&s0).ok(), "acquire s0");
+    NC_CHECK(graph->state_pool().acquire_any_slot(&s1).ok(), "acquire s1");
+    NcSeqInput p0{s0, prompt_ids, false, false, false};
+    NcSeqInput p1{s1, prompt_ids, false, false, false};
+    st = graph->forward(std::span<const NcSeqInput>(&p0, 1u), false, true, &pres);
+    NC_CHECK(st.ok(), st.message.c_str());
+    st = graph->forward(std::span<const NcSeqInput>(&p1, 1u), false, true, &pres);
+    NC_CHECK(st.ok(), st.message.c_str());
+    uint64_t batch_bit_diffs = 0;
+    for (uint32_t step = 0; step < D; ++step) {
+        const int32_t tok = decode_ids[step];
+        NcSeqInput bin[2] = {
+            {s0, std::span<const int32_t>(&tok, 1u), true, false, false},
+            {s1, std::span<const int32_t>(&tok, 1u), true, false, false},
+        };
+        NcForwardResult bres;
+        st = graph->forward(bin, false, true, &bres);
+        NC_CHECK(st.ok(), st.message.c_str());
+        const float* ref = single_dec_logits.data() + size_t(step) * V;
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            const float* got = graph->logits_row_ptr(lane);
+            for (uint32_t v = 0; v < V; ++v) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &got[v], 4);
+                std::memcpy(&b, &ref[v], 4);
+                if (a != b) ++batch_bit_diffs;
+            }
+        }
+    }
+    graph->state_pool().free_slot(s0);
+    graph->state_pool().free_slot(s1);
+
+    std::printf("[PASS] G1-NC FP64 golden parity: strict_pf=%.3e (%u/%u top1), nax_pf=%.3e (%u/%u top1), "
+                "decode=%.3e (%u/%u top1), pf~tok=%.3e, batch_bit_diffs=%llu\n",
+                max_pf_err, pf_top1_ok, P, max_nax_err, nax_top1_ok, P,
+                max_dec_err, dec_top1_ok, D, max_pf_vs_tok,
+                static_cast<unsigned long long>(batch_bit_diffs));
+
+    NC_CHECK(max_pf_err < 2e-2, "strict prefill max_abs_diff >= 2e-2");
+    NC_CHECK(max_nax_err < 2e-2, "NAX prefill max_abs_diff >= 2e-2");
+    NC_CHECK(max_dec_err < 2e-2, "decode max_abs_diff >= 2e-2");
+    NC_CHECK(pf_top1_ok == P, "strict prefill top1 mismatch");
+    NC_CHECK(nax_top1_ok == P, "NAX prefill top1 mismatch");
+    NC_CHECK(dec_top1_ok == D, "decode top1 mismatch");
+    NC_CHECK(max_pf_vs_tok < 2e-4, "strict prefill vs 1-by-1 decode mismatch");
+    NC_CHECK(batch_bit_diffs == 0, "batched decode not 0-bit identical to single decode");
+}
+
+void suite_mtp_and_engine(const fs::path& repo_root, const fs::path& work) {
+    const fs::path gen_py = "/opt/code/magneto/tools/gen_nemochonk_tiny_golden.py";
+    if (!fs::exists(gen_py)) {
+        std::printf("[SKIP] suite_mtp_and_engine: %s not found\n", gen_py.c_str());
+        return;
+    }
+
+    // Augment the tiny checkpoint with non-trivial MTP tensors (cloning layers.2 DSA+MoE -> mtp_layers.0)
+    const fs::path src_ckpt = work / "tiny_golden" / "checkpoint";
+    const fs::path mtp_ckpt = work / "tiny_mtp_ckpt";
+    const fs::path mtp_bundle = work / "tiny_mtp.dynamo";
+
+    const std::string py_aug =
+        "python3 -c '\n"
+        "import json, shutil, struct\n"
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        "src = Path(\"" + src_ckpt.string() + "\")\n"
+        "dst = Path(\"" + mtp_ckpt.string() + "\")\n"
+        "shutil.copytree(src, dst, dirs_exist_ok=True)\n"
+        "p = json.loads((dst / \"params.json\").read_text())\n"
+        "p[\"mtp\"] = {\"n_layers\": 1, \"depth\": 3}\n"
+        "(dst / \"params.json\").write_text(json.dumps(p, indent=2))\n"
+        "raw = (dst / \"consolidated.safetensors\").read_bytes()\n"
+        "hlen = struct.unpack(\"<Q\", raw[:8])[0]\n"
+        "hdr = json.loads(raw[8:8+hlen])\n"
+        "data = raw[8+hlen:]\n"
+        "tensors = {}\n"
+        "for k, v in hdr.items():\n"
+        "    if k == \"__metadata__\": continue\n"
+        "    s, e = v[\"data_offsets\"]\n"
+        "    tensors[k] = (v[\"dtype\"], v[\"shape\"], data[s:e])\n"
+        "skip = (\"attention_connection\", \"ffn_connection\", \"shortcut_moe_reader\")\n"
+        "for k, val in list(tensors.items()):\n"
+        "    if k.startswith(\"layers.2.\") and not any(x in k for x in skip):\n"
+        "        tensors[\"mtp_layers.0.\" + k[len(\"layers.2.\"):]] = val\n"
+        "rng = np.random.default_rng(7)\n"
+        "def bf16(a):\n"
+        "    u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)\n"
+        "    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).tobytes()\n"
+        "D = p[\"dim\"]\n"
+        "tensors[\"mtp_norm_e.weight\"] = (\"BF16\", [D], bf16(1.0 + 0.05 * rng.standard_normal((D,))))\n"
+        "tensors[\"mtp_norm_h.weight\"] = (\"BF16\", [D], bf16(1.0 + 0.05 * rng.standard_normal((D,))))\n"
+        "tensors[\"mtp_norm.weight\"]   = (\"BF16\", [D], bf16(1.0 + 0.05 * rng.standard_normal((D,))))\n"
+        "tensors[\"mtp_linear.weight\"] = (\"BF16\", [D, 2*D], bf16(rng.standard_normal((D, 2*D)) / np.sqrt(2*D)))\n"
+        "nh = {\"__metadata__\": {\"format\": \"pt\"}}\n"
+        "blobs = []\n"
+        "off = 0\n"
+        "for k in sorted(tensors):\n"
+        "    dt, sh, b = tensors[k]\n"
+        "    nh[k] = {\"dtype\": dt, \"shape\": sh, \"data_offsets\": [off, off + len(b)]}\n"
+        "    off += len(b); blobs.append(b)\n"
+        "hj = json.dumps(nh, separators=(\",\", \":\")).encode()\n"
+        "hj += b\" \" * ((8 - len(hj) % 8) % 8)\n"
+        "with open(dst / \"consolidated.safetensors\", \"wb\") as f:\n"
+        "    f.write(struct.pack(\"<Q\", len(hj))); f.write(hj)\n"
+        "    for b in blobs: f.write(b)\n"
+        "'";
+    NC_CHECK(run_cmd(py_aug) == 0, "augment tiny checkpoint with MTP failed");
+    NC_CHECK(run_cmd("cd " + repo_root.string() +
+                     " && python3 -m tools.packers.nemochonk.pack_nemochonk " +
+                     mtp_ckpt.string() + " -o " + mtp_bundle.string() + " >/dev/null") == 0,
+             "pack_nemochonk.py failed on tiny_mtp");
+
+    BundleInfo info;
+    NC_CHECK(peek_bundle_info(mtp_bundle.string(), &info).ok(), "peek_bundle_info tiny_mtp");
+
+    EngineConfig cfg_off;
+    cfg_off.model_path       = mtp_bundle.string();
+    cfg_off.max_model_len    = 512;
+    cfg_off.max_num_seqs     = 4;
+    cfg_off.prefill_chunk    = 16;  // exercises multi-chunk prefill on prompt C (len 40)
+    cfg_off.spec.mode        = SpecMode::Off;
+    cfg_off.strict_rows_exact = false;
+
+    EngineConfig cfg_mtp = cfg_off;
+    cfg_mtp.spec.mode        = SpecMode::Mtp;
+    cfg_mtp.spec.max_draft_k = 3;
+
+    std::unique_ptr<Engine> eng_off, eng_mtp;
+    NC_CHECK(create_nemochonk_engine(cfg_off, info, &eng_off).ok(), "create eng_off");
+    NC_CHECK(create_nemochonk_engine(cfg_mtp, info, &eng_mtp).ok(), "create eng_mtp");
+    NC_CHECK(eng_off->start().ok(), "start eng_off");
+    NC_CHECK(eng_mtp->start().ok(), "start eng_mtp");
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {17},  // single-token edge case
+        {5, 12, 34, 56, 78, 90, 101, 112, 123, 134, 145, 156, 167, 178, 189, 200, 211, 222},
+        {9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99, 108, 117, 126, 135, 144, 153, 162, 171, 180,
+         189, 198, 207, 216, 225, 234, 243, 252, 6, 15, 24, 33, 42, 51, 60, 69, 78, 87, 96, 105},
+    };
+
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        const auto out_off = run_engine_gen(*eng_off, prompts[i], 24);
+        const auto out_mtp = run_engine_gen(*eng_mtp, prompts[i], 24);
+        NC_CHECK(out_off.size() == 24, "out_off len");
+        NC_CHECK(out_off == out_mtp, ("T=0 0-bit parity mismatch on prompt " + std::to_string(i)).c_str());
+    }
+
+    // Metrics contract: spec counters absent/zero when off, non-zero when mtp
+    const PrometheusSnapshot m_off = eng_off->metrics_snapshot();
+    const PrometheusSnapshot m_mtp = eng_mtp->metrics_snapshot();
+    NC_CHECK(!m_off.spec_enabled, "eng_off spec_enabled should be false");
+    NC_CHECK(m_off.spec_drafts_total == 0 && m_off.spec_draft_tokens_total == 0, "eng_off spec counters non-zero");
+    NC_CHECK(m_mtp.spec_enabled, "eng_mtp spec_enabled should be true");
+    NC_CHECK(m_mtp.spec_drafts_total > 0 && m_mtp.spec_draft_tokens_total > 0, "eng_mtp spec counters should be > 0");
+
+    // Runtime A/B toggle off -> still 0-bit identical
+    NC_CHECK(eng_mtp->set_runtime_ab_flags(false, false, 0.0f).ok(), "runtime_ab_flags off");
+    NC_CHECK(!eng_mtp->metrics_snapshot().spec_enabled, "runtime_ab_flags off did not disable spec");
+    const auto out_ab = run_engine_gen(*eng_mtp, prompts[1], 24);
+    const auto out_ref = run_engine_gen(*eng_off, prompts[1], 24);
+    NC_CHECK(out_ab == out_ref, "runtime A/B off mismatch");
+
+    // Seeded T > 0 determinism
+    const auto s1 = run_engine_gen(*eng_off, prompts[1], 16, 0.7f, 4242);
+    const auto s2 = run_engine_gen(*eng_off, prompts[1], 16, 0.7f, 4242);
+    NC_CHECK(s1 == s2 && s1.size() == 16, "seeded T>0 sampling not deterministic");
+
+    // eval_prompt_logprobs contract
+    PromptLogprobsResult plp;
+    NC_CHECK(eng_off->eval_prompt_logprobs(prompts[2], 5, &plp).ok(), "eval_prompt_logprobs failed");
+    NC_CHECK(plp.rows.size() == prompts[2].size(), "plp rows size mismatch");
+    NC_CHECK(plp.rows[0].empty(), "plp row 0 should be empty");
+    for (size_t j = 1; j < prompts[2].size(); ++j) {
+        bool found_target = false;
+        for (const auto& e : plp.rows[j]) {
+            NC_CHECK(std::isfinite(e.logprob) && e.logprob <= 1e-5f, "invalid logprob value");
+            if (e.token_id == prompts[2][j]) found_target = true;
+        }
+        NC_CHECK(found_target, "target token missing from prompt_logprobs row");
+    }
+
+    eng_off->stop();
+    eng_mtp->stop();
+
+    // Direct property test of verify=true (K=3) + accept_spec(accepted_rows = 1, 2, 3, 4) vs 1-by-1 decode (0-bit!)
+    {
+        EngineConfig vcfg = cfg_mtp;
+        vcfg.prefill_chunk = 64;
+        std::unique_ptr<NemoChonkGraph> vg;
+        NC_CHECK(NemoChonkGraph::create(vcfg, info, &vg).ok(), "create verify graph");
+        const uint32_t V = vg->vocab_size();
+        const std::vector<int32_t>& base_prompt = prompts[1];
+        const std::array<int32_t, 4> cand = {41, 82, 123, 164};
+        const int32_t follow_tok = 205;
+
+        for (uint32_t acc = 1u; acc <= 4u; ++acc) {
+            uint32_t s_ref = 0, s_ver = 0;
+            NC_CHECK(vg->state_pool().acquire_any_slot(&s_ref).ok(), "acquire s_ref");
+            NC_CHECK(vg->state_pool().acquire_any_slot(&s_ver).ok(), "acquire s_ver");
+
+            // Prefill both identically
+            NcForwardResult r;
+            NcSeqInput pf_r{s_ref, base_prompt, false, false, false};
+            NcSeqInput pf_v{s_ver, base_prompt, false, false, false};
+            NC_CHECK(vg->forward(std::span<const NcSeqInput>(&pf_r, 1u), false, true, &r).ok(), "pf_r");
+            NC_CHECK(vg->forward(std::span<const NcSeqInput>(&pf_v, 1u), false, true, &r).ok(), "pf_v");
+
+            // Reference: feed cand[0..acc-1] one-by-one, then follow_tok
+            for (uint32_t j = 0; j < acc; ++j) {
+                NcSeqInput step_r{s_ref, std::span<const int32_t>(&cand[j], 1u), false, false, false};
+                NC_CHECK(vg->forward(std::span<const NcSeqInput>(&step_r, 1u), false, true, &r).ok(), "step_r");
+            }
+            NcSeqInput fol_r{s_ref, std::span<const int32_t>(&follow_tok, 1u), true, false, false};
+            NC_CHECK(vg->forward(std::span<const NcSeqInput>(&fol_r, 1u), false, true, &r).ok(), "fol_r");
+            std::vector<float> ref_logits(vg->logits_row_ptr(0), vg->logits_row_ptr(0) + V);
+
+            // Verify: feed all 4 candidates with verify=true, accept `acc` rows via O(1) swap, then feed follow_tok
+            NcSeqInput ver_v{s_ver, std::span<const int32_t>(cand.data(), 4u), true, true, true};
+            NC_CHECK(vg->forward(std::span<const NcSeqInput>(&ver_v, 1u), false, true, &r).ok(), "ver_v");
+            vg->accept_spec(s_ver, static_cast<uint32_t>(base_prompt.size()) + acc, acc);
+
+            NcSeqInput fol_v{s_ver, std::span<const int32_t>(&follow_tok, 1u), true, false, false};
+            NC_CHECK(vg->forward(std::span<const NcSeqInput>(&fol_v, 1u), false, true, &r).ok(), "fol_v");
+            const float* got_logits = vg->logits_row_ptr(0);
+
+            uint64_t diffs = 0;
+            for (uint32_t v = 0; v < V; ++v) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &got_logits[v], 4);
+                std::memcpy(&b, &ref_logits[v], 4);
+                if (a != b) ++diffs;
+            }
+            NC_CHECK(diffs == 0, ("accept_spec 0-bit mismatch for acc=" + std::to_string(acc)).c_str());
+
+            vg->state_pool().free_slot(s_ref);
+            vg->state_pool().free_slot(s_ver);
+        }
+    }
+
+    std::printf("[PASS] G1-NC Engine + MTP depth=3: 3/3 prompts 0-bit (off==mtp), accept_spec(1..4) 0-bit exact, "
+                "drafts=%llu draft_toks=%llu accepted=%llu, plp=%zu rows OK\n",
+                static_cast<unsigned long long>(m_mtp.spec_drafts_total),
+                static_cast<unsigned long long>(m_mtp.spec_draft_tokens_total),
+                static_cast<unsigned long long>(m_mtp.spec_accepted_total),
+                plp.rows.size());
+}
+
+} // namespace
+
+int main() {
+    const fs::path repo_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    TempWorkDir work(repo_root / ".worktrees" / ("test-nc-forward-" + std::to_string(::getpid())));
+    suite_golden_parity(repo_root, work.path);
+    suite_mtp_and_engine(repo_root, work.path);
+    std::printf("ALL test_nc_forward SUITES PASSED\n");
+    return 0;
+}
