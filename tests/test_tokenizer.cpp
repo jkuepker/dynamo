@@ -2288,6 +2288,113 @@ void test_muse_glimmer(const fs::path& bin_dir) {
     fs::remove_all(mgdir, ec);
 }
 
+void test_nemochonk_tekken(const fs::path& bin_dir) {
+    std::printf("[TEST] NemoChonk Tekken v15: loader, chat template, [THINK]/[/THINK] parser...\n");
+    const fs::path ncdir = bin_dir / "test_tokenizer_nemochonk_fixture";
+    std::error_code ec;
+    fs::remove_all(ncdir, ec);
+    fs::create_directories(ncdir, ec);
+    {
+        std::ofstream f(ncdir / "tekken.json");
+        f << "{\"config\":{\"pattern\":"
+          << json_escape(R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)")
+          << ",\"num_vocab_tokens\":256,\"default_vocab_size\":288,\"default_num_special_tokens\":32,\"version\":\"v15\"},"
+          << "\"vocab\":[";
+        for (int i = 0; i < 256; ++i) {
+            const std::string s(1, static_cast<char>(i));
+            f << (i ? "," : "") << "{\"rank\":" << i << ",\"token_bytes\":" << json_escape(base64(s)) << "}";
+        }
+        f << "],\"special_tokens\":["
+          << "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},"
+          << "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+          << "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+          << "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},"
+          << "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},"
+          << "{\"rank\":5,\"token_str\":\"[AVAILABLE_TOOLS]\",\"is_control\":true},"
+          << "{\"rank\":6,\"token_str\":\"[/AVAILABLE_TOOLS]\",\"is_control\":true},"
+          << "{\"rank\":7,\"token_str\":\"[TOOL_RESULTS]\",\"is_control\":true},"
+          << "{\"rank\":8,\"token_str\":\"[/TOOL_RESULTS]\",\"is_control\":true},"
+          << "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true},"
+          << "{\"rank\":10,\"token_str\":\"[IMG]\",\"is_control\":true},"
+          << "{\"rank\":11,\"token_str\":\"<pad>\",\"is_control\":true},"
+          << "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true},"
+          << "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true},"
+          << "{\"rank\":24,\"token_str\":\"[THINK]\",\"is_control\":true},"
+          << "{\"rank\":25,\"token_str\":\"[/THINK]\",\"is_control\":true}"
+          << "]}";
+    }
+
+    std::unique_ptr<dynamo::Tokenizer> tok;
+    CHECK(dynamo::Tokenizer::load(
+              {dynamo::tokenizer_kind_name(dynamo::TokenizerKind::NemoChonkTekken), ncdir.string()}, &tok)
+              .ok());
+    if (tok) {
+        CHECK_EQ(tok->vocab_size_real(), 288u);
+        CHECK_EQ(sid(*tok, "<s>"), 1);
+        CHECK_EQ(sid(*tok, "</s>"), 2);
+        std::vector<int32_t> ids;
+        CHECK(tok->encode("Hello, 12345!", false, &ids).ok());
+        CHECK(!ids.empty());
+        CHECK_EQ(tok->decode(ids.data(), ids.size()), std::string("Hello, 12345!"));
+
+        std::unique_ptr<dynamo::ChatTemplateRenderer> tpl;
+        CHECK(dynamo::create_nemochonk_chat_template(*tok, &tpl).ok());
+        CHECK(tpl != nullptr);
+        if (tpl) {
+            const std::vector<dynamo::ChatMessage> msgs = {{"user", "2+2?", "", "", "", {}}};
+            dynamo::ChatRenderOptions opts;
+            opts.add_generation_prompt = true;
+            std::vector<int32_t> chat_ids;
+            CHECK(tpl->encode_chat(msgs, opts, &chat_ids, nullptr).ok());
+            CHECK(!chat_ids.empty());
+            CHECK_EQ(chat_ids.front(), 1);  // <s>
+        }
+
+        auto parser = dynamo::ReasoningStreamParser::create(*tok, false);
+        CHECK(parser != nullptr);
+        if (parser) {
+            std::vector<int32_t> stream;
+            stream.push_back(24);  // [THINK]
+            std::vector<int32_t> r_ids, c_ids;
+            CHECK(tok->encode("calc", false, &r_ids).ok());
+            CHECK(tok->encode("4", false, &c_ids).ok());
+            stream.insert(stream.end(), r_ids.begin(), r_ids.end());
+            stream.push_back(25);  // [/THINK]
+            stream.insert(stream.end(), c_ids.begin(), c_ids.end());
+            std::vector<dynamo::ParsedStreamDelta> deltas;
+            for (int32_t id : stream) parser->feed(id, &deltas);
+            parser->flush(&deltas);
+            std::string r_txt, c_txt;
+            for (const auto& d : deltas) {
+                if (d.channel == dynamo::DeltaChannel::Reasoning) r_txt += d.text;
+                if (d.channel == dynamo::DeltaChannel::Content) c_txt += d.text;
+            }
+            CHECK_EQ(r_txt, std::string("calc"));
+            CHECK_EQ(c_txt, std::string("4"));
+        }
+    }
+    fs::remove_all(ncdir, ec);
+
+    // Optional check against real staged NemoChonk tekken.json
+    const fs::path real_dir = "/opt/code/dynamo/.worktrees/weights/NemoChonk-Nano-95B-A7B-Preview";
+    if (fs::exists(real_dir / "tekken.json")) {
+        std::unique_ptr<dynamo::Tokenizer> rtok;
+        CHECK(dynamo::Tokenizer::load(
+                  {dynamo::tokenizer_kind_name(dynamo::TokenizerKind::NemoChonkTekken), real_dir.string()}, &rtok)
+                  .ok());
+        if (rtok) {
+            CHECK(rtok->vocab_size_real() == 131072u || rtok->vocab_size_real() == 262144u);
+            CHECK_EQ(sid(*rtok, "<s>"), 1);
+            CHECK_EQ(sid(*rtok, "</s>"), 2);
+            std::vector<int32_t> ids;
+            const std::string sample = "NemoChonk-Nano-95B: sum_{i=1}^{10} i = 55.";
+            CHECK(rtok->encode(sample, false, &ids).ok());
+            CHECK_EQ(rtok->decode(ids.data(), ids.size()), sample);
+            std::printf("  real tekken.json OK (vocab=%u, sample -> %zu toks)\n", rtok->vocab_size_real(), ids.size());
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2313,6 +2420,7 @@ int main(int argc, char** argv) {
     test_real_checkpoint();
     test_qwen4(bin_dir);
     test_muse_glimmer(bin_dir);
+    test_nemochonk_tekken(bin_dir);
 
     std::error_code ec;
     fs::remove_all(fixture, ec);

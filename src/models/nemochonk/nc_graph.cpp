@@ -1023,6 +1023,7 @@ struct NemoChonkEngine::Impl {
     }
 
     Status run_plp(const std::vector<int32_t>& tokens, uint32_t top_k, PromptLogprobsResult* out) {
+        const auto t0 = Clock::now();
         uint32_t slot = 0;
         NCG_TRY(graph->state_pool().acquire_any_slot(&slot));
         struct Guard {
@@ -1032,6 +1033,7 @@ struct NemoChonkEngine::Impl {
         } guard{graph->state_pool(), slot};
 
         const uint32_t n = static_cast<uint32_t>(tokens.size());
+        out->prompt_token_ids = tokens;
         out->rows.clear();
         out->rows.resize(n);
         const uint32_t chunk = std::min(graph->max_tokens(), graph->max_logits_rows());
@@ -1053,6 +1055,7 @@ struct NemoChonkEngine::Impl {
             }
             pos += cn;
         }
+        out->eval_ms = ms_since(t0);
         return Status::Ok();
     }
 
@@ -1165,6 +1168,9 @@ struct NemoChonkEngine::Impl {
                         spec_drafts.fetch_add(1u, std::memory_order_relaxed);
                         spec_draft_tokens.fetch_add(K, std::memory_order_relaxed);
                         spec_accepted.fetch_add(accepted - 1u, std::memory_order_relaxed);
+                        s.m.spec_steps    += 1u;
+                        s.m.spec_proposed += K;
+                        s.m.spec_accepted += (accepted - 1u);
                         graph->accept_spec(s.slot, dec_base_len[i] + accepted, accepted);
                         s.ndraft = 0;
 
