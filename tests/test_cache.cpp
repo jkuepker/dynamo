@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -2471,6 +2472,330 @@ void test_suffix_automaton_cascade() {
     std::printf("  -> PASS (%u traces)\n", kTraces);
 }
 
+// ============================================================================
+// 14-18. Global KV page pool accounting & concurrency property tests
+//        (backported from stator 88f993a & 45fad99: pages_used double-count,
+//         publish_radix_page_locked colliding prefixes, async SSD ownership)
+// ============================================================================
+namespace pool_prop {
+
+constexpr uint32_t kPoolPageTokens = 64;
+
+struct Rng {
+    uint64_t s = 0x5EED123456789ABCULL;
+    uint64_t next() noexcept {
+        uint64_t x = s;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s = x;
+        return x;
+    }
+    uint32_t uniform_u32(uint32_t lo, uint32_t hi) noexcept {
+        return lo + static_cast<uint32_t>(next() % (static_cast<uint64_t>(hi - lo) + 1ULL));
+    }
+};
+
+std::unique_ptr<KVCacheManager> make_pool_mgr(TestMetalDevice& dev, uint32_t pool_pages,
+                                              const std::string& ssd_dir = std::string()) {
+    KVGeometrySpec gs{};
+    gs.num_full_layers = 1;
+    gs.num_kv_heads    = 2;
+    gs.head_dim        = 32;
+    KVPoolGeometry geom{};
+    if (!KVPoolGeometry::compute(gs, KVDtype::BF16, kPoolPageTokens, &geom).ok()) return nullptr;
+
+    EngineConfig cfg{};
+    cfg.max_num_seqs          = 4;
+    cfg.max_model_len         = kPoolPageTokens * pool_pages;
+    cfg.kv_page_tokens        = kPoolPageTokens;
+    cfg.ram_cache_max_bytes   = geom.page_bytes * pool_pages;
+    cfg.kv_dtype              = KVDtype::BF16;
+    cfg.enable_prefix_cache   = true;
+    cfg.enable_ring_snapshots = false;
+    cfg.ssd_cache_dir         = ssd_dir;
+    cfg.ssd_cache_max_bytes   = 64ULL * 1024 * 1024;
+    cfg.ssd_io_threads        = 4;
+    std::unique_ptr<KVCacheManager> mgr;
+    if (!KVCacheManager::create(dev, cfg, geom, nullptr, blake3_hash("prop-kv-pool", 12), &mgr).ok()) return nullptr;
+    return mgr;
+}
+
+std::vector<int32_t> pool_prompt(uint32_t id, uint32_t pages) {
+    std::vector<int32_t> toks(pages * kPoolPageTokens + 1u);
+    for (uint32_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int32_t>(id * 100000u + i);
+    return toks;
+}
+
+Status prefill_cold(KVCacheManager& mgr, TestMetalCommandStream& stream, SequenceKVState& slot,
+                    const std::vector<int32_t>& toks) {
+    const uint32_t len = static_cast<uint32_t>(toks.size());
+    Status st = mgr.ensure_capacity(slot, len);
+    if (!st.ok()) return st;
+    slot.seq_len = len;
+    return mgr.capture_prompt_snapshot(slot, stream, toks.data(), len);
+}
+
+bool pool_consistent(const KVCacheManager& mgr) {
+    const KVPoolPageStats s = kv_pool_page_stats(mgr);
+    const bool ok = s.pages_used <= s.total_pages && s.pages_used + s.free_pages == s.total_pages &&
+                    s.live_pages == s.pages_used && s.radix_pages == s.radix_tree_ram_pages;
+    if (!ok) {
+        std::fprintf(stderr, "  pool: total=%u free=%u used=%u radix=%u referenced=%u live=%u tree=%u\n",
+                     s.total_pages, s.free_pages, s.pages_used, s.radix_pages, s.referenced_pages, s.live_pages,
+                     s.radix_tree_ram_pages);
+    }
+    return ok;
+}
+
+bool pool_idle_consistent(const KVCacheManager& mgr) {
+    const KVPoolPageStats s = kv_pool_page_stats(mgr);
+    return pool_consistent(mgr) && s.referenced_pages == 0u && s.pages_used == s.radix_pages &&
+           s.free_pages + s.radix_pages == s.total_pages;
+}
+
+bool pool_fully_allocatable(KVCacheManager& mgr) {
+    SequenceKVState* slot = nullptr;
+    if (!mgr.acquire_slot(999999u, &slot).ok()) return false;
+    const Status st = mgr.ensure_capacity(*slot, mgr.pages_total() * kPoolPageTokens);
+    const bool ok = st.ok() && mgr.pages_used() == mgr.pages_total() && pool_consistent(mgr);
+    mgr.release_slot(999999u);
+    return ok;
+}
+
+} // namespace pool_prop
+
+void test_kv_pool_eviction_accounting() {
+    std::printf("[TEST 14] KV pool pages_used <= total_pages under heavy eviction churn...\n");
+    pool_prop::Rng rng{0xA11CE001ULL};
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    auto mgr = pool_prop::make_pool_mgr(dev, 6);
+    TEST_ASSERT(mgr != nullptr, "create mgr");
+
+    for (uint32_t round = 0; round < 500; ++round) {
+        SequenceKVState* slot = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(round + 1u, &slot).ok(), "acquire_slot");
+        const std::vector<int32_t> toks = pool_prop::pool_prompt(round + 1u, rng.uniform_u32(1, 4));
+        TEST_ASSERT(pool_prop::prefill_cold(*mgr, stream, *slot, toks).ok(), "unique prefill must always fit");
+        TEST_ASSERT(mgr->pages_used() <= mgr->pages_total(), "pages_used <= total_pages while held");
+        TEST_ASSERT(pool_prop::pool_consistent(*mgr), "pool accounting while held");
+        mgr->release_slot(round + 1u);
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "idle pool accounting after release");
+    }
+    TEST_ASSERT(pool_prop::pool_fully_allocatable(*mgr), "whole pool allocatable after churn");
+    std::printf("  -> PASS (500 eviction rounds)\n");
+}
+
+void test_kv_pool_colliding_prefix() {
+    std::printf("[TEST 15] KV pool colliding prefix inserts never orphan pages or exhaust the pool...\n");
+    pool_prop::Rng rng{0xB0B00002ULL};
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    auto mgr = pool_prop::make_pool_mgr(dev, 12);
+    TEST_ASSERT(mgr != nullptr, "create mgr");
+
+    for (uint32_t round = 0; round < 200; ++round) {
+        const std::vector<int32_t> toks = pool_prop::pool_prompt(1u + rng.uniform_u32(0, 1), 2);
+        SequenceKVState* a = nullptr;
+        SequenceKVState* b = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(1, &a).ok() && mgr->acquire_slot(2, &b).ok(), "acquire a, b");
+        TEST_ASSERT(pool_prop::prefill_cold(*mgr, stream, *a, toks).ok(), "prefill a");
+        TEST_ASSERT(pool_prop::prefill_cold(*mgr, stream, *b, toks).ok(), "prefill b");
+        const uint32_t len = static_cast<uint32_t>(toks.size());
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*a, stream, toks.data(), len).ok(), "recapture a");
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*b, stream, toks.data(), len).ok(), "recapture b");
+        TEST_ASSERT(pool_prop::pool_consistent(*mgr), "accounting with both holders live");
+
+        const uint32_t first = 1u + rng.uniform_u32(0, 1);
+        mgr->release_slot(first);
+        TEST_ASSERT(pool_prop::pool_consistent(*mgr), "accounting with one holder released");
+        mgr->release_slot(3u - first);
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "idle pool accounting after colliding inserts");
+    }
+    TEST_ASSERT(pool_prop::pool_fully_allocatable(*mgr), "whole pool allocatable after colliding inserts");
+
+    auto fresh = pool_prop::make_pool_mgr(dev, 8);
+    TEST_ASSERT(fresh != nullptr, "create mgr");
+    const std::vector<int32_t> toks = pool_prop::pool_prompt(7, 1);
+    SequenceKVState* a = nullptr;
+    SequenceKVState* b = nullptr;
+    TEST_ASSERT(fresh->acquire_slot(1, &a).ok() && fresh->acquire_slot(2, &b).ok(), "acquire a, b");
+    TEST_ASSERT(pool_prop::prefill_cold(*fresh, stream, *a, toks).ok() &&
+                pool_prop::prefill_cold(*fresh, stream, *b, toks).ok(), "prefill");
+    const int32_t canonical = a->full_page_ids[0];
+    TEST_ASSERT(b->full_page_ids[0] != canonical, "live duplicate is never stolen from its holder");
+    fresh->release_slot(1);
+    fresh->release_slot(2);
+    SequenceKVState* c = nullptr;
+    TEST_ASSERT(fresh->acquire_slot(3, &c).ok(), "acquire c");
+    PrefixMatch m{};
+    TEST_ASSERT(fresh->lookup_and_restore(*c, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m).ok(),
+                "restore c");
+    TEST_ASSERT(m.from_ram && !c->full_page_ids.empty() && c->full_page_ids[0] == canonical, "canonical page hit");
+    fresh->release_slot(3);
+    TEST_ASSERT(pool_prop::pool_idle_consistent(*fresh), "idle pool accounting");
+    std::printf("  -> PASS (200 colliding rounds on a 12-page pool)\n");
+}
+
+void test_kv_pool_randomized_churn() {
+    std::printf("[TEST 16] KV pool randomized multi-slot churn (shared/unique prefixes, truncate, COW)...\n");
+    pool_prop::Rng rng{0xCAFEF00DULL};
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    for (uint32_t trial = 0; trial < 20; ++trial) {
+        auto mgr = pool_prop::make_pool_mgr(dev, rng.uniform_u32(6, 16));
+        TEST_ASSERT(mgr != nullptr, "create mgr");
+        SequenceKVState* slots[4] = {};
+        std::vector<int32_t> prompts[4];
+        uint32_t next_unique = 1000;
+
+        for (uint32_t step = 0; step < 400; ++step) {
+            const uint32_t i = rng.uniform_u32(0, 3);
+            bool drop = false;
+            if (slots[i] == nullptr) {
+                TEST_ASSERT(mgr->acquire_slot(i + 1u, &slots[i]).ok(), "acquire_slot");
+                const uint32_t id = rng.uniform_u32(0, 2) == 0 ? next_unique++ : rng.uniform_u32(1, 3);
+                prompts[i] = pool_prop::pool_prompt(id, rng.uniform_u32(1, 3));
+                const uint32_t len = static_cast<uint32_t>(prompts[i].size());
+                Status st = Status::Ok();
+                if (rng.uniform_u32(0, 1) == 0) {
+                    PrefixMatch m{};
+                    st = mgr->lookup_and_restore(*slots[i], stream, prompts[i].data(), len, &m);
+                }
+                if (st.ok()) st = pool_prop::prefill_cold(*mgr, stream, *slots[i], prompts[i]);
+                TEST_ASSERT(st.ok() || st.code == ErrorCode::OutOfMemory, "prefill status");
+                drop = !st.ok();
+            } else {
+                const uint32_t action = rng.uniform_u32(0, 3);
+                const uint32_t len = static_cast<uint32_t>(prompts[i].size());
+                if (action == 0) {
+                    if (slots[i]->seq_len >= len) {
+                        TEST_ASSERT(mgr->capture_prompt_snapshot(*slots[i], stream, prompts[i].data(), len).ok(),
+                                    "recapture");
+                    }
+                } else if (action == 1) {
+                    mgr->truncate(*slots[i], rng.uniform_u32(0, slots[i]->seq_len));
+                } else if (action == 2) {
+                    const Status st = mgr->ensure_capacity(*slots[i], slots[i]->seq_len + 1u);
+                    TEST_ASSERT(st.ok() || st.code == ErrorCode::OutOfMemory ||
+                                st.code == ErrorCode::ContextOverflow, "grow status");
+                } else {
+                    drop = true;
+                }
+            }
+            if (drop) {
+                mgr->release_slot(i + 1u);
+                slots[i] = nullptr;
+            }
+            TEST_ASSERT(pool_prop::pool_consistent(*mgr), "pool accounting after every operation");
+        }
+        for (uint32_t i = 0; i < 4; ++i) mgr->release_slot(i + 1u);
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "idle pool accounting");
+        TEST_ASSERT(pool_prop::pool_fully_allocatable(*mgr), "no pages lost");
+    }
+    std::printf("  -> PASS (20 trials x 400 ops)\n");
+}
+
+void test_kv_pool_concurrent_ssd_restore(const std::string& ssd_base) {
+    std::printf("[TEST 17] KV pool concurrent SSD restores of one prefix do not orphan pages...\n");
+    const std::string dir = ssd_base + "_prop_kv_pool_ssd";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    const std::vector<int32_t> toks = pool_prop::pool_prompt(42, 4);
+    const uint32_t len = static_cast<uint32_t>(toks.size());
+    {
+        auto writer = pool_prop::make_pool_mgr(dev, 12, dir);
+        TEST_ASSERT(writer != nullptr, "create writer");
+        SequenceKVState* s = nullptr;
+        TEST_ASSERT(writer->acquire_slot(1, &s).ok(), "acquire writer slot");
+        TEST_ASSERT(pool_prop::prefill_cold(*writer, stream, *s, toks).ok(), "seed SSD");
+        writer->release_slot(1);
+        flush_kv_cache_async_writes(*writer);
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*writer), "idle after SSD writeback");
+    }
+    uint32_t double_cold = 0;
+    for (uint32_t iter = 0; iter < 64; ++iter) {
+        auto mgr = pool_prop::make_pool_mgr(dev, 12, dir);
+        TEST_ASSERT(mgr != nullptr, "create reader");
+        SequenceKVState* s[2] = {};
+        TEST_ASSERT(mgr->acquire_slot(1, &s[0]).ok() && mgr->acquire_slot(2, &s[1]).ok(), "acquire readers");
+        std::atomic<uint32_t> ready{0};
+        Status st[2];
+        PrefixMatch m[2];
+        auto restore = [&](uint32_t k) {
+            ready.fetch_add(1);
+            while (ready.load() < 2u) std::this_thread::yield();
+            TestMetalCommandStream local;
+            st[k] = mgr->lookup_and_restore(*s[k], local, toks.data(), len, &m[k]);
+        };
+        std::thread t(restore, 1u);
+        restore(0u);
+        t.join();
+        TEST_ASSERT(st[0].ok() && st[1].ok(), "restore status");
+        TEST_ASSERT(m[0].matched_tokens > 0 && m[1].matched_tokens > 0, "both restored");
+        if (m[0].from_ssd && m[1].from_ssd) ++double_cold;
+        mgr->release_slot(1);
+        mgr->release_slot(2);
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "idle pool accounting after concurrent restore");
+    }
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS (64 races, %u with both readers cold)\n", double_cold);
+}
+
+void test_kv_pool_concurrent_prefill_evict(const std::string& ssd_base) {
+    std::printf("[TEST 18] KV pool concurrent colliding/unique prefills under eviction + SSD writeback...\n");
+    const std::string dir = ssd_base + "_prop_kv_pool_concurrent_ssd";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    TestMetalDevice dev;
+    auto mgr = pool_prop::make_pool_mgr(dev, 12, dir);
+    TEST_ASSERT(mgr != nullptr, "create mgr");
+
+    constexpr uint32_t kThreads = 3;
+    constexpr uint32_t kIters   = 40;
+    std::atomic<uint32_t> failures{0};
+    std::atomic<uint32_t> ooms{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            TestMetalCommandStream local;
+            for (uint32_t iter = 0; iter < kIters; ++iter) {
+                const uint32_t seq_id = t * 1000u + iter + 1u;
+                SequenceKVState* s = nullptr;
+                if (!mgr->acquire_slot(seq_id, &s).ok()) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                const uint32_t prompt_id = (iter % 2u == 0u) ? (1u + ((iter / 2u) % 2u)) : (1000u + seq_id);
+                const std::vector<int32_t> toks = pool_prop::pool_prompt(prompt_id, 2);
+                const Status st = pool_prop::prefill_cold(*mgr, local, *s, toks);
+                if (!st.ok()) {
+                    if (st.code == ErrorCode::OutOfMemory) {
+                        ooms.fetch_add(1);
+                    } else {
+                        failures.fetch_add(1);
+                    }
+                }
+                if (mgr->pages_used() > mgr->pages_total()) {
+                    failures.fetch_add(1);
+                }
+                mgr->release_slot(seq_id);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    flush_kv_cache_async_writes(*mgr);
+    TEST_ASSERT(failures.load() == 0u, "zero failures / bounds violations under concurrency");
+    TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "idle pool accounting after concurrent prefill/evict");
+    TEST_ASSERT(pool_prop::pool_fully_allocatable(*mgr), "whole pool allocatable after concurrent prefill/evict");
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS (3 threads x 40 prefills, %u transient OOMs)\n", ooms.load());
+}
+
 } // namespace
 
 int main() {
@@ -2495,7 +2820,12 @@ int main() {
     test_in_radix_partial_page_cow();
     test_kv_cache_proptest();
     test_suffix_automaton_cascade();
+    test_kv_pool_eviction_accounting();
+    test_kv_pool_colliding_prefix();
+    test_kv_pool_randomized_churn();
+    test_kv_pool_concurrent_ssd_restore(ssd_dir);
+    test_kv_pool_concurrent_prefill_evict(ssd_dir);
 
-    std::printf("=== ALL 13 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 18 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }
