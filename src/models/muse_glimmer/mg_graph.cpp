@@ -133,8 +133,8 @@ struct MuseGlimmerEngine::Impl {
     SpecMode     spec_mode = SpecMode::Off;
     bool         strict = false, nax_ok = false, fused_qkvg = true, profile = false;
     std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true}, early_reject{false};
-    // Wave 7 (rollbacks DYNAMO_NO_MG_W7_{BATCH_NAX,PREFILL_DRAIN,BATCH_SPEC}=1, latched at init).
-    bool         batch_nax = false, prefill_drain = true, batch_spec = true;
+    // Wave 7 (rollbacks DYNAMO_NO_MG_W7_{BATCH_NAX,PREFILL_DRAIN,BATCH_SPEC,SAMPLED_TREE}=1, latched at init).
+    bool         batch_nax = false, prefill_drain = true, batch_spec = true, sampled_tree = true;
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Batched-spec payoff gate: drafting is sequential, so a low-acceptance batch is far slower than batched decode.
@@ -356,6 +356,7 @@ struct MuseGlimmerEngine::Impl {
         }
         prefill_drain = !env_on("DYNAMO_NO_MG_W7_PREFILL_DRAIN");
         batch_spec = !env_on("DYNAMO_NO_MG_W7_BATCH_SPEC");
+        sampled_tree = !env_on("DYNAMO_NO_MG_W7_SAMPLED_TREE");
 
         BundleLoadOptions lo{};
         lo.wire_weights_on_start = cfg.wire_weights_on_start;
@@ -1036,7 +1037,7 @@ struct MuseGlimmerEngine::Impl {
                     const int32_t p = df->picks()[s];
                     if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
                     chain[k] = p;
-                    if (greedy) alt[k] = df->alt(s);
+                    if (greedy || sampled_tree) alt[k] = df->alt(s);
                     ++k;
                 }
                 from_df = k > 0;
@@ -1058,7 +1059,8 @@ struct MuseGlimmerEngine::Impl {
             j.plan.mask[0] = 1u;
         } else {
             const uint32_t max_rows = std::min<uint32_t>({kMaxTreeRows, row_cap, max_len - j.pos0});
-            MG_TRY(mg_build_flat32(a.next_tok, j.chain.data(), j.k, (greedy && j.from_df) ? j.alt.data() : nullptr,
+            const bool use_alt = j.from_df && (greedy || sampled_tree);
+            MG_TRY(mg_build_flat32(a.next_tok, j.chain.data(), j.k, use_alt ? j.alt.data() : nullptr,
                                    std::max(max_rows, j.k + 1u), &j.plan));
         }
         a.kv->seq_len = j.pos0;
@@ -1076,36 +1078,50 @@ struct MuseGlimmerEngine::Impl {
         }
     }
 
-    // Mode B (T > 0), chain only.
-    void spec_accept_sampled(SpecJob& j) {
+    // Mode B (T > 0): multi-branch `#1+#2` comb tree via `armature::cache::spec_verify_tree_sampled` (default), or
+    // chain-only rollback when `DYNAMO_NO_MG_W7_SAMPLED_TREE=1`.
+    Status spec_accept_sampled(SpecJob& j) {
         Active& a = *j.a;
         const SamplingParams& sp = a.req.sampling;
+        if (sampled_tree) {
+            const uint32_t R = j.plan.rows;
+            std::array<armature::cache::SparseDist, kMaxTreeRows> row_dists{};
+            std::array<double, kMaxTreeRows> draws{};
+            for (uint32_t r = 0; r < R; ++r) {
+                sampler.build(logits_row(j.row0 + r), mc.vocab, sp);
+                row_dists[r] = sampler.to_sparse_dist();
+                draws[r] = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
+            }
+            return mg_accept_sampled_tree(j.plan, std::span<const armature::cache::SparseDist>(row_dists.data(), R),
+                                          std::span<const double>(draws.data(), R), &j.acc);
+        }
         MgAcceptResult& acc = j.acc;
         const uint32_t k = j.k;
         const std::array<int32_t, kMaxDraftK>& chain = j.chain;
-            // Mode B, chain only: accept d_t with probability p_t(d_t); on rejection resample p_t without d_t.
-            uint32_t m = 1;
-            bool rejected = false;
-            acc.path[0] = 0;
-            for (uint32_t d = 1; d <= k; ++d) {
-                sampler.build(logits_row(j.row0 + d - 1u), mc.vocab, sp);
-                const int32_t x = chain[d - 1u];
-                const double u = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
-                if (u < sampler.prob_of(x)) {
-                    acc.emit[m - 1u] = x;
-                    acc.path[m] = d;
-                    ++m;
-                    continue;
-                }
-                acc.emit[m - 1u] = sampler.sample_excluding(x, mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
-                rejected = true;
-                break;
+        // Rollback path: chain only — accept d_t with probability p_t(d_t); on rejection resample p_t without d_t.
+        uint32_t m = 1;
+        bool rejected = false;
+        acc.path[0] = 0;
+        for (uint32_t d = 1; d <= k; ++d) {
+            sampler.build(logits_row(j.row0 + d - 1u), mc.vocab, sp);
+            const int32_t x = chain[d - 1u];
+            const double u = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
+            if (u < sampler.prob_of(x)) {
+                acc.emit[m - 1u] = x;
+                acc.path[m] = d;
+                ++m;
+                continue;
             }
-            if (!rejected) {
-                sampler.build(logits_row(j.row0 + k), mc.vocab, sp);
-                acc.emit[m - 1u] = sampler.sample(mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
-            }
-            acc.m = m;
+            acc.emit[m - 1u] = sampler.sample_excluding(x, mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+            rejected = true;
+            break;
+        }
+        if (!rejected) {
+            sampler.build(logits_row(j.row0 + k), mc.vocab, sp);
+            acc.emit[m - 1u] = sampler.sample(mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+        }
+        acc.m = m;
+        return Status::Ok();
     }
 
     // Commit j.acc: tooth KV fix-up, drafter ingest, position, adaptive draft length. Own command buffer: the fix-up
@@ -1201,7 +1217,7 @@ struct MuseGlimmerEngine::Impl {
             }
             j.acc = mg_accept_greedy(plan, target.data());
         } else {
-            spec_accept_sampled(j);
+            MG_TRY(spec_accept_sampled(j));
         }
         MG_TRY(spec_commit(j, oracle != nullptr, tv, so));
         *did = true;
@@ -1253,7 +1269,7 @@ struct MuseGlimmerEngine::Impl {
                 spec_targets(j, target);
                 j.acc = mg_accept_greedy(j.plan, target.data());
             } else {
-                spec_accept_sampled(j);
+                MG_TRY(spec_accept_sampled(j));
             }
         }
         for (uint32_t b = 0; b < B; ++b) {

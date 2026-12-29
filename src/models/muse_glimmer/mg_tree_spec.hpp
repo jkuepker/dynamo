@@ -14,17 +14,20 @@
 // row is the bonus token. An accepted tooth is the only non-contiguous row: the commit moves its KV (+ drafter tap)
 // row from slot pos0 + row to pos0 + depth.
 //
-// Mode B (T > 0, sampled_spec): chains only (teeth are not used), drafts are point masses (greedy selector picks /
-// suffix copies), so draft d_t is accepted with probability p_t(d_t) and a rejection resamples from p_t with d_t
-// removed (renormalised) — exact samples from the target distribution p (softcapped logits, logit_bias, temperature,
-// top-k -> top-p -> min-p).
+// Mode B (T > 0, sampled_spec): full flat32 `#1+#2` comb trees (or chain-only when rolled back via
+// DYNAMO_NO_MG_W7_SAMPLED_TREE=1) with deterministic point-mass proposals (top-2 argmax DFlash-2 picks / suffix
+// copies), verified losslessly via `armature::cache::spec_verify_tree_sampled` (recursive residual rejection: test #1
+// chain child first, remove its mass on reject, test #2 tooth child against the residual, then resample if both reject)
+// — exact samples from the target distribution p (softcapped logits, logit_bias, temperature, top-k -> top-p -> min-p).
 
 #include "mg_constants.hpp"
 
+#include "armature/spec_sampling.hpp"
 #include "dynamo/types.hpp"
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace dynamo::muse_glimmer {
@@ -83,7 +86,18 @@ struct MgSampler {
     int32_t sample(double u) const noexcept;                       // inverse CDF over ids order
     double  prob_of(int32_t tok) const noexcept;                   // 0 if filtered out
     int32_t sample_excluding(int32_t tok, double u) const noexcept;  // residual of a point-mass draft at `tok`
+    armature::cache::SparseDist to_sparse_dist() const;              // ascending-id SparseDist for tree verification
 };
+
+// Exact Mode B (T > 0) multi-branch tree verification over a flat32 plan (`#1` chain + `#2` comb teeth) using
+// `armature::cache::spec_verify_tree_sampled` with deterministic point-mass proposals (empty `draft_dists`).
+// `row_dists` holds `p.rows` target distributions (`row_dists[r]` = target distribution at tree row `r`).
+// `draws` holds at least `p.rows` uniforms in [0, 1): `draws[r - 1]` decides draft row `r` (1 <= r < p.rows),
+// and `draws[p.rows - 1]` samples the bonus token.
+Status mg_accept_sampled_tree(const MgTreePlan& p,
+                              std::span<const armature::cache::SparseDist> row_dists,
+                              std::span<const double> draws,
+                              MgAcceptResult* out);
 
 // Lowest-id argmax (NaN never wins) of `n` logits with optional additive bias.
 int32_t mg_argmax_biased(const float* logits, uint32_t n, const std::vector<std::pair<int32_t, float>>& bias) noexcept;

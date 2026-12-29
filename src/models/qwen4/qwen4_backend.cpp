@@ -64,9 +64,8 @@ public:
                                      // P6T: self-speculative SoloSpec LoRA drafting (--spec solospec --draft-model <adapter>)
                                      (1u << static_cast<uint32_t>(SpecMode::SoloSpec));
         d.default_kv_dtype         = KVDtype::BF16;
-        // WHT dtypes require head_dim == 128 (Qwen4 head_dim is 256).
-        d.supported_kv_mask        = (1u << static_cast<uint32_t>(KVDtype::BF16)) |
-                                     (1u << static_cast<uint32_t>(KVDtype::Q8_B32));
+        // Qwen4Engine::create supports BF16 only (WHT dtypes also require head_dim == 128; Qwen4 head_dim is 256).
+        d.supported_kv_mask        = (1u << static_cast<uint32_t>(KVDtype::BF16));
         d.default_max_model_len    = 65536;
         d.max_model_len_cap        = 1048576;
         d.default_prefill_chunk    = 4096;

@@ -304,4 +304,79 @@ int32_t MgSampler::sample_excluding(int32_t tok, double u) const noexcept {
     return last >= 0 ? last : sample(u);
 }
 
+armature::cache::SparseDist MgSampler::to_sparse_dist() const {
+    armature::cache::SparseDist d;
+    d.entries.reserve(n);
+    bool sorted = true;
+    int32_t prev_id = -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(prob[i] > 0.0)) continue;
+        const int32_t id = ids[i];
+        if (!d.entries.empty() && id <= prev_id) sorted = false;
+        prev_id = id;
+        d.entries.push_back(armature::cache::ProbEntry{id, prob[i]});
+    }
+    if (!sorted) {
+        std::sort(d.entries.begin(), d.entries.end(),
+                  [](const armature::cache::ProbEntry& a, const armature::cache::ProbEntry& b) {
+                      return a.id < b.id;
+                  });
+    }
+    return d;
+}
+
+Status mg_accept_sampled_tree(const MgTreePlan& p,
+                              std::span<const armature::cache::SparseDist> row_dists,
+                              std::span<const double> draws,
+                              MgAcceptResult* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "mg_accept_sampled_tree: null out");
+    }
+    if (!mg_plan_valid(p)) {
+        return Status::Err(ErrorCode::InvalidArgument, "mg_accept_sampled_tree: invalid tree plan");
+    }
+    if (row_dists.size() != p.rows) {
+        return Status::Err(ErrorCode::InvalidArgument, "mg_accept_sampled_tree: row_dists size mismatch");
+    }
+    if (draws.size() < p.rows) {
+        return Status::Err(ErrorCode::InvalidArgument, "mg_accept_sampled_tree: need at least p.rows draws");
+    }
+
+    const uint32_t n_nodes = p.rows - 1u;
+    std::array<armature::cache::DraftTreeNode, kMaxTreeRows> nodes{};
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        const uint32_t r = i + 1u;
+        nodes[i].token_id   = p.token[r];
+        nodes[i].parent_idx = p.parent[r] - 1;  // row 0 -> -1 (anchor child), row k -> k - 1
+        nodes[i].depth      = p.depth[r];
+    }
+
+    armature::cache::SampledTreeInput input{};
+    input.nodes        = std::span<const armature::cache::DraftTreeNode>(nodes.data(), n_nodes);
+    input.root_target  = &row_dists[0];
+    input.node_targets = row_dists.subspan(1u, n_nodes);
+    input.draft_dists  = {};  // deterministic point-mass proposals (#1 chain + #2 comb teeth)
+
+    armature::cache::SampledTreeResult res;
+    Status st = armature::cache::spec_verify_tree_sampled(input, draws.subspan(0u, p.rows), &res);
+    if (!st.ok()) return st;
+
+    const uint32_t accepted = res.accepted();
+    if (accepted > kMaxDraftK) {
+        return Status::Err(ErrorCode::InvalidArgument, "mg_accept_sampled_tree: accepted path exceeds kMaxDraftK");
+    }
+    MgAcceptResult a{};
+    a.path[0] = 0;
+    for (uint32_t j = 0; j < accepted; ++j) {
+        const uint32_t r = res.accepted_nodes[j] + 1u;
+        a.path[j + 1u] = r;
+        a.emit[j]      = p.token[r];
+    }
+    a.emit[accepted] = res.bonus_token;
+    a.m              = accepted + 1u;
+    a.tooth          = (accepted > 0u && a.path[accepted] > p.chain);
+    *out = a;
+    return Status::Ok();
+}
+
 } // namespace dynamo::muse_glimmer

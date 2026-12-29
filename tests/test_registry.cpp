@@ -185,9 +185,7 @@ int main(int argc, char** argv) {
             CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::SuffixOnly))) != 0);
             CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::Mtp))) != 0);
             CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::DSpark))) == 0);
-            CHECK((d.supported_kv_mask & (1u << static_cast<uint32_t>(KVDtype::BF16))) != 0);
-            CHECK((d.supported_kv_mask & (1u << static_cast<uint32_t>(KVDtype::Q8_B32))) != 0);
-            CHECK((d.supported_kv_mask & (1u << static_cast<uint32_t>(KVDtype::WHT_KQ8B16_VQ4B32))) == 0);
+            CHECK(d.supported_kv_mask == (1u << static_cast<uint32_t>(KVDtype::BF16)));
             CHECK(d.default_max_model_len == 65536u);
             CHECK(d.max_model_len_cap == 1048576u);
             CHECK(d.per_slot_wired_state_bytes == 135ULL * 1024ULL * 1024ULL);
@@ -199,6 +197,23 @@ int main(int argc, char** argv) {
             const Status st = qw->create_engine(EngineConfig{}, bi, &eng);
             CHECK(!st.ok() && st.code == ErrorCode::Unsupported);
             CHECK(eng == nullptr);
+            // supported_kv_mask must agree with Qwen4Engine::create for every KVDtype:
+            // non-BF16 dtypes are rejected immediately with Unsupported ("kv_dtype bf16 only"),
+            // while BF16 passes the kv_dtype gate (failing only on empty json_meta).
+            BundleInfo bi_v2 = bi;
+            bi_v2.format_version = kDynamoFormatVersionV2;
+            bi_v2.container      = BundleContainer::Dynamo;
+            for (KVDtype dt : {KVDtype::BF16, KVDtype::Q8_B32, KVDtype::WHT_KQ8B16_VQ8B32, KVDtype::WHT_KQ8B16_VQ4B32}) {
+                EngineConfig kv_cfg{};
+                kv_cfg.kv_dtype = dt;
+                std::unique_ptr<Engine> kv_eng;
+                const Status kst = qw->create_engine(kv_cfg, bi_v2, &kv_eng);
+                CHECK(!kst.ok() && kv_eng == nullptr);
+                const bool advertised = (d.supported_kv_mask & (1u << static_cast<uint32_t>(dt))) != 0u;
+                const bool kv_rejected =
+                    (kst.code == ErrorCode::Unsupported && kst.message.find("kv_dtype") != std::string::npos);
+                CHECK(advertised != kv_rejected);
+            }
         }
         // Muse-Glimmer-1.5 (Wave 2): explicit switch entry, identity, defaults, KV geometry.
         const ModelBackend* mg = ModelRegistry::find(ModelFamily::MuseGlimmer);

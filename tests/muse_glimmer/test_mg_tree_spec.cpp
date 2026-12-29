@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -532,6 +533,231 @@ void test_early_reject() {
     std::printf("  early reject: %u / %u rows pruned over 500 random trees\n", saved, total);
 }
 
+// ---- 6. Wave 7 Mode B (T > 0) multi-branch comb tree verification (`mg_accept_sampled_tree`) ----------------------
+void test_sampled_tree_spec() {
+    using armature::cache::ProbEntry;
+    using armature::cache::SparseDist;
+
+    // 6a. Argument validation
+    {
+        const int32_t chain[2] = {1, 2};
+        const int32_t alt[2]   = {3, 4};
+        MgTreePlan p{};
+        CHECK(mg_build_flat32(0, chain, 2, alt, kMaxTreeRows, &p).ok());
+        std::vector<SparseDist> dists(p.rows, SparseDist::deterministic(1));
+        std::vector<double> draws(p.rows, 0.25);
+        MgAcceptResult out{};
+        CHECK(!mg_accept_sampled_tree(p, dists, draws, nullptr).ok());
+        CHECK(!mg_accept_sampled_tree(p, std::span<const SparseDist>(dists.data(), p.rows - 1u), draws, &out).ok());
+        CHECK(!mg_accept_sampled_tree(p, dists, std::span<const double>(draws.data(), p.rows - 1u), &out).ok());
+        draws[0] = 1.0;
+        CHECK(!mg_accept_sampled_tree(p, dists, draws, &out).ok());
+        draws[0] = -0.1;
+        CHECK(!mg_accept_sampled_tree(p, dists, draws, &out).ok());
+        MgTreePlan bad = p;
+        bad.rows = 0;
+        draws[0] = 0.25;
+        CHECK(!mg_accept_sampled_tree(bad, dists, draws, &out).ok());
+    }
+
+    // 6b. u == 0.0 zero-probability rejection guard (neither #1 chain nor #2 tooth with p == 0 may be accepted)
+    {
+        const int32_t chain[2] = {0, 1};
+        const int32_t alt[2]   = {2, 3};
+        MgTreePlan p{};
+        CHECK(mg_build_flat32(5, chain, 2, alt, kMaxTreeRows, &p).ok());
+        CHECK(p.rows == 5u && p.tooth[1] == 3 && p.tooth[2] == 4);
+
+        // Root target puts 0 mass on chain[0] (0) and tooth[1] (2); only tokens 4 and 5 have mass.
+        std::vector<SparseDist> dists(p.rows);
+        dists[0].entries = {ProbEntry{4, 0.4}, ProbEntry{5, 0.6}};
+        for (uint32_t r = 1; r < p.rows; ++r) {
+            dists[r].entries = {ProbEntry{4, 0.5}, ProbEntry{5, 0.5}};
+        }
+        std::vector<double> zeros(p.rows, 0.0);
+        MgAcceptResult acc{};
+        CHECK(mg_accept_sampled_tree(p, dists, zeros, &acc).ok());
+        CHECK(acc.m == 1u && !acc.tooth && acc.path[0] == 0u && acc.emit[0] == 4);
+
+        // Chain child (0) has p == 0, tooth child (2) has p == 0.3: u == 0.0 rejects #1 and accepts #2 tooth!
+        dists[0].entries = {ProbEntry{2, 0.3}, ProbEntry{4, 0.7}};
+        dists[3].entries = {ProbEntry{6, 1.0}};  // row 3 = tooth[1]
+        CHECK(mg_accept_sampled_tree(p, dists, zeros, &acc).ok());
+        CHECK(acc.m == 2u && acc.tooth && acc.path[0] == 0u && acc.path[1] == 3u);
+        CHECK(acc.emit[0] == 2 && acc.emit[1] == 6);
+    }
+
+    // 6c. Tooth-acceptance path + KV fix-up invariants across all comb depths
+    {
+        const int32_t chain[4] = {10, 11, 12, 13};
+        const int32_t alt[4]   = {20, 21, 22, 23};
+        MgTreePlan p{};
+        CHECK(mg_build_flat32(1, chain, 4, alt, kMaxTreeRows, &p).ok());
+        CHECK(p.rows == 9u);
+
+        for (uint32_t d = 1; d <= 4; ++d) {
+            // Force acceptance along chain rows 1..d-1, then reject chain row d, accept tooth at depth d.
+            std::vector<SparseDist> dists(p.rows);
+            for (uint32_t r = 0; r < p.rows; ++r) {
+                dists[r].entries = {ProbEntry{10, 0.25}, ProbEntry{11, 0.25}, ProbEntry{12, 0.25}, ProbEntry{13, 0.25}};
+            }
+            for (uint32_t j = 1; j < d; ++j) {
+                dists[j - 1u] = SparseDist::deterministic(chain[j - 1u]);
+            }
+            // At parent = chain row (d - 1), give 0.4 to chain[d - 1] and 0.6 to alt[d - 1].
+            const int32_t c_tok = chain[d - 1u];
+            const int32_t t_tok = alt[d - 1u];
+            dists[d - 1u].entries = {ProbEntry{c_tok, 0.4}, ProbEntry{t_tok, 0.6}};
+            const uint32_t t_row = static_cast<uint32_t>(p.tooth[d]);
+            dists[t_row] = SparseDist::deterministic(99);
+
+            std::vector<double> draws(p.rows, 0.1);
+            draws[d - 1u] = 0.5;   // >= 0.4 => reject chain[d - 1] (node idx d - 1)
+            draws[t_row - 1u] = 0.1;  // tooth residual prob = 0.6 / 0.6 = 1.0 => accept tooth!
+            MgAcceptResult acc{};
+            CHECK(mg_accept_sampled_tree(p, dists, draws, &acc).ok());
+            CHECK(acc.m == d + 1u);
+            CHECK(acc.tooth);
+            CHECK(acc.path[0] == 0u);
+            for (uint32_t j = 1; j < d; ++j) {
+                CHECK(acc.path[j] == j && acc.emit[j - 1u] == chain[j - 1u]);
+            }
+            CHECK(acc.path[d] == t_row);
+            CHECK(acc.emit[d - 1u] == t_tok);
+            CHECK(acc.emit[d] == 99);
+
+            // Simulate KV tooth fix-up move (row = acc.path[m - 1] -> slot m - 1) and check contiguous slots.
+            std::vector<int32_t> kv_tok(p.rows);
+            std::vector<uint32_t> kv_pos(p.rows);
+            for (uint32_t r = 0; r < p.rows; ++r) {
+                kv_tok[r] = p.token[r];
+                kv_pos[r] = p.depth[r];
+            }
+            kv_tok[acc.m - 1u] = kv_tok[acc.path[acc.m - 1u]];
+            kv_pos[acc.m - 1u] = kv_pos[acc.path[acc.m - 1u]];
+            for (uint32_t i = 0; i < acc.m; ++i) {
+                CHECK(kv_pos[i] == i);
+                CHECK(kv_tok[i] == (i == 0 ? p.token[0] : acc.emit[i - 1u]));
+            }
+        }
+    }
+
+    // 6d. Deterministic 60,000-trial statistical distribution check: mg_accept_sampled_tree over a #1+#2 comb tree
+    //     vs direct MgSampler::sample (TVD < 0.01 on depth-1 marginal and joint (t1, t2) pair distribution!).
+    {
+        constexpr uint32_t V = 6;
+        constexpr uint32_t kTrials = 60000;
+        SamplingParams sp{};
+        sp.temperature = 0.85f;
+        sp.top_k       = 5;
+        sp.top_p       = 0.95f;
+        sp.min_p       = 0.02f;
+
+        // Distinct non-degenerate logit rows conditioned on prefix tokens so every path has a different target dist.
+        const std::array<float, V> root_logits = {1.8f, 1.4f, 0.9f, 0.3f, -0.4f, -2.5f};
+        auto next_logits = [&](int32_t prev_tok) {
+            std::array<float, V> lg{};
+            for (uint32_t v = 0; v < V; ++v) {
+                lg[v] = 1.6f * std::sin(0.9f * float(prev_tok + 1) + 1.3f * float(v)) + 0.5f * float((v + prev_tok) % 3);
+            }
+            return lg;
+        };
+
+        // Build comb tree: chain = [0, 2, 1], alt = [1, 3, 4] (every depth has both #1 and #2).
+        const int32_t chain[3] = {0, 2, 1};
+        const int32_t alt[3]   = {1, 3, 4};
+        MgTreePlan p{};
+        CHECK(mg_build_flat32(5, chain, 3, alt, kMaxTreeRows, &p).ok());
+        CHECK(p.rows == 7u);
+
+        MgSampler sampler;
+        std::vector<SparseDist> row_dists(p.rows);
+        sampler.build(root_logits.data(), V, sp);
+        row_dists[0] = sampler.to_sparse_dist();
+
+        // Exact reference probabilities P(t1) and P(t1, t2) directly from MgSampler.
+        std::array<double, V> p_t1{};
+        for (uint32_t v = 0; v < V; ++v) p_t1[v] = sampler.prob_of(static_cast<int32_t>(v));
+        std::array<std::array<double, V>, V> p_pair{};
+        std::array<MgSampler, V> cond_samplers{};
+        for (uint32_t t1 = 0; t1 < V; ++t1) {
+            const auto lg = next_logits(static_cast<int32_t>(t1));
+            cond_samplers[t1].build(lg.data(), V, sp);
+            for (uint32_t t2 = 0; t2 < V; ++t2) {
+                p_pair[t1][t2] = p_t1[t1] * cond_samplers[t1].prob_of(static_cast<int32_t>(t2));
+            }
+        }
+        // Populate row_dists for draft rows 1..6 conditioned on each row's last token (toy Markov target).
+        for (uint32_t r = 1; r < p.rows; ++r) {
+            const auto lg = next_logits(p.token[r]);
+            sampler.build(lg.data(), V, sp);
+            row_dists[r] = sampler.to_sparse_dist();
+        }
+
+        // Collect empirical counts from mg_accept_sampled_tree (if m == 1, sample t2 directly via MgSampler so
+        // every trial produces a (t1, t2) pair — exactly matching serving when a round emits 1 vs >=2 tokens!).
+        std::array<uint64_t, V> cnt_t1{};
+        std::array<std::array<uint64_t, V>, V> cnt_pair{};
+        std::array<uint64_t, V> direct_t1{};
+        uint64_t tooth_hits = 0, multi_hits = 0;
+        uint64_t ctr_tree = 0, ctr_dir = 0;
+        std::vector<double> draws(p.rows);
+
+        MgSampler root_sampler;
+        root_sampler.build(root_logits.data(), V, sp);
+
+        for (uint32_t tr = 0; tr < kTrials; ++tr) {
+            for (uint32_t r = 0; r < p.rows; ++r) {
+                draws[r] = mg_philox_uniform(0x57A75ULL, 0x4D47u, ctr_tree++);
+            }
+            MgAcceptResult acc{};
+            CHECK(mg_accept_sampled_tree(p, row_dists, draws, &acc).ok());
+            CHECK(acc.m >= 1u && acc.m <= p.chain + 1u);
+            const int32_t t1 = acc.emit[0];
+            CHECK(t1 >= 0 && static_cast<uint32_t>(t1) < V);
+            cnt_t1[static_cast<uint32_t>(t1)] += 1;
+            int32_t t2 = -1;
+            if (acc.m >= 2u) {
+                t2 = acc.emit[1];
+                multi_hits += 1;
+            } else {
+                t2 = cond_samplers[static_cast<uint32_t>(t1)].sample(
+                    mg_philox_uniform(0x57A75ULL, 0x4D47u, ctr_tree++));
+            }
+            CHECK(t2 >= 0 && static_cast<uint32_t>(t2) < V);
+            cnt_pair[static_cast<uint32_t>(t1)][static_cast<uint32_t>(t2)] += 1;
+            if (acc.tooth) tooth_hits += 1;
+
+            // Direct MgSampler::sample baseline
+            const int32_t d1 = root_sampler.sample(mg_philox_uniform(0xD1EC7ULL, 0x4D47u, ctr_dir++));
+            direct_t1[static_cast<uint32_t>(d1)] += 1;
+        }
+
+        double tvd_t1_exact = 0.0, tvd_t1_direct = 0.0, tvd_pair = 0.0;
+        for (uint32_t t1 = 0; t1 < V; ++t1) {
+            const double emp = double(cnt_t1[t1]) / double(kTrials);
+            const double dir = double(direct_t1[t1]) / double(kTrials);
+            tvd_t1_exact  += std::fabs(emp - p_t1[t1]);
+            tvd_t1_direct += std::fabs(emp - dir);
+            for (uint32_t t2 = 0; t2 < V; ++t2) {
+                tvd_pair += std::fabs(double(cnt_pair[t1][t2]) / double(kTrials) - p_pair[t1][t2]);
+            }
+        }
+        tvd_t1_exact  *= 0.5;
+        tvd_t1_direct *= 0.5;
+        tvd_pair      *= 0.5;
+        std::printf("  sampled comb tree (%u trials): TVD(t1)=%.5f, TVD(vs MgSampler)=%.5f, TVD(t1,t2)=%.5f, "
+                    "multi=%llu, teeth=%llu\n",
+                    kTrials, tvd_t1_exact, tvd_t1_direct, tvd_pair,
+                    static_cast<unsigned long long>(multi_hits),
+                    static_cast<unsigned long long>(tooth_hits));
+        CHECK(tvd_t1_exact < 0.01);
+        CHECK(tvd_t1_direct < 0.01);
+        CHECK(tvd_pair < 0.01);
+        CHECK(tooth_hits > 1000u && multi_hits > 5000u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +770,7 @@ int main() {
     test_accept_cases();
     test_accept_random();
     test_suffix_integration();
+    test_sampled_tree_spec();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_mg_tree_spec: %d check(s) FAILED\n", g_fail);
         return 1;

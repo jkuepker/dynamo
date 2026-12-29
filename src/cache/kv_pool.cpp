@@ -85,6 +85,27 @@ float fp16_to_fp32(uint16_t h_bits) noexcept {
 namespace {
 
 constexpr uint32_t kChunk = 128; // processing chunk (one WHT-128 head); multiple of every block size
+constexpr float    kMaxFp16 = 65504.0f;
+
+void wht128_inplace_f64_clamped(float x[128]) noexcept {
+    double work[128];
+    for (size_t i = 0; i < 128; ++i) work[i] = static_cast<double>(x[i]);
+    for (size_t len = 1; len < 128; len <<= 1) {
+        for (size_t i = 0; i < 128; i += (len << 1)) {
+            for (size_t j = 0; j < len; ++j) {
+                const double u = work[i + j];
+                const double v = work[i + len + j];
+                work[i + j]       = u + v;
+                work[i + len + j] = u - v;
+            }
+        }
+    }
+    constexpr double kInvSqrt128 = 0.08838834764831845;
+    constexpr double kMaxF32 = 3.4028234663852886e+38;
+    for (size_t i = 0; i < 128; ++i) {
+        x[i] = static_cast<float>(std::clamp(work[i] * kInvSqrt128, -kMaxF32, kMaxF32));
+    }
+}
 
 void quantize_q8_blocks(const float* in, uint32_t num_elems, uint32_t block_size,
                         int8_t* out_codes, uint16_t* out_scales) noexcept {
@@ -95,7 +116,8 @@ void quantize_q8_blocks(const float* in, uint32_t num_elems, uint32_t block_size
         for (uint32_t i = 0; i < block_size; ++i) {
             amax = std::max(amax, std::fabs(blk[i]));
         }
-        const uint16_t s_fp16 = fp32_to_fp16(amax / 127.0f);
+        // Saturate at kMaxFp16 (65504) to prevent FP16 +Inf scale -> 0 * +Inf = NaN on decode.
+        const uint16_t s_fp16 = fp32_to_fp16(std::min(amax / 127.0f, kMaxFp16));
         out_scales[b] = s_fp16;
         const float s_f32 = fp16_to_fp32(s_fp16);
         const float inv   = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
@@ -129,7 +151,8 @@ void quantize_q4_b32(const float* in, uint32_t num_elems, uint8_t* out_packed, u
         for (uint32_t i = 0; i < kBlock; ++i) {
             amax = std::max(amax, std::fabs(blk[i]));
         }
-        const uint16_t s_fp16 = fp32_to_fp16(amax / 7.0f);
+        // Saturate at kMaxFp16 (65504) to prevent FP16 +Inf scale -> 0 * +Inf = NaN on decode.
+        const uint16_t s_fp16 = fp32_to_fp16(std::min(amax / 7.0f, kMaxFp16));
         out_scales[b] = s_fp16;
         const float s_f32 = fp16_to_fp32(s_fp16);
         const float inv   = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
@@ -212,7 +235,15 @@ void quantize_kv_row(const float* in_f32, uint32_t elems, KVDtype dtype, bool is
     float work[kChunk];
     for (uint32_t c0 = 0; c0 < elems; c0 += chunk) {
         std::memcpy(work, in_f32 + c0, sizeof(float) * chunk);
-        if (k.wht) wht128_inplace(work);
+        if (k.wht) {
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < kChunk; ++i) amax = std::max(amax, std::fabs(work[i]));
+            if (amax < 1e36f) {
+                wht128_inplace(work);
+            } else {
+                wht128_inplace_f64_clamped(work);
+            }
+        }
         uint16_t* sc = scales + (c0 / k.block);
         if (k.q4) {
             quantize_q4_b32(work, chunk, out_packed + c0 / 2u, sc);

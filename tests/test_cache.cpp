@@ -16,6 +16,8 @@
 #include "../src/cache/scheduler.hpp"
 #include "../src/cache/suffix_automaton.hpp"
 
+#include "armature/kv_quant.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,6 +28,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -376,6 +379,74 @@ void test_wht128_and_quant() {
         TEST_ASSERT(quant::kv_row_packed_bytes(kElems, dt, false) == rb.v_data + rb.v_scale, "V packed bytes");
     }
     std::printf("  -> PASS\n");
+}
+
+void test_kv_quant_extreme_scale_property() {
+    std::printf("[TEST 2c] Property test: Q4/Q8/WHT scale saturation (0 NaN/Inf up to 1e30) + WhtKvCodec parity...\n");
+    std::mt19937_64 rng(0x5CA1E700ULL);
+    const armature::cache::WhtKvCodec wht_k8v8(armature::cache::WhtKvFormat::K8V8);
+    const armature::cache::WhtKvCodec wht_k8v4(armature::cache::WhtKvFormat::K8V4);
+
+    // Targeted boundary cases: exact FP16 overflow edges for Q4 (7 * 65504) and Q8 (127 * 65504), zeros, subnormals.
+    const std::vector<float> magnitudes = {
+        0.0f, 1e-40f, 1e-38f, 1e-7f, 1.0f, 7.0f * 65504.0f, 7.0f * 65536.0f,
+        127.0f * 65504.0f, 127.0f * 65536.0f, 1e8f, 1e15f, 1e22f, 1e30f
+    };
+
+    for (uint32_t trial = 0; trial < 120; ++trial) {
+        const uint32_t elems = (trial % 3 == 0) ? 128u : ((trial % 3 == 1) ? 256u : 512u);
+        std::vector<float> k_in(elems), v_in(elems);
+        const float mag = (trial < magnitudes.size())
+                              ? magnitudes[trial]
+                              : std::pow(10.0f, std::uniform_real_distribution<float>(-38.0f, 30.0f)(rng));
+        std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+        for (uint32_t i = 0; i < elems; ++i) {
+            // Mix exact zeros with huge elements in the same 32-element block (the exact 0 * +Inf = NaN trigger!).
+            k_in[i] = (rng() % 5 == 0) ? 0.0f : (unit(rng) * mag);
+            v_in[i] = (rng() % 5 == 0) ? 0.0f : (unit(rng) * mag);
+        }
+        // Guarantee at least one peak element per block on boundary trials.
+        if (trial < magnitudes.size() && mag > 0.0f) {
+            k_in[0] = mag;
+            k_in[1] = 0.0f;
+            v_in[0] = mag;
+            v_in[1] = 0.0f;
+        }
+
+        for (KVDtype dt : {KVDtype::Q8_B32, KVDtype::WHT_KQ8B16_VQ8B32, KVDtype::WHT_KQ8B16_VQ4B32}) {
+            const size_t kb = static_cast<size_t>(quant::kv_row_packed_bytes(elems, dt, true));
+            const size_t vb = static_cast<size_t>(quant::kv_row_packed_bytes(elems, dt, false));
+            std::vector<uint8_t> pk(kb, 0xA5), pv(vb, 0xA5);
+            std::vector<float> dk(elems, 0.0f), dv(elems, 0.0f);
+            quant::quantize_kv_row(k_in.data(), elems, dt, true, pk.data());
+            quant::dequantize_kv_row(pk.data(), elems, dt, true, dk.data());
+            quant::quantize_kv_row(v_in.data(), elems, dt, false, pv.data());
+            quant::dequantize_kv_row(pv.data(), elems, dt, false, dv.data());
+
+            for (uint32_t i = 0; i < elems; ++i) {
+                TEST_ASSERT(std::isfinite(dk[i]), "dequantized key must never be NaN or Inf");
+                TEST_ASSERT(std::isfinite(dv[i]), "dequantized value must never be NaN or Inf");
+            }
+
+            // Byte-exact parity with armature::cache::WhtKvCodec for both WHT formats.
+            if (dt == KVDtype::WHT_KQ8B16_VQ8B32 || dt == KVDtype::WHT_KQ8B16_VQ4B32) {
+                const auto& codec = (dt == KVDtype::WHT_KQ8B16_VQ8B32) ? wht_k8v8 : wht_k8v4;
+                TEST_ASSERT(codec.key_row_bytes(elems) == kb, "WhtKvCodec key_row_bytes parity");
+                TEST_ASSERT(codec.value_row_bytes(elems) == vb, "WhtKvCodec value_row_bytes parity");
+                std::vector<uint8_t> arm_k(kb, 0), arm_v(vb, 0);
+                std::vector<float> arm_dk(elems, 0.0f), arm_dv(elems, 0.0f);
+                TEST_ASSERT(codec.encode_key(k_in, arm_k).ok(), "WhtKvCodec::encode_key");
+                TEST_ASSERT(codec.encode_value(v_in, arm_v).ok(), "WhtKvCodec::encode_value");
+                TEST_ASSERT(arm_k == pk, "WhtKvCodec key bytes must be byte-identical to kv_pool.cpp");
+                TEST_ASSERT(arm_v == pv, "WhtKvCodec value bytes must be byte-identical to kv_pool.cpp");
+                TEST_ASSERT(codec.decode_key(arm_k, arm_dk).ok(), "WhtKvCodec::decode_key");
+                TEST_ASSERT(codec.decode_value(arm_v, arm_dv).ok(), "WhtKvCodec::decode_value");
+                TEST_ASSERT(arm_dk == dk, "WhtKvCodec decoded key must match kv_pool.cpp");
+                TEST_ASSERT(arm_dv == dv, "WhtKvCodec decoded value must match kv_pool.cpp");
+            }
+        }
+    }
+    std::printf("  -> PASS (120 randomized + boundary trials, 0 NaN/Inf, byte-exact WhtKvCodec parity)\n");
 }
 
 struct GeomRow {
@@ -2809,6 +2880,7 @@ int main() {
 
     test_blake3_vectors();
     test_wht128_and_quant();
+    test_kv_quant_extreme_scale_property();
     test_geometry_table();
     test_codec_and_snapshot_helpers();
     test_open_verify_and_views();
@@ -2826,6 +2898,6 @@ int main() {
     test_kv_pool_concurrent_ssd_restore(ssd_dir);
     test_kv_pool_concurrent_prefill_evict(ssd_dir);
 
-    std::printf("=== ALL 18 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 19 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }
