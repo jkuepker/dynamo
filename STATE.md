@@ -5,8 +5,13 @@
 
 ## Current Focus
 
-**Wave 6 (`armature` `7f54212`): inspiration ports + research module — CPU/tiny-model verified; no real-model speed or KL21 numbers yet.**
-- **GPU ports (`a7a7dbb`, `fab011d`):** NemoChonk MXFP4 byte-pair LUT, ReLU² Sparse-W2, speculative early-reject `lm_head`, `ContextCopyDrafter` MTP bypass, Dense-2K DSA. Muse-Glimmer NVFP4 byte-pair LUT, 1024-token prompt pass grid, lossless tree early-reject.
+**Wave 6 (`armature` `7f67431+`): inspiration ports + research module — COMPLETE & VERIFIED (including real `Muse-Glimmer-1.5-30B-NVFP4` M5 Max warm paired A/B + `0-bit` `T=0` parity).**
+- **GPU ports (`a7a7dbb`, `fab011d`) & Real-Model Hardware Benchmark (`fleetq #21362, #21363`):**
+  - **NemoChonk (`shaders/nemochonk/*`, `nc_graph.cpp`):** 256-entry `kNcE2m1PairLut` byte-pair MXFP4 LUT, IEEE-strict `ReLU²` `Sparse-W2` (`nc_mxfp4_moe_stage2_sparse` + `nc_bf16_gemv_sparse_{r1,r4}`, `0-bit` exact), zero-VRAM speculative prefix early-rejection `lm_head` (`nc_lm_head_seed_dots`, saving `302` `lm_head` rows over `101/103` checks on `nemochonk-tiny` with `0-bit` `off == legacy_mtp == wave6_research` parity), `ContextCopyDrafter` neural MTP bypass + batched `mtp_catchup`, and First-2048 Dense-2K DSA bypass.
+  - **Muse-Glimmer (`shaders/muse_glimmer/*`, `mg_graph.cpp`, `mg_tree_spec.cpp`):** 256-entry `kMgE2m1PairLut` byte-pair NVFP4 LUT (`mg_nvfp4_gemv_lut`, `mg_nvfp4_nax_bf16_lut_bm{16,64}`, `0-bit` exact), `1024`-token prompt pass grid decoupled from `256`-token KV snapshot boundary, and opt-in lossless tree early-rejection (`mg_early_reject`, `DYNAMO_MG_EARLY_REJECT_LM=1`).
+  - **Real `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash2` M5 Max Verification (`fleetq #21362, #21363`):**
+    - `0-bit` `T=0` `gen-dump` (`--strict-rows-exact`): **`off == dflash2 == dflash2 + DYNAMO_MG_EARLY_REJECT_LM=1` (`0` bytes diff)**.
+    - Warm-cache paired BA speed (`--spec dflash2`, `gen=96`, `reps=2`): **1K sustained prefill `562.7 -> 653.3 tok/s` (`+16.1%`)**, **4K sustained prefill `554.0 -> 651.3 tok/s` (`+17.6%`, TTFT `7393.7 -> 6288.6 ms`)**, **1K sustained decode `36.9 -> 46.5 tok/s` (`+26.0%`)**, **4K sustained decode `30.5 -> 37.0 tok/s` (`+21.3%`)**!
 - **NemoChonk host wiring (`nc_trainfree.hpp`, `nc_graph.cpp`):**
   - Unpinned prefix snapshots below `DYNAMO_NC_MIN_CACHE_TOKENS` (default `512`, `0` disables) are skipped before the state export; pinned system prefixes always store.
   - Think-guard: explicit `thinking_budget` / `thinking.budget_tokens` biases `[/THINK]` (id 15) toward closing; rollback `DYNAMO_NO_NC_THINK_GUARD=1`. Speculative early-reject is off for guarded reasoning steps (it prunes on unbiased logits).
