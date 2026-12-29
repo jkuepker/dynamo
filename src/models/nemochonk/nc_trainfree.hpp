@@ -1,0 +1,90 @@
+#pragma once
+
+// src/models/nemochonk/nc_trainfree.hpp — CPU-only policies used by `NemoChonkEngine` around the GPU graph:
+//   * `NcThinkGuard`: per-request reasoning-budget tracking + `[/THINK]` soft-landing bias.
+//   * `nc_recycler_confident_len`: confidence gate that decides whether a train-free `TokenRecyclerDrafter`
+//     proposal may replace the neural MTP draft. Drafts never change T = 0 output (rows-exact verify); the gate
+//     only protects throughput.
+
+#include "nc_constants.hpp"
+
+#include "armature/spec_sampling.hpp"
+#include "armature/tokenizer.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <span>
+
+namespace dynamo::nemochonk {
+
+struct NcThinkGuard {
+    bool     enabled      = false;  // explicit per-request `thinking_budget` and not rolled back
+    bool     in_reasoning = false;  // inside an open [THINK] block
+    uint32_t used         = 0;      // reasoning tokens so far (markers excluded)
+    uint32_t budget       = 0;
+    uint32_t max_tokens   = 0;
+
+    void observe(int32_t tok) noexcept {
+        if (tok == kTokThink) {
+            in_reasoning = true;
+        } else if (tok == kTokThinkEnd) {
+            in_reasoning = false;
+        } else if (in_reasoning) {
+            ++used;
+        }
+    }
+
+    // Seeds `in_reasoning` from a prompt that ends inside an open [THINK] block.
+    void start(std::span<const int32_t> prompt) noexcept {
+        in_reasoning = false;
+        for (size_t i = prompt.size(); i > 0; --i) {
+            if (prompt[i - 1u] == kTokThinkEnd) return;
+            if (prompt[i - 1u] == kTokThink) {
+                in_reasoning = true;
+                return;
+            }
+        }
+    }
+
+    // Logit bias for [/THINK] at the next position; 0 when inactive.
+    float bias(bool* out_force_close) const noexcept {
+        if (out_force_close != nullptr) *out_force_close = false;
+        if (!enabled || !in_reasoning) return 0.0f;
+        return armature::compute_think_guard_bias(used, budget, max_tokens, out_force_close);
+    }
+};
+
+// Greedy argmax of `row` after adding `bias` to [/THINK] only, given the unbiased argmax `greedy_id`
+// (lowest id wins ties, NaN counts as -inf). O(1): no other logit moves.
+inline int32_t nc_think_greedy(const float* row, int32_t greedy_id, float bias, bool force_close) noexcept {
+    if (force_close) return kTokThinkEnd;
+    if (!(bias > 0.0f) || greedy_id == kTokThinkEnd) return greedy_id;
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    const float end  = std::isnan(row[kTokThinkEnd]) ? kNegInf : row[kTokThinkEnd] + bias;
+    const float best = std::isnan(row[greedy_id]) ? kNegInf : row[greedy_id];
+    return (end > best || (end == best && kTokThinkEnd < greedy_id)) ? kTokThinkEnd : greedy_id;
+}
+
+// Length of the leading run of `drafts` (proposed from `r.cursor_token()`) in which every transition is the
+// strongest edge, carries >= `kNcRecyclerMinWeight` units and holds >= 3/4 of its source token's edge weight.
+inline uint32_t nc_recycler_confident_len(const armature::cache::TokenRecyclerDrafter& r,
+                                          std::span<const int32_t> drafts) noexcept {
+    constexpr uint64_t kMinScore = uint64_t(kNcRecyclerMinWeight) *
+                                   armature::cache::TokenRecyclerDrafter::kWeightUnitQ16;
+    armature::cache::RecycledEdge edges[kNcRecyclerFanout];
+    int32_t  prev = r.cursor_token();
+    uint32_t n    = 0;
+    for (const int32_t tok : drafts) {
+        const uint32_t ne = r.outgoing_edges(prev, edges, kNcRecyclerFanout);
+        if (ne == 0 || edges[0].next_id != tok || edges[0].score_q16 < kMinScore) break;
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < ne; ++i) total += edges[i].score_q16;
+        if (uint64_t(edges[0].score_q16) * 4u < total * 3u) break;
+        prev = tok;
+        ++n;
+    }
+    return n;
+}
+
+} // namespace dynamo::nemochonk

@@ -30,6 +30,7 @@ struct NcSeqInput {
     bool                     all_logits  = false;  // all tokens logits (prompt_logprobs / golden check)
     bool                     verify      = false;  // speculative verify (writes row j>=1 into spec record j-1)
     std::span<const int32_t> seed_hints{};         // optional recent token IDs for early-reject lm_head seeds
+    bool                     no_early_reject = false;  // host will bias logits, so unbiased pruning is unsound
 };
 
 struct NcLogitRow {
@@ -62,6 +63,11 @@ struct NcResearchStats {
     uint64_t context_copy_proposed   = 0;
     uint64_t context_copy_accepted   = 0;
     uint64_t mtp_neural_draft_calls  = 0;
+    uint64_t recycler_steps          = 0;
+    uint64_t recycler_proposed       = 0;
+    uint64_t recycler_accepted       = 0;
+    uint64_t prefix_short_skips      = 0;  // unpinned prompts below `DYNAMO_NC_MIN_CACHE_TOKENS`
+    uint64_t think_guard_forced      = 0;  // [/THINK] forced by an exhausted thinking budget
 };
 
 class NemoChonkGraph final {

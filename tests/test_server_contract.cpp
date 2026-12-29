@@ -322,7 +322,7 @@ bool read_http_response(int fd, RawHttpResponse* out, std::string* leftover) {
 }
 
 RawHttpResponse http_request(uint16_t port, std::string_view method, std::string_view path,
-                             std::string_view body = "") {
+                             std::string_view body = "", std::string_view extra_headers = "") {
     RawHttpResponse resp;
     int fd = connect_local(port);
     if (fd < 0) return resp;
@@ -330,9 +330,9 @@ RawHttpResponse http_request(uint16_t port, std::string_view method, std::string
         "{} {} HTTP/1.1\r\n"
         "Host: 127.0.0.1:{}\r\n"
         "Content-Type: application/json\r\n"
-        "Content-Length: {}\r\n"
+        "Content-Length: {}\r\n{}"
         "Connection: close\r\n\r\n{}",
-        method, path, port, body.size(), body);
+        method, path, port, body.size(), extra_headers, body);
     if (send_all(fd, req)) {
         std::string leftover;
         read_http_response(fd, &resp, &leftover);
@@ -377,6 +377,9 @@ public:
         info_.model_family = std::move(fam);
         info_.bundle_format_version = ver;
     }
+    // Never produce tokens; finish only once the server raises the request's cancel flag.
+    void set_hang_until_cancel(bool v) { hang_.store(v); }
+    int cancels_seen() const { return cancels_->load(); }
     dynamo::GenerationRequest last_request() const {
         std::lock_guard<std::mutex> lock(mu_);
         return last_req_;
@@ -403,6 +406,19 @@ public:
                 metrics_.dflash2_draft_tokens_tot += 8;
                 metrics_.dflash2_accepted_tot += 5;
             }
+        }
+        if (hang_.load()) {
+            std::thread([on_event = std::move(on_event), cancel = req.cancel_flag, seen = cancels_]() {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (cancel && !cancel->load() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (cancel && cancel->load()) seen->fetch_add(1);
+                dynamo::TokenStreamEvent ev;
+                ev.finish_reason = dynamo::FinishReason::Cancelled;
+                on_event(ev);
+            }).detach();
+            return dynamo::Status::Ok();
         }
         // Dispatch asynchronously on a short-lived thread to exercise real async SSE streaming.
         std::thread([req_prompt_n = static_cast<uint32_t>(req.prompt_tokens.size()),
@@ -470,6 +486,8 @@ public:
 
 private:
     std::atomic<bool> ready_{true};
+    std::atomic<bool> hang_{false};
+    std::shared_ptr<std::atomic<int>> cancels_ = std::make_shared<std::atomic<int>>(0);
     mutable std::mutex mu_;
     dynamo::GenerationRequest last_req_;
     std::vector<int32_t> next_output_tokens_;
@@ -1163,6 +1181,114 @@ void test_empty_parser_factory() {
     server.stop();
 }
 
+// ============================================================================
+// Test 4: Armature Wave 6 features reach dynamo::Engine through the bridge
+// ============================================================================
+void test_wave6_bridge() {
+    fmt::print("[TEST] Wave 6 bridge: thinking_budget, reasoning_tokens, JSON metrics, chat cache, disconnect...\n");
+    MockTokenizer tok;
+    std::unique_ptr<dynamo::ChatTemplateRenderer> tmpl;
+    CHECK(dynamo::create_inkling2_chat_template(tok, &tmpl).ok());  // segmented: goes through IncrementalChatCache
+    MockEngine engine;
+    dynamo::server::OpenAiApiHandler api(engine, tok, *tmpl, dynamo::server::ParserFactory{}, {});
+    dynamo::server::HttpServerConfig hcfg;
+    hcfg.port = 0;
+    dynamo::server::HttpServer server(
+        hcfg,
+        [&api](const dynamo::server::HttpRequest& req, dynamo::server::SseWriter* writer,
+               dynamo::server::HttpResponse* resp, bool* handled) { api.handle(req, writer, resp, handled); });
+    CHECK(server.start().ok());
+    const uint16_t port = server.bound_port();
+    simdjson::dom::parser jp;
+    simdjson::dom::element el;
+
+    // thinking_budget shapes reach SamplingParams.
+    engine.set_next_output_tokens({kContentText, 'c', kEos}, dynamo::FinishReason::Stop);
+    auto chat = [&](const std::string& extra) {
+        return http_request(port, "POST", "/v1/chat/completions",
+                            R"({"model":"m","messages":[{"role":"user","content":"q"}])" + extra + "}");
+    };
+    CHECK_EQ(chat("").status, 200);
+    CHECK(!engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(chat(R"(,"thinking_budget":32)").status, 200);
+    CHECK(engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(engine.last_request().sampling.thinking_budget, 32u);
+    CHECK_EQ(chat(R"(,"thinking":{"type":"enabled","budget_tokens":7})").status, 200);
+    CHECK_EQ(engine.last_request().sampling.thinking_budget, 7u);
+    CHECK_EQ(chat(R"(,"thinking":{"type":"disabled"})").status, 200);
+    CHECK(engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(engine.last_request().sampling.thinking_budget, 0u);
+
+    // Multi-turn prompt ids from the server match a direct (uncached) encode.
+    std::vector<dynamo::ChatMessage> msgs(1);
+    msgs[0].role = "user";
+    msgs[0].content = "first question";
+    std::string body_msgs = R"({"role":"user","content":"first question"})";
+    for (int turn = 0; turn < 3; ++turn) {
+        CHECK_EQ(http_request(port, "POST", "/v1/chat/completions",
+                              R"({"model":"m","messages":[)" + body_msgs + "]}").status, 200);
+        std::vector<int32_t> direct;
+        bool starts = false;
+        CHECK(tmpl->encode_chat(msgs, dynamo::ChatRenderOptions{}, &direct, &starts).ok());
+        CHECK(engine.last_request().prompt_tokens == direct);
+        dynamo::ChatMessage a;
+        a.role = "assistant";
+        a.content = "answer";
+        dynamo::ChatMessage u;
+        u.role = "user";
+        u.content = "follow up";
+        msgs.push_back(a);
+        msgs.push_back(u);
+        body_msgs += R"(,{"role":"assistant","content":"answer"},{"role":"user","content":"follow up"})";
+    }
+
+    // usage.completion_tokens_details.reasoning_tokens (non-streaming and include_usage stream).
+    engine.set_next_output_tokens({kMsgModel, kContentThink, 'r', 's', kEndMessage, kMsgModel, kContentText, 'c', kEos},
+                                  dynamo::FinishReason::Stop);
+    {
+        auto r = chat("");
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        CHECK(el["usage"]["completion_tokens_details"]["reasoning_tokens"].get_uint64().value() > 0u);
+        auto s = chat(R"(,"stream":true,"stream_options":{"include_usage":true})");
+        CHECK(s.body.find("\"completion_tokens_details\":{\"reasoning_tokens\":") != std::string::npos);
+    }
+
+    // JSON metrics keep the dynamo_ prefix and omit spec counters when spec is off.
+    for (const bool spec : {false, true}) {
+        engine.set_spec_mode(spec ? "dflash2" : "off");
+        for (const bool via_accept : {false, true}) {
+            auto r = via_accept ? http_request(port, "GET", "/metrics", "", "Accept: application/json\r\n")
+                                : http_request(port, "GET", "/metrics?format=json");
+            CHECK_EQ(r.status, 200);
+            CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+            CHECK(r.body.find("\"dynamo_kv_blocks_total\"") != std::string::npos);
+            CHECK(r.body.find("\"dynamo_model_info\"") != std::string::npos);
+            CHECK_EQ(r.body.find("spec_decode") != std::string::npos, spec);
+            CHECK_EQ(r.body.find("dflash2_draft_tokens_total") != std::string::npos, spec);
+        }
+    }
+
+    // Closing the socket mid-request raises the engine's cancel flag (stream and non-stream).
+    engine.set_hang_until_cancel(true);
+    for (const bool stream : {false, true}) {
+        const int before = engine.cancels_seen();
+        const std::string body = fmt::format(
+            R"({{"model":"m","messages":[{{"role":"user","content":"q"}}],"stream":{}}})", stream);
+        const int fd = connect_local(port);
+        CHECK(fd >= 0);
+        CHECK(send_all(fd, fmt::format("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                                       "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                       body.size(), body)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ::close(fd);
+        for (int i = 0; i < 400 && engine.cancels_seen() == before; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK_EQ(engine.cancels_seen(), before + 1);
+    }
+    server.stop();
+}
+
 } // namespace
 
 int main(int /*argc*/, char** argv) {
@@ -1170,6 +1296,7 @@ int main(int /*argc*/, char** argv) {
     test_serve_cli(std::filesystem::path(argv[0]).parent_path() / "dynamo-serve");
     test_http_server_contract();
     test_empty_parser_factory();
+    test_wave6_bridge();
     if (g_failures == 0) {
         fmt::print("ALL SERVER CONTRACT TESTS PASSED!\n");
         return 0;

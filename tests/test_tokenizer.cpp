@@ -2158,7 +2158,8 @@ void test_muse_glimmer_parser(const dynamo::Tokenizer& tok) {
         std::vector<dynamo::ToolCallSpec> tools;
         for (const auto& d : deltas) {
             if (d.channel == dynamo::DeltaChannel::Reasoning) {
-                CHECK(d.is_reasoning_token);
+                // Byte feeds carry no token, so nothing is counted; `feed(id)` flags one delta per token (checked below).
+                CHECK(!d.is_reasoning_token);
                 reasoning += d.text;
             } else if (d.channel == dynamo::DeltaChannel::Content) {
                 content += d.text;

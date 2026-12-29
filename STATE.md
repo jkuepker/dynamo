@@ -1,11 +1,24 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
-**Last Updated:** 2026-12-28
+**Last Updated:** 2026-12-29
 **Branch:** `main` (`armature` Wave 5 `e649bca` dedup + NemoChonk `RecurrentPrefixCache` / `c > 1` MTP guard / `T > 0` `SampledWindow` COMPLETE & verified; `NemoChonk-Nano-95B-A7B-Preview` `nc95b-v1.0.0` + `stator` `kv_pool.cpp` concurrency fixes COMPLETE; Phase W `qwen4-v2.6.0` COMPLETE @ `5663b6c`; Muse-Glimmer-1.5-30B-NVFP4 `mg15-v1.0.0` COMPLETE @ `490a435+`; Phase V–B & M5–M1 COMPLETE)
 
 ## Current Focus
 
-**Wave 5 `armature` (`e649bca`) Deduplication + NemoChonk `RecurrentPrefixCache`, `c > 1` MTP Guard & `T > 0` `SampledWindow`: COMPLETE & VERIFIED.**
+**Wave 6 (`armature` `7f54212`): inspiration ports + research module — CPU/tiny-model verified; no real-model speed or KL21 numbers yet.**
+- **GPU ports (`a7a7dbb`, `fab011d`):** NemoChonk MXFP4 byte-pair LUT, ReLU² Sparse-W2, speculative early-reject `lm_head`, `ContextCopyDrafter` MTP bypass, Dense-2K DSA. Muse-Glimmer NVFP4 byte-pair LUT, 1024-token prompt pass grid, lossless tree early-reject.
+- **NemoChonk host wiring (`nc_trainfree.hpp`, `nc_graph.cpp`):**
+  - Unpinned prefix snapshots below `DYNAMO_NC_MIN_CACHE_TOKENS` (default `512`, `0` disables) are skipped before the state export; pinned system prefixes always store.
+  - Think-guard: explicit `thinking_budget` / `thinking.budget_tokens` biases `[/THINK]` (id 15) toward closing; rollback `DYNAMO_NO_NC_THINK_GUARD=1`. Speculative early-reject is off for guarded reasoning steps (it prunes on unbiased logits).
+  - Token recycler: opt-in `DYNAMO_NC_TOKEN_RECYCLER=1`, consulted after a context-copy miss; needs edge weight `>= 8`, share `>= 3/4`, `>= 2` tokens; 16-round cooldown after a fully rejected proposal. **Stays opt-in: not measured against neural MTP on the real 95B.**
+- **Server:** no bridge change needed; `tests/test_server_contract.cpp` now covers `thinking_budget`, `reasoning_tokens`, `/metrics?format=json`, multi-turn `IncrementalChatCache` parity and disconnect cancel.
+- **Research (`tests/test_wave6_research.cpp`, label `common`; synthetic data, single-thread CPU, not wired into any engine unless stated):**
+  - `CertHeadIndex` (V=8192, D=2048/3072): exact in all cases. Confident seeded query: prunes `79–100%`, `3.9–43x` over scalar brute force. Diffuse unseeded query: **`0%` pruned, `0.92–0.94x`** on Gaussian and low-rank heads (`83–97%` only when energy is WHT-aligned).
+  - Early-reject: lm_head rows saved `66% / 38% / 16%` at draft hit rate `0.3 / 0.7 / 0.9`.
+  - Recycler with gate: acceptance `74%` (Markov-85), `95%` (templated; `43%` ungated), no proposals on random.
+  - `WhtQjlSketch` recall@2048, N=32K, M=8K: `0.91–1.00` (1-bit), `0.995–1.00` (2-bit); at M=2K only `0.51–0.88`.
+
+**Prior: Wave 5 `armature` (`e649bca`) Deduplication + NemoChonk `RecurrentPrefixCache`, `c > 1` MTP Guard & `T > 0` `SampledWindow`: COMPLETE & VERIFIED.**
 - **Wave 5 `armature` (`e649bca`) Deduplication & Public-Header Encapsulation:**
   - Added relative `ARMATURE_SOURCE_DIR` CMake discovery in `CMakeLists.txt` (`third_party/armature` when populated at `e649bca+`, falling back cleanly to sibling `../armature` or `../../../armature` inside Seatbelt worktrees) and eliminated all `third_party/armature/src` private include paths (`0` hits across `CMakeLists.txt`, `src/`, `include/`, `tests/`).
   - Deduplicated `src/format/{hash.hpp,hash.cpp,json_meta.cpp,fitq_container.hpp,fitq_container.cpp}` and `src/cache/blake3.hpp` (`~575` LoC removed) onto `armature/hash.hpp` (`Blake3Hasher`, `blake3_256`, `xxh64`, `Sha256Hasher`, `sha256`, `to_hex_lower`) and `armature/bundle_json_meta.hpp` (`BundleJsonMeta`, `validate_bundle_json_meta`), switched `src/tokenizer/tokenizer_internal.hpp` and `src/server/server_internal.hpp` to public `armature/{tokenizer,server}.hpp`, and updated `tests/test_tokenizer.cpp` for `d27bcb1` Inkling2 `enable_thinking=false` `<|message_model|><|content_text|>` empty-thought prefill.

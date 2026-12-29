@@ -88,6 +88,19 @@ inline constexpr uint32_t kMaxMtpCatchupRows       = 32;
 inline constexpr int32_t  kTokEos                = 2;
 inline constexpr uint32_t kMinPinnedSystemTokens = 1024u;
 
+// Tekken v15 reasoning markers
+inline constexpr int32_t  kTokThink              = 14;   // [THINK]
+inline constexpr int32_t  kTokThinkEnd           = 15;   // [/THINK]
+
+// Unpinned prompt prefixes shorter than this are not snapshotted (`DYNAMO_NC_MIN_CACHE_TOKENS`, 0 disables).
+inline constexpr uint32_t kNcDefaultMinCacheTokens = 512u;
+
+// Opt-in online token-recycling drafter (`DYNAMO_NC_TOKEN_RECYCLER=1`).
+inline constexpr uint32_t kNcRecyclerFanout        = 4;
+inline constexpr uint32_t kNcRecyclerMinWeight     = 8;   // ~two verified observations of a transition
+inline constexpr uint32_t kNcRecyclerMinDraft      = 2;   // shorter proposals stay with neural MTP
+inline constexpr uint32_t kNcRecyclerCooldown      = 16;  // draft rounds skipped after a fully rejected proposal
+
 // Rollback & diagnostic env helpers
 inline bool nc_env_flag_disabled(const char* name) noexcept {
     const char* e = std::getenv(name);
@@ -132,6 +145,24 @@ inline bool nc_context_copy_enabled() noexcept {
 
 inline bool nc_dsa_dense2k_enabled() noexcept {
     return !nc_env_flag_disabled("DYNAMO_NO_NC_DSA_DENSE2K");
+}
+
+inline bool nc_token_recycler_enabled() noexcept {
+    return nc_env_flag_disabled("DYNAMO_NC_TOKEN_RECYCLER");  // set and not "0"
+}
+
+inline bool nc_think_guard_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_THINK_GUARD");
+}
+
+// Unset, empty or non-numeric values keep the default.
+inline uint32_t nc_min_cache_tokens() noexcept {
+    const char* e = std::getenv("DYNAMO_NC_MIN_CACHE_TOKENS");
+    if (e == nullptr || *e < '0' || *e > '9') return kNcDefaultMinCacheTokens;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(e, &end, 10);
+    if (*end != '\0') return kNcDefaultMinCacheTokens;
+    return v > 0xFFFFFFFFul ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
 }
 
 // Batched MTP policy: on Apple M5 Max (`nc95b-v1.0.0`), c=4 MTP is 29.7 tok/s vs 32.8 tok/s spec-off

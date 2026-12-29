@@ -457,6 +457,109 @@ void suite_end_to_end_tiny_research_parity(const fs::path& repo_root, const fs::
         eng_w6->stop();
     }
 
+    // Wave 6 wiring: think-guard, token recycler and short-prompt snapshot guard on the live engine.
+    {
+        auto run_req = [](NemoChonkEngine& eng, const std::vector<int32_t>& p, uint32_t max_toks,
+                          int budget, float temp) {
+            GenerationRequest r;
+            r.prompt_tokens        = p;
+            r.sampling.max_tokens  = max_toks;
+            r.sampling.temperature = temp;
+            r.sampling.ignore_eos  = true;
+            r.sampling.has_seed    = true;
+            r.sampling.seed        = 0x5EEDULL;
+            if (budget >= 0) {
+                r.sampling.has_thinking_budget = true;
+                r.sampling.thinking_budget     = static_cast<uint32_t>(budget);
+            }
+            std::promise<std::vector<int32_t>> done;
+            auto fut = done.get_future();
+            auto acc = std::make_shared<std::vector<int32_t>>();
+            NC_CHECK(eng.submit(std::move(r), [&done, acc](const TokenStreamEvent& ev) {
+                acc->insert(acc->end(), ev.token_ids.begin(), ev.token_ids.end());
+                if (ev.finish_reason != FinishReason::None) done.set_value(*acc);
+            }).ok(), "submit w6 wire req");
+            return fut.get();
+        };
+
+        std::unique_ptr<NemoChonkEngine> eng_off, eng_mtp;
+        NC_CHECK(NemoChonkEngine::create(cfg_off, info, &eng_off).ok(), "create think off");
+        NC_CHECK(NemoChonkEngine::create(cfg_mtp, info, &eng_mtp).ok(), "create think mtp");
+        NC_CHECK(eng_off->start().ok() && eng_mtp->start().ok(), "start think engines");
+
+        std::vector<int32_t> think_p = {21, 42, 63, 84, 105, 126, 147, 14};  // ends inside [THINK]
+        for (const int budget : {0, 1, 4, 9, 64}) {
+            const auto a = run_req(*eng_off, think_p, 24, budget, 0.0f);
+            const auto b = run_req(*eng_mtp, think_p, 24, budget, 0.0f);
+            NC_CHECK(a == b, "think-guard: 0-bit off == mtp");
+            // B = min(budget, 0.75 * max_tokens): [/THINK] must appear no later than index B.
+            const size_t cap = std::min<size_t>(static_cast<size_t>(budget), 18u);
+            const auto   end = std::find(a.begin(), a.end(), 15);
+            NC_CHECK(end != a.end() && static_cast<size_t>(end - a.begin()) <= cap,
+                     "think-guard: [/THINK] must close within the budget");
+            const auto s1 = run_req(*eng_mtp, think_p, 24, budget, 0.8f);
+            const auto s2 = run_req(*eng_mtp, think_p, 24, budget, 0.8f);
+            NC_CHECK(s1 == s2, "think-guard: seeded sampled determinism");
+            const auto send = std::find(s1.begin(), s1.end(), 15);
+            NC_CHECK(send != s1.end() && static_cast<size_t>(send - s1.begin()) <= cap,
+                     "think-guard: sampled [/THINK] within budget");
+        }
+        NC_CHECK(eng_mtp->research_stats().think_guard_forced > 0u, "think-guard must have forced a close");
+
+        const auto unbudgeted = run_req(*eng_off, think_p, 24, -1, 0.0f);
+        {
+            ScopedEnv rollback("DYNAMO_NO_NC_THINK_GUARD", "1");
+            NC_CHECK(run_req(*eng_mtp, think_p, 24, 0, 0.0f) == unbudgeted,
+                     "DYNAMO_NO_NC_THINK_GUARD=1 must restore unbudgeted output");
+        }
+        eng_mtp->stop();
+
+        // Token recycler (context copy off so the recycler is the only train-free source).
+        uint64_t rec_steps = 0, rec_acc = 0, rec_prop = 0;
+        {
+            ScopedEnv on("DYNAMO_NC_TOKEN_RECYCLER", "1");
+            ScopedEnv no_cc("DYNAMO_NO_NC_CONTEXT_COPY", "1");
+            std::unique_ptr<NemoChonkEngine> eng_rec;
+            NC_CHECK(NemoChonkEngine::create(cfg_mtp, info, &eng_rec).ok(), "create recycler engine");
+            NC_CHECK(eng_rec->start().ok(), "start recycler engine");
+            for (const auto& p : test_prompts) {
+                NC_CHECK(run_req(*eng_rec, p, 96, -1, 0.0f) == run_req(*eng_off, p, 96, -1, 0.0f),
+                         "token recycler: 0-bit off == mtp+recycler");
+            }
+            const NcResearchStats rs = eng_rec->research_stats();
+            rec_steps = rs.recycler_steps;
+            rec_acc   = rs.recycler_accepted;
+            rec_prop  = rs.recycler_proposed;
+            eng_rec->stop();
+        }
+        NC_CHECK(rec_steps > 0u, "token recycler must propose at least once on looping greedy output");
+        eng_off->stop();
+
+        // Short unpinned prompts skip snapshots by default; DYNAMO_NC_MIN_CACHE_TOKENS=0 restores them.
+        std::vector<int32_t> mid_p(150);
+        for (size_t i = 0; i < mid_p.size(); ++i) mid_p[i] = int32_t(20 + (i * 13) % 200);
+        EngineConfig cfg_cache           = cfg_off;
+        cfg_cache.enable_prefix_cache    = true;
+        cfg_cache.ram_cache_max_bytes    = 64ULL << 20;
+        cfg_cache.kv_page_tokens         = 64;  // default 256-token pages would never snapshot 150 tokens
+        for (const bool guard_on : {true, false}) {
+            ScopedEnv env("DYNAMO_NC_MIN_CACHE_TOKENS", guard_on ? nullptr : "0");
+            std::unique_ptr<NemoChonkEngine> eng;
+            NC_CHECK(NemoChonkEngine::create(cfg_cache, info, &eng).ok(), "create cache engine");
+            NC_CHECK(eng->prefix_cache_enabled() && eng->start().ok(), "start cache engine");
+            const auto first  = run_req(*eng, mid_p, 6, -1, 0.0f);
+            const auto second = run_req(*eng, mid_p, 6, -1, 0.0f);
+            NC_CHECK(first == second, "short-prompt guard: identical output");
+            const bool hit = eng->metrics_snapshot().prefix_cache_hits_total > 0u;
+            NC_CHECK(hit == !guard_on, "short prompt must be cached only with the guard disabled");
+            NC_CHECK((eng->research_stats().prefix_short_skips > 0u) == guard_on, "short_skips counter");
+            eng->stop();
+        }
+        std::printf("[PASS] Wave 6 wiring: think-guard | recycler steps=%llu acc=%llu/%llu | short-prompt guard\n",
+                    static_cast<unsigned long long>(rec_steps), static_cast<unsigned long long>(rec_acc),
+                    static_cast<unsigned long long>(rec_prop));
+    }
+
     // 3. Direct Dense-2K -> Sparse Indexer boundary handoff test (`index_topk = 16`, 32-token prefill + 8 decode steps)
     {
         BundleInfo d2k_info;
