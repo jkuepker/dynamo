@@ -155,6 +155,54 @@ inline bool nc_think_guard_enabled() noexcept {
     return !nc_env_flag_disabled("DYNAMO_NO_NC_THINK_GUARD");
 }
 
+// Wave 7 rollback flags, read once when the graph is created (not per step).
+struct NcW7Flags {
+    bool moe_chunk    = true;  // 1024-row MoE bucketing with a bounded `inter` window
+    bool indirect_moe = true;  // stage-1 / stage-2 launches sized by the bucket kernel
+    bool dsa_nax      = true;  // NAX indexer scores + attention for prefill rows
+    bool gdp_fuse     = true;  // one dispatch for the six GDP input projections (prefill)
+    bool cow_snap     = true;  // L1 prefix snapshots share refcounted DSA pages
+    bool factor_tape  = true;  // verify rows log Householder factors instead of cloning GDP state
+    bool batch_nax    = true;  // NAX decode at >= kNcBatchNaxMinSeqs sequences
+    bool batch_cc     = true;  // context-copy speculation with 2 .. kNcBatchNaxMinSeqs - 1 sequences
+    bool mtp_chain    = true;  // greedy MTP depths in one command buffer
+    bool mtp_int4     = false; // INT4 lm_head copy for drafting (opt-in: extra wired memory, gain unproven)
+    bool moe_s2_1pass = false; // stage 2 without the low BF16 half of `inter` (opt-in: changes prefill bits)
+
+    // Both names are true when set and not "0"; the NO_ form wins.
+    static bool opt_in(const char* on, const char* off) noexcept {
+        return nc_env_flag_disabled(on) && !nc_env_flag_disabled(off);
+    }
+
+    static NcW7Flags from_env() noexcept {
+        NcW7Flags f;
+        f.moe_chunk    = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MOE_CHUNK");
+        f.indirect_moe = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_INDIRECT_MOE");
+        f.dsa_nax      = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_DSA_NAX");
+        f.gdp_fuse     = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_GDP_FUSE");
+        f.cow_snap     = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_COW_SNAP");
+        f.factor_tape  = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_FACTOR_TAPE");
+        f.batch_nax    = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_BATCH_NAX");
+        f.batch_cc     = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_BATCH_CC");
+        f.mtp_chain    = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MTP_CHAIN");
+        f.mtp_int4     = opt_in("DYNAMO_NC_W7_MTP_INT4_HEAD", "DYNAMO_NO_NC_W7_MTP_INT4_HEAD");
+        f.moe_s2_1pass = opt_in("DYNAMO_NC_W7_MOE_S2_1PASS", "DYNAMO_NO_NC_W7_MOE_S2_1PASS");
+        return f;
+    }
+
+    // Flags that can change prefill bits, for the prefix-cache fingerprint.
+    uint32_t prefill_bits() const noexcept {
+        return (moe_chunk ? 1u : 0u) | (dsa_nax ? 2u : 0u) | (moe_s2_1pass ? 4u : 0u);
+    }
+};
+
+inline constexpr uint32_t kNcMoeChunkRowsLegacy = 256u;
+inline constexpr uint32_t kNcMoeChunkRowsW7     = 1024u;
+inline constexpr uint64_t kNcMoeInterWindowBytes = 64ull << 20;  // F32 stage-1 output bound
+inline constexpr uint32_t kNcDsaNaxMinRows      = 16u;   // shorter runs stay on the SIMT kernels
+inline constexpr uint32_t kNcBatchNaxMinSeqs    = 8u;
+inline constexpr uint32_t kNcDsaNaxChunkRows    = 256u;  // rows per top-K select dispatch
+
 // Unset, empty or non-numeric values keep the default.
 inline uint32_t nc_min_cache_tokens() noexcept {
     const char* e = std::getenv("DYNAMO_NC_MIN_CACHE_TOKENS");

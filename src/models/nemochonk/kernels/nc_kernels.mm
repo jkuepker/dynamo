@@ -208,6 +208,46 @@ void NcKernels::gdp_householder_step(MetalCommandStream& st, BufferView q, Buffe
                              32u, 1u, 1u, bufs, 12u, &p, sizeof(p));
 }
 
+void NcKernels::gdp_householder_step_tape(MetalCommandStream& st, BufferView q, BufferView k, BufferView v,
+                                          BufferView decay, BufferView beta, BufferView a_log, BufferView dt_bias,
+                                          BufferView ssm_state, uint32_t state_stride_floats,
+                                          BufferView cu_seqlens, BufferView seq_state_in, BufferView tok_state_out,
+                                          BufferView out, BufferView tape, BufferView seq_replay, uint32_t tape_stride,
+                                          uint32_t num_tokens, uint32_t num_seqs,
+                                          uint32_t num_heads, uint32_t num_householder, float l2_eps) const {
+    if (num_tokens == 0 || num_seqs == 0) return;
+    const BufferView bufs[14] = {q, k, v, decay, beta, a_log, dt_bias, ssm_state, cu_seqlens, seq_state_in,
+                                 tok_state_out, out, tape, seq_replay};
+    NcGdpStepParams p{num_tokens, num_seqs, num_heads, num_householder, state_stride_floats, l2_eps, tape_stride, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::GdpHouseholderStepTape), 8u, num_heads, num_seqs,
+                             32u, 1u, 1u, bufs, 14u, &p, sizeof(p));
+}
+
+void NcKernels::gdp_tape_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView decay, BufferView beta,
+                               BufferView tape, BufferView tok_tape, uint32_t tape_stride,
+                               uint32_t num_tokens, uint32_t num_heads, uint32_t num_householder) const {
+    if (num_tokens == 0) return;
+    const BufferView bufs[6] = {k, v, decay, beta, tape, tok_tape};
+    NcGdpStepParams p{num_tokens, 0u, num_heads, num_householder, 0u, 0.0f, tape_stride, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::GdpTapeWrite), num_tokens, 1u, 1u, 256u, 1u, 1u, bufs, 6u, &p, sizeof(p));
+}
+
+void NcKernels::draft_head_quantize(MetalCommandStream& st, BufferView w, BufferView blocks, BufferView scales,
+                                    uint32_t n, uint32_t k) const {
+    const BufferView bufs[3] = {w, blocks, scales};
+    NcGemvParams p{n, k, 0u, k, n, 0u, 0u, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::DraftHeadQuantize), n, 1u, 1u, 256u, 1u, 1u, bufs, 3u, &p, sizeof(p));
+}
+
+void NcKernels::draft_head_gemv(MetalCommandStream& st, BufferView x, BufferView blocks, BufferView scales,
+                                BufferView y, uint32_t rows, uint32_t n, uint32_t k) const {
+    if (rows == 0) return;
+    const BufferView bufs[4] = {x, blocks, scales, y};
+    NcGemvParams p{n, k, rows, k, n, 1u, 0u, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::DraftHeadGemv), ceil_div(n, 32u), rows, 1u,
+                             256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+}
+
 void NcKernels::gdp_gated_rmsnorm(MetalCommandStream& st, BufferView x, BufferView gate, BufferView weight,
                                   BufferView out, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
                                   bool per_channel, float eps) const {
@@ -320,7 +360,8 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
                                   BufferView topk_ids, BufferView topk_w, BufferView workspace, BufferView out_bf16,
                                   uint32_t num_tokens, uint32_t topk, float clamp_scale,
                                   bool strict_rows_exact, bool use_nax,
-                                  int sparse_w2_override) const {
+                                  int sparse_w2_override, uint32_t win_tiles, bool indirect,
+                                  NcProfiler* prof, bool s2_single_pass) const {
     if (num_tokens == 0) return;
     const uint32_t E = w1.num_experts;
     const uint32_t n_inter = w1.n;
@@ -328,7 +369,14 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     const uint32_t P = num_tokens * topk;
     const uint32_t max_tiles = nc_moe_max_tiles(num_tokens, topk, E);
 
-    const uint64_t inter_bytes  = nc_align256(uint64_t(P) * n_inter * 4u);
+    const bool can_nax = use_nax && moe_nax_eligible(num_tokens, k_in, n_inter, strict_rows_exact);
+    if (!can_nax) win_tiles = 0u;  // the rows-exact path indexes `inter` by pair
+    const uint32_t num_windows = win_tiles == 0u ? 1u : ceil_div(max_tiles, win_tiles);
+    const uint64_t inter_rows  = win_tiles == 0u
+                                     ? uint64_t(P)
+                                     : uint64_t(std::min(win_tiles, max_tiles)) * NC_MOE_NAX_TILE_M;
+
+    const uint64_t inter_bytes  = nc_align256(inter_rows * n_inter * 4u);
     const uint64_t part_bytes   = nc_align256(uint64_t(P) * k_in * 4u);
     const uint64_t offs_bytes   = nc_align256((uint64_t(E) + 1u) * 4u);
     const uint64_t sorted_bytes = nc_align256(uint64_t(P) * 4u);
@@ -340,32 +388,46 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     const BufferView offs_v   = workspace.slice(cur, offs_bytes);   cur += offs_bytes;
     const BufferView sorted_v = workspace.slice(cur, sorted_bytes); cur += sorted_bytes;
     const BufferView tiles_v  = workspace.slice(cur, tiles_bytes);  cur += tiles_bytes;
-    const BufferView meta_v   = workspace.slice(cur, 16u);
+    const BufferView meta_v   = workspace.slice(cur, 16u);          cur += nc_align256(16u);
+    const BufferView ind_v    = win_tiles == 0u ? meta_v : workspace.slice(cur, uint64_t(num_windows) * 24u);
 
-    NcMoeParams p{num_tokens, E, topk, k_in, n_inter, clamp_scale, max_tiles, 0u};
+    NcMoeParams p{num_tokens, E, topk, k_in, n_inter, clamp_scale, max_tiles, win_tiles, 0u,
+                  s2_single_pass ? 1u : 0u, 0u, 0u};
 
-    const bool can_nax = !strict_rows_exact && use_nax && nc_moe_nax_enabled() &&
-                         num_tokens >= 16u && (k_in % 32u == 0u) && (n_inter % 32u == 0u);
     if (can_nax) {
-        const BufferView b_bufs[5] = {topk_ids, offs_v, sorted_v, tiles_v, meta_v};
+        const BufferView b_bufs[6] = {topk_ids, offs_v, sorted_v, tiles_v, meta_v, ind_v};
         st.dispatch_threadgroups(pipe(NcKernel::Mxfp4MoeBucket), 1u, 1u, 1u,
-                                 512u, 1u, 1u, b_bufs, 5u, &p, sizeof(p));
+                                 512u, 1u, 1u, b_bufs, 6u, &p, sizeof(p));
         st.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (prof != nullptr) prof->mark(st, NcPhase::MoeRoute);
 
         const BufferView s1_bufs[8] = {x_bf16, w1.blocks, w1.scales, offs_v, sorted_v, tiles_v, meta_v, inter_v};
-        st.dispatch_threadgroups(pipe(NcKernel::Mxfp4MoeNaxStage1), ceil_div(n_inter, 64u), max_tiles, 1u,
-                                 128u, 1u, 1u, s1_bufs, 8u, &p, sizeof(p));
-        st.stage_barrier(StageBarrier::DispatchToDispatch);
-
         const BufferView s2_bufs[8] = {inter_v, w2.blocks, w2.scales, offs_v, sorted_v, tiles_v, meta_v, part_v};
-        st.dispatch_threadgroups(pipe(NcKernel::Mxfp4MoeNaxStage2), ceil_div(k_in, 64u), max_tiles, 1u,
-                                 128u, 1u, 1u, s2_bufs, 8u, &p, sizeof(p));
-        st.stage_barrier(StageBarrier::DispatchToDispatch);
+        // `inter` is reused by every window, so stage 2 of window w must finish before stage 1 of w + 1.
+        for (uint32_t w = 0; w < num_windows; ++w) {
+            p.win_base = w * win_tiles;
+            const uint32_t ty = win_tiles == 0u ? max_tiles : std::min(win_tiles, max_tiles - p.win_base);
+            auto launch = [&](NcKernel k, const BufferView* bufs, uint32_t gx, uint64_t ind_off) {
+                if (indirect && win_tiles != 0u) {
+                    st.dispatch_threadgroups_indirect(pipe(k), ind_v.gpu_addr + uint64_t(w) * 24u + ind_off,
+                                                      128u, 1u, 1u, bufs, 8u, &p, sizeof(p));
+                } else {
+                    st.dispatch_threadgroups(pipe(k), gx, ty, 1u, 128u, 1u, 1u, bufs, 8u, &p, sizeof(p));
+                }
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+            };
+            launch(NcKernel::Mxfp4MoeNaxStage1, s1_bufs, ceil_div(n_inter, 64u), 0u);
+            if (prof != nullptr) prof->mark(st, NcPhase::MoeS1);
+            launch(NcKernel::Mxfp4MoeNaxStage2, s2_bufs, ceil_div(k_in, 64u), 12u);
+            if (prof != nullptr) prof->mark(st, NcPhase::MoeS2);
+        }
     } else {
         const BufferView s1_bufs[5] = {x_bf16, w1.blocks, w1.scales, topk_ids, inter_v};
+        if (prof != nullptr) prof->mark(st, NcPhase::MoeRoute);
         st.dispatch_threadgroups(pipe(NcKernel::Mxfp4MoeStage1), ceil_div(n_inter, 8u), P, 1u,
                                  256u, 1u, 1u, s1_bufs, 5u, &p, sizeof(p));
         st.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (prof != nullptr) prof->mark(st, NcPhase::MoeS1);
 
         const BufferView s2_bufs[5] = {inter_v, w2.blocks, w2.scales, topk_ids, part_v};
         const bool use_sparse_w2 = (sparse_w2_override >= 0) ? (sparse_w2_override != 0) : nc_sparse_w2_enabled();
@@ -373,6 +435,7 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
         st.dispatch_threadgroups(pipe(s2_k), ceil_div(k_in, 8u), P, 1u,
                                  256u, 1u, 1u, s2_bufs, 5u, &p, sizeof(p));
         st.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (prof != nullptr) prof->mark(st, NcPhase::MoeS2);
     }
 
     const BufferView r_bufs[3] = {part_v, topk_w, out_bf16};
@@ -424,6 +487,62 @@ void NcKernels::dsa_sparse_mqa(MetalCommandStream& st, BufferView q, BufferView 
                      use_tk ? 1u : 0u, num_pages, num_slots, attn_scale, 0u, 0u};
     st.dispatch_threadgroups(pipe(NcKernel::DsaSparseMqa), num_q_heads, num_tokens, 1u,
                              256u, 1u, 1u, bufs, 8u, &p, sizeof(p));
+}
+
+void NcKernels::gdp_proj_fused(MetalCommandStream& st, BufferView x, const std::array<BufferView, 6>& w,
+                               BufferView out_qkv, BufferView out_gate, BufferView out_decay, BufferView out_beta,
+                               const NcGdpProjParams& p) const {
+    if (p.rows == 0) return;
+    const BufferView bufs[11] = {x, w[0], w[1], w[2], w[3], w[4], w[5], out_qkv, out_gate, out_decay, out_beta};
+    const uint32_t gx = ceil_div(p.n_q, 64u) + ceil_div(p.n_k, 64u) + ceil_div(p.n_v, 64u) +
+                        ceil_div(p.n_gate, 64u) + ceil_div(p.n_decay, 64u) + ceil_div(p.n_beta, 64u);
+    // Same tile choice as `bf16_linear`, so results match the separate projections bit for bit.
+    const bool big = p.rows >= 32u;
+    st.dispatch_threadgroups(pipe(big ? NcKernel::GdpProjFusedNax64x64 : NcKernel::GdpProjFusedNax16x64),
+                             gx, ceil_div(p.rows, big ? 64u : 16u), 1u, 128u, 1u, 1u, bufs, 11u, &p, sizeof(p));
+}
+
+void NcKernels::dsa_indexer_topk_nax(MetalCommandStream& st, BufferView q_idx, BufferView w_idx, BufferView ik_slab,
+                                     BufferView page_table, BufferView tok_slot, BufferView tok_pos,
+                                     BufferView scores_scratch, uint32_t scores_stride, BufferView out_topk,
+                                     uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                                     uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk,
+                                     float weights_scale, uint32_t num_pages, uint32_t num_slots,
+                                     uint32_t slot, uint32_t pos0) const {
+    if (num_tokens == 0) return;
+    NcDsaIdxParams p{num_tokens, scores_stride, max_pages_per_slot, page_tokens, idx_n_heads, idx_head_dim,
+                     topk, num_pages, num_slots, weights_scale, pos0, slot};
+    const BufferView s_bufs[5] = {q_idx, w_idx, ik_slab, page_table, scores_scratch};
+    st.dispatch_threadgroups(pipe(NcKernel::DsaScoreNax), ceil_div(pos0 + num_tokens, 64u), ceil_div(num_tokens, 64u),
+                             1u, 128u, 1u, 1u, s_bufs, 5u, &p, sizeof(p));
+    st.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    const BufferView k_bufs[4] = {scores_scratch, tok_slot, tok_pos, out_topk};
+    st.dispatch_threadgroups(pipe(NcKernel::DsaIdxSelect), num_tokens, 1u, 1u,
+                             256u, 1u, 1u, k_bufs, 4u, &p, sizeof(p));
+}
+
+void NcKernels::mqa_prefill_nax(MetalCommandStream& st, BufferView q, BufferView k_slab, BufferView v_slab,
+                                BufferView page_table, BufferView topk_pos, BufferView out_bf16,
+                                uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                                uint32_t num_q_heads, uint32_t kv_head_dim, uint32_t topk,
+                                float attn_scale, uint32_t num_pages, uint32_t num_slots,
+                                uint32_t slot, uint32_t pos0) const {
+    if (num_tokens == 0) return;
+    const bool sparse = topk_pos.valid();
+    const bool hd256  = kv_head_dim == 256u;
+    const BufferView bufs[6] = {q, k_slab, v_slab, page_table, sparse ? topk_pos : dummy_.view(), out_bf16};
+    NcDsaMqaParams p{num_tokens, max_pages_per_slot, page_tokens, num_q_heads, kv_head_dim, topk,
+                     sparse ? 1u : 0u, num_pages, num_slots, attn_scale, pos0, slot};
+    if (sparse) {
+        st.dispatch_threadgroups(
+            pipe(hd256 ? NcKernel::MqaPrefillNaxSparseHd256 : NcKernel::MqaPrefillNaxSparseHd128),
+            num_tokens, ceil_div(num_q_heads, 16u), 1u, 128u, 1u, 1u, bufs, 6u, &p, sizeof(p));
+    } else {
+        st.dispatch_threadgroups(
+            pipe(hd256 ? NcKernel::MqaPrefillNaxDenseHd256 : NcKernel::MqaPrefillNaxDenseHd128),
+            ceil_div(num_tokens, 32u), num_q_heads, 1u, 256u, 1u, 1u, bufs, 6u, &p, sizeof(p));
+    }
 }
 
 void NcKernels::mtp_concat_bf16(MetalCommandStream& st, BufferView a, BufferView b, BufferView out,

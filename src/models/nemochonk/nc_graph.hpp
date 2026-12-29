@@ -84,7 +84,9 @@ public:
                    NcForwardResult* out);
 
     // Built-in MTP forward (catch-up or chained 1-row draft). Writes greedy draft ids for want_draft seqs.
-    Status mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int32_t> out_drafts);
+    // `chain_depth` > 1 also drafts depths 2 .. chain_depth greedily in the same command buffer, feeding each
+    // depth's argmax and hidden state to the next on the GPU. `out_drafts` is [chain_depth, wanting seqs].
+    Status mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int32_t> out_drafts, uint32_t chain_depth = 1u);
 
     // Commit accepted rows of a verify step in O(1) (no state copy).
     void accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept {
@@ -112,6 +114,8 @@ public:
     uint64_t early_reject_checks() const noexcept { return early_reject_checks_; }
     uint64_t early_reject_triggers() const noexcept { return early_reject_triggers_; }
     uint64_t early_reject_saved_rows() const noexcept { return early_reject_saved_rows_; }
+    const NcProfiler& profiler() const noexcept { return prof_; }
+    const NcW7Flags&  w7_flags() const noexcept { return w7_; }
     void     reset_research_stats() noexcept {
         early_reject_checks_     = 0;
         early_reject_triggers_   = 0;
@@ -122,6 +126,14 @@ private:
     NemoChonkGraph() = default;
 
     Status alloc_workspace();
+    Status build_draft_head();
+    // Encodes one MTP block pass over the T descriptor rows at `desc_off_`, reading token ids from `tok_ids` and
+    // writing R_draft greedy ids to `argmax_out`. `prev_rows` = valid rows of ws_mtp_hnext_ on entry.
+    void encode_mtp_step(BufferView tok_ids, uint32_t T, uint32_t prev_rows, uint32_t max_ctx,
+                         uint32_t R_draft, BufferView argmax_out, bool exact_rows);
+    BufferView desc_rows(const MetalBuffer& b, uint32_t row0 = 0u) const noexcept {
+        return b.view(uint64_t(desc_off_ + row0) * 4u);
+    }
     void encode_dsa_block(const NcBlockWeights& bw,
                           uint32_t dsa_ordinal,
                           BufferView x_in,
@@ -145,11 +157,16 @@ private:
     std::unique_ptr<NcWeights>           weights_;
     std::unique_ptr<NcStatePool>         pool_;
     NcKernels                            kernels_;
+    NcW7Flags                            w7_;
+    NcProfiler                           prof_;
 
     uint32_t max_tokens_      = 2048;
     uint32_t max_logits_rows_ = 64;
-    uint32_t moe_chunk_rows_  = 256;
+    uint32_t moe_chunk_rows_  = 256;   // NAX path
+    uint32_t moe_exact_rows_  = 256;   // rows-exact path (`inter` indexed by pair)
+    uint32_t moe_win_tiles_   = 0;     // 0: unbounded `inter`
     uint32_t idx_chunk_rows_  = 64;
+    uint32_t idx_topk_rows_   = 64;    // rows held by ws_idx_topk_
     uint32_t idx_stride_      = 2048;
     bool     mtp_enabled_     = false;
     uint32_t mtp_depth_       = 0;
@@ -193,6 +210,15 @@ private:
     uint32_t last_mtp_rows_     = 0;
     uint32_t last_logit_rows_   = 0;
     std::vector<uint32_t> mtp_prev_last_;
+
+    // Row descriptors past `desc_chain0_` belong to chained MTP depths, which share one command buffer.
+    bool     moe_force_simt_ = false;
+    uint32_t desc_off_    = 0;
+    uint32_t desc_chain0_ = 0;
+
+    // Factor-tape descriptors and the INT4 draft head (absent when its flag is off)
+    MetalBuffer desc_ssm_in_, desc_ssm_out_, desc_tok_tape_, desc_replay_;
+    MetalBuffer draft_blocks_, draft_scales_;
 
     uint64_t early_reject_checks_     = 0;
     uint64_t early_reject_triggers_   = 0;

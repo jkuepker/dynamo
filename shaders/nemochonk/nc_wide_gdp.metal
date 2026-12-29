@@ -358,6 +358,49 @@ static inline float nc_quad_sum(float v) {
     return v;
 }
 
+// One token's state update for the 32 columns [c0, c0 + 32) of one state row: decay, then `hr` reflections.
+// Shared by the live step and by factor-tape replay, so a replayed update is bit-identical to a live one.
+// `k` points at column c0 of reflection 0, `v` at this row's element of reflection 0.
+static inline void nc_gdp_decay_and_reflect(
+    thread float*        S,
+    device const ushort* k,
+    device const ushort* v,
+    ushort               decay,
+    device const ushort* beta,
+    float                exp_a,
+    float                bias,
+    uint                 hr,
+    float                l2_eps)
+{
+    const float log_g = -exp_a * nc_softplus(nc_bf2f(decay) + bias);
+    const float g_mul = precise::exp(log_g);
+    for (uint i = 0u; i < 32u; ++i) S[i] *= g_mul;
+
+    for (uint r = 0u; r < hr; ++r) {
+        float kv[32];
+        float k_sq = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            const float x = nc_bf2f(k[r * NC_GDP_DK + i]);
+            kv[i] = x;
+            k_sq = fma(x, x, k_sq);
+        }
+        const float k_norm_sq = nc_quad_sum(k_sq);
+        const float k_inv = 1.0f / precise::sqrt(k_norm_sq + l2_eps);
+        float dot = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            kv[i] *= k_inv;
+            dot = fma(S[i], kv[i], dot);
+        }
+        const float vp    = nc_quad_sum(dot);
+        const float vr    = nc_bf2f(v[r * NC_GDP_DV]);
+        const float br    = nc_sigmoid(nc_bf2f(beta[r]));
+        const float delta = br * (vr - vp);
+        for (uint i = 0u; i < 32u; ++i) {
+            S[i] = fma(delta, kv[i], S[i]);
+        }
+    }
+}
+
 kernel void nc_gdp_householder_step(
     device const ushort*      q             [[buffer(0)]],
     device const ushort*      k             [[buffer(1)]],
@@ -406,38 +449,10 @@ kernel void nc_gdp_householder_step(
     const float inv_sqrt_dk = 0.08838834764831845f; // 1 / sqrt(128)
 
     for (uint t = t0; t < t1; ++t) {
-        const float dec_raw = nc_bf2f(decay[ulong(t) * nh + h]);
-        const float log_g   = -exp_a * nc_softplus(dec_raw + bias);
-        const float g_mul   = precise::exp(log_g);
-
-        // r = 0..hr-1 Householder updates
-        for (uint r = 0u; r < hr; ++r) {
-            if (r == 0u) {
-                for (uint i = 0u; i < 32u; ++i) S[i] *= g_mul;
-            }
-            const ulong k_base = ((ulong(t) * nh + h) * hr + r) * ulong(NC_GDP_DK) + c0;
-            float kv[32];
-            float k_sq = 0.0f;
-            for (uint i = 0u; i < 32u; ++i) {
-                const float x = nc_bf2f(k[k_base + i]);
-                kv[i] = x;
-                k_sq = fma(x, x, k_sq);
-            }
-            const float k_norm_sq = nc_quad_sum(k_sq);
-            const float k_inv = 1.0f / precise::sqrt(k_norm_sq + p.l2_eps);
-            float dot = 0.0f;
-            for (uint i = 0u; i < 32u; ++i) {
-                kv[i] *= k_inv;
-                dot = fma(S[i], kv[i], dot);
-            }
-            const float vp = nc_quad_sum(dot);
-            const float vr = nc_bf2f(v[((ulong(t) * nh + h) * hr + r) * ulong(NC_GDP_DV) + row_in_head]);
-            const float br = nc_sigmoid(nc_bf2f(beta[(ulong(t) * nh + h) * hr + r]));
-            const float delta = br * (vr - vp);
-            for (uint i = 0u; i < 32u; ++i) {
-                S[i] = fma(delta, kv[i], S[i]);
-            }
-        }
+        nc_gdp_decay_and_reflect(S, k + (ulong(t) * nh + h) * hr * ulong(NC_GDP_DK) + c0,
+                                 v + (ulong(t) * nh + h) * hr * ulong(NC_GDP_DV) + row_in_head,
+                                 decay[ulong(t) * nh + h], beta + (ulong(t) * nh + h) * hr,
+                                 exp_a, bias, hr, p.l2_eps);
 
         // Readout o = bf16(S @ (l2norm(q, eps) * rsqrt(128)))
         const ulong q_base = (ulong(t) * nh + h) * ulong(NC_GDP_DK) + c0;
@@ -465,6 +480,126 @@ kernel void nc_gdp_householder_step(
             for (uint i = 0u; i < 32u; ++i) ssm_state[ob + i] = S[i];
         }
     }
+}
+
+// Same step, preceded by replay of accepted factor-tape rows.
+kernel void nc_gdp_householder_step_tape(
+    device const ushort*      q             [[buffer(0)]],
+    device const ushort*      k             [[buffer(1)]],
+    device const ushort*      v             [[buffer(2)]],
+    device const ushort*      decay         [[buffer(3)]],
+    device const ushort*      beta          [[buffer(4)]],
+    device const float*       a_log         [[buffer(5)]],
+    device const float*       dt_bias       [[buffer(6)]],
+    device float*             ssm_state     [[buffer(7)]],
+    device const int*         cu_seqlens    [[buffer(8)]],
+    device const int*         seq_state_in  [[buffer(9)]],
+    device const int*         tok_state_out [[buffer(10)]],
+    device ushort*            out           [[buffer(11)]],
+    device const ushort*      tape          [[buffer(12)]],
+    device const int2*        seq_replay    [[buffer(13)]],
+    constant NcGdpStepParams& p             [[buffer(14)]],
+    uint3                     tg            [[threadgroup_position_in_grid]],
+    uint                      lane          [[thread_index_in_simdgroup]])
+{
+    const uint dv_tile = tg.x;
+    const uint h       = tg.y;
+    const uint seq     = tg.z;
+    if (dv_tile >= 8u || h >= p.num_heads || seq >= p.num_seqs) return;
+
+    const uint t0 = uint(cu_seqlens[seq]);
+    const uint t1 = uint(cu_seqlens[seq + 1u]);
+    if (t0 >= t1) return;
+
+    const uint row_in_head = dv_tile * 8u + (lane >> 2);
+    const uint qlane       = lane & 3u;
+    const uint c0          = qlane * 32u;
+
+    const uint nh = p.num_heads;
+    const uint hr = p.num_householder;
+    const ulong head_off = ulong(h) * ulong(NC_GDP_DV) * ulong(NC_GDP_DK) + ulong(row_in_head) * ulong(NC_GDP_DK) + c0;
+
+    float S[32];
+    const int rec_in = seq_state_in[seq];
+    if (rec_in >= 0) {
+        const ulong sb = ulong(uint(rec_in)) * p.state_stride_floats + head_off;
+        for (uint i = 0u; i < 32u; ++i) S[i] = ssm_state[sb + i];
+    } else {
+        for (uint i = 0u; i < 32u; ++i) S[i] = 0.0f;
+    }
+
+    const float exp_a = precise::exp(a_log[h]);
+    const float bias  = dt_bias[h];
+    const float inv_sqrt_dk = 0.08838834764831845f; // 1 / sqrt(128)
+
+    // Commit the verify rows accepted last step (`seq_replay` = {first tape row, count}) before new tokens.
+    const int2 rep = seq_replay[seq];
+    for (int j = 0; j < rep.y; ++j) {
+        device const ushort* row = tape + ulong(uint(rep.x + j)) * p.tape_stride;
+        device const ushort* tv  = row + nh * hr * NC_GDP_DK;
+        device const ushort* td  = tv + nh * hr * NC_GDP_DV;
+        device const ushort* tb  = td + nh;
+        nc_gdp_decay_and_reflect(S, row + h * hr * NC_GDP_DK + c0, tv + h * hr * NC_GDP_DV + row_in_head,
+                                 td[h], tb + h * hr, exp_a, bias, hr, p.l2_eps);
+    }
+
+    for (uint t = t0; t < t1; ++t) {
+        nc_gdp_decay_and_reflect(S, k + (ulong(t) * nh + h) * hr * ulong(NC_GDP_DK) + c0,
+                                 v + (ulong(t) * nh + h) * hr * ulong(NC_GDP_DV) + row_in_head,
+                                 decay[ulong(t) * nh + h], beta + (ulong(t) * nh + h) * hr,
+                                 exp_a, bias, hr, p.l2_eps);
+
+        // Readout o = bf16(S @ (l2norm(q, eps) * rsqrt(128)))
+        const ulong q_base = (ulong(t) * nh + h) * ulong(NC_GDP_DK) + c0;
+        float qv[32];
+        float q_sq = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            const float x = nc_bf2f(q[q_base + i]);
+            qv[i] = x;
+            q_sq = fma(x, x, q_sq);
+        }
+        const float q_norm_sq = nc_quad_sum(q_sq);
+        const float q_scale = inv_sqrt_dk / precise::sqrt(q_norm_sq + p.l2_eps);
+        float odot = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            odot = fma(S[i], qv[i] * q_scale, odot);
+        }
+        const float o_val = nc_quad_sum(odot);
+        if (qlane == 0u) {
+            out[(ulong(t) * nh + h) * ulong(NC_GDP_DV) + row_in_head] = nc_f2bf(o_val);
+        }
+
+        const int rec_out = tok_state_out[t];
+        if (rec_out >= 0) {
+            const ulong ob = ulong(uint(rec_out)) * p.state_stride_floats + head_off;
+            for (uint i = 0u; i < 32u; ++i) ssm_state[ob + i] = S[i];
+        }
+    }
+}
+
+// Copies the Householder factors of tokens with tok_tape[t] >= 0 to that tape row (k | v | decay | beta).
+// Grid: (num_tokens) x 256 threads
+kernel void nc_gdp_tape_write(
+    device const ushort*      k        [[buffer(0)]],
+    device const ushort*      v        [[buffer(1)]],
+    device const ushort*      decay    [[buffer(2)]],
+    device const ushort*      beta     [[buffer(3)]],
+    device ushort*            tape     [[buffer(4)]],
+    device const int*         tok_tape [[buffer(5)]],
+    constant NcGdpStepParams& p        [[buffer(6)]],
+    uint                      tg       [[threadgroup_position_in_grid]],
+    uint                      tid      [[thread_index_in_threadgroup]])
+{
+    if (tg >= p.num_tokens || tok_tape[tg] < 0) return;
+    device ushort* row = tape + ulong(uint(tok_tape[tg])) * p.tape_stride;
+    const uint nh = p.num_heads;
+    const uint nr = nh * p.num_householder;
+    const uint nk = nr * NC_GDP_DK;
+    const uint nv = nr * NC_GDP_DV;
+    for (uint i = tid; i < nk; i += 256u) row[i] = k[ulong(tg) * nk + i];
+    for (uint i = tid; i < nv; i += 256u) row[nk + i] = v[ulong(tg) * nv + i];
+    for (uint i = tid; i < nh; i += 256u) row[nk + nv + i] = decay[ulong(tg) * nh + i];
+    for (uint i = tid; i < nr; i += 256u) row[nk + nv + nh + i] = beta[ulong(tg) * nr + i];
 }
 
 // ---------------------------------------------------------------------------------------------------------

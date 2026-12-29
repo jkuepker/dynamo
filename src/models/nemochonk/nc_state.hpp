@@ -8,12 +8,14 @@
 
 #include "nc_config.hpp"
 
+#include "armature/recurrent_cache.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -25,6 +27,26 @@ struct NcDsaLayerView {
     BufferView ik_slab;     // BF16 [num_pages, page_tokens, idx_head_dim]
 };
 
+struct NcPoolOptions {
+    // Verify rows j >= 1 log their GDP factors to a tape instead of writing full state records; the rows that
+    // are accepted are replayed into the slot's single state record by the next forward step.
+    bool     factor_tape         = false;
+    // > 0 enables in-memory prefix snapshots that share DSA pages. Bounds the private bytes they hold.
+    uint64_t snapshot_ram_bytes  = 0;
+    double   max_pinned_fraction = 0.5;  // of snapshot_ram_bytes and of the page pool
+    // Without a KV budget, size the pool for two full-length sequences (at most 1024 pages, but never less
+    // than one full-length sequence) instead of for one.
+    bool     pages_for_two_slots = false;
+};
+
+struct NcSnapshotStats {
+    uint64_t hits         = 0;
+    uint64_t entries      = 0;
+    uint64_t bytes        = 0;  // private bytes (GDP state + metadata); shared pages are not included
+    uint64_t pinned_bytes = 0;
+    uint64_t evictions    = 0;
+};
+
 class NcStatePool final {
 public:
     static Status create(MetalDevice& dev,
@@ -34,7 +56,8 @@ public:
                          uint32_t page_tokens,
                          uint64_t kv_budget_bytes,
                          uint32_t spec_records_per_slot,
-                         std::unique_ptr<NcStatePool>* out);
+                         std::unique_ptr<NcStatePool>* out,
+                         const NcPoolOptions& opts = {});
 
     uint32_t num_slots() const noexcept { return max_slots_; }
     uint32_t num_pages() const noexcept { return num_pages_; }
@@ -54,11 +77,26 @@ public:
 
     // KV capacity
     Status   ensure_capacity(uint32_t slot, uint32_t target_len);
+    // `ensure_capacity(slot, pos_end)`, plus a private copy of any shared page overlapping [pos_begin, pos_end).
+    // Required before the GPU or CPU writes those positions.
+    Status   ensure_writable(uint32_t slot, uint32_t pos_begin, uint32_t pos_end);
 
     // Recurrent record indices for a forward step
     int32_t  state_in_record(uint32_t slot) const noexcept;
     int32_t  current_record(uint32_t slot) const noexcept;
     int32_t  spec_record(uint32_t slot, uint32_t j) const noexcept;
+
+    // Factor tape (see NcPoolOptions::factor_tape). GDP state then lives in one record per slot; conv history
+    // still uses the swapped records above.
+    bool       factor_tape() const noexcept { return opts_.factor_tape; }
+    int32_t    gdp_record(uint32_t slot) const noexcept;     // record holding the slot's GDP state
+    int32_t    gdp_in_record(uint32_t slot) const noexcept;  // same, or -1 before the first token
+    int32_t    tape_write_row(uint32_t slot, uint32_t j) const noexcept;  // for verify row j + 1
+    int32_t    replay_row0(uint32_t slot) const noexcept;
+    uint32_t   replay_count(uint32_t slot) const noexcept;
+    void       replay_done(uint32_t slot) noexcept;          // a completed forward step consumed the replay
+    uint32_t   tape_row_elems() const noexcept { return tape_row_elems_; }
+    BufferView tape_layer(uint32_t gdp_ordinal) const noexcept;
 
     // State commit / O(1) spec accept
     void     commit_tokens(uint32_t slot, uint32_t new_len) noexcept;
@@ -69,6 +107,23 @@ public:
     size_t   prefix_snapshot_bytes(uint32_t n_tokens) const noexcept;
     Status   export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<uint8_t> out) const;
     Status   import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<const uint8_t> data);
+
+    // In-memory snapshots: private copy of the GDP + conv record, shared references to the DSA pages.
+    // Evicted least-recently-used first (unpinned before pinned) when over budget or when pages run out.
+    bool     snapshots_enabled() const noexcept { return opts_.snapshot_ram_bytes > 0u; }
+    // `tokens.size()` must be page-aligned and equal to the slot's committed length.
+    Status   capture_snapshot(uint32_t slot, std::span<const int32_t> tokens,
+                              const armature::cache::RecurrentEntryMeta& meta, bool pinned);
+    // Longest stored prefix of `tokens` with at most `max_match` tokens (0 = none).
+    size_t   find_snapshot(std::span<const int32_t> tokens, size_t max_match) const;
+    // Resets `slot` and restores the snapshot of exactly `tokens`.
+    Status   restore_snapshot(uint32_t slot, std::span<const int32_t> tokens,
+                              armature::cache::RecurrentEntryMeta* meta, bool* pinned);
+    bool     pin_snapshot(std::span<const int32_t> tokens);
+    NcSnapshotStats snapshot_stats() const;
+    uint32_t page_refs(int32_t page_id) const noexcept;
+    // Audits refcounts, free list and page table against slots and snapshots (tests).
+    bool     check_invariants() const;
 
     // Zeroes `[pos_begin, pos_end)` in `dsa_ordinal` (K, V, IK) for `slot`'s allocated pages.
     void     clear_dsa_layer_range(uint32_t slot, uint32_t dsa_ordinal, uint32_t pos_begin, uint32_t pos_end) noexcept;
@@ -90,7 +145,33 @@ private:
         int32_t              cur         = 0;
         std::vector<int32_t> spec;
         std::vector<int32_t> pages;
+        uint32_t             tape_bank = 0;  // bank holding the rows still to be replayed
+        uint32_t             replay    = 0;
     };
+
+    struct Snapshot {
+        std::vector<int32_t>                tokens;
+        std::vector<uint8_t>                state;
+        std::vector<int32_t>                pages;
+        armature::cache::RecurrentEntryMeta meta;
+        bool                                pinned = false;
+        uint64_t                            tick   = 0;
+        uint64_t bytes() const noexcept {
+            return state.size() + tokens.size() * sizeof(int32_t) + meta.extra_meta.size();
+        }
+    };
+
+    size_t state_bytes() const noexcept;
+    void   copy_state_out(const Slot& s, uint32_t slot, uint8_t* dst) const noexcept;
+    void   copy_state_in(const Slot& s, uint32_t slot, const uint8_t* src) noexcept;
+    void   copy_page(int32_t src, int32_t dst) noexcept;
+    int32_t* page_row(uint32_t slot) const noexcept;
+    int32_t alloc_page();  // evicts snapshots when the free list is empty; -1 when exhausted
+    void    release_page(int32_t pid) noexcept;
+    bool    evict_one_locked(const Snapshot* keep) noexcept;
+    void    erase_snapshot_locked(size_t i) noexcept;
+    void    enforce_pin_share_locked(const Snapshot* keep) noexcept;
+    Snapshot* find_exact_locked(std::span<const int32_t> tokens) noexcept;
 
     void release_pages(Slot& s) noexcept;
 
@@ -124,6 +205,20 @@ private:
 
     std::vector<Slot>    slots_;
     std::vector<int32_t> free_pages_;
+    std::vector<uint32_t> page_refs_;
+
+    NcPoolOptions opts_;
+    MetalBuffer   tape_buf_;
+    uint32_t      tape_row_elems_    = 0;
+    uint64_t      tape_layer_bytes_  = 0;
+
+    // Mutated only by the engine worker; the mutex lets other threads read stats.
+    mutable std::mutex                     snap_mu_;
+    std::vector<std::unique_ptr<Snapshot>> snaps_;
+    uint64_t                               snap_bytes_     = 0;
+    uint64_t                               snap_tick_      = 0;
+    uint64_t                               snap_hits_      = 0;
+    uint64_t                               snap_evictions_ = 0;
 };
 
 } // namespace dynamo::nemochonk

@@ -536,6 +536,169 @@ void suite_mtp_and_engine(const fs::path& repo_root, const fs::path& work) {
                 plp.rows.size());
 }
 
+struct EnvFlag {
+    std::string name;
+    explicit EnvFlag(std::string n) : name(std::move(n)) {
+        if (!name.empty()) ::setenv(name.c_str(), "1", 1);
+    }
+    ~EnvFlag() {
+        if (!name.empty()) ::unsetenv(name.c_str());
+    }
+};
+
+// Submits every prompt before waiting, so they decode as one batch.
+std::vector<std::vector<int32_t>> run_engine_batch(Engine& eng, const std::vector<std::vector<int32_t>>& prompts,
+                                                   uint32_t max_tokens) {
+    std::vector<std::vector<int32_t>>       out(prompts.size());
+    std::vector<std::promise<FinishReason>> done(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        GenerationRequest req;
+        req.prompt_tokens        = prompts[i];
+        req.sampling.max_tokens  = max_tokens;
+        req.sampling.temperature = 0.0f;
+        req.sampling.ignore_eos  = true;
+        const Status st = eng.submit(std::move(req), [&, i](const TokenStreamEvent& ev) {
+            out[i].insert(out[i].end(), ev.token_ids.begin(), ev.token_ids.end());
+            if (ev.finish_reason != FinishReason::None) done[i].set_value(ev.finish_reason);
+        });
+        NC_CHECK(st.ok(), st.message.c_str());
+    }
+    for (auto& d : done) NC_CHECK(d.get_future().get() == FinishReason::Length, "batch finish reason");
+    return out;
+}
+
+// Wave 7: greedy output must not depend on speculation under any rollback flag, nor on any flag that does not
+// touch prefill math. Uses the bundle written by suite_mtp_and_engine.
+void suite_wave7(const fs::path& work) {
+    const fs::path bundle = work / "tiny_mtp.dynamo";
+    if (!fs::exists(bundle)) {
+        std::printf("[SKIP] suite_wave7: no tiny_mtp bundle\n");
+        return;
+    }
+    BundleInfo info;
+    NC_CHECK(peek_bundle_info(bundle.string(), &info).ok(), "peek_bundle_info");
+    EngineConfig off;
+    off.model_path        = bundle.string();
+    off.max_model_len     = 512;
+    off.max_num_seqs      = 4;
+    off.prefill_chunk     = 64;
+    off.spec.mode         = SpecMode::Off;
+    off.strict_rows_exact = false;
+    EngineConfig mtp      = off;
+    mtp.spec.mode         = SpecMode::Mtp;
+    mtp.spec.max_draft_k  = 3;
+
+    // Repetitive prompts make the context-copy drafter fire inside the 4-sequence batch.
+    std::vector<std::vector<int32_t>> prompts(4);
+    for (int32_t p = 0; p < 4; ++p) {
+        for (int32_t i = 0; i < 90 + 7 * p; ++i) prompts[size_t(p)].push_back(5 + p * 11 + (i % (6 + p)) * 13);
+    }
+
+    struct Run {
+        std::vector<std::vector<int32_t>> single, batch;
+        uint64_t drafts = 0, accepted = 0;
+    };
+    auto run = [&](const EngineConfig& cfg) {
+        std::unique_ptr<Engine> eng;
+        NC_CHECK(create_nemochonk_engine(cfg, info, &eng).ok(), "create engine");
+        NC_CHECK(eng->start().ok(), "start engine");
+        Run r;
+        for (const auto& p : prompts) r.single.push_back(run_engine_gen(*eng, p, 32));
+        const PrometheusSnapshot m = eng->metrics_snapshot();
+        r.drafts   = m.spec_drafts_total;
+        r.accepted = m.spec_accepted_total;
+        r.batch    = run_engine_batch(*eng, prompts, 32);
+        eng->stop();
+        return r;
+    };
+
+    // Names the first sequence and token that differ, so a failing log is enough to start from.
+    auto expect_same = [](const Run& got, const Run& ref, const std::string& what) {
+        for (const auto* g : {&got.single, &got.batch}) {
+            for (size_t i = 0; i < g->size(); ++i) {
+                const auto &a = (*g)[i], &b = ref.single[i];
+                size_t k = 0;
+                while (k < a.size() && k < b.size() && a[k] == b[k]) ++k;
+                NC_CHECK(a == b, (what + ": " + (g == &got.batch ? "batch" : "single") + " sequence " +
+                                  std::to_string(i) + " differs at token " + std::to_string(k)).c_str());
+            }
+        }
+    };
+
+    const Run base = run(off);
+    expect_same(base, base, "spec off, batched vs single");
+    const Run spec = run(mtp);
+    expect_same(spec, base, "off vs mtp, default flags");
+    for (const char* f : {"INDIRECT_MOE", "GDP_FUSE", "COW_SNAP", "FACTOR_TAPE", "BATCH_NAX", "BATCH_CC", "MTP_CHAIN"}) {
+        const EnvFlag env(std::string("DYNAMO_NO_NC_W7_") + f);
+        const Run     r = run(mtp);
+        expect_same(r, base, std::string("off vs mtp, rollback of ") + f);
+        if (std::string(f) == "MTP_CHAIN") {
+            const std::string msg = "chained vs per-depth drafts: " + std::to_string(spec.drafts) + "/" +
+                                    std::to_string(spec.accepted) + " vs " + std::to_string(r.drafts) + "/" +
+                                    std::to_string(r.accepted);
+            NC_CHECK(r.drafts == spec.drafts && r.accepted == spec.accepted, msg.c_str());
+        }
+    }
+    {
+        const EnvFlag env("DYNAMO_NC_W7_MTP_INT4_HEAD");
+        expect_same(run(mtp), base, "off vs mtp, INT4 draft head on");
+    }
+    {
+        const EnvFlag env("DYNAMO_NC_W7_MOE_S2_1PASS");  // changes prefill bits, so it needs its own baseline
+        const Run     o = run(off), r = run(mtp);
+        expect_same(r, o, "off vs mtp, single-pass MoE stage 2");
+    }
+    for (const char* f : {"MOE_CHUNK", "DSA_NAX"}) {
+        const EnvFlag env(std::string("DYNAMO_NO_NC_W7_") + f);
+        const Run     o = run(off), r = run(mtp);
+        expect_same(r, o, std::string("off vs mtp, rollback of ") + f);
+    }
+
+    // Decode of 8 sequences through the NAX kernels vs the rows-exact kernels.
+    EngineConfig gcfg = off;
+    gcfg.max_num_seqs = 16;
+    std::unique_ptr<NemoChonkGraph> g;
+    NC_CHECK(NemoChonkGraph::create(gcfg, info, &g).ok(), "create batch graph");
+    const uint32_t V = g->vocab_size();
+    std::vector<int32_t>    toks(16);
+    std::vector<NcSeqInput> in[2];
+    for (uint32_t i = 0; i < 16u; ++i) {
+        uint32_t slot = 0;
+        NC_CHECK(g->state_pool().acquire_any_slot(&slot).ok(), "acquire batch slot");
+        const std::span<const int32_t> prompt(prompts[i % 4u]);
+        for (size_t at = 0; at < prompt.size(); at += g->max_tokens()) {  // one forward takes at most a chunk
+            NcForwardResult  r;
+            const NcSeqInput pf{slot, prompt.subspan(at, std::min<size_t>(g->max_tokens(), prompt.size() - at)),
+                                false, false, false};
+            const Status st = g->forward(std::span<const NcSeqInput>(&pf, 1u), false, true, &r);
+            NC_CHECK(st.ok(), st.message.c_str());
+        }
+        toks[i] = static_cast<int32_t>(20 + i % 8u);
+        in[i / 8u].push_back(NcSeqInput{slot, std::span<const int32_t>(&toks[i], 1u), true, false, false});
+    }
+    std::vector<float> ref(size_t(8) * V);
+    double             max_err = 0.0;
+    for (int step = 0; step < 4; ++step) {
+        NcForwardResult r;
+        NC_CHECK(g->forward(in[0], false, true, &r).ok(), "rows-exact batch");
+        for (uint32_t i = 0; i < 8u; ++i) std::memcpy(&ref[size_t(i) * V], g->logits_row_ptr(i), V * sizeof(float));
+        NC_CHECK(g->forward(in[1], false, false, &r).ok(), "NAX batch");
+        for (uint32_t i = 0; i < 8u; ++i) {
+            // Sequence i + 8 has the same prompt and tokens as sequence i.
+            const float* got = g->logits_row_ptr(i);
+            for (uint32_t v = 0; v < V; ++v) {
+                NC_CHECK(std::isfinite(got[v]), "non-finite NAX batch logit");
+                max_err = std::max(max_err, std::abs(double(got[v]) - double(ref[size_t(i) * V + v])));
+            }
+        }
+    }
+    NC_CHECK(max_err < 2e-2, "NAX batch decode vs rows-exact");
+    std::printf("[PASS] Wave 7: off==mtp single + 4-seq batch under 9 rollback + 2 opt-in flags, chain drafts=%llu accepted=%llu, "
+                "8-seq NAX decode max_abs=%.3e\n",
+                static_cast<unsigned long long>(spec.drafts), static_cast<unsigned long long>(spec.accepted), max_err);
+}
+
 } // namespace
 
 int main() {
@@ -543,6 +706,7 @@ int main() {
     TempWorkDir work(repo_root / ".worktrees" / ("test-nc-forward-" + std::to_string(::getpid())));
     suite_golden_parity(repo_root, work.path);
     suite_mtp_and_engine(repo_root, work.path);
+    suite_wave7(work.path);
     std::printf("ALL test_nc_forward SUITES PASSED\n");
     return 0;
 }

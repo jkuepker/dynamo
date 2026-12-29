@@ -93,7 +93,7 @@ struct NcGdpStepParams {
     nc_u32 num_householder;
     nc_u32 state_stride_floats; // F32 elements per record (aligned)
     nc_f32 l2_eps;
-    nc_u32 _pad0;
+    nc_u32 tape_stride;         // W7: BF16 elements per factor-tape row (k | v | decay | beta)
     nc_u32 _pad1;
 };
 
@@ -152,7 +152,23 @@ struct NcMoeParams {
     nc_u32 n_inter;             // expert_hidden (4096)
     nc_f32 clamp_scale;
     nc_u32 max_tiles;           // grouped NAX tile table capacity
-    nc_u32 _pad0;
+    nc_u32 win_tiles;           // W7: tiles per bounded `inter` window (0 = `inter` indexed by pair)
+    nc_u32 win_base;            // W7: first tile of this window
+    nc_u32 s2_single;           // W7: NAX stage 2 rounds `inter` to BF16 (no low half)
+    nc_u32 _pad1;
+    nc_u32 _pad2;
+};
+
+// W7 fused GDP input projections: six [n_i, k] weights share one X; q | k | v land in one packed row.
+struct NcGdpProjParams {
+    nc_u32 rows;
+    nc_u32 k;
+    nc_u32 n_q;
+    nc_u32 n_k;
+    nc_u32 n_v;
+    nc_u32 n_gate;
+    nc_u32 n_decay;
+    nc_u32 n_beta;
 };
 
 struct NcDsaKvWriteParams {
@@ -177,8 +193,8 @@ struct NcDsaIdxParams {
     nc_u32 num_pages;
     nc_u32 num_slots;
     nc_f32 weights_scale;
-    nc_u32 _pad0;
-    nc_u32 _pad1;
+    nc_u32 run_pos0;            // NAX only: position of row 0 (rows are one slot, consecutive positions)
+    nc_u32 run_slot;            // NAX only: slot shared by every row
 };
 
 struct NcDsaMqaParams {
@@ -192,8 +208,8 @@ struct NcDsaMqaParams {
     nc_u32 num_pages;
     nc_u32 num_slots;
     nc_f32 attn_scale;
-    nc_u32 _pad0;
-    nc_u32 _pad1;
+    nc_u32 run_pos0;            // NAX only: position of row 0 (rows are one slot, consecutive positions)
+    nc_u32 run_slot;            // NAX only: slot shared by every row
 };
 
 struct NcMtpUtilParams {
@@ -227,6 +243,7 @@ static_assert(sizeof(NcArgmaxParams) % 16 == 0);
 static_assert(sizeof(NcActParams) % 16 == 0);
 static_assert(sizeof(NcRouterParams) % 16 == 0);
 static_assert(sizeof(NcMoeParams) % 16 == 0);
+static_assert(sizeof(NcGdpProjParams) % 16 == 0);
 static_assert(sizeof(NcDsaKvWriteParams) % 16 == 0);
 static_assert(sizeof(NcDsaIdxParams) % 16 == 0);
 static_assert(sizeof(NcDsaMqaParams) % 16 == 0);

@@ -26,13 +26,16 @@ Status NcStatePool::create(MetalDevice& dev,
                            uint32_t page_tokens,
                            uint64_t kv_budget_bytes,
                            uint32_t spec_records_per_slot,
-                           std::unique_ptr<NcStatePool>* out) {
+                           std::unique_ptr<NcStatePool>* out,
+                           const NcPoolOptions& opts) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::create: null out");
     if (max_slots == 0 || max_model_len == 0 || page_tokens == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::create: zero capacity");
     }
 
     std::unique_ptr<NcStatePool> p(new NcStatePool());
+    p->opts_               = opts;
+    p->opts_.factor_tape   = opts.factor_tape && spec_records_per_slot > 0 && cfg.num_gdp > 0;
     p->max_slots_          = max_slots;
     p->max_model_len_      = max_model_len;
     p->page_tokens_        = page_tokens;
@@ -48,7 +51,8 @@ Status NcStatePool::create(MetalDevice& dev,
     if (p->num_gdp_ > 0) {
         p->gdp_state_layer_floats_ = align_u32(cfg.gdp_v_heads * kGdpDv * kGdpDk, 64u);
         p->gdp_state_rec_floats_   = p->gdp_state_layer_floats_ * p->num_gdp_;
-        const uint64_t ssm_bytes   = uint64_t(p->total_records_) * p->gdp_state_rec_floats_ * 4u;
+        const uint64_t ssm_records = p->opts_.factor_tape ? max_slots : p->total_records_;
+        const uint64_t ssm_bytes   = ssm_records * p->gdp_state_rec_floats_ * 4u;
         Status st = dev.alloc_unwired_shared(align_u64(ssm_bytes, 16384u), &p->gdp_state_buf_);
         if (!st.ok()) return st;
 
@@ -57,6 +61,16 @@ Status NcStatePool::create(MetalDevice& dev,
         const uint64_t conv_bytes = uint64_t(p->total_records_) * p->gdp_conv_rec_elems_ * 2u;
         st = dev.alloc_unwired_shared(align_u64(conv_bytes, 16384u), &p->gdp_conv_buf_);
         if (!st.ok()) return st;
+
+        if (p->opts_.factor_tape) {
+            // Two banks per slot: a verify step writes one while it replays the other.
+            const uint32_t reflections = cfg.gdp_v_heads * cfg.gdp_householder;
+            p->tape_row_elems_   = align_u32(reflections * (kGdpDk + kGdpDv + 1u) + cfg.gdp_v_heads, 64u);
+            p->tape_layer_bytes_ = align_u64(uint64_t(max_slots) * 2u * spec_records_per_slot *
+                                                 p->tape_row_elems_ * 2u, 256u);
+            st = dev.alloc_unwired_shared(align_u64(p->tape_layer_bytes_ * p->num_gdp_, 16384u), &p->tape_buf_);
+            if (!st.ok()) return st;
+        }
     }
 
     // 2. DSA paged BF16 KV + IK pool (unwired demand-paged)
@@ -65,6 +79,11 @@ Status NcStatePool::create(MetalDevice& dev,
         (2ull * p->dsa_head_dim_ + p->idx_head_dim_) * 2ull;
     const uint64_t min_pages = std::max<uint64_t>(4u, p->max_pages_per_slot_);
     uint64_t target_pages = min_pages;
+    if (kv_budget_bytes == 0 && opts.pages_for_two_slots) {
+        // Room for two full-length sequences, at most 1024 pages unless one sequence alone needs more.
+        const uint64_t per_slot = p->max_pages_per_slot_;
+        target_pages = std::max(min_pages, std::min<uint64_t>(1024u, per_slot * std::min<uint32_t>(max_slots, 2u)));
+    }
     if (kv_budget_bytes > 0) {
         target_pages = std::max(min_pages, kv_budget_bytes / std::max<uint64_t>(1ull, per_page_bytes));
     }
@@ -97,6 +116,7 @@ Status NcStatePool::create(MetalDevice& dev,
         p->slots_[s].pages.reserve(p->max_pages_per_slot_);
     }
 
+    p->page_refs_.assign(p->num_pages_, 0u);
     p->free_pages_.reserve(p->num_pages_);
     for (uint32_t i = 0; i < p->num_pages_; ++i) {
         p->free_pages_.push_back(static_cast<int32_t>(p->num_pages_ - 1u - i));
@@ -122,10 +142,9 @@ Status NcStatePool::acquire_any_slot(uint32_t* out_slot) {
 }
 
 void NcStatePool::release_pages(Slot& s) noexcept {
-    for (int32_t pid : s.pages) {
-        free_pages_.push_back(pid);
-    }
+    for (int32_t pid : s.pages) release_page(pid);
     s.pages.clear();
+    s.replay = 0;
 }
 
 void NcStatePool::free_slot(uint32_t slot) noexcept {
@@ -174,15 +193,97 @@ Status NcStatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
     const uint32_t need = (target_len + page_tokens_ - 1u) / page_tokens_;
     auto* pt = static_cast<int32_t*>(page_table_buf_.host_ptr) + static_cast<size_t>(slot) * max_pages_per_slot_;
     while (s.pages.size() < need) {
-        if (free_pages_.empty()) {
+        const int32_t pid = alloc_page();
+        if (pid < 0) {
             return Status::Err(ErrorCode::OutOfMemory, "NcStatePool: KV page pool exhausted");
         }
-        const int32_t pid = free_pages_.back();
-        free_pages_.pop_back();
         pt[s.pages.size()] = pid;
         s.pages.push_back(pid);
     }
     return Status::Ok();
+}
+
+Status NcStatePool::ensure_writable(uint32_t slot, uint32_t pos_begin, uint32_t pos_end) {
+    Status st = ensure_capacity(slot, pos_end);
+    if (!st.ok() || pos_begin >= pos_end) return st;
+    Slot& s = slots_[slot];
+    for (uint32_t p = pos_begin / page_tokens_; p <= (pos_end - 1u) / page_tokens_; ++p) {
+        const int32_t old = s.pages[p];
+        if (page_refs_[static_cast<size_t>(old)] <= 1u) continue;
+        const int32_t pid = alloc_page();
+        if (pid < 0) return Status::Err(ErrorCode::OutOfMemory, "NcStatePool: KV page pool exhausted");
+        // alloc_page may have evicted the last other owner; the copy is then redundant but still correct.
+        copy_page(old, pid);
+        s.pages[p]        = pid;
+        page_row(slot)[p] = pid;
+        release_page(old);
+    }
+    return Status::Ok();
+}
+
+int32_t* NcStatePool::page_row(uint32_t slot) const noexcept {
+    return static_cast<int32_t*>(page_table_buf_.host_ptr) + static_cast<size_t>(slot) * max_pages_per_slot_;
+}
+
+int32_t NcStatePool::alloc_page() {
+    if (free_pages_.empty()) {
+        std::lock_guard<std::mutex> lk(snap_mu_);
+        while (free_pages_.empty() && evict_one_locked(nullptr)) {}
+    }
+    if (free_pages_.empty()) return -1;
+    const int32_t pid = free_pages_.back();
+    free_pages_.pop_back();
+    page_refs_[static_cast<size_t>(pid)] = 1u;
+    return pid;
+}
+
+void NcStatePool::release_page(int32_t pid) noexcept {
+    uint32_t& refs = page_refs_[static_cast<size_t>(pid)];
+    if (refs > 0u && --refs == 0u) free_pages_.push_back(pid);
+}
+
+void NcStatePool::copy_page(int32_t src, int32_t dst) noexcept {
+    const size_t k_page  = size_t(page_tokens_) * dsa_head_dim_ * sizeof(uint16_t);
+    const size_t ik_page = size_t(page_tokens_) * idx_head_dim_ * sizeof(uint16_t);
+    auto copy = [&](const MetalBuffer& buf, uint64_t layer_bytes, size_t page_bytes) {
+        for (uint32_t d = 0; d < num_dsa_total_; ++d) {
+            uint8_t* base = static_cast<uint8_t*>(buf.host_ptr) + uint64_t(d) * layer_bytes;
+            std::memcpy(base + size_t(dst) * page_bytes, base + size_t(src) * page_bytes, page_bytes);
+        }
+    };
+    copy(k_slab_buf_, k_layer_bytes_, k_page);
+    copy(v_slab_buf_, k_layer_bytes_, k_page);
+    copy(ik_slab_buf_, ik_layer_bytes_, ik_page);
+}
+
+int32_t NcStatePool::gdp_record(uint32_t slot) const noexcept {
+    return opts_.factor_tape ? static_cast<int32_t>(slot) : current_record(slot);
+}
+
+int32_t NcStatePool::gdp_in_record(uint32_t slot) const noexcept {
+    return state_in_record(slot) < 0 ? -1 : gdp_record(slot);
+}
+
+int32_t NcStatePool::tape_write_row(uint32_t slot, uint32_t j) const noexcept {
+    if (!opts_.factor_tape || slot >= max_slots_ || j >= spec_per_slot_) return -1;
+    return static_cast<int32_t>((slot * 2u + (slots_[slot].tape_bank ^ 1u)) * spec_per_slot_ + j);
+}
+
+int32_t NcStatePool::replay_row0(uint32_t slot) const noexcept {
+    return static_cast<int32_t>((slot * 2u + slots_[slot].tape_bank) * spec_per_slot_);
+}
+
+uint32_t NcStatePool::replay_count(uint32_t slot) const noexcept {
+    return slot < max_slots_ ? slots_[slot].replay : 0u;
+}
+
+void NcStatePool::replay_done(uint32_t slot) noexcept {
+    if (slot < max_slots_) slots_[slot].replay = 0u;
+}
+
+BufferView NcStatePool::tape_layer(uint32_t gdp_ordinal) const noexcept {
+    if (!tape_buf_.valid() || gdp_ordinal >= num_gdp_) return {};
+    return tape_buf_.view(uint64_t(gdp_ordinal) * tape_layer_bytes_, tape_layer_bytes_);
 }
 
 int32_t NcStatePool::state_in_record(uint32_t slot) const noexcept {
@@ -210,6 +311,10 @@ void NcStatePool::accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted
     Slot& s = slots_[slot];
     if (accepted_rows >= 2u && (accepted_rows - 2u) < s.spec.size()) {
         std::swap(s.cur, s.spec[accepted_rows - 2u]);
+        if (opts_.factor_tape) {
+            s.tape_bank ^= 1u;
+            s.replay = accepted_rows - 1u;
+        }
     }
     s.seq_len     = new_len;
     s.state_valid = (new_len > 0);
@@ -232,6 +337,9 @@ Status NcStatePool::export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
     if (slot >= max_slots_ || !slots_[slot].active || !slots_[slot].state_valid) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: invalid/uncommitted slot");
     }
+    if (slots_[slot].replay != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: replay pending");
+    }
     const size_t want = prefix_snapshot_bytes(n_tokens);
     if (want == 0u || slots_[slot].seq_len != n_tokens) {
         return Status::Err(ErrorCode::InvalidArgument,
@@ -247,16 +355,8 @@ Status NcStatePool::export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
     }
 
     uint8_t* dst = out.data();
-    if (num_gdp_ > 0u) {
-        const size_t ssm_bytes  = size_t(gdp_state_rec_floats_) * sizeof(float);
-        const size_t conv_bytes = size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
-        const auto*  ssm_src    = static_cast<const uint8_t*>(gdp_state_buf_.host_ptr) + size_t(s.cur) * ssm_bytes;
-        const auto*  conv_src   = static_cast<const uint8_t*>(gdp_conv_buf_.host_ptr) + size_t(s.cur) * conv_bytes;
-        std::memcpy(dst, ssm_src, ssm_bytes);
-        dst += ssm_bytes;
-        std::memcpy(dst, conv_src, conv_bytes);
-        dst += conv_bytes;
-    }
+    copy_state_out(s, slot, dst);
+    dst += state_bytes();
 
     if (num_dsa_total_ > 0u) {
         const size_t k_page_bytes  = size_t(page_tokens_) * dsa_head_dim_ * sizeof(uint16_t);
@@ -303,16 +403,8 @@ Status NcStatePool::import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
     const uint32_t n_pages = n_tokens / page_tokens_;
     const uint8_t* src     = data.data();
 
-    if (num_gdp_ > 0u) {
-        const size_t ssm_bytes  = size_t(gdp_state_rec_floats_) * sizeof(float);
-        const size_t conv_bytes = size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
-        auto*        ssm_dst    = static_cast<uint8_t*>(gdp_state_buf_.host_ptr) + size_t(s.cur) * ssm_bytes;
-        auto*        conv_dst   = static_cast<uint8_t*>(gdp_conv_buf_.host_ptr) + size_t(s.cur) * conv_bytes;
-        std::memcpy(ssm_dst, src, ssm_bytes);
-        src += ssm_bytes;
-        std::memcpy(conv_dst, src, conv_bytes);
-        src += conv_bytes;
-    }
+    copy_state_in(s, slot, src);
+    src += state_bytes();
 
     if (num_dsa_total_ > 0u) {
         const size_t k_page_bytes  = size_t(page_tokens_) * dsa_head_dim_ * sizeof(uint16_t);
@@ -338,6 +430,212 @@ Status NcStatePool::import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
 
     commit_tokens(slot, n_tokens);
     return Status::Ok();
+}
+
+size_t NcStatePool::state_bytes() const noexcept {
+    return size_t(gdp_state_rec_floats_) * sizeof(float) + size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
+}
+
+void NcStatePool::copy_state_out(const Slot& s, uint32_t slot, uint8_t* dst) const noexcept {
+    if (num_gdp_ == 0u) return;
+    const size_t ssm  = size_t(gdp_state_rec_floats_) * sizeof(float);
+    const size_t conv = size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
+    std::memcpy(dst, static_cast<const uint8_t*>(gdp_state_buf_.host_ptr) + size_t(gdp_record(slot)) * ssm, ssm);
+    std::memcpy(dst + ssm, static_cast<const uint8_t*>(gdp_conv_buf_.host_ptr) + size_t(s.cur) * conv, conv);
+}
+
+void NcStatePool::copy_state_in(const Slot& s, uint32_t slot, const uint8_t* src) noexcept {
+    if (num_gdp_ == 0u) return;
+    const size_t ssm  = size_t(gdp_state_rec_floats_) * sizeof(float);
+    const size_t conv = size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
+    std::memcpy(static_cast<uint8_t*>(gdp_state_buf_.host_ptr) + size_t(gdp_record(slot)) * ssm, src, ssm);
+    std::memcpy(static_cast<uint8_t*>(gdp_conv_buf_.host_ptr) + size_t(s.cur) * conv, src + ssm, conv);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// In-memory snapshots
+// ---------------------------------------------------------------------------------------------------------
+NcStatePool::Snapshot* NcStatePool::find_exact_locked(std::span<const int32_t> tokens) noexcept {
+    for (auto& e : snaps_) {
+        if (e->tokens.size() == tokens.size() && std::equal(tokens.begin(), tokens.end(), e->tokens.begin())) {
+            return e.get();
+        }
+    }
+    return nullptr;
+}
+
+void NcStatePool::erase_snapshot_locked(size_t i) noexcept {
+    for (int32_t pid : snaps_[i]->pages) release_page(pid);
+    snap_bytes_ -= snaps_[i]->bytes();
+    snaps_.erase(snaps_.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+bool NcStatePool::evict_one_locked(const Snapshot* keep) noexcept {
+    size_t victim = snaps_.size();
+    for (size_t i = 0; i < snaps_.size(); ++i) {
+        if (snaps_[i].get() == keep) continue;
+        if (victim == snaps_.size() || snaps_[i]->pinned < snaps_[victim]->pinned ||
+            (snaps_[i]->pinned == snaps_[victim]->pinned && snaps_[i]->tick < snaps_[victim]->tick)) {
+            victim = i;
+        }
+    }
+    if (victim == snaps_.size()) return false;
+    erase_snapshot_locked(victim);
+    ++snap_evictions_;
+    return true;
+}
+
+// Unpins least-recently-used entries until pinned bytes and pinned pages fit their share.
+void NcStatePool::enforce_pin_share_locked(const Snapshot* keep) noexcept {
+    for (;;) {
+        uint64_t  bytes = 0, pages = 0;
+        Snapshot* lru = nullptr;
+        Snapshot* own = nullptr;
+        for (auto& e : snaps_) {
+            if (!e->pinned) continue;
+            bytes += e->bytes();
+            pages += e->pages.size();
+            if (e.get() == keep) own = e.get();
+            else if (lru == nullptr || e->tick < lru->tick) lru = e.get();
+        }
+        if (double(bytes) <= opts_.max_pinned_fraction * double(opts_.snapshot_ram_bytes) &&
+            double(pages) <= opts_.max_pinned_fraction * double(num_pages_)) {
+            return;
+        }
+        Snapshot* drop = lru != nullptr ? lru : own;
+        if (drop == nullptr) return;
+        drop->pinned = false;
+    }
+}
+
+Status NcStatePool::capture_snapshot(uint32_t slot, std::span<const int32_t> tokens,
+                                     const armature::cache::RecurrentEntryMeta& meta, bool pinned) {
+    const uint32_t n = static_cast<uint32_t>(tokens.size());
+    if (!snapshots_enabled() || slot >= max_slots_ || !slots_[slot].active || !slots_[slot].state_valid ||
+        slots_[slot].replay != 0u || n == 0u || n % page_tokens_ != 0u || slots_[slot].seq_len != n) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: slot is not at a page boundary");
+    }
+    const Slot& s = slots_[slot];
+    auto e    = std::make_unique<Snapshot>();
+    e->tokens.assign(tokens.begin(), tokens.end());
+    e->state.resize(state_bytes());
+    copy_state_out(s, slot, e->state.data());
+    e->pages.assign(s.pages.begin(), s.pages.begin() + n / page_tokens_);
+    e->meta = meta;
+
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (e->bytes() > opts_.snapshot_ram_bytes) return Status::Ok();  // can never fit
+    for (int32_t pid : e->pages) ++page_refs_[static_cast<size_t>(pid)];
+    if (Snapshot* old = find_exact_locked(tokens)) {
+        pinned = pinned || old->pinned;
+        for (size_t i = 0; i < snaps_.size(); ++i) {
+            if (snaps_[i].get() == old) {
+                erase_snapshot_locked(i);
+                break;
+            }
+        }
+    }
+    e->pinned = pinned;
+    e->tick   = ++snap_tick_;
+    snap_bytes_ += e->bytes();
+    snaps_.push_back(std::move(e));
+    const Snapshot* self = snaps_.back().get();
+    if (pinned) enforce_pin_share_locked(self);
+    while (snap_bytes_ > opts_.snapshot_ram_bytes && evict_one_locked(self)) {}
+    return Status::Ok();
+}
+
+size_t NcStatePool::find_snapshot(std::span<const int32_t> tokens, size_t max_match) const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    size_t best = 0;
+    for (const auto& e : snaps_) {
+        const size_t n = e->tokens.size();
+        if (n > best && n <= max_match && n <= tokens.size() &&
+            std::equal(e->tokens.begin(), e->tokens.end(), tokens.begin())) {
+            best = n;
+        }
+    }
+    return best;
+}
+
+Status NcStatePool::restore_snapshot(uint32_t slot, std::span<const int32_t> tokens,
+                                     armature::cache::RecurrentEntryMeta* meta, bool* pinned) {
+    if (slot >= max_slots_ || !slots_[slot].active) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::restore_snapshot: inactive slot");
+    }
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    Snapshot* e = find_exact_locked(tokens);
+    if (e == nullptr) return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::restore_snapshot: no such snapshot");
+    reset_slot(slot);
+    Slot& s = slots_[slot];
+    s.pages = e->pages;
+    for (size_t p = 0; p < s.pages.size(); ++p) {
+        ++page_refs_[static_cast<size_t>(s.pages[p])];
+        page_row(slot)[p] = s.pages[p];
+    }
+    copy_state_in(s, slot, e->state.data());
+    commit_tokens(slot, static_cast<uint32_t>(tokens.size()));
+    e->tick = ++snap_tick_;
+    ++snap_hits_;
+    if (meta != nullptr) *meta = e->meta;
+    if (pinned != nullptr) *pinned = e->pinned;
+    return Status::Ok();
+}
+
+bool NcStatePool::pin_snapshot(std::span<const int32_t> tokens) {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    Snapshot* e = find_exact_locked(tokens);
+    if (e == nullptr) return false;
+    e->pinned = true;
+    e->tick   = ++snap_tick_;
+    enforce_pin_share_locked(e);
+    return e->pinned;
+}
+
+NcSnapshotStats NcStatePool::snapshot_stats() const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    NcSnapshotStats r;
+    r.hits      = snap_hits_;
+    r.entries   = snaps_.size();
+    r.bytes     = snap_bytes_;
+    r.evictions = snap_evictions_;
+    for (const auto& e : snaps_) {
+        if (e->pinned) r.pinned_bytes += e->bytes();
+    }
+    return r;
+}
+
+uint32_t NcStatePool::page_refs(int32_t page_id) const noexcept {
+    return page_id >= 0 && static_cast<uint32_t>(page_id) < num_pages_ ? page_refs_[static_cast<size_t>(page_id)] : 0u;
+}
+
+bool NcStatePool::check_invariants() const {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    std::vector<uint32_t> refs(num_pages_, 0u);
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < max_slots_; ++i) {
+        const Slot& s = slots_[i];
+        if (!s.active && !s.pages.empty()) return false;
+        for (uint32_t p = 0; p < max_pages_per_slot_; ++p) {
+            const int32_t want = p < s.pages.size() ? s.pages[p] : -1;
+            if (page_row(i)[p] != want) return false;
+            if (want >= 0) ++refs[static_cast<size_t>(want)];
+        }
+    }
+    for (const auto& e : snaps_) {
+        bytes += e->bytes();
+        for (int32_t pid : e->pages) ++refs[static_cast<size_t>(pid)];
+    }
+    if (refs != page_refs_ || bytes != snap_bytes_) return false;
+    std::vector<bool> is_free(num_pages_, false);
+    for (int32_t pid : free_pages_) {
+        if (is_free[static_cast<size_t>(pid)]) return false;
+        is_free[static_cast<size_t>(pid)] = true;
+    }
+    for (uint32_t i = 0; i < num_pages_; ++i) {
+        if (is_free[i] != (refs[i] == 0u)) return false;
+    }
+    return true;
 }
 
 void NcStatePool::clear_dsa_layer_range(uint32_t slot,

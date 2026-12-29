@@ -4,6 +4,7 @@
 // Pure C++20 header (implementation in nc_kernels.mm). Monomorphic `final` class, zero hot-path allocations.
 
 #include "../nc_constants.hpp"
+#include "../nc_profile.hpp"
 #include "../nc_weights.hpp"
 
 #include "dynamo/kernels.hpp"
@@ -60,6 +61,17 @@ enum class NcKernel : uint32_t {
     Mxfp4MoeBucket,
     Mxfp4MoeNaxStage1,
     Mxfp4MoeNaxStage2,
+    GdpProjFusedNax64x64,
+    GdpProjFusedNax16x64,
+    DsaScoreNax,
+    MqaPrefillNaxDenseHd256,
+    MqaPrefillNaxDenseHd128,
+    MqaPrefillNaxSparseHd256,
+    MqaPrefillNaxSparseHd128,
+    GdpHouseholderStepTape,
+    GdpTapeWrite,
+    DraftHeadQuantize,
+    DraftHeadGemv,
     Count
 };
 
@@ -99,6 +111,17 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_mxfp4_moe_bucket",
     "nc_mxfp4_moe_nax_stage1",
     "nc_mxfp4_moe_nax_stage2",
+    "nc_gdp_proj_fused_nax_64x64",
+    "nc_gdp_proj_fused_nax_16x64",
+    "nc_dsa_score_nax",
+    "nc_mqa_prefill_nax_dense_hd256",
+    "nc_mqa_prefill_nax_dense_hd128",
+    "nc_mqa_prefill_nax_sparse_hd256",
+    "nc_mqa_prefill_nax_sparse_hd128",
+    "nc_gdp_householder_step_tape",
+    "nc_gdp_tape_write",
+    "nc_draft_head_quantize",
+    "nc_draft_head_gemv",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -108,19 +131,30 @@ inline constexpr uint32_t nc_moe_max_tiles(uint32_t num_tokens, uint32_t topk, u
     return P / NC_MOE_NAX_TILE_M + (P < num_experts ? P : num_experts);
 }
 
+// Tiles per bounded `inter` window for a byte budget (each tile holds 32 F32 rows of n_inter).
+inline constexpr uint32_t nc_moe_window_tiles(uint64_t budget_bytes, uint32_t n_inter) noexcept {
+    const uint64_t t = budget_bytes / (uint64_t(NC_MOE_NAX_TILE_M) * n_inter * 4u);
+    return t == 0u ? 1u : static_cast<uint32_t>(t);
+}
+
 // Grouped NAX MoE workspace layout (256 B aligned regions):
-//   inter F32 [P, n_inter] | part F32 [P, k_in] | offs U32 [E + 1] | sorted U32 [P] |
-//   tiles uint2 [max_tiles] | meta U32 [4]
+//   inter F32 [R, n_inter] | part F32 [P, k_in] | offs U32 [E + 1] | sorted U32 [P] |
+//   tiles uint2 [max_tiles] | meta U32 [4] | ind U32 [6 * num_windows]
+// R = P when `win_tiles == 0`, else min(win_tiles, max_tiles) * 32. The rows-exact path needs R = P.
 inline constexpr uint64_t nc_moe_workspace_bytes(uint32_t num_tokens, uint32_t topk,
-                                                 uint32_t n_inter, uint32_t k_in, uint32_t num_experts) noexcept {
+                                                 uint32_t n_inter, uint32_t k_in, uint32_t num_experts,
+                                                 uint32_t win_tiles = 0u) noexcept {
     const uint64_t P  = uint64_t(num_tokens) * topk;
     const uint64_t mt = nc_moe_max_tiles(num_tokens, topk, num_experts);
-    return nc_align256(P * n_inter * 4u) +
+    const uint64_t R  = win_tiles == 0u ? P : (win_tiles < mt ? win_tiles : mt) * NC_MOE_NAX_TILE_M;
+    const uint64_t nw = win_tiles == 0u ? 0u : (mt + win_tiles - 1u) / win_tiles;
+    return nc_align256(R * n_inter * 4u) +
            nc_align256(P * k_in * 4u) +
            nc_align256((uint64_t(num_experts) + 1u) * 4u) +
            nc_align256(P * 4u) +
            nc_align256(mt * 8u) +
-           nc_align256(16u);
+           nc_align256(16u) +
+           nc_align256(nw * 24u);
 }
 
 // Exact greedy token comparator matching `nc_argmax_f32`: NaN -> -inf, lowest token id wins ties.
@@ -193,6 +227,24 @@ public:
                               BufferView out, uint32_t num_tokens, uint32_t num_seqs,
                               uint32_t num_heads, uint32_t num_householder, float l2_eps) const;
 
+    // `gdp_householder_step` that first replays `seq_replay` (int2 {first tape row, count} per sequence).
+    void gdp_householder_step_tape(MetalCommandStream& st, BufferView q, BufferView k, BufferView v,
+                                   BufferView decay, BufferView beta, BufferView a_log, BufferView dt_bias,
+                                   BufferView ssm_state, uint32_t state_stride_floats,
+                                   BufferView cu_seqlens, BufferView seq_state_in, BufferView tok_state_out,
+                                   BufferView out, BufferView tape, BufferView seq_replay, uint32_t tape_stride,
+                                   uint32_t num_tokens, uint32_t num_seqs,
+                                   uint32_t num_heads, uint32_t num_householder, float l2_eps) const;
+    void gdp_tape_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView decay, BufferView beta,
+                        BufferView tape, BufferView tok_tape, uint32_t tape_stride,
+                        uint32_t num_tokens, uint32_t num_heads, uint32_t num_householder) const;
+
+    // INT4 group-32 `lm_head` copy for MTP drafting (k % 32 == 0).
+    void draft_head_quantize(MetalCommandStream& st, BufferView w, BufferView blocks, BufferView scales,
+                             uint32_t n, uint32_t k) const;
+    void draft_head_gemv(MetalCommandStream& st, BufferView x, BufferView blocks, BufferView scales, BufferView y,
+                         uint32_t rows, uint32_t n, uint32_t k) const;
+
     void gdp_gated_rmsnorm(MetalCommandStream& st, BufferView x, BufferView gate, BufferView weight,
                            BufferView out, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
                            bool per_channel, float eps) const;
@@ -229,12 +281,47 @@ public:
 
     // Shortcut Latent MoE (inserts internal stage barriers between stage1, stage2, and reduce).
     // `sparse_w2_override`: -1 uses `DYNAMO_NO_NC_SPARSE_W2`, 0 forces dense Stage-2, 1 forces sparse Stage-2.
+    // `s2_single_pass`: the NAX Stage-2 rounds `inter` to BF16 instead of using the hi + lo split.
     void mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
                            const Mxfp4ExpertWeight& w1, const Mxfp4ExpertWeight& w2,
                            BufferView topk_ids, BufferView topk_w, BufferView workspace, BufferView out_bf16,
                            uint32_t num_tokens, uint32_t topk, float clamp_scale,
                            bool strict_rows_exact, bool use_nax = true,
-                           int sparse_w2_override = -1) const;
+                           int sparse_w2_override = -1,
+                           uint32_t win_tiles = 0u, bool indirect = false,
+                           NcProfiler* prof = nullptr, bool s2_single_pass = false) const;
+
+    // True when `mxfp4_moe_forward` takes the grouped NAX path (the only one that supports windows).
+    static bool moe_nax_eligible(uint32_t num_tokens, uint32_t k_in, uint32_t n_inter,
+                                 bool strict_rows_exact) noexcept {
+        return !strict_rows_exact && nc_moe_nax_enabled() && num_tokens >= 16u &&
+               (k_in % 32u == 0u) && (n_inter % 32u == 0u);
+    }
+
+    // Six GDP input projections in one NAX dispatch; q | k | v are written packed ([rows, q + k + v]).
+    // Bit-identical to six `bf16_linear` NAX calls + `pack_qkv_bf16`. Weight order: q, k, v, gate, decay, beta.
+    void gdp_proj_fused(MetalCommandStream& st, BufferView x, const std::array<BufferView, 6>& w,
+                        BufferView out_qkv, BufferView out_gate, BufferView out_decay, BufferView out_beta,
+                        const NcGdpProjParams& p) const;
+
+    // NAX prefill DSA over a run: rows of `slot` at consecutive positions pos0 + r.
+    static bool dsa_nax_supported(uint32_t kv_head_dim, uint32_t idx_head_dim, uint32_t page_tokens) noexcept {
+        return (kv_head_dim == 128u || kv_head_dim == 256u) && idx_head_dim % 8u == 0u && page_tokens % 64u == 0u;
+    }
+    void dsa_indexer_topk_nax(MetalCommandStream& st, BufferView q_idx, BufferView w_idx, BufferView ik_slab,
+                              BufferView page_table, BufferView tok_slot, BufferView tok_pos,
+                              BufferView scores_scratch, uint32_t scores_stride, BufferView out_topk,
+                              uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                              uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk,
+                              float weights_scale, uint32_t num_pages, uint32_t num_slots,
+                              uint32_t slot, uint32_t pos0) const;
+    // `topk_pos` invalid: attend over [0, pos]; valid: attend over each row's `topk` positions.
+    void mqa_prefill_nax(MetalCommandStream& st, BufferView q, BufferView k_slab, BufferView v_slab,
+                         BufferView page_table, BufferView topk_pos, BufferView out_bf16,
+                         uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
+                         uint32_t num_q_heads, uint32_t kv_head_dim, uint32_t topk,
+                         float attn_scale, uint32_t num_pages, uint32_t num_slots,
+                         uint32_t slot, uint32_t pos0) const;
 
     void dsa_kv_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView ik,
                       BufferView k_slab, BufferView v_slab, BufferView ik_slab,

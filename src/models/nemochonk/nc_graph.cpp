@@ -90,6 +90,7 @@ Hash256 compute_nc_cache_fingerprint(const EngineConfig& cfg,
     h.update_u32(cfg.strict_rows_exact ? 1u : 0u);
     h.update_u32(nc_prefill_nax_enabled() ? 1u : 0u);
     h.update_u32(nc_moe_nax_enabled() ? 1u : 0u);
+    h.update_u32(NcW7Flags::from_env().prefill_bits());
     return h.finalize();
 }
 
@@ -188,9 +189,11 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     g->ecfg_  = cfg;
     g->binfo_ = info;
     NCG_TRY(parse_nc_config(info.json_meta, &g->cfg_));
+    g->w7_ = NcW7Flags::from_env();
+    g->prof_.enable(nc_profile_enabled());
 
     NCG_TRY(MetalDevice::create(&g->dev_));
-    NCG_TRY(MetalCommandStream::create(*g->dev_, 16u, &g->stream_));
+    NCG_TRY(MetalCommandStream::create(*g->dev_, 24u, &g->stream_));
     NCG_TRY(g->kernels_.init(*g->dev_, cfg));
 
     BundleLoadOptions bopts{};
@@ -213,13 +216,28 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     const uint32_t page_tokens   = cfg.kv_page_tokens > 0 ? cfg.kv_page_tokens : 256u;
     g->max_tokens_      = std::max<uint32_t>(16u, std::min<uint32_t>(cfg.prefill_chunk, max_model_len));
     g->max_logits_rows_ = std::max<uint32_t>(64u, max_slots * (1u + g->mtp_depth_));
-    g->moe_chunk_rows_  = std::min<uint32_t>(g->max_tokens_, 256u);
+    g->moe_exact_rows_  = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsLegacy);
+    g->moe_chunk_rows_  = g->moe_exact_rows_;
+    if (g->w7_.moe_chunk) {
+        g->moe_chunk_rows_ = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsW7);
+        g->moe_win_tiles_  = nc_moe_window_tiles(kNcMoeInterWindowBytes, g->cfg_.expert_hidden_dim);
+    }
     g->idx_chunk_rows_  = std::min<uint32_t>(g->max_tokens_, 64u);
+    g->idx_topk_rows_   = g->w7_.dsa_nax ? std::min<uint32_t>(g->max_tokens_, kNcDsaNaxChunkRows)
+                                         : g->idx_chunk_rows_;
     g->idx_stride_      = max_model_len;
 
+    NcPoolOptions popts{};
+    popts.factor_tape         = g->w7_.factor_tape;
+    popts.pages_for_two_slots = g->w7_.cow_snap;
+    if (g->w7_.cow_snap && cfg.enable_prefix_cache && nc_prefix_cache_enabled()) {
+        // Shared DSA pages already live in the pool budget; this bounds only the private GDP copies.
+        popts.snapshot_ram_bytes = cfg.ram_cache_max_bytes / 2u;
+    }
     NCG_TRY(NcStatePool::create(*g->dev_, g->cfg_, max_slots, max_model_len, page_tokens,
-                                cfg.ram_cache_max_bytes, g->mtp_depth_, &g->pool_));
+                                cfg.ram_cache_max_bytes, g->mtp_depth_, &g->pool_, popts));
     NCG_TRY(g->alloc_workspace());
+    if (g->mtp_enabled_ && g->w7_.mtp_int4) NCG_TRY(g->build_draft_head());
     *out = std::move(g);
     return Status::Ok();
 }
@@ -262,7 +280,7 @@ Status NemoChonkGraph::alloc_workspace() {
         NCG_TRY(alloc(T * cfg_.index_heads * 2u, &ws_idx_w_));
         NCG_TRY(dev_->alloc_unwired_shared(
             align256(uint64_t(idx_chunk_rows_) * idx_stride_ * 4u), &ws_idx_scores_));
-        NCG_TRY(alloc(uint64_t(idx_chunk_rows_) * cfg_.index_topk * 4u, &ws_idx_topk_));
+        NCG_TRY(alloc(uint64_t(idx_topk_rows_) * cfg_.index_topk * 4u, &ws_idx_topk_));
     }
 
     const uint64_t max_ffn_h = std::max<uint64_t>(cfg_.hidden_dim, cfg_.shared_hidden_dim);
@@ -276,9 +294,11 @@ Status NemoChonkGraph::alloc_workspace() {
         NCG_TRY(alloc(T * cfg_.moe_topk * 4u, &ws_topk_w_));
         NCG_TRY(alloc(T * cfg_.expert_latent_dim * 2u, &ws_moe_z_));
         NCG_TRY(alloc(T * cfg_.expert_latent_dim * 2u, &ws_moe_y_));
-        const uint64_t mbytes = nc_moe_workspace_bytes(moe_chunk_rows_, cfg_.moe_topk,
-                                                       cfg_.expert_hidden_dim, cfg_.expert_latent_dim,
-                                                       cfg_.num_experts);
+        const uint64_t mbytes = std::max(
+            nc_moe_workspace_bytes(moe_exact_rows_, cfg_.moe_topk, cfg_.expert_hidden_dim,
+                                   cfg_.expert_latent_dim, cfg_.num_experts),
+            nc_moe_workspace_bytes(moe_chunk_rows_, cfg_.moe_topk, cfg_.expert_hidden_dim,
+                                   cfg_.expert_latent_dim, cfg_.num_experts, moe_win_tiles_));
         NCG_TRY(dev_->alloc_unwired_shared(align256(mbytes), &ws_moe_scratch_));
     }
 
@@ -297,17 +317,35 @@ Status NemoChonkGraph::alloc_workspace() {
         NCG_TRY(alloc(T * D * 2u, &ws_mtp_hnext_));
     }
 
-    NCG_TRY(alloc(T * 4u, &desc_tok_ids_));
-    NCG_TRY(alloc(T * 4u, &desc_tok_pos_));
-    NCG_TRY(alloc(T * 4u, &desc_tok_slot_));
+    desc_chain0_ = std::max(max_tokens_, max_logits_rows_);
+    const uint64_t desc_n = uint64_t(desc_chain0_) + uint64_t(kMaxMtpDepth) * kMaxBatchSeqs;
+    NCG_TRY(alloc(desc_n * 4u, &desc_tok_ids_));
+    NCG_TRY(alloc(desc_n * 4u, &desc_tok_pos_));
+    NCG_TRY(alloc(desc_n * 4u, &desc_tok_slot_));
     NCG_TRY(alloc(T * 4u, &desc_tok_state_out_));
     NCG_TRY(alloc((uint64_t(kMaxBatchSeqs) + 1u) * 4u, &desc_cu_seqlens_));
     NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 4u, &desc_seq_state_in_));
-    NCG_TRY(alloc(std::max<uint64_t>(T, max_logits_rows_) * 4u, &desc_src_code_));
-    NCG_TRY(alloc(uint64_t(max_logits_rows_) * 4u, &desc_draft_code_));
+    NCG_TRY(alloc(desc_n * 4u, &desc_src_code_));
+    NCG_TRY(alloc(desc_n * 4u, &desc_draft_code_));
+    NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 4u, &desc_ssm_in_));
+    NCG_TRY(alloc(T * 4u, &desc_ssm_out_));
+    NCG_TRY(alloc(T * 4u, &desc_tok_tape_));
+    NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 8u, &desc_replay_));
     NCG_TRY(alloc(uint64_t(kMaxLmEarlyRejectSeeds) * 4u, &desc_seed_ids_));
     NCG_TRY(alloc(uint64_t(kExactMaxRows) * kMaxLmEarlyRejectSeeds * 4u, &ws_seed_logits_));
     return Status::Ok();
+}
+
+Status NemoChonkGraph::build_draft_head() {
+    const uint32_t V = cfg_.vocab_size, D = cfg_.dim;
+    if (D % 32u != 0u) return Status::Ok();  // keep drafting with the BF16 head
+    NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * D / 2u), &draft_blocks_));
+    NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * (D / 32u) * 2u), &draft_scales_));
+    uint64_t ev = 0;
+    NCG_TRY(stream_->begin_frame());
+    kernels_.draft_head_quantize(*stream_, weights_->output, draft_blocks_.view(), draft_scales_.view(), V, D);
+    NCG_TRY(stream_->commit(&ev));
+    return stream_->wait_event(ev);
 }
 
 void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
@@ -326,7 +364,7 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     //   skip the query-only Lightning Indexer Q/weights projections + Top-K radix selection kernel completely!
     //   (Indexer K `idx_wk` + `idx_k_norm` is ALWAYS computed and written to `ik_slab` for future `pos >= topk`.)
     const bool  dense2k = nc_dsa_dense2k_enabled();
-    const auto* p_pos   = static_cast<const int32_t*>(desc_tok_pos_.host_ptr);
+    const auto* p_pos   = static_cast<const int32_t*>(desc_tok_pos_.host_ptr) + desc_off_;
     uint32_t r_sparse0 = 0u;
     if (dense2k) {
         if (max_ctx <= cfg_.index_topk) {
@@ -369,7 +407,7 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const NcDsaLayerView kv = pool_->dsa_layer(dsa_ordinal);
     kernels_.dsa_kv_write(st, ws_dsa_k_.view(), ws_dsa_v_.view(), ws_idx_k_.view(),
                           kv.k_slab, kv.v_slab, kv.ik_slab, pool_->page_table(),
-                          desc_tok_slot_.view(), desc_tok_pos_.view(), T,
+                          desc_rows(desc_tok_slot_), desc_rows(desc_tok_pos_), T,
                           pool_->max_pages_per_slot(), pool_->page_tokens(),
                           cfg_.dsa_head_dim, IHD, pool_->num_pages(), pool_->num_slots());
     st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -377,12 +415,16 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const float ascale = 1.0f / std::sqrt(float(cfg_.dsa_head_dim));
     const float wscale = 1.0f / std::sqrt(float(IH * IHD));
 
-    if (r_sparse0 > 0u) {
+    const bool nax = !exact_rows && w7_.dsa_nax && nc_prefill_nax_enabled() && T >= kNcDsaNaxMinRows &&
+                     NcKernels::dsa_nax_supported(cfg_.dsa_head_dim, IHD, pool_->page_tokens());
+    prof_.mark(st, NcPhase::DsaProj);
+
+    if (r_sparse0 > 0u && !nax) {
         // Exact dense MQA over [0, pos_t] without Indexer Top-K selection
         const BufferView q_d  = ws_dsa_q_.view(0u, uint64_t(r_sparse0) * Q * 2u);
         const BufferView o_d  = ws_dsa_o_.view(0u, uint64_t(r_sparse0) * Q * 2u);
-        const BufferView sl_d = desc_tok_slot_.view(0u, uint64_t(r_sparse0) * 4u);
-        const BufferView po_d = desc_tok_pos_.view(0u, uint64_t(r_sparse0) * 4u);
+        const BufferView sl_d = desc_rows(desc_tok_slot_);
+        const BufferView po_d = desc_rows(desc_tok_pos_);
         kernels_.dsa_sparse_mqa(st, q_d, kv.k_slab, kv.v_slab, pool_->page_table(),
                                 sl_d, po_d, BufferView{}, o_d,
                                 r_sparse0, pool_->max_pages_per_slot(), pool_->page_tokens(),
@@ -391,14 +433,13 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     }
 
     // Sparse top-K MQA in chunks of `idx_chunk_rows_` for remaining rows [r_sparse0, T)
-    for (uint32_t r0 = r_sparse0; r0 < T; r0 += idx_chunk_rows_) {
-        const uint32_t rn = std::min(idx_chunk_rows_, T - r0);
+    auto simt_chunk = [&](uint32_t r0, uint32_t rn) {
         const BufferView qi_s = ws_idx_q_.view(uint64_t(r0) * IH * IHD * 2u, uint64_t(rn) * IH * IHD * 2u);
         const BufferView wi_s = ws_idx_w_.view(uint64_t(r0) * IH * 2u, uint64_t(rn) * IH * 2u);
         const BufferView q_s  = ws_dsa_q_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
         const BufferView o_s  = ws_dsa_o_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
-        const BufferView sl_s = desc_tok_slot_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
-        const BufferView po_s = desc_tok_pos_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
+        const BufferView sl_s = desc_rows(desc_tok_slot_, r0);
+        const BufferView po_s = desc_rows(desc_tok_pos_, r0);
 
         bool chunk_all_dense = dense2k;
         if (chunk_all_dense) {
@@ -423,6 +464,7 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
                                       pool_->max_pages_per_slot(), pool_->page_tokens(),
                                       IH, IHD, cfg_.index_topk, wscale, pool_->num_pages(), pool_->num_slots());
             st.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_.mark(st, NcPhase::DsaIdx);
 
             kernels_.dsa_sparse_mqa(st, q_s, kv.k_slab, kv.v_slab, pool_->page_table(), sl_s, po_s,
                                     ws_idx_topk_.view(), o_s, rn,
@@ -431,9 +473,63 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
                                     ascale, pool_->num_pages(), pool_->num_slots());
             st.stage_barrier(StageBarrier::DispatchToDispatch);
         }
+    };
+    if (!nax) {
+        for (uint32_t r0 = r_sparse0; r0 < T; r0 += idx_chunk_rows_) {
+            simt_chunk(r0, std::min(idx_chunk_rows_, T - r0));
+        }
+    } else {
+        // Split into runs (one slot, consecutive positions), then at the dense / top-K boundary.
+        const auto*    p_slot  = static_cast<const int32_t*>(desc_tok_slot_.host_ptr) + desc_off_;
+        const uint64_t sc_elem = uint64_t(idx_chunk_rows_) * idx_stride_;
+        for (uint32_t a = 0u; a < T;) {
+            uint32_t b = a + 1u;
+            while (b < T && p_slot[b] == p_slot[a] && p_pos[b] == p_pos[b - 1u] + 1) ++b;
+            const uint32_t slot = static_cast<uint32_t>(p_slot[a]);
+            const uint32_t pos0 = static_cast<uint32_t>(p_pos[a]);
+            if (b - a < kNcDsaNaxMinRows) {
+                for (uint32_t r0 = a; r0 < b; r0 += idx_chunk_rows_) simt_chunk(r0, std::min(idx_chunk_rows_, b - r0));
+                a = b;
+                continue;
+            }
+            const uint32_t n_dense = pos0 >= cfg_.index_topk ? 0u : std::min(b - a, cfg_.index_topk - pos0);
+            auto attend = [&](uint32_t r0, uint32_t rn, BufferView topk) {
+                kernels_.mqa_prefill_nax(st, ws_dsa_q_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u),
+                                         kv.k_slab, kv.v_slab, pool_->page_table(), topk,
+                                         ws_dsa_o_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u), rn,
+                                         pool_->max_pages_per_slot(), pool_->page_tokens(),
+                                         cfg_.dsa_heads, cfg_.dsa_head_dim, cfg_.index_topk, ascale,
+                                         pool_->num_pages(), pool_->num_slots(), slot, pos0 + (r0 - a));
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+                prof_.mark(st, NcPhase::DsaAttn);
+            };
+            if (n_dense > 0u) attend(a, n_dense, BufferView{});
+            for (uint32_t r0 = a + n_dense; r0 < b;) {
+                // Scores are packed to this chunk's context length, so short contexts get more rows per chunk.
+                const uint32_t want   = std::min(idx_topk_rows_, b - r0);
+                const uint32_t stride = (pos0 + (r0 - a) + want + 63u) & ~63u;
+                const uint32_t rn     = std::max<uint32_t>(1u, static_cast<uint32_t>(
+                                            std::min<uint64_t>(want, sc_elem / stride)));
+                kernels_.dsa_indexer_topk_nax(
+                    st, ws_idx_q_.view(uint64_t(r0) * IH * IHD * 2u, uint64_t(rn) * IH * IHD * 2u),
+                    ws_idx_w_.view(uint64_t(r0) * IH * 2u, uint64_t(rn) * IH * 2u), kv.ik_slab, pool_->page_table(),
+                    desc_rows(desc_tok_slot_, r0),
+                    desc_rows(desc_tok_pos_, r0),
+                    ws_idx_scores_.view(), stride, ws_idx_topk_.view(), rn,
+                    pool_->max_pages_per_slot(), pool_->page_tokens(), IH, IHD, cfg_.index_topk, wscale,
+                    pool_->num_pages(), pool_->num_slots(), slot, pos0 + (r0 - a));
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+                prof_.mark(st, NcPhase::DsaIdx);
+                attend(r0, rn, ws_idx_topk_.view());
+                r0 += rn;
+            }
+            a = b;
+        }
     }
     st.stage_barrier(StageBarrier::DispatchToDispatch);
+    prof_.mark(st, NcPhase::DsaAttn);
     kernels_.bf16_linear(st, ws_dsa_o_.view(), bw.dsa_wo, out_buf, T, D, Q, false, exact_rows);
+    prof_.mark(st, NcPhase::DsaOut);
 }
 
 void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
@@ -461,22 +557,30 @@ void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
     // Shared expert down proj (post-clamped_relu2 activation-sparse W2 fast path)
     kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.shared_w2, shared_out, T, D, S, false, exact_rows);
 
-    // Routed MXFP4 experts in chunks of `moe_chunk_rows_`
-    for (uint32_t r0 = 0; r0 < T; r0 += moe_chunk_rows_) {
-        const uint32_t rn = std::min(moe_chunk_rows_, T - r0);
+    // Routed MXFP4 experts. Only the grouped NAX path can use a bounded `inter`, so rows-exact work
+    // (and a tail too short for NAX) keeps the smaller chunk whose `inter` holds every pair.
+    // Batch decode keeps the SIMT kernels too: a few rows over hundreds of experts leave NAX tiles nearly empty.
+    const bool     moe_exact = exact_rows || moe_force_simt_;
+    const bool     moe_nax = NcKernels::moe_nax_eligible(T, L, cfg_.expert_hidden_dim, moe_exact);
+    const uint32_t chunk   = moe_nax ? moe_chunk_rows_ : moe_exact_rows_;
+    for (uint32_t r0 = 0; r0 < T; r0 += chunk) {
+        const uint32_t rn = std::min(chunk, T - r0);
         const BufferView z_s   = ws_moe_z_.view(uint64_t(r0) * L * 2u, uint64_t(rn) * L * 2u);
         const BufferView y_s   = ws_moe_y_.view(uint64_t(r0) * L * 2u, uint64_t(rn) * L * 2u);
         const BufferView id_s  = ws_topk_ids_.view(uint64_t(r0) * K * 4u, uint64_t(rn) * K * 4u);
         const BufferView w_s   = ws_topk_w_.view(uint64_t(r0) * K * 4u, uint64_t(rn) * K * 4u);
         kernels_.mxfp4_moe_forward(st, z_s, bw.experts_w1, bw.experts_w2, id_s, w_s,
                                    ws_moe_scratch_.view(), y_s, rn, K, cfg_.tanh_clamp_scale,
-                                   exact_rows, /*use_nax=*/true);
+                                   moe_exact, /*use_nax=*/true, /*sparse_w2_override=*/-1,
+                                   moe_win_tiles_, w7_.indirect_moe, prof_.enabled() ? &prof_ : nullptr,
+                                   w7_.moe_s2_1pass);
         st.stage_barrier(StageBarrier::DispatchToDispatch);
     }
 
     kernels_.rmsnorm_bf16(st, ws_moe_y_.view(), bw.moe_expert_norm, ws_moe_y_.view(), T, L, cfg_.rms_norm_eps);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
     kernels_.bf16_linear(st, ws_moe_y_.view(), bw.moe_up_proj, routed_out, T, D, L, false, exact_rows);
+    prof_.mark(st, NcPhase::MoeOut);
 }
 
 Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
@@ -502,6 +606,12 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
     auto* p_tok_sout  = static_cast<int32_t*>(desc_tok_state_out_.host_ptr);
     auto* p_cu        = static_cast<int32_t*>(desc_cu_seqlens_.host_ptr);
     auto* p_sin       = static_cast<int32_t*>(desc_seq_state_in_.host_ptr);
+    auto* p_ssm_in    = static_cast<int32_t*>(desc_ssm_in_.host_ptr);
+    auto* p_ssm_out   = static_cast<int32_t*>(desc_ssm_out_.host_ptr);
+    auto* p_tape      = static_cast<int32_t*>(desc_tok_tape_.host_ptr);
+    auto* p_replay    = static_cast<int32_t*>(desc_replay_.host_ptr);
+    const bool tape   = pool_->factor_tape();
+    bool any_tape_row = false;
 
     for (uint32_t si = 0; si < static_cast<uint32_t>(seqs.size()); ++si) {
         const NcSeqInput& s = seqs[si];
@@ -511,10 +621,15 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: exceeds max_tokens");
         }
         const uint32_t pos0 = pool_->seq_len(s.slot);
-        NCG_TRY(pool_->ensure_capacity(s.slot, pos0 + n));
+        NCG_TRY(pool_->ensure_writable(s.slot, pos0, pos0 + n));
 
         p_cu[si]  = static_cast<int32_t>(total_tokens);
         p_sin[si] = pool_->state_in_record(s.slot);
+        if (tape) {
+            p_ssm_in[si]           = pool_->gdp_in_record(s.slot);
+            p_replay[si * 2u]      = pool_->replay_row0(s.slot);
+            p_replay[si * 2u + 1u] = static_cast<int32_t>(pool_->replay_count(s.slot));
+        }
 
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t t = total_tokens + j;
@@ -526,6 +641,13 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
                                           : pool_->spec_record(s.slot, j - 1u);
             } else {
                 p_tok_sout[t] = (j + 1u == n) ? pool_->current_record(s.slot) : -1;
+            }
+            if (tape) {
+                // Row 0 of a verify step is always accepted; later rows only log their factors.
+                const bool commits = s.verify ? (j == 0u) : (j + 1u == n);
+                p_ssm_out[t] = commits ? pool_->gdp_record(s.slot) : -1;
+                p_tape[t]    = (s.verify && j > 0u) ? pool_->tape_write_row(s.slot, j - 1u) : -1;
+                any_tape_row = any_tape_row || p_tape[t] >= 0;
             }
             if (s.all_logits || (s.want_logits && j + 1u == n)) {
                 logit_rows.push_back(NcLogitRow{si, j});
@@ -555,6 +677,9 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
     MetalCommandStream& st = *stream_;
     NCG_TRY(st.begin_frame());
 
+    prof_.begin(/*prefill=*/R_logits != T);
+    moe_force_simt_ = (T == num_seqs);  // one row per sequence: decode, not prefill
+
     // Embed -> 3-stream wide residual init
     kernels_.embed_gather(st, desc_tok_ids_.view(), weights_->embed, ws_x_norm_.view(), T, D, cfg_.vocab_size);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -573,21 +698,33 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         }
         st.stage_barrier(StageBarrier::DispatchToDispatch);
 
+        prof_.mark(st, NcPhase::Residual);
+
         // Mixer: GDP or DSA
         if (sp.is_gdp()) {
             const uint32_t NH = cfg_.gdp_v_heads, HR = cfg_.gdp_householder;
             const uint32_t QD = cfg_.gdp_q_dim(), KD = cfg_.gdp_k_dim(), VD = cfg_.gdp_v_dim(), OD = cfg_.gdp_o_dim();
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wq, ws_gdp_q_.view(), T, QD, D, false, exact_rows);
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wk, ws_gdp_k_.view(), T, KD, D, false, exact_rows);
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wv, ws_gdp_v_.view(), T, VD, D, false, exact_rows);
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wo_gate, ws_gdp_gate_.view(), T, OD, D, false, exact_rows);
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_decay, ws_gdp_dec_.view(), T, NH, D, false, exact_rows);
-            kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_beta, ws_gdp_beta_.view(), T, NH * HR, D, false, exact_rows);
-            st.stage_barrier(StageBarrier::DispatchToDispatch);
+            if (w7_.gdp_fuse && !exact_rows && T > kExactMaxRows && nc_prefill_nax_enabled() && D % 8u == 0u) {
+                const NcGdpProjParams gp{T, D, QD, KD, VD, OD, NH, NH * HR};
+                kernels_.gdp_proj_fused(st, ws_x_norm_.view(),
+                                        {bw.gdp_wq, bw.gdp_wk, bw.gdp_wv, bw.gdp_wo_gate, bw.gdp_w_decay, bw.gdp_w_beta},
+                                        ws_gdp_qkv_.view(), ws_gdp_gate_.view(), ws_gdp_dec_.view(),
+                                        ws_gdp_beta_.view(), gp);
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else {
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wq, ws_gdp_q_.view(), T, QD, D, false, exact_rows);
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wk, ws_gdp_k_.view(), T, KD, D, false, exact_rows);
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wv, ws_gdp_v_.view(), T, VD, D, false, exact_rows);
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wo_gate, ws_gdp_gate_.view(), T, OD, D, false, exact_rows);
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_decay, ws_gdp_dec_.view(), T, NH, D, false, exact_rows);
+                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_beta, ws_gdp_beta_.view(), T, NH * HR, D, false, exact_rows);
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
 
-            kernels_.pack_qkv_bf16(st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(),
-                                   ws_gdp_qkv_.view(), T, QD, KD, VD);
-            st.stage_barrier(StageBarrier::DispatchToDispatch);
+                kernels_.pack_qkv_bf16(st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(),
+                                       ws_gdp_qkv_.view(), T, QD, KD, VD);
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            prof_.mark(st, NcPhase::GdpProj);
 
             kernels_.gdp_conv1d_silu_split(st, ws_gdp_qkv_.view(), bw.gdp_q_conv, bw.gdp_k_conv, bw.gdp_v_conv,
                                            ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(),
@@ -598,21 +735,38 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
                                            T, num_seqs, QD, KD, VD, cfg_.gdp_conv_kernel);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
 
-            kernels_.gdp_householder_step(st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(),
-                                          ws_gdp_dec_.view(), ws_gdp_beta_.view(), bw.gdp_a_log, bw.gdp_dt_bias,
-                                          pool_->gdp_state_layer(sp.mixer_ordinal),
-                                          pool_->gdp_state_record_stride_floats(),
-                                          desc_cu_seqlens_.view(), desc_seq_state_in_.view(),
-                                          desc_tok_state_out_.view(), ws_gdp_o_.view(),
-                                          T, num_seqs, NH, HR, cfg_.l2_eps);
+            if (tape) {
+                kernels_.gdp_householder_step_tape(
+                    st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(), ws_gdp_dec_.view(),
+                    ws_gdp_beta_.view(), bw.gdp_a_log, bw.gdp_dt_bias, pool_->gdp_state_layer(sp.mixer_ordinal),
+                    pool_->gdp_state_record_stride_floats(), desc_cu_seqlens_.view(), desc_ssm_in_.view(),
+                    desc_ssm_out_.view(), ws_gdp_o_.view(), pool_->tape_layer(sp.mixer_ordinal),
+                    desc_replay_.view(), pool_->tape_row_elems(), T, num_seqs, NH, HR, cfg_.l2_eps);
+                if (any_tape_row) {
+                    // Runs alongside the step: it writes the bank the step is not replaying.
+                    kernels_.gdp_tape_write(st, ws_gdp_k_.view(), ws_gdp_v_.view(), ws_gdp_dec_.view(),
+                                            ws_gdp_beta_.view(), pool_->tape_layer(sp.mixer_ordinal),
+                                            desc_tok_tape_.view(), pool_->tape_row_elems(), T, NH, HR);
+                }
+            } else {
+                kernels_.gdp_householder_step(st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(),
+                                              ws_gdp_dec_.view(), ws_gdp_beta_.view(), bw.gdp_a_log, bw.gdp_dt_bias,
+                                              pool_->gdp_state_layer(sp.mixer_ordinal),
+                                              pool_->gdp_state_record_stride_floats(),
+                                              desc_cu_seqlens_.view(), desc_seq_state_in_.view(),
+                                              desc_tok_state_out_.view(), ws_gdp_o_.view(),
+                                              T, num_seqs, NH, HR, cfg_.l2_eps);
+            }
             st.stage_barrier(StageBarrier::DispatchToDispatch);
 
             kernels_.gdp_gated_rmsnorm(st, ws_gdp_o_.view(), ws_gdp_gate_.view(), bw.gdp_o_norm,
                                        ws_gdp_o_.view(), T, NH, cfg_.gdp_v_head_dim,
                                        bw.gdp_o_norm_per_channel, cfg_.rms_norm_eps);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_.mark(st, NcPhase::GdpScan);
 
             kernels_.bf16_linear(st, ws_gdp_o_.view(), bw.gdp_wo, ws_mix_out_.view(), T, D, OD, false, exact_rows);
+            prof_.mark(st, NcPhase::GdpOut);
         } else {
             encode_dsa_block(bw, sp.mixer_ordinal, ws_x_norm_.view(), ws_mix_out_.view(), T, max_ctx, exact_rows);
         }
@@ -626,6 +780,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         // FFN: None | Dense | Shortcut Latent MoE
         if (sp.is_dense()) {
             const uint32_t H = cfg_.hidden_dim;
+            prof_.mark(st, NcPhase::Residual);
             kernels_.wide_read_rmsnorm(st, ws_streams_.view(), bw.ffn_wr.read_logit, bw.ffn_norm,
                                        ws_ffn_norm_.view(), T, S, D, cfg_.rms_norm_eps);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -636,6 +791,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.dense_w2, ws_routed_out_.view(),
                                               T, D, H, false, exact_rows);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_.mark(st, NcPhase::DenseMlp);
             kernels_.wide_write(st, ws_streams_.view(), ws_routed_out_.view(), BufferView{},
                                 bw.ffn_wr.write_logit, bw.ffn_wr.retention_logit, cfg_.max_forget, T, S, D);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -643,6 +799,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             kernels_.wide_read_rmsnorm(st, ws_streams_.view(), bw.ffn_wr.read_logit, bw.ffn_norm,
                                        ws_ffn_norm_.view(), T, S, D, cfg_.rms_norm_eps);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_.mark(st, NcPhase::Residual);
             encode_shortcut_moe(bw, ws_sc_norm_.view(), ws_ffn_norm_.view(),
                                 ws_routed_out_.view(), ws_shared_out_.view(), T, exact_rows);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -656,6 +813,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
     kernels_.wide_read_rmsnorm(st, ws_streams_.view(), weights_->readout_logit, weights_->final_norm,
                                ws_h_final_.view(), T, S, D, cfg_.rms_norm_eps);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
+    prof_.mark(st, NcPhase::Residual);
 
     uint32_t active_logit_rows = R_logits;
     const bool can_early_reject =
@@ -716,8 +874,12 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
     NCG_TRY(st.commit(&ev));
     NCG_TRY(st.wait_event(ev));
 
+    NCG_TRY(prof_.take_status());
+    prof_.finish(st, NcPhase::LmHead, T);
+
     // Commit non-verify sequence lengths (verify sequences commit via accept_spec)
     for (const NcSeqInput& s : seqs) {
+        if (!s.tokens.empty()) pool_->replay_done(s.slot);
         if (!s.verify && !s.tokens.empty()) {
             pool_->commit_tokens(s.slot, pool_->seq_len(s.slot) + static_cast<uint32_t>(s.tokens.size()));
         }
@@ -734,73 +896,16 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
     return Status::Ok();
 }
 
-Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int32_t> out_drafts) {
-    if (!mtp_enabled_ || !weights_->mtp.valid) {
-        return Status::Err(ErrorCode::Unsupported, "NemoChonkGraph::mtp_forward: MTP disabled");
-    }
-    if (seqs.empty()) return Status::Ok();
-
-    auto* p_tok_ids  = static_cast<int32_t*>(desc_tok_ids_.host_ptr);
-    auto* p_tok_pos  = static_cast<int32_t*>(desc_tok_pos_.host_ptr);
-    auto* p_tok_slot = static_cast<int32_t*>(desc_tok_slot_.host_ptr);
-    auto* p_h_code   = static_cast<int32_t*>(desc_src_code_.host_ptr);
-
-    uint32_t T = 0;
-    uint32_t max_ctx = 0;
-    std::vector<uint32_t> draft_rows;
-    std::vector<uint32_t> next_prev_last(seqs.size(), 0u);
-
-    for (uint32_t si = 0; si < static_cast<uint32_t>(seqs.size()); ++si) {
-        const NcMtpSeq& s = seqs[si];
-        if (s.tokens.empty()) continue;
-        const uint32_t n = static_cast<uint32_t>(s.tokens.size());
-        if (T + n > max_tokens_) {
-            return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds max_tokens");
-        }
-        NCG_TRY(pool_->ensure_capacity(s.slot, s.pos0 + n));
-        for (uint32_t j = 0; j < n; ++j) {
-            const uint32_t t = T + j;
-            p_tok_ids[t]  = s.tokens[j];
-            p_tok_pos[t]  = static_cast<int32_t>(s.pos0 + j);
-            p_tok_slot[t] = static_cast<int32_t>(s.slot);
-            if (s.from_staged_h) {
-                p_h_code[t] = -static_cast<int32_t>(s.staged_h_row0 + j) - 1;
-            } else if (s.h_row >= 0) {
-                p_h_code[t] = s.h_row + static_cast<int32_t>(j);
-            } else {
-                const uint32_t prev_r = (s.prev_seq < mtp_prev_last_.size()) ? mtp_prev_last_[s.prev_seq] : 0u;
-                p_h_code[t] = -static_cast<int32_t>(prev_r) - 1;
-            }
-        }
-        next_prev_last[si] = T + n - 1u;
-        if (s.want_draft) draft_rows.push_back(T + n - 1u);
-        T += n;
-        max_ctx = std::max(max_ctx, s.pos0 + n);
-    }
-    if (T == 0) return Status::Ok();
-    if (out_drafts.size() < draft_rows.size()) {
-        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: out_drafts too small");
-    }
-
+void NemoChonkGraph::encode_mtp_step(BufferView tok_ids, uint32_t T, uint32_t prev_rows, uint32_t max_ctx,
+                                     uint32_t R_draft, BufferView argmax_out, bool exact_rows) {
     const uint32_t D = cfg_.dim;
-    const uint32_t R_draft = static_cast<uint32_t>(draft_rows.size());
-    if (R_draft > max_logits_rows_) {
-        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds max_logits_rows");
-    }
-    if (R_draft > 0) {
-        auto* p_dc = static_cast<int32_t*>(desc_draft_code_.host_ptr);
-        for (uint32_t i = 0; i < R_draft; ++i) p_dc[i] = static_cast<int32_t>(draft_rows[i]);
-    }
-    const bool exact_rows = ecfg_.strict_rows_exact || (T <= kExactMaxRows);
     const NcMtpWeights& mw = weights_->mtp;
     MetalCommandStream& st = *stream_;
 
-    NCG_TRY(st.begin_frame());
-
     // en = rmsnorm(embed[tok], norm_e), hn = rmsnorm(h, norm_h)
-    kernels_.embed_gather(st, desc_tok_ids_.view(), weights_->embed, ws_mtp_en_.view(), T, D, cfg_.vocab_size);
-    kernels_.gather_rows_bf16(st, ws_h_final_.view(), last_trunk_rows_, ws_mtp_hnext_.view(), last_mtp_rows_,
-                              desc_src_code_.view(), ws_mtp_hn_.view(), T, D);
+    kernels_.embed_gather(st, tok_ids, weights_->embed, ws_mtp_en_.view(), T, D, cfg_.vocab_size);
+    kernels_.gather_rows_bf16(st, ws_h_final_.view(), last_trunk_rows_, ws_mtp_hnext_.view(), prev_rows,
+                              desc_rows(desc_src_code_), ws_mtp_hn_.view(), T, D);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
     kernels_.rmsnorm_bf16(st, ws_mtp_en_.view(), mw.norm_e, ws_mtp_en_.view(), T, D, cfg_.rms_norm_eps);
@@ -842,25 +947,123 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
     if (R_draft > 0) {
         st.stage_barrier(StageBarrier::DispatchToDispatch);
         kernels_.gather_rows_bf16(st, ws_mtp_hnext_.view(), T, BufferView{}, 0u,
-                                  desc_draft_code_.view(), ws_logit_in_.view(), R_draft, D);
+                                  desc_rows(desc_draft_code_), ws_logit_in_.view(), R_draft, D);
         st.stage_barrier(StageBarrier::DispatchToDispatch);
-        kernels_.bf16_linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
-                             R_draft, cfg_.vocab_size, D, /*out_f32=*/true, true);
+        if (draft_blocks_.valid()) {
+            kernels_.draft_head_gemv(st, ws_logit_in_.view(), draft_blocks_.view(), draft_scales_.view(),
+                                     ws_logits_.view(), R_draft, cfg_.vocab_size, D);
+        } else {
+            kernels_.bf16_linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
+                                 R_draft, cfg_.vocab_size, D, /*out_f32=*/true, true);
+        }
         st.stage_barrier(StageBarrier::DispatchToDispatch);
-        kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), R_draft, cfg_.vocab_size);
+        kernels_.argmax_f32(st, ws_logits_.view(), argmax_out, R_draft, cfg_.vocab_size);
+    }
+}
+
+Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int32_t> out_drafts,
+                                   uint32_t chain_depth) {
+    if (!mtp_enabled_ || !weights_->mtp.valid) {
+        return Status::Err(ErrorCode::Unsupported, "NemoChonkGraph::mtp_forward: MTP disabled");
+    }
+    if (seqs.empty()) return Status::Ok();
+    if (chain_depth == 0u || chain_depth > kMaxMtpDepth) {
+        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: bad chain depth");
+    }
+
+    auto* p_tok_ids  = static_cast<int32_t*>(desc_tok_ids_.host_ptr);
+    auto* p_tok_pos  = static_cast<int32_t*>(desc_tok_pos_.host_ptr);
+    auto* p_tok_slot = static_cast<int32_t*>(desc_tok_slot_.host_ptr);
+    auto* p_h_code   = static_cast<int32_t*>(desc_src_code_.host_ptr);
+
+    uint32_t T = 0;
+    uint32_t max_ctx = 0;
+    std::vector<uint32_t> draft_rows;
+    std::vector<uint32_t> next_prev_last(seqs.size(), 0u);
+
+    for (uint32_t si = 0; si < static_cast<uint32_t>(seqs.size()); ++si) {
+        const NcMtpSeq& s = seqs[si];
+        if (s.tokens.empty()) continue;
+        const uint32_t n = static_cast<uint32_t>(s.tokens.size());
+        if (T + n > max_tokens_) {
+            return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds max_tokens");
+        }
+        NCG_TRY(pool_->ensure_writable(s.slot, s.pos0, s.pos0 + n + (s.want_draft ? chain_depth - 1u : 0u)));
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t t = T + j;
+            p_tok_ids[t]  = s.tokens[j];
+            p_tok_pos[t]  = static_cast<int32_t>(s.pos0 + j);
+            p_tok_slot[t] = static_cast<int32_t>(s.slot);
+            if (s.from_staged_h) {
+                p_h_code[t] = -static_cast<int32_t>(s.staged_h_row0 + j) - 1;
+            } else if (s.h_row >= 0) {
+                p_h_code[t] = s.h_row + static_cast<int32_t>(j);
+            } else {
+                const uint32_t prev_r = (s.prev_seq < mtp_prev_last_.size()) ? mtp_prev_last_[s.prev_seq] : 0u;
+                p_h_code[t] = -static_cast<int32_t>(prev_r) - 1;
+            }
+        }
+        next_prev_last[si] = T + n - 1u;
+        if (s.want_draft) draft_rows.push_back(T + n - 1u);
+        T += n;
+        max_ctx = std::max(max_ctx, s.pos0 + n);
+    }
+    if (T == 0) return Status::Ok();
+    if (draft_rows.empty()) chain_depth = 1u;
+    if (out_drafts.size() < draft_rows.size() * chain_depth) {
+        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: out_drafts too small");
+    }
+
+    const uint32_t R_draft = static_cast<uint32_t>(draft_rows.size());
+    if (R_draft * chain_depth > max_logits_rows_ || (chain_depth > 1u && R_draft > kMaxBatchSeqs)) {
+        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds max_logits_rows");
+    }
+    if (R_draft > 0) {
+        auto* p_dc = static_cast<int32_t*>(desc_draft_code_.host_ptr);
+        for (uint32_t i = 0; i < R_draft; ++i) p_dc[i] = static_cast<int32_t>(draft_rows[i]);
+    }
+    const bool exact_rows = ecfg_.strict_rows_exact || (T <= kExactMaxRows);
+    moe_force_simt_ = false;
+    MetalCommandStream& st = *stream_;
+    prof_.begin(/*prefill=*/T > R_draft * kExactMaxRows);
+
+    NCG_TRY(st.begin_frame());
+    encode_mtp_step(desc_tok_ids_.view(), T, last_mtp_rows_, max_ctx, R_draft, ws_argmax_.view(), exact_rows);
+
+    // Later depths: one row per drafting sequence. Only positions and row indices come from the CPU; token ids
+    // are the previous depth's argmax and hidden rows are the previous depth's output.
+    for (uint32_t depth = 1u; depth < chain_depth; ++depth) {
+        st.stage_barrier(StageBarrier::DispatchToDispatch);
+        const uint32_t off = desc_chain0_ + (depth - 1u) * kMaxBatchSeqs;
+        auto* p_dc = static_cast<int32_t*>(desc_draft_code_.host_ptr);
+        for (uint32_t i = 0; i < R_draft; ++i) {
+            const uint32_t src = draft_rows[i];
+            p_tok_pos[off + i]  = p_tok_pos[src] + static_cast<int32_t>(depth);
+            p_tok_slot[off + i] = p_tok_slot[src];
+            p_h_code[off + i]   = -static_cast<int32_t>(depth == 1u ? src : i) - 1;
+            p_dc[off + i]       = static_cast<int32_t>(i);
+        }
+        desc_off_ = off;
+        encode_mtp_step(ws_argmax_.view(uint64_t(depth - 1u) * R_draft * 4u), R_draft, depth == 1u ? T : R_draft,
+                        max_ctx + depth, R_draft, ws_argmax_.view(uint64_t(depth) * R_draft * 4u),
+                        ecfg_.strict_rows_exact || (R_draft <= kExactMaxRows));
+        desc_off_ = 0u;
     }
 
     uint64_t ev = 0;
     NCG_TRY(st.commit(&ev));
     NCG_TRY(st.wait_event(ev));
+    NCG_TRY(prof_.take_status());
+    prof_.finish(st, NcPhase::LmHead, 0u);
 
     if (R_draft > 0) {
         const auto* ids = static_cast<const int32_t*>(ws_argmax_.host_ptr);
-        for (uint32_t i = 0; i < R_draft; ++i) out_drafts[i] = ids[i];
+        for (uint32_t i = 0; i < R_draft * chain_depth; ++i) out_drafts[i] = ids[i];
     }
 
     last_logit_rows_ = R_draft;
-    last_mtp_rows_   = T;
+    last_mtp_rows_   = chain_depth > 1u ? R_draft : T;
+    if (chain_depth > 1u) next_prev_last.clear();  // row i now belongs to drafting sequence i
     mtp_prev_last_   = std::move(next_prev_last);
     return Status::Ok();
 }
@@ -1367,7 +1570,8 @@ struct NemoChonkEngine::Impl {
             const bool has_catchup = !j.catchup_toks.empty() &&
                                      (j.catchup_h.size() == j.catchup_toks.size() * row_bytes);
             const uint32_t first_mtp_pos = has_catchup ? j.catchup_pos0 : j.pos0;
-            if (first_mtp_pos > j.s->mtp_kv_pos) {
+            if (first_mtp_pos > j.s->mtp_kv_pos &&
+                graph->state_pool().ensure_writable(j.s->slot, j.s->mtp_kv_pos, first_mtp_pos).ok()) {
                 graph->state_pool().clear_dsa_layer_range(
                     j.s->slot, graph->config().num_dsa, j.s->mtp_kv_pos, first_mtp_pos);
             }
@@ -1403,8 +1607,17 @@ struct NemoChonkEngine::Impl {
             mtp_neural_draft_calls.fetch_add(1u, std::memory_order_relaxed);
         }
 
-        std::vector<int32_t> drafts(n_want, 0);
-        Status st = graph->mtp_forward(req, drafts);
+        // All-greedy rounds can draft every depth in one command buffer. Sampled sequences need CPU-side
+        // distributions between depths, and sequences at the context limit stop early, so both use the loop below.
+        bool chain = graph->w7_flags().mtp_chain && spec_k > 1u && n_want > 0u;
+        for (const MtpJob& j : jobs) {
+            if (!j.want || j.toks.empty()) continue;
+            const uint32_t last = j.pos0 + static_cast<uint32_t>(j.toks.size()) - 1u;
+            if (seq_is_sampled(*j.s) || last + spec_k + 1u >= ecfg.max_model_len) chain = false;
+        }
+        const uint32_t depth_now = chain ? spec_k : 1u;
+        std::vector<int32_t> drafts(size_t(n_want) * depth_now, 0);
+        Status st = graph->mtp_forward(req, drafts, depth_now);
         if (!st.ok()) {
             for (auto& j : jobs) {
                 j.s->ndraft                 = 0;
@@ -1422,6 +1635,20 @@ struct NemoChonkEngine::Impl {
             }
         }
         if (n_want == 0u) return;
+
+        if (chain) {
+            const double draft_ms = ms_since(t_mtp0);
+            uint32_t     i        = 0;
+            for (MtpJob& j : jobs) {
+                if (!j.want || j.toks.empty()) continue;
+                for (uint32_t d = 0; d < spec_k; ++d) j.s->vin[1u + d] = drafts[size_t(d) * n_want + i];
+                j.s->ndraft                 = spec_k;
+                j.s->round_used_sampled_win = false;
+                j.s->last_draft_ms          = draft_ms;
+                ++i;
+            }
+            return;
+        }
 
         const uint32_t V = graph->vocab_size();
         std::vector<ActiveSeq*> live;
@@ -1573,6 +1800,17 @@ struct NemoChonkEngine::Impl {
         return Status::Ok();
     }
 
+    void note_prefix_hit(ActiveSeq& s, uint32_t n, armature::cache::RecurrentEntryMeta meta) {
+        s.prefill_pos     = n;
+        s.m.cached_tokens = n;
+        s.mtp_kv_pos      = n - 1u;
+        if (graph->mtp_enabled() && meta.extra_meta.size() == size_t(graph->config().dim) * sizeof(uint16_t)) {
+            s.pending_mtp_h     = std::move(meta.extra_meta);
+            s.has_pending_mtp_h = true;
+        }
+        prefix_hits_toks.fetch_add(n, std::memory_order_relaxed);
+    }
+
     void admit_seq_prefix_cache(ActiveSeq& s) {
         const uint32_t plen = static_cast<uint32_t>(s.req.prompt_tokens.size());
         const uint32_t pt   = graph->state_pool().page_tokens();
@@ -1595,6 +1833,32 @@ struct NemoChonkEngine::Impl {
         prefix_queries_toks.fetch_add(plen, std::memory_order_relaxed);
         if (plen <= pt) return;
 
+        NcStatePool& pool = graph->state_pool();
+        const std::span<const int32_t> prompt(s.req.prompt_tokens);
+        size_t l1 = pool.snapshots_enabled() ? pool.find_snapshot(prompt, plen - 1u) : 0u;
+        if (l1 > 0u && prefix_cache.is_open()) {
+            // Read L2 only for a longer prefix than L1 already has.
+            for (size_t n = ((plen - 1u) / pt) * pt; n > l1; n -= pt) {
+                if (prefix_cache.contains(prompt.first(n))) {
+                    l1 = 0u;
+                    break;
+                }
+            }
+        }
+        if (l1 > 0u) {
+            armature::cache::RecurrentEntryMeta meta;
+            bool pinned = false;
+            if (pool.restore_snapshot(s.slot, prompt.first(l1), &meta, &pinned).ok()) {
+                note_prefix_hit(s, static_cast<uint32_t>(l1), std::move(meta));
+                if (l1 == s.sys_snap_target && !pinned) {
+                    (void)pool.pin_snapshot(prompt.first(l1));
+                    if (prefix_cache.is_open()) (void)prefix_cache.pin(prompt.first(l1));
+                }
+                return;
+            }
+        }
+        if (!prefix_cache.is_open()) return;
+
         armature::cache::RecurrentPrefixMatch match{};
         Status lst = prefix_cache.lookup_longest(s.req.prompt_tokens, plen - 1u, &match);
         if (!lst.ok() || match.matched_tokens == 0u || (match.matched_tokens % pt) != 0u ||
@@ -1608,20 +1872,16 @@ struct NemoChonkEngine::Impl {
             return;
         }
 
-        s.prefill_pos      = m_toks;
-        s.m.cached_tokens  = m_toks;
-        s.mtp_kv_pos       = m_toks - 1u;
-        const size_t hbytes = size_t(graph->config().dim) * sizeof(uint16_t);
-        if (graph->mtp_enabled() && match.meta.extra_meta.size() == hbytes) {
-            s.pending_mtp_h     = match.meta.extra_meta;
-            s.has_pending_mtp_h = true;
+        if (pool.snapshots_enabled()) {
+            (void)pool.capture_snapshot(s.slot, prompt.first(m_toks), match.meta,
+                                        match.pinned || m_toks == s.sys_snap_target);
         }
+        note_prefix_hit(s, m_toks, std::move(match.meta));
 
         if (s.sys_snap_target > 0u && m_toks == s.sys_snap_target && !match.pinned) {
             (void)prefix_cache.pin(std::span<const int32_t>(s.req.prompt_tokens.data(), s.sys_snap_target));
         }
 
-        prefix_hits_toks.fetch_add(m_toks, std::memory_order_relaxed);
         if (match.from_ssd) {
             ssd_hits.fetch_add(1u, std::memory_order_relaxed);
             ssd_read_bytes.fetch_add(match.ssd_bytes, std::memory_order_relaxed);
@@ -1635,11 +1895,6 @@ struct NemoChonkEngine::Impl {
         const bool is_full = (s.full_snap_target > 0u && pos_done == s.full_snap_target);
         if (!is_sys && !is_full) return;
 
-        const size_t nbytes = graph->state_pool().prefix_snapshot_bytes(pos_done);
-        if (nbytes == 0u) return;
-        snap_staging.resize(nbytes);
-        if (!graph->state_pool().export_prefix_snapshot(s.slot, pos_done, snap_staging).ok()) return;
-
         armature::cache::RecurrentEntryMeta meta{};
         meta.user_meta[0] = pos_done;
         meta.user_meta[1] = graph->mtp_enabled() ? 1u : 0u;
@@ -1647,8 +1902,28 @@ struct NemoChonkEngine::Impl {
             s.pending_mtp_h.size() <= armature::cache::kRecurrentMaxExtraMetaBytes) {
             meta.extra_meta = s.pending_mtp_h;
         }
-        (void)prefix_cache.put(std::span<const int32_t>(s.req.prompt_tokens.data(), pos_done),
+        const std::span<const int32_t> toks(s.req.prompt_tokens.data(), pos_done);
+        if (graph->state_pool().snapshots_enabled()) {
+            (void)graph->state_pool().capture_snapshot(s.slot, toks, meta, /*pinned=*/is_sys);
+        }
+        if (!prefix_cache.is_open()) return;
+
+        // Serialize the DSA pages only for the tiers that need bytes (SSD, or the rollback RAM tier).
+        const size_t nbytes = graph->state_pool().prefix_snapshot_bytes(pos_done);
+        if (nbytes == 0u) return;
+        snap_staging.resize(nbytes);
+        if (!graph->state_pool().export_prefix_snapshot(s.slot, pos_done, snap_staging).ok()) return;
+
+        (void)prefix_cache.put(toks,
                                snap_staging, meta, /*pinned=*/is_sys);
+    }
+
+    // Context copy costs no draft forward, so it can also run with a few concurrent sequences, where neural MTP
+    // is bypassed. It stops where NAX batch decode starts: verify rows need the rows-exact kernels.
+    bool batch_allows_copy_only(uint32_t n) const noexcept {
+        const NcW7Flags& f = graph->w7_flags();
+        return f.batch_cc && spec_k > 0u && n > 1u && runtime_spec.load(std::memory_order_relaxed) &&
+               (!f.batch_nax || ecfg.strict_rows_exact || n < kNcBatchNaxMinSeqs);
     }
 
     void step_once() {
@@ -1691,7 +1966,7 @@ struct NemoChonkEngine::Impl {
             }
         }
 
-        // 2. Decode / verify step over all decoding slots (ALWAYS rows-exact!)
+        // 2. Decode / verify step over all decoding slots (rows-exact, except plain decode of large batches)
         const uint32_t active_batch_seqs = count_effective_concurrent_seqs();
         const bool     guard_on          = nc_batch_mtp_guard_enabled();
         const bool     batch_allows_mtp  = nc_batch_allows_mtp(
@@ -1704,7 +1979,9 @@ struct NemoChonkEngine::Impl {
 
         for (ActiveSeq& s : seqs) {
             if (!s.active || s.prefilling) continue;
-            const bool     can_spec = batch_allows_mtp && seq_can_spec(s);
+            const bool     can_spec = seq_can_spec(s) &&
+                (batch_allows_mtp || (batch_allows_copy_only(active_batch_seqs) &&
+                                      (s.draft_from_context_copy || s.draft_from_recycler)));
             const bool     do_spec  = can_spec && s.ndraft > 0u;
             const uint32_t base_len = graph->state_pool().seq_len(s.slot);
             if (do_spec && base_len + 1u + s.ndraft <= ecfg.max_model_len) {
@@ -1749,7 +2026,11 @@ struct NemoChonkEngine::Impl {
         if (!dec_who.empty()) {
             const auto t0 = Clock::now();
             NcForwardResult res;
-            Status st = graph->forward(dec_in, all_greedy, /*force_rows_exact=*/true, &res);
+            const bool any_verify = std::any_of(dec_in.begin(), dec_in.end(),
+                                                [](const NcSeqInput& in) { return in.verify; });
+            const bool batch_nax  = graph->w7_flags().batch_nax && !ecfg.strict_rows_exact && !any_verify &&
+                                    dec_in.size() >= kNcBatchNaxMinSeqs;
+            Status st = graph->forward(dec_in, all_greedy, /*force_rows_exact=*/!batch_nax, &res);
             const auto   dt     = Clock::now() - t0;
             const double dec_ms = std::chrono::duration<double, std::milli>(dt).count();
             gpu_step_ns.fetch_add(
@@ -1849,7 +2130,8 @@ struct NemoChonkEngine::Impl {
                             const uint32_t cur_batch = count_effective_concurrent_seqs();
                             const bool can_mtp_now = seq_can_spec(s) &&
                                 nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on);
-                            if (can_mtp_now && try_trainfree_draft(s)) {
+                            if ((can_mtp_now || (seq_can_spec(s) && batch_allows_copy_only(cur_batch))) &&
+                                try_trainfree_draft(s)) {
                                 // ContextCopyDrafter hit: bypass neural mtp_forward and queue catch-up rows!
                                 append_mtp_catchup(s, dec_base_len[i], emitted, h_span);
                             } else if (can_mtp_now) {
@@ -1882,7 +2164,8 @@ struct NemoChonkEngine::Impl {
                             const uint32_t cur_batch = count_effective_concurrent_seqs();
                             const bool can_mtp_now = seq_can_spec(s) &&
                                 nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on);
-                            if (can_mtp_now && try_trainfree_draft(s)) {
+                            if ((can_mtp_now || (seq_can_spec(s) && batch_allows_copy_only(cur_batch))) &&
+                                try_trainfree_draft(s)) {
                                 append_mtp_catchup(s, dec_base_len[i], std::span<const int32_t>(&tok, 1u), h_span);
                             } else if (can_mtp_now) {
                                 MtpJob mj{};
@@ -2011,7 +2294,8 @@ struct NemoChonkEngine::Impl {
                             if (nxt < plen) pf_mtp_toks.push_back(pf->req.prompt_tokens[nxt]);
                             else pf_mtp_toks.push_back(first_tok);
                         }
-                        if (want_draft && try_trainfree_draft(*pf)) {
+                        const bool copy_only = seq_can_spec(*pf) && batch_allows_copy_only(cur_batch_seqs);
+                        if ((want_draft || copy_only) && try_trainfree_draft(*pf)) {
                             const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
                             const auto   h0        = graph->trunk_hidden_row_bytes(0u);
                             append_mtp_catchup(*pf, pos0, pf_mtp_toks,
@@ -2097,7 +2381,8 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.min_cache_tokens = nc_min_cache_tokens();
     if (want_prefix) {
         armature::cache::RecurrentPrefixCacheConfig pcfg{};
-        pcfg.ram_max_bytes       = cfg.ram_cache_max_bytes;
+        const bool cow           = m.graph->state_pool().snapshots_enabled();
+        pcfg.ram_max_bytes       = cow ? 0u : cfg.ram_cache_max_bytes;  // L1 lives in the state pool
         pcfg.ssd_dir             = want_ssd ? cfg.ssd_cache_dir : std::string{};
         pcfg.ssd_max_bytes       = want_ssd ? cfg.ssd_cache_max_bytes : 0u;
         pcfg.max_pinned_fraction = 0.50;
@@ -2105,9 +2390,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
         pcfg.family              = "nemochonk";
         pcfg.build_fp            = compute_nc_cache_fingerprint(
             cfg, info, m.graph->state_pool().page_tokens(), m.graph->mtp_enabled());
-        NCG_TRY(m.prefix_cache.open(pcfg));
-        m.prefix_cache_on = m.prefix_cache.is_open();
-        ssd_cache_active  = m.prefix_cache_on && want_ssd;
+        if (!cow || want_ssd) NCG_TRY(m.prefix_cache.open(pcfg));
+        m.prefix_cache_on = cow || m.prefix_cache.is_open();
+        ssd_cache_active  = m.prefix_cache.is_open() && want_ssd;
     }
 
     const uint32_t nslots = m.graph->state_pool().num_slots();
@@ -2188,6 +2473,7 @@ void NemoChonkEngine::stop() {
         }
     }
     if (nc_profile_enabled()) {
+        if (impl_->graph) impl_->graph->profiler().print(stderr);
         const NcResearchStats rs = research_stats();
         std::fprintf(stderr,
                      "[nc-profile] early_reject: triggers=%llu/%llu saved_rows=%llu | "
@@ -2310,8 +2596,20 @@ bool NemoChonkEngine::prefix_cache_enabled() const noexcept {
 }
 
 armature::cache::RecurrentPrefixStats NemoChonkEngine::prefix_cache_stats() const {
-    return (impl_ && impl_->prefix_cache_on) ? impl_->prefix_cache.stats()
-                                             : armature::cache::RecurrentPrefixStats{};
+    armature::cache::RecurrentPrefixStats r{};
+    if (!impl_ || !impl_->prefix_cache_on) return r;
+    if (impl_->prefix_cache.is_open()) r = impl_->prefix_cache.stats();
+    if (impl_->graph->state_pool().snapshots_enabled()) {
+        // The RAM tier is the state pool's shared-page snapshots; the armature cache only runs the SSD tier.
+        const NcSnapshotStats l1 = impl_->graph->state_pool().snapshot_stats();
+        r.ram_hits         = l1.hits;
+        r.ram_entries      = l1.entries;
+        r.ram_bytes        = l1.bytes;
+        r.ram_pinned_bytes = l1.pinned_bytes;
+        r.ram_evictions    = l1.evictions;
+        r.entries          = std::max(r.entries, l1.entries);
+    }
+    return r;
 }
 
 size_t NemoChonkEngine::leading_system_tokens(std::span<const int32_t> prompt_ids) const noexcept {

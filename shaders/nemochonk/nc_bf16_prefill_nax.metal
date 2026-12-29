@@ -15,7 +15,7 @@ static inline bfloat nc_nax_bf(float x) {
 }
 
 template <typename CT>
-static inline void nc_dense_epilogue(thread CT& ct, device void* y, constant NcGemvParams& p, uint m0, uint n0) {
+static inline void nc_dense_epilogue(thread CT& ct, device void* y, thread const NcGemvParams& p, uint m0, uint n0) {
     _Pragma("clang loop unroll(full)")
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
         if (!ct.is_valid_element(i)) continue;
@@ -37,7 +37,7 @@ static inline void nc_bf16_gemm_nax_impl(
     device bfloat*         X,
     device bfloat*         W,
     device void*           Y,
-    constant NcGemvParams& p,
+    thread const NcGemvParams& p,
     uint2                  tg)
 {
     const uint m0 = tg.y * uint(BM);
@@ -95,7 +95,8 @@ kernel void nc_bf16_gemm_nax_64x64(
     constant NcGemvParams& p  [[buffer(3)]],
     uint2                  tg [[threadgroup_position_in_grid]])
 {
-    nc_bf16_gemm_nax_impl<64, 64, 4>(X, W, Y, p, tg);
+    const NcGemvParams lp = p;
+    nc_bf16_gemm_nax_impl<64, 64, 4>(X, W, Y, lp, tg);
 }
 
 // Grid: (ceil(N / 64), ceil(M / 16)) x 128 threads (4 simdgroups)
@@ -106,5 +107,62 @@ kernel void nc_bf16_gemm_nax_16x64(
     constant NcGemvParams& p  [[buffer(3)]],
     uint2                  tg [[threadgroup_position_in_grid]])
 {
-    nc_bf16_gemm_nax_impl<16, 64, 4>(X, W, Y, p, tg);
+    const NcGemvParams lp = p;
+    nc_bf16_gemm_nax_impl<16, 64, 4>(X, W, Y, lp, tg);
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// W7 fused GDP input projections: one dispatch covers the N-tiles of all six weights. Each tile runs the same
+// impl as `nc_bf16_gemm_nax_*`; q, k, v are written straight into the packed [rows, q + k + v] conv input.
+// Grid: (sum_i ceil(n_i / 64), ceil(rows / BM)) x 128 threads
+// ---------------------------------------------------------------------------------------------------------
+template <int BM>
+static inline void nc_gdp_proj_fused_impl(
+    device bfloat* X, device bfloat* Wq, device bfloat* Wk, device bfloat* Wv,
+    device bfloat* Wg, device bfloat* Wd, device bfloat* Wb,
+    device ushort* qkv, device ushort* gate, device ushort* decay, device ushort* beta,
+    constant NcGdpProjParams& p, uint2 tg)
+{
+    const uint qkv_stride = p.n_q + p.n_k + p.n_v;
+    const uint n[6] = {p.n_q, p.n_k, p.n_v, p.n_gate, p.n_decay, p.n_beta};
+    uint nt = tg.x;
+    uint which = 0u;
+    while (which < 6u && nt >= (n[which] + 63u) / 64u) {
+        nt -= (n[which] + 63u) / 64u;
+        ++which;
+    }
+    if (which >= 6u) return;
+
+    device bfloat* W = Wq;
+    device ushort* Y = qkv;
+    uint ys = qkv_stride;
+    switch (which) {
+        case 0u: break;
+        case 1u: W = Wk; Y = qkv + p.n_q; break;
+        case 2u: W = Wv; Y = qkv + p.n_q + p.n_k; break;
+        case 3u: W = Wg; Y = gate;  ys = p.n_gate;  break;
+        case 4u: W = Wd; Y = decay; ys = p.n_decay; break;
+        default: W = Wb; Y = beta;  ys = p.n_beta;  break;
+    }
+    const NcGemvParams lp = {n[which], p.k, p.rows, p.k, ys, 0u, 0u, 0u};
+    nc_bf16_gemm_nax_impl<BM, 64, 4>(X, W, reinterpret_cast<device void*>(Y), lp, uint2(nt, tg.y));
+}
+
+#define NC_GDP_PROJ_FUSED_ARGS    \
+    device bfloat* X [[buffer(0)]], device bfloat* Wq [[buffer(1)]], device bfloat* Wk [[buffer(2)]], \
+    device bfloat* Wv [[buffer(3)]], device bfloat* Wg [[buffer(4)]], device bfloat* Wd [[buffer(5)]], \
+    device bfloat* Wb [[buffer(6)]], device ushort* qkv [[buffer(7)]], device ushort* gate [[buffer(8)]], \
+    device ushort* decay [[buffer(9)]], device ushort* beta [[buffer(10)]], \
+    constant NcGdpProjParams& p [[buffer(11)]], uint2 tg [[threadgroup_position_in_grid]]
+
+kernel void nc_gdp_proj_fused_nax_64x64(NC_GDP_PROJ_FUSED_ARGS)
+{
+    nc_gdp_proj_fused_impl<64>(X, Wq, Wk, Wv, Wg, Wd, Wb, qkv, gate, decay, beta, p, tg);
+}
+
+kernel void nc_gdp_proj_fused_nax_16x64(NC_GDP_PROJ_FUSED_ARGS)
+{
+    nc_gdp_proj_fused_impl<16>(X, Wq, Wk, Wv, Wg, Wd, Wb, qkv, gate, decay, beta, p, tg);
+}
+
+#undef NC_GDP_PROJ_FUSED_ARGS

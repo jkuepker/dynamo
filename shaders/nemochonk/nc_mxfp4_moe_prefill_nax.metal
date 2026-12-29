@@ -29,6 +29,8 @@ static inline void nc_moe_nax_split(float x, thread bfloat& hi, thread bfloat& l
 //      sorted_pairs[P]      U32 pair indices grouped by expert
 //      tiles[max_tiles]     uint2 {eid, m0_in_sorted}
 //      meta[4]              U32: meta[0] = total_tiles
+//      ind[2 * num_windows] packed MTLDispatchThreadgroupsIndirectArguments: {stage1, stage2} per window
+//                           (only when win_tiles > 0; windows past the last tile get zero threadgroups)
 // Grid: (1) x 512 threads
 // ---------------------------------------------------------------------------------------------------------
 kernel void nc_mxfp4_moe_bucket(
@@ -37,7 +39,8 @@ kernel void nc_mxfp4_moe_bucket(
     device uint*          sorted_pairs [[buffer(2)]],
     device uint2*         tiles        [[buffer(3)]],
     device uint*          meta         [[buffer(4)]],
-    constant NcMoeParams& p            [[buffer(5)]],
+    device uint*          ind          [[buffer(5)]],
+    constant NcMoeParams& p            [[buffer(6)]],
     uint                  tid          [[thread_index_in_threadgroup]],
     uint                  sg           [[simdgroup_index_in_threadgroup]],
     uint                  lane         [[thread_index_in_simdgroup]])
@@ -105,7 +108,21 @@ kernel void nc_mxfp4_moe_bucket(
     if (tid == 0u) {
         uint tot_t = 0u;
         for (uint w = 0u; w < 16u; ++w) tot_t += s_sg_tot[w];
-        meta[0] = min(tot_t, p.max_tiles);
+        const uint total = min(tot_t, p.max_tiles);
+        meta[0] = total;
+        if (p.win_tiles > 0u) {
+            const uint nwin = (p.max_tiles + p.win_tiles - 1u) / p.win_tiles;
+            for (uint w = 0u; w < nwin; ++w) {
+                const uint base = w * p.win_tiles;
+                const uint cnt_w = (total > base) ? min(total - base, p.win_tiles) : 0u;
+                ind[w * 6u + 0u] = (p.n_inter + 63u) / 64u;
+                ind[w * 6u + 1u] = cnt_w;
+                ind[w * 6u + 2u] = 1u;
+                ind[w * 6u + 3u] = (p.k_in + 63u) / 64u;
+                ind[w * 6u + 4u] = cnt_w;
+                ind[w * 6u + 5u] = 1u;
+            }
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -121,7 +138,8 @@ kernel void nc_mxfp4_moe_bucket(
 
 // ---------------------------------------------------------------------------------------------------------
 // 2. Grouped MXFP4 MoE NAX Stage 1:
-//    inter_f32[pair, n] = clamped_relu2(x[tok] @ W1[eid, n]^T, clamp_scale)
+//    inter_f32[row, n] = clamped_relu2(x[tok] @ W1[eid, n]^T, clamp_scale)
+//    row = pair (win_tiles == 0) or (tile - win_base) * 32 + row_in_tile (bounded window)
 //    BM = 32, BN = 64, BK = 32, 4 simdgroups (128 threads)
 //    Grid: (ceil(n_inter / 64), max_tiles) x 128 threads
 // ---------------------------------------------------------------------------------------------------------
@@ -142,8 +160,9 @@ kernel void nc_mxfp4_moe_nax_stage1(
     threadgroup bfloat sW[64 * 32];
     threadgroup uint   s_pair[32];
 
-    if (tg.y >= meta[0]) return;
-    const uint2 tile = tiles[tg.y];
+    const uint ti = p.win_base + tg.y;
+    if (ti >= meta[0]) return;
+    const uint2 tile = tiles[ti];
     const uint eid   = tile.x;
     const uint m0    = tile.y;
     const uint m_end = offs[eid + 1u];
@@ -215,13 +234,14 @@ kernel void nc_mxfp4_moe_nax_stage1(
         const uint r = uint(c[1]);
         if (r >= m_cnt || n >= p.n_inter) continue;
         const uint pr = s_pair[r];
-        inter[ulong(pr) * p.n_inter + n] = nc_clamped_relu2_f32(acc[i], p.clamp_scale);
+        const uint ir = (p.win_tiles > 0u) ? (tg.y * 32u + r) : pr;
+        inter[ulong(ir) * p.n_inter + n] = nc_clamped_relu2_f32(acc[i], p.clamp_scale);
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // 3. Grouped MXFP4 MoE NAX Stage 2 (hi + lo BF16 split of F32 inter -> F32 part):
-//    part_f32[pair, n] = inter_f32[pair] @ W2[eid, n]^T
+//    part_f32[pair, n] = inter_f32[pair] @ W2[eid, n]^T   (hi half only when s2_single != 0)
 //    BM = 32, BN = 64, BK = 32, 4 simdgroups (128 threads)
 //    Grid: (ceil(k_in / 64), max_tiles) x 128 threads
 // ---------------------------------------------------------------------------------------------------------
@@ -243,8 +263,9 @@ kernel void nc_mxfp4_moe_nax_stage2(
     threadgroup bfloat sW[64 * 32];
     threadgroup uint   s_pair[32];
 
-    if (tg.y >= meta[0]) return;
-    const uint2 tile = tiles[tg.y];
+    const uint ti = p.win_base + tg.y;
+    if (ti >= meta[0]) return;
+    const uint2 tile = tiles[ti];
     const uint eid   = tile.x;
     const uint m0    = tile.y;
     const uint m_end = offs[eid + 1u];
@@ -281,7 +302,8 @@ kernel void nc_mxfp4_moe_nax_stage2(
             const uint pr = s_pair[r];
             if (pr != 0xFFFFFFFFu) {
                 bfloat hi, lo;
-                nc_moe_nax_split(inter[ulong(pr) * K + k0 + k], hi, lo);
+                const uint ir = (p.win_tiles > 0u) ? (tg.y * 32u + r) : pr;
+                nc_moe_nax_split(inter[ulong(ir) * K + k0 + k], hi, lo);
                 sA_hi[idx] = hi;
                 sA_lo[idx] = lo;
             } else {
@@ -307,7 +329,7 @@ kernel void nc_mxfp4_moe_nax_stage2(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(tA_hi, tW, acc);
-        op.run(tA_lo, tW, acc);
+        if (p.s2_single == 0u) op.run(tA_lo, tW, acc);  // same branch for the whole dispatch
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
