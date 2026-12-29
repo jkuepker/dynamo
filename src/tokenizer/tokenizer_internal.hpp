@@ -10,7 +10,7 @@
 // armature's loader/template/parser files from the bound `Tokenizer`.
 
 #include "dynamo/tokenizer.hpp"
-#include "../../third_party/armature/src/tokenizer/tokenizer_internal.hpp"
+#include "armature/tokenizer.hpp"
 
 #include <memory>
 #include <string>

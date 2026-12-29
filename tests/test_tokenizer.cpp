@@ -436,11 +436,11 @@ void test_chat_template(const dynamo::Tokenizer& tok) {
         std::optional<std::string> str;
         std::optional<double>      num;
         std::optional<bool>        enable_thinking;
-        std::string                expected;
+        std::string                expected; const char* suffix = "";
     };
     const std::vector<EffortCase> cases = {
         {std::nullopt, std::nullopt, std::nullopt, "0.9"},
-        {"none",       std::nullopt, std::nullopt, "0"},
+        {"none",       std::nullopt, std::nullopt, "0", "<|message_model|><|content_text|>"},
         {"minimal",    std::nullopt, std::nullopt, "0.1"},
         {"low",        std::nullopt, std::nullopt, "0.2"},
         {"medium",     std::nullopt, std::nullopt, "0.7"},
@@ -448,15 +448,16 @@ void test_chat_template(const dynamo::Tokenizer& tok) {
         {"xhigh",      std::nullopt, std::nullopt, "0.99"},
         {"max",        std::nullopt, std::nullopt, "0.99"},
         {" low\n",     std::nullopt, std::nullopt, "0.2"},
-        {std::nullopt, 0.0,          std::nullopt, "0"},
+        {std::nullopt, 0.0,          std::nullopt, "0", "<|message_model|><|content_text|>"},
         {std::nullopt, 0.125,        std::nullopt, "0.125"},
         {std::nullopt, 0.0001,       std::nullopt, "0.0001"},
         {std::nullopt, 0.00001,      std::nullopt, "1e-05"},
-        // v0.18.0 server mapping (now in the template): enable_thinking=false => "none" unless effort given.
-        {std::nullopt, std::nullopt, false,        "0"},
+        // enable_thinking=false takes top precedence: sets effort "0" and prefills <|message_model|><|content_text|>.
+        {std::nullopt, std::nullopt, false,        "0", "<|message_model|><|content_text|>"},
         {std::nullopt, std::nullopt, true,         "0.9"},
-        {"high",       std::nullopt, false,        "0.9"},
-        {std::nullopt, 0.7,          false,        "0.7"},
+        {"high",       std::nullopt, false,        "0", "<|message_model|><|content_text|>"},
+        {std::nullopt, 0.7,          false,        "0", "<|message_model|><|content_text|>"},
+        {"none",       std::nullopt, true,         "0", ""},
     };
     const std::vector<dynamo::ChatMessage> hi = {{"user", "Hi", "", "", "", {}}};
     for (const auto& c : cases) {
@@ -467,7 +468,7 @@ void test_chat_template(const dynamo::Tokenizer& tok) {
         std::string out;
         CHECK(tmpl->render(hi, opts, &out).ok());
         CHECK_EQ(out, "<|message_system|><|content_text|>Thinking effort level: " + c.expected +
-                          "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>");
+                          "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>" + c.suffix);
     }
     {
         dynamo::ChatRenderOptions opts;

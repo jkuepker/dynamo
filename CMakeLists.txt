@@ -94,7 +94,22 @@ endforeach()
 set(ARMATURE_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(ARMATURE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ARMATURE_WERROR ${DYNAMO_WERROR} CACHE BOOL "" FORCE)
-add_subdirectory(third_party/armature)
+set(_armature_default_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature")
+if(NOT EXISTS "${_armature_default_dir}/include/armature/hash.hpp")
+    foreach(_cand IN ITEMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../armature"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../armature")
+        if(EXISTS "${_cand}/include/armature/hash.hpp")
+            get_filename_component(_armature_default_dir "${_cand}" REALPATH)
+            break()
+        endif()
+    endforeach()
+endif()
+set(ARMATURE_SOURCE_DIR "${_armature_default_dir}" CACHE PATH "Path to armature source tree")
+if(NOT EXISTS "${ARMATURE_SOURCE_DIR}/include/armature/hash.hpp" AND EXISTS "${_armature_default_dir}/include/armature/hash.hpp")
+    set(ARMATURE_SOURCE_DIR "${_armature_default_dir}" CACHE PATH "Path to armature source tree" FORCE)
+endif()
+add_subdirectory("${ARMATURE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/armature")
 
 # Metal 4 frameworks interface
 add_library(dynamo_metal_frameworks INTERFACE)
@@ -156,21 +171,19 @@ endif()
 # aliases its types and re-exports its out-of-line accessors (`dynamoq_meta`, `fitq_meta`), so every consumer of
 # dynamo_format links it transitively (plain C++20 target; no Objective-C++ flags reach it).
 dynamo_add_module(dynamo_format src/format
-    DEPS dynamo_metal armature::format
+    DEPS dynamo_metal armature::format armature::platform
     PRIVATE_DEPS dynamo::SIMDJSON)
 
 dynamo_add_module(dynamo_kernels_common src/kernels
     DEPS dynamo_metal
     DEFINITIONS DYNAMO_DEFAULT_METALLIB_DIR="${DYNAMO_METALLIB_DIR}")
 
-dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal armature::cache)
-target_include_directories(dynamo_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
+dynamo_add_module(dynamo_cache src/cache DEPS dynamo_metal armature::cache armature::platform)
 
 # Tokenizer module is provided directly by `armature::tokenizer` (third_party/armature); `src/tokenizer/` keeps
 # only the thin `tokenizer_internal.hpp` re-export, so no Dynamo-side library is built.
 add_library(dynamo_tokenizer INTERFACE)
 target_link_libraries(dynamo_tokenizer INTERFACE dynamo_headers armature::tokenizer)
-target_include_directories(dynamo_tokenizer INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
     dynamo_add_module(dynamo_model_${_fam} src/models/${_fam} RECURSE
@@ -185,7 +198,6 @@ dynamo_add_module(dynamo_models src/models
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via the thin `dynamo_server_bridge.cpp`.
 dynamo_add_module(dynamo_server src/server
     DEPS dynamo_tokenizer armature::server dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
-target_include_directories(dynamo_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # -----------------------------------------------------------------------------
 # Executables (link only targets that exist; depend on every family metallib)
@@ -243,6 +255,9 @@ if(DYNAMO_BUILD_TESTS)
         DEPS dynamo_metal dynamo_format dynamo_kernels_common dynamo_cache dynamo_tokenizer
         METALLIB_TARGETS ${DYNAMO_METALLIB_TARGETS}
     )
+    if(TARGET test_tokenizer AND EXISTS "${ARMATURE_SOURCE_DIR}/src")
+        target_include_directories(test_tokenizer PRIVATE "${ARMATURE_SOURCE_DIR}/src")
+    endif()
 
     foreach(_fam IN LISTS DYNAMO_MODEL_FAMILIES)
         dynamo_add_family_tests(

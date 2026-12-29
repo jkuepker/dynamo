@@ -82,8 +82,9 @@ inline constexpr uint32_t kMaxBatchSeqs        = 16;
 inline constexpr uint32_t kMaxResiduals        = 8;
 inline constexpr uint32_t kMaxBlocks           = 64;
 
-// Tekken v15 fixed EOS fallback
-inline constexpr int32_t  kTokEos              = 2;
+// Tekken v15 fixed EOS fallback & prefix-cache pinning floor
+inline constexpr int32_t  kTokEos                = 2;
+inline constexpr uint32_t kMinPinnedSystemTokens = 1024u;
 
 // Rollback & diagnostic env helpers
 inline bool nc_env_flag_disabled(const char* name) noexcept {
@@ -101,6 +102,29 @@ inline bool nc_prefill_nax_enabled() noexcept {
 
 inline bool nc_moe_nax_enabled() noexcept {
     return !nc_env_flag_disabled("DYNAMO_NO_NC_MOE_NAX");
+}
+
+inline bool nc_prefix_cache_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_PREFIX_CACHE");
+}
+
+inline bool nc_batch_mtp_guard_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_BATCH_MTP_GUARD");
+}
+
+inline bool nc_sampled_mtp_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_SAMPLED_MTP");
+}
+
+// Batched MTP policy: on Apple M5 Max (`nc95b-v1.0.0`), c=4 MTP is 29.7 tok/s vs 32.8 tok/s spec-off
+// (and 43.8 tok/s c=1 MTP). Bypass MTP drafting & verification whenever active_decode_seqs > 1
+// (unless DYNAMO_NO_NC_BATCH_MTP_GUARD=1), automatically resuming when concurrency returns to 1.
+constexpr bool nc_batch_allows_mtp(bool runtime_spec_enabled,
+                                   uint32_t spec_k,
+                                   uint32_t active_decode_seqs,
+                                   bool guard_enabled = true) noexcept {
+    if (!runtime_spec_enabled || spec_k == 0u || active_decode_seqs == 0u) return false;
+    return !guard_enabled || (active_decode_seqs == 1u);
 }
 
 } // namespace dynamo::nemochonk

@@ -14,6 +14,7 @@
 // caller-supplied classify callback, else the generic FITQ `role` tag ("table" / "vision"), else Wired.
 // `model_type` is exposed as a string only; the registry maps it to `ModelFamily`.
 
+#include "armature/hash.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
@@ -46,17 +47,13 @@ namespace format {
 
 class Sha256 {
 public:
-    Sha256() noexcept { reset(); }
+    Sha256() noexcept = default;
     void        reset() noexcept;
     void        update(const void* data, size_t len) noexcept;
     std::string final_hex() noexcept;  // lowercase 64 chars; the hasher must be reset() before reuse
 
 private:
-    void     compress(const uint8_t blk[64]) noexcept;
-    uint32_t state_[8]{};
-    uint8_t  buf_[64]{};
-    uint64_t total_bytes_ = 0;
-    size_t   buf_len_     = 0;
+    armature::hash::Sha256Hasher hasher_;
 };
 
 std::string sha256_hex(const void* data, size_t len);

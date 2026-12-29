@@ -11,8 +11,10 @@
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace dynamo::nemochonk {
@@ -61,6 +63,16 @@ public:
     // State commit / O(1) spec accept
     void     commit_tokens(uint32_t slot, uint32_t new_len) noexcept;
     void     accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept;
+
+    // Page-aligned prefix snapshot export / import for `armature::cache::RecurrentPrefixCache`.
+    // `n_tokens` must be > 0, <= max_model_len, and an exact multiple of `page_tokens()`.
+    size_t   prefix_snapshot_bytes(uint32_t n_tokens) const noexcept;
+    Status   export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<uint8_t> out) const;
+    Status   import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<const uint8_t> data);
+
+    // Zeroes `[pos_begin, pos_end)` in `dsa_ordinal` (K, V, IK) for `slot`'s allocated pages.
+    void     clear_dsa_layer_range(uint32_t slot, uint32_t dsa_ordinal, uint32_t pos_begin, uint32_t pos_end) noexcept;
+    int32_t  slot_page_id(uint32_t slot, uint32_t logical_page) const noexcept;
 
     // Kernel views
     BufferView     gdp_state_layer(uint32_t gdp_ordinal) const noexcept;

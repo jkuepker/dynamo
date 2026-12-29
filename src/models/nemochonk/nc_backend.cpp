@@ -1,7 +1,7 @@
 // src/models/nemochonk/nc_backend.cpp — NemoChonk-Nano-95B `ModelBackend` (roadmap §4.2 / §8.1).
 //
 // Tokenizer / chat template / streaming `[THINK]` + `[TOOL_CALLS]` parser come directly from `armature`
-// (`third_party/armature/src/tokenizer/{nemochonk_loader,templates/nemochonk_template,parsers/nemochonk_parser}.cpp`).
+// (`armature/tokenizer.hpp`).
 
 #include "nc_config.hpp"
 #include "nc_constants.hpp"

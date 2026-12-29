@@ -5,7 +5,7 @@
 
 #include "dynamo/engine.hpp"
 #include "dynamo/tokenizer.hpp"
-#include "../../third_party/armature/src/server/server_internal.hpp"
+#include "armature/server.hpp"
 
 #include <cstdint>
 #include <functional>

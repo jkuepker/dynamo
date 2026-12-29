@@ -1,11 +1,21 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
-**Last Updated:** 2026-12-25
-**Branch:** `main` (`NemoChonk-Nano-95B-A7B-Preview` `nc95b-v1.0.0` + `armature` Wave 4 `42f8fbb` + `stator` `kv_pool.cpp` concurrency fixes COMPLETE & verified; Phase W `qwen4-v2.6.0` COMPLETE @ `5663b6c`; Muse-Glimmer-1.5-30B-NVFP4 `mg15-v1.0.0` COMPLETE @ `490a435+`; Phase V–B & M5–M1 COMPLETE)
+**Last Updated:** 2026-12-28
+**Branch:** `main` (`armature` Wave 5 `e649bca` dedup + NemoChonk `RecurrentPrefixCache` / `c > 1` MTP guard / `T > 0` `SampledWindow` COMPLETE & verified; `NemoChonk-Nano-95B-A7B-Preview` `nc95b-v1.0.0` + `stator` `kv_pool.cpp` concurrency fixes COMPLETE; Phase W `qwen4-v2.6.0` COMPLETE @ `5663b6c`; Muse-Glimmer-1.5-30B-NVFP4 `mg15-v1.0.0` COMPLETE @ `490a435+`; Phase V–B & M5–M1 COMPLETE)
 
 ## Current Focus
 
-**Engine Parity: `NemoChonk-Nano-95B-A7B-Preview` (`nc95b-v1.0.0`) + `armature` Wave 4 (`42f8fbb`) + `stator` `kv_pool.cpp` Concurrency Sync: COMPLETE & VERIFIED.**
+**Wave 5 `armature` (`e649bca`) Deduplication + NemoChonk `RecurrentPrefixCache`, `c > 1` MTP Guard & `T > 0` `SampledWindow`: COMPLETE & VERIFIED.**
+- **Wave 5 `armature` (`e649bca`) Deduplication & Public-Header Encapsulation:**
+  - Added relative `ARMATURE_SOURCE_DIR` CMake discovery in `CMakeLists.txt` (`third_party/armature` when populated at `e649bca+`, falling back cleanly to sibling `../armature` or `../../../armature` inside Seatbelt worktrees) and eliminated all `third_party/armature/src` private include paths (`0` hits across `CMakeLists.txt`, `src/`, `include/`, `tests/`).
+  - Deduplicated `src/format/{hash.hpp,hash.cpp,json_meta.cpp,fitq_container.hpp,fitq_container.cpp}` and `src/cache/blake3.hpp` (`~575` LoC removed) onto `armature/hash.hpp` (`Blake3Hasher`, `blake3_256`, `xxh64`, `Sha256Hasher`, `sha256`, `to_hex_lower`) and `armature/bundle_json_meta.hpp` (`BundleJsonMeta`, `validate_bundle_json_meta`), switched `src/tokenizer/tokenizer_internal.hpp` and `src/server/server_internal.hpp` to public `armature/{tokenizer,server}.hpp`, and updated `tests/test_tokenizer.cpp` for `d27bcb1` Inkling2 `enable_thinking=false` `<|message_model|><|content_text|>` empty-thought prefill.
+- **NemoChonk `RecurrentPrefixCache`, Batched-MTP `c > 1` Guard & `T > 0` `SampledWindow` (`src/models/nemochonk/nc_{constants,state,graph,backend}.{hpp,cpp}`, `tests/nemochonk/test_nc_wave5.cpp`):**
+  - Wired `armature::cache::RecurrentPrefixCache` (L1 RAM + L2 `F_NOCACHE` SSD snapshots salted by model fingerprint) with page-aligned (`256`-token, `>= 1` live tail token) `NcStatePool` GDP state + GDP conv + DSA KV/Indexer page export/import, `leading_system_tokens` auto-pinning for system prompts `>= 1,024` tokens, `ssd_cache_on` in `server_info()`, and prefix-cache hit metrics in `metrics_snapshot()`.
+  - Added batched-MTP `c > 1` regression bypass guard in `NemoChonkEngine` decode (`active_decode_seqs > 1` automatically bypasses MTP drafting/verification so multi-stream throughput avoids the `c=4` `29.7 vs 32.8 tok/s` regression and resumes MTP at `c=1`).
+  - Enabled single-request `T > 0` MTP speculative rejection sampling via `armature::cache::SampledWindow(SampledWindowConfig::nemochonk())`, `build_target_dist`, strict `u * q < p && p > 0` `spec_reject_step`, and `sample_dist` while keeping `T <= 0` greedy `0-bit` exact.
+  - Verified Release `-DDYNAMO_WERROR=ON` (`0` warnings), `check_kernel_prefixes: OK (565)`, `common` (`#1..#14`) + `nemochonk/test_nc_wave5` unit & deterministic property suites (`100%` PASS).
+
+**Prior Milestone: `NemoChonk-Nano-95B-A7B-Preview` (`nc95b-v1.0.0`) + `armature` Wave 4 (`42f8fbb`) + `stator` `kv_pool.cpp` Concurrency Sync: COMPLETE & VERIFIED.**
 - **Shared Core Parity (Commits `734de4d`, `d4874eb`):**
   - Pushed Phase W (`5663b6c`) to `origin/main` and bumped `third_party/armature` `3d71ff1 -> 42f8fbb` (Wave 4 `SsdStore` parity, Tekken v15 loader/template/reasoning parser; Release `-DDYNAMO_WERROR=ON` `0` warnings, `30/30` `ctest` PASS, `fleetq #20863`).
   - Audited and backported `stator` `88f993a` & `45fad99` (`src/cache/{cache_internal.hpp,kv_pool.cpp}`, `tests/test_cache.cpp`): explicit `from_free` in `alloc_physical_page_locked`, unified `publish_radix_page_locked` + `radix_owner_` map under `mu_` with null-slot pin-leak guard, `insert_pages` outside `mu_` in `lookup_and_restore` / `capture_prompt_snapshot`, and `in_radix && radix_hash == ph` guard in `write_pages_to_ssd_async`. Added 5 property/concurrency tests (`18/18` PASS Release `#20872` + TSan `0` races `#20873`).

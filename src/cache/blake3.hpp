@@ -1,22 +1,20 @@
 #pragma once
 
 // src/cache/blake3.hpp — Forwards the BLAKE3 core and the content-addressed cache-key helpers to `armature`
-// (`third_party/armature/src/cache/blake3.hpp`, `armature/cache.hpp`). Dynamo's historical helper names are
-// kept so `kv_pool.cpp` and the tests compile unchanged; the keys themselves are now armature's
-// (`hash_prefix_page` / `hash_leaf_entry`), which is what `armature::cache::RadixPrefixTree` chains.
+// (`armature/hash.hpp`, `armature/cache.hpp`). Dynamo's historical helper names are kept so `kv_pool.cpp` and
+// the tests compile unchanged; the keys themselves are armature's (`hash_prefix_page` / `hash_leaf_entry`),
+// which is what `armature::cache::RadixPrefixTree` chains.
 
+#include "armature/hash.hpp"
 #include "dynamo/kv_cache.hpp"
-#include "../../third_party/armature/src/cache/blake3.hpp"
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace dynamo::cache {
 
-using Blake3Hasher = armature::cache::detail::Blake3Hasher;
+using Blake3Hasher = armature::hash::Blake3Hasher;
 using armature::cache::blake3_hash;
 using armature::cache::hash_to_hex;
 
@@ -39,20 +37,7 @@ inline Hash256 compute_leaf_tail_hash(const int32_t* token_ids,
 }
 
 inline bool hex_to_hash(std::string_view hex, Hash256* out) noexcept {
-    if (hex.size() != 64 || out == nullptr) return false;
-    auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    for (size_t i = 0; i < 32; ++i) {
-        const int hi = nibble(hex[i * 2]);
-        const int lo = nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        (*out)[i] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-    return true;
+    return out != nullptr && armature::hash::from_hex(hex, *out);
 }
 
 } // namespace dynamo::cache

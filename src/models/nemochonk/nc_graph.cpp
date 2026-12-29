@@ -10,6 +10,11 @@
 
 #include "nc_graph.hpp"
 
+#include "armature/hash.hpp"
+#include "armature/recurrent_cache.hpp"
+#include "armature/spec_sampling.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -18,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -37,112 +43,85 @@ inline double ms_since(Clock::time_point t0) noexcept {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-uint64_t splitmix64(uint64_t* state) noexcept {
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-double rand_unit(uint64_t* rng) noexcept {
-    return double(splitmix64(rng) >> 11) * (1.0 / double(1ULL << 53));
-}
-
-int32_t sample_logits_host(const float* logits, uint32_t V, const SamplingParams& sp, uint64_t* rng) {
-    auto sane = [](float v) noexcept { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; };
-
-    const bool has_bias = !sp.logit_bias.empty();
-    if (!(sp.temperature > 0.0f)) {
-        if (!has_bias) {
-            float best_v = -std::numeric_limits<float>::infinity();
-            int32_t best_i = 0;
-            for (uint32_t i = 0; i < V; ++i) {
-                const float v = sane(logits[i]);
-                if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
-                    best_v = v;
-                    best_i = static_cast<int32_t>(i);
-                }
-            }
-            return best_i;
-        }
-    }
-
-    std::vector<float> buf(logits, logits + V);
-    for (float& v : buf) v = sane(v);
-    for (const auto& [tid, bias] : sp.logit_bias) {
-        if (tid >= 0 && static_cast<uint32_t>(tid) < V) buf[static_cast<size_t>(tid)] += bias;
-    }
-
-    if (!(sp.temperature > 0.0f)) {
-        float best_v = -std::numeric_limits<float>::infinity();
+int32_t sample_host_single(const float* logits,
+                           uint32_t V,
+                           const SamplingParams& sp,
+                           uint64_t* rng,
+                           bool zero_top_p_keeps_one) {
+    if (!(sp.temperature > 0.0f) && sp.logit_bias.empty()) {
+        float   best_v = -std::numeric_limits<float>::infinity();
         int32_t best_i = 0;
         for (uint32_t i = 0; i < V; ++i) {
-            if (buf[i] > best_v || (buf[i] == best_v && static_cast<int32_t>(i) < best_i)) {
-                best_v = buf[i];
+            const float v = std::isnan(logits[i]) ? -std::numeric_limits<float>::infinity() : logits[i];
+            if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
+                best_v = v;
                 best_i = static_cast<int32_t>(i);
             }
         }
         return best_i;
     }
-
-    const float inv_t = 1.0f / sp.temperature;
-    float mx = -std::numeric_limits<float>::infinity();
-    for (float& v : buf) {
-        v *= inv_t;
-        if (v > mx) mx = v;
+    const armature::cache::SparseDist d =
+        armature::cache::build_target_dist(std::span<const float>(logits, V), sp, zero_top_p_keeps_one);
+    if (!(sp.temperature > 0.0f)) {
+        return d.entries.empty() ? 0 : d.entries.front().id;
     }
+    const int32_t tok = armature::cache::sample_dist(d, rng);
+    return tok >= 0 ? tok : 0;
+}
 
-    std::vector<uint32_t> idx(V);
-    std::iota(idx.begin(), idx.end(), 0u);
-    uint32_t keep = V;
-    if (sp.top_k > 0 && static_cast<uint32_t>(sp.top_k) < V) {
-        keep = static_cast<uint32_t>(sp.top_k);
-        std::nth_element(idx.begin(), idx.begin() + keep, idx.end(),
-                         [&](uint32_t a, uint32_t b) { return buf[a] > buf[b] || (buf[a] == buf[b] && a < b); });
-    }
-    std::sort(idx.begin(), idx.begin() + keep,
-              [&](uint32_t a, uint32_t b) { return buf[a] > buf[b] || (buf[a] == buf[b] && a < b); });
+Hash256 compute_nc_cache_fingerprint(const EngineConfig& cfg,
+                                     const BundleInfo& info,
+                                     uint32_t page_tokens,
+                                     bool mtp_enabled) noexcept {
+    armature::hash::Blake3Hasher h;
+    h.update(std::string_view("dynamo.nemochonk.recurrent_prefix.v1"));
+    h.update_u32(static_cast<uint32_t>(info.family));
+    h.update_u32(info.format_version);
+    h.update_u32(info.weight_tier);
+    h.update_u32(info.draft_tier);
+    h.update_u32(info.flags);
+    h.update(info.model_fp);
+    h.update_u32(static_cast<uint32_t>(info.json_meta.size()));
+    h.update(std::string_view(info.json_meta));
+    h.update_u32(static_cast<uint32_t>(cfg.kv_dtype));
+    h.update_u32(page_tokens);
+    h.update_u32(mtp_enabled ? 1u : 0u);
+    h.update_u32(cfg.strict_rows_exact ? 1u : 0u);
+    h.update_u32(nc_prefill_nax_enabled() ? 1u : 0u);
+    h.update_u32(nc_moe_nax_enabled() ? 1u : 0u);
+    return h.finalize();
+}
 
-    std::vector<double> probs(keep);
-    double sum = 0.0;
-    for (uint32_t i = 0; i < keep; ++i) {
-        probs[i] = std::exp(double(buf[idx[i]] - mx));
-        sum += probs[i];
+void init_nc_chat_template(const EngineConfig& cfg,
+                           std::unique_ptr<Tokenizer>* out_tok,
+                           std::unique_ptr<ChatTemplateRenderer>* out_tmpl) {
+    namespace fs = std::filesystem;
+    std::unique_ptr<Tokenizer> tok;
+    if (!cfg.tokenizer_dir.empty()) {
+        (void)load_nemochonk_tokenizer(cfg.tokenizer_dir, &tok);
     }
-    if (!(sum > 0.0)) return static_cast<int32_t>(idx[0]);
-    for (double& p : probs) p /= sum;
-
-    // min_p filter
-    uint32_t active = keep;
-    if (sp.min_p > 0.0f && active > 1u) {
-        const double thresh = double(sp.min_p) * probs[0];
-        uint32_t n = 1u;
-        while (n < active && probs[n] >= thresh) ++n;
-        active = n;
-    }
-    // top_p filter
-    if (sp.top_p < 1.0f && sp.top_p > 0.0f && active > 1u) {
-        double cum = 0.0;
-        uint32_t n = 0;
-        for (; n < active; ++n) {
-            cum += probs[n];
-            if (cum >= double(sp.top_p)) {
-                ++n;
-                break;
-            }
+    if (!tok && !cfg.model_path.empty()) {
+        std::error_code ec;
+        const fs::path base = fs::is_directory(cfg.model_path, ec) ? fs::path(cfg.model_path)
+                                                                   : fs::path(cfg.model_path).parent_path();
+        for (const char* rel : {".", "tokenizer", "NemoChonk-Nano-95B-A7B-Preview"}) {
+            if (load_nemochonk_tokenizer((base / rel).string(), &tok).ok() && tok) break;
         }
-        active = std::max<uint32_t>(1u, n);
     }
-
-    double renorm = 0.0;
-    for (uint32_t i = 0; i < active; ++i) renorm += probs[i];
-    const double u = rand_unit(rng) * renorm;
-    double acc = 0.0;
-    for (uint32_t i = 0; i < active; ++i) {
-        acc += probs[i];
-        if (u <= acc) return static_cast<int32_t>(idx[i]);
+    if (!tok) {
+        // Minimal Tekken v15 fallback preserving exact control token ranks (<s>=1, [SYSTEM_PROMPT]=17,
+        // [/SYSTEM_PROMPT]=18, [AVAILABLE_TOOLS]=5, [/AVAILABLE_TOOLS]=6) when no tekken.json is on disk.
+        static constexpr std::string_view kFallbackTekkenJson =
+            R"({"config":{"pattern":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+","default_num_special_tokens":20,"default_vocab_size":21,"version":"v15"},"vocab":[{"rank":0,"token_bytes":"YQ=="}],"special_tokens":[{"rank":0,"token_str":"<unk>"},{"rank":1,"token_str":"<s>"},{"rank":2,"token_str":"</s>"},{"rank":3,"token_str":"[INST]"},{"rank":4,"token_str":"[/INST]"},{"rank":5,"token_str":"[AVAILABLE_TOOLS]"},{"rank":6,"token_str":"[/AVAILABLE_TOOLS]"},{"rank":7,"token_str":"[TOOL_RESULTS]"},{"rank":8,"token_str":"[/TOOL_RESULTS]"},{"rank":9,"token_str":"[TOOL_CALLS]"},{"rank":10,"token_str":"[IMG]"},{"rank":11,"token_str":"<pad>"},{"rank":14,"token_str":"[THINK]"},{"rank":15,"token_str":"[/THINK]"},{"rank":16,"token_str":"[ARGS]"},{"rank":17,"token_str":"[SYSTEM_PROMPT]"},{"rank":18,"token_str":"[/SYSTEM_PROMPT]"}]})";
+        (void)load_nemochonk_tokenizer_from_json(kFallbackTekkenJson, &tok);
     }
-    return static_cast<int32_t>(idx[active - 1u]);
+    if (tok) {
+        std::unique_ptr<ChatTemplateRenderer> tmpl;
+        if (create_nemochonk_chat_template(*tok, &tmpl).ok() && tmpl) {
+            *out_tok  = std::move(tok);
+            *out_tmpl = std::move(tmpl);
+        }
+    }
 }
 
 void append_logprob_entries(const float* lg, uint32_t V, uint32_t top_k, int32_t target,
@@ -779,8 +758,9 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
         for (uint32_t i = 0; i < R_draft; ++i) out_drafts[i] = ids[i];
     }
 
-    last_mtp_rows_ = T;
-    mtp_prev_last_ = std::move(next_prev_last);
+    last_logit_rows_ = R_draft;
+    last_mtp_rows_   = T;
+    mtp_prev_last_   = std::move(next_prev_last);
     return Status::Ok();
 }
 
@@ -791,6 +771,21 @@ const float* NemoChonkGraph::logits_row_ptr(uint32_t row) const noexcept {
 
 const int32_t* NemoChonkGraph::greedy_ids_ptr() const noexcept {
     return static_cast<const int32_t*>(ws_argmax_.host_ptr);
+}
+
+std::span<const uint8_t> NemoChonkGraph::trunk_hidden_row_bytes(uint32_t row) const noexcept {
+    const size_t row_bytes = size_t(cfg_.dim) * sizeof(uint16_t);
+    if (row >= last_trunk_rows_ || ws_h_final_.host_ptr == nullptr) return {};
+    return {static_cast<const uint8_t*>(ws_h_final_.host_ptr) + size_t(row) * row_bytes, row_bytes};
+}
+
+void NemoChonkGraph::stage_mtp_prev_hidden(std::span<const uint8_t> bf16_row) noexcept {
+    const size_t row_bytes = size_t(cfg_.dim) * sizeof(uint16_t);
+    if (ws_mtp_hnext_.host_ptr == nullptr || bf16_row.size() != row_bytes) return;
+    std::memcpy(ws_mtp_hnext_.host_ptr, bf16_row.data(), row_bytes);
+    last_mtp_rows_ = std::max<uint32_t>(last_mtp_rows_, 1u);
+    if (mtp_prev_last_.empty()) mtp_prev_last_.push_back(0u);
+    else mtp_prev_last_[0] = 0u;
 }
 
 // =========================================================================================================
@@ -825,16 +820,34 @@ struct ActiveSeq {
     RequestMetrics    m{};
     Clock::time_point t_admit{};
     Clock::time_point t_first{};
+
+    // Prefix cache checkpoint targets & MTP boundary hidden carry
+    uint32_t             sys_snap_target   = 0;
+    uint32_t             full_snap_target  = 0;
+    bool                 has_pending_mtp_h = false;
+    std::vector<uint8_t> pending_mtp_h;
+    uint32_t             mtp_kv_pos        = 0;
+
+    // Sampled (T > 0) MTP speculative rejection sampling state
+    armature::cache::SampledWindow                          sampled_win{armature::cache::SampledWindowConfig::nemochonk()};
+    std::array<armature::cache::SparseDist, kMaxMtpDepth>   draft_dists{};
+    double                                                  last_draft_ms          = 0.0;
+    bool                                                    round_used_sampled_win = false;
 };
 
 struct NemoChonkEngine::Impl {
-    EngineConfig                    ecfg;
-    BundleInfo                      binfo;
-    std::unique_ptr<NemoChonkGraph> graph;
-    std::vector<int32_t>            eos_ids;
-    uint32_t                        spec_k = 0;
-    std::atomic<bool>               runtime_spec{false};
-    std::atomic<bool>               ready{false};
+    EngineConfig                           ecfg;
+    BundleInfo                             binfo;
+    std::unique_ptr<NemoChonkGraph>        graph;
+    std::unique_ptr<Tokenizer>             tok;
+    std::unique_ptr<ChatTemplateRenderer>  chat_tmpl;
+    armature::cache::RecurrentPrefixCache  prefix_cache;
+    bool                                   prefix_cache_on = false;
+    std::vector<uint8_t>                   snap_staging;
+    std::vector<int32_t>                   eos_ids;
+    uint32_t                               spec_k = 0;
+    std::atomic<bool>                      runtime_spec{false};
+    std::atomic<bool>                      ready{false};
 
     mutable std::mutex              life_mu;
     mutable std::mutex              mu;
@@ -857,6 +870,11 @@ struct NemoChonkEngine::Impl {
     std::atomic<uint64_t> active_cnt{0};
     std::atomic<uint64_t> prompt_tokens_total{0};
     std::atomic<uint64_t> gen_tokens_total{0};
+    std::atomic<uint64_t> prefix_hits_toks{0};
+    std::atomic<uint64_t> prefix_queries_toks{0};
+    std::atomic<uint64_t> ssd_hits{0};
+    std::atomic<uint64_t> ssd_read_bytes{0};
+    std::atomic<uint64_t> ssd_read_ns{0};
     std::atomic<uint64_t> spec_draft_tokens{0};
     std::atomic<uint64_t> spec_accepted{0};
     std::atomic<uint64_t> spec_drafts{0};
@@ -881,9 +899,29 @@ struct NemoChonkEngine::Impl {
         return false;
     }
 
-    bool spec_greedy(const ActiveSeq& s) const noexcept {
-        return spec_k > 0u && runtime_spec.load(std::memory_order_relaxed) &&
-               !(s.req.sampling.temperature > 0.0f) && s.req.sampling.logit_bias.empty();
+    bool seq_is_sampled(const ActiveSeq& s) const noexcept {
+        return s.req.sampling.temperature > 0.0f;
+    }
+
+    bool seq_can_spec(const ActiveSeq& s) const noexcept {
+        if (spec_k == 0u || !runtime_spec.load(std::memory_order_relaxed)) return false;
+        if (!seq_is_sampled(s)) {
+            return s.req.sampling.logit_bias.empty();
+        }
+        return ecfg.spec.sampled_spec && nc_sampled_mtp_enabled();
+    }
+
+    uint32_t count_effective_concurrent_seqs() const noexcept {
+        uint32_t active_n = 0;
+        for (const ActiveSeq& s : seqs) {
+            if (s.active) ++active_n;
+        }
+        uint32_t queued_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            queued_n = static_cast<uint32_t>(queue.size());
+        }
+        return std::min<uint32_t>(static_cast<uint32_t>(seqs.size()), active_n + queued_n);
     }
 
     void publish_slots() {
@@ -914,6 +952,8 @@ struct NemoChonkEngine::Impl {
 
         s.active = false;
         s.req    = GenerationRequest{};
+        s.pending_mtp_h.clear();
+        for (auto& d : s.draft_dists) d.entries.clear();
         active_cnt.fetch_sub(1u, std::memory_order_release);
         graph->state_pool().free_slot(s.slot);
         publish_slots();
@@ -946,52 +986,124 @@ struct NemoChonkEngine::Impl {
     }
 
     struct MtpJob {
-        ActiveSeq*           s     = nullptr;
-        uint32_t             pos0  = 0;
+        ActiveSeq*           s          = nullptr;
+        uint32_t             pos0       = 0;
         std::vector<int32_t> toks;
-        int32_t              h_row = 0;
-        bool                 want  = true;
+        int32_t              h_row      = 0;
+        bool                 want       = true;
+        bool                 has_prev_h = false;
+        int32_t              prev_tok   = 0;
+        std::vector<uint8_t> prev_h;
     };
 
     void run_mtp(std::vector<MtpJob>& jobs) {
-        if (jobs.empty() || spec_k == 0u || !runtime_spec.load(std::memory_order_relaxed)) return;
-        std::vector<NcMtpSeq> req(jobs.size());
+        if (jobs.empty() || !graph->mtp_enabled()) return;
+        const bool can_draft = spec_k > 0u && runtime_spec.load(std::memory_order_relaxed);
+        const auto t_mtp0    = Clock::now();
+
+        std::vector<NcMtpSeq> req;
+        req.reserve(jobs.size() + 1u);
+        std::vector<uint32_t> job_req_idx(jobs.size(), 0u);
         uint32_t n_want = 0;
+
         for (size_t i = 0; i < jobs.size(); ++i) {
-            req[i].slot       = jobs[i].s->slot;
-            req[i].pos0       = jobs[i].pos0;
-            req[i].tokens     = jobs[i].toks;
-            req[i].h_row      = jobs[i].h_row;
-            req[i].want_draft = jobs[i].want;
-            if (jobs[i].want) ++n_want;
+            MtpJob& j = jobs[i];
+            if (!can_draft) j.want = false;
+            const uint32_t first_mtp_pos = (j.has_prev_h && j.pos0 > 0u) ? (j.pos0 - 1u) : j.pos0;
+            if (first_mtp_pos > j.s->mtp_kv_pos) {
+                graph->state_pool().clear_dsa_layer_range(
+                    j.s->slot, graph->config().num_dsa, j.s->mtp_kv_pos, first_mtp_pos);
+            }
+            if (j.has_prev_h && j.pos0 > 0u) {
+                graph->stage_mtp_prev_hidden(j.prev_h);
+                NcMtpSeq pseq{};
+                pseq.slot       = j.s->slot;
+                pseq.pos0       = j.pos0 - 1u;
+                pseq.tokens     = std::span<const int32_t>(&j.prev_tok, 1u);
+                pseq.h_row      = -1;
+                pseq.prev_seq   = 0u;
+                pseq.want_draft = false;
+                req.push_back(pseq);
+            }
+            if (!j.toks.empty()) {
+                NcMtpSeq mseq{};
+                mseq.slot       = j.s->slot;
+                mseq.pos0       = j.pos0;
+                mseq.tokens     = j.toks;
+                mseq.h_row      = j.h_row;
+                mseq.want_draft = j.want;
+                job_req_idx[i]  = static_cast<uint32_t>(req.size());
+                req.push_back(mseq);
+                if (j.want) ++n_want;
+            }
         }
+        if (req.empty()) return;
+
         std::vector<int32_t> drafts(n_want, 0);
         Status st = graph->mtp_forward(req, drafts);
         if (!st.ok()) {
-            for (auto& j : jobs) j.s->ndraft = 0;
+            for (auto& j : jobs) {
+                j.s->ndraft                 = 0;
+                j.s->round_used_sampled_win = false;
+                j.s->last_draft_ms          = 0.0;
+            }
             return;
         }
 
+        for (auto& j : jobs) {
+            j.s->mtp_kv_pos = j.pos0 + static_cast<uint32_t>(j.toks.size());
+        }
+        if (n_want == 0u) return;
+
+        const uint32_t V = graph->vocab_size();
         std::vector<ActiveSeq*> live;
         std::vector<uint32_t>   prev_idx;
         std::vector<uint32_t>   last_pos;
         uint32_t di = 0;
+
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (!jobs[i].want) continue;
+            if (!jobs[i].want || jobs[i].toks.empty()) continue;
             ActiveSeq* s = jobs[i].s;
-            s->vin[1]  = drafts[di++];
-            s->ndraft  = 1u;
-            live.push_back(s);
-            prev_idx.push_back(static_cast<uint32_t>(i));
-            last_pos.push_back(jobs[i].pos0 + static_cast<uint32_t>(jobs[i].toks.size()) - 1u);
+            s->ndraft                 = 0;
+            s->round_used_sampled_win = false;
+            const uint32_t cur_last   = jobs[i].pos0 + static_cast<uint32_t>(jobs[i].toks.size()) - 1u;
+
+            if (!seq_is_sampled(*s)) {
+                s->vin[1] = drafts[di];
+                s->ndraft = 1u;
+                live.push_back(s);
+                prev_idx.push_back(job_req_idx[i]);
+                last_pos.push_back(cur_last);
+            } else {
+                const float* d_lg = graph->logits_row_ptr(di);
+                s->sampled_win.start(spec_k);
+                s->round_used_sampled_win = true;
+                const double conf = armature::cache::untempered_max_prob(std::span<const float>(d_lg, V));
+                if (s->sampled_win.draw(conf)) {
+                    SamplingParams dsp = s->req.sampling;
+                    dsp.temperature    = std::max(
+                        1e-6f,
+                        static_cast<float>(s->sampled_win.draft_temperature(double(s->req.sampling.temperature))));
+                    const bool ztp     = s->sampled_win.config().zero_top_p_keeps_one;
+                    s->draft_dists[0]  = armature::cache::build_target_dist(std::span<const float>(d_lg, V), dsp, ztp);
+                    const int32_t dtok = armature::cache::sample_dist(s->draft_dists[0], &s->rng);
+                    if (dtok >= 0) {
+                        s->vin[1] = dtok;
+                        s->ndraft = 1u;
+                        live.push_back(s);
+                        prev_idx.push_back(job_req_idx[i]);
+                        last_pos.push_back(cur_last);
+                    }
+                }
+            }
+            ++di;
         }
 
         for (uint32_t depth = 1u; depth < spec_k && !live.empty(); ++depth) {
             std::vector<int32_t>    one_tok(live.size(), 0);
             std::vector<NcMtpSeq>   creq;
-            std::vector<ActiveSeq*> nlive;
-            std::vector<uint32_t>   nprev;
-            std::vector<uint32_t>   npos;
+            std::vector<ActiveSeq*> clive;
+            std::vector<uint32_t>   cpos;
             for (size_t i = 0; i < live.size(); ++i) {
                 const uint32_t p = last_pos[i] + 1u;
                 if (p + 2u >= ecfg.max_model_len) continue;
@@ -1003,22 +1115,56 @@ struct NemoChonkEngine::Impl {
                 ms.h_row      = -1;
                 ms.prev_seq   = prev_idx[i];
                 ms.want_draft = true;
-                nprev.push_back(static_cast<uint32_t>(creq.size()));
                 creq.push_back(ms);
-                nlive.push_back(live[i]);
-                npos.push_back(p);
+                clive.push_back(live[i]);
+                cpos.push_back(p);
             }
             if (creq.empty()) break;
             std::vector<int32_t> cd(creq.size(), 0);
             st = graph->mtp_forward(creq, cd);
             if (!st.ok()) break;
-            for (size_t i = 0; i < nlive.size(); ++i) {
-                nlive[i]->vin[1u + depth] = cd[i];
-                nlive[i]->ndraft          = depth + 1u;
+
+            std::vector<ActiveSeq*> nlive;
+            std::vector<uint32_t>   nprev;
+            std::vector<uint32_t>   npos;
+            for (size_t i = 0; i < clive.size(); ++i) {
+                ActiveSeq* s = clive[i];
+                if (!seq_is_sampled(*s)) {
+                    s->vin[1u + depth] = cd[i];
+                    s->ndraft          = depth + 1u;
+                    nlive.push_back(s);
+                    nprev.push_back(static_cast<uint32_t>(i));
+                    npos.push_back(cpos[i]);
+                } else {
+                    const float* d_lg = graph->logits_row_ptr(static_cast<uint32_t>(i));
+                    const double conf = armature::cache::untempered_max_prob(std::span<const float>(d_lg, V));
+                    if (s->sampled_win.draw(conf)) {
+                        SamplingParams dsp = s->req.sampling;
+                        dsp.temperature    = std::max(
+                            1e-6f,
+                            static_cast<float>(s->sampled_win.draft_temperature(double(s->req.sampling.temperature))));
+                        const bool ztp     = s->sampled_win.config().zero_top_p_keeps_one;
+                        s->draft_dists[depth] =
+                            armature::cache::build_target_dist(std::span<const float>(d_lg, V), dsp, ztp);
+                        const int32_t dtok = armature::cache::sample_dist(s->draft_dists[depth], &s->rng);
+                        if (dtok >= 0) {
+                            s->vin[1u + depth] = dtok;
+                            s->ndraft          = depth + 1u;
+                            nlive.push_back(s);
+                            nprev.push_back(static_cast<uint32_t>(i));
+                            npos.push_back(cpos[i]);
+                        }
+                    }
+                }
             }
             live     = std::move(nlive);
             prev_idx = std::move(nprev);
             last_pos = std::move(npos);
+        }
+
+        const double draft_ms = ms_since(t_mtp0);
+        for (auto& j : jobs) {
+            if (j.want) j.s->last_draft_ms = draft_ms;
         }
     }
 
@@ -1059,8 +1205,82 @@ struct NemoChonkEngine::Impl {
         return Status::Ok();
     }
 
+    void admit_seq_prefix_cache(ActiveSeq& s) {
+        const uint32_t plen = static_cast<uint32_t>(s.req.prompt_tokens.size());
+        const uint32_t pt   = graph->state_pool().page_tokens();
+        if (!prefix_cache_on || plen == 0u || pt == 0u) return;
+
+        const size_t raw_sys = chat_tmpl ? chat_tmpl->leading_system_tokens(s.req.prompt_tokens) : 0u;
+        if (raw_sys >= kMinPinnedSystemTokens && plen > pt) {
+            const uint32_t cand = static_cast<uint32_t>((std::min<size_t>(raw_sys, plen - 1u) / pt) * pt);
+            if (cand >= kMinPinnedSystemTokens && cand < plen) s.sys_snap_target = cand;
+        }
+        if (plen > pt) {
+            s.full_snap_target = ((plen - 1u) / pt) * pt;
+        }
+
+        prefix_queries_toks.fetch_add(plen, std::memory_order_relaxed);
+        if (plen <= pt) return;
+
+        armature::cache::RecurrentPrefixMatch match{};
+        Status lst = prefix_cache.lookup_longest(s.req.prompt_tokens, plen - 1u, &match);
+        if (!lst.ok() || match.matched_tokens == 0u || (match.matched_tokens % pt) != 0u ||
+            match.matched_tokens >= plen) {
+            return;
+        }
+
+        const uint32_t m_toks = static_cast<uint32_t>(match.matched_tokens);
+        if (!graph->state_pool().import_prefix_snapshot(s.slot, m_toks, match.bytes()).ok()) {
+            graph->state_pool().reset_slot(s.slot);
+            return;
+        }
+
+        s.prefill_pos      = m_toks;
+        s.m.cached_tokens  = m_toks;
+        s.mtp_kv_pos       = m_toks - 1u;
+        const size_t hbytes = size_t(graph->config().dim) * sizeof(uint16_t);
+        if (graph->mtp_enabled() && match.meta.extra_meta.size() == hbytes) {
+            s.pending_mtp_h     = match.meta.extra_meta;
+            s.has_pending_mtp_h = true;
+        }
+
+        if (s.sys_snap_target > 0u && m_toks == s.sys_snap_target && !match.pinned) {
+            (void)prefix_cache.pin(std::span<const int32_t>(s.req.prompt_tokens.data(), s.sys_snap_target));
+        }
+
+        prefix_hits_toks.fetch_add(m_toks, std::memory_order_relaxed);
+        if (match.from_ssd) {
+            ssd_hits.fetch_add(1u, std::memory_order_relaxed);
+            ssd_read_bytes.fetch_add(match.ssd_bytes, std::memory_order_relaxed);
+            ssd_read_ns.fetch_add(static_cast<uint64_t>(match.ssd_secs * 1e9), std::memory_order_relaxed);
+        }
+    }
+
+    void maybe_capture_prefix_snapshot(ActiveSeq& s, uint32_t pos_done) {
+        if (!prefix_cache_on) return;
+        const bool is_sys  = (s.sys_snap_target > 0u && pos_done == s.sys_snap_target);
+        const bool is_full = (s.full_snap_target > 0u && pos_done == s.full_snap_target);
+        if (!is_sys && !is_full) return;
+
+        const size_t nbytes = graph->state_pool().prefix_snapshot_bytes(pos_done);
+        if (nbytes == 0u) return;
+        snap_staging.resize(nbytes);
+        if (!graph->state_pool().export_prefix_snapshot(s.slot, pos_done, snap_staging).ok()) return;
+
+        armature::cache::RecurrentEntryMeta meta{};
+        meta.user_meta[0] = pos_done;
+        meta.user_meta[1] = graph->mtp_enabled() ? 1u : 0u;
+        if (graph->mtp_enabled() && s.has_pending_mtp_h &&
+            s.pending_mtp_h.size() <= armature::cache::kRecurrentMaxExtraMetaBytes) {
+            meta.extra_meta = s.pending_mtp_h;
+        }
+        (void)prefix_cache.put(std::span<const int32_t>(s.req.prompt_tokens.data(), pos_done),
+                               snap_staging, meta, /*pinned=*/is_sys);
+    }
+
     void step_once() {
         // 1. Drain cancellations & admit waiting requests
+        std::vector<uint32_t> newly_admitted;
         {
             std::lock_guard<std::mutex> lk(mu);
             while (!queue.empty()) {
@@ -1068,20 +1288,25 @@ struct NemoChonkEngine::Impl {
                 if (!graph->state_pool().acquire_any_slot(&slot).ok()) break;
                 PendingReq pr = std::move(queue.front());
                 queue.pop_front();
-                ActiveSeq& s = seqs[slot];
-                s            = ActiveSeq{};
-                s.active     = true;
-                s.slot       = slot;
-                s.order      = next_order++;
-                s.req        = std::move(pr.req);
-                s.cb         = std::move(pr.cb);
-                s.t_admit    = Clock::now();
+                ActiveSeq& s      = seqs[slot];
+                s                 = ActiveSeq{};
+                s.active          = true;
+                s.slot            = slot;
+                s.order           = next_order++;
+                s.req             = std::move(pr.req);
+                s.cb              = std::move(pr.cb);
+                s.t_admit         = Clock::now();
                 s.m.prompt_tokens = static_cast<uint32_t>(s.req.prompt_tokens.size());
-                s.rng        = s.req.sampling.has_seed ? s.req.sampling.seed : (s.req.request_id ^ 0xC0FFEEULL);
+                s.rng             = s.req.sampling.has_seed ? s.req.sampling.seed : (s.req.request_id ^ 0xC0FFEEULL);
                 active_cnt.fetch_add(1u, std::memory_order_relaxed);
                 prompt_tokens_total.fetch_add(s.req.prompt_tokens.size(), std::memory_order_relaxed);
+                newly_admitted.push_back(slot);
             }
         }
+        for (uint32_t slot : newly_admitted) {
+            if (seqs[slot].active) admit_seq_prefix_cache(seqs[slot]);
+        }
+        if (!newly_admitted.empty()) publish_slots();
 
         for (ActiveSeq& s : seqs) {
             if (s.active && cancelled(s)) {
@@ -1090,6 +1315,11 @@ struct NemoChonkEngine::Impl {
         }
 
         // 2. Decode / verify step over all decoding slots (ALWAYS rows-exact!)
+        const uint32_t active_batch_seqs = count_effective_concurrent_seqs();
+        const bool     guard_on          = nc_batch_mtp_guard_enabled();
+        const bool     batch_allows_mtp  = nc_batch_allows_mtp(
+            runtime_spec.load(std::memory_order_relaxed), spec_k, active_batch_seqs, guard_on);
+
         std::vector<ActiveSeq*> dec_who;
         std::vector<NcSeqInput> dec_in;
         std::vector<uint32_t>   dec_base_len;
@@ -1097,7 +1327,8 @@ struct NemoChonkEngine::Impl {
 
         for (ActiveSeq& s : seqs) {
             if (!s.active || s.prefilling) continue;
-            const bool do_spec = spec_greedy(s) && s.ndraft > 0u;
+            const bool     can_spec = batch_allows_mtp && seq_can_spec(s);
+            const bool     do_spec  = can_spec && s.ndraft > 0u;
             const uint32_t base_len = graph->state_pool().seq_len(s.slot);
             if (do_spec && base_len + 1u + s.ndraft <= ecfg.max_model_len) {
                 s.vin[0] = s.anchor;
@@ -1109,7 +1340,11 @@ struct NemoChonkEngine::Impl {
                 dec_who.push_back(&s);
                 dec_in.push_back(in);
                 dec_base_len.push_back(base_len);
+                if (seq_is_sampled(s) || !s.req.sampling.logit_bias.empty()) {
+                    all_greedy = false;
+                }
             } else {
+                if (!can_spec) s.round_used_sampled_win = false;
                 s.vin[0] = s.anchor;
                 s.ndraft = 0;
                 NcSeqInput in{};
@@ -1120,7 +1355,7 @@ struct NemoChonkEngine::Impl {
                 dec_who.push_back(&s);
                 dec_in.push_back(in);
                 dec_base_len.push_back(base_len);
-                if (s.req.sampling.temperature > 0.0f || !s.req.sampling.logit_bias.empty()) {
+                if (seq_is_sampled(s) || !s.req.sampling.logit_bias.empty()) {
                     all_greedy = false;
                 }
             }
@@ -1130,8 +1365,10 @@ struct NemoChonkEngine::Impl {
             const auto t0 = Clock::now();
             NcForwardResult res;
             Status st = graph->forward(dec_in, all_greedy, /*force_rows_exact=*/true, &res);
+            const auto   dt     = Clock::now() - t0;
+            const double dec_ms = std::chrono::duration<double, std::milli>(dt).count();
             gpu_step_ns.fetch_add(
-                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count()),
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count()),
                 std::memory_order_relaxed);
             gpu_steps.fetch_add(1u, std::memory_order_relaxed);
 
@@ -1143,28 +1380,61 @@ struct NemoChonkEngine::Impl {
                 std::vector<MtpJob> mtp_jobs;
                 uint32_t row_cursor = 0;
                 uint32_t h_cursor   = 0;
+                const uint32_t V    = graph->vocab_size();
 
                 for (size_t i = 0; i < dec_who.size(); ++i) {
-                    ActiveSeq& s = *dec_who[i];
+                    ActiveSeq&     s    = *dec_who[i];
                     const uint32_t n_in = static_cast<uint32_t>(dec_in[i].tokens.size());
+                    const bool     ztp  = s.sampled_win.config().zero_top_p_keeps_one;
+
                     if (dec_in[i].verify) {
-                        const int32_t* gids = graph->greedy_ids_ptr();
-                        const uint32_t K    = s.ndraft;
-                        uint32_t accepted   = 1u;  // anchor always emits g_0
+                        const uint32_t K        = s.ndraft;
+                        uint32_t       accepted = 1u;
                         std::vector<int32_t> emitted;
                         emitted.reserve(1u + K);
-                        for (uint32_t j = 0; j < 1u + K; ++j) {
-                            const int32_t tok = all_greedy
-                                                    ? gids[row_cursor + j]
-                                                    : sample_logits_host(graph->logits_row_ptr(row_cursor + j),
-                                                                         graph->vocab_size(), s.req.sampling, &s.rng);
-                            emitted.push_back(tok);
-                            if (j < K && tok == s.vin[1u + j]) {
-                                ++accepted;
-                            } else {
-                                break;
+
+                        if (!seq_is_sampled(s)) {
+                            const int32_t* gids = graph->greedy_ids_ptr();
+                            for (uint32_t j = 0; j < 1u + K; ++j) {
+                                const int32_t tok = all_greedy
+                                                        ? gids[row_cursor + j]
+                                                        : sample_host_single(graph->logits_row_ptr(row_cursor + j),
+                                                                             V, s.req.sampling, &s.rng, ztp);
+                                emitted.push_back(tok);
+                                if (j < K && tok == s.vin[1u + j]) {
+                                    ++accepted;
+                                } else {
+                                    break;
+                                }
+                            }
+                        } else {
+                            for (uint32_t j = 0; j < K; ++j) {
+                                const float* t_lg = graph->logits_row_ptr(row_cursor + j);
+                                const armature::cache::SparseDist p =
+                                    armature::cache::build_target_dist(std::span<const float>(t_lg, V), s.req.sampling, ztp);
+                                int32_t out_tok = 0;
+                                const bool ok = armature::cache::spec_reject_step(
+                                    p, s.draft_dists[j], s.vin[1u + j], &s.rng, &out_tok);
+                                emitted.push_back(out_tok);
+                                if (ok) {
+                                    ++accepted;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (accepted == 1u + K) {
+                                const float* b_lg = graph->logits_row_ptr(row_cursor + K);
+                                const armature::cache::SparseDist p_bonus =
+                                    armature::cache::build_target_dist(std::span<const float>(b_lg, V), s.req.sampling, ztp);
+                                const int32_t btok = armature::cache::sample_dist(p_bonus, &s.rng);
+                                emitted.push_back(btok >= 0 ? btok : 0);
+                            }
+                            if (s.round_used_sampled_win) {
+                                s.sampled_win.observe(accepted - 1u, dec_ms + s.last_draft_ms);
+                                s.round_used_sampled_win = false;
                             }
                         }
+
                         spec_drafts.fetch_add(1u, std::memory_order_relaxed);
                         spec_draft_tokens.fetch_add(K, std::memory_order_relaxed);
                         spec_accepted.fetch_add(accepted - 1u, std::memory_order_relaxed);
@@ -1172,12 +1442,13 @@ struct NemoChonkEngine::Impl {
                         s.m.spec_proposed += K;
                         s.m.spec_accepted += (accepted - 1u);
                         graph->accept_spec(s.slot, dec_base_len[i] + accepted, accepted);
-                        s.ndraft = 0;
+                        s.ndraft        = 0;
+                        s.last_draft_ms = 0.0;
 
                         for (uint32_t j = 0; j < accepted && s.active; ++j) {
                             accept_token(s, emitted[j], dec_base_len[i] + j + 1u);
                         }
-                        if (s.active && spec_greedy(s)) {
+                        if (s.active && seq_can_spec(s)) {
                             MtpJob mj{};
                             mj.s     = &s;
                             mj.pos0  = dec_base_len[i];
@@ -1187,12 +1458,17 @@ struct NemoChonkEngine::Impl {
                             mtp_jobs.push_back(std::move(mj));
                         }
                     } else {
+                        if (s.round_used_sampled_win) {
+                            s.sampled_win.observe(0u, dec_ms + s.last_draft_ms);
+                            s.round_used_sampled_win = false;
+                        }
+                        s.last_draft_ms = 0.0;
                         const int32_t tok = all_greedy
                                                 ? graph->greedy_ids_ptr()[row_cursor]
-                                                : sample_logits_host(graph->logits_row_ptr(row_cursor),
-                                                                     graph->vocab_size(), s.req.sampling, &s.rng);
+                                                : sample_host_single(graph->logits_row_ptr(row_cursor),
+                                                                     V, s.req.sampling, &s.rng, ztp);
                         accept_token(s, tok, dec_base_len[i] + 1u);
-                        if (s.active && spec_greedy(s)) {
+                        if (s.active && seq_can_spec(s)) {
                             MtpJob mj{};
                             mj.s     = &s;
                             mj.pos0  = dec_base_len[i];
@@ -1205,7 +1481,12 @@ struct NemoChonkEngine::Impl {
                     row_cursor += n_in;
                     h_cursor   += n_in;
                 }
-                if (!mtp_jobs.empty()) run_mtp(mtp_jobs);
+
+                const uint32_t rem_batch_seqs = count_effective_concurrent_seqs();
+                if (!mtp_jobs.empty() &&
+                    nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, rem_batch_seqs, guard_on)) {
+                    run_mtp(mtp_jobs);
+                }
             }
             publish_slots();
         }
@@ -1219,16 +1500,24 @@ struct NemoChonkEngine::Impl {
         }
         if (pf != nullptr) {
             const uint32_t plen  = static_cast<uint32_t>(pf->req.prompt_tokens.size());
-            const uint32_t rem   = plen - pf->prefill_pos;
-            const uint32_t chunk = std::min(rem, graph->max_tokens());
-            const bool     last  = (pf->prefill_pos + chunk == plen);
             const uint32_t pos0  = pf->prefill_pos;
+            const uint32_t rem   = plen - pos0;
+            const uint32_t reserve_prev =
+                (graph->mtp_enabled() && pf->has_pending_mtp_h && graph->max_tokens() > 1u) ? 1u : 0u;
+            uint32_t chunk = std::min(rem, graph->max_tokens() - reserve_prev);
+            if (prefix_cache_on && pf->sys_snap_target > pos0 && pos0 + chunk > pf->sys_snap_target) {
+                chunk = pf->sys_snap_target - pos0;
+            }
+            if (prefix_cache_on && pf->full_snap_target > pos0 && pos0 + chunk > pf->full_snap_target) {
+                chunk = pf->full_snap_target - pos0;
+            }
+            const bool last = (pos0 + chunk == plen);
 
             NcSeqInput in{};
             in.slot        = pf->slot;
             in.tokens      = std::span<const int32_t>(pf->req.prompt_tokens.data() + pos0, chunk);
             in.want_logits = last;
-            const bool greedy_pf = last && !(pf->req.sampling.temperature > 0.0f) && pf->req.sampling.logit_bias.empty();
+            const bool greedy_pf = last && !seq_is_sampled(*pf) && pf->req.sampling.logit_bias.empty();
 
             const auto t0 = Clock::now();
             NcForwardResult res;
@@ -1243,37 +1532,75 @@ struct NemoChonkEngine::Impl {
                 finish_seq(*pf, FinishReason::Error, nullptr, 0u, st.message);
             } else {
                 pf->prefill_pos += chunk;
-                int32_t first_tok = 0;
-                if (last) {
-                    pf->prefilling = false;
-                    first_tok = greedy_pf
-                                    ? graph->greedy_ids_ptr()[0]
-                                    : sample_logits_host(graph->logits_row_ptr(0), graph->vocab_size(),
-                                                         pf->req.sampling, &pf->rng);
-                    accept_token(*pf, first_tok, plen);
-                }
+                if (!last) {
+                    std::vector<uint8_t> next_pending_h;
+                    if (graph->mtp_enabled()) {
+                        const auto h_last = graph->trunk_hidden_row_bytes(chunk - 1u);
+                        next_pending_h.assign(h_last.begin(), h_last.end());
 
-                // MTP catch-up on prefill chunk (shifted tokens: prompt[pos0+1 .. pos0+chunk-1], plus first_tok on last)
-                if (pf->active && spec_greedy(*pf)) {
-                    MtpJob mj{};
-                    mj.s     = pf;
-                    mj.pos0  = pos0;
-                    mj.h_row = 0;
-                    mj.want  = last;
-                    mj.toks.reserve(chunk);
-                    for (uint32_t j = 0; j < chunk; ++j) {
-                        const uint32_t nxt = pos0 + j + 1u;
-                        if (nxt < plen) {
-                            mj.toks.push_back(pf->req.prompt_tokens[nxt]);
-                        } else if (last) {
-                            mj.toks.push_back(first_tok);
+                        MtpJob mj{};
+                        mj.s     = pf;
+                        mj.pos0  = pos0;
+                        mj.h_row = 0;
+                        mj.want  = false;
+                        if (pf->has_pending_mtp_h && pos0 > 0u) {
+                            mj.has_prev_h = true;
+                            mj.prev_tok   = pf->req.prompt_tokens[pos0];
+                            mj.prev_h     = std::move(pf->pending_mtp_h);
+                        }
+                        if (chunk > 1u) {
+                            mj.toks.reserve(chunk - 1u);
+                            for (uint32_t j = 0; j + 1u < chunk; ++j) {
+                                mj.toks.push_back(pf->req.prompt_tokens[pos0 + j + 1u]);
+                            }
+                        }
+                        if (mj.has_prev_h || !mj.toks.empty()) {
+                            std::vector<MtpJob> jobs;
+                            jobs.push_back(std::move(mj));
+                            run_mtp(jobs);
+                        }
+                        pf->pending_mtp_h     = std::move(next_pending_h);
+                        pf->has_pending_mtp_h = !pf->pending_mtp_h.empty();
+                    }
+                    maybe_capture_prefix_snapshot(*pf, pf->prefill_pos);
+                } else {
+                    pf->prefilling = false;
+                    const int32_t first_tok = greedy_pf
+                                                  ? graph->greedy_ids_ptr()[0]
+                                                  : sample_host_single(graph->logits_row_ptr(0), graph->vocab_size(),
+                                                                       pf->req.sampling, &pf->rng,
+                                                                       pf->sampled_win.config().zero_top_p_keeps_one);
+                    accept_token(*pf, first_tok, plen);
+
+                    if (pf->active && graph->mtp_enabled()) {
+                        const uint32_t cur_batch_seqs = count_effective_concurrent_seqs();
+                        const bool want_draft = seq_can_spec(*pf) &&
+                            nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k,
+                                                cur_batch_seqs, nc_batch_mtp_guard_enabled());
+                        MtpJob mj{};
+                        mj.s     = pf;
+                        mj.pos0  = pos0;
+                        mj.h_row = 0;
+                        mj.want  = want_draft;
+                        if (pf->has_pending_mtp_h && pos0 > 0u) {
+                            mj.has_prev_h = true;
+                            mj.prev_tok   = pf->req.prompt_tokens[pos0];
+                            mj.prev_h     = std::move(pf->pending_mtp_h);
+                        }
+                        mj.toks.reserve(chunk);
+                        for (uint32_t j = 0; j < chunk; ++j) {
+                            const uint32_t nxt = pos0 + j + 1u;
+                            if (nxt < plen) mj.toks.push_back(pf->req.prompt_tokens[nxt]);
+                            else mj.toks.push_back(first_tok);
+                        }
+                        if (mj.has_prev_h || !mj.toks.empty()) {
+                            std::vector<MtpJob> jobs;
+                            jobs.push_back(std::move(mj));
+                            run_mtp(jobs);
                         }
                     }
-                    if (!mj.toks.empty()) {
-                        std::vector<MtpJob> jobs;
-                        jobs.push_back(std::move(mj));
-                        run_mtp(jobs);
-                    }
+                    pf->has_pending_mtp_h = false;
+                    pf->pending_mtp_h.clear();
                 }
             }
             publish_slots();
@@ -1325,6 +1652,26 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.eos_ids = m.graph->config().stop_ids;
     if (m.eos_ids.empty()) m.eos_ids.push_back(kTokEos);
 
+    init_nc_chat_template(cfg, &m.tok, &m.chat_tmpl);
+
+    const bool want_ssd    = !cfg.ssd_cache_dir.empty() && cfg.ssd_cache_max_bytes > 0u;
+    const bool want_prefix = cfg.enable_prefix_cache && nc_prefix_cache_enabled() &&
+                             (cfg.ram_cache_max_bytes > 0u || want_ssd);
+    bool ssd_cache_active = false;
+    if (want_prefix) {
+        armature::cache::RecurrentPrefixCacheConfig pcfg{};
+        pcfg.ram_max_bytes       = cfg.ram_cache_max_bytes;
+        pcfg.ssd_dir             = want_ssd ? cfg.ssd_cache_dir : std::string{};
+        pcfg.ssd_max_bytes       = want_ssd ? cfg.ssd_cache_max_bytes : 0u;
+        pcfg.max_pinned_fraction = 0.50;
+        pcfg.family              = "nemochonk";
+        pcfg.build_fp            = compute_nc_cache_fingerprint(
+            cfg, info, m.graph->state_pool().page_tokens(), m.graph->mtp_enabled());
+        NCG_TRY(m.prefix_cache.open(pcfg));
+        m.prefix_cache_on = m.prefix_cache.is_open();
+        ssd_cache_active  = m.prefix_cache_on && want_ssd;
+    }
+
     const uint32_t nslots = m.graph->state_pool().num_slots();
     m.seqs.resize(nslots);
     m.slot_view.resize(nslots);
@@ -1345,7 +1692,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.server_info.prefill_chunk         = m.graph->max_tokens();
     m.server_info.busy_chunk            = m.graph->max_tokens();
     m.server_info.spec_max_k            = m.spec_k;
-    m.server_info.ssd_cache_on          = false;
+    m.server_info.ssd_cache_on          = ssd_cache_active;
 
     m.publish_slots();
     m.ready.store(true, std::memory_order_release);
@@ -1470,9 +1817,14 @@ PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {
         std::lock_guard<std::mutex> lk(impl_->mu);
         s.requests_waiting = impl_->queue.size();
     }
-    s.prompt_tokens_total     = impl_->prompt_tokens_total.load(std::memory_order_relaxed);
-    s.generation_tokens_total = impl_->gen_tokens_total.load(std::memory_order_relaxed);
-    s.spec_enabled            = impl_->runtime_spec.load(std::memory_order_relaxed);
+    s.prompt_tokens_total      = impl_->prompt_tokens_total.load(std::memory_order_relaxed);
+    s.generation_tokens_total  = impl_->gen_tokens_total.load(std::memory_order_relaxed);
+    s.prefix_cache_hits_total  = impl_->prefix_hits_toks.load(std::memory_order_relaxed);
+    s.prefix_cache_queries_tot = impl_->prefix_queries_toks.load(std::memory_order_relaxed);
+    s.ssd_cache_hits_total     = impl_->ssd_hits.load(std::memory_order_relaxed);
+    s.ssd_cache_read_bytes_tot = impl_->ssd_read_bytes.load(std::memory_order_relaxed);
+    s.ssd_cache_read_secs_tot  = double(impl_->ssd_read_ns.load(std::memory_order_relaxed)) * 1e-9;
+    s.spec_enabled             = impl_->runtime_spec.load(std::memory_order_relaxed);
     if (s.spec_enabled) {
         s.spec_draft_tokens_total = impl_->spec_draft_tokens.load(std::memory_order_relaxed);
         s.spec_accepted_total     = impl_->spec_accepted.load(std::memory_order_relaxed);
@@ -1494,6 +1846,19 @@ std::vector<SlotStatus> NemoChonkEngine::slots_status() const {
 
 ServerInfo NemoChonkEngine::server_info() const {
     return impl_->server_info;
+}
+
+bool NemoChonkEngine::prefix_cache_enabled() const noexcept {
+    return impl_ && impl_->prefix_cache_on;
+}
+
+armature::cache::RecurrentPrefixStats NemoChonkEngine::prefix_cache_stats() const {
+    return (impl_ && impl_->prefix_cache_on) ? impl_->prefix_cache.stats()
+                                             : armature::cache::RecurrentPrefixStats{};
+}
+
+size_t NemoChonkEngine::leading_system_tokens(std::span<const int32_t> prompt_ids) const noexcept {
+    return (impl_ && impl_->chat_tmpl) ? impl_->chat_tmpl->leading_system_tokens(prompt_ids) : 0u;
 }
 
 Status create_nemochonk_engine(const EngineConfig& cfg, const BundleInfo& info, std::unique_ptr<Engine>* out) {

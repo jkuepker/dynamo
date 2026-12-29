@@ -9,6 +9,7 @@
 #include "nc_weights.hpp"
 #include "kernels/nc_kernels.hpp"
 
+#include "armature/recurrent_cache.hpp"
 #include "dynamo/engine.hpp"
 #include "dynamo/format.hpp"
 #include "dynamo/metal_ctx.hpp"
@@ -71,10 +72,12 @@ public:
         pool_->accept_spec(slot, new_len, accepted_rows);
     }
 
-    // Accessors for logits / greedy ids from the last forward()
-    const float*   logits_row_ptr(uint32_t row) const noexcept;
-    const int32_t* greedy_ids_ptr() const noexcept;
-    uint32_t       vocab_size() const noexcept { return cfg_.vocab_size; }
+    // Accessors for logits / greedy ids / trunk hidden states from the last forward() or mtp_forward()
+    const float*             logits_row_ptr(uint32_t row) const noexcept;
+    const int32_t*           greedy_ids_ptr() const noexcept;
+    std::span<const uint8_t> trunk_hidden_row_bytes(uint32_t row) const noexcept;
+    void                     stage_mtp_prev_hidden(std::span<const uint8_t> bf16_row) noexcept;
+    uint32_t                 vocab_size() const noexcept { return cfg_.vocab_size; }
     uint32_t       max_tokens() const noexcept { return max_tokens_; }
     uint32_t       max_logits_rows() const noexcept { return max_logits_rows_; }
     bool           mtp_enabled() const noexcept { return mtp_enabled_; }
@@ -183,6 +186,11 @@ public:
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;
     ServerInfo              server_info() const override;
+
+    // Prefix-cache whitebox diagnostics for unit & property tests.
+    bool                                  prefix_cache_enabled() const noexcept;
+    armature::cache::RecurrentPrefixStats prefix_cache_stats() const;
+    size_t                                leading_system_tokens(std::span<const int32_t> prompt_ids) const noexcept;
 
 private:
     struct Impl;
