@@ -37,6 +37,7 @@ typedef float    nc_f32;
 #define NC_ROUTER_MAX_TOPK   32u
 #define NC_IDX_MAX_HEADS     8u
 #define NC_MOE_NAX_TILE_M    32u
+#define NC_MAX_LM_SEEDS      64u
 
 // ---------------------------------------------------------------------------------------------------------
 // Inline-constant parameter structs (all multiples of 16 bytes)
@@ -202,6 +203,17 @@ struct NcMtpUtilParams {
     nc_u32 src1_rows;
 };
 
+struct NcLmSeedParams {
+    nc_u32 vocab_size;
+    nc_u32 k;
+    nc_u32 rows;
+    nc_u32 x_stride;
+    nc_u32 num_seeds;
+    nc_u32 _pad0;
+    nc_u32 _pad1;
+    nc_u32 _pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcEmbedParams) % 16 == 0);
 static_assert(sizeof(NcWideParams) % 16 == 0);
@@ -219,6 +231,7 @@ static_assert(sizeof(NcDsaKvWriteParams) % 16 == 0);
 static_assert(sizeof(NcDsaIdxParams) % 16 == 0);
 static_assert(sizeof(NcDsaMqaParams) % 16 == 0);
 static_assert(sizeof(NcMtpUtilParams) % 16 == 0);
+static_assert(sizeof(NcLmSeedParams) % 16 == 0);
 #endif
 
 NC_NS_END
@@ -265,6 +278,15 @@ static inline float nc_simd_sum(float v) {
     return v;
 }
 
+static inline uint nc_simd_or_u32(uint v) {
+    v |= simd_shuffle_xor(v, 16u);
+    v |= simd_shuffle_xor(v, 8u);
+    v |= simd_shuffle_xor(v, 4u);
+    v |= simd_shuffle_xor(v, 2u);
+    v |= simd_shuffle_xor(v, 1u);
+    return v;
+}
+
 static inline float nc_sigmoid(float x) {
     return 1.0f / (1.0f + precise::exp(-x));
 }
@@ -288,6 +310,24 @@ constant float kNcE2m1Lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
+
+// 256-entry byte-pair OCP MXFP4 E2M1 LUT (`Morrowmake/fitq #111`):
+//   kNcE2m1PairLut[byte] == float2(kNcE2m1Lut[byte & 0xFu], kNcE2m1Lut[byte >> 4]),
+//   preserving IEEE-754 -0.0f at nibble 0x8 for 100% 0-bit parity with dual 16-entry lookups.
+#define NC_E2M1_PAIR_ROW(hi_val)                                                                     \
+    float2( 0.0f, (hi_val)), float2( 0.5f, (hi_val)), float2( 1.0f, (hi_val)), float2( 1.5f, (hi_val)), \
+    float2( 2.0f, (hi_val)), float2( 3.0f, (hi_val)), float2( 4.0f, (hi_val)), float2( 6.0f, (hi_val)), \
+    float2(-0.0f, (hi_val)), float2(-0.5f, (hi_val)), float2(-1.0f, (hi_val)), float2(-1.5f, (hi_val)), \
+    float2(-2.0f, (hi_val)), float2(-3.0f, (hi_val)), float2(-4.0f, (hi_val)), float2(-6.0f, (hi_val))
+
+constant float2 kNcE2m1PairLut[256] = {
+    NC_E2M1_PAIR_ROW( 0.0f), NC_E2M1_PAIR_ROW( 0.5f), NC_E2M1_PAIR_ROW( 1.0f), NC_E2M1_PAIR_ROW( 1.5f),
+    NC_E2M1_PAIR_ROW( 2.0f), NC_E2M1_PAIR_ROW( 3.0f), NC_E2M1_PAIR_ROW( 4.0f), NC_E2M1_PAIR_ROW( 6.0f),
+    NC_E2M1_PAIR_ROW(-0.0f), NC_E2M1_PAIR_ROW(-0.5f), NC_E2M1_PAIR_ROW(-1.0f), NC_E2M1_PAIR_ROW(-1.5f),
+    NC_E2M1_PAIR_ROW(-2.0f), NC_E2M1_PAIR_ROW(-3.0f), NC_E2M1_PAIR_ROW(-4.0f), NC_E2M1_PAIR_ROW(-6.0f)
+};
+
+#undef NC_E2M1_PAIR_ROW
 
 // Literal UE8M0 -> F32: u8=0 -> 0.0f, u8=255 -> +inf, 1..254 -> 2^(u8 - 127).
 static inline float nc_ue8m0_to_f32(uchar s) {

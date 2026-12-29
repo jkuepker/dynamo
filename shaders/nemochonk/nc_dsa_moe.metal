@@ -117,11 +117,9 @@ static inline float nc_mxfp4_block_dot_bf16(device const ushort* x_row,
     const float sc = nc_ue8m0_to_f32(scale_u8);
     float acc = 0.0f;
     for (uint j = 0u; j < 16u; ++j) {
-        const uchar byte = w_blk16[j];
-        const float w0 = kNcE2m1Lut[byte & 0xFu];
-        const float w1 = kNcE2m1Lut[byte >> 4];
-        acc = fma(nc_bf2f(x_row[j * 2u]), w0, acc);
-        acc = fma(nc_bf2f(x_row[j * 2u + 1u]), w1, acc);
+        const float2 wp = kNcE2m1PairLut[w_blk16[j]];
+        acc = fma(nc_bf2f(x_row[j * 2u]), wp.x, acc);
+        acc = fma(nc_bf2f(x_row[j * 2u + 1u]), wp.y, acc);
     }
     return acc * sc;
 }
@@ -132,11 +130,26 @@ static inline float nc_mxfp4_block_dot_f32(device const float* x_row,
     const float sc = nc_ue8m0_to_f32(scale_u8);
     float acc = 0.0f;
     for (uint j = 0u; j < 16u; ++j) {
-        const uchar byte = w_blk16[j];
-        const float w0 = kNcE2m1Lut[byte & 0xFu];
-        const float w1 = kNcE2m1Lut[byte >> 4];
-        acc = fma(x_row[j * 2u], w0, acc);
-        acc = fma(x_row[j * 2u + 1u], w1, acc);
+        const float2 wp = kNcE2m1PairLut[w_blk16[j]];
+        acc = fma(x_row[j * 2u], wp.x, acc);
+        acc = fma(x_row[j * 2u + 1u], wp.y, acc);
+    }
+    return acc * sc;
+}
+
+static inline float nc_mxfp4_block_dot_f32_sparse(threadgroup const float* x_row,
+                                                  device const uchar* w_blk16,
+                                                  uchar scale_u8) {
+    const float sc = nc_ue8m0_to_f32(scale_u8);
+    float acc = 0.0f;
+    for (uint j = 0u; j < 16u; ++j) {
+        const float x0 = x_row[j * 2u];
+        const float x1 = x_row[j * 2u + 1u];
+        if (((as_type<uint>(x0) | as_type<uint>(x1)) != 0u) || (as_type<uint>(acc) == 0x80000000u)) {
+            const float2 wp = kNcE2m1PairLut[w_blk16[j]];
+            acc = fma(x0, wp.x, acc);
+            acc = fma(x1, wp.y, acc);
+        }
     }
     return acc * sc;
 }
@@ -215,6 +228,145 @@ kernel void nc_mxfp4_moe_stage2(
     for (uint b = lane; b < nb; b += 32u) {
         sum += nc_mxfp4_block_dot_f32(i_row + b * 32u, wb + b * 16u, sb[b]);
     }
+    const float dot = nc_simd_sum(sum);
+    if (lane == 0u) {
+        part[ulong(pair) * p.k_in + n] = dot;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 4b. Rows-exact Activation-Sparse SIMT OCP MXFP4 MoE Stage 2 (`spark.cu` v8/v11 + `fitq #111`):
+//     Builds compact threadgroup active-block list `tg_active_blks[128]` + bitmask over 32-element blocks
+//     where ANY `inter` element has `as_type<uint>(v) != 0u`, stages `inter_row` once in threadgroup SRAM
+//     for all 8 simdgroups, skips zero blocks & zero byte-pairs while guarding `scale_u8 == 255` (+Inf*0=NaN)
+//     and preserving exact `lane = b & 31` accumulation order -> 100% 0-bit identical to `nc_mxfp4_moe_stage2`!
+//     Grid: (ceil(k_in / 8), num_tokens * topk) x 256 threads
+// ---------------------------------------------------------------------------------------------------------
+kernel void nc_mxfp4_moe_stage2_sparse(
+    device const float*   inter    [[buffer(0)]],
+    device const uchar*   w2_blk   [[buffer(1)]],
+    device const uchar*   w2_scl   [[buffer(2)]],
+    device const int*     topk_ids [[buffer(3)]],
+    device float*         part     [[buffer(4)]],
+    constant NcMoeParams& p        [[buffer(5)]],
+    uint2                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]],
+    uint                  sg       [[simdgroup_index_in_threadgroup]],
+    uint                  lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_inter[4096];
+    threadgroup uchar tg_active_blks[128];
+    threadgroup uint  tg_active_mask[4];
+    threadgroup uint  tg_sg_cnt[4];
+    threadgroup uint  tg_num_active;
+
+    const uint n    = tg.x * 8u + sg;
+    const uint pair = tg.y;
+    const uint P    = p.num_tokens * p.topk;
+    if (pair >= P) return;
+
+    const int eid = topk_ids[pair];
+    if (eid < 0 || uint(eid) >= p.num_experts) {
+        if (n < p.k_in && lane == 0u) part[ulong(pair) * p.k_in + n] = 0.0f;
+        return;
+    }
+
+    const uint nb = p.n_inter >> 5;
+    device const float* i_row = inter + ulong(pair) * p.n_inter;
+
+    if (nb > 128u) {
+        if (n >= p.k_in) return;
+        const ulong row_id = ulong(uint(eid)) * p.k_in + n;
+        device const uchar* wb = w2_blk + row_id * ulong(nb * 16u);
+        device const uchar* sb = w2_scl + row_id * ulong(nb);
+        float sum = 0.0f;
+        for (uint b = lane; b < nb; b += 32u) {
+            sum += nc_mxfp4_block_dot_f32(i_row + b * 32u, wb + b * 16u, sb[b]);
+        }
+        const float dot = nc_simd_sum(sum);
+        if (lane == 0u) part[ulong(pair) * p.k_in + n] = dot;
+        return;
+    }
+
+    for (uint i = tid; i < p.n_inter; i += 256u) {
+        tg_inter[i] = i_row[i];
+    }
+    if (tid < 4u) {
+        tg_active_mask[tid] = 0u;
+        tg_sg_cnt[tid]      = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint active = 0u;
+    if (sg < 4u) {
+        if (tid < nb) {
+            uint or_bits = 0u;
+            threadgroup const float* bp = tg_inter + tid * 32u;
+            for (uint k = 0u; k < 32u; ++k) {
+                or_bits |= as_type<uint>(bp[k]);
+            }
+            active = (or_bits != 0u) ? 1u : 0u;
+        }
+        const uint m32  = nc_simd_or_u32(active << lane);
+        const uint incl = simd_prefix_inclusive_sum(active);
+        if (lane == 0u)  tg_active_mask[sg] = m32;
+        if (lane == 31u) tg_sg_cnt[sg]      = incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 4u) {
+        const uint incl = simd_prefix_inclusive_sum(active);
+        uint base = 0u;
+        for (uint w = 0u; w < sg; ++w) base += tg_sg_cnt[w];
+        if (active != 0u) {
+            tg_active_blks[base + incl - 1u] = uchar(tid);
+        }
+        if (tid == 0u) {
+            tg_num_active = tg_sg_cnt[0] + tg_sg_cnt[1] + tg_sg_cnt[2] + tg_sg_cnt[3];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (n >= p.k_in) return;
+
+    const ulong row_id = ulong(uint(eid)) * p.k_in + n;
+    device const uchar* wb = w2_blk + row_id * ulong(nb * 16u);
+    device const uchar* sb = w2_scl + row_id * ulong(nb);
+
+    float sum = 0.0f;
+    const uint num_act = tg_num_active;
+    const uint lane_bit = 1u << lane;
+    const uint my_mask  = (tg_active_mask[0] | tg_active_mask[1] |
+                           tg_active_mask[2] | tg_active_mask[3]) & lane_bit;
+
+    if (num_act == 0u || my_mask == 0u) {
+        for (uint b = lane; b < nb; b += 32u) {
+            const uchar s = sb[b];
+            if (s == 255u) {
+                sum += 0.0f * nc_ue8m0_to_f32(s);
+            }
+        }
+    } else if (num_act == 1u) {
+        const uint b_only = uint(tg_active_blks[0]);
+        for (uint b = lane; b < nb; b += 32u) {
+            const uchar s = sb[b];
+            if (b == b_only) {
+                sum += nc_mxfp4_block_dot_f32_sparse(tg_inter + b * 32u, wb + b * 16u, s);
+            } else {
+                sum += (s == 255u) ? (0.0f * nc_ue8m0_to_f32(s)) : 0.0f;
+            }
+        }
+    } else {
+        for (uint b = lane; b < nb; b += 32u) {
+            const uchar s = sb[b];
+            if ((tg_active_mask[b >> 5] & lane_bit) == 0u) {
+                sum += (s == 255u) ? (0.0f * nc_ue8m0_to_f32(s)) : 0.0f;
+            } else {
+                sum += nc_mxfp4_block_dot_f32_sparse(tg_inter + b * 32u, wb + b * 16u, s);
+            }
+        }
+    }
+
     const float dot = nc_simd_sum(sum);
     if (lane == 0u) {
         part[ulong(pair) * p.k_in + n] = dot;

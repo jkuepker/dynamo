@@ -641,6 +641,316 @@ void test_dsa_indexer_and_mqa(MetalDevice& dev, MetalCommandStream& st, const Nc
     std::printf("  -> PASS (indexer exact 20/20 rows, MQA max_err=%.3e)\n", max_err);
 }
 
+void test_sparse_w2_and_early_reject_lm_head(MetalDevice& dev, MetalCommandStream& st, const NcKernels& K, Rng& rng) {
+    std::printf("[G0-NC 6] 256-entry MXFP4 Pair-LUT + ReLU^2 Sparse-W2 (0/85/100%%, UE8M0=0/255) + Early-Reject lm_head...\n");
+
+    // -----------------------------------------------------------------------------------------------------
+    // Part A: MXFP4 MoE Stage-2 Sparse vs Dense 0-bit parity across R = 1..4, 0% / 85% / 100% sparsity,
+    //         and synthetic UE8M0 = 0 / 255 edge scales (including +Inf * 0.0f = NaN bit-exactness!).
+    // -----------------------------------------------------------------------------------------------------
+    {
+        const uint32_t E = 8, topk = 3, latent = 64, inter = 4096; // canonical 128 blocks of 32!
+        std::vector<uint8_t> w1b(E * inter * (latent / 2)), w1s(E * inter * (latent / 32));
+        std::vector<uint8_t> w2b(E * latent * (inter / 2)), w2s(E * latent * (inter / 32));
+        // Ensure all 256 byte values (including 0x08/0x80/-0.0f nibbles) appear in w1b & w2b
+        for (size_t i = 0; i < w1b.size(); ++i) w1b[i] = uint8_t((i + rng.next()) & 0xFFu);
+        for (size_t i = 0; i < w2b.size(); ++i) w2b[i] = uint8_t((i * 13u + rng.next()) & 0xFFu);
+        for (auto& v : w1s) v = uint8_t(118 + (rng.next() % 12));
+        for (auto& v : w2s) v = uint8_t(118 + (rng.next() % 12));
+        // Inject UE8M0 = 0 on several blocks across experts
+        w2s[0]  = 0u;
+        w2s[37] = 0u;
+        w2s[99] = 0u;
+
+        auto bw1b = alloc_fill_u8(dev, w1b), bw1s = alloc_fill_u8(dev, w1s);
+        auto bw2b = alloc_fill_u8(dev, w2b), bw2s = alloc_fill_u8(dev, w2s);
+        Mxfp4ExpertWeight mw1{bw1b.view(), bw1s.view(), E, inter, latent};
+        Mxfp4ExpertWeight mw2{bw2b.view(), bw2s.view(), E, latent, inter};
+
+        const uint64_t ws_bytes = nc_moe_workspace_bytes(4u, topk, inter, latent, E);
+        MetalBuffer b_ws_dense, b_ws_sparse;
+        NC_CHECK(dev.alloc_shared(ws_bytes, 256u, &b_ws_dense).ok(), "alloc moe ws dense");
+        NC_CHECK(dev.alloc_shared(ws_bytes, 256u, &b_ws_sparse).ok(), "alloc moe ws sparse");
+
+        // Test 3 sparsity regimes via Stage-1 input / weights:
+        //   regime 0: ~0% sparsity (force positive Stage-1 bias via all-positive x & w1)
+        //   regime 1: ~85% sparsity (shift negative bias into w1 on 85% of output rows -> exact 0.0f post-ReLU^2)
+        //   regime 2: 100% sparsity (x = all 0.0f -> 100% zero inter_f32!)
+        for (int regime = 0; regime < 3; ++regime) {
+            std::vector<uint16_t> x(4u * latent, 0u);
+            std::vector<uint8_t>  reg_w1b = w1b;
+            if (regime == 0) {
+                for (auto& v : x) v = f32_to_bf16(float(rng.uniform(0.1, 0.9)));
+                for (auto& b : reg_w1b) b &= 0x77u; // all non-negative E2M1 nibbles -> dot > 0 -> ~0% sparsity!
+            } else if (regime == 1) {
+                for (auto& v : x) v = f32_to_bf16(float(rng.uniform(0.1, 0.9)));
+                for (uint32_t e = 0; e < E; ++e) {
+                    for (uint32_t n = 0; n < inter; ++n) {
+                        const bool make_zero = ((rng.next() % 100u) < 85u);
+                        for (uint32_t j = 0; j < latent / 2; ++j) {
+                            uint8_t b = reg_w1b[(e * inter + n) * (latent / 2) + j] & 0x77u;
+                            if (make_zero) b |= 0x88u; // all negative E2M1 nibbles -> dot <= 0 -> exact 0.0f!
+                            reg_w1b[(e * inter + n) * (latent / 2) + j] = b;
+                        }
+                    }
+                }
+            }
+            // regime == 2 leaves x = all 0.0f -> 100% sparsity!
+
+            auto bx = alloc_fill_bf16(dev, x);
+            auto brw1b = alloc_fill_u8(dev, reg_w1b);
+            Mxfp4ExpertWeight rmw1{brw1b.view(), bw1s.view(), E, inter, latent};
+
+            std::vector<int32_t> ids(4u * topk);
+            std::vector<float>   tw(4u * topk);
+            for (uint32_t t = 0; t < 4u; ++t) {
+                for (uint32_t k = 0; k < topk; ++k) {
+                    ids[t * topk + k] = int32_t((t * 3u + k + uint32_t(regime)) % E);
+                    tw[t * topk + k]  = 1.0f / float(topk);
+                }
+            }
+            auto b_ids = alloc_fill_i32(dev, ids);
+            auto b_tw  = alloc_fill_f32(dev, tw);
+
+            for (uint32_t R = 1u; R <= 4u; ++R) {
+                auto bo_dense  = alloc_fill_bf16(dev, std::vector<uint16_t>(R * latent, 0xAAAAu));
+                auto bo_sparse = alloc_fill_bf16(dev, std::vector<uint16_t>(R * latent, 0x5555u));
+                NC_CHECK(st.begin_frame().ok(), "begin_frame");
+                K.mxfp4_moe_forward(st, bx.view(), rmw1, mw2, b_ids.view(), b_tw.view(),
+                                    b_ws_dense.view(), bo_dense.view(), R, topk, 16.0f, true, false,
+                                    /*sparse_w2_override=*/0);
+                K.mxfp4_moe_forward(st, bx.view(), rmw1, mw2, b_ids.view(), b_tw.view(),
+                                    b_ws_sparse.view(), bo_sparse.view(), R, topk, 16.0f, true, false,
+                                    /*sparse_w2_override=*/1);
+                run_sync(st);
+                NC_CHECK(std::memcmp(bo_dense.host_ptr, bo_sparse.host_ptr, R * latent * 2u) == 0,
+                         "Sparse-W2 vs Dense Stage-2 0-bit mismatch");
+
+                // Also compare exact F32 `part` slice in workspace before BF16 reduction!
+                const uint32_t P = R * topk;
+                const uint64_t inter_off = nc_align256(uint64_t(P) * inter * 4u);
+                const auto* part_dense = reinterpret_cast<const uint8_t*>(b_ws_dense.host_ptr) + inter_off;
+                const auto* part_sparse = reinterpret_cast<const uint8_t*>(b_ws_sparse.host_ptr) + inter_off;
+                NC_CHECK(std::memcmp(part_dense, part_sparse, size_t(P) * latent * 4u) == 0,
+                         "Sparse-W2 vs Dense Stage-2 raw FP32 part 0-bit mismatch");
+            }
+        }
+
+        // Synthetic UE8M0 = 255 (+Inf * 0.0f = NaN) edge-case test on BOTH 100%-zero and 85%-sparse blocks!
+        {
+            std::vector<uint8_t> nan_w2s = w2s;
+            // Set UE8M0 = 255 on expert 0, output channel 3, block 64 (inactive zero block!) and output channel 7, block 0
+            const uint32_t nb = inter / 32u;
+            nan_w2s[(0u * latent + 3u) * nb + 64u] = 255u;
+            nan_w2s[(0u * latent + 7u) * nb + 0u]  = 255u;
+            auto bnan_w2s = alloc_fill_u8(dev, nan_w2s);
+            Mxfp4ExpertWeight nan_mw2{bw2b.view(), bnan_w2s.view(), E, latent, inter};
+
+            auto bx_zero = alloc_fill_bf16(dev, std::vector<uint16_t>(2u * latent, 0u));
+            auto b_ids   = alloc_fill_i32(dev, {0, 1, 2, 0, 2, 3});
+            auto b_tw    = alloc_fill_f32(dev, {0.5f, 0.25f, 0.25f, 0.5f, 0.25f, 0.25f});
+            auto bo_d    = alloc_fill_bf16(dev, std::vector<uint16_t>(2u * latent, 0u));
+            auto bo_s    = alloc_fill_bf16(dev, std::vector<uint16_t>(2u * latent, 0u));
+
+            NC_CHECK(st.begin_frame().ok(), "begin_frame ue8m0=255");
+            K.mxfp4_moe_forward(st, bx_zero.view(), mw1, nan_mw2, b_ids.view(), b_tw.view(),
+                                b_ws_dense.view(), bo_d.view(), 2u, topk, 16.0f, true, false, 0);
+            K.mxfp4_moe_forward(st, bx_zero.view(), mw1, nan_mw2, b_ids.view(), b_tw.view(),
+                                b_ws_sparse.view(), bo_s.view(), 2u, topk, 16.0f, true, false, 1);
+            run_sync(st);
+
+            NC_CHECK(std::memcmp(bo_d.host_ptr, bo_s.host_ptr, 2u * latent * 2u) == 0,
+                     "UE8M0=255 NaN edge-case 0-bit mismatch between Sparse-W2 and Dense Stage-2");
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Part B: Dense/Shared `clamped_relu2` Sparse BF16 GEMV (`nc_bf16_gemv_sparse_{r1,r4}`) 0-bit parity
+    //         across R = 1..4, K = 4096 (multi-tile), N = 144 (partial-TG uniform barrier check), 0/85/100%
+    // -----------------------------------------------------------------------------------------------------
+    {
+        const uint32_t N = 144, Kdim = 4096;
+        std::vector<uint16_t> w(N * Kdim);
+        for (auto& v : w) v = f32_to_bf16(float(rng.uniform(-0.75, 0.75)));
+        auto bw = alloc_fill_bf16(dev, w);
+
+        for (int sp_pct : {0, 85, 100}) {
+            std::vector<uint16_t> x(4u * Kdim, 0u);
+            for (auto& v : x) {
+                if (int(rng.next() % 100u) >= sp_pct) {
+                    const float val = float(rng.uniform(0.01, 2.5));
+                    v = f32_to_bf16(val * val);
+                }
+            }
+            auto bx = alloc_fill_bf16(dev, x);
+            for (uint32_t R = 1u; R <= 4u; ++R) {
+                auto by_d = alloc_fill_bf16(dev, std::vector<uint16_t>(R * N, 0x1111u));
+                auto by_s = alloc_fill_bf16(dev, std::vector<uint16_t>(R * N, 0x2222u));
+                NC_CHECK(st.begin_frame().ok(), "begin_frame bf16 sparse");
+                K.bf16_linear_relu2_sparse(st, bx.view(), bw.view(), by_d.view(), R, N, Kdim, false, true, false, 0, 0, 0);
+                K.bf16_linear_relu2_sparse(st, bx.view(), bw.view(), by_s.view(), R, N, Kdim, false, true, false, 0, 0, 1);
+                run_sync(st);
+                NC_CHECK(std::memcmp(by_d.host_ptr, by_s.host_ptr, R * N * 2u) == 0,
+                         "bf16_linear_relu2_sparse vs bf16_linear 0-bit mismatch");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------
+    // Part C: `nc_lm_head_seed_dots` + Speculative Prefix Early-Rejection across 240 randomized steps
+    //         (all-accept, reject-at-0, reject-at-1, reject-at-2, exact logit ties, non-seed winners)
+    // -----------------------------------------------------------------------------------------------------
+    {
+        const uint32_t V = 2048, D = 256;
+        std::vector<uint16_t> w(V * D);
+        for (auto& v : w) v = f32_to_bf16(float(rng.uniform(-0.6, 0.6)));
+        // Force exact identical weight rows on vocab IDs 42 and 99 to test exact logit ties across all inputs!
+        std::memcpy(&w[99u * D], &w[42u * D], D * sizeof(uint16_t));
+        auto bw = alloc_fill_bf16(dev, w);
+
+        auto bx       = alloc_fill_bf16(dev, std::vector<uint16_t>(4u * D, 0u));
+        auto b_full   = alloc_fill_f32(dev, std::vector<float>(4u * V, 0.0f));
+        auto b_am_ref = alloc_fill_i32(dev, std::vector<int32_t>(4u, 0));
+        auto b_am_er  = alloc_fill_i32(dev, std::vector<int32_t>(4u, 0));
+        auto b_seeds  = alloc_fill_i32(dev, std::vector<int32_t>(kMaxLmEarlyRejectSeeds, 0));
+        auto b_slg    = alloc_fill_f32(dev, std::vector<float>(4u * kMaxLmEarlyRejectSeeds, 0.0f));
+
+        uint32_t cnt_all_acc = 0, cnt_rej0 = 0, cnt_rej1 = 0, cnt_rej2 = 0, cnt_ties = 0, saved_total = 0;
+        constexpr uint32_t kTrials = 240;
+
+        for (uint32_t tr = 0; tr < kTrials; ++tr) {
+            const uint32_t K_draft = 1u + ((tr / 6u) % 3u); // 1, 2, 3 orthogonal to mode = tr % 6!
+            const uint32_t R       = 1u + K_draft;          // 2, 3, 4
+
+            auto* x_ptr = static_cast<uint16_t*>(bx.host_ptr);
+            for (uint32_t i = 0; i < R * D; ++i) {
+                x_ptr[i] = f32_to_bf16(float(rng.uniform(-0.9, 0.9)));
+            }
+            // For tie scenarios (every 6th trial), boost row `w[42]` (== `w[99]`) along x[row_tie] so 42 & 99 tie at the top!
+            const bool tie_trial = (tr % 6u == 5u);
+            const uint32_t tie_row = tr % K_draft;
+            if (tie_trial) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    x_ptr[tie_row * D + d] = w[42u * D + d];
+                }
+            }
+
+            // 1. Reference full R-row lm_head + argmax
+            NC_CHECK(st.begin_frame().ok(), "begin_frame ref lm_head");
+            K.bf16_linear(st, bx.view(), bw.view(), b_full.view(), R, V, D, true, true);
+            st.stage_barrier(StageBarrier::DispatchToDispatch);
+            K.argmax_f32(st, b_full.view(), b_am_ref.view(), R, V);
+            run_sync(st);
+
+            const auto* full_lg = static_cast<const float*>(b_full.host_ptr);
+            const auto* ref_win = static_cast<const int32_t*>(b_am_ref.host_ptr);
+
+            // Choose draft_ids[0..K_draft-1] to cover all-accept, reject-at-0, reject-at-1, reject-at-2, and ties:
+            std::vector<int32_t> drafts(K_draft, 0);
+            std::vector<int32_t> hints;
+            const uint32_t mode = tr % 6u;
+            for (uint32_t m = 0; m < K_draft; ++m) drafts[m] = ref_win[m]; // start from all-accept
+
+            if (mode == 0u) {
+                ++cnt_all_acc;
+            } else if (mode == 1u) {
+                // Reject at row 0, with true winner in seed hints
+                drafts[0] = (ref_win[0] + 7) % int32_t(V);
+                hints.push_back(ref_win[0]);
+                ++cnt_rej0;
+            } else if (mode == 2u) {
+                // Reject at row min(1, K_draft-1)
+                const uint32_t rm = std::min<uint32_t>(1u, K_draft - 1u);
+                drafts[rm] = (ref_win[rm] + 13) % int32_t(V);
+                hints.push_back(ref_win[rm]);
+                if (rm == 1u) ++cnt_rej1; else ++cnt_rej0;
+            } else if (mode == 3u) {
+                // Reject at row min(2, K_draft-1)
+                const uint32_t rm = K_draft - 1u;
+                drafts[rm] = (ref_win[rm] + 29) % int32_t(V);
+                hints.push_back(ref_win[rm]);
+                if (rm == 2u) ++cnt_rej2; else if (rm == 1u) ++cnt_rej1; else ++cnt_rej0;
+            } else if (mode == 4u) {
+                // Non-seed winner at row 0, seed winner at later row: tests conservative upper-bound soundness!
+                drafts[0] = (ref_win[0] + 3) % int32_t(V);
+                if (K_draft > 1u) {
+                    drafts[K_draft - 1u] = (ref_win[K_draft - 1u] + 5) % int32_t(V);
+                    hints.push_back(ref_win[K_draft - 1u]);
+                }
+            } else {
+                // Exact logit tie between id 42 and id 99 on `tie_row`:
+                //   even tr/6 -> draft = 99 (42 < 99 beats 99 -> MUST early-reject!)
+                //   odd  tr/6 -> draft = 42 (99 > 42 does NOT beat 42 -> MUST NOT false-reject!)
+                drafts[tie_row] = ((tr / 6u) % 2u == 0u) ? 99 : 42;
+                hints.push_back(42);
+                hints.push_back(99);
+                ++cnt_ties;
+            }
+
+            // Fill random hints
+            for (uint32_t h = 0; h < 24u; ++h) hints.push_back(int32_t(rng.next() % V));
+            const std::vector<int32_t> stops = {2};
+            auto* seed_ptr = static_cast<int32_t*>(b_seeds.host_ptr);
+            const uint32_t n_seeds = nc_build_early_reject_seeds(
+                drafts, int32_t(tr % V), hints, stops, V,
+                std::span<int32_t>(seed_ptr, kMaxLmEarlyRejectSeeds));
+            NC_CHECK(n_seeds > 0u && n_seeds <= kMaxLmEarlyRejectSeeds, "seed count bounds");
+
+            // 2. Run GPU `nc_lm_head_seed_dots` on K_draft rows
+            NC_CHECK(st.begin_frame().ok(), "begin_frame seed_dots");
+            K.lm_head_seed_dots(st, bx.view(), bw.view(), b_seeds.view(), b_slg.view(),
+                                K_draft, V, D, n_seeds);
+            run_sync(st);
+
+            // Verify 100% 0-bit parity of EVERY seed logit vs full `bf16_linear`!
+            const auto* seed_lg = static_cast<const float*>(b_slg.host_ptr);
+            for (uint32_t r = 0; r < K_draft; ++r) {
+                for (uint32_t s = 0; s < n_seeds; ++s) {
+                    const uint32_t vid = uint32_t(seed_ptr[s]);
+                    uint32_t b0 = 0, b1 = 0;
+                    std::memcpy(&b0, &seed_lg[r * n_seeds + s], 4);
+                    std::memcpy(&b1, &full_lg[r * V + vid], 4);
+                    NC_CHECK(b0 == b1, "nc_lm_head_seed_dots 0-bit mismatch vs nc_bf16_gemv!");
+                }
+            }
+
+            // 3. Compute clamped `active_rows` and run clamped lm_head + argmax
+            const uint32_t active_rows = nc_eval_early_reject_rows(
+                seed_lg, std::span<const int32_t>(seed_ptr, n_seeds), drafts, R);
+            NC_CHECK(active_rows >= 1u && active_rows <= R, "active_rows range");
+            saved_total += (R - active_rows);
+
+            // Poison b_am_er first so reading any uncomputed dead row >= active_rows would fail immediately!
+            auto* er_win = static_cast<int32_t*>(b_am_er.host_ptr);
+            for (uint32_t r = 0; r < 4u; ++r) er_win[r] = -999999;
+
+            auto b_clamped = alloc_fill_f32(dev, std::vector<float>(active_rows * V, 0.0f));
+            NC_CHECK(st.begin_frame().ok(), "begin_frame clamped lm_head");
+            K.bf16_linear(st, bx.view(), bw.view(), b_clamped.view(), active_rows, V, D, true, true);
+            st.stage_barrier(StageBarrier::DispatchToDispatch);
+            K.argmax_f32(st, b_clamped.view(), b_am_er.view(), active_rows, V);
+            run_sync(st);
+
+            // 4. Run greedy verification on full R-row reference vs clamped active_rows: MUST be 100% identical!
+            std::vector<int32_t> em_ref, em_er;
+            for (uint32_t j = 0; j < R; ++j) {
+                em_ref.push_back(ref_win[j]);
+                if (!(j < K_draft && ref_win[j] == drafts[j])) break;
+            }
+            for (uint32_t j = 0; j < R; ++j) {
+                NC_CHECK(j < active_rows, "greedy verify touched row >= active_rows!");
+                em_er.push_back(er_win[j]);
+                if (!(j < K_draft && er_win[j] == drafts[j])) break;
+            }
+            NC_CHECK(em_ref == em_er, "Early-Reject greedy verification emitted mismatch!");
+        }
+        NC_CHECK(cnt_all_acc > 0 && cnt_rej0 > 0 && cnt_rej1 > 0 && cnt_rej2 > 0 && cnt_ties > 0 && saved_total > 100u,
+                 "Early-Reject trial coverage check");
+        std::printf("  -> PASS (Pair-LUT + Sparse-W2 0-bit across R=1..4 & UE8M0=0/255; Early-Reject 240/240 0-bit, saved_rows=%u)\n",
+                    saved_total);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -660,7 +970,8 @@ int main() {
     test_gdp_conv_householder_gatenorm(*dev, *st, K, rng);
     test_router_and_mxfp4_moe(*dev, *st, K, rng);
     test_dsa_indexer_and_mqa(*dev, *st, K, rng);
+    test_sparse_w2_and_early_reject_lm_head(*dev, *st, K, rng);
 
-    std::printf("=== ALL 5 NEMOCHONK G0 KERNEL ORACLE SUITES PASSED ===\n");
+    std::printf("=== ALL 6 NEMOCHONK G0 KERNEL ORACLE SUITES PASSED ===\n");
     return 0;
 }

@@ -29,6 +29,7 @@ struct NcSeqInput {
     bool                     want_logits = true;   // last token logits
     bool                     all_logits  = false;  // all tokens logits (prompt_logprobs / golden check)
     bool                     verify      = false;  // speculative verify (writes row j>=1 into spec record j-1)
+    std::span<const int32_t> seed_hints{};         // optional recent token IDs for early-reject lm_head seeds
 };
 
 struct NcLogitRow {
@@ -43,12 +44,24 @@ struct NcForwardResult {
 };
 
 struct NcMtpSeq {
-    uint32_t                 slot       = 0;
-    uint32_t                 pos0       = 0;
+    uint32_t                 slot          = 0;
+    uint32_t                 pos0          = 0;
     std::span<const int32_t> tokens;
-    int32_t                  h_row      = 0;   // >= 0: row in last trunk h_final; < 0: previous mtp_hnext[prev_seq]
-    uint32_t                 prev_seq   = 0;
-    bool                     want_draft = true;
+    int32_t                  h_row         = 0;   // >= 0: row in last trunk h_final; < 0: previous mtp_hnext[prev_seq]
+    uint32_t                 prev_seq      = 0;
+    bool                     want_draft    = true;
+    bool                     from_staged_h = false;
+    uint32_t                 staged_h_row0 = 0;
+};
+
+struct NcResearchStats {
+    uint64_t early_reject_checks     = 0;
+    uint64_t early_reject_triggers   = 0;
+    uint64_t early_reject_saved_rows = 0;
+    uint64_t context_copy_steps      = 0;
+    uint64_t context_copy_proposed   = 0;
+    uint64_t context_copy_accepted   = 0;
+    uint64_t mtp_neural_draft_calls  = 0;
 };
 
 class NemoChonkGraph final {
@@ -77,6 +90,9 @@ public:
     const int32_t*           greedy_ids_ptr() const noexcept;
     std::span<const uint8_t> trunk_hidden_row_bytes(uint32_t row) const noexcept;
     void                     stage_mtp_prev_hidden(std::span<const uint8_t> bf16_row) noexcept;
+    void                     stage_mtp_prev_hidden_rows(std::span<const uint8_t> bf16_rows,
+                                                        uint32_t num_rows,
+                                                        uint32_t dst_row0 = 0u) noexcept;
     uint32_t                 vocab_size() const noexcept { return cfg_.vocab_size; }
     uint32_t       max_tokens() const noexcept { return max_tokens_; }
     uint32_t       max_logits_rows() const noexcept { return max_logits_rows_; }
@@ -85,6 +101,16 @@ public:
     const NcConfig& config() const noexcept { return cfg_; }
     NcStatePool&    state_pool() noexcept { return *pool_; }
     const NcStatePool& state_pool() const noexcept { return *pool_; }
+
+    // Speculative Prefix Early-Rejection `lm_head` telemetry
+    uint64_t early_reject_checks() const noexcept { return early_reject_checks_; }
+    uint64_t early_reject_triggers() const noexcept { return early_reject_triggers_; }
+    uint64_t early_reject_saved_rows() const noexcept { return early_reject_saved_rows_; }
+    void     reset_research_stats() noexcept {
+        early_reject_checks_     = 0;
+        early_reject_triggers_   = 0;
+        early_reject_saved_rows_ = 0;
+    }
 
 private:
     NemoChonkGraph() = default;
@@ -155,11 +181,16 @@ private:
     // Step descriptors (CPU-written unified memory, zero H2D copy)
     MetalBuffer desc_tok_ids_, desc_tok_pos_, desc_tok_slot_, desc_tok_state_out_;
     MetalBuffer desc_cu_seqlens_, desc_seq_state_in_, desc_src_code_, desc_draft_code_;
+    MetalBuffer desc_seed_ids_, ws_seed_logits_;
 
     uint32_t last_trunk_rows_   = 0;
     uint32_t last_mtp_rows_     = 0;
     uint32_t last_logit_rows_   = 0;
     std::vector<uint32_t> mtp_prev_last_;
+
+    uint64_t early_reject_checks_     = 0;
+    uint64_t early_reject_triggers_   = 0;
+    uint64_t early_reject_saved_rows_ = 0;
 };
 
 class NemoChonkEngine final : public Engine {
@@ -187,10 +218,13 @@ public:
     std::vector<SlotStatus> slots_status() const override;
     ServerInfo              server_info() const override;
 
-    // Prefix-cache whitebox diagnostics for unit & property tests.
+    // Prefix-cache & research whitebox diagnostics for unit & property tests.
     bool                                  prefix_cache_enabled() const noexcept;
     armature::cache::RecurrentPrefixStats prefix_cache_stats() const;
     size_t                                leading_system_tokens(std::span<const int32_t> prompt_ids) const noexcept;
+    NcResearchStats                       research_stats() const noexcept;
+    uint64_t                              early_reject_saved_rows() const noexcept;
+    uint64_t                              early_reject_triggers() const noexcept;
 
 private:
     struct Impl;

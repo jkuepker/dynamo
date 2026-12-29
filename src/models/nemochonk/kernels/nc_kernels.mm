@@ -15,6 +15,82 @@ inline uint32_t ceil_div(uint32_t a, uint32_t b) noexcept {
 
 } // namespace
 
+uint32_t nc_build_early_reject_seeds(std::span<const int32_t> draft_ids,
+                                     int32_t anchor,
+                                     std::span<const int32_t> hint_ids,
+                                     std::span<const int32_t> stop_ids,
+                                     uint32_t vocab_size,
+                                     std::span<int32_t> out_seeds) noexcept {
+    if (vocab_size == 0u || out_seeds.empty()) return 0u;
+    const uint32_t cap = std::min<uint32_t>({static_cast<uint32_t>(out_seeds.size()),
+                                             kMaxLmEarlyRejectSeeds, vocab_size});
+    uint32_t cnt = 0u;
+    auto push_tok = [&](int32_t tok) noexcept {
+        if (cnt >= cap || tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) return;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            if (out_seeds[i] == tok) return;
+        }
+        out_seeds[cnt++] = tok;
+    };
+
+    // 1. Draft candidates MUST come first so every d_m is evaluated.
+    for (int32_t d : draft_ids) push_tok(d);
+    // 2. Anchor + recent context / output hints (newest-first supplied by caller).
+    push_tok(anchor);
+    for (int32_t h : hint_ids) push_tok(h);
+    // 3. Stop / EOS / Tekken control tokens.
+    for (int32_t s : stop_ids) push_tok(s);
+    static constexpr int32_t kTekkenControlAndHighFreq[] = {
+        1, 2, 3, 4, 9, 14, 15, 16,
+        // Tekken v15 byte-level whitespace / punctuation / digits (offset 1000) + top BPE merges (1256..)
+        1010, 1032, 1046, 1044, 1058, 1059, 1034, 1039, 1040, 1041, 1123, 1125, 1091, 1093, 1045, 1095,
+        1047, 1061, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057,
+        1256, 1257, 1258, 1259, 1260, 1261, 1262, 1263, 1264, 1265, 1266, 1267, 1268, 1269, 1270, 1271,
+        1272, 1273, 1274, 1275, 1276, 1277, 1278, 1279
+    };
+    for (int32_t c : kTekkenControlAndHighFreq) push_tok(c);
+    // 4. Fill remaining capacity deterministically with low vocab ranks [0..cap).
+    for (uint32_t v = 0u; cnt < cap && v < vocab_size; ++v) {
+        push_tok(static_cast<int32_t>(v));
+    }
+    return cnt;
+}
+
+uint32_t nc_eval_early_reject_rows(const float* seed_logits,
+                                   std::span<const int32_t> seed_ids,
+                                   std::span<const int32_t> draft_ids,
+                                   uint32_t total_rows) noexcept {
+    const uint32_t K = static_cast<uint32_t>(draft_ids.size());
+    const uint32_t S = static_cast<uint32_t>(seed_ids.size());
+    if (seed_logits == nullptr || K == 0u || S == 0u || total_rows <= 1u) {
+        return total_rows;
+    }
+    const uint32_t max_m = std::min(K, total_rows - 1u);
+    for (uint32_t m = 0u; m < max_m; ++m) {
+        const int32_t d_m = draft_ids[m];
+        int32_t d_idx = -1;
+        for (uint32_t s = 0u; s < S; ++s) {
+            if (seed_ids[s] == d_m) {
+                d_idx = static_cast<int32_t>(s);
+                break;
+            }
+        }
+        if (d_idx < 0) {
+            // Draft token was outside seed_ids; cannot certify rows >= m without full vocab.
+            return total_rows;
+        }
+        const float* row_lg  = seed_logits + static_cast<size_t>(m) * S;
+        const float  score_d = row_lg[d_idx];
+        for (uint32_t s = 0u; s < S; ++s) {
+            const int32_t cid = seed_ids[s];
+            if (cid != d_m && nc_logit_beats(row_lg[s], cid, score_d, d_m)) {
+                return m + 1u;
+            }
+        }
+    }
+    return total_rows;
+}
+
 Status load_nemochonk_metallib(MetalDevice& dev, const EngineConfig& cfg, std::string* out_path) {
     std::string path;
     Status st = resolve_metallib_path(cfg, kNcMetallibName, &path);
@@ -174,6 +250,45 @@ void NcKernels::bf16_linear(MetalCommandStream& st, BufferView x, BufferView w, 
     }
 }
 
+void NcKernels::bf16_linear_relu2_sparse(MetalCommandStream& st, BufferView x, BufferView w, BufferView y,
+                                         uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                                         bool strict_rows_exact, bool use_nax,
+                                         uint32_t x_stride, uint32_t y_stride,
+                                         int sparse_override) const {
+    if (rows == 0 || n == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const uint32_t ys = (y_stride != 0u) ? y_stride : n;
+    const bool can_nax = !strict_rows_exact && use_nax && nc_prefill_nax_enabled() &&
+                         rows > kExactMaxRows && (k % 8u == 0u) && (xs % 8u == 0u);
+    const bool want_sparse = (sparse_override >= 0) ? (sparse_override != 0) : nc_sparse_w2_enabled();
+    if (can_nax || !want_sparse || (xs % 8u != 0u) || (k % 8u != 0u)) {
+        bf16_linear(st, x, w, y, rows, n, k, out_f32, strict_rows_exact, use_nax, x_stride, y_stride);
+        return;
+    }
+
+    const BufferView bufs[3] = {x, w, y};
+    NcGemvParams p{n, k, rows, xs, ys, out_f32 ? 1u : 0u, 0u, 0u};
+    if (rows == 1u) {
+        st.dispatch_threadgroups(pipe(NcKernel::Bf16GemvSparseR1), ceil_div(n, 32u), 1u, 1u,
+                                 256u, 1u, 1u, bufs, 3u, &p, sizeof(p));
+    } else {
+        st.dispatch_threadgroups(pipe(NcKernel::Bf16GemvSparseR4), ceil_div(n, 16u), ceil_div(rows, 4u), 1u,
+                                 256u, 1u, 1u, bufs, 3u, &p, sizeof(p));
+    }
+}
+
+void NcKernels::lm_head_seed_dots(MetalCommandStream& st, BufferView x, BufferView w,
+                                  BufferView seed_ids, BufferView out_seed_logits,
+                                  uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
+                                  uint32_t x_stride) const {
+    if (rows == 0 || num_seeds == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const BufferView bufs[4] = {x, w, seed_ids, out_seed_logits};
+    NcLmSeedParams p{vocab_size, k, rows, xs, num_seeds, 0u, 0u, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::LmHeadSeedDots), num_seeds, 1u, 1u,
+                             32u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+}
+
 void NcKernels::argmax_f32(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                            uint32_t rows, uint32_t vocab, uint32_t stride) const {
     if (rows == 0) return;
@@ -204,7 +319,8 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
                                   const Mxfp4ExpertWeight& w1, const Mxfp4ExpertWeight& w2,
                                   BufferView topk_ids, BufferView topk_w, BufferView workspace, BufferView out_bf16,
                                   uint32_t num_tokens, uint32_t topk, float clamp_scale,
-                                  bool strict_rows_exact, bool use_nax) const {
+                                  bool strict_rows_exact, bool use_nax,
+                                  int sparse_w2_override) const {
     if (num_tokens == 0) return;
     const uint32_t E = w1.num_experts;
     const uint32_t n_inter = w1.n;
@@ -252,7 +368,9 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
         st.stage_barrier(StageBarrier::DispatchToDispatch);
 
         const BufferView s2_bufs[5] = {inter_v, w2.blocks, w2.scales, topk_ids, part_v};
-        st.dispatch_threadgroups(pipe(NcKernel::Mxfp4MoeStage2), ceil_div(k_in, 8u), P, 1u,
+        const bool use_sparse_w2 = (sparse_w2_override >= 0) ? (sparse_w2_override != 0) : nc_sparse_w2_enabled();
+        const NcKernel s2_k = use_sparse_w2 ? NcKernel::Mxfp4MoeStage2Sparse : NcKernel::Mxfp4MoeStage2;
+        st.dispatch_threadgroups(pipe(s2_k), ceil_div(k_in, 8u), P, 1u,
                                  256u, 1u, 1u, s2_bufs, 5u, &p, sizeof(p));
         st.stage_barrier(StageBarrier::DispatchToDispatch);
     }

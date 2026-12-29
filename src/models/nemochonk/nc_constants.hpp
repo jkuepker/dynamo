@@ -75,12 +75,14 @@ inline constexpr uint32_t kRouterMaxTopk       = 32;
 inline constexpr uint32_t kMoeMaxDim           = 4096;
 
 // Built-in MTP & decode / verify invariants
-inline constexpr uint32_t kCanonMtpDepth       = 3;
-inline constexpr uint32_t kMaxMtpDepth         = 3;
-inline constexpr uint32_t kExactMaxRows        = 4;   // 1 anchor + <= 3 MTP drafts (rows-exact)
-inline constexpr uint32_t kMaxBatchSeqs        = 16;
-inline constexpr uint32_t kMaxResiduals        = 8;
-inline constexpr uint32_t kMaxBlocks           = 64;
+inline constexpr uint32_t kCanonMtpDepth           = 3;
+inline constexpr uint32_t kMaxMtpDepth             = 3;
+inline constexpr uint32_t kExactMaxRows            = 4;   // 1 anchor + <= 3 MTP drafts (rows-exact)
+inline constexpr uint32_t kMaxBatchSeqs            = 16;
+inline constexpr uint32_t kMaxResiduals            = 8;
+inline constexpr uint32_t kMaxBlocks               = 64;
+inline constexpr uint32_t kMaxLmEarlyRejectSeeds   = 64;
+inline constexpr uint32_t kMaxMtpCatchupRows       = 32;
 
 // Tekken v15 fixed EOS fallback & prefix-cache pinning floor
 inline constexpr int32_t  kTokEos                = 2;
@@ -114,6 +116,22 @@ inline bool nc_batch_mtp_guard_enabled() noexcept {
 
 inline bool nc_sampled_mtp_enabled() noexcept {
     return !nc_env_flag_disabled("DYNAMO_NO_NC_SAMPLED_MTP");
+}
+
+inline bool nc_sparse_w2_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_SPARSE_W2");
+}
+
+inline bool nc_early_reject_lm_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_EARLY_REJECT_LM");
+}
+
+inline bool nc_context_copy_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_CONTEXT_COPY");
+}
+
+inline bool nc_dsa_dense2k_enabled() noexcept {
+    return !nc_env_flag_disabled("DYNAMO_NO_NC_DSA_DENSE2K");
 }
 
 // Batched MTP policy: on Apple M5 Max (`nc95b-v1.0.0`), c=4 MTP is 29.7 tok/s vs 32.8 tok/s spec-off

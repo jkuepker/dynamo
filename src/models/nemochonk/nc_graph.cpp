@@ -304,6 +304,8 @@ Status NemoChonkGraph::alloc_workspace() {
     NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 4u, &desc_seq_state_in_));
     NCG_TRY(alloc(std::max<uint64_t>(T, max_logits_rows_) * 4u, &desc_src_code_));
     NCG_TRY(alloc(uint64_t(max_logits_rows_) * 4u, &desc_draft_code_));
+    NCG_TRY(alloc(uint64_t(kMaxLmEarlyRejectSeeds) * 4u, &desc_seed_ids_));
+    NCG_TRY(alloc(uint64_t(kExactMaxRows) * kMaxLmEarlyRejectSeeds * 4u, &ws_seed_logits_));
     return Status::Ok();
 }
 
@@ -318,18 +320,46 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const uint32_t D = cfg_.dim, Q = cfg_.dsa_q_dim(), KV = cfg_.dsa_kv_dim();
     const uint32_t IH = cfg_.index_heads, IHD = cfg_.index_head_dim;
 
-    // Q, K, V + Indexer K & weights_proj + Indexer Q LayerNorm
+    // First-2048 Dense DSA Fast Path (`DYNAMO_NO_NC_DSA_DENSE2K=1` rollback):
+    //   Any leading rows with `pos + 1 <= index_topk` attend densely over `[0..pos]` (0-bit identical) and
+    //   skip the query-only Lightning Indexer Q/weights projections + Top-K radix selection kernel completely!
+    //   (Indexer K `idx_wk` + `idx_k_norm` is ALWAYS computed and written to `ik_slab` for future `pos >= topk`.)
+    const bool  dense2k = nc_dsa_dense2k_enabled();
+    const auto* p_pos   = static_cast<const int32_t*>(desc_tok_pos_.host_ptr);
+    uint32_t r_sparse0 = 0u;
+    if (dense2k) {
+        if (max_ctx <= cfg_.index_topk) {
+            r_sparse0 = T;
+        } else {
+            while (r_sparse0 < T &&
+                   (p_pos[r_sparse0] < 0 || static_cast<uint32_t>(p_pos[r_sparse0]) + 1u <= cfg_.index_topk)) {
+                ++r_sparse0;
+            }
+        }
+    }
+    const uint32_t T_sp = T - r_sparse0;
+
+    // Q, K, V + Indexer K (always) + Indexer weights_proj & Q LayerNorm (only on sparse rows T_sp > 0)
     kernels_.bf16_linear(st, x_in, bw.dsa_wq, ws_dsa_q_.view(), T, Q, D, false, exact_rows);
     kernels_.bf16_linear(st, x_in, bw.dsa_wk, ws_dsa_k_.view(), T, KV, D, false, exact_rows);
     kernels_.bf16_linear(st, x_in, bw.dsa_wv, ws_dsa_v_.view(), T, KV, D, false, exact_rows);
     kernels_.bf16_linear(st, x_in, bw.idx_wk, ws_idx_k_.view(), T, IHD, D, false, exact_rows);
-    kernels_.bf16_linear(st, x_in, bw.idx_weights_proj, ws_idx_w_.view(), T, IH, D, false, exact_rows);
-    kernels_.layernorm_bf16(st, x_in, bw.idx_q_norm_w, bw.idx_q_norm_b, ws_idx_qn_.view(),
-                            T, D, cfg_.indexer_norm_eps);
+    if (T_sp > 0u) {
+        const BufferView x_sp  = x_in.slice(uint64_t(r_sparse0) * D * 2u, uint64_t(T_sp) * D * 2u);
+        const BufferView w_sp  = ws_idx_w_.view(uint64_t(r_sparse0) * IH * 2u, uint64_t(T_sp) * IH * 2u);
+        const BufferView qn_sp = ws_idx_qn_.view(uint64_t(r_sparse0) * D * 2u, uint64_t(T_sp) * D * 2u);
+        kernels_.bf16_linear(st, x_sp, bw.idx_weights_proj, w_sp, T_sp, IH, D, false, exact_rows);
+        kernels_.layernorm_bf16(st, x_sp, bw.idx_q_norm_w, bw.idx_q_norm_b, qn_sp,
+                                T_sp, D, cfg_.indexer_norm_eps);
+    }
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
-    // Indexer Q projection & K LayerNorm (in-place)
-    kernels_.bf16_linear(st, ws_idx_qn_.view(), bw.idx_wq_b, ws_idx_q_.view(), T, IH * IHD, D, false, exact_rows);
+    // Indexer Q projection (sparse rows only) & K LayerNorm (in-place, all rows)
+    if (T_sp > 0u) {
+        const BufferView qn_sp = ws_idx_qn_.view(uint64_t(r_sparse0) * D * 2u, uint64_t(T_sp) * D * 2u);
+        const BufferView q_sp  = ws_idx_q_.view(uint64_t(r_sparse0) * IH * IHD * 2u, uint64_t(T_sp) * IH * IHD * 2u);
+        kernels_.bf16_linear(st, qn_sp, bw.idx_wq_b, q_sp, T_sp, IH * IHD, D, false, exact_rows);
+    }
     kernels_.layernorm_bf16(st, ws_idx_k_.view(), bw.idx_k_norm_w, bw.idx_k_norm_b, ws_idx_k_.view(),
                             T, IHD, cfg_.indexer_norm_eps);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -346,24 +376,47 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const float ascale = 1.0f / std::sqrt(float(cfg_.dsa_head_dim));
     const float wscale = 1.0f / std::sqrt(float(IH * IHD));
 
-    if (max_ctx <= cfg_.index_topk) {
-        // Exact dense MQA over [0, pos_t]
-        kernels_.dsa_sparse_mqa(st, ws_dsa_q_.view(), kv.k_slab, kv.v_slab, pool_->page_table(),
-                                desc_tok_slot_.view(), desc_tok_pos_.view(), BufferView{}, ws_dsa_o_.view(),
-                                T, pool_->max_pages_per_slot(), pool_->page_tokens(),
+    if (r_sparse0 > 0u) {
+        // Exact dense MQA over [0, pos_t] without Indexer Top-K selection
+        const BufferView q_d  = ws_dsa_q_.view(0u, uint64_t(r_sparse0) * Q * 2u);
+        const BufferView o_d  = ws_dsa_o_.view(0u, uint64_t(r_sparse0) * Q * 2u);
+        const BufferView sl_d = desc_tok_slot_.view(0u, uint64_t(r_sparse0) * 4u);
+        const BufferView po_d = desc_tok_pos_.view(0u, uint64_t(r_sparse0) * 4u);
+        kernels_.dsa_sparse_mqa(st, q_d, kv.k_slab, kv.v_slab, pool_->page_table(),
+                                sl_d, po_d, BufferView{}, o_d,
+                                r_sparse0, pool_->max_pages_per_slot(), pool_->page_tokens(),
                                 cfg_.dsa_heads, cfg_.dsa_head_dim, cfg_.index_topk,
                                 ascale, pool_->num_pages(), pool_->num_slots());
-    } else {
-        // Sparse top-K MQA in chunks of `idx_chunk_rows_`
-        for (uint32_t r0 = 0; r0 < T; r0 += idx_chunk_rows_) {
-            const uint32_t rn = std::min(idx_chunk_rows_, T - r0);
-            const BufferView qi_s = ws_idx_q_.view(uint64_t(r0) * IH * IHD * 2u, uint64_t(rn) * IH * IHD * 2u);
-            const BufferView wi_s = ws_idx_w_.view(uint64_t(r0) * IH * 2u, uint64_t(rn) * IH * 2u);
-            const BufferView q_s  = ws_dsa_q_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
-            const BufferView o_s  = ws_dsa_o_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
-            const BufferView sl_s = desc_tok_slot_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
-            const BufferView po_s = desc_tok_pos_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
+    }
 
+    // Sparse top-K MQA in chunks of `idx_chunk_rows_` for remaining rows [r_sparse0, T)
+    for (uint32_t r0 = r_sparse0; r0 < T; r0 += idx_chunk_rows_) {
+        const uint32_t rn = std::min(idx_chunk_rows_, T - r0);
+        const BufferView qi_s = ws_idx_q_.view(uint64_t(r0) * IH * IHD * 2u, uint64_t(rn) * IH * IHD * 2u);
+        const BufferView wi_s = ws_idx_w_.view(uint64_t(r0) * IH * 2u, uint64_t(rn) * IH * 2u);
+        const BufferView q_s  = ws_dsa_q_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
+        const BufferView o_s  = ws_dsa_o_.view(uint64_t(r0) * Q * 2u, uint64_t(rn) * Q * 2u);
+        const BufferView sl_s = desc_tok_slot_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
+        const BufferView po_s = desc_tok_pos_.view(uint64_t(r0) * 4u, uint64_t(rn) * 4u);
+
+        bool chunk_all_dense = dense2k;
+        if (chunk_all_dense) {
+            for (uint32_t k = 0u; k < rn; ++k) {
+                const int32_t pos_k = p_pos[r0 + k];
+                if (pos_k >= 0 && static_cast<uint32_t>(pos_k) + 1u > cfg_.index_topk) {
+                    chunk_all_dense = false;
+                    break;
+                }
+            }
+        }
+        if (chunk_all_dense) {
+            kernels_.dsa_sparse_mqa(st, q_s, kv.k_slab, kv.v_slab, pool_->page_table(), sl_s, po_s,
+                                    BufferView{}, o_s, rn,
+                                    pool_->max_pages_per_slot(), pool_->page_tokens(),
+                                    cfg_.dsa_heads, cfg_.dsa_head_dim, cfg_.index_topk,
+                                    ascale, pool_->num_pages(), pool_->num_slots());
+            st.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else {
             kernels_.dsa_indexer_topk(st, qi_s, wi_s, kv.ik_slab, pool_->page_table(), sl_s, po_s,
                                       ws_idx_scores_.view(), idx_stride_, ws_idx_topk_.view(), rn,
                                       pool_->max_pages_per_slot(), pool_->page_tokens(),
@@ -404,8 +457,8 @@ void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
     kernels_.clamped_relu2_bf16(st, ws_ffn_h_.view(), ws_ffn_h_.view(), T * S, cfg_.tanh_clamp_scale);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
-    // Shared expert down proj
-    kernels_.bf16_linear(st, ws_ffn_h_.view(), bw.shared_w2, shared_out, T, D, S, false, exact_rows);
+    // Shared expert down proj (post-clamped_relu2 activation-sparse W2 fast path)
+    kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.shared_w2, shared_out, T, D, S, false, exact_rows);
 
     // Routed MXFP4 experts in chunks of `moe_chunk_rows_`
     for (uint32_t r0 = 0; r0 < T; r0 += moe_chunk_rows_) {
@@ -579,7 +632,8 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             kernels_.clamped_relu2_bf16(st, ws_ffn_h_.view(), ws_ffn_h_.view(), T * H, cfg_.tanh_clamp_scale);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
-            kernels_.bf16_linear(st, ws_ffn_h_.view(), bw.dense_w2, ws_routed_out_.view(), T, D, H, false, exact_rows);
+            kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.dense_w2, ws_routed_out_.view(),
+                                              T, D, H, false, exact_rows);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             kernels_.wide_write(st, ws_streams_.view(), ws_routed_out_.view(), BufferView{},
                                 bw.ffn_wr.write_logit, bw.ffn_wr.retention_logit, cfg_.max_forget, T, S, D);
@@ -602,17 +656,57 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
                                ws_h_final_.view(), T, S, D, cfg_.rms_norm_eps);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
+    uint32_t active_logit_rows = R_logits;
+    const bool can_early_reject =
+        nc_early_reject_lm_enabled() &&
+        greedy_only &&
+        seqs.size() == 1u &&
+        seqs[0].verify &&
+        R_logits >= 2u &&
+        R_logits <= kExactMaxRows &&
+        R_logits == static_cast<uint32_t>(seqs[0].tokens.size());
+
     if (R_logits > 0) {
         kernels_.gather_rows_bf16(st, ws_h_final_.view(), T, BufferView{}, 0u,
                                   desc_src_code_.view(), ws_logit_in_.view(), R_logits, D);
         st.stage_barrier(StageBarrier::DispatchToDispatch);
-        // LM head: always exact rows-exact GEMV when force_rows_exact or R_logits <= 4
+
+        if (can_early_reject) {
+            const uint32_t K_draft = R_logits - 1u;
+            const std::span<const int32_t> draft_ids = seqs[0].tokens.subspan(1u, K_draft);
+            auto* seed_ptr = static_cast<int32_t*>(desc_seed_ids_.host_ptr);
+            const uint32_t num_seeds = nc_build_early_reject_seeds(
+                draft_ids, seqs[0].tokens[0], seqs[0].seed_hints, cfg_.stop_ids, cfg_.vocab_size,
+                std::span<int32_t>(seed_ptr, kMaxLmEarlyRejectSeeds));
+
+            if (num_seeds > 0u) {
+                kernels_.lm_head_seed_dots(st, ws_logit_in_.view(), weights_->output,
+                                           desc_seed_ids_.view(), ws_seed_logits_.view(),
+                                           K_draft, cfg_.vocab_size, D, num_seeds);
+                uint64_t ev_seed = 0;
+                NCG_TRY(st.commit(&ev_seed));
+                NCG_TRY(st.wait_event(ev_seed));
+
+                const auto* seed_lg = static_cast<const float*>(ws_seed_logits_.host_ptr);
+                active_logit_rows = nc_eval_early_reject_rows(
+                    seed_lg, std::span<const int32_t>(seed_ptr, num_seeds), draft_ids, R_logits);
+                ++early_reject_checks_;
+                if (active_logit_rows < R_logits) {
+                    ++early_reject_triggers_;
+                    early_reject_saved_rows_ += (R_logits - active_logit_rows);
+                }
+
+                NCG_TRY(st.begin_frame());
+            }
+        }
+
+        // LM head: always exact rows-exact GEMV when force_rows_exact or active_logit_rows <= 4
         kernels_.bf16_linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
-                             R_logits, cfg_.vocab_size, D, /*out_f32=*/true,
-                             exact_rows || (R_logits <= kExactMaxRows));
+                             active_logit_rows, cfg_.vocab_size, D, /*out_f32=*/true,
+                             exact_rows || (active_logit_rows <= kExactMaxRows));
         if (greedy_only) {
             st.stage_barrier(StageBarrier::DispatchToDispatch);
-            kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), R_logits, cfg_.vocab_size);
+            kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), active_logit_rows, cfg_.vocab_size);
         }
     }
 
@@ -627,10 +721,13 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         }
     }
 
+    if (logit_rows.size() > active_logit_rows) {
+        logit_rows.resize(active_logit_rows);
+    }
     last_trunk_rows_ = T;
-    last_logit_rows_ = R_logits;
+    last_logit_rows_ = active_logit_rows;
     out->num_tokens     = T;
-    out->num_logit_rows = R_logits;
+    out->num_logit_rows = active_logit_rows;
     out->rows           = std::move(logit_rows);
     return Status::Ok();
 }
@@ -664,7 +761,9 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
             p_tok_ids[t]  = s.tokens[j];
             p_tok_pos[t]  = static_cast<int32_t>(s.pos0 + j);
             p_tok_slot[t] = static_cast<int32_t>(s.slot);
-            if (s.h_row >= 0) {
+            if (s.from_staged_h) {
+                p_h_code[t] = -static_cast<int32_t>(s.staged_h_row0 + j) - 1;
+            } else if (s.h_row >= 0) {
                 p_h_code[t] = s.h_row + static_cast<int32_t>(j);
             } else {
                 const uint32_t prev_r = (s.prev_seq < mtp_prev_last_.size()) ? mtp_prev_last_[s.prev_seq] : 0u;
@@ -779,13 +878,26 @@ std::span<const uint8_t> NemoChonkGraph::trunk_hidden_row_bytes(uint32_t row) co
     return {static_cast<const uint8_t*>(ws_h_final_.host_ptr) + size_t(row) * row_bytes, row_bytes};
 }
 
-void NemoChonkGraph::stage_mtp_prev_hidden(std::span<const uint8_t> bf16_row) noexcept {
+void NemoChonkGraph::stage_mtp_prev_hidden_rows(std::span<const uint8_t> bf16_rows,
+                                                uint32_t num_rows,
+                                                uint32_t dst_row0) noexcept {
     const size_t row_bytes = size_t(cfg_.dim) * sizeof(uint16_t);
-    if (ws_mtp_hnext_.host_ptr == nullptr || bf16_row.size() != row_bytes) return;
-    std::memcpy(ws_mtp_hnext_.host_ptr, bf16_row.data(), row_bytes);
-    last_mtp_rows_ = std::max<uint32_t>(last_mtp_rows_, 1u);
-    if (mtp_prev_last_.empty()) mtp_prev_last_.push_back(0u);
-    else mtp_prev_last_[0] = 0u;
+    if (ws_mtp_hnext_.host_ptr == nullptr || num_rows == 0u ||
+        dst_row0 + num_rows > max_tokens_ ||
+        bf16_rows.size() != size_t(num_rows) * row_bytes) {
+        return;
+    }
+    std::memcpy(static_cast<uint8_t*>(ws_mtp_hnext_.host_ptr) + size_t(dst_row0) * row_bytes,
+                bf16_rows.data(), bf16_rows.size());
+    last_mtp_rows_ = std::max<uint32_t>(last_mtp_rows_, dst_row0 + num_rows);
+    if (dst_row0 == 0u && num_rows == 1u) {
+        if (mtp_prev_last_.empty()) mtp_prev_last_.push_back(0u);
+        else mtp_prev_last_[0] = 0u;
+    }
+}
+
+void NemoChonkGraph::stage_mtp_prev_hidden(std::span<const uint8_t> bf16_row) noexcept {
+    stage_mtp_prev_hidden_rows(bf16_row, 1u, 0u);
 }
 
 // =========================================================================================================
@@ -833,6 +945,15 @@ struct ActiveSeq {
     std::array<armature::cache::SparseDist, kMaxMtpDepth>   draft_dists{};
     double                                                  last_draft_ms          = 0.0;
     bool                                                    round_used_sampled_win = false;
+
+    // ContextCopyDrafter (`DYNAMO_NO_NC_CONTEXT_COPY=1`) + recent seed hints + skipped-MTP catch-up queue
+    std::unique_ptr<armature::cache::ContextCopyDrafter>    context_copy;
+    bool                                                    draft_from_context_copy = false;
+    uint32_t                                                cc_proposed             = 0;
+    std::vector<int32_t>                                    recent_seeds;
+    uint32_t                                                mtp_catchup_pos0        = 0;
+    std::vector<int32_t>                                    mtp_catchup_toks;
+    std::vector<uint8_t>                                    mtp_catchup_h;
 };
 
 struct NemoChonkEngine::Impl {
@@ -882,6 +1003,106 @@ struct NemoChonkEngine::Impl {
     std::atomic<uint64_t> kv_pages_free{0};
     std::atomic<uint64_t> gpu_step_ns{0};
     std::atomic<uint64_t> gpu_steps{0};
+
+    // Research telemetry counters
+    std::atomic<uint64_t> context_copy_steps{0};
+    std::atomic<uint64_t> context_copy_proposed{0};
+    std::atomic<uint64_t> context_copy_accepted{0};
+    std::atomic<uint64_t> mtp_neural_draft_calls{0};
+
+    void record_recent_seed(ActiveSeq& s, int32_t tok) noexcept {
+        if (tok < 0 || static_cast<uint32_t>(tok) >= graph->vocab_size()) return;
+        auto it = std::find(s.recent_seeds.begin(), s.recent_seeds.end(), tok);
+        if (it != s.recent_seeds.end()) {
+            s.recent_seeds.erase(it);
+        }
+        s.recent_seeds.insert(s.recent_seeds.begin(), tok);
+        if (s.recent_seeds.size() > 48u) {
+            s.recent_seeds.resize(48u);
+        }
+    }
+
+    void init_seq_context_copy(ActiveSeq& s) {
+        s.recent_seeds.clear();
+        s.recent_seeds.reserve(48u);
+        const size_t plen = s.req.prompt_tokens.size();
+        const size_t tail0 = (plen > 48u) ? (plen - 48u) : 0u;
+        for (size_t i = tail0; i < plen; ++i) {
+            record_recent_seed(s, s.req.prompt_tokens[i]);
+        }
+
+        std::vector<int32_t> stops = s.req.sampling.stop_token_ids;
+        if (!s.req.sampling.ignore_eos) {
+            stops.insert(stops.end(), eos_ids.begin(), eos_ids.end());
+        }
+        armature::cache::ContextCopyConfig cc_cfg{};
+        cc_cfg.min_proposal_tokens = 1u;
+        s.context_copy = std::make_unique<armature::cache::ContextCopyDrafter>(cc_cfg, stops);
+        if (!s.req.prompt_tokens.empty()) {
+            s.context_copy->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+        }
+    }
+
+    void append_mtp_catchup(ActiveSeq& s,
+                            uint32_t pos0,
+                            std::span<const int32_t> toks,
+                            std::span<const uint8_t> h_rows) {
+        const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+        if (toks.empty() || h_rows.size() != toks.size() * row_bytes) return;
+
+        if (!s.mtp_catchup_toks.empty() &&
+            s.mtp_catchup_pos0 + static_cast<uint32_t>(s.mtp_catchup_toks.size()) != pos0) {
+            s.mtp_catchup_toks.clear();
+            s.mtp_catchup_h.clear();
+        }
+        if (s.mtp_catchup_toks.empty()) {
+            s.mtp_catchup_pos0 = pos0;
+        }
+        s.mtp_catchup_toks.insert(s.mtp_catchup_toks.end(), toks.begin(), toks.end());
+        s.mtp_catchup_h.insert(s.mtp_catchup_h.end(), h_rows.begin(), h_rows.end());
+
+        const uint32_t max_mt = graph->max_tokens();
+        const uint32_t max_cap = std::min<uint32_t>(
+            kMaxMtpCatchupRows, (max_mt > kExactMaxRows) ? (max_mt - kExactMaxRows) : 1u);
+        if (s.mtp_catchup_toks.size() > max_cap) {
+            const size_t drop = s.mtp_catchup_toks.size() - max_cap;
+            s.mtp_catchup_toks.erase(s.mtp_catchup_toks.begin(),
+                                     s.mtp_catchup_toks.begin() + static_cast<std::ptrdiff_t>(drop));
+            s.mtp_catchup_h.erase(s.mtp_catchup_h.begin(),
+                                  s.mtp_catchup_h.begin() + static_cast<std::ptrdiff_t>(drop * row_bytes));
+            s.mtp_catchup_pos0 += static_cast<uint32_t>(drop);
+        }
+    }
+
+    bool try_context_copy_draft(ActiveSeq& s) {
+        if (!nc_context_copy_enabled() || !s.context_copy || seq_is_sampled(s) || !seq_can_spec(s) || spec_k == 0u) {
+            return false;
+        }
+        const uint32_t cur_len = graph->state_pool().seq_len(s.slot);
+        if (cur_len + 2u > ecfg.max_model_len) return false;
+        const uint32_t max_k = std::min<uint32_t>(spec_k, ecfg.max_model_len - cur_len - 1u);
+        if (max_k == 0u) return false;
+
+        int32_t drafts[kMaxMtpDepth]{};
+        const uint32_t k_cc = s.context_copy->propose(drafts, max_k);
+        if (k_cc == 0u) return false;
+
+        const uint32_t V = graph->vocab_size();
+        for (uint32_t j = 0u; j < k_cc; ++j) {
+            if (drafts[j] < 0 || static_cast<uint32_t>(drafts[j]) >= V) return false;
+        }
+        for (uint32_t j = 0u; j < k_cc; ++j) {
+            s.vin[1u + j] = drafts[j];
+        }
+        s.ndraft                  = k_cc;
+        s.draft_from_context_copy = true;
+        s.cc_proposed             = k_cc;
+        s.round_used_sampled_win  = false;
+        s.last_draft_ms           = 0.0;
+        context_copy_steps.fetch_add(1u, std::memory_order_relaxed);
+        context_copy_proposed.fetch_add(k_cc, std::memory_order_relaxed);
+        return true;
+    }
 
     bool cancelled(const ActiveSeq& s) const noexcept {
         return s.req.cancel_flag && s.req.cancel_flag->load(std::memory_order_relaxed);
@@ -953,6 +1174,12 @@ struct NemoChonkEngine::Impl {
         s.active = false;
         s.req    = GenerationRequest{};
         s.pending_mtp_h.clear();
+        s.context_copy.reset();
+        s.recent_seeds.clear();
+        s.mtp_catchup_toks.clear();
+        s.mtp_catchup_h.clear();
+        s.draft_from_context_copy = false;
+        s.cc_proposed             = 0u;
         for (auto& d : s.draft_dists) d.entries.clear();
         active_cnt.fetch_sub(1u, std::memory_order_release);
         graph->state_pool().free_slot(s.slot);
@@ -978,6 +1205,10 @@ struct NemoChonkEngine::Impl {
             return;
         }
         s.anchor = tok;
+        if (s.context_copy) {
+            s.context_copy->ingest(&tok, 1u);
+        }
+        record_recent_seed(s, tok);
         if (s.cb) {
             TokenStreamEvent ev;
             ev.token_ids.push_back(tok);
@@ -986,44 +1217,68 @@ struct NemoChonkEngine::Impl {
     }
 
     struct MtpJob {
-        ActiveSeq*           s          = nullptr;
-        uint32_t             pos0       = 0;
+        ActiveSeq*           s            = nullptr;
+        uint32_t             pos0         = 0;
         std::vector<int32_t> toks;
-        int32_t              h_row      = 0;
-        bool                 want       = true;
-        bool                 has_prev_h = false;
-        int32_t              prev_tok   = 0;
-        std::vector<uint8_t> prev_h;
+        int32_t              h_row        = 0;
+        bool                 want         = true;
+        uint32_t             catchup_pos0 = 0;
+        std::vector<int32_t> catchup_toks;
+        std::vector<uint8_t> catchup_h;
     };
 
     void run_mtp(std::vector<MtpJob>& jobs) {
         if (jobs.empty() || !graph->mtp_enabled()) return;
         const bool can_draft = spec_k > 0u && runtime_spec.load(std::memory_order_relaxed);
         const auto t_mtp0    = Clock::now();
+        const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+
+        uint32_t total_cur_toks = 0u;
+        for (const auto& j : jobs) total_cur_toks += static_cast<uint32_t>(j.toks.size());
+        uint32_t staged_budget = (graph->max_tokens() > total_cur_toks) ? (graph->max_tokens() - total_cur_toks) : 0u;
 
         std::vector<NcMtpSeq> req;
-        req.reserve(jobs.size() + 1u);
+        req.reserve(jobs.size() * 2u);
         std::vector<uint32_t> job_req_idx(jobs.size(), 0u);
-        uint32_t n_want = 0;
+        uint32_t n_want        = 0u;
+        uint32_t staged_cursor = 0u;
 
         for (size_t i = 0; i < jobs.size(); ++i) {
             MtpJob& j = jobs[i];
             if (!can_draft) j.want = false;
-            const uint32_t first_mtp_pos = (j.has_prev_h && j.pos0 > 0u) ? (j.pos0 - 1u) : j.pos0;
+
+            if (!j.catchup_toks.empty()) {
+                if (j.catchup_toks.size() > staged_budget) {
+                    const size_t drop = j.catchup_toks.size() - staged_budget;
+                    j.catchup_toks.erase(j.catchup_toks.begin(),
+                                         j.catchup_toks.begin() + static_cast<std::ptrdiff_t>(drop));
+                    j.catchup_h.erase(j.catchup_h.begin(),
+                                      j.catchup_h.begin() + static_cast<std::ptrdiff_t>(drop * row_bytes));
+                    j.catchup_pos0 += static_cast<uint32_t>(drop);
+                }
+            }
+
+            const bool has_catchup = !j.catchup_toks.empty() &&
+                                     (j.catchup_h.size() == j.catchup_toks.size() * row_bytes);
+            const uint32_t first_mtp_pos = has_catchup ? j.catchup_pos0 : j.pos0;
             if (first_mtp_pos > j.s->mtp_kv_pos) {
                 graph->state_pool().clear_dsa_layer_range(
                     j.s->slot, graph->config().num_dsa, j.s->mtp_kv_pos, first_mtp_pos);
             }
-            if (j.has_prev_h && j.pos0 > 0u) {
-                graph->stage_mtp_prev_hidden(j.prev_h);
+            if (has_catchup) {
+                const uint32_t c_rows = static_cast<uint32_t>(j.catchup_toks.size());
+                graph->stage_mtp_prev_hidden_rows(j.catchup_h, c_rows, staged_cursor);
                 NcMtpSeq pseq{};
-                pseq.slot       = j.s->slot;
-                pseq.pos0       = j.pos0 - 1u;
-                pseq.tokens     = std::span<const int32_t>(&j.prev_tok, 1u);
-                pseq.h_row      = -1;
-                pseq.prev_seq   = 0u;
-                pseq.want_draft = false;
+                pseq.slot          = j.s->slot;
+                pseq.pos0          = j.catchup_pos0;
+                pseq.tokens        = j.catchup_toks;
+                pseq.h_row         = -1;
+                pseq.want_draft    = false;
+                pseq.from_staged_h = true;
+                pseq.staged_h_row0 = staged_cursor;
                 req.push_back(pseq);
+                staged_cursor += c_rows;
+                staged_budget -= c_rows;
             }
             if (!j.toks.empty()) {
                 NcMtpSeq mseq{};
@@ -1038,6 +1293,9 @@ struct NemoChonkEngine::Impl {
             }
         }
         if (req.empty()) return;
+        if (n_want > 0u) {
+            mtp_neural_draft_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
 
         std::vector<int32_t> drafts(n_want, 0);
         Status st = graph->mtp_forward(req, drafts);
@@ -1051,7 +1309,11 @@ struct NemoChonkEngine::Impl {
         }
 
         for (auto& j : jobs) {
-            j.s->mtp_kv_pos = j.pos0 + static_cast<uint32_t>(j.toks.size());
+            if (!j.toks.empty()) {
+                j.s->mtp_kv_pos = j.pos0 + static_cast<uint32_t>(j.toks.size());
+            } else if (!j.catchup_toks.empty()) {
+                j.s->mtp_kv_pos = j.catchup_pos0 + static_cast<uint32_t>(j.catchup_toks.size());
+            }
         }
         if (n_want == 0u) return;
 
@@ -1304,7 +1566,10 @@ struct NemoChonkEngine::Impl {
             }
         }
         for (uint32_t slot : newly_admitted) {
-            if (seqs[slot].active) admit_seq_prefix_cache(seqs[slot]);
+            if (seqs[slot].active) {
+                init_seq_context_copy(seqs[slot]);
+                admit_seq_prefix_cache(seqs[slot]);
+            }
         }
         if (!newly_admitted.empty()) publish_slots();
 
@@ -1337,6 +1602,7 @@ struct NemoChonkEngine::Impl {
                 in.tokens     = std::span<const int32_t>(s.vin.data(), 1u + s.ndraft);
                 in.all_logits = true;
                 in.verify     = true;
+                in.seed_hints = s.recent_seeds;
                 dec_who.push_back(&s);
                 dec_in.push_back(in);
                 dec_base_len.push_back(base_len);
@@ -1345,6 +1611,8 @@ struct NemoChonkEngine::Impl {
                 }
             } else {
                 if (!can_spec) s.round_used_sampled_win = false;
+                s.draft_from_context_copy = false;
+                s.cc_proposed             = 0u;
                 s.vin[0] = s.anchor;
                 s.ndraft = 0;
                 NcSeqInput in{};
@@ -1435,6 +1703,15 @@ struct NemoChonkEngine::Impl {
                             }
                         }
 
+                        if (s.draft_from_context_copy) {
+                            if (s.context_copy) {
+                                s.context_copy->record_outcome(s.cc_proposed, accepted - 1u);
+                            }
+                            context_copy_accepted.fetch_add(accepted - 1u, std::memory_order_relaxed);
+                            s.draft_from_context_copy = false;
+                            s.cc_proposed             = 0u;
+                        }
+
                         spec_drafts.fetch_add(1u, std::memory_order_relaxed);
                         spec_draft_tokens.fetch_add(K, std::memory_order_relaxed);
                         spec_accepted.fetch_add(accepted - 1u, std::memory_order_relaxed);
@@ -1448,14 +1725,32 @@ struct NemoChonkEngine::Impl {
                         for (uint32_t j = 0; j < accepted && s.active; ++j) {
                             accept_token(s, emitted[j], dec_base_len[i] + j + 1u);
                         }
-                        if (s.active && seq_can_spec(s)) {
-                            MtpJob mj{};
-                            mj.s     = &s;
-                            mj.pos0  = dec_base_len[i];
-                            mj.toks  = std::move(emitted);
-                            mj.h_row = static_cast<int32_t>(h_cursor);
-                            mj.want  = true;
-                            mtp_jobs.push_back(std::move(mj));
+                        if (s.active && graph->mtp_enabled()) {
+                            const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+                            const auto   h0        = graph->trunk_hidden_row_bytes(h_cursor);
+                            const std::span<const uint8_t> h_span(h0.data(), size_t(accepted) * row_bytes);
+                            const uint32_t cur_batch = count_effective_concurrent_seqs();
+                            const bool can_mtp_now = seq_can_spec(s) &&
+                                nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on);
+                            if (can_mtp_now && try_context_copy_draft(s)) {
+                                // ContextCopyDrafter hit: bypass neural mtp_forward and queue catch-up rows!
+                                append_mtp_catchup(s, dec_base_len[i], emitted, h_span);
+                            } else if (can_mtp_now) {
+                                MtpJob mj{};
+                                mj.s            = &s;
+                                mj.pos0         = dec_base_len[i];
+                                mj.toks         = std::move(emitted);
+                                mj.h_row        = static_cast<int32_t>(h_cursor);
+                                mj.want         = true;
+                                mj.catchup_pos0 = s.mtp_catchup_pos0;
+                                mj.catchup_toks = std::move(s.mtp_catchup_toks);
+                                mj.catchup_h    = std::move(s.mtp_catchup_h);
+                                s.mtp_catchup_toks.clear();
+                                s.mtp_catchup_h.clear();
+                                mtp_jobs.push_back(std::move(mj));
+                            } else {
+                                append_mtp_catchup(s, dec_base_len[i], emitted, h_span);
+                            }
                         }
                     } else {
                         if (s.round_used_sampled_win) {
@@ -1468,14 +1763,29 @@ struct NemoChonkEngine::Impl {
                                                 : sample_host_single(graph->logits_row_ptr(row_cursor),
                                                                      V, s.req.sampling, &s.rng, ztp);
                         accept_token(s, tok, dec_base_len[i] + 1u);
-                        if (s.active && seq_can_spec(s)) {
-                            MtpJob mj{};
-                            mj.s     = &s;
-                            mj.pos0  = dec_base_len[i];
-                            mj.toks  = {tok};
-                            mj.h_row = static_cast<int32_t>(h_cursor);
-                            mj.want  = true;
-                            mtp_jobs.push_back(std::move(mj));
+                        if (s.active && graph->mtp_enabled()) {
+                            const auto h_span = graph->trunk_hidden_row_bytes(h_cursor);
+                            const uint32_t cur_batch = count_effective_concurrent_seqs();
+                            const bool can_mtp_now = seq_can_spec(s) &&
+                                nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on);
+                            if (can_mtp_now && try_context_copy_draft(s)) {
+                                append_mtp_catchup(s, dec_base_len[i], std::span<const int32_t>(&tok, 1u), h_span);
+                            } else if (can_mtp_now) {
+                                MtpJob mj{};
+                                mj.s            = &s;
+                                mj.pos0         = dec_base_len[i];
+                                mj.toks         = {tok};
+                                mj.h_row        = static_cast<int32_t>(h_cursor);
+                                mj.want         = true;
+                                mj.catchup_pos0 = s.mtp_catchup_pos0;
+                                mj.catchup_toks = std::move(s.mtp_catchup_toks);
+                                mj.catchup_h    = std::move(s.mtp_catchup_h);
+                                s.mtp_catchup_toks.clear();
+                                s.mtp_catchup_h.clear();
+                                mtp_jobs.push_back(std::move(mj));
+                            } else {
+                                append_mtp_catchup(s, dec_base_len[i], std::span<const int32_t>(&tok, 1u), h_span);
+                            }
                         }
                     }
                     row_cursor += n_in;
@@ -1544,9 +1854,9 @@ struct NemoChonkEngine::Impl {
                         mj.h_row = 0;
                         mj.want  = false;
                         if (pf->has_pending_mtp_h && pos0 > 0u) {
-                            mj.has_prev_h = true;
-                            mj.prev_tok   = pf->req.prompt_tokens[pos0];
-                            mj.prev_h     = std::move(pf->pending_mtp_h);
+                            mj.catchup_pos0 = pos0 - 1u;
+                            mj.catchup_toks.push_back(pf->req.prompt_tokens[pos0]);
+                            mj.catchup_h = std::move(pf->pending_mtp_h);
                         }
                         if (chunk > 1u) {
                             mj.toks.reserve(chunk - 1u);
@@ -1554,7 +1864,7 @@ struct NemoChonkEngine::Impl {
                                 mj.toks.push_back(pf->req.prompt_tokens[pos0 + j + 1u]);
                             }
                         }
-                        if (mj.has_prev_h || !mj.toks.empty()) {
+                        if (!mj.catchup_toks.empty() || !mj.toks.empty()) {
                             std::vector<MtpJob> jobs;
                             jobs.push_back(std::move(mj));
                             run_mtp(jobs);
@@ -1577,26 +1887,42 @@ struct NemoChonkEngine::Impl {
                         const bool want_draft = seq_can_spec(*pf) &&
                             nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k,
                                                 cur_batch_seqs, nc_batch_mtp_guard_enabled());
-                        MtpJob mj{};
-                        mj.s     = pf;
-                        mj.pos0  = pos0;
-                        mj.h_row = 0;
-                        mj.want  = want_draft;
                         if (pf->has_pending_mtp_h && pos0 > 0u) {
-                            mj.has_prev_h = true;
-                            mj.prev_tok   = pf->req.prompt_tokens[pos0];
-                            mj.prev_h     = std::move(pf->pending_mtp_h);
+                            append_mtp_catchup(*pf, pos0 - 1u,
+                                               std::span<const int32_t>(&pf->req.prompt_tokens[pos0], 1u),
+                                               pf->pending_mtp_h);
+                            pf->has_pending_mtp_h = false;
+                            pf->pending_mtp_h.clear();
                         }
-                        mj.toks.reserve(chunk);
+                        std::vector<int32_t> pf_mtp_toks;
+                        pf_mtp_toks.reserve(chunk);
                         for (uint32_t j = 0; j < chunk; ++j) {
                             const uint32_t nxt = pos0 + j + 1u;
-                            if (nxt < plen) mj.toks.push_back(pf->req.prompt_tokens[nxt]);
-                            else mj.toks.push_back(first_tok);
+                            if (nxt < plen) pf_mtp_toks.push_back(pf->req.prompt_tokens[nxt]);
+                            else pf_mtp_toks.push_back(first_tok);
                         }
-                        if (mj.has_prev_h || !mj.toks.empty()) {
-                            std::vector<MtpJob> jobs;
-                            jobs.push_back(std::move(mj));
-                            run_mtp(jobs);
+                        if (want_draft && try_context_copy_draft(*pf)) {
+                            const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+                            const auto   h0        = graph->trunk_hidden_row_bytes(0u);
+                            append_mtp_catchup(*pf, pos0, pf_mtp_toks,
+                                               std::span<const uint8_t>(h0.data(), size_t(chunk) * row_bytes));
+                        } else {
+                            MtpJob mj{};
+                            mj.s            = pf;
+                            mj.pos0         = pos0;
+                            mj.h_row        = 0;
+                            mj.want         = want_draft;
+                            mj.toks         = std::move(pf_mtp_toks);
+                            mj.catchup_pos0 = pf->mtp_catchup_pos0;
+                            mj.catchup_toks = std::move(pf->mtp_catchup_toks);
+                            mj.catchup_h    = std::move(pf->mtp_catchup_h);
+                            pf->mtp_catchup_toks.clear();
+                            pf->mtp_catchup_h.clear();
+                            if (!mj.catchup_toks.empty() || !mj.toks.empty()) {
+                                std::vector<MtpJob> jobs;
+                                jobs.push_back(std::move(mj));
+                                run_mtp(jobs);
+                            }
                         }
                     }
                     pf->has_pending_mtp_h = false;
@@ -1749,6 +2075,19 @@ void NemoChonkEngine::stop() {
             pr.cb(ev);
         }
     }
+    if (nc_profile_enabled()) {
+        const NcResearchStats rs = research_stats();
+        std::fprintf(stderr,
+                     "[nc-profile] early_reject: triggers=%llu/%llu saved_rows=%llu | "
+                     "context_copy: steps=%llu accepted=%llu/%llu | mtp_neural_calls=%llu\n",
+                     static_cast<unsigned long long>(rs.early_reject_triggers),
+                     static_cast<unsigned long long>(rs.early_reject_checks),
+                     static_cast<unsigned long long>(rs.early_reject_saved_rows),
+                     static_cast<unsigned long long>(rs.context_copy_steps),
+                     static_cast<unsigned long long>(rs.context_copy_accepted),
+                     static_cast<unsigned long long>(rs.context_copy_proposed),
+                     static_cast<unsigned long long>(rs.mtp_neural_draft_calls));
+    }
     for (auto& j : jobs) j->done.set_value(Status::Err(ErrorCode::Cancelled, "Engine stopped"));
 }
 
@@ -1859,6 +2198,29 @@ armature::cache::RecurrentPrefixStats NemoChonkEngine::prefix_cache_stats() cons
 
 size_t NemoChonkEngine::leading_system_tokens(std::span<const int32_t> prompt_ids) const noexcept {
     return (impl_ && impl_->chat_tmpl) ? impl_->chat_tmpl->leading_system_tokens(prompt_ids) : 0u;
+}
+
+NcResearchStats NemoChonkEngine::research_stats() const noexcept {
+    NcResearchStats r{};
+    if (!impl_) return r;
+    if (impl_->graph) {
+        r.early_reject_checks     = impl_->graph->early_reject_checks();
+        r.early_reject_triggers   = impl_->graph->early_reject_triggers();
+        r.early_reject_saved_rows = impl_->graph->early_reject_saved_rows();
+    }
+    r.context_copy_steps     = impl_->context_copy_steps.load(std::memory_order_relaxed);
+    r.context_copy_proposed  = impl_->context_copy_proposed.load(std::memory_order_relaxed);
+    r.context_copy_accepted  = impl_->context_copy_accepted.load(std::memory_order_relaxed);
+    r.mtp_neural_draft_calls = impl_->mtp_neural_draft_calls.load(std::memory_order_relaxed);
+    return r;
+}
+
+uint64_t NemoChonkEngine::early_reject_saved_rows() const noexcept {
+    return (impl_ && impl_->graph) ? impl_->graph->early_reject_saved_rows() : 0u;
+}
+
+uint64_t NemoChonkEngine::early_reject_triggers() const noexcept {
+    return (impl_ && impl_->graph) ? impl_->graph->early_reject_triggers() : 0u;
 }
 
 Status create_nemochonk_engine(const EngineConfig& cfg, const BundleInfo& info, std::unique_ptr<Engine>* out) {

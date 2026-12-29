@@ -13,7 +13,10 @@
 #include "../../../../shaders/nemochonk/nc_common.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <string>
 
 namespace dynamo::nemochonk {
@@ -34,11 +37,15 @@ enum class NcKernel : uint32_t {
     GdpGatedRmsNorm,
     Bf16GemvR1,
     Bf16GemvR4,
+    Bf16GemvSparseR1,
+    Bf16GemvSparseR4,
+    LmHeadSeedDots,
     ArgmaxF32,
     ClampedRelu2Bf16,
     MoeRouterTopk,
     Mxfp4MoeStage1,
     Mxfp4MoeStage2,
+    Mxfp4MoeStage2Sparse,
     Mxfp4MoeReduce,
     DsaKvWrite,
     DsaIdxScores,
@@ -69,11 +76,15 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_gdp_gated_rmsnorm",
     "nc_bf16_gemv_r1",
     "nc_bf16_gemv_r4",
+    "nc_bf16_gemv_sparse_r1",
+    "nc_bf16_gemv_sparse_r4",
+    "nc_lm_head_seed_dots",
     "nc_argmax_f32",
     "nc_clamped_relu2_bf16",
     "nc_moe_router_topk",
     "nc_mxfp4_moe_stage1",
     "nc_mxfp4_moe_stage2",
+    "nc_mxfp4_moe_stage2_sparse",
     "nc_mxfp4_moe_reduce",
     "nc_dsa_kv_write",
     "nc_dsa_idx_scores",
@@ -111,6 +122,32 @@ inline constexpr uint64_t nc_moe_workspace_bytes(uint32_t num_tokens, uint32_t t
            nc_align256(mt * 8u) +
            nc_align256(16u);
 }
+
+// Exact greedy token comparator matching `nc_argmax_f32`: NaN -> -inf, lowest token id wins ties.
+inline bool nc_logit_beats(float score_c, int32_t id_c, float score_d, int32_t id_d) noexcept {
+    const float vc = std::isnan(score_c) ? -std::numeric_limits<float>::infinity() : score_c;
+    const float vd = std::isnan(score_d) ? -std::numeric_limits<float>::infinity() : score_d;
+    return (vc > vd) || (vc == vd && id_c < id_d);
+}
+
+// Build `<= out_seeds.size()` (`<= 64`) unique valid seed token IDs in `[0, vocab_size)`:
+//   1. `draft_ids[0..K-1]` (mandatory so each draft's exact logit is evaluated on its verify row),
+//   2. `anchor` + caller-provided `hint_ids` (recent output / prompt tokens),
+//   3. `stop_ids` + Tekken v15 high-frequency ASCII / top-merge BPE ranks & low ranks.
+uint32_t nc_build_early_reject_seeds(std::span<const int32_t> draft_ids,
+                                     int32_t anchor,
+                                     std::span<const int32_t> hint_ids,
+                                     std::span<const int32_t> stop_ids,
+                                     uint32_t vocab_size,
+                                     std::span<int32_t> out_seeds) noexcept;
+
+// Given `seed_logits` `[K, S]` (`K = draft_ids.size()`, `S = seed_ids.size()`) computed by
+// `nc_lm_head_seed_dots`, find the first verify row `m*` (`0 <= m* < K`) where any seed token `c`
+// beats `draft_ids[m*]`. Returns clamped `active_rows = m* + 1` (`1 <= active_rows <= total_rows`).
+uint32_t nc_eval_early_reject_rows(const float* seed_logits,
+                                   std::span<const int32_t> seed_ids,
+                                   std::span<const int32_t> draft_ids,
+                                   uint32_t total_rows) noexcept;
 
 class NcKernels final {
 public:
@@ -166,6 +203,20 @@ public:
                      bool strict_rows_exact, bool use_nax = true,
                      uint32_t x_stride = 0, uint32_t y_stride = 0) const;
 
+    // Post-`clamped_relu2` W2 BF16 projection: uses zero-skip `nc_bf16_gemv_sparse_{r1,r4}` on GEMV steps
+    // (0-bit identical to `bf16_linear`), controlled by `DYNAMO_NO_NC_SPARSE_W2=1` (`sparse_override`: -1=env, 0=off, 1=on).
+    void bf16_linear_relu2_sparse(MetalCommandStream& st, BufferView x, BufferView w, BufferView y,
+                                  uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                                  bool strict_rows_exact, bool use_nax = true,
+                                  uint32_t x_stride = 0, uint32_t y_stride = 0,
+                                  int sparse_override = -1) const;
+
+    // Zero-memory speculative early-reject seed logits: `out_seed_logits` `[rows, num_seeds]` (0-bit == `bf16_linear`).
+    void lm_head_seed_dots(MetalCommandStream& st, BufferView x, BufferView w,
+                           BufferView seed_ids, BufferView out_seed_logits,
+                           uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
+                           uint32_t x_stride = 0) const;
+
     void argmax_f32(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                     uint32_t rows, uint32_t vocab, uint32_t stride = 0) const;
 
@@ -177,11 +228,13 @@ public:
                          uint32_t topk, float routed_scale, bool bias_on_logits) const;
 
     // Shortcut Latent MoE (inserts internal stage barriers between stage1, stage2, and reduce).
+    // `sparse_w2_override`: -1 uses `DYNAMO_NO_NC_SPARSE_W2`, 0 forces dense Stage-2, 1 forces sparse Stage-2.
     void mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
                            const Mxfp4ExpertWeight& w1, const Mxfp4ExpertWeight& w2,
                            BufferView topk_ids, BufferView topk_w, BufferView workspace, BufferView out_bf16,
                            uint32_t num_tokens, uint32_t topk, float clamp_scale,
-                           bool strict_rows_exact, bool use_nax = true) const;
+                           bool strict_rows_exact, bool use_nax = true,
+                           int sparse_w2_override = -1) const;
 
     void dsa_kv_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView ik,
                       BufferView k_slab, BufferView v_slab, BufferView ik_slab,

@@ -194,8 +194,9 @@ kernel void nc_mxfp4_moe_nax_stage1(
                 const ulong rid = exp_row_base + n;
                 const uchar byte = w1_blk[rid * ulong(nb * 16u) + b * 16u + jb];
                 const float sc   = nc_ue8m0_to_f32(w1_scl[rid * ulong(nb) + b]);
-                sW[nr * 32u + jb * 2u]      = nc_moe_nax_bf(kNcE2m1Lut[byte & 0xFu] * sc);
-                sW[nr * 32u + jb * 2u + 1u] = nc_moe_nax_bf(kNcE2m1Lut[byte >> 4] * sc);
+                const float2 wp  = kNcE2m1PairLut[byte];
+                sW[nr * 32u + jb * 2u]      = nc_moe_nax_bf(wp.x * sc);
+                sW[nr * 32u + jb * 2u + 1u] = nc_moe_nax_bf(wp.y * sc);
             } else {
                 sW[nr * 32u + jb * 2u]      = bfloat(0.0f);
                 sW[nr * 32u + jb * 2u + 1u] = bfloat(0.0f);
@@ -296,8 +297,9 @@ kernel void nc_mxfp4_moe_nax_stage2(
                 const ulong rid = exp_row_base + n;
                 const uchar byte = w2_blk[rid * ulong(nb * 16u) + b * 16u + jb];
                 const float sc   = nc_ue8m0_to_f32(w2_scl[rid * ulong(nb) + b]);
-                sW[nr * 32u + jb * 2u]      = nc_moe_nax_bf(kNcE2m1Lut[byte & 0xFu] * sc);
-                sW[nr * 32u + jb * 2u + 1u] = nc_moe_nax_bf(kNcE2m1Lut[byte >> 4] * sc);
+                const float2 wp  = kNcE2m1PairLut[byte];
+                sW[nr * 32u + jb * 2u]      = nc_moe_nax_bf(wp.x * sc);
+                sW[nr * 32u + jb * 2u + 1u] = nc_moe_nax_bf(wp.y * sc);
             } else {
                 sW[nr * 32u + jb * 2u]      = bfloat(0.0f);
                 sW[nr * 32u + jb * 2u + 1u] = bfloat(0.0f);
