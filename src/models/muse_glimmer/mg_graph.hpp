@@ -74,6 +74,7 @@ struct MgCounters {
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, tooth_accepts = 0;
     uint64_t suffix_steps = 0, dflash_steps = 0, fast_verify_frames = 0, strict_verify_frames = 0;
     uint64_t ingest_rows = 0, kv_fixups = 0;
+    uint64_t early_reject_steps = 0, early_reject_rows_saved = 0;  // verify steps that skipped >= 1 lm_head row
 };
 
 class MuseGlimmerEngine final : public Engine {
@@ -115,6 +116,7 @@ public:
     void            debug_reset_counters() noexcept;
     void            debug_set_fast_verify(bool on) noexcept;  // still requires NAX + !strict_rows_exact
     void            debug_set_prefill_nax(bool on) noexcept;  // still requires NAX
+    void            debug_set_early_reject(bool on) noexcept;
     void            debug_set_post_eps(float eps) noexcept;   // norm-trap sensitivity probe (tests only)
     std::string     profile_report() const;                    // DYNAMO_MG_PROFILE=1 per-phase breakdown
 

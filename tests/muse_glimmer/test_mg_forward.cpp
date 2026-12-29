@@ -145,8 +145,9 @@ double max_abs(const double* ref, const float* got, size_t n) {
 }
 
 std::unique_ptr<MuseGlimmerEngine> make_engine(const Fixture& fx, SpecMode mode, bool strict, uint32_t page_tokens = 256,
-                                               bool prefix = false, uint32_t seqs = 4) {
+                                               bool prefix = false, uint32_t seqs = 4, uint32_t chunk = 2048) {
     EngineConfig ec;
+    ec.prefill_chunk = chunk;
     ec.model_path = (fx.dir / "target.dynamo").string();
     if (mode == SpecMode::DFlash2 || mode == SpecMode::SuffixDFlash2) ec.draft_model_path = (fx.dir / "assistant.dynamo").string();
     ec.max_model_len = 4096;
@@ -446,6 +447,47 @@ int main(int argc, char** argv) {
                 }
                 CHECK(rb.gen_tokens == rc.gen_tokens);
                 CHECK(bitwise_equal(rb.gen_logits, rc.gen_logits));
+            }
+        }
+    }
+
+    // ---- 7b. prompt pass grid (v2 chunking): logits are independent of the pass partition, cold and resumed, 0-bit
+    {
+        const std::vector<int32_t> a = random_ids(330, V, 31);
+        std::vector<int32_t> b = a;
+        const std::vector<int32_t> tail = random_ids(271, V, 32);
+        b.insert(b.end(), tail.begin(), tail.end());
+        for (int nax = 0; nax < 2; ++nax) {
+            std::vector<float> ref_logits;
+            std::vector<int32_t> ref_tokens;
+            for (const uint32_t chunk : {32u, 96u, 256u, 1024u}) {  // 32 == one kv page per pass (v1)
+                auto ep = make_engine(fx, SpecMode::Off, true, 32, true, 4, chunk);
+                if (!ep) break;
+                CHECK(ep->server_info().prefill_chunk == chunk);
+                ep->debug_set_prefill_nax(nax != 0);
+                MgDebugOptions o;
+                o.use_prefix_cache = true;
+                o.greedy_tokens = 2;
+                MgDebugResult ra, rb;
+                CHECK_OK(ep->debug_forward(a, o, &ra));
+                o.all_logits = true;
+                o.greedy_tokens = 5;
+                CHECK_OK(ep->debug_forward(b, o, &rb));
+                CHECK(rb.cached_tokens == 320);
+                MgDebugResult rc;
+                o.use_prefix_cache = false;
+                CHECK_OK(ep->debug_forward(b, o, &rc));
+                if (chunk == 32u) {
+                    ref_logits = rc.logits;
+                    ref_tokens = rc.gen_tokens;
+                }
+                CHECK(bitwise_equal(rc.logits, ref_logits));
+                CHECK(rc.gen_tokens == ref_tokens && rb.gen_tokens == ref_tokens);
+                const size_t skip = size_t(rb.cached_tokens) * V;
+                CHECK(rb.logits.size() + skip == ref_logits.size());
+                if (rb.logits.size() + skip == ref_logits.size()) {
+                    CHECK(std::memcmp(rb.logits.data(), ref_logits.data() + skip, rb.logits.size() * sizeof(float)) == 0);
+                }
             }
         }
     }

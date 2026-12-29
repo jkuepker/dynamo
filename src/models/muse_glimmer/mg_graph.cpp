@@ -126,12 +126,13 @@ struct MuseGlimmerEngine::Impl {
     EngineConfig cfg;
     BundleInfo   info;
     MgConfig     mc;
-    uint32_t     G = 256;       // pass grid = kv_page_tokens = resume granularity
+    uint32_t     G = 256;       // kv_page_tokens = resume / snapshot granularity
+    uint32_t     C = 256;       // prompt pass grid: a multiple of G (cfg.prefill_chunk, <= kMaxPassGrid)
     uint32_t     M = 256;       // max rows per frame
     uint32_t     max_len = 0;
     SpecMode     spec_mode = SpecMode::Off;
     bool         strict = false, nax_ok = false, fused_qkvg = true, profile = false;
-    std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true};
+    std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true}, early_reject{false};
     float        post_eps = 1e-8f;
     Hash256      fp{};
 
@@ -155,7 +156,7 @@ struct MuseGlimmerEngine::Impl {
         // masks: tree visibility (ancestors + self) for full layers; masks_swa: the same restricted to ancestors
         // inside the sliding window (depth(j) > depth(r) - window), so a chain row t has exactly the key list of an
         // R = 1 decode at pos0 + t on SWA layers too.
-        MetalBuffer ids, pos, slot, masks, masks_swa, fixpos;
+        MetalBuffer ids, pos, slot, masks, masks_swa, fixpos, seed_w, seed_s, seed_logits;
         MetalBuffer h, xn, q, k, v, g, ao, ag, o, mg, mu, act, md, fn, logits, am_ids, am_vals, inv_freq, taps, dump;
     } sc;
     MgSampler sampler;
@@ -173,6 +174,7 @@ struct MuseGlimmerEngine::Impl {
         uint32_t                        ng = 0;
         bool nax_gemm = false, nax_attn = false, taps = false, collect = false, ingest = false;
         uint32_t head_row0 = 0, head_rows = 0;
+        uint32_t seeds = 0;  // early rejection: final norm of all rows + seed-column logits instead of the full head
     };
     struct KvBind {
         BufferView k, v, table;
@@ -203,6 +205,9 @@ struct MuseGlimmerEngine::Impl {
         std::unique_ptr<SuffixAutomaton> sa;
         uint32_t          adaptive_k = kMaxDraftK;
         std::vector<int32_t> out;  // tokens emitted this step (reserved once)
+        std::array<int32_t, kMaxSeeds> recent{};  // last generated tokens (early-rejection seed columns)
+        uint32_t n_recent = 0;
+        void remember(int32_t t) { recent[n_recent++ % kMaxSeeds] = t; }
     };
     struct Pending {
         GenerationRequest req;
@@ -269,6 +274,9 @@ struct MuseGlimmerEngine::Impl {
         MG_TRY(alloc(uint64_t(kMaxStepRows) * V * 4u, &sc.logits));
         MG_TRY(alloc(uint64_t(kMaxStepRows) * 4u, &sc.am_ids));
         MG_TRY(alloc(uint64_t(kMaxStepRows) * 4u, &sc.am_vals));
+        MG_TRY(alloc(uint64_t(kMaxSeeds) * H / 2u, &sc.seed_w));
+        MG_TRY(alloc(uint64_t(kMaxSeeds) * H / 16u, &sc.seed_s));
+        MG_TRY(alloc(uint64_t(kMaxStepRows) * kMaxSeeds * 4u, &sc.seed_logits));
         MG_TRY(alloc(64u * 4u, &sc.inv_freq));
         mg_rope_inv_freq_fp32(mc.rope_theta, static_cast<float*>(sc.inv_freq.host_ptr));
         if (df != nullptr) MG_TRY(alloc(uint64_t(df->config().num_taps) * R * H * 2u, &sc.taps));
@@ -312,7 +320,9 @@ struct MuseGlimmerEngine::Impl {
         if (G < 32 || G > kMaxPassGrid || (G % 32u) != 0) {
             return err(ErrorCode::InvalidArgument, "kv_page_tokens must be a multiple of 32 in [32, 1024] (pass grid)");
         }
-        M = std::max(G, kMaxStepRows);
+        C = G;
+        if (!env_on(kEnvNoV2Prefill)) C = std::max(G, (std::min(cfg.prefill_chunk, kMaxPassGrid) / G) * G);
+        M = std::max(C, kMaxStepRows);
         max_len = std::min(cfg.max_model_len, mc.max_positions);
         if (max_len < 2) return err(ErrorCode::InvalidArgument, "max_model_len too small");
         cfg.max_model_len = max_len;
@@ -320,6 +330,7 @@ struct MuseGlimmerEngine::Impl {
         strict = cfg.strict_rows_exact;
         profile = env_on(kEnvProfile);
         fused_qkvg = !env_on(kEnvNoFusedQkvg);
+        early_reject = env_on(kEnvEarlyReject) && !env_on(kEnvNoEarlyReject);
 
         MG_TRY(MetalDevice::create(&dev));
         MG_TRY(load_muse_glimmer_metallib(*dev, cfg));
@@ -484,6 +495,73 @@ struct MuseGlimmerEngine::Impl {
         return pmark(Phase::LmHead);
     }
 
+    // Early rejection, phase 1: final norm of every tree row + logits of the seed columns only (same GEMV path as
+    // the full head: `nax` must be the value encode_head would use for all `n` rows).
+    Status encode_seed_head(uint32_t n, uint32_t seeds, bool nax) {
+        const uint32_t H = mc.hidden;
+        barrier();
+        MG_TRY(kern.standard_rmsnorm(*stream, sc.h.view(), w->final_norm, sc.fn.view(), n, H, mc.rms_eps));
+        barrier();
+        const NvFp4Weight sw{sc.seed_w.view(), sc.seed_s.view(), w->lm_head.gscale, seeds, H};
+        MG_TRY(linear(nax && n >= kFastVerifyMinR, sc.fn.view(), n, H, sw, sc.seed_logits.view(), true));
+        barrier();
+        MG_TRY(kern.softcap(*stream, sc.seed_logits.view(), sc.seed_logits.view(), n, seeds, mc.out_mult, mc.softcap));
+        return pmark(Phase::LmHead);
+    }
+
+    // Columns scored in phase 1: every distinct tree token, then recent output, then the prompt tail.
+    uint32_t gather_seeds(const Active& a, const MgTreePlan& plan, std::array<int32_t, kMaxSeeds>& ids) {
+        uint32_t n = 0;
+        auto add = [&](int32_t t) {
+            if (n >= kMaxSeeds || t < 0 || static_cast<uint32_t>(t) >= mc.vocab) return;
+            if (std::find(ids.begin(), ids.begin() + n, t) == ids.begin() + n) ids[n++] = t;
+        };
+        for (uint32_t r = 0; r < plan.rows; ++r) add(plan.token[r]);
+        const uint32_t have = std::min(a.n_recent, kMaxSeeds);
+        for (uint32_t i = 0; i < have && n < kMaxSeeds; ++i) add(a.recent[(a.n_recent - 1u - i) % kMaxSeeds]);
+        const std::vector<int32_t>& pr = a.req.prompt_tokens;
+        for (size_t i = pr.size(); i > 0 && pr.size() - i < 2u * kMaxSeeds && n < kMaxSeeds; --i) add(pr[i - 1u]);
+        const uint64_t wb = mc.hidden / 2u, sb = mc.hidden / 16u;
+        const auto* src_w = static_cast<const uint8_t*>(w->lm_head.w.host_ptr);
+        const auto* src_s = static_cast<const uint8_t*>(w->lm_head.s.host_ptr);
+        for (uint32_t j = 0; j < n; ++j) {
+            std::memcpy(static_cast<uint8_t*>(sc.seed_w.host_ptr) + j * wb, src_w + uint64_t(ids[j]) * wb, wb);
+            std::memcpy(static_cast<uint8_t*>(sc.seed_s.host_ptr) + j * sb, src_s + uint64_t(ids[j]) * sb, sb);
+        }
+        return n;
+    }
+
+    // Phase 2: full head on the surviving rows only; scatters their argmaxes into target[] (pruned rows stay -1).
+    Status head_survivors(const MgTreePlan& plan, const int32_t* seeds, uint32_t n_seeds, bool nax,
+                          std::array<int32_t, kMaxTreeRows>& target) {
+        const uint32_t R = plan.rows, H = mc.hidden;
+        const bool use_nax = nax && R >= kFastVerifyMinR;  // decided by R so the arithmetic matches the full head
+        std::array<uint32_t, kMaxTreeRows> act{};
+        const uint32_t n = mg_early_reject(plan, static_cast<const float*>(sc.seed_logits.host_ptr), n_seeds, seeds,
+                                           n_seeds, use_nax ? kNaxRejectMargin : 0.0f, act);
+        auto* fn = static_cast<uint16_t*>(sc.fn.host_ptr);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (act[i] != i) std::memcpy(fn + uint64_t(i) * H, fn + uint64_t(act[i]) * H, uint64_t(H) * 2u);
+        }
+        MG_TRY(begin());
+        auto enc = [&]() -> Status {
+            MG_TRY(linear(use_nax, sc.fn.view(), n, H, w->lm_head, sc.logits.view(), true));
+            barrier();
+            MG_TRY(kern.softcap(*stream, sc.logits.view(), sc.logits.view(), n, mc.vocab, mc.out_mult, mc.softcap));
+            barrier();
+            MG_TRY(kern.argmax(*stream, sc.logits.view(), n, mc.vocab, sc.am_ids.view(), sc.am_vals.view()));
+            return pmark(Phase::LmHead);
+        };
+        const Status es = enc();
+        MG_TRY(end());
+        MG_TRY(es);
+        target.fill(-1);
+        for (uint32_t i = 0; i < n; ++i) target[act[i]] = static_cast<const int32_t*>(sc.am_ids.host_ptr)[i];
+        ctr.early_reject_steps += n < R ? 1u : 0u;
+        ctr.early_reject_rows_saved += R - n;
+        return Status::Ok();
+    }
+
     Status encode_frame(const Frame& F) {
         MG_TRY(check_frame(F));
         MetalCommandStream& s = *stream;
@@ -589,6 +667,7 @@ struct MuseGlimmerEngine::Impl {
             MG_TRY(pmark(Phase::Mlp));
         }
         if (F.head_rows > 0) MG_TRY(encode_head(F.head_row0, F.head_rows, nax));
+        if (F.seeds > 0) MG_TRY(encode_seed_head(R, F.seeds, nax));
         if (F.ingest && df != nullptr) {
             std::array<MgIngestGroup, kMaxBatch> ig{};
             for (uint32_t i = 0; i < F.ng; ++i) ig[i] = MgIngestGroup{F.g[i].st, F.g[i].row0, F.g[i].rows, F.g[i].pos0};
@@ -765,9 +844,12 @@ struct MuseGlimmerEngine::Impl {
     }
     std::vector<std::vector<uint16_t>> dbg_layers_, dbg_taps_;
 
-    // Next pass end for a prompt at cursor `pos`: the next grid point (or P).
+    // Next pass end for a prompt at cursor `pos`: the next pass-grid point (or P), split at the snapshot position
+    // floor(P / G) * G so the prefix snapshot is always taken on a pass boundary.
     uint32_t cell_end(uint32_t pos, uint32_t P) const noexcept {
-        return std::min(P, (pos / G + 1u) * G);
+        const uint32_t end = std::min(P, (pos / C + 1u) * C);
+        const uint32_t cap = (P / G) * G;
+        return (pos < cap && cap < end) ? cap : end;
     }
 
     // Sample one token from head row r (softcapped logits); greedy uses the GPU argmax unless logit_bias is set.
@@ -942,6 +1024,14 @@ struct MuseGlimmerEngine::Impl {
         F.nax_gemm = fast_verify.load() && !strict && R >= kFastVerifyMinR;
         F.taps = df != nullptr;
         F.head_rows = R;
+        // Lossless subtree pruning needs the pure greedy argmax: no sampling, no logit_bias.
+        std::array<int32_t, kMaxSeeds> seed_ids{};
+        const bool prune = greedy && sp.logit_bias.empty() && early_reject.load() && R >= 2u &&
+                           w->lm_head.w.host_ptr != nullptr && w->lm_head.s.host_ptr != nullptr;
+        if (prune) {
+            F.head_rows = 0;
+            F.seeds = gather_seeds(a, plan, seed_ids);
+        }
         MG_TRY(run_frame(F));
         (F.nax_gemm ? ctr.fast_verify_frames : ctr.strict_verify_frames) += 1;
         // ---- accept -------------------------------------------------------------------------------------------------
@@ -949,9 +1039,13 @@ struct MuseGlimmerEngine::Impl {
         MgAcceptResult acc{};
         if (greedy) {
             std::array<int32_t, kMaxTreeRows> target{};
-            for (uint32_t r = 0; r < R; ++r) {
-                target[r] = sp.logit_bias.empty() ? static_cast<const int32_t*>(sc.am_ids.host_ptr)[r]
-                                                  : mg_argmax_biased(logits_row(r), mc.vocab, sp.logit_bias);
+            if (prune) {
+                MG_TRY(head_survivors(plan, seed_ids.data(), F.seeds, F.nax_gemm, target));
+            } else {
+                for (uint32_t r = 0; r < R; ++r) {
+                    target[r] = sp.logit_bias.empty() ? static_cast<const int32_t*>(sc.am_ids.host_ptr)[r]
+                                                      : mg_argmax_biased(logits_row(r), mc.vocab, sp.logit_bias);
+                }
             }
             acc = mg_accept_greedy(plan, target.data());
         } else {
@@ -1075,6 +1169,7 @@ struct MuseGlimmerEngine::Impl {
             a.gen += 1;
             used += 1;
             if (a.sa != nullptr) a.sa->ingest(&t, 1);
+            a.remember(t);
             if (is_stop(t, a.req.sampling, a.gen)) {
                 fr = FinishReason::Stop;
                 break;
@@ -1448,8 +1543,8 @@ ServerInfo MuseGlimmerEngine::server_info() const {
     s.bundle_format_version = I.info.format_version;
     s.max_model_len = I.max_len;
     s.max_num_seqs = I.cfg.max_num_seqs;
-    s.prefill_chunk = I.G;
-    s.busy_chunk = I.G;
+    s.prefill_chunk = I.C;
+    s.busy_chunk = I.C;
     s.spec_max_k = kMaxDraftK;
     s.ssd_cache_on = !I.cfg.ssd_cache_dir.empty();
     return s;
@@ -1538,6 +1633,7 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
                 for (uint32_t i = 0; i < so.m && a.gen < o.greedy_tokens; ++i) {
                     out->gen_tokens.push_back(so.emit[i]);
                     if (a.sa) a.sa->ingest(&so.emit[i], 1);
+                    a.remember(so.emit[i]);
                     a.gen += 1;
                 }
                 a.next_tok = so.emit[so.m - 1u];
@@ -1646,7 +1742,9 @@ Status MuseGlimmerEngine::debug_draft(const std::vector<int32_t>& ctx, int32_t a
     out->layer_x.assign(d.debug_layer_x(), d.debug_layer_x() + uint64_t(L) * B * H);
     out->hidden.assign(d.debug_hidden(), d.debug_hidden() + uint64_t(B) * H);
     // fc_out rows of the LAST ingest = the final prompt frame: positions [P - last_rows, P).
-    const uint32_t cell = P - ((P - 1u) / I.G) * I.G;  // rows of the last grid cell
+    uint32_t last_start = 0;
+    for (uint32_t p = 0; p < P; p = I.cell_end(p, P)) last_start = p;
+    const uint32_t cell = P - last_start;  // rows of the last pass
     const uint32_t last_rows =
         (I.prefill_nax.load() && cell >= kNaxMinRows) ? cell : ((cell - 1u) % kMaxStepRows) + 1u;
     out->fc_out.assign(d.debug_fc_out(), d.debug_fc_out() + uint64_t(last_rows) * H);
@@ -1726,6 +1824,9 @@ void MuseGlimmerEngine::debug_set_fast_verify(bool on) noexcept {
 }
 void MuseGlimmerEngine::debug_set_prefill_nax(bool on) noexcept {
     impl_->prefill_nax = on && impl_->nax_ok;
+}
+void MuseGlimmerEngine::debug_set_early_reject(bool on) noexcept {
+    impl_->early_reject = on;
 }
 void MuseGlimmerEngine::debug_set_post_eps(float eps) noexcept {
     std::lock_guard<std::mutex> ex(impl_->exec_mu);

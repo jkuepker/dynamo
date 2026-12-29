@@ -79,6 +79,9 @@ enum class MgKernel : uint32_t {
     DfTop16,
     DfCandidateSelector,
     DfAttnBlock,
+    Nvfp4GemvLut,
+    NaxBf16LutBm16,
+    NaxBf16LutBm64,
     Count
 };
 
@@ -109,6 +112,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_df_top16",
     "mg_df_candidate_selector",
     "mg_df_attn_block",
+    "mg_nvfp4_gemv_lut",
+    "mg_nvfp4_nax_bf16_lut_bm16",
+    "mg_nvfp4_nax_bf16_lut_bm64",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -236,6 +242,10 @@ class MgKernels final {
 public:
     Status init(MetalDevice& dev);
     bool ready() const noexcept { return ready_; }
+    // Byte-pair-LUT NVFP4 decode (strict GEMV + the bf16 NAX path). Bit-identical to the per-nibble kernels; init()
+    // turns it off when DYNAMO_NO_MG_FAST_GEMV is set.
+    bool fast_gemv() const noexcept { return fast_gemv_; }
+    void set_fast_gemv(bool on) noexcept { fast_gemv_ = on; }
     const MetalPipeline& pipeline(MgKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
 
     // ---- NVFP4 embed / GEMV / NAX GEMM ----------------------------------------------------------------------
@@ -342,6 +352,7 @@ private:
     std::array<MetalPipeline, static_cast<size_t>(MgKernel::Count)> pipes_{};
     MetalBuffer dummy_{};
     bool ready_ = false;
+    bool fast_gemv_ = true;
 };
 
 } // namespace dynamo::muse_glimmer

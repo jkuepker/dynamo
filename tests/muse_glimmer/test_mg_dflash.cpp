@@ -469,6 +469,9 @@ int main() {
             prompts.push_back(rep);
             const uint32_t N = 40;
             uint32_t bad = 0;
+            edf->debug_set_early_reject(true);  // opt-in: the parity loop below runs with subtree pruning on
+            esd->debug_set_early_reject(true);
+            edf->debug_reset_counters();
             esd->debug_reset_counters();
             for (const auto& p : prompts) {
                 const auto t_off = greedy(*eoff, p, N, false);
@@ -497,6 +500,17 @@ int main() {
             CHECK(kc.suffix_steps > 0 && kc.dflash_steps > 0);
             const MgCounters kd = edf->debug_counters();
             CHECK(kd.tooth_accepts > 0 && kd.kv_fixups > 0 && kd.strict_verify_frames > 0 && kd.fast_verify_frames == 0);
+
+            // Early rejection (enabled above) actually pruned rows, and pruning off gives the same tokens.
+            CHECK(kd.early_reject_steps > 0 && kd.early_reject_rows_saved > 0);
+            std::printf("  early reject: %llu lm_head rows skipped in %llu verify steps\n",
+                        static_cast<unsigned long long>(kd.early_reject_rows_saved),
+                        static_cast<unsigned long long>(kd.early_reject_steps));
+            edf->debug_set_early_reject(false);
+            edf->debug_reset_counters();
+            for (const auto& p : prompts) CHECK(greedy(*edf, p, N, true) == greedy(*eoff, p, N, false));
+            CHECK(edf->debug_counters().early_reject_rows_saved == 0);
+            edf->debug_set_early_reject(true);
 
             // Fast-Verify (non-strict): runs the NAX verify GEMMs for R >= 4 (bitwise parity is only promised strict)
             auto efv = make_engine(fx, SpecMode::DFlash2, false);

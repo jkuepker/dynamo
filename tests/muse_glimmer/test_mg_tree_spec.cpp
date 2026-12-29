@@ -18,8 +18,11 @@
 
 #include "cache/suffix_automaton.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -432,9 +435,107 @@ void test_suffix_integration() {
     }
 }
 
+// Greedy walk over an arbitrary parent tree (any branching factor): accepted rows, then the bonus token.
+std::vector<int32_t> walk_tree(const MgTreePlan& p, const std::array<int32_t, kMaxTreeRows>& target) {
+    std::vector<int32_t> out;
+    uint32_t cur = 0;
+    for (;;) {
+        int32_t next = -1;
+        for (uint32_t c = cur + 1; c < p.rows && next < 0; ++c) {
+            if (p.parent[c] == static_cast<int32_t>(cur) && p.token[c] == target[cur]) next = static_cast<int32_t>(c);
+        }
+        if (next < 0) break;
+        out.push_back(static_cast<int32_t>(next));
+        cur = static_cast<uint32_t>(next);
+    }
+    out.push_back(target[cur]);
+    return out;
+}
+
+// Early rejection is lossless: the greedy walk over surviving rows only equals the walk over all rows. 500 random
+// trees (chains, combs, multi-branch), logits drawn from few levels (so exact ties are common) with NaN / -inf.
+void test_early_reject() {
+    std::mt19937 rng(0xEA51u);
+    constexpr uint32_t V = 24;
+    uint32_t saved = 0, total = 0, multi = 0;
+    for (uint32_t trial = 0; trial < 500; ++trial) {
+        MgTreePlan p{};
+        const uint32_t kind = trial % 3u;
+        if (kind < 2u) {
+            const uint32_t k = 1u + rng() % kMaxDraftK;
+            std::array<int32_t, kMaxDraftK> chain{}, alt{};
+            for (uint32_t i = 0; i < kMaxDraftK; ++i) {
+                chain[i] = static_cast<int32_t>(rng() % V);
+                alt[i] = static_cast<int32_t>(rng() % V);
+            }
+            CHECK(mg_build_flat32(1, chain.data(), k, kind == 1u ? alt.data() : nullptr, kMaxTreeRows, &p).ok());
+        } else {
+            p.rows = 2u + rng() % (kMaxTreeRows - 1u);
+            p.parent[0] = -1;
+            for (uint32_t r = 1; r < p.rows; ++r) {
+                p.parent[r] = static_cast<int32_t>(rng() % r);
+                p.token[r] = static_cast<int32_t>(rng() % V);
+            }
+            ++multi;
+        }
+        const uint32_t levels = 2u + rng() % 12u;
+        std::vector<float> full(size_t(p.rows) * V);
+        for (uint32_t r = 0; r < p.rows; ++r) {
+            for (uint32_t v = 0; v < V; ++v) full[size_t(r) * V + v] = static_cast<float>(rng() % levels);
+            if (rng() % 7u == 0u) full[size_t(r) * V + rng() % V] = std::numeric_limits<float>::quiet_NaN();
+            if (rng() % 7u == 0u) full[size_t(r) * V + rng() % V] = -std::numeric_limits<float>::infinity();
+            // half the rows prefer one of their children, so long accepted paths occur too
+            for (uint32_t c = r + 1; c < p.rows; ++c) {
+                if (p.parent[c] == static_cast<int32_t>(r) && rng() % 2u == 0u) {
+                    full[size_t(r) * V + static_cast<uint32_t>(p.token[c])] = 100.0f;
+                    break;
+                }
+            }
+        }
+        std::array<int32_t, kMaxTreeRows> target{};
+        for (uint32_t r = 0; r < p.rows; ++r) target[r] = mg_argmax_biased(full.data() + size_t(r) * V, V, {});
+        // seeds: a random-order set holding every tree token plus a few others
+        std::vector<int32_t> seeds;
+        auto add = [&](int32_t t) {
+            if (std::find(seeds.begin(), seeds.end(), t) == seeds.end()) seeds.push_back(t);
+        };
+        for (uint32_t r = 0; r < p.rows; ++r) add(p.token[r]);
+        for (uint32_t i = rng() % 8u; i > 0; --i) add(static_cast<int32_t>(rng() % V));
+        std::shuffle(seeds.begin(), seeds.end(), rng);
+        const uint32_t S = static_cast<uint32_t>(seeds.size());
+        std::vector<float> sl(size_t(p.rows) * S);
+        for (uint32_t r = 0; r < p.rows; ++r) {
+            for (uint32_t j = 0; j < S; ++j) sl[size_t(r) * S + j] = full[size_t(r) * V + static_cast<uint32_t>(seeds[j])];
+        }
+        for (const float margin : {0.0f, 0.5f}) {
+            std::array<uint32_t, kMaxTreeRows> act{};
+            const uint32_t n = mg_early_reject(p, sl.data(), S, seeds.data(), S, margin, act);
+            CHECK(n >= 1u && n <= p.rows && act[0] == 0u);
+            std::array<int32_t, kMaxTreeRows> pruned{};
+            pruned.fill(-1);
+            for (uint32_t i = 0; i < n; ++i) {
+                CHECK(i == 0 || act[i] > act[i - 1]);
+                pruned[act[i]] = target[act[i]];
+            }
+            CHECK(walk_tree(p, pruned) == walk_tree(p, target));
+            if (kind < 2u) {
+                const MgAcceptResult a = mg_accept_greedy(p, target.data()), b = mg_accept_greedy(p, pruned.data());
+                CHECK(a.m == b.m && a.tooth == b.tooth && a.path == b.path && a.emit == b.emit);
+            }
+            if (margin == 0.0f) {
+                saved += p.rows - n;
+                total += p.rows;
+            }
+        }
+    }
+    CHECK(saved > total / 4u && multi > 100u);
+    std::printf("  early reject: %u / %u rows pruned over 500 random trees\n", saved, total);
+}
+
 } // namespace
 
 int main() {
+    test_early_reject();
     test_args();
     test_chain_only();
     test_full_comb();

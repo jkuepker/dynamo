@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace dynamo::muse_glimmer {
 namespace {
@@ -121,6 +123,8 @@ Status MgKernels::init(MetalDevice& dev) {
     MG_TRY(need(MgKernel::DfAttnBlock, 256));
     MG_TRY(dev.alloc_shared(4096, 256, &dummy_));
     std::memset(dummy_.host_ptr, 0, 4096);
+    const char* slow = std::getenv("DYNAMO_NO_MG_FAST_GEMV");
+    fast_gemv_ = slow == nullptr || slow[0] == '\0' || std::string_view(slow) == "0";
     ready_ = true;
     return Status::Ok();
 }
@@ -185,7 +189,7 @@ Status MgKernels::nvfp4_gemv(MetalCommandStream& s, const BufferView& x, uint32_
             b[9 + i] = dummy_.view();
         }
     }
-    encode(s, pipeline(MgKernel::Nvfp4Gemv), ceil_div(p.n_max, 8u), n_mats, 1, 128, b, p);
+    encode(s, pipeline(fast_gemv_ ? MgKernel::Nvfp4GemvLut : MgKernel::Nvfp4Gemv), ceil_div(p.n_max, 8u), n_mats, 1, 128, b, p);
     return Status::Ok();
 }
 
@@ -230,7 +234,11 @@ Status MgKernels::nax_gemm(MetalCommandStream& s, NaxPath path, const BufferView
     p.gscale = w.gscale;
     const bool bm16 = m <= 32u;
     const uint32_t bm = bm16 ? 16u : 64u;
-    encode(s, pipeline(nax_kernel(path, bm16)), ceil_div(w.n, MG_NAX_BN), ceil_div(m, bm), 1, 128,
+    MgKernel kern = nax_kernel(path, bm16);
+    if (fast_gemv_ && path == NaxPath::Bf16) {
+        kern = bm16 ? MgKernel::NaxBf16LutBm16 : MgKernel::NaxBf16LutBm64;
+    }
+    encode(s, pipeline(kern), ceil_div(w.n, MG_NAX_BN), ceil_div(m, bm), 1, 128,
            std::array<BufferView, 5>{x, w.w, w.s, y, opt(rscale)}, p);
     return Status::Ok();
 }

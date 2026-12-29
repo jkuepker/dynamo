@@ -240,7 +240,7 @@ static inline void mg_nax_f4m32(device half* X, device const uchar* W, device co
 // Decode-to-threadgroup paths (h16 / bf16): W tile [BN rows][BK] decoded exactly per K chunk, NAX accumulates
 // over K in one cooperative tensor (multiply_accumulate). 128 threads -> 2 NVFP4 groups each per chunk.
 // ---------------------------------------------------------------------------------------------------------
-template <typename T>
+template <typename T, bool LUT>
 static inline void mg_nax_decode_tile(threadgroup T* wt, device const uchar* W, device const uchar* S, uint K,
                                       uint n0, uint ncols, uint k0, uint tid) {
     const uint KG = K / 16u;
@@ -258,16 +258,25 @@ static inline void mg_nax_decode_tile(threadgroup T* wt, device const uchar* W, 
         const uint  g  = k0 / 16u + gg;
         const uint2 wv = *reinterpret_cast<device const uint2*>(W + n * (K / 2u) + ulong(g) * 8u);
         const float sc = mg_e4m3_to_f32(S[n * KG + g]);
-        _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 16u; ++j) {
-            const uint word = (j < 8u) ? wv.x : wv.y;
-            const uint nib  = (word >> ((j & 7u) * 4u)) & 0xFu;
-            dst[j] = T(mg_e2m1_to_f32(nib) * sc);  // exact in half and bfloat
+        if (LUT) {
+            float wf[16];
+            mg_decode_w16_lut(wv, wf);
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 16u; ++j) {
+                dst[j] = T(wf[j] * sc);  // exact in half and bfloat
+            }
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 16u; ++j) {
+                const uint word = (j < 8u) ? wv.x : wv.y;
+                const uint nib  = (word >> ((j & 7u) * 4u)) & 0xFu;
+                dst[j] = T(mg_e2m1_to_f32(nib) * sc);  // exact in half and bfloat
+            }
         }
     }
 }
 
-template <int BM, typename T>
+template <int BM, typename T, bool LUT = false>
 static inline void mg_nax_dq(device T* X, device const uchar* W, device const uchar* S, device void* Y,
                              device const float* rscale, constant MgNaxGemmParams& p, uint2 tg,
                              threadgroup T* wt, uint tid) {
@@ -294,7 +303,7 @@ static inline void mg_nax_dq(device T* X, device const uchar* W, device const uc
     device T* xb = X + ulong(m0) * p.x_stride;
     for (uint k0 = 0u; k0 < K; k0 += uint(kMgBK)) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mg_nax_decode_tile<T>(wt, W, S, K, n0, ncols, k0, tid);
+        mg_nax_decode_tile<T, LUT>(wt, W, S, K, n0, ncols, k0, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         ta tA(xb + k0, dextents<int, 2>(kMgBK, mrows), array<int, 2>{1, int(p.x_stride)});
         op.run(tA, tW, acc);
@@ -346,4 +355,12 @@ kernel void mg_nvfp4_nax_bf16_bm16(MG_NAX_ARGS(bfloat)) {
 kernel void mg_nvfp4_nax_bf16_bm64(MG_NAX_ARGS(bfloat)) {
     threadgroup bfloat wt[MG_NAX_BN * MG_NAX_BK];
     mg_nax_dq<64, bfloat>(x, w, s, y, rscale, p, tg, wt, tid);
+}
+kernel void mg_nvfp4_nax_bf16_lut_bm16(MG_NAX_ARGS(bfloat)) {
+    threadgroup bfloat wt[MG_NAX_BN * MG_NAX_BK];
+    mg_nax_dq<16, bfloat, true>(x, w, s, y, rscale, p, tg, wt, tid);
+}
+kernel void mg_nvfp4_nax_bf16_lut_bm64(MG_NAX_ARGS(bfloat)) {
+    threadgroup bfloat wt[MG_NAX_BN * MG_NAX_BK];
+    mg_nax_dq<64, bfloat, true>(x, w, s, y, rscale, p, tg, wt, tid);
 }

@@ -57,6 +57,16 @@ struct MgAcceptResult {
 // Greedy acceptance from the target argmax of every tree row (`target[r]`, r < rows).
 MgAcceptResult mg_accept_greedy(const MgTreePlan& p, const int32_t* target) noexcept;
 
+// ---- 0-bit tree early rejection ----------------------------------------------------------------------------------
+// Greedy acceptance reaches row c only if the target argmax of parent(c) is token(c). If some seed column already
+// beats token(c) on the parent row (higher logit, or equal logit and lower id), that argmax is not token(c): row c and
+// its whole subtree are unreachable and need no lm_head. `seed_logits[r * stride + j]` is the logit of `seeds[j]` on
+// row r, computed with the SAME arithmetic as the full head (softcapped). margin > 0 rejects only on
+// seed > token(c) + margin. A row whose own token is not among the seeds, or any NaN comparison, rejects nothing.
+// Writes the surviving rows ascending into `active` (row 0 always survives) and returns their count.
+uint32_t mg_early_reject(const MgTreePlan& p, const float* seed_logits, uint32_t stride, const int32_t* seeds,
+                         uint32_t n_seeds, float margin, std::array<uint32_t, kMaxTreeRows>& active) noexcept;
+
 // ---- sampling ---------------------------------------------------------------------------------------------------
 // Philox4x32-10 counter RNG (exact T > 0 reproducibility); uniform in [0, 1) with 53 random bits.
 double mg_philox_uniform(uint64_t seed, uint64_t stream, uint64_t counter) noexcept;

@@ -40,6 +40,12 @@ inline constexpr uint32_t kMaxPassGrid    = 1024; // largest prompt pass (= kv_p
 inline constexpr uint32_t kSpecRowMargin  = 32;   // ring slack for in-flight verify / block rows
 inline constexpr uint32_t kLogitRowBlock  = 32;   // lm_head rows per GEMV block (eval_prompt_logprobs / all-rows)
 
+// Tree early rejection: lm_head columns scored before the full vocabulary (>= the <= 31 distinct tree tokens).
+inline constexpr uint32_t kMaxSeeds = 64;
+// Softcapped-logit margin a seed must win by on the NAX verify path (not guaranteed column-position independent).
+// The strict GEMV path is rows/column exact and uses the exact argmax tie rule (margin 0).
+inline constexpr float kNaxRejectMargin = 1.0f / 1024.0f;
+
 // Prefix-cache codec layout (MgStateCodec): v1 = one unrolled SWA ring section per sliding layer group.
 inline constexpr uint16_t kCodecLayoutVersion = 1;
 
@@ -47,6 +53,11 @@ inline constexpr uint16_t kCodecLayoutVersion = 1;
 inline constexpr const char* kEnvNoFastVerify = "DYNAMO_NO_MG_FAST_VERIFY";  // strict GEMV verify for every R
 inline constexpr const char* kEnvNoPrefillNax = "DYNAMO_NO_MG_PREFILL_NAX";  // strict GEMV prompt passes
 inline constexpr const char* kEnvNoFusedQkvg  = "DYNAMO_NO_MG_FUSED_QKVG";   // separate q / k / v / g GEMVs
+inline constexpr const char* kEnvNoV2Prefill  = "DYNAMO_NO_MG_V2_PREFILL";    // prompt pass == one kv page (v1)
+// Tree early rejection is lossless but OPT-IN: on MG15-30B it saves ~30 ms of lm_head and costs ~115 ms of extra
+// GPU round trip per 96 tokens (lm_head is only ~1.5% of the profile). NO_ overrides the opt-in.
+inline constexpr const char* kEnvEarlyReject   = "DYNAMO_MG_EARLY_REJECT_LM";
+inline constexpr const char* kEnvNoEarlyReject = "DYNAMO_NO_MG_EARLY_REJECT_LM";
 inline constexpr const char* kEnvProfile      = "DYNAMO_MG_PROFILE";         // per-phase timing breakdown
 
 // Per-phase profile buckets (DYNAMO_MG_PROFILE=1).

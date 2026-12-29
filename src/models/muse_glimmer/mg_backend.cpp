@@ -50,8 +50,8 @@ public:
         d.supported_kv_mask        = 1u << static_cast<uint32_t>(KVDtype::BF16);
         d.default_max_model_len    = 65536;
         d.max_model_len_cap        = 1048576;
-        d.default_prefill_chunk    = kDefaultGlobalPageTokens;  // prompt passes follow the kv_page_tokens grid
-        d.default_busy_chunk       = kDefaultGlobalPageTokens;
+        d.default_prefill_chunk    = 1024;  // prompt pass grid (multiple of the kv page; DYNAMO_NO_MG_V2_PREFILL=1)
+        d.default_busy_chunk       = 1024;
         d.per_slot_wired_state_bytes = 0;  // SWA / drafter rings are unwired (demand-paged)
         *out = std::move(d);
         return Status::Ok();

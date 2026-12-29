@@ -432,6 +432,31 @@ static inline float mg_e2m1_to_f32(uint n) {
     return as_type<float>(sgn | ((e + 126u) << 23) | (m << 22));
 }
 
+// Byte-pair E2M1 table: kMgE2m1PairLut[b] = (e2m1(b & 0xF), e2m1(b >> 4)), i.e. one packed byte -> the weights of
+// columns k (low nibble) and k + 1. Entry-for-entry identical to two mg_e2m1_to_f32 calls (nibble 8 is -0.0f).
+#define MG_E2M1_ROW(hi)                                                                                        \
+    float2(0.0f, hi), float2(0.5f, hi), float2(1.0f, hi), float2(1.5f, hi), float2(2.0f, hi), float2(3.0f, hi), \
+    float2(4.0f, hi), float2(6.0f, hi), float2(-0.0f, hi), float2(-0.5f, hi), float2(-1.0f, hi),                \
+    float2(-1.5f, hi), float2(-2.0f, hi), float2(-3.0f, hi), float2(-4.0f, hi), float2(-6.0f, hi)
+constant float2 kMgE2m1PairLut[256] = {
+    MG_E2M1_ROW(0.0f),  MG_E2M1_ROW(0.5f),  MG_E2M1_ROW(1.0f),  MG_E2M1_ROW(1.5f),
+    MG_E2M1_ROW(2.0f),  MG_E2M1_ROW(3.0f),  MG_E2M1_ROW(4.0f),  MG_E2M1_ROW(6.0f),
+    MG_E2M1_ROW(-0.0f), MG_E2M1_ROW(-0.5f), MG_E2M1_ROW(-1.0f), MG_E2M1_ROW(-1.5f),
+    MG_E2M1_ROW(-2.0f), MG_E2M1_ROW(-3.0f), MG_E2M1_ROW(-4.0f), MG_E2M1_ROW(-6.0f),
+};
+#undef MG_E2M1_ROW
+
+// 16 weights of one NVFP4 group (8 packed bytes) through the byte-pair table.
+static inline void mg_decode_w16_lut(uint2 wv, thread float* wf) {
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint  word = (j < 4u) ? wv.x : wv.y;
+        const float2 pr  = kMgE2m1PairLut[(word >> ((j & 3u) * 8u)) & 0xFFu];
+        wf[2u * j]      = pr.x;
+        wf[2u * j + 1u] = pr.y;
+    }
+}
+
 // KV pool address (elements) of (pos, kvh, d = 0).
 static inline ulong mg_kv_addr(device const int* page_table, uint pos, uint page_tokens, uint hkv, uint kvh) {
     const ulong page = ulong(uint(page_table[pos / page_tokens]));

@@ -103,6 +103,34 @@ MgAcceptResult mg_accept_greedy(const MgTreePlan& p, const int32_t* target) noex
     return a;
 }
 
+uint32_t mg_early_reject(const MgTreePlan& p, const float* seed_logits, uint32_t stride, const int32_t* seeds,
+                         uint32_t n_seeds, float margin, std::array<uint32_t, kMaxTreeRows>& active) noexcept {
+    std::array<bool, kMaxTreeRows> alive{};
+    if (p.rows == 0) return 0;
+    alive[0] = true;
+    active[0] = 0;
+    uint32_t n = 1;
+    for (uint32_t r = 1; r < p.rows && r < kMaxTreeRows; ++r) {
+        const int32_t par = p.parent[r];
+        if (par < 0 || static_cast<uint32_t>(par) >= r || !alive[static_cast<uint32_t>(par)]) continue;
+        const float* row = seed_logits + size_t(par) * stride;
+        const int32_t tok = p.token[r];
+        uint32_t own = 0;
+        while (own < n_seeds && seeds[own] != tok) ++own;
+        bool beaten = false;
+        if (own < n_seeds) {
+            const float v = row[own];
+            for (uint32_t j = 0; j < n_seeds && !beaten; ++j) {
+                beaten = margin > 0.0f ? row[j] > v + margin : (row[j] > v || (row[j] == v && seeds[j] < tok));
+            }
+        }
+        if (beaten) continue;
+        alive[r] = true;
+        active[n++] = r;
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Philox4x32-10
 // ---------------------------------------------------------------------------------------------------------------

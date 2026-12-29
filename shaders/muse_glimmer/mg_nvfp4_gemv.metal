@@ -44,24 +44,25 @@ static inline float mg_dot16(thread const float* wf, thread const float* xf) {
     return p;
 }
 
-kernel void mg_nvfp4_gemv(
-    device const ushort*   x    [[buffer(0)]],
-    device const uchar*    w0   [[buffer(1)]],
-    device const uchar*    w1   [[buffer(2)]],
-    device const uchar*    w2   [[buffer(3)]],
-    device const uchar*    w3   [[buffer(4)]],
-    device const uchar*    s0   [[buffer(5)]],
-    device const uchar*    s1   [[buffer(6)]],
-    device const uchar*    s2   [[buffer(7)]],
-    device const uchar*    s3   [[buffer(8)]],
-    device void*           y0   [[buffer(9)]],
-    device void*           y1   [[buffer(10)]],
-    device void*           y2   [[buffer(11)]],
-    device void*           y3   [[buffer(12)]],
-    constant MgGemvParams& p    [[buffer(13)]],
-    uint2                  tg   [[threadgroup_position_in_grid]],
-    uint                   sg   [[simdgroup_index_in_threadgroup]],
-    uint                   lane [[thread_index_in_simdgroup]])
+template <bool LUT>
+static inline void mg_nvfp4_gemv_body(
+    device const ushort*   x,
+    device const uchar*    w0,
+    device const uchar*    w1,
+    device const uchar*    w2,
+    device const uchar*    w3,
+    device const uchar*    s0,
+    device const uchar*    s1,
+    device const uchar*    s2,
+    device const uchar*    s3,
+    device void*           y0,
+    device void*           y1,
+    device void*           y2,
+    device void*           y3,
+    constant MgGemvParams& p,
+    uint2                  tg,
+    uint                   sg,
+    uint                   lane)
 {
     const uint mat = tg.y;
     if (mat >= p.n_mats) {
@@ -101,7 +102,12 @@ kernel void mg_nvfp4_gemv(
             _Pragma("clang loop unroll(full)")
             for (uint c = 0u; c < kMgGemvCPS; ++c) {
                 const ulong n = ulong(n0 + min(c, ncol - 1u));
-                mg_decode_w16(*reinterpret_cast<device const uint2*>(W + n * (K / 2u) + ulong(g) * 8u), wf[c]);
+                const uint2 wv = *reinterpret_cast<device const uint2*>(W + n * (K / 2u) + ulong(g) * 8u);
+                if (LUT) {
+                    mg_decode_w16_lut(wv, wf[c]);
+                } else {
+                    mg_decode_w16(wv, wf[c]);
+                }
                 sc[c] = mg_e4m3_to_f32(S[n * KG + g]);
             }
             for (uint r = 0u; r < nr; ++r) {
@@ -128,4 +134,50 @@ kernel void mg_nvfp4_gemv(
             }
         }
     }
+}
+
+// Same arithmetic, two weight decoders: per-nibble bit construction (reference / DYNAMO_NO_MG_FAST_GEMV=1) and the
+// 256-entry byte-pair table (default). Outputs are bit-identical.
+kernel void mg_nvfp4_gemv(
+    device const ushort*   x    [[buffer(0)]],
+    device const uchar*    w0   [[buffer(1)]],
+    device const uchar*    w1   [[buffer(2)]],
+    device const uchar*    w2   [[buffer(3)]],
+    device const uchar*    w3   [[buffer(4)]],
+    device const uchar*    s0   [[buffer(5)]],
+    device const uchar*    s1   [[buffer(6)]],
+    device const uchar*    s2   [[buffer(7)]],
+    device const uchar*    s3   [[buffer(8)]],
+    device void*           y0   [[buffer(9)]],
+    device void*           y1   [[buffer(10)]],
+    device void*           y2   [[buffer(11)]],
+    device void*           y3   [[buffer(12)]],
+    constant MgGemvParams& p    [[buffer(13)]],
+    uint2                  tg   [[threadgroup_position_in_grid]],
+    uint                   sg   [[simdgroup_index_in_threadgroup]],
+    uint                   lane [[thread_index_in_simdgroup]])
+{
+    mg_nvfp4_gemv_body<false>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
+}
+
+kernel void mg_nvfp4_gemv_lut(
+    device const ushort*   x    [[buffer(0)]],
+    device const uchar*    w0   [[buffer(1)]],
+    device const uchar*    w1   [[buffer(2)]],
+    device const uchar*    w2   [[buffer(3)]],
+    device const uchar*    w3   [[buffer(4)]],
+    device const uchar*    s0   [[buffer(5)]],
+    device const uchar*    s1   [[buffer(6)]],
+    device const uchar*    s2   [[buffer(7)]],
+    device const uchar*    s3   [[buffer(8)]],
+    device void*           y0   [[buffer(9)]],
+    device void*           y1   [[buffer(10)]],
+    device void*           y2   [[buffer(11)]],
+    device void*           y3   [[buffer(12)]],
+    constant MgGemvParams& p    [[buffer(13)]],
+    uint2                  tg   [[threadgroup_position_in_grid]],
+    uint                   sg   [[simdgroup_index_in_threadgroup]],
+    uint                   lane [[thread_index_in_simdgroup]])
+{
+    mg_nvfp4_gemv_body<true>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
 }

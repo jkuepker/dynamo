@@ -700,6 +700,126 @@ void test_gemv() {
 }
 
 // =========================================================================================================
+// Test: byte-pair-LUT decode == per-nibble decode, 0-bit (strict GEMV + bf16 NAX), and rows-exact R = 1..32
+// =========================================================================================================
+void test_fastgemv() {
+    std::printf("[fastgemv] byte-pair LUT decode vs per-nibble decode (0-bit)\n");
+    const bool saved = K().fast_gemv();
+    // every byte value appears in every row, so all 256 table entries are exercised against all x columns
+    struct Shape { uint32_t n, k, rows; };
+    const Shape shapes[] = {{1, 2048, 1}, {7, 2048, 3}, {259, 6656, 1}, {259, 6656, 9},
+                            {67, 19968, 4}, {130, 6656, 31}, {64, 6656, 32}, {513, 2048, 17}};
+    int trial = 0;
+    size_t bad = 0, cases = 0;
+    for (int rep = 0; rep < 4; ++rep) {
+        for (const Shape& sh : shapes) {
+            HostNv h = rand_nv(sh.n, sh.k, 0.004f + 0.003f * float(rep));
+            for (size_t i = 0; i < h.w.size() && i < 256; ++i) h.w[i] = uint8_t(i + uint32_t(trial));
+            if (rep == 3) {  // extreme exponents, signed zeros and subnormal scales
+                for (auto& v : h.s) v = uint8_t(g_rng() % 0x7Eu) | uint8_t((g_rng() & 1u) << 7);
+            }
+            DevNv dh = upload(h);
+            Buf bx = make_buf_from(rand_bf16(size_t(sh.rows) * sh.k, rep == 2 ? 300.0f : 1.0f));
+            for (int f32 = 0; f32 < 2; ++f32) {
+                const size_t bytes = size_t(sh.rows) * sh.n * (f32 ? 4u : 2u);
+                Buf a = make_buf(bytes), b = make_buf(bytes);
+                for (int mode = 0; mode < 2; ++mode) {
+                    K().set_fast_gemv(mode != 0);
+                    Buf& out = mode != 0 ? b : a;
+                    fill_sentinel(out);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                        return K().nvfp4_gemv(s, bx.view(), sh.rows, dh.view(h), out.view(), f32 != 0);
+                    }));
+                }
+                ++cases;
+                bad += any_diff(a, b, bytes) ? 1u : 0u;
+            }
+            if ((sh.k % MG_NAX_BK) == 0) {
+                const size_t bytes = size_t(sh.rows) * sh.n * 4u;
+                Buf a = make_buf(bytes), b = make_buf(bytes);
+                for (int mode = 0; mode < 2; ++mode) {
+                    K().set_fast_gemv(mode != 0);
+                    Buf& out = mode != 0 ? b : a;
+                    fill_sentinel(out);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                        return K().nax_gemm(s, NaxPath::Bf16, bx.view(), sh.k, BufferView{}, dh.view(h), out.view(),
+                                            sh.rows, 0, true);
+                    }));
+                }
+                ++cases;
+                bad += any_diff(a, b, bytes) ? 1u : 0u;
+            }
+            ++trial;
+        }
+    }
+    report(bad == 0, "LUT vs per-nibble (strict BF16/FP32 out + bf16 NAX): %zu / %zu cases differ", bad, cases);
+    K().set_fast_gemv(true);
+    HostNv h = rand_nv(259, 6656);
+    DevNv dh = upload(h);
+    Buf bx = make_buf_from(rand_bf16(size_t(32) * 6656));
+    rows_exact("LUT gemv [259, 6656] FP32", 32, size_t(259) * 4, [&](MetalCommandStream& s, uint32_t r0, uint32_t rows,
+                                                                     const BufferView& out) {
+        return K().nvfp4_gemv(s, bx.from(size_t(r0) * 6656 * 2), rows, dh.view(h), out, true);
+    });
+    K().set_fast_gemv(saved);
+}
+
+// =========================================================================================================
+// Test: premise of tree early rejection. The head recomputed on (a) a gathered column subset and (b) a compacted row
+// subset must reproduce the full [R, V] head, for both verify paths (strict GEMV and bf16 NAX).
+// =========================================================================================================
+void test_subhead() {
+    std::printf("[subhead] gathered columns / compacted rows == full head\n");
+    const uint32_t V = 2048 + 37, H = 6656;
+    HostNv head = rand_nv(V, H, 0.01f);
+    DevNv dh = upload(head);
+    for (const uint32_t R : {4u, 9u, 16u, 17u, 31u}) {
+        const std::vector<uint16_t> x = rand_bf16(size_t(R) * H);
+        std::vector<uint32_t> cols, rows;
+        for (uint32_t i = 0; i < 61; ++i) cols.push_back(uint32_t(g_rng() % V));
+        for (uint32_t r = 0; r < R; ++r) {
+            if (r == 0 || g_rng() % 3u != 0u) rows.push_back(r);
+        }
+        HostNv sub = head;
+        sub.n = uint32_t(cols.size());
+        sub.w.clear();
+        sub.s.clear();
+        for (const uint32_t c : cols) {
+            sub.w.insert(sub.w.end(), head.w.begin() + size_t(c) * H / 2, head.w.begin() + size_t(c + 1) * H / 2);
+            sub.s.insert(sub.s.end(), head.s.begin() + size_t(c) * H / 16, head.s.begin() + size_t(c + 1) * H / 16);
+        }
+        DevNv ds = upload(sub);
+        std::vector<uint16_t> xc;
+        for (const uint32_t r : rows) xc.insert(xc.end(), x.begin() + size_t(r) * H, x.begin() + size_t(r + 1) * H);
+        Buf bx = make_buf_from(x), bxc = make_buf_from(xc);
+        for (int nax = 0; nax < 2; ++nax) {
+            const uint32_t M = uint32_t(rows.size());
+            Buf full = make_buf(size_t(R) * V * 4), gath = make_buf(size_t(R) * sub.n * 4), comp = make_buf(size_t(M) * V * 4);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                auto lin = [&](const Buf& in, uint32_t m, const HostNv& h, const DevNv& d, const Buf& out) {
+                    if (nax == 0) return K().nvfp4_gemv(s, in.view(), m, d.view(h), out.view(), true);
+                    return K().nax_gemm(s, NaxPath::Bf16, in.view(), H, BufferView{}, d.view(h), out.view(), m, 0, true);
+                };
+                TRY_ST(lin(bx, R, head, dh, full));
+                TRY_ST(lin(bx, R, sub, ds, gath));
+                return lin(bxc, M, head, dh, comp);
+            }));
+            double dg = 0.0, dc = 0.0;
+            for (uint32_t r = 0; r < R; ++r) {
+                for (uint32_t j = 0; j < sub.n; ++j) {
+                    dg = std::max(dg, std::fabs(double(gath.as<float>()[r * sub.n + j]) - full.as<float>()[r * V + cols[j]]));
+                }
+            }
+            for (uint32_t i = 0; i < M; ++i) {
+                dc += std::memcmp(comp.as<float>() + size_t(i) * V, full.as<float>() + size_t(rows[i]) * V, V * 4) != 0;
+            }
+            report(dg == 0.0 && dc == 0.0, "%s R=%u->%u: gathered columns max|diff|=%.3e, compacted rows differing=%.0f",
+                   nax ? "bf16 NAX" : "strict GEMV", R, M, dg, dc);
+        }
+    }
+}
+
+// =========================================================================================================
 // Test: NVFP4 NAX GEMM (all paths) + range guard
 // =========================================================================================================
 const char* path_name(NaxPath p) {
@@ -1447,6 +1567,8 @@ int main(int argc, char** argv) {
         if (want(sel, "rope")) test_rope();
         if (want(sel, "head")) test_head();
         if (want(sel, "gemv")) test_gemv();
+        if (want(sel, "fastgemv")) test_fastgemv();
+        if (want(sel, "subhead")) test_subhead();
         if (want(sel, "nax")) test_nax();
         if (want(sel, "attn")) test_attn();
         if (want(sel, "prefill")) test_prefill();
