@@ -133,7 +133,17 @@ struct MuseGlimmerEngine::Impl {
     SpecMode     spec_mode = SpecMode::Off;
     bool         strict = false, nax_ok = false, fused_qkvg = true, profile = false;
     std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true}, early_reject{false};
+    // Wave 7 (rollbacks DYNAMO_NO_MG_W7_{BATCH_NAX,PREFILL_DRAIN,BATCH_SPEC}=1, latched at init).
+    bool         batch_nax = false, prefill_drain = true, batch_spec = true;
+    uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
+    // Batched-spec payoff gate: drafting is sequential, so a low-acceptance batch is far slower than batched decode.
+    // Below kSpecGateMinTokens emitted tokens per slot and frame (EWMA, >= 3 frames) decode for `spec_gate_wait`
+    // ticks, then probe again; the wait doubles up to kSpecGateMaxWait while probes keep failing.
+    static constexpr float    kSpecGateMinTokens = 3.0f;
+    static constexpr uint32_t kSpecGateWait = 64, kSpecGateMaxWait = 1024;
+    float    spec_gate_ewma = 0.0f;
+    uint32_t spec_gate_frames = 0, spec_gate_wait = kSpecGateWait, spec_gate_left = 0;
     Hash256      fp{};
 
     // ---- Metal / weights / cache -----------------------------------------------------------------------------
@@ -339,6 +349,13 @@ struct MuseGlimmerEngine::Impl {
         nax_ok = dev->caps().supports_nax;
         prefill_nax = nax_ok && !env_on(kEnvNoPrefillNax);
         fast_verify = nax_ok && !strict && !env_on(kEnvNoFastVerify);
+        batch_nax = nax_ok && !strict && !env_on("DYNAMO_NO_MG_W7_BATCH_NAX");
+        if (const char* v = std::getenv("DYNAMO_MG_W7_BATCH_NAX_MIN"); v != nullptr && v[0] != '\0') {
+            const unsigned long n = std::strtoul(v, nullptr, 10);
+            if (n >= 1 && n <= kMaxBatch) batch_nax_min = static_cast<uint32_t>(n);
+        }
+        prefill_drain = !env_on("DYNAMO_NO_MG_W7_PREFILL_DRAIN");
+        batch_spec = !env_on("DYNAMO_NO_MG_W7_BATCH_SPEC");
 
         BundleLoadOptions lo{};
         lo.wire_weights_on_start = cfg.wire_weights_on_start;
@@ -690,22 +707,24 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // Tree rows [0, R) of one group: ids / logical positions pos0 + depth / KV slots pos0 + r / full + SWA masks.
-    void fill_tree(uint32_t pos0, uint32_t R, const int32_t* tok, const uint32_t* depth, const uint32_t* mask) {
+    // Writes the group's rows at [row0, row0 + R); masks stay group-relative.
+    void fill_tree(uint32_t pos0, uint32_t R, const int32_t* tok, const uint32_t* depth, const uint32_t* mask,
+                   uint32_t row0 = 0) {
         auto* hid = static_cast<int32_t*>(sc.ids.host_ptr);
         auto* hpos = static_cast<int32_t*>(sc.pos.host_ptr);
         auto* hslot = static_cast<int32_t*>(sc.slot.host_ptr);
         auto* hm = static_cast<uint32_t*>(sc.masks.host_ptr);
         auto* hs = static_cast<uint32_t*>(sc.masks_swa.host_ptr);
         for (uint32_t r = 0; r < R; ++r) {
-            hid[r] = tok[r];
-            hpos[r] = static_cast<int32_t>(pos0 + depth[r]);
-            hslot[r] = static_cast<int32_t>(pos0 + r);
-            hm[r] = mask[r];
+            hid[row0 + r] = tok[r];
+            hpos[row0 + r] = static_cast<int32_t>(pos0 + depth[r]);
+            hslot[row0 + r] = static_cast<int32_t>(pos0 + r);
+            hm[row0 + r] = mask[r];
             uint32_t sw = 0;
             for (uint32_t j = 0; j < R; ++j) {
                 if (((mask[r] >> j) & 1u) != 0u && depth[j] + mc.window > depth[r]) sw |= 1u << j;
             }
-            hs[r] = sw;
+            hs[row0 + r] = sw;
         }
     }
 
@@ -903,8 +922,10 @@ struct MuseGlimmerEngine::Impl {
         F.head_rows = B;
         F.taps = df != nullptr;
         F.ingest = df != nullptr;
+        F.nax_gemm = batch_nax && B >= batch_nax_min;
         MG_TRY(run_frame(F));
         ctr.decode_frames += 1;
+        ctr.nax_decode_frames += F.nax_gemm ? 1u : 0u;
         ctr.max_batch = std::max<uint64_t>(ctr.max_batch, B);
         for (uint32_t b = 0; b < B; ++b) {
             Active& a = *acts[b];
@@ -917,7 +938,8 @@ struct MuseGlimmerEngine::Impl {
     }
 
     // Copy the KV row of tree slot pos0 + row to pos0 + d in every layer (accepted #2 tooth) + its tap rows.
-    Status encode_tooth_fixup(Active& a, uint32_t pos0, uint32_t row, uint32_t d) {
+    // row / d are tree-local; tap_row0 is the group's first row inside the frame.
+    Status encode_tooth_fixup(Active& a, uint32_t pos0, uint32_t row, uint32_t d, uint32_t tap_row0) {
         const uint32_t KV = mc.kv_dim();
         const uint64_t rb = uint64_t(KV) * 2u;
         static_cast<int32_t*>(sc.fixpos.host_ptr)[0] = static_cast<int32_t>(pos0 + d);
@@ -943,8 +965,8 @@ struct MuseGlimmerEngine::Impl {
             const uint64_t H = mc.hidden;
             stream->stage_barrier(StageBarrier::AllToAll);
             for (uint32_t t = 0; t < df->config().num_taps; ++t) {
-                stream->copy_buffer(sc.taps.view((uint64_t(t) * M + row) * H * 2u, H * 2u),
-                                    sc.taps.view((uint64_t(t) * M + d) * H * 2u, H * 2u), H * 2u);
+                stream->copy_buffer(sc.taps.view((uint64_t(t) * M + tap_row0 + row) * H * 2u, H * 2u),
+                                    sc.taps.view((uint64_t(t) * M + tap_row0 + d) * H * 2u, H * 2u), H * 2u);
             }
         }
         stream->stage_barrier(StageBarrier::AllToAll);
@@ -952,24 +974,39 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
-    // One B = 1 speculative step. did = false when no draft was available (caller decodes instead).
-    Status spec_core(Active& a, const Oracle* oracle, bool* did, SpecOut* so) {
-        *did = false;
-        *so = SpecOut{};
+    // One sequence's part of a speculative step (B = 1 tree, or one group of a batched frame).
+    struct SpecJob {
+        Active*                         a = nullptr;
+        uint32_t                        pos0 = 0, row0 = 0, k = 0;
+        std::array<int32_t, kMaxDraftK> chain{};
+        std::array<int32_t, kMaxDraftK> alt{};
+        bool                            from_suffix = false, from_df = false;
+        MgTreePlan                      plan{};
+        MgAcceptResult                  acc{};
+    };
+
+    // Draft for j.a with a tree budget of row_cap rows. j.k stays 0 when nothing can / may be drafted.
+    Status spec_propose(SpecJob& j, const Oracle* oracle, uint32_t row_cap) {
+        Active& a = *j.a;
         const SamplingParams& sp = a.req.sampling;
         const bool greedy = !(sp.temperature > 0.0f);
+        j.pos0 = a.pos;
+        j.k = 0;
+        j.from_suffix = j.from_df = false;
+        j.alt.fill(-1);
         if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
         const uint32_t pos0 = a.pos;
-        if (pos0 + 2u > max_len) return Status::Ok();
+        if (pos0 + 2u > max_len || row_cap < 2u) return Status::Ok();
         const uint32_t remaining = sp.max_tokens > a.gen ? sp.max_tokens - a.gen : 0u;
         if (remaining < 2u) return Status::Ok();
         uint32_t max_k = std::min<uint32_t>(kMaxDraftK, remaining - 1u);
         max_k = std::min<uint32_t>(max_k, max_len - pos0 - 1u);
-        std::array<int32_t, kMaxDraftK> chain{};
-        std::array<int32_t, kMaxDraftK> alt{};
-        alt.fill(-1);
-        uint32_t k = 0;
-        bool from_suffix = false, from_df = false;
+        max_k = std::min<uint32_t>(max_k, row_cap - 1u);
+        std::array<int32_t, kMaxDraftK>& chain = j.chain;
+        std::array<int32_t, kMaxDraftK>& alt = j.alt;
+        uint32_t& k = j.k;
+        bool& from_suffix = j.from_suffix;
+        bool& from_df = j.from_df;
         if (oracle != nullptr && oracle->ids != nullptr) {
             const std::vector<int32_t>& o = *oracle->ids;
             for (uint32_t d = 1; d <= max_k && oracle->gen + d - 1u < o.size(); ++d) {
@@ -1006,21 +1043,140 @@ struct MuseGlimmerEngine::Impl {
                 ctr.dflash_steps += from_df ? 1u : 0u;
             }
         }
-        if (k == 0) return Status::Ok();
-        if (from_suffix) ctr.suffix_steps += 1;
-        const uint32_t max_rows = std::min<uint32_t>(kMaxTreeRows, max_len - pos0);
-        MgTreePlan plan;
-        MG_TRY(mg_build_flat32(a.next_tok, chain.data(), k, (greedy && from_df) ? alt.data() : nullptr,
-                               std::max(max_rows, k + 1u), &plan));
+        return Status::Ok();
+    }
+
+    // Build the tree of j (a single anchor row when j.k == 0) and reserve its KV rows.
+    Status spec_plan(SpecJob& j, uint32_t row_cap) {
+        Active& a = *j.a;
+        const bool greedy = !(a.req.sampling.temperature > 0.0f);
+        if (j.k == 0) {
+            j.plan = MgTreePlan{};
+            j.plan.rows = 1;
+            j.plan.token[0] = a.next_tok;
+            j.plan.parent[0] = -1;
+            j.plan.mask[0] = 1u;
+        } else {
+            const uint32_t max_rows = std::min<uint32_t>({kMaxTreeRows, row_cap, max_len - j.pos0});
+            MG_TRY(mg_build_flat32(a.next_tok, j.chain.data(), j.k, (greedy && j.from_df) ? j.alt.data() : nullptr,
+                                   std::max(max_rows, j.k + 1u), &j.plan));
+        }
+        a.kv->seq_len = j.pos0;
+        MG_TRY(mgr->ensure_capacity(*a.kv, j.pos0 + j.plan.rows));
+        fill_tree(j.pos0, j.plan.rows, j.plan.token.data(), j.plan.depth.data(), j.plan.mask.data(), j.row0);
+        return Status::Ok();
+    }
+
+    // Greedy argmax of every tree row of j from the last head.
+    void spec_targets(const SpecJob& j, std::array<int32_t, kMaxTreeRows>& target) {
+        const SamplingParams& sp = j.a->req.sampling;
+        for (uint32_t r = 0; r < j.plan.rows; ++r) {
+            target[r] = sp.logit_bias.empty() ? static_cast<const int32_t*>(sc.am_ids.host_ptr)[j.row0 + r]
+                                              : mg_argmax_biased(logits_row(j.row0 + r), mc.vocab, sp.logit_bias);
+        }
+    }
+
+    // Mode B (T > 0), chain only.
+    void spec_accept_sampled(SpecJob& j) {
+        Active& a = *j.a;
+        const SamplingParams& sp = a.req.sampling;
+        MgAcceptResult& acc = j.acc;
+        const uint32_t k = j.k;
+        const std::array<int32_t, kMaxDraftK>& chain = j.chain;
+            // Mode B, chain only: accept d_t with probability p_t(d_t); on rejection resample p_t without d_t.
+            uint32_t m = 1;
+            bool rejected = false;
+            acc.path[0] = 0;
+            for (uint32_t d = 1; d <= k; ++d) {
+                sampler.build(logits_row(j.row0 + d - 1u), mc.vocab, sp);
+                const int32_t x = chain[d - 1u];
+                const double u = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
+                if (u < sampler.prob_of(x)) {
+                    acc.emit[m - 1u] = x;
+                    acc.path[m] = d;
+                    ++m;
+                    continue;
+                }
+                acc.emit[m - 1u] = sampler.sample_excluding(x, mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+                rejected = true;
+                break;
+            }
+            if (!rejected) {
+                sampler.build(logits_row(j.row0 + k), mc.vocab, sp);
+                acc.emit[m - 1u] = sampler.sample(mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
+            }
+            acc.m = m;
+    }
+
+    // Commit j.acc: tooth KV fix-up, drafter ingest, position, adaptive draft length. Own command buffer: the fix-up
+    // and the ingest both write shared host buffers at encode time. Counts a spec step only when j.k > 0.
+    Status spec_commit(SpecJob& j, bool oracle_driven, const Clock::time_point& tv, SpecOut* so) {
+        Active& a = *j.a;
+        const MgAcceptResult& acc = j.acc;
+        const uint32_t pos0 = j.pos0, k = j.k;
+        const bool from_suffix = j.from_suffix, from_df = j.from_df;
+        // ---- commit: tooth KV fix-up + drafter ingest ----------------------------------------------------------------
+        const uint32_t m = acc.m;
+        if (acc.tooth || df != nullptr) {
+            MG_TRY(begin());
+            Status cs = Status::Ok();
+            if (acc.tooth) cs = encode_tooth_fixup(a, pos0, acc.path[m - 1u], m - 1u, j.row0);
+            if (cs.ok() && df != nullptr) {
+                const MgIngestGroup ig{a.st, j.row0, m, pos0};
+                cs = df->encode_ingest(*stream, sc.taps.view(), M, &ig, 1, false);
+                ctr.ingest_rows += m;
+            }
+            MG_TRY(end());
+            MG_TRY(cs);
+        }
+        a.pos = pos0 + m;
+        a.kv->seq_len = a.pos;
+        if (profile) {
+            prof_ms[static_cast<size_t>(Phase::Verify)] += ms_since(tv);
+            prof_n[static_cast<size_t>(Phase::Verify)] += 1;
+        }
+        // adaptive draft length (DFlash-2): full accept -> +2, fewer than half -> shrink
+        const uint32_t accepted = m - 1u;
+        if (from_df && !oracle_driven) {
+            if (accepted >= k) {
+                a.adaptive_k = std::min<uint32_t>(kMaxDraftK, k + 2u);
+            } else if (2u * accepted < k) {
+                a.adaptive_k = std::max<uint32_t>(1u, std::min(k - 1u, std::max(accepted + 2u, k / 2u)));
+            }
+        }
+        if (from_suffix && a.sa != nullptr) a.sa->record_outcome(k, accepted);
+        so->m = m;
+        so->proposed = k;
+        so->from_suffix = from_suffix;
+        so->tooth = acc.tooth;
+        so->rows = j.plan.rows;
+        for (uint32_t i = 0; i < m; ++i) so->emit[i] = acc.emit[i];
+        ctr.spec_steps += k > 0 ? 1u : 0u;
+        ctr.spec_drafted += k;
+        ctr.spec_accepted += accepted;
+        ctr.tooth_accepts += acc.tooth ? 1u : 0u;
+        return Status::Ok();
+    }
+
+    // One B = 1 speculative step. did = false when no draft was available (caller decodes instead).
+    Status spec_core(Active& a, const Oracle* oracle, bool* did, SpecOut* so) {
+        *did = false;
+        *so = SpecOut{};
+        SpecJob j;
+        j.a = &a;
+        MG_TRY(spec_propose(j, oracle, kMaxTreeRows));
+        if (j.k == 0) return Status::Ok();
+        if (j.from_suffix) ctr.suffix_steps += 1;
+        MG_TRY(spec_plan(j, kMaxTreeRows));
+        const SamplingParams& sp = a.req.sampling;
+        const bool greedy = !(sp.temperature > 0.0f);
+        const MgTreePlan& plan = j.plan;
         const uint32_t R = plan.rows;
         // ---- verify frame -----------------------------------------------------------------------------------------
-        a.kv->seq_len = pos0;
-        MG_TRY(mgr->ensure_capacity(*a.kv, pos0 + R));
-        fill_tree(pos0, R, plan.token.data(), plan.depth.data(), plan.mask.data());
         Frame F;
         F.rows = R;
         F.ng = 1;
-        F.g[0] = Group{a.kv, a.st, 0, R, pos0, true};
+        F.g[0] = Group{a.kv, a.st, 0, R, j.pos0, true};
         F.nax_gemm = fast_verify.load() && !strict && R >= kFastVerifyMinR;
         F.taps = df != nullptr;
         F.head_rows = R;
@@ -1036,83 +1192,74 @@ struct MuseGlimmerEngine::Impl {
         (F.nax_gemm ? ctr.fast_verify_frames : ctr.strict_verify_frames) += 1;
         // ---- accept -------------------------------------------------------------------------------------------------
         const auto tv = Clock::now();
-        MgAcceptResult acc{};
         if (greedy) {
             std::array<int32_t, kMaxTreeRows> target{};
             if (prune) {
                 MG_TRY(head_survivors(plan, seed_ids.data(), F.seeds, F.nax_gemm, target));
             } else {
-                for (uint32_t r = 0; r < R; ++r) {
-                    target[r] = sp.logit_bias.empty() ? static_cast<const int32_t*>(sc.am_ids.host_ptr)[r]
-                                                      : mg_argmax_biased(logits_row(r), mc.vocab, sp.logit_bias);
-                }
+                spec_targets(j, target);
             }
-            acc = mg_accept_greedy(plan, target.data());
+            j.acc = mg_accept_greedy(plan, target.data());
         } else {
-            // Mode B, chain only: accept d_t with probability p_t(d_t); on rejection resample p_t without d_t.
-            uint32_t m = 1;
-            bool rejected = false;
-            acc.path[0] = 0;
-            for (uint32_t d = 1; d <= k; ++d) {
-                sampler.build(logits_row(d - 1u), mc.vocab, sp);
-                const int32_t x = chain[d - 1u];
-                const double u = mg_philox_uniform(a.seed, 0x4D47u, a.rng++);
-                if (u < sampler.prob_of(x)) {
-                    acc.emit[m - 1u] = x;
-                    acc.path[m] = d;
-                    ++m;
-                    continue;
-                }
-                acc.emit[m - 1u] = sampler.sample_excluding(x, mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
-                rejected = true;
-                break;
-            }
-            if (!rejected) {
-                sampler.build(logits_row(k), mc.vocab, sp);
-                acc.emit[m - 1u] = sampler.sample(mg_philox_uniform(a.seed, 0x4D47u, a.rng++));
-            }
-            acc.m = m;
+            spec_accept_sampled(j);
         }
-        // ---- commit: tooth KV fix-up + drafter ingest ----------------------------------------------------------------
-        const uint32_t m = acc.m;
-        if (acc.tooth || df != nullptr) {
-            MG_TRY(begin());
-            Status cs = Status::Ok();
-            if (acc.tooth) cs = encode_tooth_fixup(a, pos0, acc.path[m - 1u], m - 1u);
-            if (cs.ok() && df != nullptr) {
-                const MgIngestGroup ig{a.st, 0, m, pos0};
-                cs = df->encode_ingest(*stream, sc.taps.view(), M, &ig, 1, false);
-                ctr.ingest_rows += m;
+        MG_TRY(spec_commit(j, oracle != nullptr, tv, so));
+        *did = true;
+        return Status::Ok();
+    }
+
+    // Batched speculative step over 2 <= B <= kMaxSpecBatch slots: drafts run one sequence at a time (shared drafter
+    // scratch), one multi-group verify frame of at most kMaxStepRows rows, commits one sequence at a time. A slot
+    // without a draft joins as a single-row group (= its decode step). did = false when no slot drafted anything:
+    // nothing was changed and the caller decodes instead. out[b].proposed == 0 marks a plain decode row.
+    Status spec_batch(Active* const* acts, uint32_t B, bool* did, SpecOut* out, const Oracle* oracles = nullptr) {
+        *did = false;
+        const uint32_t row_cap = kMaxStepRows / B;
+        std::array<SpecJob, kMaxSpecBatch> jobs{};
+        bool any = false;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (acts[b]->pos >= max_len) return Status::Ok();  // decode_core reports the overflow
+            jobs[b].a = acts[b];
+            MG_TRY(spec_propose(jobs[b], oracles != nullptr ? &oracles[b] : nullptr, row_cap));
+            any = any || jobs[b].k > 0;
+        }
+        if (!any) return Status::Ok();
+        Frame F;
+        F.ng = B;
+        for (uint32_t b = 0; b < B; ++b) {
+            SpecJob& j = jobs[b];
+            j.row0 = F.rows;
+            MG_TRY(spec_plan(j, row_cap));
+            F.g[b] = Group{j.a->kv, j.a->st, j.row0, j.plan.rows, j.pos0, j.plan.rows > 1u};
+            F.rows += j.plan.rows;
+        }
+        F.nax_gemm = fast_verify.load() && !strict && F.rows >= kFastVerifyMinR;
+        F.taps = df != nullptr;
+        F.head_rows = F.rows;
+        MG_TRY(run_frame(F));
+        (F.nax_gemm ? ctr.fast_verify_frames : ctr.strict_verify_frames) += 1;
+        ctr.spec_batch_frames += 1;
+        // Accept every sequence before any commit (all read the same head).
+        const auto tv = Clock::now();
+        for (uint32_t b = 0; b < B; ++b) {
+            SpecJob& j = jobs[b];
+            Active& a = *j.a;
+            if (j.k == 0) {
+                j.acc = MgAcceptResult{};
+                j.acc.m = 1;
+                j.acc.emit[0] = pick(a.req.sampling, j.row0, a.seed, &a.rng);
+            } else if (!(a.req.sampling.temperature > 0.0f)) {
+                std::array<int32_t, kMaxTreeRows> target{};
+                spec_targets(j, target);
+                j.acc = mg_accept_greedy(j.plan, target.data());
+            } else {
+                spec_accept_sampled(j);
             }
-            MG_TRY(end());
-            MG_TRY(cs);
         }
-        a.pos = pos0 + m;
-        a.kv->seq_len = a.pos;
-        if (profile) {
-            prof_ms[static_cast<size_t>(Phase::Verify)] += ms_since(tv);
-            prof_n[static_cast<size_t>(Phase::Verify)] += 1;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (jobs[b].from_suffix && jobs[b].k > 0) ctr.suffix_steps += 1;
+            MG_TRY(spec_commit(jobs[b], oracles != nullptr, tv, &out[b]));
         }
-        // adaptive draft length (DFlash-2): full accept -> +2, fewer than half -> shrink
-        const uint32_t accepted = m - 1u;
-        if (from_df && oracle == nullptr) {
-            if (accepted >= k) {
-                a.adaptive_k = std::min<uint32_t>(kMaxDraftK, k + 2u);
-            } else if (2u * accepted < k) {
-                a.adaptive_k = std::max<uint32_t>(1u, std::min(k - 1u, std::max(accepted + 2u, k / 2u)));
-            }
-        }
-        if (from_suffix && a.sa != nullptr) a.sa->record_outcome(k, accepted);
-        so->m = m;
-        so->proposed = k;
-        so->from_suffix = from_suffix;
-        so->tooth = acc.tooth;
-        so->rows = R;
-        for (uint32_t i = 0; i < m; ++i) so->emit[i] = acc.emit[i];
-        ctr.spec_steps += 1;
-        ctr.spec_drafted += k;
-        ctr.spec_accepted += accepted;
-        ctr.tooth_accepts += acc.tooth ? 1u : 0u;
         *did = true;
         return Status::Ok();
     }
@@ -1258,15 +1405,54 @@ struct MuseGlimmerEngine::Impl {
         return a.req.cancel_flag != nullptr && a.req.cancel_flag->load();
     }
 
+    bool spec_gate_open() {
+        if (spec_gate_left == 0) return true;
+        --spec_gate_left;
+        return false;
+    }
+    void spec_gate_record(float tokens_per_slot) {
+        spec_gate_ewma = spec_gate_frames == 0 ? tokens_per_slot : 0.5f * (spec_gate_ewma + tokens_per_slot);
+        if (++spec_gate_frames < 3u) return;
+        if (spec_gate_ewma >= kSpecGateMinTokens) {
+            spec_gate_wait = kSpecGateWait;
+            return;
+        }
+        spec_gate_left = spec_gate_wait;
+        spec_gate_wait = std::min(kSpecGateMaxWait, spec_gate_wait * 2u);
+        spec_gate_frames = 0;
+        ctr.spec_batch_backoffs += 1;
+    }
+
+    void account_spec(Active& a, const SpecOut& so) {
+        a.m.spec_steps += 1;
+        a.m.spec_proposed += so.proposed;
+        a.m.spec_accepted += so.m - 1u;
+        std::lock_guard<std::mutex> lk(state_mu);
+        metrics.spec_drafts_total += 1;
+        metrics.spec_draft_tokens_total += so.proposed;
+        metrics.spec_accepted_total += so.m - 1u;
+        if (so.from_suffix) {
+            metrics.suffix_draft_tokens_tot += so.proposed;
+            metrics.suffix_accepted_tot += so.m - 1u;
+        } else {
+            metrics.dflash2_draft_tokens_tot += so.proposed;
+            metrics.dflash2_accepted_tot += so.m - 1u;
+        }
+    }
+
     void step() {
         for (auto& a : active) {
             if (!a->done && cancelled(*a)) finish(*a, FinishReason::Cancelled);
         }
         const auto t0 = Clock::now();
-        // ---- one prompt cell (oldest prefilling request) ----------------------------------------------------------
+        // ---- prompt cells: oldest prefilling request first; further requests while the tick's C-row budget lasts ----
+        uint32_t prefilled = 0;
         for (auto& ap : active) {
             Active& a = *ap;
             if (a.done || a.decoding) continue;
+            const uint32_t rows = cell_end(a.pos, a.P) - a.pos;
+            if (prefilled > 0 && prefilled + rows > C) break;
+            prefilled += rows;
             bool completed = false;
             int32_t first = 0;
             const Status st = prompt_cell(a, &completed, &first);
@@ -1278,7 +1464,7 @@ struct MuseGlimmerEngine::Impl {
                 a.t_dec = Clock::now();
                 emit(a, &first, 1);
             }
-            break;
+            if (!prefill_drain) break;
         }
         // ---- decode / spec -------------------------------------------------------------------------------------------
         std::array<Active*, kMaxBatch> dec{};
@@ -1286,7 +1472,8 @@ struct MuseGlimmerEngine::Impl {
         for (auto& ap : active) {
             if (!ap->done && ap->decoding && nd < kMaxBatch) dec[nd++] = ap.get();
         }
-        if (nd == 1 && spec_mode != SpecMode::Off && spec_runtime.load()) {
+        const bool spec_on = spec_mode != SpecMode::Off && spec_runtime.load();
+        if (nd == 1 && spec_on) {
             Active& a = *dec[0];
             bool did = false;
             SpecOut so;
@@ -1295,23 +1482,25 @@ struct MuseGlimmerEngine::Impl {
                 finish(a, FinishReason::Error, st.message);
                 nd = 0;
             } else if (did) {
-                a.m.spec_steps += 1;
-                a.m.spec_proposed += so.proposed;
-                a.m.spec_accepted += so.m - 1u;
-                {
-                    std::lock_guard<std::mutex> lk(state_mu);
-                    metrics.spec_drafts_total += 1;
-                    metrics.spec_draft_tokens_total += so.proposed;
-                    metrics.spec_accepted_total += so.m - 1u;
-                    if (so.from_suffix) {
-                        metrics.suffix_draft_tokens_tot += so.proposed;
-                        metrics.suffix_accepted_tot += so.m - 1u;
-                    } else {
-                        metrics.dflash2_draft_tokens_tot += so.proposed;
-                        metrics.dflash2_accepted_tot += so.m - 1u;
-                    }
-                }
+                account_spec(a, so);
                 emit(a, so.emit.data(), so.m);
+                nd = 0;
+            }
+        } else if (nd >= 2 && nd <= kMaxSpecBatch && spec_on && batch_spec && spec_gate_open()) {
+            bool did = false;
+            std::array<SpecOut, kMaxSpecBatch> so{};
+            const Status st = spec_batch(dec.data(), nd, &did, so.data());
+            if (!st.ok()) {
+                for (uint32_t b = 0; b < nd; ++b) finish(*dec[b], FinishReason::Error, st.message);
+                nd = 0;
+            } else if (did) {
+                uint32_t emitted = 0;
+                for (uint32_t b = 0; b < nd; ++b) emitted += so[b].m;
+                spec_gate_record(static_cast<float>(emitted) / static_cast<float>(nd));
+                for (uint32_t b = 0; b < nd; ++b) {
+                    if (so[b].proposed > 0) account_spec(*dec[b], so[b]);
+                    emit(*dec[b], so[b].emit.data(), so[b].m);
+                }
                 nd = 0;
             }
         }
@@ -1799,6 +1988,107 @@ Status MuseGlimmerEngine::debug_decode_batch(const std::vector<std::vector<int32
             (*out)[b].gen_tokens.push_back(toks[b]);
             (*out)[b].gen_logits.insert((*out)[b].gen_logits.end(), tmp[b].begin(), tmp[b].end());
             ap[b]->next_tok = toks[b];
+        }
+    }
+    return Status::Ok();
+}
+
+Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t n_tokens,
+                                           const SamplingParams& sp, std::vector<std::vector<int32_t>>* out,
+                                           const std::vector<std::vector<int32_t>>* oracle_truth) {
+    Impl& I = *impl_;
+    const uint32_t B = static_cast<uint32_t>(prompts.size());
+    if (out == nullptr || B < 2 || B > kMaxSpecBatch || B > I.cfg.max_num_seqs || n_tokens == 0) {
+        return err(ErrorCode::InvalidArgument, "debug_spec_batch: 2..4 prompts");
+    }
+    if (oracle_truth != nullptr && oracle_truth->size() != B) {
+        return err(ErrorCode::InvalidArgument, "debug_spec_batch: one oracle sequence per prompt");
+    }
+    uint32_t step = 0;
+    out->assign(B, {});
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    std::vector<std::unique_ptr<Impl::Active>> acts(B);
+    std::vector<uint32_t> seqs;
+    struct Release {
+        Impl* I;
+        std::vector<uint32_t>* seqs;
+        ~Release() {
+            for (uint32_t s : *seqs) I->mgr->release_slot(s);
+        }
+    } rel{&I, &seqs};
+    for (uint32_t b = 0; b < B; ++b) {
+        acts[b] = std::make_unique<Impl::Active>();
+        Impl::Active& a = *acts[b];
+        a.seq_id = I.next_seq.fetch_add(1);
+        a.req.prompt_tokens = prompts[b];
+        a.req.sampling = sp;
+        a.req.sampling.max_tokens = n_tokens;
+        a.seed = sp.seed + b;
+        a.P = static_cast<uint32_t>(prompts[b].size());
+        if (a.P == 0 || a.P + n_tokens > I.max_len) return err(ErrorCode::InvalidArgument, "debug_spec_batch: prompt length");
+        MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
+        seqs.push_back(a.seq_id);
+        if (I.spec_mode != SpecMode::Off && has_suffix_mode(I.spec_mode)) {
+            a.sa = cache::create_suffix_automaton(I.cfg.spec.suffix_min_ngram, I.cfg.spec.suffix_confident_match,
+                                                  std::min<uint32_t>(I.cfg.spec.suffix_max_k, kMaxDraftK),
+                                                  I.cfg.spec.suffix_cooldown_steps, I.mc.stop_ids);
+            a.sa->ingest(prompts[b].data(), a.P);
+        }
+        for (uint32_t p = 0; p < a.P;) {
+            const uint32_t e = I.cell_end(p, a.P);
+            MG_TRY(I.prompt_rows(a.kv, a.st, a.req.prompt_tokens.data(), p, e, e == a.P, false, nullptr,
+                                 [](uint32_t, uint32_t) {}));
+            p = e;
+        }
+        a.pos = a.P;
+        a.next_tok = I.pick(a.req.sampling, 0, a.seed, &a.rng);
+        a.gen = 1;
+        (*out)[b].push_back(a.next_tok);
+        if (a.sa != nullptr) a.sa->ingest(&a.next_tok, 1);
+    }
+    auto push = [&](uint32_t b, const int32_t* toks, uint32_t n) {
+        Impl::Active& a = *acts[b];
+        for (uint32_t i = 0; i < n && a.gen < n_tokens; ++i) {
+            (*out)[b].push_back(toks[i]);
+            a.gen += 1;
+            if (a.sa != nullptr) a.sa->ingest(&toks[i], 1);
+        }
+        a.next_tok = toks[n - 1u];
+    };
+    for (;;) {
+        std::array<Impl::Active*, kMaxBatch> ap{};
+        std::array<uint32_t, kMaxBatch> idx{};
+        uint32_t nd = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (acts[b]->gen < n_tokens) {
+                idx[nd] = b;
+                ap[nd++] = acts[b].get();
+            }
+        }
+        if (nd == 0) break;
+        bool did = false;
+        if (nd >= 2 && I.spec_mode != SpecMode::Off) {
+            std::array<Impl::SpecOut, kMaxSpecBatch> so{};
+            std::array<Impl::Oracle, kMaxSpecBatch> oc{};
+            if (oracle_truth != nullptr) {
+                // full accepts, partial rejects and tooth accepts in rotation, different per slot
+                for (uint32_t b = 0; b < nd; ++b) {
+                    oc[b].ids = &(*oracle_truth)[idx[b]];
+                    oc[b].gen = ap[b]->gen;
+                    oc[b].force_accept = (step + idx[b]) % 5u;
+                    oc[b].tooth = ((step + idx[b]) % 2u) == 0u;
+                }
+                ++step;
+            }
+            MG_TRY(I.spec_batch(ap.data(), nd, &did, so.data(), oracle_truth != nullptr ? oc.data() : nullptr));
+            if (did) {
+                for (uint32_t b = 0; b < nd; ++b) push(idx[b], so[b].emit.data(), so[b].m);
+            }
+        }
+        if (!did) {
+            std::array<int32_t, kMaxBatch> toks{};
+            MG_TRY(I.decode_core(ap.data(), nd, toks.data()));
+            for (uint32_t b = 0; b < nd; ++b) push(idx[b], &toks[b], 1);
         }
     }
     return Status::Ok();

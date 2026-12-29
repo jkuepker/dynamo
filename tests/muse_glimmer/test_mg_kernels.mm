@@ -855,6 +855,37 @@ void test_nax() {
             check_tol(nm, bf16_to_d(y.as<uint16_t>(), ref.size()), ref, {8e-3, 4e-3});
         }
     }
+    // Tile reuse (m >= 128): bit-identical to the bm64 kernel, BF16 and FP32 outputs, MG15 shapes, partial tiles.
+    {
+        const Case rc[] = {{128, 19968, 6656}, {300, 6656, 19968}, {257, 8192, 6656}, {1024, 6656, 8192},
+                           {129, 200, 1024}, {161, 64, 64}, {500, 130, 2048}};
+        for (const Case& c : rc) {
+            HostNv h = rand_nv(c.n, c.k);
+            DevNv dh = upload(h);
+            std::vector<uint16_t> x = rand_bf16(size_t(c.m) * c.k);
+            Buf bx = make_buf_from(x);
+            for (bool f32 : {false, true}) {
+                const size_t bytes = size_t(c.m) * c.n * (f32 ? 4u : 2u);
+                Buf a = make_buf(bytes), b = make_buf(bytes);
+                fill_sentinel(a);
+                fill_sentinel(b);
+                for (bool reuse : {false, true}) {
+                    g_gpu->k.set_tile_reuse(reuse);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        return K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, dh.view(h),
+                                            (reuse ? b : a).view(), c.m, 0, f32);
+                    }));
+                }
+                report(std::memcmp(a.as<uint8_t>(), b.as<uint8_t>(), bytes) == 0,
+                       "tile reuse == bm64 bitwise M=%u [%u, %u] %s", c.m, c.n, c.k, f32 ? "f32" : "bf16");
+                // FP64 reference on a row prefix (tail rows covered by the bitwise check above)
+                if (!f32 && c.n <= 256) {
+                    const auto ref = gemv_ref(h, x, c.m);
+                    check_tol("tile reuse vs FP64", bf16_to_d(b.as<uint16_t>(), ref.size()), ref, {8e-3, 4e-3});
+                }
+            }
+        }
+    }
     // Range guard: rows with |x| > 65504 (65280 = largest BF16 <= 65504; 65504 itself RNE-rounds to BF16 65536;
     // 1e6, 1e30, 1e38 (largest that keeps the exact FP32 product finite)).
     {
@@ -1508,6 +1539,7 @@ void bench_nax() {
 bool want(const std::vector<std::string>& sel, const char* name) {
     return sel.empty() || std::find(sel.begin(), sel.end(), name) != sel.end();
 }
+
 
 } // namespace
 

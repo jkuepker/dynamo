@@ -71,6 +71,9 @@ struct MgDraftDebug {
 struct MgCounters {
     uint64_t prompt_passes = 0, nax_passes = 0, strict_passes = 0;
     uint64_t decode_frames = 0, max_batch = 0;
+    uint64_t nax_decode_frames = 0;  // Wave 7: batched decode frames on the NAX bf16 GEMM
+    uint64_t spec_batch_frames = 0;  // Wave 7: multi-group (2..4 slot) verify frames
+    uint64_t spec_batch_backoffs = 0;  // Wave 7: low acceptance -> batched decode instead for a while
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, tooth_accepts = 0;
     uint64_t suffix_steps = 0, dflash_steps = 0, fast_verify_frames = 0, strict_verify_frames = 0;
     uint64_t ingest_rows = 0, kv_fixups = 0;
@@ -105,6 +108,11 @@ public:
     // Lockstep greedy decode of B <= 16 prompts (one decode frame per step): tokens + logits per prompt.
     Status debug_decode_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t steps,
                               std::vector<MgDebugResult>* out);
+    // Lockstep speculative generation of 2..4 prompts (n_tokens each, one batched spec step or decode per tick).
+    Status debug_spec_batch(const std::vector<std::vector<int32_t>>& prompts, uint32_t n_tokens,
+                            const SamplingParams& sp, std::vector<std::vector<int32_t>>* out,
+                            // oracle drafts from these continuations (forced accept depths / teeth rotate per step)
+                            const std::vector<std::vector<int32_t>>* oracle_truth = nullptr);
 
     const MgConfig& config() const noexcept;
     SpecMode        effective_spec_mode() const noexcept;

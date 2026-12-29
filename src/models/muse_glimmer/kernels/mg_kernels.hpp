@@ -82,6 +82,7 @@ enum class MgKernel : uint32_t {
     Nvfp4GemvLut,
     NaxBf16LutBm16,
     NaxBf16LutBm64,
+    NaxBf16LutReuseBm128,
     Count
 };
 
@@ -115,6 +116,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_nvfp4_gemv_lut",
     "mg_nvfp4_nax_bf16_lut_bm16",
     "mg_nvfp4_nax_bf16_lut_bm64",
+    "mg_nvfp4_nax_bf16_lut_reuse_bm128",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -246,6 +248,10 @@ public:
     // turns it off when DYNAMO_NO_MG_FAST_GEMV is set.
     bool fast_gemv() const noexcept { return fast_gemv_; }
     void set_fast_gemv(bool on) noexcept { fast_gemv_ = on; }
+    // Wave 7: single-decode tile-reuse NAX kernel for bf16 GEMMs with m >= kMgTileReuseMinM (bit-identical to the
+    // bm64 kernel). init() turns it off when DYNAMO_NO_MG_W7_TILE_REUSE is set.
+    bool tile_reuse() const noexcept { return tile_reuse_; }
+    void set_tile_reuse(bool on) noexcept { tile_reuse_ = on; }
     const MetalPipeline& pipeline(MgKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
 
     // ---- NVFP4 embed / GEMV / NAX GEMM ----------------------------------------------------------------------
@@ -353,6 +359,7 @@ private:
     MetalBuffer dummy_{};
     bool ready_ = false;
     bool fast_gemv_ = true;
+    bool tile_reuse_ = true;
 };
 
 } // namespace dynamo::muse_glimmer

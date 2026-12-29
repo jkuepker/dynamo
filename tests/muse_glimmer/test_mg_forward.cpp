@@ -585,6 +585,133 @@ int main(int argc, char** argv) {
         CHECK(!eng->is_ready());
     }
 
+    // ---- 9. Wave 7 batched NAX decode (non-strict, B >= 4) + strict guard -------------------------------------------
+    {
+        auto es = make_engine(fx, SpecMode::Off, true, 256, false, 16);
+        auto en = make_engine(fx, SpecMode::Off, false, 256, false, 16);
+        if (es && en) {
+            es->debug_set_prefill_nax(false);
+            en->debug_set_prefill_nax(false);
+            const bool nax = en->fast_verify_enabled();  // NAX-capable device
+            for (uint32_t B : {1u, 4u, 8u, 16u}) {
+                std::vector<std::vector<int32_t>> prompts;
+                for (uint32_t b = 0; b < B; ++b) prompts.push_back(random_ids(7 + 2 * b, V, 300 + b));
+                std::vector<MgDebugResult> rs, rn;
+                es->debug_reset_counters();
+                en->debug_reset_counters();
+                CHECK_OK(es->debug_decode_batch(prompts, 6, &rs));
+                CHECK_OK(en->debug_decode_batch(prompts, 6, &rn));
+                CHECK(es->debug_counters().nax_decode_frames == 0);  // --strict-rows-exact never takes NAX
+                CHECK(en->debug_counters().nax_decode_frames == ((nax && B >= 4) ? 6u : 0u));
+                if (rs.size() != B || rn.size() != B) continue;
+                double worst = 0.0;
+                uint32_t tok_diff = 0;
+                for (uint32_t b = 0; b < B; ++b) {
+                    CHECK(rs[b].gen_logits.size() == rn[b].gen_logits.size());
+                    // first decode step only: later steps feed their own argmax
+                    double num = 0.0, den = 0.0;
+                    for (uint32_t v = 0; v < V && v < rn[b].gen_logits.size(); ++v) {
+                        const double d = double(rn[b].gen_logits[v]) - double(rs[b].gen_logits[v]);
+                        num += d * d;
+                        den += double(rs[b].gen_logits[v]) * double(rs[b].gen_logits[v]);
+                    }
+                    worst = std::max(worst, std::sqrt(num / std::max(den, 1e-300)));
+                    tok_diff += rs[b].gen_tokens != rn[b].gen_tokens ? 1u : 0u;
+                    if (B < 4) CHECK(bitwise_equal(rs[b].gen_logits, rn[b].gen_logits));
+                }
+                CHECK(worst < 1e-2);
+                std::printf("  decode B = %u non-strict vs strict: worst rel_l2 = %.3e, %u token-sequence diffs\n", B,
+                            worst, tok_diff);
+            }
+        }
+    }
+
+    // ---- 10. Wave 7 batched DFlash-2 speculation, c = 2..4: T = 0 spec == off, 0-bit tokens (strict) -----------------
+    {
+        auto off = make_engine(fx, SpecMode::Off, true, 256, false, 4);
+        for (SpecMode mode : {SpecMode::DFlash2, SpecMode::SuffixDFlash2}) {
+            auto sp = make_engine(fx, mode, true, 256, false, 4);
+            if (!off || !sp) continue;
+            for (uint32_t c = 2; c <= 4; ++c) {
+                std::vector<std::vector<int32_t>> prompts;
+                for (uint32_t b = 0; b < c; ++b) {
+                    // repeated motif so the suffix automaton has something to propose
+                    const std::vector<int32_t> motif = random_ids(9 + b, V, 500 + b);
+                    std::vector<int32_t> p;
+                    for (int rep = 0; rep < 4; ++rep) p.insert(p.end(), motif.begin(), motif.end());
+                    prompts.push_back(std::move(p));
+                }
+                SamplingParams sm;
+                sm.temperature = 0.0f;
+                std::vector<std::vector<int32_t>> ro, rs;
+                sp->debug_reset_counters();
+                CHECK_OK(off->debug_spec_batch(prompts, 48, sm, &ro));
+                CHECK_OK(sp->debug_spec_batch(prompts, 48, sm, &rs));
+                CHECK(ro.size() == c && ro == rs);
+                const MgCounters ct = sp->debug_counters();
+                CHECK(ct.spec_batch_frames > 0 && ct.spec_drafted > 0);
+                std::printf("  batched spec %s c = %u: parity %s, frames %llu, drafted %llu, accepted %llu, teeth %llu\n",
+                            mode == SpecMode::DFlash2 ? "dflash2" : "suffix+dflash2", c, ro == rs ? "0-bit" : "DIFF",
+                            static_cast<unsigned long long>(ct.spec_batch_frames),
+                            static_cast<unsigned long long>(ct.spec_drafted),
+                            static_cast<unsigned long long>(ct.spec_accepted),
+                            static_cast<unsigned long long>(ct.tooth_accepts));
+                // oracle drafts: forced multi-token commits and tooth KV fix-ups at group row0 > 0
+                std::vector<std::vector<int32_t>> rf;
+                sp->debug_reset_counters();
+                CHECK_OK(sp->debug_spec_batch(prompts, 48, sm, &rf, &ro));
+                const MgCounters cf = sp->debug_counters();
+                CHECK(ro == rf);
+                CHECK(cf.spec_accepted > 0 && cf.tooth_accepts > 0 && cf.kv_fixups > 0);
+                std::printf("    oracle drafts c = %u: parity %s, drafted %llu, accepted %llu, teeth %llu\n", c,
+                            ro == rf ? "0-bit" : "DIFF", static_cast<unsigned long long>(cf.spec_drafted),
+                            static_cast<unsigned long long>(cf.spec_accepted),
+                            static_cast<unsigned long long>(cf.tooth_accepts));
+            }
+        }
+        // serving path: 3 concurrent requests, staggered lengths (c drops 3 -> 2 -> 1 -> done)
+        auto sp = make_engine(fx, SpecMode::DFlash2, true, 256, false, 4);
+        if (off && sp) {
+            auto serve = [&](MuseGlimmerEngine& e) {
+                std::mutex mu;
+                std::condition_variable cv;
+                std::vector<std::vector<int32_t>> got(3);
+                int done = 0;
+                CHECK_OK(e.start());
+                for (uint32_t i = 0; i < 3; ++i) {
+                    GenerationRequest rq;
+                    rq.request_id = 100 + i;
+                    rq.prompt_tokens = random_ids(20 + i, V, 700 + i);
+                    rq.sampling.max_tokens = 40 + 16 * i;
+                    rq.sampling.temperature = 0.0f;
+                    rq.sampling.ignore_eos = true;
+                    CHECK_OK(e.submit(rq, [&, i](const TokenStreamEvent& ev) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        got[i].insert(got[i].end(), ev.token_ids.begin(), ev.token_ids.end());
+                        if (ev.finish_reason != FinishReason::None) {
+                            ++done;
+                            cv.notify_all();
+                        }
+                    }));
+                }
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::seconds(60), [&] { return done == 3; });
+                }
+                CHECK(done == 3);
+                e.stop();
+                return got;
+            };
+            sp->debug_reset_counters();
+            const auto a = serve(*off);
+            const auto b = serve(*sp);
+            CHECK(a == b);
+            CHECK(sp->debug_counters().spec_batch_frames > 0);
+            // the random tiny drafter never accepts: the payoff gate must fall back to batched decode
+            CHECK(sp->debug_counters().spec_batch_backoffs > 0);
+        }
+    }
+
     if (g_fail != 0) {
         std::fprintf(stderr, "test_mg_forward: %d check(s) FAILED\n", g_fail);
         return 1;

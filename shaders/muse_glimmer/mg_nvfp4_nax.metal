@@ -312,9 +312,93 @@ static inline void mg_nax_dq(device T* X, device const uchar* W, device const uc
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Tile reuse (bf16 LUT path): one threadgroup owns a 64-column N tile and NM * SM rows of M. Each weight tile
+// [64][64] is decoded ONCE per K chunk into a double-buffered threadgroup copy and reused by every row block; each
+// simdgroup multiplies its own SM x SN sub-tile and keeps its own FP32 accumulator across K. One barrier per chunk:
+// buffer (s + 1) & 1 was last read in step s - 1, which the barrier closing that step ordered before this decode.
+// ---------------------------------------------------------------------------------------------------------
+static inline void mg_nax_decode_w64(threadgroup bfloat* wt, device const uchar* W, device const uchar* S, uint K,
+                                     uint n0, uint ncols, uint k0, uint tid, uint nthreads) {
+    const uint KG = K / 16u;
+    for (uint u = tid; u < uint(kMgBN) * uint(kMgBK / 16); u += nthreads) {
+        const uint nr = u / uint(kMgBK / 16);
+        const uint gg = u % uint(kMgBK / 16);
+        threadgroup bfloat* dst = wt + nr * uint(kMgBK) + gg * 16u;
+        if (nr >= ncols) {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 16u; ++j) {
+                dst[j] = bfloat(0.0f);
+            }
+            continue;
+        }
+        const ulong n  = ulong(n0 + nr);
+        const uint  g  = k0 / 16u + gg;
+        const uint2 wv = *reinterpret_cast<device const uint2*>(W + n * (K / 2u) + ulong(g) * 8u);
+        const float sc = mg_e4m3_to_f32(S[n * KG + g]);
+        float wf[16];
+        mg_decode_w16_lut(wv, wf);
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 16u; ++j) {
+            dst[j] = bfloat(wf[j] * sc);  // exact
+        }
+    }
+}
+
+template <int SM, int SN, uint NM>
+static inline void mg_nax_reuse(device bfloat* X, device const uchar* W, device const uchar* S, device void* Y,
+                                device const float* rscale, constant MgNaxGemmParams& p, uint2 tg,
+                                threadgroup bfloat* wt, uint tid, uint sg) {
+    constexpr uint NT   = (uint(kMgBN) / uint(SN)) * NM * 32u;  // threads = simdgroups * 32
+    constexpr uint TILE = uint(kMgBN) * uint(kMgBK);
+    const uint n0 = tg.x * uint(kMgBN);
+    const uint mb = tg.y * NM * uint(SM);
+    if (n0 >= p.n || mb >= p.m) {
+        return;
+    }
+    const uint K     = p.k;
+    const uint ncols = min(uint(kMgBN), p.n - n0);
+    const uint sn0   = (sg % (uint(kMgBN) / uint(SN))) * uint(SN);
+    const uint m0    = mb + (sg / (uint(kMgBN) / uint(SN))) * uint(SM);
+    const int  mrows = m0 < p.m ? int(min(uint(SM), p.m - m0)) : 0;
+    const bool live  = mrows > 0 && sn0 < ncols;
+
+    constexpr auto desc = matmul2d_descriptor(SM, SN, kMgBK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using tw = tensor<threadgroup bfloat, extents<int, kMgBK, SN>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<ta, tw, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            acc[i] = 0.0f;
+        }
+    }
+    device bfloat* xb = X + ulong(live ? m0 : 0u) * p.x_stride;
+
+    mg_nax_decode_w64(wt, W, S, K, n0, ncols, 0u, tid, NT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint s = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += uint(kMgBK), s ^= 1u) {
+        if (live) {
+            tw tW(wt + s * TILE + sn0 * uint(kMgBK), extents<int, kMgBK, SN>(), array<int, 2>{1, kMgBK});
+            ta tA(xb + k0, dextents<int, 2>(kMgBK, mrows), array<int, 2>{1, int(p.x_stride)});
+            op.run(tA, tW, acc);
+        }
+        if (k0 + uint(kMgBK) < K) {
+            mg_nax_decode_w64(wt + (s ^ 1u) * TILE, W, S, K, n0, ncols, k0 + uint(kMgBK), tid, NT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (live) {
+        mg_nax_epilogue(acc, Y, rscale, p, m0, n0 + sn0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Kernels
 // ---------------------------------------------------------------------------------------------------------
-#define MG_NAX_ARGS(XT)                                                 \
+#define MG_NAX_ARGS(XT)                                               \
     device XT*                x      [[buffer(0)]],                     \
     device const uchar*       w      [[buffer(1)]],                     \
     device const uchar*       s      [[buffer(2)]],                     \
@@ -363,4 +447,10 @@ kernel void mg_nvfp4_nax_bf16_lut_bm16(MG_NAX_ARGS(bfloat)) {
 kernel void mg_nvfp4_nax_bf16_lut_bm64(MG_NAX_ARGS(bfloat)) {
     threadgroup bfloat wt[MG_NAX_BN * MG_NAX_BK];
     mg_nax_dq<64, bfloat, true>(x, w, s, y, rscale, p, tg, wt, tid);
+}
+
+// Tile-reuse prefill kernel (m >= 128). Dispatch grid (ceil(n / 64), ceil(m / 128)), 128 threads.
+kernel void mg_nvfp4_nax_bf16_lut_reuse_bm128(MG_NAX_ARGS(bfloat), uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
+    mg_nax_reuse<32, 64, 4>(x, w, s, y, rscale, p, tg, wt, tid, sg);
 }

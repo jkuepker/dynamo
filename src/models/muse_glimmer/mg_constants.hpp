@@ -31,6 +31,7 @@ inline constexpr uint32_t kMaxBatch       = 16;   // decode slots per frame (B =
 inline constexpr uint32_t kMaxStepRows    = 32;   // rows-exact GEMV / attention decode (MG_MAX_ROWS)
 inline constexpr uint32_t kMaxTreeRows    = 31;   // flat32 verify (#1 chain + #2 comb teeth), R <= 31
 inline constexpr uint32_t kMaxBlock       = 16;   // DFlash-2 block_size (anchor + 15 masks)
+inline constexpr uint32_t kMaxSpecBatch   = 4;    // batched speculative step (2..4 slots, <= kMaxStepRows rows in total)
 inline constexpr uint32_t kMaxDraftK      = 15;   // drafts per spec step (block_size - 1)
 inline constexpr uint32_t kTopK           = 16;   // DFlash-2 selector_top_k (MG_TOPK)
 inline constexpr uint32_t kMaxSelRank     = 256;  // DFlash-2 selector_rank (MG_SEL_MAX_RANK)

@@ -125,6 +125,8 @@ Status MgKernels::init(MetalDevice& dev) {
     std::memset(dummy_.host_ptr, 0, 4096);
     const char* slow = std::getenv("DYNAMO_NO_MG_FAST_GEMV");
     fast_gemv_ = slow == nullptr || slow[0] == '\0' || std::string_view(slow) == "0";
+    const char* no_reuse = std::getenv("DYNAMO_NO_MG_W7_TILE_REUSE");
+    tile_reuse_ = no_reuse == nullptr || no_reuse[0] == '\0' || std::string_view(no_reuse) == "0";
     ready_ = true;
     return Status::Ok();
 }
@@ -238,7 +240,12 @@ Status MgKernels::nax_gemm(MetalCommandStream& s, NaxPath path, const BufferView
     if (fast_gemv_ && path == NaxPath::Bf16) {
         kern = bm16 ? MgKernel::NaxBf16LutBm16 : MgKernel::NaxBf16LutBm64;
     }
-    encode(s, pipeline(kern), ceil_div(w.n, MG_NAX_BN), ceil_div(m, bm), 1, 128,
+    uint32_t rows_per_group = bm;
+    if (fast_gemv_ && tile_reuse_ && path == NaxPath::Bf16 && m >= 128u) {
+        kern = MgKernel::NaxBf16LutReuseBm128;
+        rows_per_group = 128u;
+    }
+    encode(s, pipeline(kern), ceil_div(w.n, MG_NAX_BN), ceil_div(m, rows_per_group), 1, 128,
            std::array<BufferView, 5>{x, w.w, w.s, y, opt(rscale)}, p);
     return Status::Ok();
 }
