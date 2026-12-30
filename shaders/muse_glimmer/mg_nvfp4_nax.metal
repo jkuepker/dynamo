@@ -454,3 +454,150 @@ kernel void mg_nvfp4_nax_bf16_lut_reuse_bm128(MG_NAX_ARGS(bfloat), uint sg [[sim
     threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
     mg_nax_reuse<32, 64, 4>(x, w, s, y, rscale, p, tg, wt, tid, sg);
 }
+
+// Wave 9 BM=256 tile-reuse prefill kernel (m >= 256; `DYNAMO_NO_MG_W9_BM256=1` rollback).
+// 256 threads = 8 simdgroups x 32x64, wt[2 * 64 * 64] = 16 KiB -> preserves 2 TGs/core while halving W DRAM sweeps!
+// Dispatch grid: (ceil(n / 64), ceil(m / 256)) x 256 threads.
+kernel void mg_nvfp4_nax_bf16_lut_reuse_bm256(MG_NAX_ARGS(bfloat), uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
+    mg_nax_reuse<32, 64, 8>(x, w, s, y, rscale, p, tg, wt, tid, sg);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Wave 9 Fused `gate + up + SwiGLU` NAX prefill kernel (`mg_nvfp4_nax_swiglu_reuse_bm128`):
+//   * 256 threads = 8 simdgroups: 4 M-row blocks (4 x 32 = 128 rows) x {gate, up}.
+//   * Double-buffered BK = 32: wt_gate[2][64 * 32] + wt_up[2][64 * 32] = 8192 bfloats = 16 KiB (2 TGs/core!).
+//   * Threads 0..127 decode 128 NVFP4 groups of W_gate; threads 128..255 decode 128 NVFP4 groups of W_up (1 group/thread).
+//   * Epilogue reuses the 16 KiB `wt` buffer (4096 floats = 2 x [32 x 64] per phase) to compute
+//     `rb(silu(gate * gscale_gate) * (up * gscale_up))` and write BF16 ONCE, eliminating ws_gate/ws_up DRAM round-trips!
+//   * Dispatch grid: (ceil(n / 64), ceil(m / 128)) x 256 threads.
+// ---------------------------------------------------------------------------------------------------------
+static inline void mg_nax_decode_gate_up_w32(
+    threadgroup bfloat* s_buf,
+    device const uchar* W_gate,
+    device const uchar* S_gate,
+    device const uchar* W_up,
+    device const uchar* S_up,
+    uint                K,
+    uint                n0,
+    uint                ncols,
+    uint                k0,
+    uint                tid)
+{
+    constexpr uint HALF_TILE = 64u * 32u;
+    const uint which = tid >> 7;    // 0: gate (threads 0..127), 1: up (threads 128..255)
+    const uint u     = tid & 127u;  // 0..127
+    const uint nr    = u >> 1;      // 0..63
+    const uint gg    = u & 1u;      // 0..1 (cols 0..15 or 16..31)
+    threadgroup bfloat* dst = s_buf + which * HALF_TILE + nr * 32u + gg * 16u;
+    if (nr >= ncols) {
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 16u; ++j) {
+            dst[j] = bfloat(0.0f);
+        }
+        return;
+    }
+    device const uchar* W = (which == 0u) ? W_gate : W_up;
+    device const uchar* S = (which == 0u) ? S_gate : S_up;
+    const ulong n  = ulong(n0 + nr);
+    const uint  KG = K >> 4;
+    const uint  g  = (k0 >> 4) + gg;
+    const uint2 wv = *reinterpret_cast<device const uint2*>(W + n * (K >> 1) + ulong(g) * 8u);
+    const float sc = mg_e4m3_to_f32(S[n * KG + g]);
+    float wf[16];
+    mg_decode_w16_lut(wv, wf);
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0u; j < 16u; ++j) {
+        dst[j] = bfloat(wf[j] * sc);
+    }
+}
+
+kernel void mg_nvfp4_nax_swiglu_reuse_bm128(
+    device bfloat*                  x      [[buffer(0)]],
+    device const uchar*             w_gate [[buffer(1)]],
+    device const uchar*             s_gate [[buffer(2)]],
+    device const uchar*             w_up   [[buffer(3)]],
+    device const uchar*             s_up   [[buffer(4)]],
+    device ushort*                  y      [[buffer(5)]],
+    constant MgNaxSwigluParams&     p      [[buffer(6)]],
+    uint2                           tg     [[threadgroup_position_in_grid]],
+    uint                            tid    [[thread_index_in_threadgroup]],
+    uint                            sg     [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint HALF_TILE = 64u * 32u;   // 2048 bfloats = 4 KiB
+    constexpr uint STEP_TILE = 2u * HALF_TILE;
+    threadgroup bfloat wt[2u * STEP_TILE];  // 8192 bfloats = 16 KiB
+
+    const uint n0 = tg.x * 64u;
+    const uint mb = tg.y * 128u;
+    if (n0 >= p.n || mb >= p.m) return;
+
+    const uint K     = p.k;
+    const uint ncols = min(64u, p.n - n0);
+    const uint m_blk = sg >> 1;      // 0..3
+    const uint is_up = sg & 1u;      // 0: gate, 1: up
+    const uint m0    = mb + m_blk * 32u;
+    const int  mrows = (m0 < p.m) ? int(min(32u, p.m - m0)) : 0;
+    const bool live  = mrows > 0;
+
+    constexpr auto desc = matmul2d_descriptor(32, 64, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using tw = tensor<threadgroup bfloat, extents<int, 32, 64>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<ta, tw, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    device bfloat* xb = x + ulong(live ? m0 : 0u) * p.x_stride;
+
+    mg_nax_decode_gate_up_w32(wt, w_gate, s_gate, w_up, s_up, K, n0, ncols, 0u, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint s = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += 32u, s ^= 1u) {
+        if (live) {
+            tw tW(wt + s * STEP_TILE + is_up * HALF_TILE, extents<int, 32, 64>(), array<int, 2>{1, 32});
+            ta tA(xb + k0, dextents<int, 2>(32, mrows), array<int, 2>{1, int(p.x_stride)});
+            op.run(tA, tW, acc);
+        }
+        if (k0 + 32u < K) {
+            mg_nax_decode_gate_up_w32(wt + (s ^ 1u) * STEP_TILE, w_gate, s_gate, w_up, s_up, K, n0, ncols, k0 + 32u, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Reuse `wt` (16 KiB = 8192 ushorts = 4 x [32 x 64] BF16 elements) in ONE single-barrier pass:
+    // rounds `gate` and `up` to BF16 (`mg_f2bf`) before `precise::divide(av, 1 + precise::exp(-av)) * bv`
+    // to match unfused `nax_gemm -> mg_act(swiglu)` arithmetic exactly!
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup ushort* tg_gate = reinterpret_cast<threadgroup ushort*>(wt);
+
+    if (is_up == 0u && live) {
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto c   = acc.get_multidimensional_index(i);
+            const uint col = uint(c[0]);
+            const uint mr  = uint(c[1]);
+            tg_gate[(m_blk * 32u + mr) * 64u + col] = mg_f2bf(acc[i] * p.gscale_gate);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_up == 1u && live) {
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto c   = acc.get_multidimensional_index(i);
+            const uint col = uint(c[0]);
+            const uint mr  = uint(c[1]);
+            const uint n   = n0 + col;
+            const uint m   = m0 + mr;
+            if (m >= p.m || n >= p.n) continue;
+            const float av = mg_bf2f(tg_gate[(m_blk * 32u + mr) * 64u + col]);
+            const float bv = mg_bf2f(mg_f2bf(acc[i] * p.gscale_up));
+            const float v  = precise::divide(av, 1.0f + precise::exp(-av)) * bv;
+            y[ulong(m) * p.y_stride + n] = mg_f2bf(v);
+        }
+    }
+}

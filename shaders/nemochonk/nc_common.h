@@ -36,7 +36,8 @@ typedef float    nc_f32;
 #define NC_ROUTER_MAX_E      512u
 #define NC_ROUTER_MAX_TOPK   32u
 #define NC_IDX_MAX_HEADS     8u
-#define NC_MOE_NAX_TILE_M    32u
+#define NC_MOE_NAX_TILE_M    64u
+#define NC_MOE_NAX_TILE_M_W7 32u
 #define NC_MAX_LM_SEEDS      64u
 
 // ---------------------------------------------------------------------------------------------------------
@@ -155,7 +156,7 @@ struct NcMoeParams {
     nc_u32 win_tiles;           // W7: tiles per bounded `inter` window (0 = `inter` indexed by pair)
     nc_u32 win_base;            // W7: first tile of this window
     nc_u32 s2_single;           // W7: NAX stage 2 rounds `inter` to BF16 (no low half)
-    nc_u32 _pad1;
+    nc_u32 tile_m;              // W9: M-tile rows (64 for BM=64 NAX, 32 for W7 BM=32 NAX; 0 -> 32)
     nc_u32 _pad2;
 };
 
@@ -230,6 +231,14 @@ struct NcLmSeedParams {
     nc_u32 _pad2;
 };
 
+struct NcEarlyRejectParams {
+    nc_u32 num_drafts;
+    nc_u32 num_seeds;
+    nc_u32 total_rows;
+    nc_u32 _pad0;
+    nc_i32 draft_ids[4];
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcEmbedParams) % 16 == 0);
 static_assert(sizeof(NcWideParams) % 16 == 0);
@@ -249,6 +258,7 @@ static_assert(sizeof(NcDsaIdxParams) % 16 == 0);
 static_assert(sizeof(NcDsaMqaParams) % 16 == 0);
 static_assert(sizeof(NcMtpUtilParams) % 16 == 0);
 static_assert(sizeof(NcLmSeedParams) % 16 == 0);
+static_assert(sizeof(NcEarlyRejectParams) % 16 == 0);
 #endif
 
 NC_NS_END
@@ -409,23 +419,78 @@ constant ushort kNcE4m3Bf16Lut[256] = {
 
 #undef NC_E4M3_BF16_ROW
 
+// LUT-free branchless OCP E2M1 nibble -> exact IEEE FP32 (0x8 -> -0.0f; matches kNcE2m1Lut[0..15] bit-for-bit).
+static inline float nc_e2m1_to_f32_fast(uint n) {
+    const uint e   = (n >> 1) & 3u;
+    const uint m   = n & 1u;
+    const uint sgn = (n & 8u) << 28;
+    const uint sub = select(0u, 0x3F000000u, m != 0u);
+    const uint nrm = ((e + 126u) << 23) | (m << 22);
+    return as_type<float>(sgn | select(nrm, sub, e == 0u));
+}
+
+// LUT-free branchless OCP FP8 E4M3FN byte -> exact BF16 bits (matches kNcE4m3Bf16Lut[0..255] bit-for-bit:
+//   0x00 -> 0x0000 (+0.0), 0x80 -> 0x8000 (-0.0), subnormals 0x01..0x07 / 0x81..0x87, 0x7F / 0xFF -> 0x0000 (+0.0)).
+static inline ushort nc_e4m3_to_bf16_bits(uint b) {
+    const uint sign   = (b & 0x80u) << 8;
+    const uint ab     = b & 0x7Fu;
+    const uint norm   = (ab << 4) + 0x3C00u;
+    const uint sub_nz = 0x3B00u + (((0xBA986400u >> ((ab & 7u) << 2)) & 0xFu) << 5);
+    const uint sub    = select(0u, sub_nz, ab != 0u);
+    const uint mag    = select(norm, sub, ab < 8u);
+    return ushort(select(sign | mag, 0u, ab == 0x7Fu));
+}
+
+// LUT-free branchless OCP FP8 E4M3FN byte -> exact IEEE FP32 (matches kNcE4m3Lut[0..255] bit-for-bit).
+static inline float nc_e4m3_to_f32_fast(uint b) {
+    const uint sign   = (b & 0x80u) << 24;
+    const uint ab     = b & 0x7Fu;
+    const uint norm   = (ab << 20) + 0x3C000000u;
+    const uint sub_nz = 0x3B000000u + (((0xBA986400u >> ((ab & 7u) << 2)) & 0xFu) << 21);
+    const uint sub    = select(0u, sub_nz, ab != 0u);
+    const uint mag    = select(norm, sub, ab < 8u);
+    return as_type<float>(select(sign | mag, 0u, ab == 0x7Fu));
+}
+
+// SWAR LUT-free decode of 2 packed OCP FP8 E4M3FN bytes (bits 0..15 of `w16`) -> 2 packed BF16 ushorts (`bf0 | (bf1 << 16)`),
+// matching `uint(kNcE4m3Bf16Lut[b0]) | (uint(kNcE4m3Bf16Lut[b1]) << 16)` bit-for-bit across all 65,536 byte pairs.
+static inline uint nc_e4m3x2_to_bf16x2(uint w16) {
+    const uint p        = (w16 & 0x000000FFu) | ((w16 & 0x0000FF00u) << 8);
+    const uint sign     = (p & 0x00800080u) << 8;
+    const uint ab       = p & 0x007F007Fu;
+    const uint norm     = (ab << 4) + 0x3C003C00u;
+    const uint m0       = ab & 7u;
+    const uint m1       = (ab >> 16) & 7u;
+    const uint sub0     = select(0u, 0x3B00u + (((0xBA986400u >> (m0 << 2)) & 0xFu) << 5), m0 != 0u);
+    const uint sub1     = select(0u, 0x3B00u + (((0xBA986400u >> (m1 << 2)) & 0xFu) << 5), m1 != 0u);
+    const uint sub      = sub0 | (sub1 << 16);
+    const uint sub_bit  = ((ab + 0x00780078u) ^ 0x00800080u) & 0x00800080u;
+    const uint sub_mask = (sub_bit >> 7) * 0xFFFFu;
+    const uint nan_bit  = (ab + 0x00010001u) & 0x00800080u;
+    const uint nan_mask = (nan_bit >> 7) * 0xFFFFu;
+    const uint mag      = (norm & ~sub_mask) | (sub & sub_mask);
+    return (sign | mag) & ~nan_mask;
+}
+
+static inline void nc_unpack_e4m3_4(uint w32, thread float out[4]) {
+    out[0] = nc_e4m3_to_f32_fast(w32 & 0xFFu);
+    out[1] = nc_e4m3_to_f32_fast((w32 >> 8) & 0xFFu);
+    out[2] = nc_e4m3_to_f32_fast((w32 >> 16) & 0xFFu);
+    out[3] = nc_e4m3_to_f32_fast(w32 >> 24);
+}
+
+static inline void nc_unpack4_bf16(uint2 v, thread float out[4]) {
+    out[0] = nc_bf2f(ushort(v.x & 0xFFFFu));
+    out[1] = nc_bf2f(ushort(v.x >> 16));
+    out[2] = nc_bf2f(ushort(v.y & 0xFFFFu));
+    out[3] = nc_bf2f(ushort(v.y >> 16));
+}
+
 static inline void nc_unpack_e4m3_16(uint4 v, thread float out[16]) {
-    out[ 0] = kNcE4m3Lut[v.x & 0xFFu];
-    out[ 1] = kNcE4m3Lut[(v.x >> 8) & 0xFFu];
-    out[ 2] = kNcE4m3Lut[(v.x >> 16) & 0xFFu];
-    out[ 3] = kNcE4m3Lut[v.x >> 24];
-    out[ 4] = kNcE4m3Lut[v.y & 0xFFu];
-    out[ 5] = kNcE4m3Lut[(v.y >> 8) & 0xFFu];
-    out[ 6] = kNcE4m3Lut[(v.y >> 16) & 0xFFu];
-    out[ 7] = kNcE4m3Lut[v.y >> 24];
-    out[ 8] = kNcE4m3Lut[v.z & 0xFFu];
-    out[ 9] = kNcE4m3Lut[(v.z >> 8) & 0xFFu];
-    out[10] = kNcE4m3Lut[(v.z >> 16) & 0xFFu];
-    out[11] = kNcE4m3Lut[v.z >> 24];
-    out[12] = kNcE4m3Lut[v.w & 0xFFu];
-    out[13] = kNcE4m3Lut[(v.w >> 8) & 0xFFu];
-    out[14] = kNcE4m3Lut[(v.w >> 16) & 0xFFu];
-    out[15] = kNcE4m3Lut[v.w >> 24];
+    nc_unpack_e4m3_4(v.x, &out[0]);
+    nc_unpack_e4m3_4(v.y, &out[4]);
+    nc_unpack_e4m3_4(v.z, &out[8]);
+    nc_unpack_e4m3_4(v.w, &out[12]);
 }
 
 // IEEE F32 -> sortable uint32 order key: NaN -> 0 (ranks below every finite/-inf), -0 == +0.

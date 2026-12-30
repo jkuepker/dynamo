@@ -1,16 +1,18 @@
-// shaders/nemochonk/nc_fp8_prefill_nax.metal — NemoChonk Wave 8 per-row FP8 E4M3 prefill & batched-decode
+// shaders/nemochonk/nc_fp8_prefill_nax.metal — NemoChonk Wave 8/9 per-row FP8 E4M3 prefill & batched-decode
 // GEMM on the M5 NAX (`mpp::tensor_ops::matmul2d<bfloat, bfloat, float>`), compiled -ffast-math by file name.
 //
-// Exact E4M3 -> bfloat tile decode: every finite OCP FP8 E4M3 value is 100% exact in bfloat (no precision
-// loss, no FP16 range guard needed). Per-row `row_scale[n]` is constant across K, so NAX accumulates
-// `X_bf16 @ E4M3_bf16^T` in FP32 across all K tiles and applies `* row_scale[n]` ONCE in the FP32 epilogue.
+// Exact LUT-free SWAR E4M3 -> bfloat tile decode (`nc_e4m3x2_to_bf16x2`): every finite OCP FP8 E4M3 value is
+// 100% exact in bfloat (no precision loss, no FP16 range guard, zero constant-cache LUT gathers). Per-row
+// `row_scale[n]` is constant across K, so NAX accumulates `X_bf16 @ E4M3_bf16^T` in FP32 across all K tiles
+// and applies `* row_scale[n]` ONCE in the FP32 epilogue.
 //
 // Kernels (all BN = 64, BK = 64, 4 simdgroups = 128 threads):
-//   * nc_fp8_gemm_nax_16x64        : M < 32 (batched decode M >= 8 and short prefill)
-//   * nc_fp8_gemm_nax_64x64        : 32 <= M < 128 (or K % 64 != 0)
-//   * nc_fp8_gemm_nax_reuse_128x64 : M >= 128, K % 64 == 0 — double-buffered tile-reuse (128x64 per TG,
-//                                    decoding each 64x64 FP8 tile ONCE and reusing across 4 simdgroups)
-//   * nc_fp8_gdp_proj_fused_nax_*  : fused 4 FP8 GDP input projections (wq, wk, wv, wo_gate)
+//   * nc_fp8_gemm_nax_16x64               : M < 32 (batched decode M >= 8 and short prefill)
+//   * nc_fp8_gemm_nax_64x64               : 32 <= M < 128 (or K % 64 != 0)
+//   * nc_fp8_gemm_nax_reuse_128x64        : M >= 128, K % 64 == 0 — double-buffered tile-reuse (128x64 per TG,
+//                                           decoding each 64x64 FP8 tile ONCE and reusing across 4 simdgroups)
+//   * nc_fp8_gdp_proj_fused_nax_*         : fused 4 FP8 GDP input projections (wq, wk, wv, wo_gate), including
+//                                           Wave 9 `nc_fp8_gdp_proj_fused_nax_reuse_128x64`!
 
 #include "nc_common.h"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -21,30 +23,14 @@ constant constexpr uint kNcFp8BN = 64u;
 constant constexpr uint kNcFp8BK = 64u;
 
 static inline void nc_fp8_decode_u4_to_bf16(uint4 wv, thread uint4& lo8, thread uint4& hi8) {
-    const ushort b0  = kNcE4m3Bf16Lut[wv.x & 0xFFu];
-    const ushort b1  = kNcE4m3Bf16Lut[(wv.x >> 8) & 0xFFu];
-    const ushort b2  = kNcE4m3Bf16Lut[(wv.x >> 16) & 0xFFu];
-    const ushort b3  = kNcE4m3Bf16Lut[wv.x >> 24];
-    const ushort b4  = kNcE4m3Bf16Lut[wv.y & 0xFFu];
-    const ushort b5  = kNcE4m3Bf16Lut[(wv.y >> 8) & 0xFFu];
-    const ushort b6  = kNcE4m3Bf16Lut[(wv.y >> 16) & 0xFFu];
-    const ushort b7  = kNcE4m3Bf16Lut[wv.y >> 24];
-    const ushort b8  = kNcE4m3Bf16Lut[wv.z & 0xFFu];
-    const ushort b9  = kNcE4m3Bf16Lut[(wv.z >> 8) & 0xFFu];
-    const ushort b10 = kNcE4m3Bf16Lut[(wv.z >> 16) & 0xFFu];
-    const ushort b11 = kNcE4m3Bf16Lut[wv.z >> 24];
-    const ushort b12 = kNcE4m3Bf16Lut[wv.w & 0xFFu];
-    const ushort b13 = kNcE4m3Bf16Lut[(wv.w >> 8) & 0xFFu];
-    const ushort b14 = kNcE4m3Bf16Lut[(wv.w >> 16) & 0xFFu];
-    const ushort b15 = kNcE4m3Bf16Lut[wv.w >> 24];
-    lo8 = uint4(uint(b0)  | (uint(b1)  << 16), uint(b2)  | (uint(b3)  << 16),
-                uint(b4)  | (uint(b5)  << 16), uint(b6)  | (uint(b7)  << 16));
-    hi8 = uint4(uint(b8)  | (uint(b9)  << 16), uint(b10) | (uint(b11) << 16),
-                uint(b12) | (uint(b13) << 16), uint(b14) | (uint(b15) << 16));
+    lo8 = uint4(nc_e4m3x2_to_bf16x2(wv.x), nc_e4m3x2_to_bf16x2(wv.x >> 16),
+                nc_e4m3x2_to_bf16x2(wv.y), nc_e4m3x2_to_bf16x2(wv.y >> 16));
+    hi8 = uint4(nc_e4m3x2_to_bf16x2(wv.z), nc_e4m3x2_to_bf16x2(wv.z >> 16),
+                nc_e4m3x2_to_bf16x2(wv.w), nc_e4m3x2_to_bf16x2(wv.w >> 16));
 }
 
-// Fast aligned decode of one [64 x 64] FP8 tile into threadgroup bfloat [64][64] (K % 64 == 0).
-// 128 threads x 2 iterations x 16 weights = 4096 weights.
+// Fast aligned SWAR decode of one [64 x 64] FP8 tile into threadgroup bfloat [64][64] (K % 64 == 0).
+// 128 threads x 2 iterations x 16 weights = 4096 weights (zero LUT gathers!).
 static inline void nc_fp8_decode_tile64_aligned(
     threadgroup bfloat* wt,
     device const uchar* W,
@@ -71,7 +57,7 @@ static inline void nc_fp8_decode_tile64_aligned(
     }
 }
 
-// General decode for partial K tiles or non-64-aligned K (kc <= 64).
+// General LUT-free decode for partial K tiles or non-64-aligned K (kc <= 64).
 static inline void nc_fp8_decode_tile64_general(
     threadgroup bfloat* wt,
     device const uchar* W,
@@ -87,7 +73,7 @@ static inline void nc_fp8_decode_tile64_general(
         const uint col = u & 63u;
         ushort bf = 0u;
         if (nr < ncols && col < kc) {
-            bf = kNcE4m3Bf16Lut[W[ulong(n0 + nr) * K + k0 + col]];
+            bf = nc_e4m3_to_bf16_bits(W[ulong(n0 + nr) * K + k0 + col]);
         }
         wt[u] = as_type<bfloat>(bf);
     }
@@ -95,12 +81,12 @@ static inline void nc_fp8_decode_tile64_general(
 
 template <typename CT>
 static inline void nc_fp8_nax_epilogue(
-    thread CT&               ct,
-    threadgroup const float* tg_scale,
-    device void*             y,
+    thread CT&                 ct,
+    threadgroup const float*   tg_scale,
+    device void*               y,
     thread const NcGemvParams& p,
-    uint                     m0,
-    uint                     n0)
+    uint                       m0,
+    uint                       n0)
 {
     _Pragma("clang loop unroll(full)")
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
@@ -188,57 +174,21 @@ static inline void nc_fp8_gemm_nax_impl(
     }
 }
 
-// Grid: (ceil(N / 64), ceil(M / 64)) x 128 threads (4 simdgroups)
-kernel void nc_fp8_gemm_nax_64x64(
-    device bfloat*         X         [[buffer(0)]],
-    device const uchar*    W         [[buffer(1)]],
-    device const float*    row_scale [[buffer(2)]],
-    device void*           Y         [[buffer(3)]],
-    constant NcGemvParams& p         [[buffer(4)]],
-    uint2                  tg        [[threadgroup_position_in_grid]],
-    uint                   tid       [[thread_index_in_threadgroup]])
-{
-    threadgroup bfloat wt[kNcFp8BN * kNcFp8BK];
-    threadgroup float  tg_scale[kNcFp8BN];
-    const NcGemvParams lp = p;
-    nc_fp8_gemm_nax_impl<64>(X, W, row_scale, Y, lp, tg, wt, tg_scale, tid);
-}
-
-// Grid: (ceil(N / 64), ceil(M / 16)) x 128 threads (4 simdgroups)
-kernel void nc_fp8_gemm_nax_16x64(
-    device bfloat*         X         [[buffer(0)]],
-    device const uchar*    W         [[buffer(1)]],
-    device const float*    row_scale [[buffer(2)]],
-    device void*           Y         [[buffer(3)]],
-    constant NcGemvParams& p         [[buffer(4)]],
-    uint2                  tg        [[threadgroup_position_in_grid]],
-    uint                   tid       [[thread_index_in_threadgroup]])
-{
-    threadgroup bfloat wt[kNcFp8BN * kNcFp8BK];
-    threadgroup float  tg_scale[kNcFp8BN];
-    const NcGemvParams lp = p;
-    nc_fp8_gemm_nax_impl<16>(X, W, row_scale, Y, lp, tg, wt, tg_scale, tid);
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Tile-reuse prefill kernel (M >= 128, K % 64 == 0): 128x64 per threadgroup (4 simdgroups x 32x64).
-// Double-buffered `wt[2][64 * 64]` (16 KiB) decodes each 64x64 FP8 tile ONCE and reuses it across all 4
-// simdgroups (1 barrier per K=64 chunk). Grid: (ceil(N / 64), ceil(M / 128)) x 128 threads.
-// ---------------------------------------------------------------------------------------------------------
-kernel void nc_fp8_gemm_nax_reuse_128x64(
-    device bfloat*         X         [[buffer(0)]],
-    device const uchar*    W         [[buffer(1)]],
-    device const float*    row_scale [[buffer(2)]],
-    device void*           Y         [[buffer(3)]],
-    constant NcGemvParams& p         [[buffer(4)]],
-    uint2                  tg        [[threadgroup_position_in_grid]],
-    uint                   tid       [[thread_index_in_threadgroup]],
-    uint                   sg        [[simdgroup_index_in_threadgroup]])
+// Shared double-buffered 128x64 tile-reuse implementation (`wt` holds `2 * 64 * 64` bfloats = 16 KiB,
+// `1` barrier per K=64 chunk, `4 x execution_simdgroup` `32x64` reuse). Requires `p.k % 64 == 0`.
+static inline void nc_fp8_gemm_nax_reuse_128x64_impl(
+    device bfloat*             X,
+    device const uchar*        W,
+    device const float*        row_scale,
+    device void*               Y,
+    thread const NcGemvParams& p,
+    uint2                      tg,
+    threadgroup bfloat*        wt,
+    threadgroup float*         tg_scale,
+    uint                       tid,
+    uint                       sg)
 {
     constexpr uint TILE = kNcFp8BN * kNcFp8BK;
-    threadgroup bfloat wt[2u * TILE];
-    threadgroup float  tg_scale[kNcFp8BN];
-
     const uint n0 = tg.x * kNcFp8BN;
     const uint mb = tg.y * 128u;
     if (n0 >= p.n || mb >= p.rows) return;
@@ -279,9 +229,58 @@ kernel void nc_fp8_gemm_nax_reuse_128x64(
         }
     }
     if (live) {
-        const NcGemvParams lp = p;
-        nc_fp8_nax_epilogue(acc, tg_scale, Y, lp, m0, n0);
+        nc_fp8_nax_epilogue(acc, tg_scale, Y, p, m0, n0);
     }
+}
+
+// Grid: (ceil(N / 64), ceil(M / 64)) x 128 threads (4 simdgroups)
+kernel void nc_fp8_gemm_nax_64x64(
+    device bfloat*         X         [[buffer(0)]],
+    device const uchar*    W         [[buffer(1)]],
+    device const float*    row_scale [[buffer(2)]],
+    device void*           Y         [[buffer(3)]],
+    constant NcGemvParams& p         [[buffer(4)]],
+    uint2                  tg        [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup bfloat wt[kNcFp8BN * kNcFp8BK];
+    threadgroup float  tg_scale[kNcFp8BN];
+    const NcGemvParams lp = p;
+    nc_fp8_gemm_nax_impl<64>(X, W, row_scale, Y, lp, tg, wt, tg_scale, tid);
+}
+
+// Grid: (ceil(N / 64), ceil(M / 16)) x 128 threads (4 simdgroups)
+kernel void nc_fp8_gemm_nax_16x64(
+    device bfloat*         X         [[buffer(0)]],
+    device const uchar*    W         [[buffer(1)]],
+    device const float*    row_scale [[buffer(2)]],
+    device void*           Y         [[buffer(3)]],
+    constant NcGemvParams& p         [[buffer(4)]],
+    uint2                  tg        [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup bfloat wt[kNcFp8BN * kNcFp8BK];
+    threadgroup float  tg_scale[kNcFp8BN];
+    const NcGemvParams lp = p;
+    nc_fp8_gemm_nax_impl<16>(X, W, row_scale, Y, lp, tg, wt, tg_scale, tid);
+}
+
+// Grid: (ceil(N / 64), ceil(M / 128)) x 128 threads (4 simdgroups x 32x64)
+kernel void nc_fp8_gemm_nax_reuse_128x64(
+    device bfloat*         X         [[buffer(0)]],
+    device const uchar*    W         [[buffer(1)]],
+    device const float*    row_scale [[buffer(2)]],
+    device void*           Y         [[buffer(3)]],
+    constant NcGemvParams& p         [[buffer(4)]],
+    uint2                  tg        [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]],
+    uint                   sg        [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint TILE = kNcFp8BN * kNcFp8BK;
+    threadgroup bfloat wt[2u * TILE];
+    threadgroup float  tg_scale[kNcFp8BN];
+    const NcGemvParams lp = p;
+    nc_fp8_gemm_nax_reuse_128x64_impl(X, W, row_scale, Y, lp, tg, wt, tg_scale, tid, sg);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -289,6 +288,49 @@ kernel void nc_fp8_gemm_nax_reuse_128x64(
 // conv input and gate into [rows, n_gate]. (Tiny BF16 w_decay & w_beta launch alongside in the same stage.)
 // Grid: (sum_{i=0..3} ceil(n_i / 64), ceil(rows / BM)) x 128 threads
 // ---------------------------------------------------------------------------------------------------------
+static inline bool nc_fp8_gdp_proj_select(
+    constant NcGdpProjParams& p,
+    uint                      tg_x,
+    device const uchar*       Wq,
+    device const uchar*       Wk,
+    device const uchar*       Wv,
+    device const uchar*       Wg,
+    device const float*       Sq,
+    device const float*       Sk,
+    device const float*       Sv,
+    device const float*       Sg,
+    device ushort*            qkv,
+    device ushort*            gate,
+    thread device const uchar*& W,
+    thread device const float*& S,
+    thread device ushort*&      Y,
+    thread NcGemvParams&        lp,
+    thread uint&                nt)
+{
+    const uint qkv_stride = p.n_q + p.n_k + p.n_v;
+    const uint n[4] = {p.n_q, p.n_k, p.n_v, p.n_gate};
+    nt = tg_x;
+    uint which = 0u;
+    while (which < 4u && nt >= (n[which] + 63u) / 64u) {
+        nt -= (n[which] + 63u) / 64u;
+        ++which;
+    }
+    if (which >= 4u) return false;
+
+    W = Wq;
+    S = Sq;
+    Y = qkv;
+    uint ys = qkv_stride;
+    switch (which) {
+        case 0u: break;
+        case 1u: W = Wk; S = Sk; Y = qkv + p.n_q; break;
+        case 2u: W = Wv; S = Sv; Y = qkv + p.n_q + p.n_k; break;
+        default: W = Wg; S = Sg; Y = gate; ys = p.n_gate; break;
+    }
+    lp = NcGemvParams{n[which], p.k, p.rows, p.k, ys, 0u, 0u, 0u};
+    return true;
+}
+
 template <int BM>
 static inline void nc_fp8_gdp_proj_fused_impl(
     device bfloat*            X,
@@ -308,27 +350,12 @@ static inline void nc_fp8_gdp_proj_fused_impl(
     threadgroup float*        tg_scale,
     uint                      tid)
 {
-    const uint qkv_stride = p.n_q + p.n_k + p.n_v;
-    const uint n[4] = {p.n_q, p.n_k, p.n_v, p.n_gate};
-    uint nt = tg.x;
-    uint which = 0u;
-    while (which < 4u && nt >= (n[which] + 63u) / 64u) {
-        nt -= (n[which] + 63u) / 64u;
-        ++which;
-    }
-    if (which >= 4u) return;
-
-    device const uchar* W = Wq;
-    device const float* S = Sq;
-    device ushort*      Y = qkv;
-    uint ys = qkv_stride;
-    switch (which) {
-        case 0u: break;
-        case 1u: W = Wk; S = Sk; Y = qkv + p.n_q; break;
-        case 2u: W = Wv; S = Sv; Y = qkv + p.n_q + p.n_k; break;
-        default: W = Wg; S = Sg; Y = gate; ys = p.n_gate; break;
-    }
-    const NcGemvParams lp = {n[which], p.k, p.rows, p.k, ys, 0u, 0u, 0u};
+    device const uchar* W = nullptr;
+    device const float* S = nullptr;
+    device ushort*      Y = nullptr;
+    NcGemvParams        lp{};
+    uint                nt = 0u;
+    if (!nc_fp8_gdp_proj_select(p, tg.x, Wq, Wk, Wv, Wg, Sq, Sk, Sv, Sg, qkv, gate, W, S, Y, lp, nt)) return;
     nc_fp8_gemm_nax_impl<BM>(X, W, S, reinterpret_cast<device void*>(Y), lp, uint2(nt, tg.y), wt, tg_scale, tid);
 }
 
@@ -352,6 +379,24 @@ kernel void nc_fp8_gdp_proj_fused_nax_16x64(NC_FP8_GDP_FUSED_ARGS) {
     threadgroup bfloat wt[kNcFp8BN * kNcFp8BK];
     threadgroup float  tg_scale[kNcFp8BN];
     nc_fp8_gdp_proj_fused_impl<16>(X, Wq, Wk, Wv, Wg, Sq, Sk, Sv, Sg, qkv, gate, p, tg, wt, tg_scale, tid);
+}
+
+// Wave 9 (`DYNAMO_NO_NC_W9_GDP_NAX_REUSE=1` rollback): double-buffered 128x64 M-tile reuse for fused FP8 GDP
+// projections when M >= 128 and K % 64 == 0 (0-bit identical to 4 separate `nc_fp8_gemm_nax_reuse_128x64` + pack!).
+kernel void nc_fp8_gdp_proj_fused_nax_reuse_128x64(
+    NC_FP8_GDP_FUSED_ARGS,
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint TILE = kNcFp8BN * kNcFp8BK;
+    threadgroup bfloat wt[2u * TILE];
+    threadgroup float  tg_scale[kNcFp8BN];
+    device const uchar* W = nullptr;
+    device const float* S = nullptr;
+    device ushort*      Y = nullptr;
+    NcGemvParams        lp{};
+    uint                nt = 0u;
+    if (!nc_fp8_gdp_proj_select(p, tg.x, Wq, Wk, Wv, Wg, Sq, Sk, Sv, Sg, qkv, gate, W, S, Y, lp, nt)) return;
+    nc_fp8_gemm_nax_reuse_128x64_impl(X, W, S, reinterpret_cast<device void*>(Y), lp, uint2(nt, tg.y), wt, tg_scale, tid, sg);
 }
 
 #undef NC_FP8_GDP_FUSED_ARGS

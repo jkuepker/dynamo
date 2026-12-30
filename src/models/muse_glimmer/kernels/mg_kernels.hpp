@@ -83,6 +83,8 @@ enum class MgKernel : uint32_t {
     NaxBf16LutBm16,
     NaxBf16LutBm64,
     NaxBf16LutReuseBm128,
+    NaxBf16LutReuseBm256,
+    NaxSwigluReuseBm128,
     Count
 };
 
@@ -117,6 +119,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_nvfp4_nax_bf16_lut_bm16",
     "mg_nvfp4_nax_bf16_lut_bm64",
     "mg_nvfp4_nax_bf16_lut_reuse_bm128",
+    "mg_nvfp4_nax_bf16_lut_reuse_bm256",
+    "mg_nvfp4_nax_swiglu_reuse_bm128",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -252,6 +256,12 @@ public:
     // bm64 kernel). init() turns it off when DYNAMO_NO_MG_W7_TILE_REUSE is set.
     bool tile_reuse() const noexcept { return tile_reuse_; }
     void set_tile_reuse(bool on) noexcept { tile_reuse_ = on; }
+    // Wave 9 (opt-in default OFF: 256T/TG cuts M5 Max occupancy vs W7 BM=128):
+    //   enabled via DYNAMO_MG_W9_BM256=1 / DYNAMO_MG_W9_SWIGLU_NAX=1 (NO_ overrides).
+    bool bm256() const noexcept { return bm256_; }
+    void set_bm256(bool on) noexcept { bm256_ = on; }
+    bool swiglu_nax() const noexcept { return swiglu_nax_; }
+    void set_swiglu_nax(bool on) noexcept { swiglu_nax_ = on; }
     const MetalPipeline& pipeline(MgKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
 
     // ---- NVFP4 embed / GEMV / NAX GEMM ----------------------------------------------------------------------
@@ -282,6 +292,9 @@ public:
     Status nvfp4_prefill(MetalCommandStream& s, NaxPath path, const BufferView& x, uint32_t m, uint32_t x_stride,
                          const NvFp4Weight& w, const BufferView& y, const BufferView& xh, const BufferView& rscale,
                          uint32_t y_stride = 0, bool out_f32 = false);
+    // Wave 9 fused gate + up + SwiGLU NAX prefill GEMM: y[m, n] = rb(silu(x @ gate^T * gs_g) * (x @ up^T * gs_u)).
+    Status nax_swiglu(MetalCommandStream& s, const BufferView& x, uint32_t m, uint32_t x_stride,
+                      const NvFp4Weight& gate, const NvFp4Weight& up, const BufferView& y, uint32_t y_stride = 0);
 
     // ---- norms / activations ----------------------------------------------------------------------------------
     Status rmsnorm(MetalCommandStream& s, NormMode mode, const BufferView& x, const BufferView& w,
@@ -360,6 +373,8 @@ private:
     bool ready_ = false;
     bool fast_gemv_ = true;
     bool tile_reuse_ = true;
+    bool bm256_ = false;
+    bool swiglu_nax_ = false;
 };
 
 } // namespace dynamo::muse_glimmer

@@ -220,8 +220,10 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     g->moe_exact_rows_  = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsLegacy);
     g->moe_chunk_rows_  = g->moe_exact_rows_;
     if (g->w7_.moe_chunk) {
-        g->moe_chunk_rows_ = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsW7);
-        g->moe_win_tiles_  = nc_moe_window_tiles(kNcMoeInterWindowBytes, g->cfg_.expert_hidden_dim);
+        const uint32_t chunk_cap = g->w7_.w9_moe_chunk4k ? kNcMoeChunkRowsW9 : kNcMoeChunkRowsW7;
+        const uint32_t tile_m    = g->kernels_.moe_nax_tile_m(g->cfg_.expert_latent_dim, g->cfg_.expert_hidden_dim);
+        g->moe_chunk_rows_ = std::min<uint32_t>(g->max_tokens_, chunk_cap);
+        g->moe_win_tiles_  = nc_moe_window_tiles(kNcMoeInterWindowBytes, g->cfg_.expert_hidden_dim, tile_m);
     }
     g->idx_chunk_rows_  = std::min<uint32_t>(g->max_tokens_, 64u);
     g->idx_topk_rows_   = g->w7_.dsa_nax ? std::min<uint32_t>(g->max_tokens_, kNcDsaNaxChunkRows)
@@ -238,7 +240,10 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     NCG_TRY(NcStatePool::create(*g->dev_, g->cfg_, max_slots, max_model_len, page_tokens,
                                 cfg.ram_cache_max_bytes, g->mtp_depth_, &g->pool_, popts));
     NCG_TRY(g->alloc_workspace());
-    if (g->mtp_enabled_ && g->w7_.mtp_int4 && !g->w7_.trunk_fp8) NCG_TRY(g->build_draft_head());
+    const bool want_draft_int4 = g->w7_.trunk_fp8
+        ? (g->w7_.w9_fp8_draft_head && !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MTP_INT4_HEAD"))
+        : g->w7_.mtp_int4;
+    if (g->mtp_enabled_ && want_draft_int4) NCG_TRY(g->build_draft_head());
     *out = std::move(g);
     return Status::Ok();
 }
@@ -295,11 +300,12 @@ Status NemoChonkGraph::alloc_workspace() {
         NCG_TRY(alloc(T * cfg_.moe_topk * 4u, &ws_topk_w_));
         NCG_TRY(alloc(T * cfg_.expert_latent_dim * 2u, &ws_moe_z_));
         NCG_TRY(alloc(T * cfg_.expert_latent_dim * 2u, &ws_moe_y_));
+        const uint32_t moe_tm = kernels_.moe_nax_tile_m(cfg_.expert_latent_dim, cfg_.expert_hidden_dim);
         const uint64_t mbytes = std::max(
             nc_moe_workspace_bytes(moe_exact_rows_, cfg_.moe_topk, cfg_.expert_hidden_dim,
                                    cfg_.expert_latent_dim, cfg_.num_experts),
             nc_moe_workspace_bytes(moe_chunk_rows_, cfg_.moe_topk, cfg_.expert_hidden_dim,
-                                   cfg_.expert_latent_dim, cfg_.num_experts, moe_win_tiles_));
+                                   cfg_.expert_latent_dim, cfg_.num_experts, moe_win_tiles_, moe_tm));
         NCG_TRY(dev_->alloc_unwired_shared(align256(mbytes), &ws_moe_scratch_));
     }
 
@@ -334,17 +340,24 @@ Status NemoChonkGraph::alloc_workspace() {
     NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 8u, &desc_replay_));
     NCG_TRY(alloc(uint64_t(kMaxLmEarlyRejectSeeds) * 4u, &desc_seed_ids_));
     NCG_TRY(alloc(uint64_t(kExactMaxRows) * kMaxLmEarlyRejectSeeds * 4u, &ws_seed_logits_));
+    NCG_TRY(alloc(256u, &ws_active_rows_));
     return Status::Ok();
 }
 
 Status NemoChonkGraph::build_draft_head() {
     const uint32_t V = cfg_.vocab_size, D = cfg_.dim;
-    if (D % 32u != 0u || weights_->output.is_fp8) return Status::Ok();  // keep drafting with the native/FP8 head
+    if (D % 32u != 0u) return Status::Ok();
+    if (weights_->output.is_fp8 && !w7_.w9_fp8_draft_head) return Status::Ok();
     NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * D / 2u), &draft_blocks_));
     NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * (D / 32u) * 2u), &draft_scales_));
     uint64_t ev = 0;
     NCG_TRY(stream_->begin_frame());
-    kernels_.draft_head_quantize(*stream_, weights_->output.data, draft_blocks_.view(), draft_scales_.view(), V, D);
+    if (weights_->output.is_fp8) {
+        kernels_.draft_head_quantize_fp8(*stream_, weights_->output.data, weights_->output.scales,
+                                         draft_blocks_.view(), draft_scales_.view(), V, D);
+    } else {
+        kernels_.draft_head_quantize(*stream_, weights_->output.data, draft_blocks_.view(), draft_scales_.view(), V, D);
+    }
     NCG_TRY(stream_->commit(&ev));
     return stream_->wait_event(ev);
 }
@@ -837,6 +850,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         R_logits <= kExactMaxRows &&
         R_logits == static_cast<uint32_t>(seqs[0].tokens.size());
 
+    bool used_device_early_reject = false;
     if (R_logits > 0) {
         kernels_.gather_rows_bf16(st, ws_h_final_.view(), T, BufferView{}, 0u,
                                   desc_src_code_.view(), ws_logit_in_.view(), R_logits, D);
@@ -851,39 +865,72 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
                 std::span<int32_t>(seed_ptr, kMaxLmEarlyRejectSeeds));
 
             if (num_seeds > 0u) {
-                kernels_.lm_head_seed_dots(st, ws_logit_in_.view(), weights_->output,
-                                           desc_seed_ids_.view(), ws_seed_logits_.view(),
-                                           K_draft, cfg_.vocab_size, D, num_seeds);
-                uint64_t ev_seed = 0;
-                NCG_TRY(st.commit(&ev_seed));
-                NCG_TRY(st.wait_event(ev_seed));
+                if (weights_->output.is_fp8 && w7_.w9_no_sync_reject) {
+                    // Wave 9 zero-sync device-side early-reject: evaluates `ws_active_rows_` on-device and
+                    // predicates `lm_head` + `argmax_f32` in the same command buffer (0 mid-verify CPU sync!).
+                    used_device_early_reject = true;
+                    kernels_.fp8_lm_head_seed_dots(st, ws_logit_in_.view(), weights_->output.data,
+                                                   weights_->output.scales, desc_seed_ids_.view(),
+                                                   ws_seed_logits_.view(), K_draft, cfg_.vocab_size, D, num_seeds);
+                    st.stage_barrier(StageBarrier::DispatchToDispatch);
+                    kernels_.fp8_early_reject_eval(st, ws_seed_logits_.view(), desc_seed_ids_.view(),
+                                                   ws_active_rows_.view(), draft_ids, num_seeds, R_logits);
+                    st.stage_barrier(StageBarrier::DispatchToDispatch);
+                    kernels_.fp8_lm_head_active(st, ws_logit_in_.view(), weights_->output.data,
+                                                weights_->output.scales, ws_logits_.view(),
+                                                ws_active_rows_.view(), R_logits, cfg_.vocab_size, D);
+                    if (greedy_only) {
+                        st.stage_barrier(StageBarrier::DispatchToDispatch);
+                        kernels_.argmax_f32_active(st, ws_logits_.view(), ws_argmax_.view(),
+                                                   ws_active_rows_.view(), R_logits, cfg_.vocab_size);
+                    }
+                } else {
+                    kernels_.lm_head_seed_dots(st, ws_logit_in_.view(), weights_->output,
+                                               desc_seed_ids_.view(), ws_seed_logits_.view(),
+                                               K_draft, cfg_.vocab_size, D, num_seeds);
+                    uint64_t ev_seed = 0;
+                    NCG_TRY(st.commit(&ev_seed));
+                    NCG_TRY(st.wait_event(ev_seed));
 
-                const auto* seed_lg = static_cast<const float*>(ws_seed_logits_.host_ptr);
-                active_logit_rows = nc_eval_early_reject_rows(
-                    seed_lg, std::span<const int32_t>(seed_ptr, num_seeds), draft_ids, R_logits);
-                ++early_reject_checks_;
-                if (active_logit_rows < R_logits) {
-                    ++early_reject_triggers_;
-                    early_reject_saved_rows_ += (R_logits - active_logit_rows);
+                    const auto* seed_lg = static_cast<const float*>(ws_seed_logits_.host_ptr);
+                    active_logit_rows = nc_eval_early_reject_rows(
+                        seed_lg, std::span<const int32_t>(seed_ptr, num_seeds), draft_ids, R_logits);
+                    ++early_reject_checks_;
+                    if (active_logit_rows < R_logits) {
+                        ++early_reject_triggers_;
+                        early_reject_saved_rows_ += (R_logits - active_logit_rows);
+                    }
+
+                    NCG_TRY(st.begin_frame());
                 }
-
-                NCG_TRY(st.begin_frame());
             }
         }
 
-        // LM head: always exact rows-exact GEMV when force_rows_exact or active_logit_rows <= 4
-        kernels_.linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
-                        active_logit_rows, cfg_.vocab_size, D, /*out_f32=*/true,
-                        exact_rows || (active_logit_rows <= kExactMaxRows));
-        if (greedy_only) {
-            st.stage_barrier(StageBarrier::DispatchToDispatch);
-            kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), active_logit_rows, cfg_.vocab_size);
+        if (!used_device_early_reject) {
+            // LM head: always exact rows-exact GEMV when force_rows_exact or active_logit_rows <= 4
+            kernels_.linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
+                            active_logit_rows, cfg_.vocab_size, D, /*out_f32=*/true,
+                            exact_rows || (active_logit_rows <= kExactMaxRows));
+            if (greedy_only) {
+                st.stage_barrier(StageBarrier::DispatchToDispatch);
+                kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), active_logit_rows, cfg_.vocab_size);
+            }
         }
     }
 
     uint64_t ev = 0;
     NCG_TRY(st.commit(&ev));
     NCG_TRY(st.wait_event(ev));
+
+    if (used_device_early_reject) {
+        const uint32_t dev_rows = *static_cast<const uint32_t*>(ws_active_rows_.host_ptr);
+        active_logit_rows = std::clamp<uint32_t>(dev_rows, 1u, R_logits);
+        ++early_reject_checks_;
+        if (active_logit_rows < R_logits) {
+            ++early_reject_triggers_;
+            early_reject_saved_rows_ += (R_logits - active_logit_rows);
+        }
+    }
 
     NCG_TRY(prof_.take_status());
     prof_.finish(st, NcPhase::LmHead, T);

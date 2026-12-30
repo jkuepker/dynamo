@@ -135,6 +135,8 @@ struct MuseGlimmerEngine::Impl {
     std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true}, early_reject{false};
     // Wave 7 (rollbacks DYNAMO_NO_MG_W7_{BATCH_NAX,PREFILL_DRAIN,BATCH_SPEC,SAMPLED_TREE}=1, latched at init).
     bool         batch_nax = false, prefill_drain = true, batch_spec = true, sampled_tree = true;
+    // Wave 9 (opt-in default OFF via DYNAMO_MG_W9_{BM256,SWIGLU_NAX}=1, latched at init).
+    bool         swiglu_nax = false;
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Batched-spec payoff gate: drafting is sequential, so a low-acceptance batch is far slower than batched decode.
@@ -312,7 +314,8 @@ struct MuseGlimmerEngine::Impl {
                                  kCodecLayoutVersion,
                                  mc.window,
                                  rg.capacity,
-                                 prefill_nax.load() ? 1u : 0u};  // NAX prompt passes change cached KV numerics
+                                 (prefill_nax.load() ? 1u : 0u) |
+                                     (prefill_nax.load() && swiglu_nax ? 2u : 0u)};  // NAX prompt passes change cached KV numerics
         h.update(ints, sizeof(ints));
         h.update(info.model_fp.data(), info.model_fp.size());
         const Hash256 js = format::blake3_hash(info.json_meta.data(), info.json_meta.size());
@@ -357,6 +360,7 @@ struct MuseGlimmerEngine::Impl {
         prefill_drain = !env_on("DYNAMO_NO_MG_W7_PREFILL_DRAIN");
         batch_spec = !env_on("DYNAMO_NO_MG_W7_BATCH_SPEC");
         sampled_tree = !env_on("DYNAMO_NO_MG_W7_SAMPLED_TREE");
+        swiglu_nax = kern.swiglu_nax();
 
         BundleLoadOptions lo{};
         lo.wire_weights_on_start = cfg.wire_weights_on_start;
@@ -651,16 +655,20 @@ struct MuseGlimmerEngine::Impl {
                                  mc.rms_eps));
             MG_TRY(pmark(Phase::Attn));
             barrier();
-            if (nax) {
-                MG_TRY(linear(true, sc.xn.view(), R, H, L.gate, sc.mg.view()));
-                MG_TRY(linear(true, sc.xn.view(), R, H, L.up, sc.mu.view()));
+            if (nax && swiglu_nax && R >= kNaxMinRows) {
+                MG_TRY(k.nax_swiglu(s, sc.xn.view(), R, H, L.gate, L.up, sc.act.view()));
             } else {
-                const NvFp4Weight mats[2] = {L.gate, L.up};
-                const BufferView ys[2] = {sc.mg.view(), sc.mu.view()};
-                MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, mats, ys, 2));
+                if (nax) {
+                    MG_TRY(linear(true, sc.xn.view(), R, H, L.gate, sc.mg.view()));
+                    MG_TRY(linear(true, sc.xn.view(), R, H, L.up, sc.mu.view()));
+                } else {
+                    const NvFp4Weight mats[2] = {L.gate, L.up};
+                    const BufferView ys[2] = {sc.mg.view(), sc.mu.view()};
+                    MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, mats, ys, 2));
+                }
+                barrier();
+                MG_TRY(k.swiglu(s, sc.mg.view(), sc.mu.view(), sc.act.view(), R, I));
             }
-            barrier();
-            MG_TRY(k.swiglu(s, sc.mg.view(), sc.mu.view(), sc.act.view(), R, I));
             barrier();
             MG_TRY(linear(nax, sc.act.view(), R, I, L.down, sc.md.view()));
             barrier();

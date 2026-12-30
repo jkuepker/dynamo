@@ -205,7 +205,7 @@ private:
     // Step descriptors (CPU-written unified memory, zero H2D copy)
     MetalBuffer desc_tok_ids_, desc_tok_pos_, desc_tok_slot_, desc_tok_state_out_;
     MetalBuffer desc_cu_seqlens_, desc_seq_state_in_, desc_src_code_, desc_draft_code_;
-    MetalBuffer desc_seed_ids_, ws_seed_logits_;
+    MetalBuffer desc_seed_ids_, ws_seed_logits_, ws_active_rows_;
 
     uint32_t last_trunk_rows_   = 0;
     uint32_t last_mtp_rows_     = 0;

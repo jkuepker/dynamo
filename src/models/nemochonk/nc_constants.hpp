@@ -166,9 +166,17 @@ struct NcW7Flags {
     bool batch_nax    = true;  // NAX decode at >= kNcBatchNaxMinSeqs sequences
     bool batch_cc     = true;  // context-copy speculation with 2 .. kNcBatchNaxMinSeqs - 1 sequences
     bool mtp_chain    = true;  // greedy MTP depths in one command buffer
-    bool mtp_int4     = false; // INT4 lm_head copy for drafting (opt-in: extra wired memory, gain unproven)
+    bool mtp_int4     = false; // INT4 lm_head copy for drafting (opt-in on BF16 trunk)
     bool moe_s2_1pass = false; // stage 2 without the low BF16 half of `inter` (opt-in: changes prefill bits)
     bool trunk_fp8    = false; // Wave 8: load-time per-row FP8 E4M3 trunk + lm_head (opt-in, default OFF)
+
+    // Wave 9 rollback flags (all default ON; disabled via DYNAMO_NO_NC_W9_*=1).
+    bool w9_fp8_r4         = true; // 16 KiB tg_x + NR=4 + LUT-free bit-manip FP8 GEMV r4
+    bool w9_fp8_draft_head = true; // INT4-g32 draft head built from FP8 `output` when `trunk_fp8` is ON
+    bool w9_no_sync_reject = true; // device-side `d_active_rows` early-reject (no mid-verify CPU sync)
+    bool w9_gdp_nax_reuse  = true; // 128x64 double-buffered reuse + SWAR decode for fused FP8 GDP NAX
+    bool w9_moe_chunk4k    = true; // 4096-row MoE NAX bucketing (falls back to 1024 when disabled)
+    bool w9_moe_nax64      = true; // double-buffered BM=64, BN=64, BK=64 MoE NAX (falls back to W7 BM=32)
 
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
@@ -189,18 +197,27 @@ struct NcW7Flags {
         f.mtp_int4     = opt_in("DYNAMO_NC_W7_MTP_INT4_HEAD", "DYNAMO_NO_NC_W7_MTP_INT4_HEAD");
         f.moe_s2_1pass = opt_in("DYNAMO_NC_W7_MOE_S2_1PASS", "DYNAMO_NO_NC_W7_MOE_S2_1PASS");
         f.trunk_fp8    = opt_in("DYNAMO_NC_W8_TRUNK_FP8", "DYNAMO_NO_NC_W8_TRUNK_FP8");
+
+        f.w9_fp8_r4         = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_FP8_R4");
+        f.w9_fp8_draft_head = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_FP8_DRAFT_HEAD");
+        f.w9_no_sync_reject = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_NO_SYNC_REJECT");
+        f.w9_gdp_nax_reuse  = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_GDP_NAX_REUSE");
+        f.w9_moe_chunk4k    = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_CHUNK4K");
+        f.w9_moe_nax64      = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_NAX64");
         return f;
     }
 
     // Flags that can change prefill bits, for the prefix-cache fingerprint.
     uint32_t prefill_bits() const noexcept {
         return (moe_chunk ? 1u : 0u) | (dsa_nax ? 2u : 0u) | (moe_s2_1pass ? 4u : 0u) |
-               (trunk_fp8 ? 8u : 0u);
+               (trunk_fp8 ? 8u : 0u) | (w9_gdp_nax_reuse ? 16u : 0u) |
+               (w9_moe_chunk4k ? 32u : 0u) | (w9_moe_nax64 ? 64u : 0u);
     }
 };
 
 inline constexpr uint32_t kNcMoeChunkRowsLegacy = 256u;
 inline constexpr uint32_t kNcMoeChunkRowsW7     = 1024u;
+inline constexpr uint32_t kNcMoeChunkRowsW9     = 4096u;
 inline constexpr uint64_t kNcMoeInterWindowBytes = 64ull << 20;  // F32 stage-1 output bound
 inline constexpr uint32_t kNcDsaNaxMinRows      = 16u;   // shorter runs stay on the SIMT kernels
 inline constexpr uint32_t kNcBatchNaxMinSeqs    = 8u;

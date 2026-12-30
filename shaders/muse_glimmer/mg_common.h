@@ -205,6 +205,18 @@ struct MgNaxGemmParams {
     mg_u32 _pad3;
 };
 
+// mg_nvfp4_nax_swiglu_reuse_bm128: Y[m, n] = rb(silu((X @ W_gate^T) * gscale_gate) * ((X @ W_up^T) * gscale_up))
+struct MgNaxSwigluParams {
+    mg_u32 m;
+    mg_u32 n;
+    mg_u32 k;
+    mg_u32 x_stride;
+    mg_u32 y_stride;
+    mg_f32 gscale_gate;
+    mg_f32 gscale_up;
+    mg_u32 _pad0;
+};
+
 // KV pool element (page, slot, kvh, d) = ((page * page_tokens + slot) * hkv + kvh) * 128 + d  (ALL ulong);
 //   page = page_table[pos / page_tokens], slot = pos % page_tokens. A linear cache is page_table = {0} with
 //   page_tokens = capacity.
@@ -344,6 +356,7 @@ static_assert(sizeof(MgArgmaxParams) == 16, "MgArgmaxParams layout");
 static_assert(sizeof(MgGemvParams) == 80, "MgGemvParams layout");
 static_assert(sizeof(MgNaxActParams) == 32, "MgNaxActParams layout");
 static_assert(sizeof(MgNaxGemmParams) == 48, "MgNaxGemmParams layout");
+static_assert(sizeof(MgNaxSwigluParams) == 32, "MgNaxSwigluParams layout");
 static_assert(sizeof(MgKvAppendParams) == 16, "MgKvAppendParams layout");
 static_assert(sizeof(MgAttnParams) == 64, "MgAttnParams layout");
 static_assert(sizeof(MgAttnPrefillParams) == 64, "MgAttnPrefillParams layout");

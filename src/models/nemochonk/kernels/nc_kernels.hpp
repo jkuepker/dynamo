@@ -61,6 +61,8 @@ enum class NcKernel : uint32_t {
     Mxfp4MoeBucket,
     Mxfp4MoeNaxStage1,
     Mxfp4MoeNaxStage2,
+    Mxfp4MoeNaxStage1W7,
+    Mxfp4MoeNaxStage2W7,
     GdpProjFusedNax64x64,
     GdpProjFusedNax16x64,
     DsaScoreNax,
@@ -71,17 +73,24 @@ enum class NcKernel : uint32_t {
     GdpHouseholderStepTape,
     GdpTapeWrite,
     DraftHeadQuantize,
+    DraftHeadQuantizeFp8,
     DraftHeadGemv,
     Fp8GemvR1,
     Fp8GemvR4,
+    Fp8GemvR4W8,
+    Fp8GemvLmHeadR4,
+    Fp8GemvLmHeadR4W8,
     Fp8GemvSparseR1,
     Fp8GemvSparseR4,
     Fp8LmHeadSeedDots,
+    Fp8EarlyRejectEval,
+    ArgmaxF32Active,
     Fp8GemmNax64x64,
     Fp8GemmNax16x64,
     Fp8GemmNaxReuse128x64,
     Fp8GdpProjFusedNax64x64,
     Fp8GdpProjFusedNax16x64,
+    Fp8GdpProjFusedNaxReuse128x64,
     Count
 };
 
@@ -121,6 +130,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_mxfp4_moe_bucket",
     "nc_mxfp4_moe_nax_stage1",
     "nc_mxfp4_moe_nax_stage2",
+    "nc_mxfp4_moe_nax_stage1_w7",
+    "nc_mxfp4_moe_nax_stage2_w7",
     "nc_gdp_proj_fused_nax_64x64",
     "nc_gdp_proj_fused_nax_16x64",
     "nc_dsa_score_nax",
@@ -131,48 +142,63 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_gdp_householder_step_tape",
     "nc_gdp_tape_write",
     "nc_draft_head_quantize",
+    "nc_draft_head_quantize_fp8",
     "nc_draft_head_gemv",
     "nc_fp8_gemv_r1",
     "nc_fp8_gemv_r4",
+    "nc_fp8_gemv_r4_w8",
+    "nc_fp8_gemv_lm_head_r4",
+    "nc_fp8_gemv_lm_head_r4_w8",
     "nc_fp8_gemv_sparse_r1",
     "nc_fp8_gemv_sparse_r4",
     "nc_fp8_lm_head_seed_dots",
+    "nc_fp8_early_reject_eval",
+    "nc_argmax_f32_active",
     "nc_fp8_gemm_nax_64x64",
     "nc_fp8_gemm_nax_16x64",
     "nc_fp8_gemm_nax_reuse_128x64",
     "nc_fp8_gdp_proj_fused_nax_64x64",
     "nc_fp8_gdp_proj_fused_nax_16x64",
+    "nc_fp8_gdp_proj_fused_nax_reuse_128x64",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
 
-inline constexpr uint32_t nc_moe_max_tiles(uint32_t num_tokens, uint32_t topk, uint32_t num_experts) noexcept {
-    const uint32_t P = num_tokens * topk;
-    return P / NC_MOE_NAX_TILE_M + (P < num_experts ? P : num_experts);
+inline constexpr uint32_t nc_moe_max_tiles(uint32_t num_tokens, uint32_t topk, uint32_t num_experts,
+                                           uint32_t tile_m = NC_MOE_NAX_TILE_M) noexcept {
+    const uint32_t tm = (tile_m != 0u) ? tile_m : NC_MOE_NAX_TILE_M_W7;
+    const uint32_t P  = num_tokens * topk;
+    return P / tm + (P < num_experts ? P : num_experts);
 }
 
-// Tiles per bounded `inter` window for a byte budget (each tile holds 32 F32 rows of n_inter).
-inline constexpr uint32_t nc_moe_window_tiles(uint64_t budget_bytes, uint32_t n_inter) noexcept {
-    const uint64_t t = budget_bytes / (uint64_t(NC_MOE_NAX_TILE_M) * n_inter * 4u);
+// Tiles per bounded `inter` window for a byte budget (each tile holds `tile_m` 4-byte rows of n_inter).
+inline constexpr uint32_t nc_moe_window_tiles(uint64_t budget_bytes, uint32_t n_inter,
+                                              uint32_t tile_m = NC_MOE_NAX_TILE_M) noexcept {
+    const uint32_t tm = (tile_m != 0u) ? tile_m : NC_MOE_NAX_TILE_M_W7;
+    const uint64_t t  = budget_bytes / (uint64_t(tm) * n_inter * 4u);
     return t == 0u ? 1u : static_cast<uint32_t>(t);
 }
 
 // Grouped NAX MoE workspace layout (256 B aligned regions):
-//   inter F32 [R, n_inter] | part F32 [P, k_in] | offs U32 [E + 1] | sorted U32 [P] |
+//   inter F32/ushort2 [R, n_inter] | part F32 [P, k_in] | offs U32 [E + 1] | sorted U32 [P] |
 //   tiles uint2 [max_tiles] | meta U32 [4] | ind U32 [6 * num_windows]
-// R = P when `win_tiles == 0`, else min(win_tiles, max_tiles) * 32. The rows-exact path needs R = P.
+// R = P when `win_tiles == 0`, else min(win_tiles, max_tiles) * tile_m. Reserves metadata for both BM=32 and BM=64.
 inline constexpr uint64_t nc_moe_workspace_bytes(uint32_t num_tokens, uint32_t topk,
                                                  uint32_t n_inter, uint32_t k_in, uint32_t num_experts,
-                                                 uint32_t win_tiles = 0u) noexcept {
-    const uint64_t P  = uint64_t(num_tokens) * topk;
-    const uint64_t mt = nc_moe_max_tiles(num_tokens, topk, num_experts);
-    const uint64_t R  = win_tiles == 0u ? P : (win_tiles < mt ? win_tiles : mt) * NC_MOE_NAX_TILE_M;
-    const uint64_t nw = win_tiles == 0u ? 0u : (mt + win_tiles - 1u) / win_tiles;
+                                                 uint32_t win_tiles = 0u,
+                                                 uint32_t tile_m = NC_MOE_NAX_TILE_M) noexcept {
+    const uint32_t tm    = (tile_m != 0u) ? tile_m : NC_MOE_NAX_TILE_M_W7;
+    const uint64_t P     = uint64_t(num_tokens) * topk;
+    const uint64_t mt    = nc_moe_max_tiles(num_tokens, topk, num_experts, tm);
+    const uint64_t mt_32 = nc_moe_max_tiles(num_tokens, topk, num_experts, NC_MOE_NAX_TILE_M_W7);
+    const uint64_t mt_hi = mt > mt_32 ? mt : mt_32;
+    const uint64_t R     = win_tiles == 0u ? P : (win_tiles < mt ? win_tiles : mt) * tm;
+    const uint64_t nw    = win_tiles == 0u ? 0u : (mt_hi + win_tiles - 1u) / win_tiles;
     return nc_align256(R * n_inter * 4u) +
            nc_align256(P * k_in * 4u) +
            nc_align256((uint64_t(num_experts) + 1u) * 4u) +
            nc_align256(P * 4u) +
-           nc_align256(mt * 8u) +
+           nc_align256(mt_hi * 8u) +
            nc_align256(16u) +
            nc_align256(nw * 24u);
 }
@@ -210,6 +236,17 @@ public:
     Status init(MetalDevice& dev, const EngineConfig& cfg);
     bool   ready() const noexcept { return ready_; }
     const std::string& metallib_path() const noexcept { return metallib_path_; }
+
+    // Latched Wave 9 kernel levers (initialized from DYNAMO_NO_NC_W9_* in init(), mutable for unit A/B tests).
+    bool w9_fp8_r4() const noexcept { return w9_fp8_r4_; }
+    void set_w9_fp8_r4(bool on) noexcept { w9_fp8_r4_ = on; }
+    bool w9_gdp_nax_reuse() const noexcept { return w9_gdp_nax_reuse_; }
+    void set_w9_gdp_nax_reuse(bool on) noexcept { w9_gdp_nax_reuse_ = on; }
+    bool w9_moe_nax64() const noexcept { return w9_moe_nax64_; }
+    void set_w9_moe_nax64(bool on) noexcept { w9_moe_nax64_ = on; }
+    uint32_t moe_nax_tile_m(uint32_t k_in, uint32_t n_inter) const noexcept {
+        return (w9_moe_nax64_ && (k_in % 64u == 0u) && (n_inter % 64u == 0u)) ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7;
+    }
 
     void embed_gather(MetalCommandStream& st, BufferView tok_ids, BufferView embed, BufferView out,
                       uint32_t num_tokens, uint32_t dim, uint32_t vocab_size) const;
@@ -262,6 +299,8 @@ public:
     // INT4 group-32 `lm_head` copy for MTP drafting (k % 32 == 0).
     void draft_head_quantize(MetalCommandStream& st, BufferView w, BufferView blocks, BufferView scales,
                              uint32_t n, uint32_t k) const;
+    void draft_head_quantize_fp8(MetalCommandStream& st, BufferView w_fp8, BufferView row_scale,
+                                 BufferView blocks, BufferView scales, uint32_t n, uint32_t k) const;
     void draft_head_gemv(MetalCommandStream& st, BufferView x, BufferView blocks, BufferView scales, BufferView y,
                          uint32_t rows, uint32_t n, uint32_t k) const;
 
@@ -308,6 +347,17 @@ public:
                                BufferView seed_ids, BufferView out_seed_logits,
                                uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
                                uint32_t x_stride = 0) const;
+
+    // Wave 9 zero-sync device-side early-reject evaluation + device-predicated FP8 LM head & argmax.
+    void fp8_early_reject_eval(MetalCommandStream& st, BufferView seed_logits, BufferView seed_ids,
+                               BufferView out_active_rows, std::span<const int32_t> draft_ids,
+                               uint32_t num_seeds, uint32_t total_rows) const;
+    void fp8_lm_head_active(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale,
+                            BufferView y, BufferView d_active_rows,
+                            uint32_t max_rows, uint32_t n, uint32_t k,
+                            uint32_t x_stride = 0, uint32_t y_stride = 0) const;
+    void argmax_f32_active(MetalCommandStream& st, BufferView logits, BufferView out_ids,
+                           BufferView d_active_rows, uint32_t max_rows, uint32_t vocab, uint32_t stride = 0) const;
 
     // Fused 4 FP8 GDP input projections (wq, wk, wv, wo_gate); writes packed q|k|v and gate.
     void fp8_gdp_proj_fused(MetalCommandStream& st, BufferView x,
@@ -447,7 +497,10 @@ private:
     std::array<MetalPipeline, static_cast<size_t>(NcKernel::Count)> pipes_{};
     MetalBuffer dummy_;
     std::string metallib_path_;
-    bool        ready_ = false;
+    bool        ready_            = false;
+    bool        w9_fp8_r4_        = true;
+    bool        w9_gdp_nax_reuse_ = true;
+    bool        w9_moe_nax64_     = true;
 };
 
 } // namespace dynamo::nemochonk

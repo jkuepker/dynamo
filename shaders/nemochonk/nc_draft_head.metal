@@ -6,7 +6,7 @@
 
 #include "nc_common.h"
 
-// Builds the INT4 copy on the GPU at load time. Grid: (n) x 256 threads
+// Builds the INT4 copy from BF16 `output` on the GPU at load time. Grid: (n) x 256 threads
 kernel void nc_draft_head_quantize(
     device const ushort*   w      [[buffer(0)]],
     device uint4*          blocks [[buffer(1)]],
@@ -27,6 +27,44 @@ kernel void nc_draft_head_quantize(
         uint4 q = uint4(0u);
         for (uint i = 0u; i < 32u; ++i) {
             const int v = clamp(int(rint(nc_bf2f(src[i]) * inv)), -8, 7);
+            q[i >> 3] |= (uint(v) & 0xFu) << ((i & 7u) * 4u);
+        }
+        const ulong dst = ulong(tg) * nb + b;
+        blocks[dst] = q;
+        scales[dst] = sb;
+    }
+}
+
+// Wave 9 (`DYNAMO_NO_NC_W9_FP8_DRAFT_HEAD=1` rollback): builds the INT4-g32 draft head directly from per-row
+// FP8 E4M3 `output` (`e4m3(w) * row_scale[row] -> INT4-g32`) when `trunk_fp8` is ON. Grid: (n) x 256 threads
+kernel void nc_draft_head_quantize_fp8(
+    device const uchar*    w         [[buffer(0)]],
+    device const float*    row_scale [[buffer(1)]],
+    device uint4*          blocks    [[buffer(2)]],
+    device ushort*         scales    [[buffer(3)]],
+    constant NcGemvParams& p         [[buffer(4)]],
+    uint                   tg        [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]])
+{
+    if (tg >= p.n) return;
+    const float rsc_raw = row_scale[tg];
+    const float rsc = (isfinite(rsc_raw) && rsc_raw > 0.0f) ? rsc_raw : 0.0f;
+    const uint  nb  = p.k >> 5;
+    for (uint b = tid; b < nb; b += 256u) {
+        device const uchar* src = w + ulong(tg) * p.k + b * 32u;
+        float wf[32];
+        float amax = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) {
+            const float val = nc_e4m3_to_f32_fast(src[i]) * rsc;
+            wf[i] = isfinite(val) ? val : 0.0f;
+            amax  = max(amax, fabs(wf[i]));
+        }
+        const ushort sb  = nc_f2bf(amax / 7.0f);
+        const float  sc  = nc_bf2f(sb);
+        const float  inv = (isfinite(sc) && sc > 0.0f) ? (1.0f / sc) : 0.0f;
+        uint4 q = uint4(0u);
+        for (uint i = 0u; i < 32u; ++i) {
+            const int v = clamp(int(rint(wf[i] * inv)), -8, 7);
             q[i >> 3] |= (uint(v) & 0xFu) << ((i & 7u) * 4u);
         }
         const ulong dst = ulong(tg) * nb + b;

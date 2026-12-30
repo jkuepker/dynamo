@@ -878,11 +878,88 @@ void test_nax() {
                 }
                 report(std::memcmp(a.as<uint8_t>(), b.as<uint8_t>(), bytes) == 0,
                        "tile reuse == bm64 bitwise M=%u [%u, %u] %s", c.m, c.n, c.k, f32 ? "f32" : "bf16");
+                // Wave 9 BM=256 vs BM=128 explicit 0-bit bitwise check for m >= 256
+                if (c.m >= 256) {
+                    Buf b128 = make_buf(bytes), b256 = make_buf(bytes);
+                    fill_sentinel(b128);
+                    fill_sentinel(b256);
+                    g_gpu->k.set_tile_reuse(true);
+                    g_gpu->k.set_bm256(false);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        return K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, dh.view(h),
+                                            b128.view(), c.m, 0, f32);
+                    }));
+                    g_gpu->k.set_bm256(true);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        return K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, dh.view(h),
+                                            b256.view(), c.m, 0, f32);
+                    }));
+                    g_gpu->k.set_bm256(false);
+                    report(std::memcmp(b128.as<uint8_t>(), b256.as<uint8_t>(), bytes) == 0,
+                           "W9 bm256 == bm128 bitwise M=%u [%u, %u] %s", c.m, c.n, c.k, f32 ? "f32" : "bf16");
+                }
                 // FP64 reference on a row prefix (tail rows covered by the bitwise check above)
                 if (!f32 && c.n <= 256) {
                     const auto ref = gemv_ref(h, x, c.m);
                     check_tol("tile reuse vs FP64", bf16_to_d(b.as<uint16_t>(), ref.size()), ref, {8e-3, 4e-3});
                 }
+            }
+        }
+    }
+    // Wave 9 fused `gate + up + SwiGLU` NAX (`mg_nvfp4_nax_swiglu_reuse_bm128`) vs unfused NAX & FP64 oracle
+    // + 0-bit pass-grid chunk-invariance across M = 32, 96, 160, 256!
+    {
+        const Case sc_cases[] = {{32, 19968, 6656}, {96, 19968, 6656}, {128, 19968, 6656},
+                                 {256, 19968, 6656}, {129, 200, 1024}, {257, 130, 512}};
+        for (const Case& c : sc_cases) {
+            HostNv h_gate = rand_nv(c.n, c.k, 0.0117f);
+            HostNv h_up   = rand_nv(c.n, c.k, 0.0131f);
+            DevNv  d_gate = upload(h_gate);
+            DevNv  d_up   = upload(h_up);
+            std::vector<uint16_t> x = rand_bf16(size_t(c.m) * c.k);
+            // Inject a large-magnitude row so some gate logits hit < -88 (tests fast-math exp(-g) Inf safety!)
+            for (uint32_t k = 0; k < c.k; ++k) x[k] = f2bf((k & 1u) ? -30.0f : 30.0f);
+            Buf bx = make_buf_from(x);
+            const size_t bytes = size_t(c.m) * c.n * 2u;
+            Buf y_fused = make_buf(bytes), y_unfused = make_buf(bytes), mg = make_buf(bytes), mu = make_buf(bytes);
+            fill_sentinel(y_fused);
+            fill_sentinel(y_unfused);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                TRY_ST(K().nax_swiglu(s, bx.view(), c.m, 0, d_gate.view(h_gate), d_up.view(h_up), y_fused.view()));
+                TRY_ST(K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, d_gate.view(h_gate), mg.view(), c.m));
+                TRY_ST(K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, d_up.view(h_up), mu.view(), c.m));
+                bar(s);
+                return K().swiglu(s, mg.view(), mu.view(), y_unfused.view(), c.m, c.n);
+            }));
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "W9 nax_swiglu vs unfused NAX M=%u [%u, %u]", c.m, c.n, c.k);
+            check_tol(nm, bf16_to_d(y_fused.as<uint16_t>(), size_t(c.m) * c.n),
+                      bf16_to_d(y_unfused.as<uint16_t>(), size_t(c.m) * c.n), {8e-3, 4e-3});
+            if (c.m == 256) {
+                Buf y_c32 = make_buf(bytes), y_c96 = make_buf(bytes);
+                fill_sentinel(y_c32);
+                fill_sentinel(y_c96);
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                    for (uint32_t r0 = 0; r0 < c.m; r0 += 32u) {
+                        TRY_ST(K().nax_swiglu(s, bx.from(size_t(r0) * c.k * 2u), 32u, 0,
+                                              d_gate.view(h_gate), d_up.view(h_up),
+                                              y_c32.from(size_t(r0) * c.n * 2u)));
+                    }
+                    TRY_ST(K().nax_swiglu(s, bx.view(), 96u, 0, d_gate.view(h_gate), d_up.view(h_up), y_c96.view()));
+                    return K().nax_swiglu(s, bx.from(96ull * c.k * 2u), 160u, 0, d_gate.view(h_gate), d_up.view(h_up),
+                                          y_c96.from(96ull * c.n * 2u));
+                }));
+                report(std::memcmp(y_fused.as<uint8_t>(), y_c32.as<uint8_t>(), bytes) == 0 &&
+                           std::memcmp(y_fused.as<uint8_t>(), y_c96.as<uint8_t>(), bytes) == 0,
+                       "W9 nax_swiglu 0-bit chunk-invariance (256 == 8x32 == 96+160) [%u, %u]", c.n, c.k);
+            }
+            if (c.n <= 256) {
+                const auto rg = gemv_ref(h_gate, x, c.m);
+                const auto ru = gemv_ref(h_up, x, c.m);
+                std::vector<double> ref(rg.size());
+                for (size_t i = 0; i < ref.size(); ++i) ref[i] = silu_d(rg[i]) * ru[i];
+                std::snprintf(nm, sizeof nm, "W9 nax_swiglu vs FP64 oracle M=%u [%u, %u]", c.m, c.n, c.k);
+                check_tol(nm, bf16_to_d(y_fused.as<uint16_t>(), ref.size()), ref, {8e-3, 4e-3});
             }
         }
     }

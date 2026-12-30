@@ -121,12 +121,23 @@ Status MgKernels::init(MetalDevice& dev) {
     MG_TRY(need(MgKernel::DfCandidateSelector, 512));
     MG_TRY(need(MgKernel::AttnDecode, 256));
     MG_TRY(need(MgKernel::DfAttnBlock, 256));
+    MG_TRY(need(MgKernel::NaxBf16LutReuseBm256, 256));
+    MG_TRY(need(MgKernel::NaxSwigluReuseBm128, 256));
     MG_TRY(dev.alloc_shared(4096, 256, &dummy_));
     std::memset(dummy_.host_ptr, 0, 4096);
     const char* slow = std::getenv("DYNAMO_NO_MG_FAST_GEMV");
     fast_gemv_ = slow == nullptr || slow[0] == '\0' || std::string_view(slow) == "0";
     const char* no_reuse = std::getenv("DYNAMO_NO_MG_W7_TILE_REUSE");
     tile_reuse_ = no_reuse == nullptr || no_reuse[0] == '\0' || std::string_view(no_reuse) == "0";
+    const auto env_opt_in = [](const char* on_name, const char* off_name) noexcept {
+        const char* on     = std::getenv(on_name);
+        const char* off    = std::getenv(off_name);
+        const bool  is_on  = on != nullptr && on[0] != '\0' && std::string_view(on) != "0";
+        const bool  is_off = off != nullptr && off[0] != '\0' && std::string_view(off) != "0";
+        return is_on && !is_off;
+    };
+    bm256_      = env_opt_in("DYNAMO_MG_W9_BM256", "DYNAMO_NO_MG_W9_BM256");
+    swiglu_nax_ = env_opt_in("DYNAMO_MG_W9_SWIGLU_NAX", "DYNAMO_NO_MG_W9_SWIGLU_NAX");
     ready_ = true;
     return Status::Ok();
 }
@@ -241,12 +252,43 @@ Status MgKernels::nax_gemm(MetalCommandStream& s, NaxPath path, const BufferView
         kern = bm16 ? MgKernel::NaxBf16LutBm16 : MgKernel::NaxBf16LutBm64;
     }
     uint32_t rows_per_group = bm;
+    uint32_t tx = 128u;
     if (fast_gemv_ && tile_reuse_ && path == NaxPath::Bf16 && m >= 128u) {
-        kern = MgKernel::NaxBf16LutReuseBm128;
-        rows_per_group = 128u;
+        if (bm256_ && m >= 256u) {
+            kern = MgKernel::NaxBf16LutReuseBm256;
+            rows_per_group = 256u;
+            tx = 256u;
+        } else {
+            kern = MgKernel::NaxBf16LutReuseBm128;
+            rows_per_group = 128u;
+            tx = 128u;
+        }
     }
-    encode(s, pipeline(kern), ceil_div(w.n, MG_NAX_BN), ceil_div(m, rows_per_group), 1, 128,
+    encode(s, pipeline(kern), ceil_div(w.n, MG_NAX_BN), ceil_div(m, rows_per_group), 1, tx,
            std::array<BufferView, 5>{x, w.w, w.s, y, opt(rscale)}, p);
+    return Status::Ok();
+}
+
+Status MgKernels::nax_swiglu(MetalCommandStream& s, const BufferView& x, uint32_t m, uint32_t x_stride,
+                             const NvFp4Weight& gate, const NvFp4Weight& up, const BufferView& y, uint32_t y_stride) {
+    MG_REQUIRE(ready_, "MgKernels::nax_swiglu: not initialised");
+    MG_REQUIRE(m > 0 && valid_nvfp4(gate) && valid_nvfp4(up) && gate.n == up.n && gate.k == up.k &&
+                   (gate.k % 32u) == 0,
+               "nax_swiglu: weight shape (K % 32 == 0)");
+    const uint32_t xs  = or_default(x_stride, gate.k);
+    const uint32_t ysd = or_default(y_stride, gate.n);
+    MG_REQUIRE((xs % 8u) == 0 && aligned16(x) && has(x, span(m, xs, gate.k, 2)), "nax_swiglu: x");
+    MG_REQUIRE(has(y, span(m, ysd, gate.n, 2)), "nax_swiglu: y");
+    MgNaxSwigluParams p{};
+    p.m           = m;
+    p.n           = gate.n;
+    p.k           = gate.k;
+    p.x_stride    = xs;
+    p.y_stride    = ysd;
+    p.gscale_gate = gate.gscale;
+    p.gscale_up   = up.gscale;
+    encode(s, pipeline(MgKernel::NaxSwigluReuseBm128), ceil_div(gate.n, MG_NAX_BN), ceil_div(m, 128u), 1, 256,
+           std::array<BufferView, 6>{x, gate.w, gate.s, up.w, up.s, y}, p);
     return Status::Ok();
 }
 
