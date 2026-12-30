@@ -344,7 +344,55 @@ static inline void mg_nax_decode_w64(threadgroup bfloat* wt, device const uchar*
     }
 }
 
-template <int SM, int SN, uint NM>
+// Wave 10 ALU decode of the same [64][64] tile (`DYNAMO_NO_MG_W10_NAX_ALU_DB=1` rollback): one `uint4` load is 32
+// nibbles = 2 NVFP4 groups of one row (128 units per chunk), no table gather. |e2m1| * 2 is the nibble of
+// 0xC8643210 selected by the 3 magnitude bits ({0, 1, 2, 3, 4, 6, 8, 12}); halving and OR-ing the sign bit gives the
+// same FP32 bits as kMgE2m1PairLut (nibble 8 -> -0.0f), so the stored BF16 tile is bit-identical to the LUT decode.
+static inline void mg_nax_decode_w64_alu(threadgroup bfloat* wt, device const uchar* W, device const uchar* S, uint K,
+                                         uint n0, uint ncols, uint k0, uint tid, uint nthreads) {
+    const uint KG = K / 16u;
+    for (uint u = tid; u < uint(kMgBN) * uint(kMgBK / 32); u += nthreads) {
+        const uint nr = u / uint(kMgBK / 32);
+        const uint hh = u % uint(kMgBK / 32);
+        threadgroup bfloat* dst = wt + nr * uint(kMgBK) + hh * 32u;
+        if (nr >= ncols) {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 32u; ++j) {
+                dst[j] = bfloat(0.0f);
+            }
+            continue;
+        }
+        const ulong n  = ulong(n0 + nr);
+        const uint  g  = k0 / 16u + 2u * hh;
+        const uint4 wv = uint4(*reinterpret_cast<device const packed_uint4*>(W + n * (K / 2u) + ulong(g) * 8u));
+        const float s0 = mg_e4m3_to_f32(S[n * KG + g]);
+        const float s1 = mg_e4m3_to_f32(S[n * KG + g + 1u]);
+        const float4 sc = float4(s0, s0, s1, s1);  // words x, y -> group g; z, w -> group g + 1
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint4  nib = (wv >> (4u * j)) & 0xFu;
+            const uint4  mag = (uint4(0xC8643210u) >> ((nib & 7u) << 2u)) & 0xFu;
+            const float4 e   = as_type<float4>(as_type<uint4>(float4(mag) * 0.5f) | ((nib & 8u) << 28u));
+            const float4 v   = e * sc;
+            dst[j]       = bfloat(v.x);  // exact
+            dst[8u + j]  = bfloat(v.y);
+            dst[16u + j] = bfloat(v.z);
+            dst[24u + j] = bfloat(v.w);
+        }
+    }
+}
+
+template <bool ALU>
+static inline void mg_nax_decode_w64_sel(threadgroup bfloat* wt, device const uchar* W, device const uchar* S, uint K,
+                                         uint n0, uint ncols, uint k0, uint tid, uint nthreads) {
+    if (ALU) {
+        mg_nax_decode_w64_alu(wt, W, S, K, n0, ncols, k0, tid, nthreads);
+    } else {
+        mg_nax_decode_w64(wt, W, S, K, n0, ncols, k0, tid, nthreads);
+    }
+}
+
+template <int SM, int SN, uint NM, bool ALU = false>
 static inline void mg_nax_reuse(device bfloat* X, device const uchar* W, device const uchar* S, device void* Y,
                                 device const float* rscale, constant MgNaxGemmParams& p, uint2 tg,
                                 threadgroup bfloat* wt, uint tid, uint sg) {
@@ -376,7 +424,7 @@ static inline void mg_nax_reuse(device bfloat* X, device const uchar* W, device 
     }
     device bfloat* xb = X + ulong(live ? m0 : 0u) * p.x_stride;
 
-    mg_nax_decode_w64(wt, W, S, K, n0, ncols, 0u, tid, NT);
+    mg_nax_decode_w64_sel<ALU>(wt, W, S, K, n0, ncols, 0u, tid, NT);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint s = 0u;
     for (uint k0 = 0u; k0 < K; k0 += uint(kMgBK), s ^= 1u) {
@@ -386,7 +434,7 @@ static inline void mg_nax_reuse(device bfloat* X, device const uchar* W, device 
             op.run(tA, tW, acc);
         }
         if (k0 + uint(kMgBK) < K) {
-            mg_nax_decode_w64(wt + (s ^ 1u) * TILE, W, S, K, n0, ncols, k0 + uint(kMgBK), tid, NT);
+            mg_nax_decode_w64_sel<ALU>(wt + (s ^ 1u) * TILE, W, S, K, n0, ncols, k0 + uint(kMgBK), tid, NT);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -453,6 +501,12 @@ kernel void mg_nvfp4_nax_bf16_lut_bm64(MG_NAX_ARGS(bfloat)) {
 kernel void mg_nvfp4_nax_bf16_lut_reuse_bm128(MG_NAX_ARGS(bfloat), uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
     mg_nax_reuse<32, 64, 4>(x, w, s, y, rscale, p, tg, wt, tid, sg);
+}
+
+// Wave 10: the bm128 schedule (double-buffered, one barrier per K chunk) with the ALU weight decode.
+kernel void mg_nvfp4_nax_bf16_alu_db_bm128(MG_NAX_ARGS(bfloat), uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
+    mg_nax_reuse<32, 64, 4, true>(x, w, s, y, rscale, p, tg, wt, tid, sg);
 }
 
 // Wave 9 BM=256 tile-reuse prefill kernel (m >= 256; `DYNAMO_NO_MG_W9_BM256=1` rollback).

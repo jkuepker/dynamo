@@ -3305,6 +3305,63 @@ void test_m5_mtp_full(const fs::path& fx) {
     check_engaged("mtp", "replay_all_commits", x.replay_all, km.replay_all_commits + k2.replay_all_commits);
 }
 
+// 28b. W10 opt-in 4096-row passes (DYNAMO_QW4_W10_PASS4K=1): flag / rollback precedence, distinct fingerprint, and a cold
+// 4096-row pass == 64-row chunked == 64-grid resumed, 0-bit.
+void test_w10_pass4k(const fs::path& fx) {
+    std::printf("[TEST] 28b. W10 4096-row passes: flag precedence, cold == chunked == resumed 0-bit\n");
+    if (env_on("DYNAMO_NO_M5_PASS2048")) {
+        std::printf("  [w10 pass4k] skipped: DYNAMO_NO_M5_PASS2048=1\n");
+        return;
+    }
+    const fs::path bundle = fx / "tiny.dynamo";
+    EngineConfig cb = make_cfg(bundle, 4096, true), cs = make_cfg(bundle, 64, false);
+    cb.max_model_len = cs.max_model_len = 6144;
+    std::unique_ptr<Qwen4Engine> def, rolled, big, small;
+    {
+        ScopedEnv off("DYNAMO_QW4_W10_PASS4K", "0");
+        CHECK_OK(open_engine(cb, &def));
+    }
+    ScopedEnv on("DYNAMO_QW4_W10_PASS4K", "1");
+    {
+        ScopedEnv no("DYNAMO_NO_QW4_W10_PASS4K", "1");
+        CHECK_OK(open_engine(cb, &rolled));
+    }
+    ScopedEnv keep("DYNAMO_NO_QW4_W10_PASS4K", "0");
+    CHECK_OK(open_engine(cb, &big));
+    CHECK_OK(open_engine(cs, &small));
+    if (!def || !rolled || !big || !small) return;
+    CHECK(def->memory_report().pass_rows == 2048u && rolled->memory_report().pass_rows == 2048u);
+    CHECK(big->memory_report().pass_rows == 4096u && small->memory_report().pass_rows == 64u);
+    CHECK(big->server_info().system_fingerprint != def->server_info().system_fingerprint);
+    def.reset();
+    rolled.reset();
+    const uint32_t V = big->config().vocab;
+    const int32_t eos = big->config().eos_id;
+    for (const uint32_t P : {4096u + 101u, 4096u}) {
+        const auto ids = make_ids(P, 9100u + P, eos, {P / 5u, P / 2u});
+        DebugForwardOptions o;
+        o.all_logits = true;
+        o.greedy_tokens = 4;
+        DebugForwardResult ra, rb, r0, rc;
+        CHECK_OK(big->debug_forward(ids, o, &ra));
+        CHECK_OK(small->debug_forward(ids, o, &rb));
+        const uint32_t p1 = 64u * 37u;
+        const std::vector<int32_t> a1(ids.begin(), ids.begin() + p1);
+        DebugForwardOptions cap;
+        cap.use_prefix_cache = true;
+        CHECK_OK(big->debug_forward(a1, cap, &r0));
+        DebugForwardOptions warm = o;
+        warm.use_prefix_cache = true;
+        CHECK_OK(big->debug_forward(ids, warm, &rc));
+        const size_t chunk_bits = bit_diff(ra.logits, rb.logits) + bit_diff(ra.gen_logits, rb.gen_logits);
+        const ResumeOutcome r = compare_runs(ra, rc, V, p1);
+        CHECK(ra.logits.size() == size_t(P) * V && chunk_bits == 0 && ra.gen_tokens == rb.gen_tokens);
+        CHECK(r.cached == p1 && r.prompt_bits == 0 && r.gen_bits == 0 && r.token_mismatch == 0);
+        std::printf("  [w10 pass4k] P=%u: cold vs 64-chunked bits=%zu, resumed prompt bits=%zu gen bits=%zu\n", P, chunk_bits,
+                    r.prompt_bits, r.gen_bits);
+    }
+}
+
 // 28. kMaxPassRows = 2048 + NAX QSA sparse prefill + 8-thread overlapped PLE: cold 2048-row pass == 64-row chunked ==
 // 64-grid resumed (0-bit prompt + decode), NAX vs IEEE QSA tolerance, clean pool shutdown over create / destroy loops.
 void test_m5_prefill(const fs::path& fx) {
@@ -3312,6 +3369,7 @@ void test_m5_prefill(const fs::path& fx) {
     const fs::path bundle = fx / "tiny.dynamo";
     EngineConfig cb = make_cfg(bundle, 2048, true), cs = make_cfg(bundle, 64, false);
     cb.max_model_len = cs.max_model_len = 3072;
+    ScopedEnv no4k("DYNAMO_NO_QW4_W10_PASS4K", "1");  // this test pins the default 2048-row pass
     std::unique_ptr<Qwen4Engine> big, small;
     CHECK_OK(open_engine(cb, &big));
     CHECK_OK(open_engine(cs, &small));
@@ -8057,6 +8115,7 @@ int main(int argc, char** argv) {
     test_m5_batch_screen(scratch);
     test_m5_mtp_full(scratch);
     test_m5_prefill(scratch);
+    test_w10_pass4k(scratch);
     test_p6i_ple_batch(scratch);
     test_p6k_prefill_sched(scratch);
     test_p6(repo, scratch);

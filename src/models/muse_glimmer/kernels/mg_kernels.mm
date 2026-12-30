@@ -138,6 +138,12 @@ Status MgKernels::init(MetalDevice& dev) {
     };
     bm256_      = env_opt_in("DYNAMO_MG_W9_BM256", "DYNAMO_NO_MG_W9_BM256");
     swiglu_nax_ = env_opt_in("DYNAMO_MG_W9_SWIGLU_NAX", "DYNAMO_NO_MG_W9_SWIGLU_NAX");
+    const auto env_set = [](const char* name) noexcept {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && std::string_view(v) != "0";
+    };
+    alu_db_  = !env_set("DYNAMO_NO_MG_W10_NAX_ALU_DB");
+    attn_pf_ = !env_set("DYNAMO_NO_MG_W10_ATTN_PF");
     ready_ = true;
     return Status::Ok();
 }
@@ -259,7 +265,7 @@ Status MgKernels::nax_gemm(MetalCommandStream& s, NaxPath path, const BufferView
             rows_per_group = 256u;
             tx = 256u;
         } else {
-            kern = MgKernel::NaxBf16LutReuseBm128;
+            kern = alu_db_ ? MgKernel::NaxBf16AluDbBm128 : MgKernel::NaxBf16LutReuseBm128;
             rows_per_group = 128u;
             tx = 128u;
         }
@@ -522,6 +528,7 @@ Status MgKernels::attn_prefill_nax(MetalCommandStream& s, const AttnPrefillArgs&
     p.q_stride = qs;
     p.o_stride = os;
     p.scale = a.scale;
+    p.elide_pv_barrier = attn_pf_ ? 1u : 0u;
     encode(s, pipeline(MgKernel::AttnPrefillNax), ceil_div(a.rows, MG_NAX_ATTN_BQ), a.hq, 1, 128,
            std::array<BufferView, 5>{a.q, a.k_pool, a.v_pool, a.page_table, a.out}, p);
     return Status::Ok();

@@ -85,6 +85,7 @@ enum class MgKernel : uint32_t {
     NaxBf16LutReuseBm128,
     NaxBf16LutReuseBm256,
     NaxSwigluReuseBm128,
+    NaxBf16AluDbBm128,
     Count
 };
 
@@ -121,6 +122,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_nvfp4_nax_bf16_lut_reuse_bm128",
     "mg_nvfp4_nax_bf16_lut_reuse_bm256",
     "mg_nvfp4_nax_swiglu_reuse_bm128",
+    "mg_nvfp4_nax_bf16_alu_db_bm128",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -262,6 +264,14 @@ public:
     void set_bm256(bool on) noexcept { bm256_ = on; }
     bool swiglu_nax() const noexcept { return swiglu_nax_; }
     void set_swiglu_nax(bool on) noexcept { swiglu_nax_ = on; }
+    // Wave 10 (default ON; 0-bit, schedule / decode only):
+    //   alu_db : the m >= 128 tile-reuse GEMM decodes NVFP4 by ALU (DYNAMO_NO_MG_W10_NAX_ALU_DB=1 -> byte-pair LUT).
+    //   attn_pf: NAX attention prefill drops the trailing per-key-block barrier where no hazard needs it
+    //            (DYNAMO_NO_MG_W10_ATTN_PF=1).
+    bool alu_db() const noexcept { return alu_db_; }
+    void set_alu_db(bool on) noexcept { alu_db_ = on; }
+    bool attn_pf() const noexcept { return attn_pf_; }
+    void set_attn_pf(bool on) noexcept { attn_pf_ = on; }
     const MetalPipeline& pipeline(MgKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
 
     // ---- NVFP4 embed / GEMV / NAX GEMM ----------------------------------------------------------------------
@@ -375,6 +385,8 @@ private:
     bool tile_reuse_ = true;
     bool bm256_ = false;
     bool swiglu_nax_ = false;
+    bool alu_db_     = true;
+    bool attn_pf_    = true;
 };
 
 } // namespace dynamo::muse_glimmer

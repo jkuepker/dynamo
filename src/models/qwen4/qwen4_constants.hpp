@@ -68,6 +68,7 @@ inline constexpr uint32_t kMaxSpecK             = 7;    // MTP draft chain lengt
                                                         // (strict / legacy bound; P6R linear: kMaxSpecKLinearR16)
 inline constexpr uint32_t kNaxMinRows           = 16;   // prompt passes with >= 16 rows use the NAX prefill kernels
 inline constexpr uint32_t kMaxPassRows          = 2048; // activation scratch rows per prefill pass (multiple of 64, M5)
+inline constexpr uint32_t kMaxPassRowsW10       = 4096; // opt-in DYNAMO_QW4_W10_PASS4K=1
 inline constexpr uint32_t kMaxPassRowsM4        = 1024; // DYNAMO_NO_M5_PASS2048=1 rollback cap (M4 pass rows)
 inline constexpr uint32_t kPleWorkerThreads     = 8;    // M5 persistent PLE gather pool (prompt passes >= 64 rows)
 inline constexpr uint32_t kPleParallelMinRows   = 64;   // PLE gathers below this stay on the calling thread

@@ -197,7 +197,14 @@ kernel void mg_attn_prefill_nax(
             ten_vt tV(&v_tg[0][pv_dh * 64u], extents<int, 64, 32>(), array<int, 2>{1, int(kMgAD)});
             pv_op.run(tP, tV, o_ct);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The next block writes s_tg (and v_tg if partial) before its first barrier. s_tg was last read by the softmax
+        // above, p_tg / row_f are rewritten only after that barrier, so the one hazard left is v_tg: this PV reading
+        // the staged tile while the next block stages over it.
+        const uint next0        = key0 + kMgABK;
+        const bool next_partial = next0 < lo_first || (next0 + kMgABK - 1u) > hi_last;
+        if (p.elide_pv_barrier == 0u || (partial && next_partial)) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     // ---- epilogue: o = rb(O / l) ------------------------------------------------------------------------------

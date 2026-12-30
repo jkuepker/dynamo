@@ -270,7 +270,7 @@ struct MgAttnPrefillParams {
     mg_u32 q_stride;
     mg_u32 o_stride;
     mg_f32 scale;
-    mg_u32 _pad0;
+    mg_u32 elide_pv_barrier;  // 1: skip the post-PV barrier unless this key block and the next both stage V
     mg_u32 _pad1;
     mg_u32 _pad2;
 };

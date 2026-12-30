@@ -906,6 +906,39 @@ void test_nax() {
             }
         }
     }
+    // Wave 10 ALU decode vs byte-pair LUT (both bm128 reuse kernels) with every packed byte value and every finite
+    // E4M3 scale code in the weights, plus partial M / N tiles.
+    {
+        const Case ac[] = {{128, 64, 512}, {131, 70, 1024}, {300, 200, 2048}};
+        for (const Case& c : ac) {
+            HostNv h = rand_nv(c.n, c.k);
+            for (size_t i = 0; i < h.w.size(); ++i) h.w[i] = uint8_t((i * 37u + i / 256u) & 0xFFu);
+            for (size_t i = 0; i < h.s.size(); ++i) {
+                const uint8_t code = uint8_t((i * 11u + i / 256u) & 0xFFu);
+                h.s[i] = (code & 0x7Fu) == 0x7Fu ? uint8_t(code - 1u) : code;  // skip the two NaN codes
+            }
+            DevNv dh = upload(h);
+            std::vector<uint16_t> x = rand_bf16(size_t(c.m) * c.k);
+            Buf bx = make_buf_from(x);
+            for (bool f32 : {false, true}) {
+                const size_t bytes = size_t(c.m) * c.n * (f32 ? 4u : 2u);
+                Buf lut = make_buf(bytes), alu = make_buf(bytes);
+                fill_sentinel(lut);
+                fill_sentinel(alu);
+                const bool was = K().alu_db();
+                for (bool on : {false, true}) {
+                    g_gpu->k.set_alu_db(on);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) {
+                        return K().nax_gemm(s, NaxPath::Bf16, bx.view(), 0, BufferView{}, dh.view(h),
+                                            (on ? alu : lut).view(), c.m, 0, f32);
+                    }));
+                }
+                g_gpu->k.set_alu_db(was);
+                report(std::memcmp(lut.as<uint8_t>(), alu.as<uint8_t>(), bytes) == 0,
+                       "W10 ALU decode == LUT decode bitwise M=%u [%u, %u] %s", c.m, c.n, c.k, f32 ? "f32" : "bf16");
+            }
+        }
+    }
     // Wave 9 fused `gate + up + SwiGLU` NAX (`mg_nvfp4_nax_swiglu_reuse_bm128`) vs unfused NAX & FP64 oracle
     // + 0-bit pass-grid chunk-invariance across M = 32, 96, 160, 256!
     {
@@ -1226,11 +1259,13 @@ void test_attn() {
 void test_prefill() {
     std::printf("[prefill] NAX attention prefill (SWA-2048 / full NoPE / DFlash-2 non-causal)\n");
     struct Case { const char* name; uint32_t rows, pos0, hq, hkv, window; bool causal; uint32_t anchor; };
-    const Case cases[4] = {
+    const Case cases[5] = {
         {"SWA-2048 causal", 96, 2000, 32, 2, 2048, true, 0},
         {"full NoPE causal from 0", 100, 0, 32, 2, 0, true, 0},
         {"full causal pos0=33 ragged", 45, 33, 32, 2, 0, true, 0},
         {"DFlash-2 non-causal SWA block", 16, 2100, 32, 8, 2048, false, 2100},
+        // lo = 81 and hi = 115: adjacent key blocks 2 and 3 are both partial (the barrier W10 must keep).
+        {"window 20, partial -> partial", 16, 100, 32, 2, 20, true, 0},
     };
     for (const Case& c : cases) {
         KvPool kv = make_pool(c.pos0 + c.rows + 32, c.hkv, 64);
@@ -1265,6 +1300,23 @@ void test_prefill() {
         char nm[128];
         std::snprintf(nm, sizeof nm, "attn prefill NAX %s rows=%u Hq=%u Hkv=%u vs FP64", c.name, c.rows, c.hq, c.hkv);
         check_tol(nm, bf16_to_d(out.as<uint16_t>(), ref.size()), ref, {2e-2, 1e-2});
+        {
+            // Wave 10 barrier elision: bit-identical to the three-barrier schedule (DYNAMO_NO_MG_W10_ATTN_PF=1),
+            // including the partial -> partial key-block transitions.
+            const bool was = K().attn_pf();
+            Buf legacy = make_buf(size_t(c.rows) * c.hq * 256);
+            fill_sentinel(legacy);
+            AttnPrefillArgs l = a;
+            l.out = legacy.view();
+            g_gpu->k.set_attn_pf(false);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().attn_prefill_nax(s, l); }));
+            g_gpu->k.set_attn_pf(true);
+            fill_sentinel(out);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().attn_prefill_nax(s, a); }));
+            g_gpu->k.set_attn_pf(was);
+            report(std::memcmp(out.as<uint8_t>(), legacy.as<uint8_t>(), size_t(c.rows) * c.hq * 256) == 0,
+                   "W10 attn prefill barrier elision == legacy bitwise %s", c.name);
+        }
         if (!c.causal) {
             // strict DFlash-2 block attention on the same inputs
             std::vector<int32_t> pos(c.rows);

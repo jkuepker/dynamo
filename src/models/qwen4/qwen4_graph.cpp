@@ -720,6 +720,8 @@ struct Qwen4Engine::Impl {
     //   no_m5_replay_all     : DYNAMO_NO_M5_REPLAY_ALL=1     -> per-layer commit replay / per-slot QSA key updates
     bool no_m5_pass2048 = false, no_m5_nax_qsa = false, no_m5_ple_opt = false, no_m5_batch_screen = false;
     bool no_m5_mtp_q4_head = false, no_m5_fuse_norm_rope = false, no_m5_replay_all = false;
+    // Wave 10 opt-in: 4096-row prompt passes (half the routed-expert weight sweeps per 4K, larger pass scratch).
+    bool w10_pass4k = false;  // DYNAMO_QW4_W10_PASS4K=1 && !DYNAMO_NO_QW4_W10_PASS4K=1
     bool no_p6g_moe_opt = false;   // DYNAMO_NO_P6G_MOE_OPT=1 -> rollback Phase G MoE optimizations
     // ---- P6i rollback flags (AGENTS.md §7, read once in create) -----------------------------------------------
     //   no_p6i_batch_nax : DYNAMO_NO_P6I_BATCH_NAX=1 -> decode_batch stays on the rows-exact GEMV (never BM=16 NAX)
@@ -8937,6 +8939,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6j_hc_mix_wht = env_flag("DYNAMO_NO_P6J_HC_MIX_WHT");
     I.no_p6k_prefill_drain = env_flag("DYNAMO_NO_P6K_PREFILL_DRAIN");
     I.no_p6k_min_snap = env_flag("DYNAMO_NO_P6K_MIN_SNAP");
+    I.w10_pass4k = env_flag("DYNAMO_QW4_W10_PASS4K") && !env_flag("DYNAMO_NO_QW4_W10_PASS4K");
     I.no_p6l_mtp_opt = env_flag("DYNAMO_NO_P6L_MTP_OPT");
     I.no_p6l_qsa_opt = env_flag("DYNAMO_NO_P6L_QSA_OPT");
     I.no_p6l_qsa_bq32 = I.no_p6l_qsa_opt || env_flag("DYNAMO_NO_P6L_QSA_BQ32");
@@ -9258,7 +9261,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     }
     I.nax_attn_ok = mc.head_dim == 256u && (I.pt % 32u) == 0;
     // M5: up to 2048 rows per prompt pass (DYNAMO_NO_M5_PASS2048=1: 1024).
-    const uint32_t pass_cap = I.no_m5_pass2048 ? kMaxPassRowsM4 : kMaxPassRows;
+    // DYNAMO_NO_M5_PASS2048=1 (the older rollback) still wins over the W10 opt-in.
+    const uint32_t pass_cap = I.no_m5_pass2048 ? kMaxPassRowsM4 : (I.w10_pass4k ? kMaxPassRowsW10 : kMaxPassRows);
     I.R = std::clamp<uint32_t>((std::min(I.cfg.prefill_chunk, pass_cap) / kResumeGranularity) * kResumeGranularity,
                                kResumeGranularity, pass_cap);
     I.RX = I.R + std::max<uint32_t>(QW4_MAX_ROWS, I.verify_keep_rows());
