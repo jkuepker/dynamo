@@ -120,16 +120,25 @@ double rel_l2_bf16(const void* got, const void* ref, size_t n) {
 // ---------------------------------------------------------------------------------------------------------
 void test_flags_and_defaults() {
     std::printf("[W10 1] flag latching + default prefill chunk...\n");
-    const char* names[] = {"DYNAMO_NO_NC_W10_CHUNK4K", "DYNAMO_NO_NC_W10_MOE_S2_BN128",
-                           "DYNAMO_NO_NC_W10_MOE_S1_BN128", "DYNAMO_NO_NC_W10_BF16_REUSE", "DYNAMO_NO_NC_W10_GDP_WY"};
-    for (const char* n : names) ::unsetenv(n);
+    const char* off_names[] = {"DYNAMO_NO_NC_W10_CHUNK4K", "DYNAMO_NO_NC_W10_GDP_WY"};
+    const char* opt_names[] = {"DYNAMO_NC_W10_MOE_S2_BN128", "DYNAMO_NC_W10_MOE_S1_BN128", "DYNAMO_NC_W10_BF16_REUSE"};
+    const char* no_opt_names[] = {"DYNAMO_NO_NC_W10_MOE_S2_BN128", "DYNAMO_NO_NC_W10_MOE_S1_BN128",
+                                  "DYNAMO_NO_NC_W10_BF16_REUSE"};
+    for (const char* n : off_names) ::unsetenv(n);
+    for (const char* n : opt_names) ::unsetenv(n);
+    for (const char* n : no_opt_names) ::unsetenv(n);
     const NcW7Flags base = NcW7Flags::from_env();
-    NC_CHECK(base.w10_chunk4k && base.w10_moe_s2_bn128 && base.w10_moe_s1_bn128 && base.w10_bf16_reuse &&
-                 base.w10_gdp_wy,
-             "Wave 10 levers default ON");
-    for (const char* n : names) {
+    NC_CHECK(base.w10_chunk4k && base.w10_gdp_wy && !base.w10_moe_s2_bn128 && !base.w10_moe_s1_bn128 &&
+                 !base.w10_bf16_reuse,
+             "Wave 10 CHUNK4K/GDP_WY default ON; pruned S2/S1/BF16_REUSE default OFF");
+    for (const char* n : off_names) {
         ::setenv(n, "1", 1);
         NC_CHECK(NcW7Flags::from_env().prefill_bits() != base.prefill_bits(), "each rollback salts prefill_bits");
+        ::unsetenv(n);
+    }
+    for (const char* n : opt_names) {
+        ::setenv(n, "1", 1);
+        NC_CHECK(NcW7Flags::from_env().prefill_bits() != base.prefill_bits(), "each opt-in salts prefill_bits");
         ::unsetenv(n);
     }
 

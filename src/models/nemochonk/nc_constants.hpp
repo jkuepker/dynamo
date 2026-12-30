@@ -179,12 +179,13 @@ struct NcW7Flags {
     bool w9_moe_nax64      = true; // double-buffered BM=64, BN=64, BK=64 MoE NAX (falls back to W7 BM=32)
     bool w9_morph_spec     = false; // Phase 2B: opt-in MorphSpecDrafter + L2 MorphSessionCorpus (default OFF)
 
-    // Wave 10 prefill levers (all default ON; disabled via DYNAMO_NO_NC_W10_*=1).
-    bool w10_chunk4k      = true; // 4096-token prefill chunk by default (an explicit --prefill-chunk still wins)
-    bool w10_moe_s2_bn128 = true; // split hi / lo BF16 `inter` planes + 128-wide stage-2 N tiles
-    bool w10_moe_s1_bn128 = true; // 128-wide stage-1 N tiles (only with the split-plane path)
-    bool w10_bf16_reuse   = true; // 128x64 weight-tile reuse for BF16 NAX linears
-    bool w10_gdp_wy       = true; // chunk-parallel Compact-WY GDP prefill (never with strict rows-exact)
+    // Wave 10 prefill levers: CHUNK4K & GDP_WY default ON (disabled via DYNAMO_NO_NC_W10_*=1);
+    // MOE_S2_BN128, MOE_S1_BN128, and BF16_REUSE pruned to opt-in default OFF after M5 Max A/B.
+    bool w10_chunk4k      = true;  // 4096-token prefill chunk by default (an explicit --prefill-chunk still wins)
+    bool w10_moe_s2_bn128 = false; // opt-in DYNAMO_NC_W10_MOE_S2_BN128=1: split hi/lo BF16 inter + 128-wide S2
+    bool w10_moe_s1_bn128 = false; // opt-in DYNAMO_NC_W10_MOE_S1_BN128=1: 128-wide S1 (with split-plane path)
+    bool w10_bf16_reuse   = false; // opt-in DYNAMO_NC_W10_BF16_REUSE=1: 128x64 weight-tile reuse for BF16 NAX
+    bool w10_gdp_wy       = true;  // chunk-parallel Compact-WY GDP prefill (never with strict rows-exact)
 
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
@@ -214,9 +215,9 @@ struct NcW7Flags {
         f.w9_moe_nax64      = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_NAX64");
         f.w9_morph_spec     = opt_in("DYNAMO_NC_W9_MORPH_SPEC", "DYNAMO_NO_NC_W9_MORPH_SPEC");
         f.w10_chunk4k       = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_CHUNK4K");
-        f.w10_moe_s2_bn128  = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_MOE_S2_BN128");
-        f.w10_moe_s1_bn128  = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_MOE_S1_BN128");
-        f.w10_bf16_reuse    = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_BF16_REUSE");
+        f.w10_moe_s2_bn128  = opt_in("DYNAMO_NC_W10_MOE_S2_BN128", "DYNAMO_NO_NC_W10_MOE_S2_BN128");
+        f.w10_moe_s1_bn128  = opt_in("DYNAMO_NC_W10_MOE_S1_BN128", "DYNAMO_NO_NC_W10_MOE_S1_BN128");
+        f.w10_bf16_reuse    = opt_in("DYNAMO_NC_W10_BF16_REUSE", "DYNAMO_NO_NC_W10_BF16_REUSE");
         f.w10_gdp_wy        = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_GDP_WY");
         return f;
     }

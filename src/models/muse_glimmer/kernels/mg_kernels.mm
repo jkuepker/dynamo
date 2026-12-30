@@ -142,7 +142,7 @@ Status MgKernels::init(MetalDevice& dev) {
         const char* v = std::getenv(name);
         return v != nullptr && v[0] != '\0' && std::string_view(v) != "0";
     };
-    alu_db_  = !env_set("DYNAMO_NO_MG_W10_NAX_ALU_DB");
+    alu_db_  = env_opt_in("DYNAMO_MG_W10_NAX_ALU_DB", "DYNAMO_NO_MG_W10_NAX_ALU_DB");
     attn_pf_ = !env_set("DYNAMO_NO_MG_W10_ATTN_PF");
     ready_ = true;
     return Status::Ok();
