@@ -72,9 +72,10 @@ public:
     const float*   sel() const noexcept { return static_cast<const float*>(sel_.host_ptr); }            // [k_rows, 16]
     const int32_t* cand_ids() const noexcept { return static_cast<const int32_t*>(top_ids_.host_ptr); } // [k_rows, 16]
     const float*   cand_vals() const noexcept { return static_cast<const float*>(top_vals_.host_ptr); }  // [k_rows, 16]
-    // Runner-up (#2) selector candidate of draft row s (-1 if none), and the selector probability of the pick.
+    // Runner-up (#2) selector candidate of draft row s (-1 if none), and the selector probabilities of pick / alt.
     int32_t alt(uint32_t s) const noexcept;
     float   pick_prob(uint32_t s) const noexcept;
+    float   alt_prob(uint32_t s) const noexcept;
 
     // Debug buffers (encode_block(collect = true) / last ingest).
     const uint16_t* debug_layer_x() const noexcept { return static_cast<const uint16_t*>(dbg_x_.host_ptr); }  // [L][B][H]

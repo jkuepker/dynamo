@@ -10,6 +10,8 @@
 
 #include "../../src/models/nemochonk/kernels/nc_kernels.hpp"
 #include "../../src/models/nemochonk/nc_fp8.hpp"
+#include "../../src/models/nemochonk/nc_trainfree.hpp"
+#include "armature/morph_spec.hpp"
 #include "dynamo/metal_ctx.hpp"
 
 #include <algorithm>
@@ -768,6 +770,106 @@ void test_w9_moe_nax64_and_chunk4k(MetalDevice& dev, MetalCommandStream& st, NcK
                 worst_vs_simt_w9, worst_vs_simt_w7, worst_w9_vs_w7, delta_mib);
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// 7. Phase 2B `MorphSpecDrafter` + `MorphVocabTable` + `MorphSessionCorpus` + `nc_trainfree` Contract
+// ---------------------------------------------------------------------------------------------------------
+void test_w9_morph_spec_wiring() {
+    std::printf("[W9 7] Phase 2B MorphSpecDrafter + MorphVocabTable + MorphSessionCorpus + nc_trainfree...\n");
+
+    struct ScopedEnv {
+        const char* k;
+        explicit ScopedEnv(const char* name, const char* val) : k(name) { ::setenv(k, val, 1); }
+        ~ScopedEnv() { ::unsetenv(k); }
+    };
+
+    // 1. Flag latching: default OFF, opt-in ON, NO_ override wins, zero prefill_bits perturbation
+    ::unsetenv("DYNAMO_NC_W9_MORPH_SPEC");
+    ::unsetenv("DYNAMO_NO_NC_W9_MORPH_SPEC");
+    const NcW7Flags base_flags = NcW7Flags::from_env();
+    NC_CHECK(!base_flags.w9_morph_spec, "w9_morph_spec must default OFF");
+    {
+        ScopedEnv on("DYNAMO_NC_W9_MORPH_SPEC", "1");
+        const NcW7Flags on_flags = NcW7Flags::from_env();
+        NC_CHECK(on_flags.w9_morph_spec, "DYNAMO_NC_W9_MORPH_SPEC=1 enables w9_morph_spec");
+        NC_CHECK(on_flags.prefill_bits() == base_flags.prefill_bits(),
+                 "w9_morph_spec must not alter prefill_bits()");
+        ScopedEnv off("DYNAMO_NO_NC_W9_MORPH_SPEC", "1");
+        NC_CHECK(!NcW7Flags::from_env().w9_morph_spec, "DYNAMO_NO_NC_W9_MORPH_SPEC=1 overrides opt-in");
+    }
+
+    // 2. NemoChonk train-free preset & confidence gate
+    const auto mcfg = nc_make_morph_spec_config();
+    NC_CHECK(std::fabs(mcfg.min_chain_prob - 0.45f) < 1e-6f, "nc_make_morph_spec_config min_chain_prob == 0.45");
+    NC_CHECK(!nc_morph_confident_chain(0u, 3u, 0.0, true), "len 0 rejected");
+    NC_CHECK(!nc_morph_confident_chain(1u, 3u, 0.90, true), "len 1 < 2 rejected against neural MTP");
+    NC_CHECK(nc_morph_confident_chain(1u, 3u, 0.50, false), "len 1 accepted on --spec suffix (!has_neural_mtp)");
+    NC_CHECK(nc_morph_confident_chain(2u, 3u, 0.66, true), "len >= 2 with p >= 0.45 accepted");
+    NC_CHECK(nc_morph_confident_chain(3u, 3u, 1.80, true), "expected_accepted >= 1.75 accepted");
+
+    // 3. Subword-morphism + flat comb + neural comb tooth graft + early-reject valid_row_mask + L2 corpus
+    const std::array<std::string_view, 20> pieces = {{
+        "<unk>", "<s>", "</s>", "struct", " ", "{", "}", ";", "=", "(", ")", "+",
+        " Alpha", " Beta", "_ptr", "_len", " 0", " 1", " return", " const",
+    }};
+    const std::array<int32_t, 1> stops = {{2}};
+    auto vocab  = armature::cache::MorphVocabTable::from_pieces(pieces, stops);
+    auto corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+        armature::cache::MorphSpecConfig::default_preset(), vocab);
+    armature::cache::MorphSpecDrafter slot0(mcfg, stops, vocab, corpus);
+    NC_CHECK(slot0.memory_bytes() <= (1600ull << 10), "compact_slot_preset memory <= 1.6 MiB");
+
+    // Template in prompt (5+ coalesced spans with >=3 hard syntax anchors):
+    // `struct { Alpha_ptr = ( Alpha_ptr + 0 ) ; } ... struct { Beta_ptr = (` -> proposes ` Beta_ptr +`
+    const std::vector<int32_t> prompt = {
+        3, 5, 12, 14, 8, 9, 12, 14, 11, 16, 10, 7, 6,
+        3, 5, 12, 14, 8, 9, 12, 14, 11, 16, 10, 7, 6,
+        3, 5, 13, 14, 8, 9,
+    };
+    slot0.ingest_prompt(prompt);
+
+    int32_t chain[3]{};
+    double  exp_acc = 0.0;
+    const uint32_t k = slot0.propose_chain(chain, &exp_acc);
+    NC_CHECK(k >= 2u && nc_morph_confident_chain(k, 3u, exp_acc, true),
+             "MorphSpecDrafter proposes confident k>=2 morphism chain");
+    NC_CHECK(chain[0] == 13 && chain[1] == 14, "MorphSpecDrafter maps Alpha_ptr -> Beta_ptr across BPE pieces");
+
+    // Early-reject valid_row_mask test: active_rows = 2 (mask = 0b0011), rows 2..3 carry poisoned garbage 19
+    const std::array<int32_t, 3> drafts = {{chain[0], 11, 16}};
+    const std::array<int32_t, 4> argmax = {{13, 14, 19, 19}};  // row 0 accepts 13, row 1 rejects (wants 14), rows 2..3 pruned!
+    slot0.observe_verify_greedy(drafts, argmax, /*accepted_count=*/1u, /*valid_row_mask=*/0x3ULL);
+    NC_CHECK(slot0.stats().verify_rows_learned == 2u, "observe_verify_greedy learns strictly valid_row_mask rows (2)");
+    const std::array<int32_t, 2> committed = {{13, 14}};
+    slot0.ingest_committed(committed);
+    slot0.record_outcome(3u, 1u);
+
+    // Neural comb tooth graft (`augment_neural_comb`) + `propose_flat_comb`
+    std::array<int32_t, 3> fc_chain{}, fc_alt{-1, -1, -1};
+    const uint32_t fk = slot0.propose_flat_comb(fc_chain, fc_alt, 3u, 7u);
+    NC_CHECK(fk >= 2u && fc_chain[0] == 11, "propose_flat_comb continues after committed tokens");
+    const std::array<int32_t, 2> wrong_neural = {{19, 19}};
+    const std::array<float, 2>   low_alt_p    = {{0.05f, 0.05f}};
+    std::array<int32_t, 2>       teeth        = {{-1, -1}};
+    const uint32_t grafted = slot0.augment_neural_comb(wrong_neural, low_alt_p, teeth);
+    NC_CHECK(grafted >= 1u && teeth[0] == 11, "augment_neural_comb grafts high-confidence #2 comb tooth");
+
+    // Cross-request L2 MorphSessionCorpus transfer to fresh slot1
+    std::vector<int32_t> full_seq = prompt;
+    full_seq.insert(full_seq.end(), {13, 14, 11, 16, 10, 7, 6});
+    corpus->publish_sequence(full_seq);
+    NC_CHECK(corpus->published_sequences() == 1u, "L2 corpus recorded published sequence");
+
+    armature::cache::MorphSpecDrafter slot1(mcfg, stops, vocab, corpus);
+    const std::vector<int32_t> req2 = {3, 5, 13, 14, 8, 9};
+    slot1.ingest_prompt(req2);
+    int32_t l2_chain[3]{};
+    const uint32_t l2_k = slot1.propose_chain(l2_chain);
+    NC_CHECK(l2_k >= 2u && l2_chain[0] == 13 && l2_chain[1] == 14,
+             "fresh slot1 recalls cross-request sequence from L2 MorphSessionCorpus");
+
+    std::printf("  -> PASS (opt-in latching, confidence gate, BPE morphism, early-reject mask=0x3, comb tooth graft, L2 corpus)\n");
+}
+
 } // namespace
 
 int main() {
@@ -796,6 +898,7 @@ int main() {
     test_w9_device_early_reject_no_sync(*dev, *st, K, rng);
     test_w9_fp8_gdp_proj_fused_reuse(*dev, *st, K, rng);
     test_w9_moe_nax64_and_chunk4k(*dev, *st, K, rng);
+    test_w9_morph_spec_wiring();
     std::printf("=== NEMOCHONK WAVE 9 SUITE PASSED ===\n");
     return 0;
 }

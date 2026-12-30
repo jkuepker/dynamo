@@ -202,7 +202,7 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     bopts.prefault_unwired      = cfg.prefault_unwired;
     NCG_TRY(NcWeights::load(cfg.model_path, g->dev_.get(), bopts, g->cfg_, &g->weights_, g->w7_.trunk_fp8));
 
-    const bool want_mtp = (cfg.spec.mode == SpecMode::Mtp);
+    const bool want_mtp = (cfg.spec.mode == SpecMode::Mtp || cfg.spec.mode == SpecMode::SuffixMtp);
     if (want_mtp && !g->weights_->mtp.valid) {
         return Status::Err(ErrorCode::Unsupported, "NemoChonkGraph: --spec mtp requested but bundle has no MTP tensors");
     }
@@ -211,12 +211,18 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
         const uint32_t cfg_k = cfg.spec.max_draft_k > 0 ? cfg.spec.max_draft_k : g->cfg_.mtp_depth;
         g->mtp_depth_ = std::clamp<uint32_t>(cfg_k, 1u, std::min(kMaxMtpDepth, g->cfg_.mtp_depth));
     }
+    const bool want_suffix_only = (cfg.spec.mode == SpecMode::SuffixOnly);
+    g->spec_depth_ = g->mtp_enabled_
+        ? g->mtp_depth_
+        : (want_suffix_only
+               ? std::clamp<uint32_t>(cfg.spec.max_draft_k > 0 ? cfg.spec.max_draft_k : kMaxMtpDepth, 1u, kMaxMtpDepth)
+               : 0u);
 
     const uint32_t max_slots     = std::clamp<uint32_t>(cfg.max_num_seqs, 1u, kMaxBatchSeqs);
     const uint32_t max_model_len = std::min<uint32_t>(cfg.max_model_len, g->cfg_.max_position_embeddings);
     const uint32_t page_tokens   = cfg.kv_page_tokens > 0 ? cfg.kv_page_tokens : 256u;
     g->max_tokens_      = std::max<uint32_t>(16u, std::min<uint32_t>(cfg.prefill_chunk, max_model_len));
-    g->max_logits_rows_ = std::max<uint32_t>(64u, max_slots * (1u + g->mtp_depth_));
+    g->max_logits_rows_ = std::max<uint32_t>(64u, max_slots * (1u + g->spec_depth_));
     g->moe_exact_rows_  = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsLegacy);
     g->moe_chunk_rows_  = g->moe_exact_rows_;
     if (g->w7_.moe_chunk) {
@@ -238,7 +244,7 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
         popts.snapshot_ram_bytes = cfg.ram_cache_max_bytes / 2u;
     }
     NCG_TRY(NcStatePool::create(*g->dev_, g->cfg_, max_slots, max_model_len, page_tokens,
-                                cfg.ram_cache_max_bytes, g->mtp_depth_, &g->pool_, popts));
+                                cfg.ram_cache_max_bytes, g->spec_depth_, &g->pool_, popts));
     NCG_TRY(g->alloc_workspace());
     const bool want_draft_int4 = g->w7_.trunk_fp8
         ? (g->w7_.w9_fp8_draft_head && !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MTP_INT4_HEAD"))
@@ -1218,10 +1224,13 @@ struct ActiveSeq {
     std::vector<int32_t>                                    mtp_catchup_toks;
     std::vector<uint8_t>                                    mtp_catchup_h;
 
-    // Opt-in token-recycling drafter (`DYNAMO_NC_TOKEN_RECYCLER=1`) and reasoning-budget guard
+    // Opt-in token-recycling drafter (`DYNAMO_NC_TOKEN_RECYCLER=1`), MorphSpec (`DYNAMO_NC_W9_MORPH_SPEC=1`), and think guard
     std::unique_ptr<armature::cache::TokenRecyclerDrafter>  recycler;
     bool                                                    draft_from_recycler     = false;
     uint32_t                                                recycler_cooldown       = 0;
+    armature::cache::MorphSpecDrafter*                      morph                   = nullptr;
+    bool                                                    draft_from_morph        = false;
+    std::vector<int32_t>                                    morph_all_tokens;
     NcThinkGuard                                            think;
 };
 
@@ -1236,6 +1245,10 @@ struct NemoChonkEngine::Impl {
     std::vector<uint8_t>                   snap_staging;
     std::vector<int32_t>                   eos_ids;
     uint32_t                               spec_k = 0;
+    bool                                   morph_spec_on = false;
+    std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
+    std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
+    std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>> slot_morph;
     std::atomic<bool>                      runtime_spec{false};
     std::atomic<bool>                      ready{false};
 
@@ -1283,6 +1296,11 @@ struct NemoChonkEngine::Impl {
     std::atomic<uint64_t> recycler_accepted{0};
     std::atomic<uint64_t> prefix_short_skips{0};
     std::atomic<uint64_t> think_guard_forced{0};
+    std::atomic<uint64_t> morph_spec_steps{0};
+    std::atomic<uint64_t> morph_spec_proposed{0};
+    std::atomic<uint64_t> morph_spec_accepted{0};
+    std::atomic<uint64_t> morph_verify_learned{0};
+    std::atomic<uint64_t> morph_corpus_pubs{0};
     uint32_t              min_cache_tokens = kNcDefaultMinCacheTokens;
 
     // Greedy / sampled choice for one logits row with the think-guard applied.
@@ -1351,11 +1369,21 @@ struct NemoChonkEngine::Impl {
         if (!s.req.sampling.ignore_eos) {
             stops.insert(stops.end(), eos_ids.begin(), eos_ids.end());
         }
-        armature::cache::ContextCopyConfig cc_cfg{};
-        cc_cfg.min_proposal_tokens = 1u;
-        s.context_copy = std::make_unique<armature::cache::ContextCopyDrafter>(cc_cfg, stops);
-        if (!s.req.prompt_tokens.empty()) {
-            s.context_copy->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+        if (morph_spec_on && s.slot < slot_morph.size() && slot_morph[s.slot] != nullptr) {
+            s.morph = slot_morph[s.slot].get();
+            s.morph->reset();
+            s.morph->set_stop_ids(stops);
+            s.morph_all_tokens = s.req.prompt_tokens;
+            if (!s.req.prompt_tokens.empty()) {
+                s.morph->ingest_prompt(s.req.prompt_tokens);
+            }
+        } else {
+            armature::cache::ContextCopyConfig cc_cfg{};
+            cc_cfg.min_proposal_tokens = 1u;
+            s.context_copy = std::make_unique<armature::cache::ContextCopyDrafter>(cc_cfg, stops);
+            if (!s.req.prompt_tokens.empty()) {
+                s.context_copy->ingest(s.req.prompt_tokens.data(), s.req.prompt_tokens.size());
+            }
         }
         if (nc_token_recycler_enabled() && spec_k > 0u && !seq_is_sampled(s)) {
             armature::cache::TokenRecyclerConfig rc_cfg{};
@@ -1418,7 +1446,15 @@ struct NemoChonkEngine::Impl {
         int32_t  drafts[kMaxMtpDepth]{};
         uint32_t k             = 0u;
         bool     from_recycler = false;
-        if (nc_context_copy_enabled() && s.context_copy) {
+        bool     from_morph    = false;
+        if (s.morph != nullptr) {
+            double exp_acc = 0.0;
+            const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, max_k), &exp_acc);
+            if (nc_morph_confident_chain(mk, max_k, exp_acc, graph->mtp_enabled())) {
+                k          = mk;
+                from_morph = true;
+            }
+        } else if (nc_context_copy_enabled() && s.context_copy) {
             k = s.context_copy->propose(drafts, max_k);
         }
         if (k == 0u && s.recycler) {
@@ -1441,12 +1477,16 @@ struct NemoChonkEngine::Impl {
             s.vin[1u + j] = drafts[j];
         }
         s.ndraft                  = k;
-        s.draft_from_context_copy = !from_recycler;
+        s.draft_from_morph        = from_morph;
+        s.draft_from_context_copy = !from_recycler && !from_morph;
         s.draft_from_recycler     = from_recycler;
         s.cc_proposed             = k;
         s.round_used_sampled_win  = false;
         s.last_draft_ms           = 0.0;
-        if (from_recycler) {
+        if (from_morph) {
+            morph_spec_steps.fetch_add(1u, std::memory_order_relaxed);
+            morph_spec_proposed.fetch_add(k, std::memory_order_relaxed);
+        } else if (from_recycler) {
             recycler_steps.fetch_add(1u, std::memory_order_relaxed);
             recycler_proposed.fetch_add(k, std::memory_order_relaxed);
         } else {
@@ -1523,6 +1563,15 @@ struct NemoChonkEngine::Impl {
         ev.metrics = s.m;
         TokenCallback cb = std::move(s.cb);
 
+        if (s.morph != nullptr && morph_corpus != nullptr) {
+            if (r == FinishReason::Length && toks != nullptr && n > 0u) {
+                s.morph_all_tokens.insert(s.morph_all_tokens.end(), toks, toks + n);
+            }
+            if ((r == FinishReason::Stop || r == FinishReason::Length) && !s.morph_all_tokens.empty()) {
+                morph_corpus->publish_sequence(s.morph_all_tokens);
+                morph_corpus_pubs.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
         s.active = false;
         s.req    = GenerationRequest{};
         s.pending_mtp_h.clear();
@@ -1532,6 +1581,9 @@ struct NemoChonkEngine::Impl {
         s.mtp_catchup_h.clear();
         s.draft_from_context_copy = false;
         s.draft_from_recycler     = false;
+        s.draft_from_morph        = false;
+        s.morph                   = nullptr;
+        s.morph_all_tokens.clear();
         s.recycler.reset();
         s.cc_proposed             = 0u;
         for (auto& d : s.draft_dists) d.entries.clear();
@@ -1566,6 +1618,10 @@ struct NemoChonkEngine::Impl {
             return;
         }
         s.anchor = tok;
+        if (s.morph != nullptr) {
+            s.morph->ingest_committed(std::span<const int32_t>(&tok, 1u));
+            s.morph_all_tokens.push_back(tok);
+        }
         if (s.context_copy) {
             s.context_copy->ingest(&tok, 1u);
         }
@@ -2039,7 +2095,7 @@ struct NemoChonkEngine::Impl {
             if (!s.active || s.prefilling) continue;
             const bool     can_spec = seq_can_spec(s) &&
                 (batch_allows_mtp || (batch_allows_copy_only(active_batch_seqs) &&
-                                      (s.draft_from_context_copy || s.draft_from_recycler)));
+                                      (s.draft_from_context_copy || s.draft_from_recycler || s.draft_from_morph)));
             const bool     do_spec  = can_spec && s.ndraft > 0u;
             const uint32_t base_len = graph->state_pool().seq_len(s.slot);
             if (do_spec && base_len + 1u + s.ndraft <= ecfg.max_model_len) {
@@ -2064,6 +2120,7 @@ struct NemoChonkEngine::Impl {
                 if (!can_spec) s.round_used_sampled_win = false;
                 s.draft_from_context_copy = false;
                 s.draft_from_recycler     = false;
+                s.draft_from_morph        = false;
                 s.cc_proposed             = 0u;
                 s.vin[0] = s.anchor;
                 s.ndraft = 0;
@@ -2153,6 +2210,44 @@ struct NemoChonkEngine::Impl {
                             }
                         }
 
+                        if (!seq_is_sampled(s) && s.morph != nullptr) {
+                            const uint64_t learned_before = s.morph->stats().verify_rows_learned;
+                            if (all_greedy && !dec_in[i].no_early_reject) {
+                                const uint32_t valid_rows = (dec_who.size() == 1u)
+                                    ? std::min<uint32_t>(1u + K, res.num_logit_rows)
+                                    : (1u + K);
+                                const uint64_t valid_mask = (valid_rows >= 64u) ? ~0ULL : ((1ULL << valid_rows) - 1ULL);
+                                std::array<int32_t, 1u + kMaxMtpDepth> row_argmax{};
+                                for (uint32_t r = 0; r < valid_rows; ++r) {
+                                    row_argmax[r] = graph->greedy_ids_ptr()[row_cursor + r];
+                                }
+                                s.morph->observe_verify_greedy(
+                                    std::span<const int32_t>(s.vin.data() + 1, K),
+                                    std::span<const int32_t>(row_argmax.data(), 1u + K),
+                                    accepted - 1u,
+                                    valid_mask);
+                            } else {
+                                const uint64_t valid_mask = (accepted >= 64u) ? ~0ULL : ((1ULL << accepted) - 1ULL);
+                                s.morph->observe_verify_greedy(
+                                    std::span<const int32_t>(s.vin.data() + 1, K),
+                                    emitted,
+                                    accepted - 1u,
+                                    valid_mask);
+                            }
+                            morph_verify_learned.fetch_add(
+                                s.morph->stats().verify_rows_learned - learned_before, std::memory_order_relaxed);
+                        }
+
+                        if (s.draft_from_morph) {
+                            if (s.morph != nullptr) {
+                                s.morph->record_outcome(s.cc_proposed, accepted - 1u);
+                            }
+                            morph_spec_accepted.fetch_add(accepted - 1u, std::memory_order_relaxed);
+                            s.draft_from_morph = false;
+                            s.cc_proposed      = 0u;
+                        } else if (s.morph != nullptr) {
+                            s.morph->record_outcome(0u, 0u);
+                        }
                         if (s.draft_from_context_copy) {
                             if (s.context_copy) {
                                 s.context_copy->record_outcome(s.cc_proposed, accepted - 1u);
@@ -2208,6 +2303,12 @@ struct NemoChonkEngine::Impl {
                             } else {
                                 append_mtp_catchup(s, dec_base_len[i], emitted, h_span);
                             }
+                        } else if (s.active && spec_k > 0u) {
+                            const uint32_t cur_batch = count_effective_concurrent_seqs();
+                            const bool can_sfx = seq_can_spec(s) &&
+                                (nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on) ||
+                                 batch_allows_copy_only(cur_batch));
+                            if (can_sfx) (void)try_trainfree_draft(s);
                         }
                     } else {
                         if (s.round_used_sampled_win) {
@@ -2215,6 +2316,7 @@ struct NemoChonkEngine::Impl {
                             s.round_used_sampled_win = false;
                         }
                         s.last_draft_ms = 0.0;
+                        if (s.morph != nullptr) s.morph->record_outcome(0u, 0u);
                         const int32_t tok = pick_token(s, s.think, row_cursor, all_greedy);
                         accept_token(s, tok, dec_base_len[i] + 1u);
                         if (s.active && graph->mtp_enabled()) {
@@ -2241,6 +2343,12 @@ struct NemoChonkEngine::Impl {
                             } else {
                                 append_mtp_catchup(s, dec_base_len[i], std::span<const int32_t>(&tok, 1u), h_span);
                             }
+                        } else if (s.active && spec_k > 0u) {
+                            const uint32_t cur_batch = count_effective_concurrent_seqs();
+                            const bool can_sfx = seq_can_spec(s) &&
+                                (nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, cur_batch, guard_on) ||
+                                 batch_allows_copy_only(cur_batch));
+                            if (can_sfx) (void)try_trainfree_draft(s);
                         }
                     }
                     row_cursor += n_in;
@@ -2376,6 +2484,13 @@ struct NemoChonkEngine::Impl {
                                 run_mtp(jobs);
                             }
                         }
+                    } else if (pf->active && spec_k > 0u) {
+                        const uint32_t cur_batch_seqs = count_effective_concurrent_seqs();
+                        const bool can_sfx = seq_can_spec(*pf) &&
+                            (nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k,
+                                                 cur_batch_seqs, nc_batch_mtp_guard_enabled()) ||
+                             batch_allows_copy_only(cur_batch_seqs));
+                        if (can_sfx) (void)try_trainfree_draft(*pf);
                     }
                     pf->has_pending_mtp_h = false;
                     pf->pending_mtp_h.clear();
@@ -2414,8 +2529,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
                                const BundleInfo& info,
                                std::unique_ptr<NemoChonkEngine>* out) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "NemoChonkEngine::create: null out");
-    if (cfg.spec.mode != SpecMode::Off && cfg.spec.mode != SpecMode::Mtp) {
-        return Status::Err(ErrorCode::Unsupported, "NemoChonkEngine supports --spec off | mtp");
+    if (cfg.spec.mode != SpecMode::Off && cfg.spec.mode != SpecMode::SuffixOnly &&
+        cfg.spec.mode != SpecMode::Mtp && cfg.spec.mode != SpecMode::SuffixMtp) {
+        return Status::Err(ErrorCode::Unsupported, "NemoChonkEngine supports --spec off | suffix | mtp | suffix+mtp");
     }
 
     std::unique_ptr<NemoChonkEngine> e(new NemoChonkEngine());
@@ -2425,12 +2541,13 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.binfo = info;
     NCG_TRY(NemoChonkGraph::create(cfg, info, &m.graph));
 
-    m.spec_k = m.graph->mtp_enabled() ? m.graph->mtp_depth() : 0u;
+    m.spec_k = m.graph->spec_depth();
     m.runtime_spec.store(m.spec_k > 0u, std::memory_order_relaxed);
     m.eos_ids = m.graph->config().stop_ids;
     if (m.eos_ids.empty()) m.eos_ids.push_back(kTokEos);
 
     init_nc_chat_template(cfg, &m.tok, &m.chat_tmpl);
+    m.morph_spec_on = m.graph->w7_flags().w9_morph_spec;
 
     const bool want_ssd    = !cfg.ssd_cache_dir.empty() && cfg.ssd_cache_max_bytes > 0u;
     const bool want_prefix = cfg.enable_prefix_cache && nc_prefix_cache_enabled() &&
@@ -2456,6 +2573,19 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     const uint32_t nslots = m.graph->state_pool().num_slots();
     m.seqs.resize(nslots);
     m.slot_view.resize(nslots);
+    if (m.morph_spec_on && m.spec_k > 0u) {
+        if (m.tok && m.tok->vocab_size_real() > 32u && m.tok->vocab_size_real() <= m.graph->vocab_size()) {
+            m.morph_vocab = armature::cache::MorphVocabTable::from_tokenizer(*m.tok, m.eos_ids);
+        }
+        m.morph_corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+            armature::cache::MorphSpecConfig::default_preset(), m.morph_vocab);
+        const armature::cache::MorphSpecConfig mcfg = nc_make_morph_spec_config();
+        m.slot_morph.resize(nslots);
+        for (uint32_t i = 0; i < nslots; ++i) {
+            m.slot_morph[i] = std::make_unique<armature::cache::MorphSpecDrafter>(
+                mcfg, m.eos_ids, m.morph_vocab, m.morph_corpus);
+        }
+    }
     m.kv_pages_total.store(m.graph->state_pool().num_pages(), std::memory_order_relaxed);
     m.kv_pages_free.store(m.graph->state_pool().free_pages(), std::memory_order_relaxed);
 
@@ -2463,9 +2593,12 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.server_info.model_root            = cfg.model_path;
     m.server_info.system_fingerprint    = "dynamo-nemochonk-metal4";
     m.server_info.weight_tier           = m.graph->w7_flags().trunk_fp8 ? "fp8+mxfp4" : "bf16+mxfp4";
-    m.server_info.draft_tier            = m.spec_k > 0u ? "mtp" : "none";
+    m.server_info.draft_tier            = m.graph->mtp_enabled() ? "mtp" : (m.spec_k > 0u ? "suffix" : "none");
     m.server_info.kv_dtype              = "bf16";
-    m.server_info.spec_mode             = m.spec_k > 0u ? "mtp" : "off";
+    m.server_info.spec_mode             = (m.spec_k == 0u) ? "off"
+                                        : (cfg.spec.mode == SpecMode::SuffixOnly) ? "suffix"
+                                        : (cfg.spec.mode == SpecMode::SuffixMtp)  ? "suffix+mtp"
+                                                                                  : "mtp";
     m.server_info.model_family          = "nemochonk";
     m.server_info.bundle_format_version = info.format_version;
     m.server_info.max_model_len         = cfg.max_model_len;
@@ -2535,7 +2668,8 @@ void NemoChonkEngine::stop() {
         const NcResearchStats rs = research_stats();
         std::fprintf(stderr,
                      "[nc-profile] early_reject: triggers=%llu/%llu saved_rows=%llu | "
-                     "context_copy: steps=%llu accepted=%llu/%llu | recycler: steps=%llu accepted=%llu/%llu | "
+                     "context_copy: steps=%llu accepted=%llu/%llu | morph_spec: steps=%llu accepted=%llu/%llu "
+                     "learned=%llu pubs=%llu | recycler: steps=%llu accepted=%llu/%llu | "
                      "mtp_neural_calls=%llu | short_skips=%llu think_forced=%llu\n",
                      static_cast<unsigned long long>(rs.early_reject_triggers),
                      static_cast<unsigned long long>(rs.early_reject_checks),
@@ -2543,6 +2677,11 @@ void NemoChonkEngine::stop() {
                      static_cast<unsigned long long>(rs.context_copy_steps),
                      static_cast<unsigned long long>(rs.context_copy_accepted),
                      static_cast<unsigned long long>(rs.context_copy_proposed),
+                     static_cast<unsigned long long>(rs.morph_spec_steps),
+                     static_cast<unsigned long long>(rs.morph_spec_accepted),
+                     static_cast<unsigned long long>(rs.morph_spec_proposed),
+                     static_cast<unsigned long long>(rs.morph_verify_learned),
+                     static_cast<unsigned long long>(rs.morph_corpus_pubs),
                      static_cast<unsigned long long>(rs.recycler_steps),
                      static_cast<unsigned long long>(rs.recycler_accepted),
                      static_cast<unsigned long long>(rs.recycler_proposed),
@@ -2691,6 +2830,11 @@ NcResearchStats NemoChonkEngine::research_stats() const noexcept {
     r.recycler_accepted      = impl_->recycler_accepted.load(std::memory_order_relaxed);
     r.prefix_short_skips     = impl_->prefix_short_skips.load(std::memory_order_relaxed);
     r.think_guard_forced     = impl_->think_guard_forced.load(std::memory_order_relaxed);
+    r.morph_spec_steps       = impl_->morph_spec_steps.load(std::memory_order_relaxed);
+    r.morph_spec_proposed    = impl_->morph_spec_proposed.load(std::memory_order_relaxed);
+    r.morph_spec_accepted    = impl_->morph_spec_accepted.load(std::memory_order_relaxed);
+    r.morph_verify_learned   = impl_->morph_verify_learned.load(std::memory_order_relaxed);
+    r.morph_corpus_pubs      = impl_->morph_corpus_pubs.load(std::memory_order_relaxed);
     return r;
 }
 

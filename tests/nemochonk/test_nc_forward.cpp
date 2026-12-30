@@ -25,6 +25,10 @@ using namespace dynamo;
 using namespace dynamo::nemochonk;
 namespace fs = std::filesystem;
 
+namespace dynamo::nemochonk {
+const ModelBackend& backend() noexcept;
+}
+
 namespace {
 
 #define NC_CHECK(cond, msg)                                                                           \
@@ -870,6 +874,95 @@ void suite_wave8_trunk_fp8(const fs::path& work) {
                 static_cast<unsigned long long>(g_fp8->weights().fp8_allocated_bytes()));
 }
 
+// Wave 9 Phase 2B: DYNAMO_NC_W9_MORPH_SPEC=1 end-to-end 0-bit T=0 parity across --spec off | suffix | mtp | suffix+mtp
+// (both BF16 and TRUNK_FP8=1, single + batch + cross-request L2 MorphSessionCorpus).
+void suite_wave9_morph_spec(const fs::path& work) {
+    const fs::path bundle = work / "tiny_mtp.dynamo";
+    if (!fs::exists(bundle)) {
+        std::printf("[SKIP] suite_wave9_morph_spec: no tiny_mtp bundle\n");
+        return;
+    }
+
+    BundleInfo info;
+    NC_CHECK(peek_bundle_info(bundle.string(), &info).ok(), "peek_bundle_info");
+    {
+        ModelDefaults d;
+        NC_CHECK(nemochonk::backend().defaults(info, &d).ok(), "nemochonk defaults");
+        for (SpecMode m : {SpecMode::Off, SpecMode::SuffixOnly, SpecMode::Mtp, SpecMode::SuffixMtp}) {
+            NC_CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(m))) != 0u,
+                     "nemochonk supported_spec_mask includes off/suffix/mtp/suffix+mtp");
+        }
+    }
+
+    // Repeated motif prompts so MorphSpecDrafter bypasses neural MTP and exercises verify oracle + L2 corpus.
+    std::vector<std::vector<int32_t>> prompts(3);
+    for (int32_t p = 0; p < 3; ++p) {
+        const std::vector<int32_t> motif = {
+            7 + p * 3, 19 + p * 5, 31 + p * 7, 43 + p * 2, 59 + p * 3, 71 + p * 5, 83 + p * 7, 97 + p * 2,
+        };
+        for (int rep = 0; rep < 5; ++rep) {
+            prompts[size_t(p)].insert(prompts[size_t(p)].end(), motif.begin(), motif.end());
+        }
+        // Append prefix of motif so next tokens match verbatim
+        prompts[size_t(p)].insert(prompts[size_t(p)].end(), motif.begin(), motif.begin() + 5);
+    }
+
+    for (bool fp8 : {false, true}) {
+        const EnvFlag morph_on("DYNAMO_NC_W9_MORPH_SPEC");
+        const EnvFlag fp8_on(fp8 ? "DYNAMO_NC_W8_TRUNK_FP8" : "");
+
+        auto make_cfg = [&](SpecMode m) {
+            EngineConfig c;
+            c.model_path        = bundle.string();
+            c.max_model_len     = 512;
+            c.max_num_seqs      = 4;
+            c.prefill_chunk     = 64;
+            c.spec.mode         = m;
+            c.spec.max_draft_k  = 3;
+            c.strict_rows_exact = false;
+            return c;
+        };
+
+        std::unique_ptr<NemoChonkEngine> e_off, e_sfx, e_mtp, e_smtp;
+        NC_CHECK(NemoChonkEngine::create(make_cfg(SpecMode::Off), info, &e_off).ok(), "create morph off");
+        NC_CHECK(NemoChonkEngine::create(make_cfg(SpecMode::SuffixOnly), info, &e_sfx).ok(), "create morph suffix");
+        NC_CHECK(NemoChonkEngine::create(make_cfg(SpecMode::Mtp), info, &e_mtp).ok(), "create morph mtp");
+        NC_CHECK(NemoChonkEngine::create(make_cfg(SpecMode::SuffixMtp), info, &e_smtp).ok(), "create morph suffix+mtp");
+        NC_CHECK(e_sfx->server_info().spec_mode == "suffix", "server_info spec_mode == suffix");
+        NC_CHECK(e_smtp->server_info().spec_mode == "suffix+mtp", "server_info spec_mode == suffix+mtp");
+        NC_CHECK(e_off->start().ok() && e_sfx->start().ok() && e_mtp->start().ok() && e_smtp->start().ok(),
+                 "start morph engines");
+
+        std::vector<std::vector<int32_t>> ref;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const auto o_off  = run_engine_gen(*e_off, prompts[i], 20);
+            const auto o_sfx  = run_engine_gen(*e_sfx, prompts[i], 20);
+            const auto o_mtp  = run_engine_gen(*e_mtp, prompts[i], 20);
+            const auto o_smtp = run_engine_gen(*e_smtp, prompts[i], 20);
+            NC_CHECK(o_off.size() == 20, "morph o_off len == 20");
+            NC_CHECK(o_sfx == o_off, "MorphSpec 0-bit off == suffix");
+            NC_CHECK(o_mtp == o_off, "MorphSpec 0-bit off == mtp");
+            NC_CHECK(o_smtp == o_off, "MorphSpec 0-bit off == suffix+mtp");
+            ref.push_back(o_off);
+        }
+        NC_CHECK(run_engine_batch(*e_sfx, prompts, 20) == ref, "MorphSpec batch suffix == single off");
+        NC_CHECK(run_engine_batch(*e_smtp, prompts, 20) == ref, "MorphSpec batch suffix+mtp == single off");
+
+        const NcResearchStats rs_sfx  = e_sfx->research_stats();
+        const NcResearchStats rs_smtp = e_smtp->research_stats();
+        NC_CHECK(rs_sfx.morph_spec_steps > 0 && rs_sfx.morph_verify_learned > 0 && rs_sfx.morph_corpus_pubs >= 3,
+                 "MorphSpec suffix active steps + verify oracle learning + L2 corpus publish");
+        NC_CHECK(rs_smtp.morph_spec_steps > 0 && rs_smtp.morph_verify_learned > 0 && rs_smtp.morph_corpus_pubs >= 3,
+                 "MorphSpec suffix+mtp active bypass steps + verify oracle learning + L2 corpus publish");
+
+        e_off->stop();
+        e_sfx->stop();
+        e_mtp->stop();
+        e_smtp->stop();
+    }
+    std::printf("[PASS] Wave 9 MorphSpec (BF16 & TRUNK_FP8): 0-bit off == suffix == mtp == suffix+mtp (single + batch + L2 corpus)\n");
+}
+
 } // namespace
 
 int main() {
@@ -879,6 +972,7 @@ int main() {
     suite_mtp_and_engine(repo_root, work.path);
     suite_wave7(work.path);
     suite_wave8_trunk_fp8(work.path);
+    suite_wave9_morph_spec(work.path);
     std::printf("ALL test_nc_forward SUITES PASSED\n");
     return 0;
 }

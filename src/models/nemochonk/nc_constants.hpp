@@ -177,6 +177,7 @@ struct NcW7Flags {
     bool w9_gdp_nax_reuse  = true; // 128x64 double-buffered reuse + SWAR decode for fused FP8 GDP NAX
     bool w9_moe_chunk4k    = true; // 4096-row MoE NAX bucketing (falls back to 1024 when disabled)
     bool w9_moe_nax64      = true; // double-buffered BM=64, BN=64, BK=64 MoE NAX (falls back to W7 BM=32)
+    bool w9_morph_spec     = false; // Phase 2B: opt-in MorphSpecDrafter + L2 MorphSessionCorpus (default OFF)
 
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
@@ -204,6 +205,7 @@ struct NcW7Flags {
         f.w9_gdp_nax_reuse  = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_GDP_NAX_REUSE");
         f.w9_moe_chunk4k    = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_CHUNK4K");
         f.w9_moe_nax64      = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_NAX64");
+        f.w9_morph_spec     = opt_in("DYNAMO_NC_W9_MORPH_SPEC", "DYNAMO_NO_NC_W9_MORPH_SPEC");
         return f;
     }
 

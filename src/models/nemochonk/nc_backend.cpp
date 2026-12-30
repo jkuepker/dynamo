@@ -49,7 +49,8 @@ public:
         };
         const bool has_mtp    = (info.flags & kNcFlagHasMtp) != 0;
         d.default_spec        = has_mtp ? SpecMode::Mtp : SpecMode::Off;
-        d.supported_spec_mask = spec_bit(SpecMode::Off) | spec_bit(SpecMode::Mtp);
+        d.supported_spec_mask = spec_bit(SpecMode::Off) | spec_bit(SpecMode::SuffixOnly) |
+                                spec_bit(SpecMode::Mtp) | spec_bit(SpecMode::SuffixMtp);
         d.default_kv_dtype    = KVDtype::BF16;
         d.supported_kv_mask   = 1u << static_cast<uint32_t>(KVDtype::BF16);
         d.default_max_model_len = 65536;

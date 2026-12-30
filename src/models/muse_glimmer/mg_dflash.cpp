@@ -327,4 +327,24 @@ float MgDrafter::pick_prob(uint32_t s) const noexcept {
     return z > 0.0 ? float(pp / z) : 0.0f;
 }
 
+float MgDrafter::alt_prob(uint32_t s) const noexcept {
+    const int32_t a = alt(s);
+    if (a < 0 || s >= k_rows()) return 0.0f;
+    const float* v = sel() + uint64_t(s) * kTopK;
+    const int32_t* id = cand_ids() + uint64_t(s) * kTopK;
+    float mx = -INFINITY;
+    for (uint32_t j = 0; j < kTopK; ++j) {
+        if (std::isfinite(v[j])) mx = std::max(mx, v[j]);
+    }
+    if (!std::isfinite(mx)) return 0.0f;
+    double z = 0.0, pa = 0.0;
+    for (uint32_t j = 0; j < kTopK; ++j) {
+        if (!std::isfinite(v[j])) continue;
+        const double e = std::exp(double(v[j]) - double(mx));
+        z += e;
+        if (id[j] == a) pa = e;
+    }
+    return z > 0.0 ? float(pa / z) : 0.0f;
+}
+
 } // namespace dynamo::muse_glimmer

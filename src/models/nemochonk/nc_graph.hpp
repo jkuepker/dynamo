@@ -68,6 +68,11 @@ struct NcResearchStats {
     uint64_t recycler_accepted       = 0;
     uint64_t prefix_short_skips      = 0;  // unpinned prompts below `DYNAMO_NC_MIN_CACHE_TOKENS`
     uint64_t think_guard_forced      = 0;  // [/THINK] forced by an exhausted thinking budget
+    uint64_t morph_spec_steps        = 0;  // MorphSpecDrafter bypass steps (`DYNAMO_NC_W9_MORPH_SPEC=1`)
+    uint64_t morph_spec_proposed     = 0;
+    uint64_t morph_spec_accepted     = 0;
+    uint64_t morph_verify_learned    = 0;  // Target verify rows harvested by MorphSpecDrafter
+    uint64_t morph_corpus_pubs       = 0;  // Completed sequences published to engine L2 MorphSessionCorpus
 };
 
 class NemoChonkGraph final {
@@ -106,6 +111,7 @@ public:
     uint32_t       max_logits_rows() const noexcept { return max_logits_rows_; }
     bool           mtp_enabled() const noexcept { return mtp_enabled_; }
     uint32_t       mtp_depth() const noexcept { return mtp_depth_; }
+    uint32_t       spec_depth() const noexcept { return spec_depth_; }
     const NcConfig& config() const noexcept { return cfg_; }
     const NcWeights& weights() const noexcept { return *weights_; }
     NcStatePool&    state_pool() noexcept { return *pool_; }
@@ -171,6 +177,7 @@ private:
     uint32_t idx_stride_      = 2048;
     bool     mtp_enabled_     = false;
     uint32_t mtp_depth_       = 0;
+    uint32_t spec_depth_      = 0;
 
     // Pre-allocated activation workspace (zero runtime allocations)
     MetalBuffer ws_streams_;

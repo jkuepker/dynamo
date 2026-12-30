@@ -8,9 +8,11 @@
 
 #include "nc_constants.hpp"
 
+#include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 #include "armature/tokenizer.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -85,6 +87,29 @@ inline uint32_t nc_recycler_confident_len(const armature::cache::TokenRecyclerDr
         ++n;
     }
     return n;
+}
+
+// Per-slot MorphSpec preset for NemoChonk-95B (`<= 1.35 MiB` L1 per slot; per-step floor `p >= 0.45`).
+inline armature::cache::MorphSpecConfig nc_make_morph_spec_config() noexcept {
+    armature::cache::MorphSpecConfig c = armature::cache::MorphSpecConfig::compact_slot_preset();
+    c.min_chain_prob = 0.45f;
+    return c;
+}
+
+// Confidence gate for bypassing serial 3-step GPU `mtp_forward` with a zero-cost `MorphSpecDrafter` chain:
+//   * On `--spec suffix` (`!has_neural_mtp`), there is no neural MTP fallback, so any `len >= 1` (`p >= 0.45`) wins.
+//   * On `--spec mtp` / `--spec suffix+mtp`, bypass serial GPU MTP whenever `expected_accepted >= 1.75` OR
+//     `len >= 2` with per-step `p >= 0.45` (enforced by `min_chain_prob = 0.45f`, giving `E >= 0.45 + 0.45^2 = 0.6525`).
+inline bool nc_morph_confident_chain(uint32_t len,
+                                     uint32_t max_k,
+                                     double expected_accepted,
+                                     bool has_neural_mtp) noexcept {
+    if (len == 0u || max_k == 0u) return false;
+    if (!has_neural_mtp) return true;
+    if (expected_accepted >= 1.75) return true;
+    const uint32_t min_len = std::min<uint32_t>(2u, max_k);
+    const double   min_exp = (min_len >= 2u) ? (0.45 + 0.45 * 0.45 - 1e-6) : (0.45 - 1e-6);
+    return len >= min_len && expected_accepted >= min_exp;
 }
 
 } // namespace dynamo::nemochonk

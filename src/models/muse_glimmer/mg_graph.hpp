@@ -78,6 +78,7 @@ struct MgCounters {
     uint64_t suffix_steps = 0, dflash_steps = 0, fast_verify_frames = 0, strict_verify_frames = 0;
     uint64_t ingest_rows = 0, kv_fixups = 0;
     uint64_t early_reject_steps = 0, early_reject_rows_saved = 0;  // verify steps that skipped >= 1 lm_head row
+    uint64_t morph_steps = 0, morph_teeth_grafted = 0, morph_verify_learned = 0, morph_corpus_pubs = 0;
 };
 
 class MuseGlimmerEngine final : public Engine {
@@ -119,6 +120,7 @@ public:
     bool            drafter_loaded() const noexcept;
     bool            fast_verify_enabled() const noexcept;
     bool            prefill_nax_enabled() const noexcept;
+    bool            morph_spec_enabled() const noexcept;
     const Hash256&  build_fp() const noexcept;
     MgCounters      debug_counters() const noexcept;
     void            debug_reset_counters() noexcept;

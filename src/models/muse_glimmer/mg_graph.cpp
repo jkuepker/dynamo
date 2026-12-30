@@ -13,7 +13,9 @@
 #include "cache/kv_pool_views.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "format/hash.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
 
+#include "armature/morph_spec.hpp"
 #include "dynamo/kv_cache.hpp"
 #include "dynamo/metal_ctx.hpp"
 
@@ -29,8 +31,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -71,6 +75,30 @@ constexpr bool has_suffix_mode(SpecMode m) noexcept {
 }
 constexpr bool has_dflash_mode(SpecMode m) noexcept {
     return m == SpecMode::DFlash2 || m == SpecMode::SuffixDFlash2;
+}
+
+std::shared_ptr<const armature::cache::MorphVocabTable> init_mg_morph_vocab(
+    const EngineConfig& cfg,
+    const BundleInfo& info,
+    const MgConfig& mc) {
+    namespace fs = std::filesystem;
+    const bool canonical = (mc.vocab == kCanonVocab);
+    std::unique_ptr<Tokenizer> tok;
+    if (!cfg.tokenizer_dir.empty()) {
+        (void)load_muse_glimmer_tokenizer(cfg.tokenizer_dir, &tok, canonical);
+    }
+    const std::string src_path = !info.path.empty() ? info.path : cfg.model_path;
+    if (!tok && !src_path.empty()) {
+        std::error_code ec;
+        const fs::path base = fs::is_directory(src_path, ec) ? fs::path(src_path) : fs::path(src_path).parent_path();
+        for (const char* rel : {".", "tokenizer", "Muse-Glimmer-1.5-30B-NVFP4", "meta-models/Muse-Glimmer-1.5-30B-NVFP4"}) {
+            if (load_muse_glimmer_tokenizer((base / rel).string(), &tok, canonical).ok() && tok) break;
+        }
+    }
+    if (tok && tok->vocab_size_real() > 0u && tok->vocab_size_real() <= mc.vocab) {
+        return armature::cache::MorphVocabTable::from_tokenizer(*tok, mc.stop_ids);
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -135,8 +163,8 @@ struct MuseGlimmerEngine::Impl {
     std::atomic<bool> fast_verify{false}, prefill_nax{false}, spec_runtime{true}, early_reject{false};
     // Wave 7 (rollbacks DYNAMO_NO_MG_W7_{BATCH_NAX,PREFILL_DRAIN,BATCH_SPEC,SAMPLED_TREE}=1, latched at init).
     bool         batch_nax = false, prefill_drain = true, batch_spec = true, sampled_tree = true;
-    // Wave 9 (opt-in default OFF via DYNAMO_MG_W9_{BM256,SWIGLU_NAX}=1, latched at init).
-    bool         swiglu_nax = false;
+    // Wave 9 (opt-in default OFF via DYNAMO_MG_W9_{BM256,SWIGLU_NAX,MORPH_SPEC}=1, latched at init).
+    bool         swiglu_nax = false, morph_spec = false;
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Batched-spec payoff gate: drafting is sequential, so a low-acceptance batch is far slower than batched decode.
@@ -162,6 +190,9 @@ struct MuseGlimmerEngine::Impl {
     uint32_t                            next_state = 0;
     std::vector<BufferView>             full_k, full_v;  // pool planes per full layer
     uint32_t                            pages_total = 0;
+    std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
+    std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
+    std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>> morph_drafters;
 
     // ---- scratch ------------------------------------------------------------------------------------------------
     struct Scratch {
@@ -215,6 +246,8 @@ struct MuseGlimmerEngine::Impl {
         RequestMetrics    m;
         Clock::time_point t_admit{}, t_dec{};
         std::unique_ptr<SuffixAutomaton> sa;
+        armature::cache::MorphSpecDrafter* morph = nullptr;
+        std::vector<int32_t> morph_seq;
         uint32_t          adaptive_k = kMaxDraftK;
         std::vector<int32_t> out;  // tokens emitted this step (reserved once)
         std::array<int32_t, kMaxSeeds> recent{};  // last generated tokens (early-rejection seed columns)
@@ -361,6 +394,7 @@ struct MuseGlimmerEngine::Impl {
         batch_spec = !env_on("DYNAMO_NO_MG_W7_BATCH_SPEC");
         sampled_tree = !env_on("DYNAMO_NO_MG_W7_SAMPLED_TREE");
         swiglu_nax = kern.swiglu_nax();
+        morph_spec = env_on("DYNAMO_MG_W9_MORPH_SPEC") && !env_on("DYNAMO_NO_MG_W9_MORPH_SPEC");
 
         BundleLoadOptions lo{};
         lo.wire_weights_on_start = cfg.wire_weights_on_start;
@@ -414,6 +448,19 @@ struct MuseGlimmerEngine::Impl {
         }
         states.resize(cfg.max_num_seqs);
         for (auto& s : states) MG_TRY(MgSlotState::create(*dev, rg, &s));
+        if (morph_spec) {
+            morph_vocab = init_mg_morph_vocab(cfg, info, mc);
+            morph_corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+                armature::cache::MorphSpecConfig::default_preset(), morph_vocab);
+            const auto mcfg = (cfg.max_num_seqs > 4u)
+                ? armature::cache::MorphSpecConfig::compact_slot_preset()
+                : armature::cache::MorphSpecConfig::default_preset();
+            morph_drafters.resize(cfg.max_num_seqs);
+            for (uint32_t i = 0; i < cfg.max_num_seqs; ++i) {
+                morph_drafters[i] = std::make_unique<armature::cache::MorphSpecDrafter>(
+                    mcfg, mc.stop_ids, morph_vocab, morph_corpus);
+            }
+        }
         status.resize(cfg.max_num_seqs);
         for (uint32_t i = 0; i < status.size(); ++i) {
             status[i].id = i;
@@ -555,7 +602,7 @@ struct MuseGlimmerEngine::Impl {
 
     // Phase 2: full head on the surviving rows only; scatters their argmaxes into target[] (pruned rows stay -1).
     Status head_survivors(const MgTreePlan& plan, const int32_t* seeds, uint32_t n_seeds, bool nax,
-                          std::array<int32_t, kMaxTreeRows>& target) {
+                          std::array<int32_t, kMaxTreeRows>& target, uint64_t* out_valid_mask = nullptr) {
         const uint32_t R = plan.rows, H = mc.hidden;
         const bool use_nax = nax && R >= kFastVerifyMinR;  // decided by R so the arithmetic matches the full head
         std::array<uint32_t, kMaxTreeRows> act{};
@@ -578,7 +625,12 @@ struct MuseGlimmerEngine::Impl {
         MG_TRY(end());
         MG_TRY(es);
         target.fill(-1);
-        for (uint32_t i = 0; i < n; ++i) target[act[i]] = static_cast<const int32_t*>(sc.am_ids.host_ptr)[i];
+        uint64_t vmask = 0ULL;
+        for (uint32_t i = 0; i < n; ++i) {
+            target[act[i]] = static_cast<const int32_t*>(sc.am_ids.host_ptr)[i];
+            if (act[i] < 64u) vmask |= (1ULL << act[i]);
+        }
+        if (out_valid_mask != nullptr) *out_valid_mask = vmask;
         ctr.early_reject_steps += n < R ? 1u : 0u;
         ctr.early_reject_rows_saved += R - n;
         return Status::Ok();
@@ -989,10 +1041,84 @@ struct MuseGlimmerEngine::Impl {
         uint32_t                        pos0 = 0, row0 = 0, k = 0;
         std::array<int32_t, kMaxDraftK> chain{};
         std::array<int32_t, kMaxDraftK> alt{};
-        bool                            from_suffix = false, from_df = false;
+        bool                            from_suffix = false, from_df = false, has_alt = false;
         MgTreePlan                      plan{};
         MgAcceptResult                  acc{};
     };
+
+    void init_active_drafter(Active& a, const int32_t* prompt_ids, uint32_t P) {
+        if (spec_mode == SpecMode::Off) return;
+        if (morph_spec && a.state_idx < morph_drafters.size() && morph_drafters[a.state_idx] != nullptr) {
+            a.morph = morph_drafters[a.state_idx].get();
+            a.morph->reset();
+            std::vector<int32_t> stops = mc.stop_ids;
+            stops.insert(stops.end(), a.req.sampling.stop_token_ids.begin(), a.req.sampling.stop_token_ids.end());
+            a.morph->set_stop_ids(stops);
+            a.morph->ingest_prompt(std::span<const int32_t>(prompt_ids, P));
+            a.morph_seq.assign(prompt_ids, prompt_ids + P);
+        } else if (has_suffix_mode(spec_mode)) {
+            a.sa = cache::create_suffix_automaton(cfg.spec.suffix_min_ngram, cfg.spec.suffix_confident_match,
+                                                  std::min<uint32_t>(cfg.spec.suffix_max_k, kMaxDraftK),
+                                                  cfg.spec.suffix_cooldown_steps, mc.stop_ids);
+            a.sa->ingest(prompt_ids, P);
+        }
+    }
+
+    void ingest_active_committed(Active& a, const int32_t* toks, uint32_t n, bool drop_last_from_corpus = false) {
+        if (n == 0) return;
+        if (a.morph != nullptr) {
+            a.morph->ingest_committed(std::span<const int32_t>(toks, n));
+            const uint32_t keep = (drop_last_from_corpus && n > 0u) ? (n - 1u) : n;
+            if (keep > 0u) a.morph_seq.insert(a.morph_seq.end(), toks, toks + keep);
+        } else if (a.sa != nullptr) {
+            a.sa->ingest(toks, n);
+        }
+    }
+
+    void publish_active_corpus(Active& a) {
+        if (a.morph != nullptr && morph_corpus != nullptr && !a.morph_seq.empty()) {
+            morph_corpus->publish_sequence(a.morph_seq);
+            ctr.morph_corpus_pubs += 1;
+        }
+        a.morph_seq.clear();
+    }
+
+    void observe_morph_verify_greedy(const SpecJob& j,
+                                     const std::array<int32_t, kMaxTreeRows>& target,
+                                     uint64_t valid_row_mask) {
+        Active& a = *j.a;
+        if (a.morph == nullptr || j.k == 0 || j.plan.rows <= 1u) return;
+        const MgTreePlan& plan = j.plan;
+        const uint32_t R = plan.rows;
+        const uint64_t learned_before = a.morph->stats().verify_rows_learned;
+        if (R == 1u + plan.chain) {
+            const uint32_t accepted_drafts = j.acc.m > 0u ? (j.acc.m - 1u) : 0u;
+            a.morph->observe_verify_greedy(
+                std::span<const int32_t>(plan.token.data() + 1, plan.chain),
+                std::span<const int32_t>(target.data(), R),
+                accepted_drafts,
+                valid_row_mask);
+        } else {
+            std::array<armature::cache::DraftTreeNode, kMaxTreeRows> nodes{};
+            const uint32_t n_nodes = R - 1u;
+            for (uint32_t r = 1u; r < R; ++r) {
+                nodes[r - 1u] = armature::cache::DraftTreeNode{
+                    plan.token[r],
+                    plan.parent[r] - 1,
+                    plan.depth[r],
+                };
+            }
+            std::array<uint32_t, kMaxDraftK + 1> acc_nodes{};
+            const uint32_t n_acc = j.acc.m > 0u ? (j.acc.m - 1u) : 0u;
+            for (uint32_t s = 0; s < n_acc; ++s) acc_nodes[s] = j.acc.path[s + 1u] - 1u;
+            a.morph->observe_verify_tree_greedy(
+                std::span<const armature::cache::DraftTreeNode>(nodes.data(), n_nodes),
+                std::span<const int32_t>(target.data(), R),
+                std::span<const uint32_t>(acc_nodes.data(), n_acc),
+                valid_row_mask);
+        }
+        ctr.morph_verify_learned += (a.morph->stats().verify_rows_learned - learned_before);
+    }
 
     // Draft for j.a with a tree budget of row_cap rows. j.k stays 0 when nothing can / may be drafted.
     Status spec_propose(SpecJob& j, const Oracle* oracle, uint32_t row_cap) {
@@ -1001,7 +1127,7 @@ struct MuseGlimmerEngine::Impl {
         const bool greedy = !(sp.temperature > 0.0f);
         j.pos0 = a.pos;
         j.k = 0;
-        j.from_suffix = j.from_df = false;
+        j.from_suffix = j.from_df = j.has_alt = false;
         j.alt.fill(-1);
         if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
         const uint32_t pos0 = a.pos;
@@ -1011,6 +1137,8 @@ struct MuseGlimmerEngine::Impl {
         uint32_t max_k = std::min<uint32_t>(kMaxDraftK, remaining - 1u);
         max_k = std::min<uint32_t>(max_k, max_len - pos0 - 1u);
         max_k = std::min<uint32_t>(max_k, row_cap - 1u);
+        const uint32_t max_rows = std::min<uint32_t>({kMaxTreeRows, row_cap, max_len - pos0});
+        const bool can_use_alt = greedy || sampled_tree;
         std::array<int32_t, kMaxDraftK>& chain = j.chain;
         std::array<int32_t, kMaxDraftK>& alt = j.alt;
         uint32_t& k = j.k;
@@ -1026,10 +1154,52 @@ struct MuseGlimmerEngine::Impl {
                 ++k;
             }
             from_df = true;
+            j.has_alt = can_use_alt;
         } else {
-            if (has_suffix_mode(spec_mode) && a.sa != nullptr) {
-                k = a.sa->propose(chain.data(), max_k);
-                from_suffix = k > 0;
+            if (has_suffix_mode(spec_mode)) {
+                if (a.morph != nullptr) {
+                    const uint32_t sfx_cap = std::min<uint32_t>(
+                        max_k, cfg.spec.suffix_max_k > 0u ? cfg.spec.suffix_max_k : kMaxDraftK);
+                    const uint32_t comb_rows = can_use_alt ? std::max<uint32_t>(max_rows, 2u) : (sfx_cap + 1u);
+                    std::array<int32_t, kMaxDraftK> m_chain{};
+                    std::array<int32_t, kMaxDraftK> m_alt{};
+                    m_alt.fill(-1);
+                    double exp_acc = 0.0;
+                    uint32_t mk = a.morph->propose_flat_comb(
+                        std::span<int32_t>(m_chain.data(), sfx_cap),
+                        std::span<int32_t>(m_alt.data(), can_use_alt ? sfx_cap : 0u),
+                        sfx_cap,
+                        comb_rows,
+                        &exp_acc);
+                    for (uint32_t s = 0; s < mk; ++s) {
+                        if (m_chain[s] < 0 || static_cast<uint32_t>(m_chain[s]) >= mc.vocab) {
+                            mk = s;
+                            break;
+                        }
+                        if (m_alt[s] < 0 || static_cast<uint32_t>(m_alt[s]) >= mc.vocab) m_alt[s] = -1;
+                    }
+                    const bool df_ready = has_dflash_mode(spec_mode) && df != nullptr && a.st->df_len == pos0;
+                    const uint32_t min_match = std::min<uint32_t>(
+                        cfg.spec.suffix_min_ngram, a.morph->config().min_morph_spans);
+                    const bool take_morph = (mk > 0u) && (
+                        !df_ready ||
+                        exp_acc >= 1.75 ||
+                        (mk >= 2u && a.morph->last_match_len() >= min_match) ||
+                        (mk >= 3u && exp_acc >= 1.25));
+                    if (take_morph) {
+                        k = mk;
+                        for (uint32_t s = 0; s < k; ++s) {
+                            chain[s] = m_chain[s];
+                            if (can_use_alt) alt[s] = m_alt[s];
+                        }
+                        from_suffix = true;
+                        j.has_alt = can_use_alt;
+                        ctr.morph_steps += 1;
+                    }
+                } else if (a.sa != nullptr) {
+                    k = a.sa->propose(chain.data(), max_k);
+                    from_suffix = k > 0;
+                }
             }
             if (k == 0 && has_dflash_mode(spec_mode) && df != nullptr && a.st->df_len == pos0) {
                 MG_TRY(begin());
@@ -1041,15 +1211,36 @@ struct MuseGlimmerEngine::Impl {
                     prof_n[static_cast<size_t>(Phase::Draft)] += 1;
                 }
                 const uint32_t kk = std::min<uint32_t>({df->k_rows(), max_k, std::max<uint32_t>(1u, a.adaptive_k)});
+                std::array<float, kMaxDraftK> df_alt_probs{};
                 for (uint32_t s = 0; s < kk; ++s) {
                     const int32_t p = df->picks()[s];
                     if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
                     chain[k] = p;
-                    if (greedy || sampled_tree) alt[k] = df->alt(s);
+                    if (can_use_alt) {
+                        alt[k] = df->alt(s);
+                        df_alt_probs[k] = df->alt_prob(s);
+                    }
                     ++k;
                 }
                 from_df = k > 0;
+                j.has_alt = from_df && can_use_alt;
                 ctr.dflash_steps += from_df ? 1u : 0u;
+                if (from_df && can_use_alt && a.morph != nullptr) {
+                    std::array<int32_t, kMaxDraftK> aug_alt = alt;
+                    const uint32_t grafted = a.morph->augment_neural_comb(
+                        std::span<const int32_t>(chain.data(), k),
+                        std::span<const float>(df_alt_probs.data(), k),
+                        std::span<int32_t>(aug_alt.data(), k));
+                    if (grafted > 0u) {
+                        for (uint32_t s = 0; s < k; ++s) {
+                            if (aug_alt[s] >= 0 && static_cast<uint32_t>(aug_alt[s]) < mc.vocab &&
+                                aug_alt[s] != chain[s]) {
+                                alt[s] = aug_alt[s];
+                            }
+                        }
+                        ctr.morph_teeth_grafted += grafted;
+                    }
+                }
             }
         }
         return Status::Ok();
@@ -1067,7 +1258,7 @@ struct MuseGlimmerEngine::Impl {
             j.plan.mask[0] = 1u;
         } else {
             const uint32_t max_rows = std::min<uint32_t>({kMaxTreeRows, row_cap, max_len - j.pos0});
-            const bool use_alt = j.from_df && (greedy || sampled_tree);
+            const bool use_alt = (j.from_df || j.has_alt) && (greedy || sampled_tree);
             MG_TRY(mg_build_flat32(a.next_tok, j.chain.data(), j.k, use_alt ? j.alt.data() : nullptr,
                                    std::max(max_rows, j.k + 1u), &j.plan));
         }
@@ -1168,7 +1359,11 @@ struct MuseGlimmerEngine::Impl {
                 a.adaptive_k = std::max<uint32_t>(1u, std::min(k - 1u, std::max(accepted + 2u, k / 2u)));
             }
         }
-        if (from_suffix && a.sa != nullptr) a.sa->record_outcome(k, accepted);
+        if (a.morph != nullptr) {
+            a.morph->record_outcome(from_suffix ? k : 0u, from_suffix ? accepted : 0u);
+        } else if (from_suffix && a.sa != nullptr) {
+            a.sa->record_outcome(k, accepted);
+        }
         so->m = m;
         so->proposed = k;
         so->from_suffix = from_suffix;
@@ -1218,12 +1413,14 @@ struct MuseGlimmerEngine::Impl {
         const auto tv = Clock::now();
         if (greedy) {
             std::array<int32_t, kMaxTreeRows> target{};
+            uint64_t valid_mask = (R >= 64u) ? ~0ULL : ((1ULL << R) - 1ULL);
             if (prune) {
-                MG_TRY(head_survivors(plan, seed_ids.data(), F.seeds, F.nax_gemm, target));
+                MG_TRY(head_survivors(plan, seed_ids.data(), F.seeds, F.nax_gemm, target, &valid_mask));
             } else {
                 spec_targets(j, target);
             }
             j.acc = mg_accept_greedy(plan, target.data());
+            observe_morph_verify_greedy(j, target, valid_mask);
         } else {
             MG_TRY(spec_accept_sampled(j));
         }
@@ -1276,6 +1473,8 @@ struct MuseGlimmerEngine::Impl {
                 std::array<int32_t, kMaxTreeRows> target{};
                 spec_targets(j, target);
                 j.acc = mg_accept_greedy(j.plan, target.data());
+                const uint64_t valid_mask = (j.plan.rows >= 64u) ? ~0ULL : ((1ULL << j.plan.rows) - 1ULL);
+                observe_morph_verify_greedy(j, target, valid_mask);
             } else {
                 MG_TRY(spec_accept_sampled(j));
             }
@@ -1320,6 +1519,11 @@ struct MuseGlimmerEngine::Impl {
             a.kv = nullptr;
             set_status(a.state_idx, false, 0, 0, 0);
         }
+        if (fr == FinishReason::Stop || fr == FinishReason::Length) {
+            publish_active_corpus(a);
+        } else {
+            a.morph_seq.clear();
+        }
         a.done = true;
         TokenStreamEvent ev;
         ev.token_ids = a.out;
@@ -1339,7 +1543,6 @@ struct MuseGlimmerEngine::Impl {
             a.out.push_back(t);
             a.gen += 1;
             used += 1;
-            if (a.sa != nullptr) a.sa->ingest(&t, 1);
             a.remember(t);
             if (is_stop(t, a.req.sampling, a.gen)) {
                 fr = FinishReason::Stop;
@@ -1350,6 +1553,7 @@ struct MuseGlimmerEngine::Impl {
                 break;
             }
         }
+        ingest_active_committed(a, toks, used, fr == FinishReason::Stop);
         if (fr == FinishReason::None && a.pos >= max_len) fr = FinishReason::Length;
         {
             std::lock_guard<std::mutex> lk(state_mu);
@@ -1409,12 +1613,7 @@ struct MuseGlimmerEngine::Impl {
             a->m.cached_tokens = a->start;
             const uint32_t cap = (a->P / G) * G;
             a->cap_at = (prefix_enabled() && cap > a->start) ? cap : 0u;
-            if (spec_mode != SpecMode::Off && has_suffix_mode(spec_mode)) {
-                a->sa = cache::create_suffix_automaton(cfg.spec.suffix_min_ngram, cfg.spec.suffix_confident_match,
-                                                       std::min<uint32_t>(cfg.spec.suffix_max_k, kMaxDraftK),
-                                                       cfg.spec.suffix_cooldown_steps, mc.stop_ids);
-                a->sa->ingest(a->req.prompt_tokens.data(), a->P);
-            }
+            init_active_drafter(*a, a->req.prompt_tokens.data(), a->P);
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 metrics.prompt_tokens_total += a->P;
@@ -1535,6 +1734,7 @@ struct MuseGlimmerEngine::Impl {
                 if (!st.ok()) {
                     finish(*dec[b], FinishReason::Error, st.message);
                 } else {
+                    if (dec[b]->morph != nullptr) dec[b]->morph->record_outcome(0u, 0u);
                     emit(*dec[b], &toks[b], 1);
                 }
             }
@@ -1819,12 +2019,9 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
     out->gen_tokens.push_back(first);
     a.next_tok = first;
     a.gen = 1;
-    if (o.spec && I.spec_mode != SpecMode::Off && has_suffix_mode(I.spec_mode) && o.oracle.empty()) {
-        a.sa = cache::create_suffix_automaton(I.cfg.spec.suffix_min_ngram, I.cfg.spec.suffix_confident_match,
-                                              std::min<uint32_t>(I.cfg.spec.suffix_max_k, kMaxDraftK),
-                                              I.cfg.spec.suffix_cooldown_steps, I.mc.stop_ids);
-        a.sa->ingest(ids.data(), P);
-        a.sa->ingest(&first, 1);
+    if (o.spec && I.spec_mode != SpecMode::Off && o.oracle.empty()) {
+        I.init_active_drafter(a, ids.data(), P);
+        I.ingest_active_committed(a, &first, 1);
     }
     while (a.gen < o.greedy_tokens && a.pos < I.max_len) {
         bool did = false;
@@ -1843,12 +2040,14 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
                 out->spec_accepted += so.m - 1u;
                 out->tooth_accepts += so.tooth ? 1u : 0u;
                 out->max_verify_rows = std::max(out->max_verify_rows, so.rows);
+                uint32_t n_emit = 0;
                 for (uint32_t i = 0; i < so.m && a.gen < o.greedy_tokens; ++i) {
                     out->gen_tokens.push_back(so.emit[i]);
-                    if (a.sa) a.sa->ingest(&so.emit[i], 1);
                     a.remember(so.emit[i]);
                     a.gen += 1;
+                    n_emit += 1;
                 }
+                I.ingest_active_committed(a, so.emit.data(), n_emit);
                 a.next_tok = so.emit[so.m - 1u];
             }
         }
@@ -1859,11 +2058,13 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
             MG_TRY(I.decode_core(&p, 1, &t, o.gen_logits ? &rec : nullptr));
             if (o.gen_logits) out->gen_logits.insert(out->gen_logits.end(), rec.begin(), rec.end());
             out->gen_tokens.push_back(t);
-            if (a.sa) a.sa->ingest(&t, 1);
+            if (a.morph != nullptr) a.morph->record_outcome(0u, 0u);
+            I.ingest_active_committed(a, &t, 1);
             a.next_tok = t;
             a.gen += 1;
         }
     }
+    I.publish_active_corpus(a);
     return Status::Ok();
 }
 
@@ -2052,11 +2253,8 @@ Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t
         if (a.P == 0 || a.P + n_tokens > I.max_len) return err(ErrorCode::InvalidArgument, "debug_spec_batch: prompt length");
         MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));
         seqs.push_back(a.seq_id);
-        if (I.spec_mode != SpecMode::Off && has_suffix_mode(I.spec_mode)) {
-            a.sa = cache::create_suffix_automaton(I.cfg.spec.suffix_min_ngram, I.cfg.spec.suffix_confident_match,
-                                                  std::min<uint32_t>(I.cfg.spec.suffix_max_k, kMaxDraftK),
-                                                  I.cfg.spec.suffix_cooldown_steps, I.mc.stop_ids);
-            a.sa->ingest(prompts[b].data(), a.P);
+        if (I.spec_mode != SpecMode::Off) {
+            I.init_active_drafter(a, prompts[b].data(), a.P);
         }
         for (uint32_t p = 0; p < a.P;) {
             const uint32_t e = I.cell_end(p, a.P);
@@ -2068,15 +2266,17 @@ Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t
         a.next_tok = I.pick(a.req.sampling, 0, a.seed, &a.rng);
         a.gen = 1;
         (*out)[b].push_back(a.next_tok);
-        if (a.sa != nullptr) a.sa->ingest(&a.next_tok, 1);
+        I.ingest_active_committed(a, &a.next_tok, 1);
     }
     auto push = [&](uint32_t b, const int32_t* toks, uint32_t n) {
         Impl::Active& a = *acts[b];
+        uint32_t n_emit = 0;
         for (uint32_t i = 0; i < n && a.gen < n_tokens; ++i) {
             (*out)[b].push_back(toks[i]);
             a.gen += 1;
-            if (a.sa != nullptr) a.sa->ingest(&toks[i], 1);
+            n_emit += 1;
         }
+        I.ingest_active_committed(a, toks, n_emit);
         a.next_tok = toks[n - 1u];
     };
     for (;;) {
@@ -2112,9 +2312,13 @@ Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t
         if (!did) {
             std::array<int32_t, kMaxBatch> toks{};
             MG_TRY(I.decode_core(ap.data(), nd, toks.data()));
-            for (uint32_t b = 0; b < nd; ++b) push(idx[b], &toks[b], 1);
+            for (uint32_t b = 0; b < nd; ++b) {
+                if (ap[b]->morph != nullptr) ap[b]->morph->record_outcome(0u, 0u);
+                push(idx[b], &toks[b], 1);
+            }
         }
     }
+    for (uint32_t b = 0; b < B; ++b) I.publish_active_corpus(*acts[b]);
     return Status::Ok();
 }
 
@@ -2123,6 +2327,7 @@ SpecMode MuseGlimmerEngine::effective_spec_mode() const noexcept { return impl_-
 bool MuseGlimmerEngine::drafter_loaded() const noexcept { return impl_->df != nullptr; }
 bool MuseGlimmerEngine::fast_verify_enabled() const noexcept { return impl_->fast_verify.load() && !impl_->strict; }
 bool MuseGlimmerEngine::prefill_nax_enabled() const noexcept { return impl_->prefill_nax.load(); }
+bool MuseGlimmerEngine::morph_spec_enabled() const noexcept { return impl_->morph_spec; }
 const Hash256& MuseGlimmerEngine::build_fp() const noexcept { return impl_->fp; }
 
 MgCounters MuseGlimmerEngine::debug_counters() const noexcept {

@@ -712,6 +712,109 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 11. Wave 9 Phase 2B MorphSpecDrafter (DYNAMO_MG_W9_MORPH_SPEC=1): 0-bit T = 0 spec == off -----------------
+    {
+        struct ScopedEnv {
+            const char* k;
+            ScopedEnv(const char* name, const char* val) : k(name) { ::setenv(k, val, 1); }
+            ~ScopedEnv() { ::unsetenv(k); }
+        };
+        ::unsetenv("DYNAMO_MG_W9_MORPH_SPEC");
+        ::unsetenv("DYNAMO_NO_MG_W9_MORPH_SPEC");
+        CHECK(!eng->morph_spec_enabled());
+        {
+            ScopedEnv on("DYNAMO_MG_W9_MORPH_SPEC", "1");
+            ScopedEnv no("DYNAMO_NO_MG_W9_MORPH_SPEC", "1");
+            auto disabled = make_engine(fx, SpecMode::SuffixOnly, true, 256, false, 2);
+            CHECK(disabled && !disabled->morph_spec_enabled());
+        }
+
+        ScopedEnv on("DYNAMO_MG_W9_MORPH_SPEC", "1");
+        auto off   = make_engine(fx, SpecMode::Off, true, 256, false, 4);
+        auto sfx   = make_engine(fx, SpecMode::SuffixOnly, true, 256, false, 4);
+        auto df2   = make_engine(fx, SpecMode::DFlash2, true, 256, false, 4);
+        auto sdf2  = make_engine(fx, SpecMode::SuffixDFlash2, true, 256, false, 8);  // >4 seqs -> compact_slot_preset
+        CHECK(off && sfx && df2 && sdf2);
+        if (off && sfx && df2 && sdf2) {
+            CHECK(sfx->morph_spec_enabled() && df2->morph_spec_enabled() && sdf2->morph_spec_enabled());
+            const std::vector<int32_t> motif = random_ids(10, V, 909);
+            std::vector<int32_t> p;
+            for (int rep = 0; rep < 5; ++rep) p.insert(p.end(), motif.begin(), motif.end());
+            p.insert(p.end(), motif.begin(), motif.begin() + 6);
+
+            MgDebugOptions do_off, do_sp;
+            do_off.greedy_tokens = do_sp.greedy_tokens = 32;
+            do_sp.spec = true;
+            MgDebugResult r_off;
+            CHECK_OK(off->debug_forward(p, do_off, &r_off));
+
+            // Cold pass: verifies 0-bit parity before L2 corpus has seen this prompt's random rollout, and
+            // publishes [p, r_off.gen_tokens] into each engine's L2 MorphSessionCorpus.
+            for (MuseGlimmerEngine* e : {sfx.get(), df2.get(), sdf2.get()}) {
+                e->debug_set_early_reject(false);
+                e->debug_reset_counters();
+                MgDebugResult r_cold;
+                CHECK_OK(e->debug_forward(p, do_sp, &r_cold));
+                CHECK(r_cold.gen_tokens == r_off.gen_tokens);
+                const MgCounters cc = e->debug_counters();
+                CHECK(cc.morph_corpus_pubs == 1);
+                if (e != sfx.get()) CHECK(cc.spec_steps > 0 && cc.morph_verify_learned > 0);
+            }
+
+            // Warm passes (early_reject = false and true): MorphSpec recalls the trajectory, proposes flat32 combs
+            // (bypassing DFlash-2 on suffix+dflash2), harvests verify-oracle rows, and preserves 0-bit T = 0 parity.
+            for (bool er : {false, true}) {
+                for (MuseGlimmerEngine* e : {sfx.get(), df2.get(), sdf2.get()}) {
+                    e->debug_set_early_reject(er);
+                    e->debug_reset_counters();
+                    MgDebugResult r_sp;
+                    CHECK_OK(e->debug_forward(p, do_sp, &r_sp));
+                    CHECK(r_sp.gen_tokens == r_off.gen_tokens);
+                    const MgCounters ct = e->debug_counters();
+                    CHECK(ct.spec_steps > 0 && ct.morph_verify_learned > 0 && ct.morph_corpus_pubs == 1);
+                    if (e == sfx.get() || e == sdf2.get()) CHECK(ct.morph_steps > 0);
+                }
+            }
+            // Second request exercises L2 MorphSessionCorpus + serving submit() path
+            auto serve_one = [&](MuseGlimmerEngine& e) {
+                std::vector<int32_t> got;
+                std::mutex mu;
+                std::condition_variable cv;
+                bool done = false;
+                CHECK_OK(e.start());
+                GenerationRequest rq;
+                rq.request_id = 999;
+                rq.prompt_tokens = p;
+                rq.sampling.max_tokens = 28;
+                rq.sampling.temperature = 0.0f;
+                rq.sampling.ignore_eos = true;
+                CHECK_OK(e.submit(rq, [&](const TokenStreamEvent& ev) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    got.insert(got.end(), ev.token_ids.begin(), ev.token_ids.end());
+                    if (ev.finish_reason != FinishReason::None) {
+                        done = true;
+                        cv.notify_all();
+                    }
+                }));
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait_for(lk, std::chrono::seconds(60), [&] { return done; });
+                }
+                CHECK(done);
+                e.stop();
+                return got;
+            };
+            sfx->debug_set_early_reject(true);
+            sdf2->debug_set_early_reject(true);
+            const auto g_off  = serve_one(*off);
+            const auto g_sfx  = serve_one(*sfx);
+            const auto g_sdf2 = serve_one(*sdf2);
+            CHECK(g_sfx == g_off && g_sdf2 == g_off);
+            std::printf("  MorphSpec (DYNAMO_MG_W9_MORPH_SPEC=1): 0-bit off == suffix == dflash2 == suffix+dflash2 "
+                        "(early_reject off/on + L2 corpus)\n");
+        }
+    }
+
     if (g_fail != 0) {
         std::fprintf(stderr, "test_mg_forward: %d check(s) FAILED\n", g_fail);
         return 1;
