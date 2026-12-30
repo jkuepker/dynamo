@@ -55,7 +55,8 @@ public:
         d.supported_kv_mask   = 1u << static_cast<uint32_t>(KVDtype::BF16);
         d.default_max_model_len = 65536;
         d.max_model_len_cap     = 1048576;
-        d.default_prefill_chunk = 2048;
+        // `DYNAMO_NO_NC_W10_CHUNK4K=1` restores 2048. An explicit --prefill-chunk overrides either value.
+        d.default_prefill_chunk = NcW7Flags::from_env().w10_chunk4k ? kNcPrefillChunkDefault : kNcPrefillChunkLegacy;
         d.default_busy_chunk    = 2048;
         d.per_slot_wired_state_bytes = 0;  // GDP + DSA state is unwired (demand-paged)
         *out = std::move(d);

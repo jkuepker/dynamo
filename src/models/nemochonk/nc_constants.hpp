@@ -179,6 +179,13 @@ struct NcW7Flags {
     bool w9_moe_nax64      = true; // double-buffered BM=64, BN=64, BK=64 MoE NAX (falls back to W7 BM=32)
     bool w9_morph_spec     = false; // Phase 2B: opt-in MorphSpecDrafter + L2 MorphSessionCorpus (default OFF)
 
+    // Wave 10 prefill levers (all default ON; disabled via DYNAMO_NO_NC_W10_*=1).
+    bool w10_chunk4k      = true; // 4096-token prefill chunk by default (an explicit --prefill-chunk still wins)
+    bool w10_moe_s2_bn128 = true; // split hi / lo BF16 `inter` planes + 128-wide stage-2 N tiles
+    bool w10_moe_s1_bn128 = true; // 128-wide stage-1 N tiles (only with the split-plane path)
+    bool w10_bf16_reuse   = true; // 128x64 weight-tile reuse for BF16 NAX linears
+    bool w10_gdp_wy       = true; // chunk-parallel Compact-WY GDP prefill (never with strict rows-exact)
+
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
         return nc_env_flag_disabled(on) && !nc_env_flag_disabled(off);
@@ -206,6 +213,11 @@ struct NcW7Flags {
         f.w9_moe_chunk4k    = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_CHUNK4K");
         f.w9_moe_nax64      = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_NAX64");
         f.w9_morph_spec     = opt_in("DYNAMO_NC_W9_MORPH_SPEC", "DYNAMO_NO_NC_W9_MORPH_SPEC");
+        f.w10_chunk4k       = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_CHUNK4K");
+        f.w10_moe_s2_bn128  = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_MOE_S2_BN128");
+        f.w10_moe_s1_bn128  = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_MOE_S1_BN128");
+        f.w10_bf16_reuse    = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_BF16_REUSE");
+        f.w10_gdp_wy        = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_GDP_WY");
         return f;
     }
 
@@ -213,9 +225,32 @@ struct NcW7Flags {
     uint32_t prefill_bits() const noexcept {
         return (moe_chunk ? 1u : 0u) | (dsa_nax ? 2u : 0u) | (moe_s2_1pass ? 4u : 0u) |
                (trunk_fp8 ? 8u : 0u) | (w9_gdp_nax_reuse ? 16u : 0u) |
-               (w9_moe_chunk4k ? 32u : 0u) | (w9_moe_nax64 ? 64u : 0u);
+               (w9_moe_chunk4k ? 32u : 0u) | (w9_moe_nax64 ? 64u : 0u) |
+               (w10_chunk4k ? 128u : 0u) | (w10_moe_s2_bn128 ? 256u : 0u) | (w10_moe_s1_bn128 ? 512u : 0u) |
+               (w10_bf16_reuse ? 1024u : 0u) | (w10_gdp_wy ? 2048u : 0u);
     }
 };
+
+inline constexpr uint32_t kNcPrefillChunkDefault = 4096u;
+inline constexpr uint32_t kNcPrefillChunkLegacy  = 2048u;
+inline constexpr uint32_t kNcGdpWyMinRows        = 32u;  // shorter steps stay on the serial recurrence
+
+// Chunk size of the next prefill forward. `cap` is the largest chunk the workspace takes; `busy_cap` bounds the
+// stall seen by running decodes (0 = no decode running). With `align_gdp`, later chunks leave room for the MTP
+// hidden row whether or not MTP is on, and every non-final chunk ends on the 16-position WY grid, so spec on and
+// spec off cut a prompt at the same places.
+inline constexpr uint32_t nc_prefill_chunk_tokens(uint32_t pos0, uint32_t rem, uint32_t cap, uint32_t reserve,
+                                                  uint32_t busy_cap, bool align_gdp) noexcept {
+    uint32_t c = cap - reserve;
+    if (align_gdp && pos0 != 0u && cap >= 64u) c = cap - 16u;
+    if (busy_cap != 0u && busy_cap < c) c = busy_cap;
+    if (rem <= c) return rem;
+    if (align_gdp) {
+        const uint32_t over = (pos0 + c) % 16u;
+        if (c > over) c -= over;
+    }
+    return c;
+}
 
 inline constexpr uint32_t kNcMoeChunkRowsLegacy = 256u;
 inline constexpr uint32_t kNcMoeChunkRowsW7     = 1024u;

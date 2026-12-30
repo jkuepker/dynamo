@@ -279,6 +279,13 @@ Status NemoChonkGraph::alloc_workspace() {
         NCG_TRY(alloc(T * cfg_.gdp_v_heads * 2u, &ws_gdp_dec_));
         NCG_TRY(alloc(T * cfg_.gdp_v_heads * cfg_.gdp_householder * 2u, &ws_gdp_beta_));
         NCG_TRY(alloc(T * cfg_.gdp_o_dim() * 2u, &ws_gdp_o_));
+        if (w7_.w10_gdp_wy && cfg_.gdp_householder == 3u && cfg_.gdp_qk_head_dim == 128u &&
+            cfg_.gdp_v_head_dim == 64u && T >= kNcGdpWyMinRows) {
+            const uint64_t chunks = nc_gdp_wy_max_chunks(max_tokens_, kMaxBatchSeqs);
+            NCG_TRY(dev_->alloc_unwired_shared(align256(chunks * cfg_.gdp_v_heads * NC_GDP_WY_REC_BYTES), &ws_gdp_wy_));
+            NCG_TRY(alloc(chunks * 8u, &desc_gdp_wy_chunks_));
+            NCG_TRY(alloc(uint64_t(kMaxBatchSeqs) * 16u, &desc_gdp_wy_seqs_));
+        }
     }
 
     if (cfg_.num_dsa > 0 || mtp_enabled_) {
@@ -694,6 +701,29 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         std::memcpy(desc_src_code_.host_ptr, logit_src_codes.data(), R_logits * sizeof(int32_t));
     }
 
+    // W10 Compact-WY GDP prefill: whole runs of plain (non-verify) rows with nothing left to replay.
+    uint32_t gdp_wy_chunks = 0u, gdp_wy_seqs = 0u;
+    if (ws_gdp_wy_.valid() && !exact_rows && T >= kNcGdpWyMinRows && nc_prefill_nax_enabled()) {
+        std::array<NcGdpWySeqRun, kMaxBatchSeqs> runs{};
+        uint32_t row0     = 0u;
+        bool     eligible = true;
+        for (const NcSeqInput& s : seqs) {
+            if (s.tokens.empty()) continue;
+            eligible = eligible && !s.verify && (!tape || pool_->replay_count(s.slot) == 0u);
+            const uint32_t n = static_cast<uint32_t>(s.tokens.size());
+            runs[gdp_wy_seqs++] = NcGdpWySeqRun{row0, n, pool_->seq_len(s.slot),
+                                                tape ? pool_->gdp_in_record(s.slot) : pool_->state_in_record(s.slot),
+                                                tape ? pool_->gdp_record(s.slot) : pool_->current_record(s.slot)};
+            row0 += n;
+        }
+        if (eligible) {
+            gdp_wy_chunks = nc_gdp_wy_build_chunks(
+                std::span<const NcGdpWySeqRun>(runs.data(), gdp_wy_seqs),
+                static_cast<uint32_t*>(desc_gdp_wy_chunks_.host_ptr),
+                static_cast<int32_t*>(desc_gdp_wy_seqs_.host_ptr));
+        }
+    }
+
     MetalCommandStream& st = *stream_;
     NCG_TRY(st.begin_frame());
 
@@ -765,7 +795,14 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
                                            T, num_seqs, QD, KD, VD, cfg_.gdp_conv_kernel);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
 
-            if (tape) {
+            if (gdp_wy_chunks > 0u) {
+                kernels_.gdp_wy_prefill(st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(), ws_gdp_dec_.view(),
+                                        ws_gdp_beta_.view(), bw.gdp_a_log, bw.gdp_dt_bias,
+                                        pool_->gdp_state_layer(sp.mixer_ordinal),
+                                        pool_->gdp_state_record_stride_floats(), desc_gdp_wy_chunks_.view(),
+                                        desc_gdp_wy_seqs_.view(), ws_gdp_wy_.view(), ws_gdp_o_.view(),
+                                        gdp_wy_chunks, gdp_wy_seqs, NH, cfg_.l2_eps);
+            } else if (tape) {
                 kernels_.gdp_householder_step_tape(
                     st, ws_gdp_q_.view(), ws_gdp_k_.view(), ws_gdp_v_.view(), ws_gdp_dec_.view(),
                     ws_gdp_beta_.view(), bw.gdp_a_log, bw.gdp_dt_bias, pool_->gdp_state_layer(sp.mixer_ordinal),
@@ -2377,7 +2414,11 @@ struct NemoChonkEngine::Impl {
             const uint32_t rem   = plen - pos0;
             const uint32_t reserve_prev =
                 (graph->mtp_enabled() && pf->has_pending_mtp_h && graph->max_tokens() > 1u) ? 1u : 0u;
-            uint32_t chunk = std::min(rem, graph->max_tokens() - reserve_prev);
+            // A running decode waits for this whole chunk, so it is held to `busy_chunk` while any is active.
+            const bool decoding = std::any_of(seqs.begin(), seqs.end(),
+                                              [](const ActiveSeq& s) { return s.active && !s.prefilling; });
+            uint32_t chunk = nc_prefill_chunk_tokens(pos0, rem, graph->max_tokens(), reserve_prev,
+                                                     decoding ? ecfg.busy_chunk : 0u, graph->w7_flags().w10_gdp_wy);
             if (prefix_cache_on && pf->sys_snap_target > pos0 && pos0 + chunk > pf->sys_snap_target) {
                 chunk = pf->sys_snap_target - pos0;
             }
@@ -2604,7 +2645,8 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.server_info.max_model_len         = cfg.max_model_len;
     m.server_info.max_num_seqs          = nslots;
     m.server_info.prefill_chunk         = m.graph->max_tokens();
-    m.server_info.busy_chunk            = m.graph->max_tokens();
+    m.server_info.busy_chunk            = cfg.busy_chunk != 0u ? std::min(cfg.busy_chunk, m.graph->max_tokens())
+                                                               : m.graph->max_tokens();
     m.server_info.spec_max_k            = m.spec_k;
     m.server_info.ssd_cache_on          = ssd_cache_active;
 

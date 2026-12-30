@@ -963,6 +963,79 @@ void suite_wave9_morph_spec(const fs::path& work) {
     std::printf("[PASS] Wave 9 MorphSpec (BF16 & TRUNK_FP8): 0-bit off == suffix == mtp == suffix+mtp (single + batch + L2 corpus)\n");
 }
 
+// Wave 10: Compact-WY GDP prefill through `forward` (state record wiring, off-grid positions, short tail on the
+// serial path, decode from the WY state), with and without the factor tape. Strict rows-exact never takes it.
+void suite_wave10_gdp_wy(const fs::path& work) {
+    const fs::path bundle = work / "tiny_mtp.dynamo";
+    if (!fs::exists(bundle)) {
+        std::printf("[SKIP] suite_wave10_gdp_wy: no tiny_mtp bundle\n");
+        return;
+    }
+    BundleInfo info;
+    NC_CHECK(peek_bundle_info(bundle.string(), &info).ok(), "peek_bundle_info");
+    EngineConfig cfg;
+    cfg.model_path        = bundle.string();
+    cfg.max_model_len     = 512;
+    cfg.max_num_seqs      = 4;
+    cfg.prefill_chunk     = 64;
+    cfg.spec.mode         = SpecMode::Off;
+    cfg.strict_rows_exact = false;
+
+    std::vector<int32_t> prompt;
+    for (int32_t i = 0; i < 156; ++i) prompt.push_back(5 + (i * 13 + i / 11) % 97);
+
+    auto trace = [&](bool wy, bool strict) {
+        std::unique_ptr<EnvFlag> off;
+        if (!wy) off = std::make_unique<EnvFlag>("DYNAMO_NO_NC_W10_GDP_WY");
+        std::unique_ptr<NemoChonkGraph> g;
+        NC_CHECK(NemoChonkGraph::create(cfg, info, &g).ok(), "create wave10 graph");
+        uint32_t slot = 0;
+        NC_CHECK(g->state_pool().acquire_any_slot(&slot).ok(), "acquire_any_slot");
+        const uint32_t     V = g->vocab_size();
+        std::vector<float> lg;
+        auto step = [&](std::span<const int32_t> toks) {
+            NcForwardResult r;
+            const NcSeqInput in{slot, toks, true, true, false};
+            const Status     st = g->forward(std::span<const NcSeqInput>(&in, 1u), false, strict, &r);
+            NC_CHECK(st.ok(), st.message.c_str());
+            for (uint32_t row = 0; row < r.num_logit_rows; ++row) {
+                lg.insert(lg.end(), g->logits_row_ptr(row), g->logits_row_ptr(row) + V);
+            }
+        };
+        const std::span<const int32_t> p(prompt);
+        step(p.subspan(0u, 37u));    // ends off the 16 grid
+        step(p.subspan(37u, 64u));   // resumes off the grid from the WY state
+        step(p.subspan(101u, 33u));
+        step(p.subspan(134u, 22u));  // < 32 rows: serial recurrence on top of the WY state
+        for (uint32_t i = 0; i < 6u; ++i) {
+            const int32_t tok = 7 + static_cast<int32_t>(i);
+            step(std::span<const int32_t>(&tok, 1u));
+        }
+        g->state_pool().free_slot(slot);
+        return lg;
+    };
+
+    for (const bool tape : {true, false}) {
+        std::unique_ptr<EnvFlag> no_tape;
+        if (!tape) no_tape = std::make_unique<EnvFlag>("DYNAMO_NO_NC_W7_FACTOR_TAPE");
+        const std::vector<float> on = trace(true, false), off = trace(false, false);
+        NC_CHECK(on.size() == off.size() && !on.empty(), "wave10 trace size");
+        double max_err = 0.0;
+        for (size_t i = 0; i < on.size(); ++i) {
+            NC_CHECK(std::isfinite(on[i]), "non-finite WY logit");
+            max_err = std::max(max_err, std::abs(double(on[i]) - double(off[i])));
+        }
+        NC_CHECK(max_err < 2e-2, "WY prefill vs serial recurrence: max_abs_diff");
+        // The two paths round differently, so equal bits would mean the WY kernels never ran.
+        NC_CHECK(std::memcmp(on.data(), off.data(), on.size() * sizeof(float)) != 0, "WY path was not exercised");
+        const std::vector<float> son = trace(true, true), soff = trace(false, true);
+        NC_CHECK(son.size() == soff.size() && std::memcmp(son.data(), soff.data(), son.size() * sizeof(float)) == 0,
+                 "strict rows-exact is unaffected by the WY lever");
+        std::printf("[PASS] Wave 10 GDP WY through forward (factor tape %s): max_abs=%.3e, strict 0-bit\n",
+                    tape ? "on" : "off", max_err);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -973,6 +1046,7 @@ int main() {
     suite_wave7(work.path);
     suite_wave8_trunk_fp8(work.path);
     suite_wave9_morph_spec(work.path);
+    suite_wave10_gdp_wy(work.path);
     std::printf("ALL test_nc_forward SUITES PASSED\n");
     return 0;
 }

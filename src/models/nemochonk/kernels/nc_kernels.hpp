@@ -91,6 +91,13 @@ enum class NcKernel : uint32_t {
     Fp8GdpProjFusedNax64x64,
     Fp8GdpProjFusedNax16x64,
     Fp8GdpProjFusedNaxReuse128x64,
+    Mxfp4MoeNaxStage1Split,
+    Mxfp4MoeNaxStage1Bn128,
+    Mxfp4MoeNaxStage2Bn128,
+    Bf16GemmNaxReuse128x64,
+    GdpProjFusedNaxReuse128x64,
+    GdpWyPrepNax,
+    GdpWyScanNax,
     Count
 };
 
@@ -160,6 +167,13 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_fp8_gdp_proj_fused_nax_64x64",
     "nc_fp8_gdp_proj_fused_nax_16x64",
     "nc_fp8_gdp_proj_fused_nax_reuse_128x64",
+    "nc_mxfp4_moe_nax_stage1_split",
+    "nc_mxfp4_moe_nax_stage1_bn128",
+    "nc_mxfp4_moe_nax_stage2_bn128",
+    "nc_bf16_gemm_nax_reuse_128x64",
+    "nc_gdp_proj_fused_nax_reuse_128x64",
+    "nc_gdp_wy_prep_nax",
+    "nc_gdp_wy_scan_nax",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -229,6 +243,43 @@ uint32_t nc_eval_early_reject_rows(const float* seed_logits,
                                    std::span<const int32_t> draft_ids,
                                    uint32_t total_rows) noexcept;
 
+// One sequence's run of rows inside a forward step, as seen by the Compact-WY GDP prefill.
+struct NcGdpWySeqRun {
+    uint32_t row0;     // first row of the run
+    uint32_t tokens;
+    uint32_t pos0;     // absolute position of `row0`
+    int32_t  rec_in;   // GDP state record read (-1 = zero state)
+    int32_t  rec_out;  // GDP state record written after the last row (-1 = none)
+};
+
+// Upper bound of the chunk count of `num_tokens` rows split over `num_seqs` runs.
+inline constexpr uint32_t nc_gdp_wy_max_chunks(uint32_t num_tokens, uint32_t num_seqs) noexcept {
+    return num_tokens / NC_GDP_WY_CHUNK + 2u * num_seqs;
+}
+
+// Cuts each run at absolute multiples of 16 positions. `chunks` receives {first row, tokens} pairs and `seqs`
+// {first chunk, chunks, rec_in, rec_out} quads (one per run, in order). Returns the chunk count.
+inline uint32_t nc_gdp_wy_build_chunks(std::span<const NcGdpWySeqRun> runs, uint32_t* chunks, int32_t* seqs) noexcept {
+    uint32_t nc = 0u;
+    for (size_t s = 0; s < runs.size(); ++s) {
+        const NcGdpWySeqRun& r     = runs[s];
+        const uint32_t       first = nc;
+        for (uint32_t done = 0u; done < r.tokens;) {
+            const uint32_t room = NC_GDP_WY_CHUNK - ((r.pos0 + done) % NC_GDP_WY_CHUNK);
+            const uint32_t n    = room < r.tokens - done ? room : r.tokens - done;
+            chunks[2u * nc]      = r.row0 + done;
+            chunks[2u * nc + 1u] = n;
+            ++nc;
+            done += n;
+        }
+        seqs[4u * s]      = static_cast<int32_t>(first);
+        seqs[4u * s + 1u] = static_cast<int32_t>(nc - first);
+        seqs[4u * s + 2u] = r.rec_in;
+        seqs[4u * s + 3u] = r.rec_out;
+    }
+    return nc;
+}
+
 class NcKernels final {
 public:
     NcKernels() = default;
@@ -244,6 +295,13 @@ public:
     void set_w9_gdp_nax_reuse(bool on) noexcept { w9_gdp_nax_reuse_ = on; }
     bool w9_moe_nax64() const noexcept { return w9_moe_nax64_; }
     void set_w9_moe_nax64(bool on) noexcept { w9_moe_nax64_ = on; }
+    // Latched Wave 10 levers (DYNAMO_NO_NC_W10_*), mutable for unit A/B tests.
+    bool w10_moe_s2_bn128() const noexcept { return w10_moe_s2_bn128_; }
+    void set_w10_moe_s2_bn128(bool on) noexcept { w10_moe_s2_bn128_ = on; }
+    bool w10_moe_s1_bn128() const noexcept { return w10_moe_s1_bn128_; }
+    void set_w10_moe_s1_bn128(bool on) noexcept { w10_moe_s1_bn128_ = on; }
+    bool w10_bf16_reuse() const noexcept { return w10_bf16_reuse_; }
+    void set_w10_bf16_reuse(bool on) noexcept { w10_bf16_reuse_ = on; }
     uint32_t moe_nax_tile_m(uint32_t k_in, uint32_t n_inter) const noexcept {
         return (w9_moe_nax64_ && (k_in % 64u == 0u) && (n_inter % 64u == 0u)) ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7;
     }
@@ -292,6 +350,14 @@ public:
                                    BufferView out, BufferView tape, BufferView seq_replay, uint32_t tape_stride,
                                    uint32_t num_tokens, uint32_t num_seqs,
                                    uint32_t num_heads, uint32_t num_householder, float l2_eps) const;
+    // Compact-WY GDP prefill (NAX): prep over all (chunk, head), barrier, then the per-sequence scan.
+    // `chunks` / `seqs` come from `nc_gdp_wy_build_chunks`; `workspace` holds num_chunks * num_heads records of
+    // NC_GDP_WY_REC_BYTES. Requires 3 reflections, dk = 128, dv = 64 and no factor-tape replay pending.
+    void gdp_wy_prefill(MetalCommandStream& st, BufferView q, BufferView k, BufferView v,
+                        BufferView decay, BufferView beta, BufferView a_log, BufferView dt_bias,
+                        BufferView ssm_state, uint32_t state_stride_floats, BufferView chunks, BufferView seqs,
+                        BufferView workspace, BufferView out, uint32_t num_chunks, uint32_t num_seqs,
+                        uint32_t num_heads, float l2_eps) const;
     void gdp_tape_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView decay, BufferView beta,
                         BufferView tape, BufferView tok_tape, uint32_t tape_stride,
                         uint32_t num_tokens, uint32_t num_heads, uint32_t num_householder) const;
@@ -501,6 +567,9 @@ private:
     bool        w9_fp8_r4_        = true;
     bool        w9_gdp_nax_reuse_ = true;
     bool        w9_moe_nax64_     = true;
+    bool        w10_moe_s2_bn128_ = true;
+    bool        w10_moe_s1_bn128_ = true;
+    bool        w10_bf16_reuse_   = true;
 };
 
 } // namespace dynamo::nemochonk

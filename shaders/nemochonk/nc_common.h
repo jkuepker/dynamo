@@ -40,6 +40,12 @@ typedef float    nc_f32;
 #define NC_MOE_NAX_TILE_M_W7 32u
 #define NC_MAX_LM_SEEDS      64u
 
+// W10 Compact-WY GDP prefill (`nc_gdp_wy_prefill_nax.metal`): dk = 128, dv = 64, 3 reflections only.
+#define NC_GDP_WY_CHUNK      16u
+#define NC_GDP_WY_M          48u      // sub-steps per chunk
+#define NC_GDP_WY_GATES_OFF  12288u   // record: T_hi [64][48] | T_lo [64][48] BF16, then G [16], rk [48], rq [16] F32
+#define NC_GDP_WY_REC_BYTES  12800u   // per (chunk, head)
+
 // ---------------------------------------------------------------------------------------------------------
 // Inline-constant parameter structs (all multiples of 16 bytes)
 // ---------------------------------------------------------------------------------------------------------
@@ -157,6 +163,18 @@ struct NcMoeParams {
     nc_u32 win_base;            // W7: first tile of this window
     nc_u32 s2_single;           // W7: NAX stage 2 rounds `inter` to BF16 (no low half)
     nc_u32 tile_m;              // W9: M-tile rows (64 for BM=64 NAX, 32 for W7 BM=32 NAX; 0 -> 32)
+    nc_u32 bn128_mask;          // W10: bit 0 = stage 1, bit 1 = stage 2 use 128-wide N tiles (sizes indirect args)
+};
+
+// W10 Compact-WY GDP prefill
+struct NcGdpWyParams {
+    nc_u32 num_chunks;
+    nc_u32 num_seqs;
+    nc_u32 num_heads;
+    nc_u32 state_stride_floats;
+    nc_f32 l2_eps;
+    nc_u32 _pad0;
+    nc_u32 _pad1;
     nc_u32 _pad2;
 };
 
@@ -252,6 +270,7 @@ static_assert(sizeof(NcArgmaxParams) % 16 == 0);
 static_assert(sizeof(NcActParams) % 16 == 0);
 static_assert(sizeof(NcRouterParams) % 16 == 0);
 static_assert(sizeof(NcMoeParams) % 16 == 0);
+static_assert(sizeof(NcGdpWyParams) % 16 == 0);
 static_assert(sizeof(NcGdpProjParams) % 16 == 0);
 static_assert(sizeof(NcDsaKvWriteParams) % 16 == 0);
 static_assert(sizeof(NcDsaIdxParams) % 16 == 0);

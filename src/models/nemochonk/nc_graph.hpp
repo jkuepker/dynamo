@@ -191,6 +191,8 @@ private:
     // GDP scratch
     MetalBuffer ws_gdp_q_, ws_gdp_k_, ws_gdp_v_, ws_gdp_qkv_;
     MetalBuffer ws_gdp_gate_, ws_gdp_dec_, ws_gdp_beta_, ws_gdp_o_;
+    // W10 Compact-WY GDP prefill: factor records (allocated only when the lever is on) + per-step chunk tables.
+    MetalBuffer ws_gdp_wy_, desc_gdp_wy_chunks_, desc_gdp_wy_seqs_;
 
     // DSA + Indexer scratch
     MetalBuffer ws_dsa_q_, ws_dsa_k_, ws_dsa_v_, ws_dsa_o_;

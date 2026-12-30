@@ -163,13 +163,15 @@ kernel void nc_mxfp4_moe_bucket(
         meta[0] = total;
         if (p.win_tiles > 0u) {
             const uint nwin = (p.max_tiles + p.win_tiles - 1u) / p.win_tiles;
+            const uint s1_bn = ((p.bn128_mask & 1u) != 0u) ? 128u : 64u;
+            const uint s2_bn = ((p.bn128_mask & 2u) != 0u) ? 128u : 64u;
             for (uint w = 0u; w < nwin; ++w) {
                 const uint base = w * p.win_tiles;
                 const uint cnt_w = (total > base) ? min(total - base, p.win_tiles) : 0u;
-                ind[w * 6u + 0u] = (p.n_inter + 63u) / 64u;
+                ind[w * 6u + 0u] = (p.n_inter + s1_bn - 1u) / s1_bn;
                 ind[w * 6u + 1u] = cnt_w;
                 ind[w * 6u + 2u] = 1u;
-                ind[w * 6u + 3u] = (p.k_in + 63u) / 64u;
+                ind[w * 6u + 3u] = (p.k_in + s2_bn - 1u) / s2_bn;
                 ind[w * 6u + 4u] = cnt_w;
                 ind[w * 6u + 5u] = 1u;
             }
@@ -427,7 +429,282 @@ kernel void nc_mxfp4_moe_nax_stage2(
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// 4. Wave 7 `BM = 32, BN = 64, BK = 32` Rollback Kernels (`DYNAMO_NO_NC_W9_MOE_NAX64=1` or `K % 64 != 0`):
+// 4. Wave 10 split-plane kernels (`DYNAMO_NO_NC_W10_MOE_S2_BN128=1` rollback to sections 2 and 3):
+//    `inter` is two BF16 planes, hi [R, n_inter] and (2-pass only) lo [R, n_inter], so both passes move
+//    coalesced 16 B `uint4` rows and no low half is parked in registers. One staged `sA` tile serves `NT`
+//    consecutive 64-col N tiles (`NT = 2` -> BN = 128): `sW[0]` / `sW[1]` hold the two weight tiles.
+//    Every matmul is the same `16 x 64 x 64` NAX op, in the same K order, as sections 2 / 3, so the results
+//    are bit-identical to them. 24 KiB TG SRAM, 2 TG barriers per K = 64 step.
+//    Requires BM = 64 (`tile_m`), `K % 64 == 0` and `N % (64 * NT) == 0`.
+// ---------------------------------------------------------------------------------------------------------
+template <uint NT>
+static inline void nc_mxfp4_moe_s1_split_impl(
+    device const ushort*   x_bf16,
+    device const uchar*    w1_blk,
+    device const uchar*    w1_scl,
+    device const uint*     offs,
+    device const uint*     sorted_pairs,
+    device const uint2*    tiles,
+    device const uint*     meta,
+    device ushort*         inter_hi,
+    device ushort*         inter_lo,
+    constant NcMoeParams&  p,
+    threadgroup bfloat*    sW,       // [2][64 * 64]
+    threadgroup bfloat*    sA,       // [64 * 64]
+    threadgroup uint*      s_pair,   // [64]
+    uint2 tg, uint tid, uint sg, uint lane)
+{
+    const uint ti = p.win_base + tg.y;
+    if (ti >= meta[0]) return;
+    const uint2 tile = tiles[ti];
+    const uint eid   = tile.x;
+    const uint m0    = tile.y;
+    const uint m_cnt = min(64u, offs[eid + 1u] - m0);
+    const uint n0    = tg.x * 64u * NT;
+    if (n0 >= p.n_inter || m_cnt == 0u) return;
+
+    const uint K  = p.k_in;
+    const uint nb = K >> 5;
+    const ulong exp_row_base = ulong(eid) * p.n_inter;
+
+    if (tid < 64u) {
+        s_pair[tid] = (tid < m_cnt) ? sorted_pairs[m0 + tid] : 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_m0    = sg * 16u;
+    const uint sg_mrows = (sg_m0 < m_cnt) ? min(16u, m_cnt - sg_m0) : 0u;
+    const bool live     = sg_mrows > 0u;
+    threadgroup bfloat* sA_sg = sA + sg * (16u * 64u);
+
+    constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta_t = tensor<threadgroup bfloat, extents<int, 64, 16>, tensor_inline>;
+    using tw_t = tensor<threadgroup bfloat, extents<int, 64, 64>, tensor_inline>;
+    ta_t tA_sg(sA_sg, extents<int, 64, 16>());
+    auto acc0 = op.template get_destination_cooperative_tensor<ta_t, tw_t, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<ta_t, tw_t, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+        if (NT == 2u && acc1.is_valid_element(i)) acc1[i] = 0.0f;
+    }
+
+    for (uint b0 = 0u; b0 < nb; b0 += 2u) {
+        const uint k0 = b0 * 32u;
+        for (uint nt = 0u; nt < NT; ++nt) {
+            nc_mxfp4_decode_tile64x64(sW + nt * 4096u, w1_blk, w1_scl, exp_row_base, n0 + nt * 64u, p.n_inter,
+                                      nb, b0, tid);
+        }
+        if (live) {
+            _Pragma("clang loop unroll(full)")
+            for (uint u = lane; u < 16u * 8u; u += 32u) {
+                const uint r_loc = u >> 3;
+                const uint q     = u & 7u;
+                threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(sA_sg + r_loc * 64u + q * 8u);
+                if (r_loc < sg_mrows) {
+                    const uint tok = s_pair[sg_m0 + r_loc] / p.topk;
+                    *dst = *reinterpret_cast<device const uint4*>(x_bf16 + ulong(tok) * K + k0 + q * 8u);
+                } else {
+                    *dst = uint4(0u);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {
+            tw_t tW0(sW, extents<int, 64, 64>());
+            op.run(tA_sg, tW0, acc0);
+            if (NT == 2u) {
+                tw_t tW1(sW + 4096u, extents<int, 64, 64>());
+                op.run(tA_sg, tW1, acc1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (live) {
+        const bool single = (p.s2_single != 0u);
+        for (uint nt = 0u; nt < NT; ++nt) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+                if (!acc0.is_valid_element(i)) continue;
+                const auto c = acc0.get_multidimensional_index(i);
+                const uint n = n0 + nt * 64u + uint(c[0]);
+                const uint r = sg_m0 + uint(c[1]);
+                if (r >= m_cnt || n >= p.n_inter) continue;
+                const uint ir = (p.win_tiles > 0u) ? (tg.y * 64u + r) : s_pair[r];
+                const float act = nc_clamped_relu2_f32(nt == 0u ? acc0[i] : acc1[i], p.clamp_scale);
+                const ushort2 split = nc_moe_nax_split_u16x2(act, single);
+                const ulong at = ulong(ir) * p.n_inter + n;
+                inter_hi[at] = split.x;
+                if (!single) inter_lo[at] = split.y;
+            }
+        }
+    }
+}
+
+#define NC_MOE_S1_SPLIT_ARGS                                                                \
+    device const ushort* x_bf16 [[buffer(0)]], device const uchar* w1_blk [[buffer(1)]],    \
+    device const uchar* w1_scl [[buffer(2)]], device const uint* offs [[buffer(3)]],        \
+    device const uint* sorted_pairs [[buffer(4)]], device const uint2* tiles [[buffer(5)]], \
+    device const uint* meta [[buffer(6)]], device ushort* inter_hi [[buffer(7)]],           \
+    device ushort* inter_lo [[buffer(8)]], constant NcMoeParams& p [[buffer(9)]],           \
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],    \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+#define NC_MOE_S1_SPLIT_BODY(NT)                                                                                \
+    threadgroup bfloat sW[2 * 64 * 64];                                                                         \
+    threadgroup bfloat sA[64 * 64];                                                                             \
+    threadgroup uint   s_pair[64];                                                                              \
+    nc_mxfp4_moe_s1_split_impl<NT>(x_bf16, w1_blk, w1_scl, offs, sorted_pairs, tiles, meta, inter_hi, inter_lo, \
+                                   p, sW, sA, s_pair, tg, tid, sg, lane)
+
+// Grid: (ceil(n_inter / (64 * NT)), win_tiles_or_max_tiles) x 128 threads
+kernel void nc_mxfp4_moe_nax_stage1_split(NC_MOE_S1_SPLIT_ARGS)
+{
+    NC_MOE_S1_SPLIT_BODY(1u);
+}
+
+kernel void nc_mxfp4_moe_nax_stage1_bn128(NC_MOE_S1_SPLIT_ARGS)
+{
+    NC_MOE_S1_SPLIT_BODY(2u);
+}
+
+#undef NC_MOE_S1_SPLIT_ARGS
+#undef NC_MOE_S1_SPLIT_BODY
+
+// Grid: (ceil(k_in / 128), win_tiles_or_max_tiles) x 128 threads
+kernel void nc_mxfp4_moe_nax_stage2_bn128(
+    device const ushort*  inter_hi     [[buffer(0)]],
+    device const uchar*   w2_blk       [[buffer(1)]],
+    device const uchar*   w2_scl       [[buffer(2)]],
+    device const uint*    offs         [[buffer(3)]],
+    device const uint*    sorted_pairs [[buffer(4)]],
+    device const uint2*   tiles        [[buffer(5)]],
+    device const uint*    meta         [[buffer(6)]],
+    device const ushort*  inter_lo     [[buffer(7)]],
+    device float*         part         [[buffer(8)]],
+    constant NcMoeParams& p            [[buffer(9)]],
+    uint2                 tg           [[threadgroup_position_in_grid]],
+    uint                  tid          [[thread_index_in_threadgroup]],
+    uint                  sg           [[simdgroup_index_in_threadgroup]],
+    uint                  lane         [[thread_index_in_simdgroup]])
+{
+    threadgroup bfloat sW[2 * 64 * 64];  // 16 KiB: two weight tiles (N0, N0 + 64)
+    threadgroup bfloat sA[64 * 64];      //  8 KiB (4 disjoint [16 x 64] per-SG slices)
+    threadgroup uint   s_pair[64];
+
+    const uint ti = p.win_base + tg.y;
+    if (ti >= meta[0]) return;
+    const uint2 tile = tiles[ti];
+    const uint eid   = tile.x;
+    const uint m0    = tile.y;
+    const uint m_cnt = min(64u, offs[eid + 1u] - m0);
+    const uint n0    = tg.x * 128u;
+    if (n0 >= p.k_in || m_cnt == 0u) return;
+
+    const uint K  = p.n_inter;
+    const uint nb = K >> 5;
+    const ulong exp_row_base = ulong(eid) * p.k_in;
+
+    if (tid < 64u) {
+        s_pair[tid] = (tid < m_cnt) ? sorted_pairs[m0 + tid] : 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sg_m0    = sg * 16u;
+    const uint sg_mrows = (sg_m0 < m_cnt) ? min(16u, m_cnt - sg_m0) : 0u;
+    const bool live     = sg_mrows > 0u;
+    threadgroup bfloat* sA_sg = sA + sg * (16u * 64u);
+
+    constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta_t = tensor<threadgroup bfloat, extents<int, 64, 16>, tensor_inline>;
+    using tw_t = tensor<threadgroup bfloat, extents<int, 64, 64>, tensor_inline>;
+    ta_t tA_sg(sA_sg, extents<int, 64, 16>());
+    auto acc0 = op.template get_destination_cooperative_tensor<ta_t, tw_t, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<ta_t, tw_t, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+        if (acc1.is_valid_element(i)) acc1[i] = 0.0f;
+    }
+
+    const bool do_lo = (p.s2_single == 0u);
+    for (uint b0 = 0u; b0 < nb; b0 += 2u) {
+        const uint k0 = b0 * 32u;
+        uint sg_has_hi = 0u;
+        if (live) {
+            uint my_or = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint u = lane; u < 16u * 8u; u += 32u) {
+                const uint r_loc = u >> 3;
+                const uint q     = u & 7u;
+                uint4 val = uint4(0u);
+                if (r_loc < sg_mrows) {
+                    const uint r  = sg_m0 + r_loc;
+                    const uint ir = (p.win_tiles > 0u) ? (tg.y * 64u + r) : s_pair[r];
+                    val = *reinterpret_cast<device const uint4*>(inter_hi + ulong(ir) * K + k0 + q * 8u);
+                }
+                *reinterpret_cast<threadgroup uint4*>(sA_sg + r_loc * 64u + q * 8u) = val;
+                my_or |= (val.x | val.y | val.z | val.w) & 0x7FFF7FFFu;
+            }
+            sg_has_hi = nc_simd_or_u32(my_or);
+        }
+        nc_mxfp4_decode_tile64x64(sW, w2_blk, w2_scl, exp_row_base, n0, p.k_in, nb, b0, tid);
+        nc_mxfp4_decode_tile64x64(sW + 4096u, w2_blk, w2_scl, exp_row_base, n0 + 64u, p.k_in, nb, b0, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // `lo` is zero wherever `hi` is, so an all-zero `hi` tile skips both passes.
+        if (sg_has_hi != 0u) {
+            tw_t tW0(sW, extents<int, 64, 64>());
+            tw_t tW1(sW + 4096u, extents<int, 64, 64>());
+            op.run(tA_sg, tW0, acc0);
+            op.run(tA_sg, tW1, acc1);
+            if (do_lo) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);  // `sA_sg` consumed
+                uint my_or = 0u;
+                _Pragma("clang loop unroll(full)")
+                for (uint u = lane; u < 16u * 8u; u += 32u) {
+                    const uint r_loc = u >> 3;
+                    const uint q     = u & 7u;
+                    uint4 val = uint4(0u);
+                    if (r_loc < sg_mrows) {
+                        const uint r  = sg_m0 + r_loc;
+                        const uint ir = (p.win_tiles > 0u) ? (tg.y * 64u + r) : s_pair[r];
+                        val = *reinterpret_cast<device const uint4*>(inter_lo + ulong(ir) * K + k0 + q * 8u);
+                    }
+                    *reinterpret_cast<threadgroup uint4*>(sA_sg + r_loc * 64u + q * 8u) = val;
+                    my_or |= (val.x | val.y | val.z | val.w) & 0x7FFF7FFFu;
+                }
+                if (nc_simd_or_u32(my_or) != 0u) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    op.run(tA_sg, tW0, acc0);
+                    op.run(tA_sg, tW1, acc1);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (live) {
+        for (uint nt = 0u; nt < 2u; ++nt) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+                if (!acc0.is_valid_element(i)) continue;
+                const auto c = acc0.get_multidimensional_index(i);
+                const uint n = n0 + nt * 64u + uint(c[0]);
+                const uint r = sg_m0 + uint(c[1]);
+                if (r >= m_cnt || n >= p.k_in) continue;
+                part[ulong(s_pair[r]) * p.k_in + n] = nt == 0u ? acc0[i] : acc1[i];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// 5. Wave 7 `BM = 32, BN = 64, BK = 32` Rollback Kernels (`DYNAMO_NO_NC_W9_MOE_NAX64=1` or `K % 64 != 0`):
 // ---------------------------------------------------------------------------------------------------------
 kernel void nc_mxfp4_moe_nax_stage1_w7(
     device const ushort*  x_bf16       [[buffer(0)]],

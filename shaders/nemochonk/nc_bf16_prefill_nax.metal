@@ -112,10 +112,132 @@ kernel void nc_bf16_gemm_nax_16x64(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// W10 128 x 64 M-tile weight reuse (`DYNAMO_NO_NC_W10_BF16_REUSE=1` rollback to `nc_bf16_gemm_nax_64x64`):
+// each 64 x 64 weight tile is staged once (double-buffered, 16 KiB) and reused by 4 simdgroups x 32 rows.
+// X stays zero-staging. Requires M >= 128 and K % 64 == 0.
+// ---------------------------------------------------------------------------------------------------------
+static inline void nc_bf16_stage_w64(
+    threadgroup bfloat* wt, device const bfloat* W, uint K, uint n0, uint N, uint k0, uint tid)
+{
+    for (uint idx = tid; idx < 64u * 8u; idx += 128u) {
+        const uint nr = idx >> 3;
+        const uint q  = idx & 7u;
+        uint4 val = uint4(0u);
+        if (n0 + nr < N) {
+            val = *reinterpret_cast<device const uint4*>(W + ulong(n0 + nr) * K + k0 + q * 8u);
+        }
+        *reinterpret_cast<threadgroup uint4*>(wt + nr * 64u + q * 8u) = val;
+    }
+}
+
+static inline void nc_bf16_gemm_nax_reuse_impl(
+    device bfloat*             X,
+    device bfloat*             W,
+    device void*               Y,
+    thread const NcGemvParams& p,
+    uint2                      tg,
+    threadgroup bfloat*        wt,  // [2][64 * 64]
+    uint                       tid,
+    uint                       sg)
+{
+    const uint n0 = tg.x * 64u;
+    const uint mb = tg.y * 128u;
+    if (n0 >= p.n || mb >= p.rows) return;
+
+    const uint m0    = mb + sg * 32u;
+    const int  mrows = (m0 < p.rows) ? int(min(32u, p.rows - m0)) : 0;
+    const bool live  = mrows > 0;
+
+    constexpr auto desc = matmul2d_descriptor(32, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using tw = tensor<threadgroup bfloat, extents<int, 64, 64>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<ta, tw, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    device bfloat* xb = X + ulong(live ? m0 : 0u) * p.x_stride;
+
+    nc_bf16_stage_w64(wt, W, p.k, n0, p.n, 0u, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint s = 0u;
+    for (uint k0 = 0u; k0 < p.k; k0 += 64u, s ^= 1u) {
+        if (live) {
+            tw tW(wt + s * 4096u, extents<int, 64, 64>(), array<int, 2>{1, 64});
+            ta tA(xb + k0, dextents<int, 2>(64, mrows), array<int, 2>{1, int(p.x_stride)});
+            op.run(tA, tW, acc);
+        }
+        if (k0 + 64u < p.k) {
+            nc_bf16_stage_w64(wt + (s ^ 1u) * 4096u, W, p.k, n0, p.n, k0 + 64u, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (live) {
+        nc_dense_epilogue(acc, Y, p, m0, n0);
+    }
+}
+
+// Grid: (ceil(N / 64), ceil(M / 128)) x 128 threads (4 simdgroups x 32 x 64)
+kernel void nc_bf16_gemm_nax_reuse_128x64(
+    device bfloat*         X   [[buffer(0)]],
+    device bfloat*         W   [[buffer(1)]],
+    device void*           Y   [[buffer(2)]],
+    constant NcGemvParams& p   [[buffer(3)]],
+    uint2                  tg  [[threadgroup_position_in_grid]],
+    uint                   tid [[thread_index_in_threadgroup]],
+    uint                   sg  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup bfloat wt[2 * 64 * 64];
+    const NcGemvParams lp = p;
+    nc_bf16_gemm_nax_reuse_impl(X, W, Y, lp, tg, wt, tid, sg);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // W7 fused GDP input projections: one dispatch covers the N-tiles of all six weights. Each tile runs the same
 // impl as `nc_bf16_gemm_nax_*`; q, k, v are written straight into the packed [rows, q + k + v] conv input.
 // Grid: (sum_i ceil(n_i / 64), ceil(rows / BM)) x 128 threads
 // ---------------------------------------------------------------------------------------------------------
+struct NcGdpProjTile {
+    device bfloat* W;
+    device ushort* Y;
+    NcGemvParams   p;
+    uint           nt;
+};
+
+// Maps grid x (the concatenated N tiles of the six weights) to one weight's tile. False past the last tile.
+static inline bool nc_gdp_proj_select(
+    device bfloat* Wq, device bfloat* Wk, device bfloat* Wv, device bfloat* Wg, device bfloat* Wd, device bfloat* Wb,
+    device ushort* qkv, device ushort* gate, device ushort* decay, device ushort* beta,
+    constant NcGdpProjParams& p, uint tile, thread NcGdpProjTile& out)
+{
+    const uint qkv_stride = p.n_q + p.n_k + p.n_v;
+    const uint n[6] = {p.n_q, p.n_k, p.n_v, p.n_gate, p.n_decay, p.n_beta};
+    uint nt = tile;
+    uint which = 0u;
+    while (which < 6u && nt >= (n[which] + 63u) / 64u) {
+        nt -= (n[which] + 63u) / 64u;
+        ++which;
+    }
+    if (which >= 6u) return false;
+
+    out.W = Wq;
+    out.Y = qkv;
+    uint ys = qkv_stride;
+    switch (which) {
+        case 0u: break;
+        case 1u: out.W = Wk; out.Y = qkv + p.n_q; break;
+        case 2u: out.W = Wv; out.Y = qkv + p.n_q + p.n_k; break;
+        case 3u: out.W = Wg; out.Y = gate;  ys = p.n_gate;  break;
+        case 4u: out.W = Wd; out.Y = decay; ys = p.n_decay; break;
+        default: out.W = Wb; out.Y = beta;  ys = p.n_beta;  break;
+    }
+    out.p  = NcGemvParams{n[which], p.k, p.rows, p.k, ys, 0u, 0u, 0u};
+    out.nt = nt;
+    return true;
+}
+
 template <int BM>
 static inline void nc_gdp_proj_fused_impl(
     device bfloat* X, device bfloat* Wq, device bfloat* Wk, device bfloat* Wv,
@@ -123,29 +245,9 @@ static inline void nc_gdp_proj_fused_impl(
     device ushort* qkv, device ushort* gate, device ushort* decay, device ushort* beta,
     constant NcGdpProjParams& p, uint2 tg)
 {
-    const uint qkv_stride = p.n_q + p.n_k + p.n_v;
-    const uint n[6] = {p.n_q, p.n_k, p.n_v, p.n_gate, p.n_decay, p.n_beta};
-    uint nt = tg.x;
-    uint which = 0u;
-    while (which < 6u && nt >= (n[which] + 63u) / 64u) {
-        nt -= (n[which] + 63u) / 64u;
-        ++which;
-    }
-    if (which >= 6u) return;
-
-    device bfloat* W = Wq;
-    device ushort* Y = qkv;
-    uint ys = qkv_stride;
-    switch (which) {
-        case 0u: break;
-        case 1u: W = Wk; Y = qkv + p.n_q; break;
-        case 2u: W = Wv; Y = qkv + p.n_q + p.n_k; break;
-        case 3u: W = Wg; Y = gate;  ys = p.n_gate;  break;
-        case 4u: W = Wd; Y = decay; ys = p.n_decay; break;
-        default: W = Wb; Y = beta;  ys = p.n_beta;  break;
-    }
-    const NcGemvParams lp = {n[which], p.k, p.rows, p.k, ys, 0u, 0u, 0u};
-    nc_bf16_gemm_nax_impl<BM, 64, 4>(X, W, reinterpret_cast<device void*>(Y), lp, uint2(nt, tg.y));
+    NcGdpProjTile t;
+    if (!nc_gdp_proj_select(Wq, Wk, Wv, Wg, Wd, Wb, qkv, gate, decay, beta, p, tg.x, t)) return;
+    nc_bf16_gemm_nax_impl<BM, 64, 4>(X, t.W, reinterpret_cast<device void*>(t.Y), t.p, uint2(t.nt, tg.y));
 }
 
 #define NC_GDP_PROJ_FUSED_ARGS    \
@@ -163,6 +265,18 @@ kernel void nc_gdp_proj_fused_nax_64x64(NC_GDP_PROJ_FUSED_ARGS)
 kernel void nc_gdp_proj_fused_nax_16x64(NC_GDP_PROJ_FUSED_ARGS)
 {
     nc_gdp_proj_fused_impl<16>(X, Wq, Wk, Wv, Wg, Wd, Wb, qkv, gate, decay, beta, p, tg);
+}
+
+// Grid: (sum_i ceil(n_i / 64), ceil(rows / 128)) x 128 threads
+kernel void nc_gdp_proj_fused_nax_reuse_128x64(
+    NC_GDP_PROJ_FUSED_ARGS,
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup bfloat wt[2 * 64 * 64];
+    NcGdpProjTile t;
+    if (!nc_gdp_proj_select(Wq, Wk, Wv, Wg, Wd, Wb, qkv, gate, decay, beta, p, tg.x, t)) return;
+    nc_bf16_gemm_nax_reuse_impl(X, t.W, reinterpret_cast<device void*>(t.Y), t.p, uint2(t.nt, tg.y), wt, tid, sg);
 }
 
 #undef NC_GDP_PROJ_FUSED_ARGS
