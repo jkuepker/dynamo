@@ -23,6 +23,7 @@
 #include "kernels/fitq_nax_p6v.hpp"
 
 #include "cache/kv_pool_views.hpp"
+#include "cache/spec_host_sampling.hpp"
 #include "format/fitq_container.hpp"
 #include "format/hash.hpp"
 
@@ -1084,6 +1085,7 @@ struct Qwen4Engine::Impl {
     bool                    stop_req = false;
     std::atomic<bool>       running{false};
     uint32_t                next_seq_id = 1;
+    std::atomic<uint64_t>   next_req_id{1};
 
     mutable std::mutex      state_mu;  // metrics + slot status
     PrometheusSnapshot      metrics;
@@ -8595,8 +8597,7 @@ struct Qwen4Engine::Impl {
         const uint32_t P = static_cast<uint32_t>(a.req.prompt_tokens.size());
         a.prompt_len = P;
         a.m.prompt_tokens = P;
-        a.seed = a.req.sampling.has_seed ? a.req.sampling.seed
-                                         : (uint64_t(std::random_device{}()) << 32) ^ a.req.request_id;
+        a.seed = dynamo::cache::resolve_engine_request_seed(a.req.sampling, a.req.request_id);
         a.k = std::min<uint32_t>(4u, kmax);
         {
             std::lock_guard<std::mutex> lk(state_mu);
@@ -9400,6 +9401,7 @@ Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
     for (int32_t t : req.prompt_tokens) {
         if (t < 0 || static_cast<uint32_t>(t) >= I.V) return Status::Err(ErrorCode::InvalidArgument, "qwen4: token id out of range");
     }
+    if (req.request_id == 0u) req.request_id = I.next_req_id.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(I.queue_mu);
         I.pending.push_back({std::move(req), std::move(on_event)});

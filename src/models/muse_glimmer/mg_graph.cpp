@@ -11,6 +11,7 @@
 
 #include "cache/cache_internal.hpp"
 #include "cache/kv_pool_views.hpp"
+#include "cache/spec_host_sampling.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "format/hash.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
@@ -278,6 +279,7 @@ struct MuseGlimmerEngine::Impl {
     std::atomic<bool>         running{false};
     std::thread               worker;
     std::atomic<uint32_t>     next_seq{1};
+    std::atomic<uint64_t>     next_req_id{1};
     std::atomic<uint64_t>     n_active{0};
 
     mutable std::mutex        state_mu;
@@ -1590,7 +1592,8 @@ struct MuseGlimmerEngine::Impl {
             a->P = static_cast<uint32_t>(a->req.prompt_tokens.size());
             a->m.prompt_tokens = a->P;
             a->out.reserve(kMaxDraftK + 1u);
-            a->seed = a->req.sampling.has_seed ? a->req.sampling.seed : std::random_device{}() ^ (uint64_t(a->seq_id) << 32);
+            const uint64_t seed_id = (a->req_id != 0u) ? a->req_id : static_cast<uint64_t>(a->seq_id);
+            a->seed = dynamo::cache::resolve_engine_request_seed(a->req.sampling, seed_id);
             bool bad_tok = false;
             for (int32_t t : a->req.prompt_tokens) bad_tok |= t < 0 || static_cast<uint32_t>(t) >= mc.vocab;
             if (a->P == 0 || bad_tok || a->P >= max_len || a->req.sampling.max_tokens == 0) {
@@ -1841,6 +1844,7 @@ bool MuseGlimmerEngine::is_ready() const noexcept {
 Status MuseGlimmerEngine::submit(GenerationRequest req, TokenCallback on_event) {
     Impl& I = *impl_;
     if (!I.running.load()) return err(ErrorCode::InvalidArgument, "submit: engine not started");
+    if (req.request_id == 0u) req.request_id = I.next_req_id.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(I.q_mu);
         I.waiting.push_back(Impl::Pending{std::move(req), std::move(on_event)});
@@ -2248,7 +2252,9 @@ Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t
         a.req.prompt_tokens = prompts[b];
         a.req.sampling = sp;
         a.req.sampling.max_tokens = n_tokens;
-        a.seed = sp.seed + b;
+        SamplingParams bsp = sp;
+        if (bsp.has_seed) bsp.seed += b;
+        a.seed = dynamo::cache::resolve_engine_request_seed(bsp, static_cast<uint64_t>(a.seq_id));
         a.P = static_cast<uint32_t>(prompts[b].size());
         if (a.P == 0 || a.P + n_tokens > I.max_len) return err(ErrorCode::InvalidArgument, "debug_spec_batch: prompt length");
         MG_TRY(I.acquire(a.seq_id, &a.kv, &a.st, &a.state_idx));

@@ -8,6 +8,7 @@
 
 #include "inkling_graph.hpp"
 
+#include "cache/spec_host_sampling.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "inkling2_state_codec.hpp"
 #include "kernels/attn_dispatch.hpp"
@@ -2217,7 +2218,7 @@ void InklingGraph::encode_head_and_sample(const BufferView& h_rows,
     sd.top_k             = sp.top_k;
     sd.min_p             = sp.min_p;
     sd.softcap           = weights_.config().dims.final_logit_softcap; // MANDATORY 30.0f!
-    sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+    sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
     sd.ignore_eos        = sp.ignore_eos || (is_verify_step ? ((generated_so_far + num_rows) <= sp.min_tokens) : (generated_so_far < sp.min_tokens));
     sd.is_verify_step    = is_verify_step;
     if (is_verify_step && use_dflash_ && draft_probs_view.valid() && (sp.temperature > 0.0f)) {
@@ -4166,7 +4167,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 sd.top_k             = sp.top_k;
                 sd.min_p             = sp.min_p;
                 sd.softcap           = mcfg.dims.final_logit_softcap;
-                sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+                sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
                 sd.ignore_eos        = sp.ignore_eos || (gen_b < sp.min_tokens);
                 sd.is_verify_step    = false;
                 if (comp_fb != nullptr) {
@@ -4681,7 +4682,7 @@ Status InklingGraph::run_tree_verify_step(SequenceKVState& slot,
         sd.top_k           = sampling.top_k;
         sd.min_p           = sampling.min_p;
         sd.softcap         = weights_.config().dims.final_logit_softcap;
-        sd.philox_seed     = sampling.has_seed ? sampling.seed : 0ULL;
+        sd.philox_seed     = dynamo::cache::resolve_engine_request_seed(sampling, 0u);
         sd.ignore_eos      = sampling.ignore_eos;
         sd.is_verify_step  = true;
 
@@ -6935,7 +6936,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                 bstreams[b].min_p        = sp.min_p;
                 bstreams[b].top_p        = sp.top_p;
                 bstreams[b].top_k        = sp.top_k;
-                bstreams[b].philox_seed  = sp.has_seed ? sp.seed : 0ULL;
+                bstreams[b].philox_seed  = dynamo::cache::resolve_engine_request_seed(sp, 0u);
                 bstreams[b].ignore_eos   = sp.ignore_eos || ((gen_b + row_counts[b]) <= sp.min_tokens);
                 for (uint32_t l = 0u; l < row_counts[b]; ++l) {
                     const uint32_t gr = row_offsets[b] + l;
@@ -7015,7 +7016,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             sd.top_k             = sp.top_k;
             sd.min_p             = sp.min_p;
             sd.softcap           = mcfg.dims.final_logit_softcap;
-            sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+            sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
             sd.ignore_eos        = sp.ignore_eos || (is_verify ? ((gen_b + rcnt) <= sp.min_tokens) : (gen_b < sp.min_tokens));
             sd.is_verify_step    = is_verify;
             const uint32_t c_off = cand_row_offsets ? cand_row_offsets[b] : UINT32_MAX;
@@ -7982,6 +7983,9 @@ Status InklingEngine::submit(GenerationRequest req, TokenCallback on_event) {
     if (req.prompt_tokens.size() >= cfg_.max_model_len) {
         return Status::Err(ErrorCode::ContextOverflow, "Prompt length exceeds max_model_len");
     }
+    if (req.request_id == 0u) {
+        req.request_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
@@ -8199,6 +8203,8 @@ void InklingEngine::admit_requests(std::vector<ActiveSequence>& active,
         slot_used[slot_idx] = true;
 
         const uint32_t prompt_len = static_cast<uint32_t>(qr.req.prompt_tokens.size());
+        qr.req.sampling.seed     = dynamo::cache::resolve_engine_request_seed(qr.req.sampling, qr.req.request_id);
+        qr.req.sampling.has_seed = true;
         ActiveSequence seq{};
         seq.item       = std::move(qr);
         seq.slot_idx   = slot_idx;
@@ -8786,7 +8792,7 @@ void InklingEngine::step_solo_decode(std::vector<ActiveSequence>& active,
                     std::lock_guard<std::mutex> exec_lk(exec_mu_);
                     dst = graph_->run_dflash_draft_tree(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk, tcfg,
                                                         req.sampling.temperature,
-                                                        req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                                        dynamo::cache::resolve_engine_request_seed(req.sampling, req.request_id),
                                                         ignore_eos_d,
                                                         &tree_plan, draft_ids.data(), draft_probs.data(), &draft_k,
                                                         [this, &seq]() {
@@ -8803,7 +8809,7 @@ void InklingEngine::step_solo_decode(std::vector<ActiveSequence>& active,
                     std::lock_guard<std::mutex> exec_lk(exec_mu_);
                     dst = graph_->run_dflash_draft(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk,
                                                    req.sampling.temperature,
-                                                   req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                                   dynamo::cache::resolve_engine_request_seed(req.sampling, req.request_id),
                                                    ignore_eos_d,
                                                    draft_ids.data(), draft_probs.data(), &draft_k,
                                                    [this, &seq]() {
@@ -8825,7 +8831,7 @@ void InklingEngine::step_solo_decode(std::vector<ActiveSequence>& active,
                 std::lock_guard<std::mutex> exec_lk(exec_mu_);
                 dst = graph_->run_dspark_draft(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk, cut,
                                                cfg_.spec.per_step_tau, req.sampling.temperature,
-                                               req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                               dynamo::cache::resolve_engine_request_seed(req.sampling, req.request_id),
                                                draft_ids.data(), draft_probs.data(), &draft_k);
             }
             if (!dst.ok()) {
@@ -9413,7 +9419,7 @@ void InklingEngine::step_batched_spec_decode(std::vector<ActiveSequence>& active
                     const bool ig = bsp.ignore_eos || ((bseq.rm.completion_tokens + k_eff_d + 1u) <= bsp.min_tokens);
                     if (ig) ig_eos_mask |= (1u << d);
                     ds_temps[d] = bsp.temperature;
-                    ds_seeds[d] = bsp.has_seed ? bsp.seed : 0ULL;
+                    ds_seeds[d] = dynamo::cache::resolve_engine_request_seed(bsp, bseq.item.req.request_id);
                     if (bsp.temperature > 0.0f) any_ds_sampled = true;
                 }
                 dflash_k_eff = std::min({k_batch, cap_k_hw, out_st});
