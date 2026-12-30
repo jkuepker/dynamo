@@ -1,0 +1,2 @@
+/usr/bin/ar qc libdynamo_kernels_common.a CMakeFiles/dynamo_kernels_common.dir/src/kernels/dq_kernels.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_gemv_p6v.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_kernels.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_p6v.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_prefill_p6v.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_nax_p6v.mm.o CMakeFiles/dynamo_kernels_common.dir/src/kernels/kernel_library.mm.o
+/usr/bin/ranlib libdynamo_kernels_common.a

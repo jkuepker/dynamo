@@ -1,0 +1,974 @@
+[
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib/inkling2.metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_metal.dir/src/metal/command_stream.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/command_stream.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/command_stream.mm",
+  "output": "CMakeFiles/dynamo_metal.dir/src/metal/command_stream.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib/inkling2.metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_metal.dir/src/metal/device.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/device.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/device.mm",
+  "output": "CMakeFiles/dynamo_metal.dir/src/metal/device.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib/inkling2.metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_metal.dir/src/metal/memory_arena.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/memory_arena.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/memory_arena.mm",
+  "output": "CMakeFiles/dynamo_metal.dir/src/metal/memory_arena.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib/inkling2.metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_metal.dir/src/metal/residency.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/residency.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/metal/residency.mm",
+  "output": "CMakeFiles/dynamo_metal.dir/src/metal/residency.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/bundle_header.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_header.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_header.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/bundle_header.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/bundle_mmap.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_mmap.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_mmap.mm",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/bundle_mmap.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/bundle_open.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_open.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/bundle_open.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/bundle_open.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/dynamoq_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/dynamoq_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/dynamoq_meta.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/dynamoq_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/fitq_container.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/fitq_container.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/fitq_container.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/fitq_container.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/fitq_mmap.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/fitq_mmap.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/fitq_mmap.mm",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/fitq_mmap.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/hash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/hash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/hash.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/hash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_format.dir/src/format/json_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/json_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/format/json_meta.cpp",
+  "output": "CMakeFiles/dynamo_format.dir/src/format/json_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/dq_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/dq_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/dq_kernels.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/dq_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_gemv_p6v.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_gemv_p6v.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_gemv_p6v.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_gemv_p6v.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_kernels.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_p6v.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_moe_p6v.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_moe_p6v.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_p6v.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_prefill_p6v.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_moe_prefill_p6v.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_moe_prefill_p6v.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_moe_prefill_p6v.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_nax_p6v.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_nax_p6v.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/fitq_nax_p6v.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/fitq_nax_p6v.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++ -DDYNAMO_DEFAULT_METALLIB_DIR=\\\"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/metallib\\\" -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_kernels_common.dir/src/kernels/kernel_library.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/kernel_library.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/kernels/kernel_library.mm",
+  "output": "CMakeFiles/dynamo_kernels_common.dir/src/kernels/kernel_library.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_cache.dir/src/cache/kv_pool.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/kv_pool.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/kv_pool.cpp",
+  "output": "CMakeFiles/dynamo_cache.dir/src/cache/kv_pool.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_cache.dir/src/cache/radix_tree.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/radix_tree.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/radix_tree.cpp",
+  "output": "CMakeFiles/dynamo_cache.dir/src/cache/radix_tree.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_cache.dir/src/cache/scheduler.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/scheduler.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/scheduler.cpp",
+  "output": "CMakeFiles/dynamo_cache.dir/src/cache/scheduler.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_cache.dir/src/cache/snapshot_store.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/snapshot_store.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/snapshot_store.cpp",
+  "output": "CMakeFiles/dynamo_cache.dir/src/cache/snapshot_store.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_cache.dir/src/cache/ssd_store.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/ssd_store.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/cache/ssd_store.cpp",
+  "output": "CMakeFiles/dynamo_cache.dir/src/cache/ssd_store.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/dflash_drafter.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/dflash_drafter.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/dflash_drafter.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/dflash_drafter.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/dspark_drafter.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/dspark_drafter.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/dspark_drafter.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/dspark_drafter.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_backend.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_backend.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_backend.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_backend.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_config.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_config.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_config.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_config.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_state_codec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_state_codec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_state_codec.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_state_codec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_weights.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_weights.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling2_weights.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling2_weights.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling_graph.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling_graph.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/inkling_graph.cpp",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/inkling_graph.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/kernels/attn_dispatch.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/kernels/attn_dispatch.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/kernels/attn_dispatch.mm",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/kernels/attn_dispatch.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/kernels/moe_dispatch.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/kernels/moe_dispatch.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/kernels/moe_dispatch.mm",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/kernels/moe_dispatch.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/sampler.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/sampler.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/inkling2/sampler.mm",
+  "output": "CMakeFiles/dynamo_model_inkling2.dir/src/models/inkling2/sampler.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/kernels/qwen4_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/kernels/qwen4_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/kernels/qwen4_kernels.mm",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/kernels/qwen4_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/kernels/qwen4_nax_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/kernels/qwen4_nax_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/kernels/qwen4_nax_kernels.mm",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/kernels/qwen4_nax_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_backend.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_backend.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_backend.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_backend.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_config.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_config.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_config.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_config.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_dflash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_dflash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_dflash.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_dflash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_graph.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_graph.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_graph.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_graph.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_litetree.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_litetree.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_litetree.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_litetree.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_mtp_tree.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_mtp_tree.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_mtp_tree.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_mtp_tree.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_nax_draft16.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_nax_draft16.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_nax_draft16.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_nax_draft16.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_solospec_lora.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_solospec_lora.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_solospec_lora.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_solospec_lora.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_spec_cascade.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_spec_cascade.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_spec_cascade.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_spec_cascade.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_state_codec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_state_codec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_state_codec.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_state_codec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_tree_verify.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_tree_verify.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_tree_verify.cpp",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_tree_verify.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights.mm",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights_dq.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights_dq.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights_dq.mm",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights_dq.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights_fitq.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights_fitq.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/qwen4/qwen4_weights_fitq.mm",
+  "output": "CMakeFiles/dynamo_model_qwen4.dir/src/models/qwen4/qwen4_weights_fitq.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/kernels/mg_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/kernels/mg_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/kernels/mg_kernels.mm",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/kernels/mg_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_backend.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_backend.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_backend.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_backend.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_config.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_config.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_config.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_config.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_dflash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_dflash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_dflash.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_dflash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_graph.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_graph.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_graph.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_graph.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_kv_state.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_kv_state.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_kv_state.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_kv_state.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_tree_spec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_tree_spec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_tree_spec.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_tree_spec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_weights.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_weights.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/muse_glimmer/mg_weights.cpp",
+  "output": "CMakeFiles/dynamo_model_muse_glimmer.dir/src/models/muse_glimmer/mg_weights.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/kernels/nc_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/kernels/nc_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/kernels/nc_kernels.mm",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/kernels/nc_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_backend.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_backend.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_backend.cpp",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_backend.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_config.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_config.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_config.cpp",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_config.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_graph.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_graph.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_graph.cpp",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_graph.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_state.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_state.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_state.cpp",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_state.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_weights.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_weights.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/nemochonk/nc_weights.cpp",
+  "output": "CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_weights.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_models.dir/src/models/registry.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/registry.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/models/registry.cpp",
+  "output": "CMakeFiles/dynamo_models.dir/src/models/registry.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo_server.dir/src/server/dynamo_server_bridge.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/server/dynamo_server_bridge.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/server/dynamo_server_bridge.cpp",
+  "output": "CMakeFiles/dynamo_server.dir/src/server/dynamo_server_bridge.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo-serve.dir/src/main_serve.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/main_serve.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/main_serve.cpp",
+  "output": "CMakeFiles/dynamo-serve.dir/src/main_serve.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/dynamo-bench.dir/src/main_bench.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/main_bench.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src/main_bench.cpp",
+  "output": "CMakeFiles/dynamo-bench.dir/src/main_bench.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_cache.dir/tests/test_cache.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_cache.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_cache.cpp",
+  "output": "CMakeFiles/test_cache.dir/tests/test_cache.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_fitq_p6v_dense_dec.dir/tests/test_fitq_p6v_dense_dec.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_dense_dec.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_dense_dec.mm",
+  "output": "CMakeFiles/test_fitq_p6v_dense_dec.dir/tests/test_fitq_p6v_dense_dec.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_fitq_p6v_dense_nax.dir/tests/test_fitq_p6v_dense_nax.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_dense_nax.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_dense_nax.mm",
+  "output": "CMakeFiles/test_fitq_p6v_dense_nax.dir/tests/test_fitq_p6v_dense_nax.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_fitq_p6v_moe_dec.dir/tests/test_fitq_p6v_moe_dec.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_moe_dec.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_moe_dec.mm",
+  "output": "CMakeFiles/test_fitq_p6v_moe_dec.dir/tests/test_fitq_p6v_moe_dec.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_fitq_p6v_moe_prefill.dir/tests/test_fitq_p6v_moe_prefill.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_moe_prefill.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_fitq_p6v_moe_prefill.mm",
+  "output": "CMakeFiles/test_fitq_p6v_moe_prefill.dir/tests/test_fitq_p6v_moe_prefill.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_format.dir/tests/test_format.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_format.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_format.cpp",
+  "output": "CMakeFiles/test_format.dir/tests/test_format.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_format_fitq.dir/tests/test_format_fitq.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_format_fitq.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_format_fitq.cpp",
+  "output": "CMakeFiles/test_format_fitq.dir/tests/test_format_fitq.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_kernels_common.dir/tests/test_kernels_common.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_common.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_common.mm",
+  "output": "CMakeFiles/test_kernels_common.dir/tests/test_kernels_common.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_kernels_dq.dir/tests/test_kernels_dq.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_dq.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_dq.mm",
+  "output": "CMakeFiles/test_kernels_dq.dir/tests/test_kernels_dq.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_kernels_fitq.dir/tests/test_kernels_fitq.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_fitq.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_kernels_fitq.mm",
+  "output": "CMakeFiles/test_kernels_fitq.dir/tests/test_kernels_fitq.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_metal_runtime.dir/tests/test_metal_runtime.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_metal_runtime.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_metal_runtime.mm",
+  "output": "CMakeFiles/test_metal_runtime.dir/tests/test_metal_runtime.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_registry.dir/tests/test_registry.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_registry.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_registry.cpp",
+  "output": "CMakeFiles/test_registry.dir/tests/test_registry.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++ -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_server_contract.dir/tests/test_server_contract.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_server_contract.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_server_contract.cpp",
+  "output": "CMakeFiles/test_server_contract.dir/tests/test_server_contract.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_tokenizer.dir/tests/test_tokenizer.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_tokenizer.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_tokenizer.cpp",
+  "output": "CMakeFiles/test_tokenizer.dir/tests/test_tokenizer.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_wave11_subframe.dir/tests/test_wave11_subframe.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave11_subframe.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave11_subframe.cpp",
+  "output": "CMakeFiles/test_wave11_subframe.dir/tests/test_wave11_subframe.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_wave6_research.dir/tests/test_wave6_research.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave6_research.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave6_research.cpp",
+  "output": "CMakeFiles/test_wave6_research.dir/tests/test_wave6_research.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_wave7_research.dir/tests/test_wave7_research.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave7_research.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/test_wave7_research.cpp",
+  "output": "CMakeFiles/test_wave7_research.dir/tests/test_wave7_research.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_kernels_attn.dir/tests/inkling2/test_kernels_attn.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_kernels_attn.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_kernels_attn.mm",
+  "output": "CMakeFiles/test_kernels_attn.dir/tests/inkling2/test_kernels_attn.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_kernels_moe.dir/tests/inkling2/test_kernels_moe.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_kernels_moe.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_kernels_moe.mm",
+  "output": "CMakeFiles/test_kernels_moe.dir/tests/inkling2/test_kernels_moe.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_model_forward.dir/tests/inkling2/test_model_forward.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_model_forward.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/inkling2/test_model_forward.cpp",
+  "output": "CMakeFiles/test_model_forward.dir/tests/inkling2/test_model_forward.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_1m.dir/tests/qwen4/test_qwen4_1m.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_1m.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_1m.mm",
+  "output": "CMakeFiles/test_qwen4_1m.dir/tests/qwen4/test_qwen4_1m.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_dflash.dir/tests/qwen4/test_qwen4_dflash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_dflash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_dflash.cpp",
+  "output": "CMakeFiles/test_qwen4_dflash.dir/tests/qwen4/test_qwen4_dflash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_dynamoq.dir/tests/qwen4/test_qwen4_dynamoq.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_dynamoq.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_dynamoq.cpp",
+  "output": "CMakeFiles/test_qwen4_dynamoq.dir/tests/qwen4/test_qwen4_dynamoq.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_forward.dir/tests/qwen4/test_qwen4_forward.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_forward.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_forward.cpp",
+  "output": "CMakeFiles/test_qwen4_forward.dir/tests/qwen4/test_qwen4_forward.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_kernels.dir/tests/qwen4/test_qwen4_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_kernels.mm",
+  "output": "CMakeFiles/test_qwen4_kernels.dir/tests/qwen4/test_qwen4_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_mtp_tree.dir/tests/qwen4/test_qwen4_mtp_tree.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_mtp_tree.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_mtp_tree.cpp",
+  "output": "CMakeFiles/test_qwen4_mtp_tree.dir/tests/qwen4/test_qwen4_mtp_tree.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_nax.dir/tests/qwen4/test_qwen4_nax.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_nax.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_nax.mm",
+  "output": "CMakeFiles/test_qwen4_nax.dir/tests/qwen4/test_qwen4_nax.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_nax_draft16.dir/tests/qwen4/test_qwen4_nax_draft16.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_nax_draft16.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_nax_draft16.cpp",
+  "output": "CMakeFiles/test_qwen4_nax_draft16.dir/tests/qwen4/test_qwen4_nax_draft16.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_qwen4_solospec_lora.dir/tests/qwen4/test_qwen4_solospec_lora.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_solospec_lora.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/qwen4/test_qwen4_solospec_lora.cpp",
+  "output": "CMakeFiles/test_qwen4_solospec_lora.dir/tests/qwen4/test_qwen4_solospec_lora.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_mg_dflash.dir/tests/muse_glimmer/test_mg_dflash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_dflash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_dflash.cpp",
+  "output": "CMakeFiles/test_mg_dflash.dir/tests/muse_glimmer/test_mg_dflash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_mg_forward.dir/tests/muse_glimmer/test_mg_forward.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_forward.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_forward.cpp",
+  "output": "CMakeFiles/test_mg_forward.dir/tests/muse_glimmer/test_mg_forward.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_mg_kernels.dir/tests/muse_glimmer/test_mg_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_kernels.mm",
+  "output": "CMakeFiles/test_mg_kernels.dir/tests/muse_glimmer/test_mg_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_mg_tree_spec.dir/tests/muse_glimmer/test_mg_tree_spec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_tree_spec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/muse_glimmer/test_mg_tree_spec.cpp",
+  "output": "CMakeFiles/test_mg_tree_spec.dir/tests/muse_glimmer/test_mg_tree_spec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_forward.dir/tests/nemochonk/test_nc_forward.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_forward.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_forward.cpp",
+  "output": "CMakeFiles/test_nc_forward.dir/tests/nemochonk/test_nc_forward.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_kernels.dir/tests/nemochonk/test_nc_kernels.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_kernels.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_kernels.mm",
+  "output": "CMakeFiles/test_nc_kernels.dir/tests/nemochonk/test_nc_kernels.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_research.dir/tests/nemochonk/test_nc_research.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_research.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_research.mm",
+  "output": "CMakeFiles/test_nc_research.dir/tests/nemochonk/test_nc_research.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave10.dir/tests/nemochonk/test_nc_wave10.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave10.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave10.mm",
+  "output": "CMakeFiles/test_nc_wave10.dir/tests/nemochonk/test_nc_wave10.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave5.dir/tests/nemochonk/test_nc_wave5.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave5.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave5.cpp",
+  "output": "CMakeFiles/test_nc_wave5.dir/tests/nemochonk/test_nc_wave5.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave6_wire.dir/tests/nemochonk/test_nc_wave6_wire.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave6_wire.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave6_wire.cpp",
+  "output": "CMakeFiles/test_nc_wave6_wire.dir/tests/nemochonk/test_nc_wave6_wire.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave7.dir/tests/nemochonk/test_nc_wave7.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave7.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave7.mm",
+  "output": "CMakeFiles/test_nc_wave7.dir/tests/nemochonk/test_nc_wave7.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave7_pool.dir/tests/nemochonk/test_nc_wave7_pool.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave7_pool.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave7_pool.cpp",
+  "output": "CMakeFiles/test_nc_wave7_pool.dir/tests/nemochonk/test_nc_wave7_pool.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/clang++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -x objective-c++ -O3 -DNDEBUG -std=c++2a -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fobjc-arc -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave8_fp8.dir/tests/nemochonk/test_nc_wave8_fp8.mm.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave8_fp8.mm",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave8_fp8.mm",
+  "output": "CMakeFiles/test_nc_wave8_fp8.dir/tests/nemochonk/test_nc_wave8_fp8.mm.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -mcpu=native -o CMakeFiles/test_nc_wave9.dir/tests/nemochonk/test_nc_wave9.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave9.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/tests/nemochonk/test_nc_wave9.cpp",
+  "output": "CMakeFiles/test_nc_wave9.dir/tests/nemochonk/test_nc_wave9.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_platform.dir/src/platform/direct_io.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/platform/direct_io.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/platform/direct_io.cpp",
+  "output": "armature/CMakeFiles/armature_platform.dir/src/platform/direct_io.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_platform.dir/src/platform/hash.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/platform/hash.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/platform/hash.cpp",
+  "output": "armature/CMakeFiles/armature_platform.dir/src/platform/hash.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/bundle_header.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/bundle_header.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/bundle_header.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/bundle_header.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/bundle_json_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/bundle_json_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/bundle_json_meta.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/bundle_json_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/exl3_ref.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/exl3_ref.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/exl3_ref.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/exl3_ref.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/fitq2_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/fitq2_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/fitq2_meta.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/fitq2_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/fitq_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/fitq_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/fitq_meta.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/fitq_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_format.dir/src/format/safetensors_meta.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/safetensors_meta.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/format/safetensors_meta.cpp",
+  "output": "armature/CMakeFiles/armature_format.dir/src/format/safetensors_meta.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/adaptive_spec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/adaptive_spec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/adaptive_spec.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/adaptive_spec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/cache_common.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/cache_common.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/cache_common.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/cache_common.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/cert_head.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/cert_head.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/cert_head.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/cert_head.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/kl_eval.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/kl_eval.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/kl_eval.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/kl_eval.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/kv_quant.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/kv_quant.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/kv_quant.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/kv_quant.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/morph_spec.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/morph_spec.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/morph_spec.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/morph_spec.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/page_ledger.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/page_ledger.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/page_ledger.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/page_ledger.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/radix_tree.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/radix_tree.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/radix_tree.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/radix_tree.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/recurrent_prefix_cache.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/recurrent_prefix_cache.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/recurrent_prefix_cache.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/recurrent_prefix_cache.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/scheduler.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/scheduler.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/scheduler.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/scheduler.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/spec_sampling.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/spec_sampling.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/spec_sampling.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/spec_sampling.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/ssd_store.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/ssd_store.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/ssd_store.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/ssd_store.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_cache.dir/src/cache/suffix_automaton.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/suffix_automaton.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/cache/suffix_automaton.cpp",
+  "output": "armature/CMakeFiles/armature_cache.dir/src/cache/suffix_automaton.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/bpe_core.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/bpe_core.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/bpe_core.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/bpe_core.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/deepseek_v41_loader.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/deepseek_v41_loader.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/deepseek_v41_loader.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/deepseek_v41_loader.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/hf_bpe_loader.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/hf_bpe_loader.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/hf_bpe_loader.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/hf_bpe_loader.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/incremental_chat_cache.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/incremental_chat_cache.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/incremental_chat_cache.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/incremental_chat_cache.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/json_grammar.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/json_grammar.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/json_grammar.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/json_grammar.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/muse_glimmer_loader.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/muse_glimmer_loader.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/muse_glimmer_loader.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/muse_glimmer_loader.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/nemochonk_loader.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/nemochonk_loader.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/nemochonk_loader.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/nemochonk_loader.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/deepseek_v41_parser.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/deepseek_v41_parser.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/deepseek_v41_parser.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/deepseek_v41_parser.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/inkling2_parser.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/inkling2_parser.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/inkling2_parser.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/inkling2_parser.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/muse_glimmer_parser.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/muse_glimmer_parser.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/muse_glimmer_parser.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/muse_glimmer_parser.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/nemochonk_parser.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/nemochonk_parser.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/nemochonk_parser.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/nemochonk_parser.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/parser_factory.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/parser_factory.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/parser_factory.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/parser_factory.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/qwen4_parser.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/qwen4_parser.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/parsers/qwen4_parser.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/parsers/qwen4_parser.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_deepseek_v41.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_deepseek_v41.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_deepseek_v41.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_deepseek_v41.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_o200k.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_o200k.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_o200k.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_o200k.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_qwen4.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_qwen4.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/pretok_qwen4.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/pretok_qwen4.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/deepseek_v41_template.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/deepseek_v41_template.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/deepseek_v41_template.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/deepseek_v41_template.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/inkling2_template.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/inkling2_template.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/inkling2_template.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/inkling2_template.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/muse_glimmer_template.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/muse_glimmer_template.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/muse_glimmer_template.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/muse_glimmer_template.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/nemochonk_template.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/nemochonk_template.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/nemochonk_template.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/nemochonk_template.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/qwen4_template.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/qwen4_template.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/templates/qwen4_template.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/templates/qwen4_template.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/text_util.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/text_util.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/text_util.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/text_util.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/tiktoken_loader.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/tiktoken_loader.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/tiktoken_loader.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/tiktoken_loader.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_tokenizer.dir/src/tokenizer/tokenizer_registry.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/tokenizer_registry.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/tokenizer/tokenizer_registry.cpp",
+  "output": "armature/CMakeFiles/armature_tokenizer.dir/src/tokenizer/tokenizer_registry.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_FMT=1 -DARMATURE_HAS_LLHTTP=1 -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_server.dir/src/server/http_server.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/http_server.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/http_server.cpp",
+  "output": "armature/CMakeFiles/armature_server.dir/src/server/http_server.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_FMT=1 -DARMATURE_HAS_LLHTTP=1 -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_server.dir/src/server/metrics.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/metrics.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/metrics.cpp",
+  "output": "armature/CMakeFiles/armature_server.dir/src/server/metrics.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_FMT=1 -DARMATURE_HAS_LLHTTP=1 -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_server.dir/src/server/openai_api.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/openai_api.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/openai_api.cpp",
+  "output": "armature/CMakeFiles/armature_server.dir/src/server/openai_api.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++ -DARMATURE_HAS_FMT=1 -DARMATURE_HAS_LLHTTP=1 -DARMATURE_HAS_SIMDJSON=1 -DDYNAMO_HAS_FMT=1 -DDYNAMO_HAS_LLHTTP=1 -DDYNAMO_HAS_SIMDJSON=1 -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src -isystem /opt/homebrew/opt/llhttp/include -isystem /opt/homebrew/opt/fmt/include -isystem /opt/homebrew/opt/simdjson/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_server.dir/src/server/openai_server.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/openai_server.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/server/openai_server.cpp",
+  "output": "armature/CMakeFiles/armature_server.dir/src/server/openai_server.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_runtime.dir/src/runtime/dp_router_engine.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/runtime/dp_router_engine.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/runtime/dp_router_engine.cpp",
+  "output": "armature/CMakeFiles/armature_runtime.dir/src/runtime/dp_router_engine.cpp.o"
+},
+{
+  "directory": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature",
+  "command": "/usr/bin/c++  -I/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/include -O3 -DNDEBUG -std=c++20 -arch arm64 -isysroot /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk -Wall -Wextra -Wno-unused-parameter -fno-omit-frame-pointer -O3 -o CMakeFiles/armature_runtime.dir/src/runtime/registry.cpp.o -c /opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/runtime/registry.cpp",
+  "file": "/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/third_party/armature/src/runtime/registry.cpp",
+  "output": "armature/CMakeFiles/armature_runtime.dir/src/runtime/registry.cpp.o"
+}
+]

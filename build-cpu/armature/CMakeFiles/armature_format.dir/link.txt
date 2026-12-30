@@ -1,0 +1,2 @@
+/usr/bin/ar qc libarmature_format.a CMakeFiles/armature_format.dir/src/format/bundle_header.cpp.o CMakeFiles/armature_format.dir/src/format/bundle_json_meta.cpp.o CMakeFiles/armature_format.dir/src/format/exl3_ref.cpp.o CMakeFiles/armature_format.dir/src/format/fitq2_meta.cpp.o CMakeFiles/armature_format.dir/src/format/fitq_meta.cpp.o CMakeFiles/armature_format.dir/src/format/safetensors_meta.cpp.o
+/usr/bin/ranlib libarmature_format.a

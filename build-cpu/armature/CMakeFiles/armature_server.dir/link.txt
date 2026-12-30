@@ -1,0 +1,2 @@
+/usr/bin/ar qc libarmature_server.a CMakeFiles/armature_server.dir/src/server/http_server.cpp.o CMakeFiles/armature_server.dir/src/server/metrics.cpp.o CMakeFiles/armature_server.dir/src/server/openai_api.cpp.o CMakeFiles/armature_server.dir/src/server/openai_server.cpp.o
+/usr/bin/ranlib libarmature_server.a

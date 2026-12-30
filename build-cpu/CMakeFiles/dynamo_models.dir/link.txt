@@ -1,0 +1,2 @@
+/usr/bin/ar qc libdynamo_models.a CMakeFiles/dynamo_models.dir/src/models/registry.cpp.o
+/usr/bin/ranlib libdynamo_models.a

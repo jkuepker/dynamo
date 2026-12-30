@@ -1,0 +1,2 @@
+/usr/bin/ar qc libdynamo_format.a CMakeFiles/dynamo_format.dir/src/format/bundle_header.cpp.o CMakeFiles/dynamo_format.dir/src/format/bundle_mmap.mm.o CMakeFiles/dynamo_format.dir/src/format/bundle_open.cpp.o CMakeFiles/dynamo_format.dir/src/format/dynamoq_meta.cpp.o CMakeFiles/dynamo_format.dir/src/format/fitq_container.cpp.o CMakeFiles/dynamo_format.dir/src/format/fitq_mmap.mm.o CMakeFiles/dynamo_format.dir/src/format/hash.cpp.o CMakeFiles/dynamo_format.dir/src/format/json_meta.cpp.o
+/usr/bin/ranlib libdynamo_format.a
