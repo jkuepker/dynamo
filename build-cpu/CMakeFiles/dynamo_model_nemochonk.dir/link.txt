@@ -1,2 +1,0 @@
-/usr/bin/ar qc libdynamo_model_nemochonk.a CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/kernels/nc_kernels.mm.o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_backend.cpp.o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_config.cpp.o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_graph.cpp.o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_state.cpp.o CMakeFiles/dynamo_model_nemochonk.dir/src/models/nemochonk/nc_weights.cpp.o
-/usr/bin/ranlib libdynamo_model_nemochonk.a

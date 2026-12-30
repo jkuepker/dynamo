@@ -1,2 +1,0 @@
-/usr/bin/ar qc libarmature_runtime.a CMakeFiles/armature_runtime.dir/src/runtime/dp_router_engine.cpp.o CMakeFiles/armature_runtime.dir/src/runtime/registry.cpp.o
-/usr/bin/ranlib libarmature_runtime.a

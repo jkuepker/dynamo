@@ -1,2 +1,0 @@
-/usr/bin/ar qc libdynamo_cache.a CMakeFiles/dynamo_cache.dir/src/cache/kv_pool.cpp.o CMakeFiles/dynamo_cache.dir/src/cache/radix_tree.cpp.o CMakeFiles/dynamo_cache.dir/src/cache/scheduler.cpp.o CMakeFiles/dynamo_cache.dir/src/cache/snapshot_store.cpp.o CMakeFiles/dynamo_cache.dir/src/cache/ssd_store.cpp.o
-/usr/bin/ranlib libdynamo_cache.a

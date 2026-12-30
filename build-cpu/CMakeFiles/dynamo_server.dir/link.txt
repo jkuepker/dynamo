@@ -1,2 +1,0 @@
-/usr/bin/ar qc libdynamo_server.a CMakeFiles/dynamo_server.dir/src/server/dynamo_server_bridge.cpp.o
-/usr/bin/ranlib libdynamo_server.a

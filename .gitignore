@@ -1,4 +1,5 @@
 build/
+build-*/
 *.metallib
 *.air
 .DS_Store

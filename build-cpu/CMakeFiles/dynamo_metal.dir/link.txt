@@ -1,2 +1,0 @@
-/usr/bin/ar qc libdynamo_metal.a CMakeFiles/dynamo_metal.dir/src/metal/command_stream.mm.o CMakeFiles/dynamo_metal.dir/src/metal/device.mm.o CMakeFiles/dynamo_metal.dir/src/metal/memory_arena.mm.o CMakeFiles/dynamo_metal.dir/src/metal/residency.mm.o
-/usr/bin/ranlib libdynamo_metal.a
