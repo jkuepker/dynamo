@@ -807,6 +807,7 @@ private:
     std::deque<QueuedRequest> pending_;
     std::thread             worker_thread_;
     uint32_t                batch_probe_step_ = 0;
+    std::atomic<uint64_t>   next_req_id_{1};
 
     // Live slot & Prometheus counters
     mutable std::mutex      state_mu_;

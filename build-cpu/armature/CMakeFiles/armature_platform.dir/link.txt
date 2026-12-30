@@ -1,0 +1,2 @@
+/usr/bin/ar qc libarmature_platform.a CMakeFiles/armature_platform.dir/src/platform/direct_io.cpp.o CMakeFiles/armature_platform.dir/src/platform/hash.cpp.o
+/usr/bin/ranlib libarmature_platform.a

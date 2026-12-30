@@ -14,6 +14,7 @@
 #include "armature/hash.hpp"
 #include "armature/recurrent_cache.hpp"
 #include "armature/spec_sampling.hpp"
+#include "cache/spec_host_sampling.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
@@ -42,32 +43,6 @@ inline uint64_t align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
 
 inline double ms_since(Clock::time_point t0) noexcept {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-}
-
-int32_t sample_host_single(const float* logits,
-                           uint32_t V,
-                           const SamplingParams& sp,
-                           uint64_t* rng,
-                           bool zero_top_p_keeps_one) {
-    if (!(sp.temperature > 0.0f) && sp.logit_bias.empty()) {
-        float   best_v = -std::numeric_limits<float>::infinity();
-        int32_t best_i = 0;
-        for (uint32_t i = 0; i < V; ++i) {
-            const float v = std::isnan(logits[i]) ? -std::numeric_limits<float>::infinity() : logits[i];
-            if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
-                best_v = v;
-                best_i = static_cast<int32_t>(i);
-            }
-        }
-        return best_i;
-    }
-    const armature::cache::SparseDist d =
-        armature::cache::build_target_dist(std::span<const float>(logits, V), sp, zero_top_p_keeps_one);
-    if (!(sp.temperature > 0.0f)) {
-        return d.entries.empty() ? 0 : d.entries.front().id;
-    }
-    const int32_t tok = armature::cache::sample_dist(d, rng);
-    return tok >= 0 ? tok : 0;
 }
 
 Hash256 compute_nc_cache_fingerprint(const EngineConfig& cfg,
@@ -1233,6 +1208,7 @@ struct ActiveSeq {
     int32_t           anchor      = 0;
     std::array<int32_t, 1u + kMaxMtpDepth> vin{};
     uint32_t          ndraft      = 0;
+    uint64_t          seed        = 0;
     uint64_t          rng         = 0;
     bool              first_done  = false;
     RequestMetrics    m{};
@@ -1303,6 +1279,7 @@ struct NemoChonkEngine::Impl {
     std::vector<SlotStatus>             slot_view;
     uint64_t                            next_order = 1;
     std::atomic<uint64_t>               next_id{1};
+    dynamo::cache::HostSpecSampler      host_sampler{};
 
     ServerInfo server_info{};
 
@@ -1340,8 +1317,8 @@ struct NemoChonkEngine::Impl {
     std::atomic<uint64_t> morph_corpus_pubs{0};
     uint32_t              min_cache_tokens = kNcDefaultMinCacheTokens;
 
-    // Greedy / sampled choice for one logits row with the think-guard applied.
-    int32_t pick_token(ActiveSeq& s, const NcThinkGuard& tg, uint32_t row, bool gpu_greedy) {
+    // Greedy / sampled choice for one logits row with the think-guard applied (zero-alloc via `host_sampler`).
+    int32_t pick_token(ActiveSeq& s, const NcThinkGuard& tg, uint32_t row, bool gpu_greedy, uint64_t pos) {
         bool        force = false;
         const float bias  = tg.bias(&force);
         if (force) return kTokThinkEnd;
@@ -1350,35 +1327,39 @@ struct NemoChonkEngine::Impl {
         if (!(sp.temperature > 0.0f) && sp.logit_bias.empty()) {
             const float*  lg = graph->logits_row_ptr(row);
             const int32_t g  = gpu_greedy ? graph->greedy_ids_ptr()[row]
-                                          : sample_host_single(lg, graph->vocab_size(), sp, &s.rng, ztp);
+                                          : host_sampler.sample_single(lg, graph->vocab_size(), sp, s.seed, pos, &s.rng, ztp);
             return nc_think_greedy(lg, g, bias, false);
         }
         if (bias > 0.0f) {
             SamplingParams biased = sp;
             biased.logit_bias.push_back({kTokThinkEnd, bias});
-            return sample_host_single(graph->logits_row_ptr(row), graph->vocab_size(), biased, &s.rng, ztp);
+            return host_sampler.sample_single(graph->logits_row_ptr(row), graph->vocab_size(), biased, s.seed, pos, &s.rng, ztp);
         }
-        return sample_host_single(graph->logits_row_ptr(row), graph->vocab_size(), sp, &s.rng, ztp);
+        return host_sampler.sample_single(graph->logits_row_ptr(row), graph->vocab_size(), sp, s.seed, pos, &s.rng, ztp);
     }
 
-    // Exact target distribution for one row of a sampled (T > 0) verify step, think-guard included.
-    armature::cache::SparseDist target_dist(const ActiveSeq& s, const NcThinkGuard& tg, uint32_t row) const {
+    // Zero-allocation exact target distribution for one row of a sampled (T > 0) verify step, think-guard included.
+    void target_dist_into(const ActiveSeq& s,
+                          const NcThinkGuard& tg,
+                          uint32_t row,
+                          armature::cache::SparseDist& out) {
         bool        force = false;
         const float bias  = tg.bias(&force);
         const bool  ztp   = s.sampled_win.config().zero_top_p_keeps_one;
         if (force) {
-            const int32_t id = kTokThinkEnd;
-            const float   lg = 0.0f;
-            return armature::cache::build_target_dist(std::span<const int32_t>(&id, 1u),
-                                                      std::span<const float>(&lg, 1u), SamplingParams{}, ztp);
+            out.entries.clear();
+            out.entries.push_back(armature::cache::ProbEntry{kTokThinkEnd, 1.0});
+            return;
         }
-        const std::span<const float> lg(graph->logits_row_ptr(row), graph->vocab_size());
+        const float*   lg = graph->logits_row_ptr(row);
+        const uint32_t V  = graph->vocab_size();
         if (bias > 0.0f) {
             SamplingParams biased = s.req.sampling;
             biased.logit_bias.push_back({kTokThinkEnd, bias});
-            return armature::cache::build_target_dist(lg, biased, ztp);
+            host_sampler.build_dist_into(lg, V, biased, out, ztp);
+            return;
         }
-        return armature::cache::build_target_dist(lg, s.req.sampling, ztp);
+        host_sampler.build_dist_into(lg, V, s.req.sampling, out, ztp);
     }
 
     void record_recent_seed(ActiveSeq& s, int32_t tok) noexcept {
@@ -1830,9 +1811,9 @@ struct NemoChonkEngine::Impl {
                     dsp.temperature    = std::max(
                         1e-6f,
                         static_cast<float>(s->sampled_win.draft_temperature(double(s->req.sampling.temperature))));
-                    const bool ztp     = s->sampled_win.config().zero_top_p_keeps_one;
-                    s->draft_dists[0]  = armature::cache::build_target_dist(std::span<const float>(d_lg, V), dsp, ztp);
-                    const int32_t dtok = armature::cache::sample_dist(s->draft_dists[0], &s->rng);
+                    const bool    ztp  = s->sampled_win.config().zero_top_p_keeps_one;
+                    const int32_t dtok = host_sampler.sample_draft(
+                        d_lg, V, dsp, s->seed, static_cast<uint64_t>(cur_last) + 1u, &s->rng, ztp, s->draft_dists[0]);
                     if (dtok >= 0) {
                         s->vin[1] = dtok;
                         s->ndraft = 1u;
@@ -1889,10 +1870,10 @@ struct NemoChonkEngine::Impl {
                         dsp.temperature    = std::max(
                             1e-6f,
                             static_cast<float>(s->sampled_win.draft_temperature(double(s->req.sampling.temperature))));
-                        const bool ztp     = s->sampled_win.config().zero_top_p_keeps_one;
-                        s->draft_dists[depth] =
-                            armature::cache::build_target_dist(std::span<const float>(d_lg, V), dsp, ztp);
-                        const int32_t dtok = armature::cache::sample_dist(s->draft_dists[depth], &s->rng);
+                        const bool    ztp  = s->sampled_win.config().zero_top_p_keeps_one;
+                        const int32_t dtok = host_sampler.sample_draft(
+                            d_lg, V, dsp, s->seed, static_cast<uint64_t>(cpos[i]) + 1u, &s->rng, ztp,
+                            s->draft_dists[depth]);
                         if (dtok >= 0) {
                             s->vin[1u + depth] = dtok;
                             s->ndraft          = depth + 1u;
@@ -2096,7 +2077,8 @@ struct NemoChonkEngine::Impl {
                 s.cb              = std::move(pr.cb);
                 s.t_admit         = Clock::now();
                 s.m.prompt_tokens = static_cast<uint32_t>(s.req.prompt_tokens.size());
-                s.rng             = s.req.sampling.has_seed ? s.req.sampling.seed : (s.req.request_id ^ 0xC0FFEEULL);
+                s.seed            = dynamo::cache::resolve_engine_request_seed(s.req.sampling, s.req.request_id);
+                s.rng             = s.seed;
                 active_cnt.fetch_add(1u, std::memory_order_relaxed);
                 prompt_tokens_total.fetch_add(s.req.prompt_tokens.size(), std::memory_order_relaxed);
                 newly_admitted.push_back(slot);
@@ -2213,7 +2195,8 @@ struct NemoChonkEngine::Impl {
                         NcThinkGuard tg = s.think;
                         if (!seq_is_sampled(s)) {
                             for (uint32_t j = 0; j < 1u + K; ++j) {
-                                const int32_t tok = pick_token(s, tg, row_cursor + j, all_greedy);
+                                const int32_t tok =
+                                    pick_token(s, tg, row_cursor + j, all_greedy, static_cast<uint64_t>(dec_base_len[i]) + j);
                                 tg.observe(tok);
                                 emitted.push_back(tok);
                                 if (j < K && tok == s.vin[1u + j]) {
@@ -2224,22 +2207,23 @@ struct NemoChonkEngine::Impl {
                             }
                         } else {
                             for (uint32_t j = 0; j < K; ++j) {
-                                const armature::cache::SparseDist p = target_dist(s, tg, row_cursor + j);
-                                int32_t out_tok = 0;
-                                const bool ok = armature::cache::spec_reject_step(
-                                    p, s.draft_dists[j], s.vin[1u + j], &s.rng, &out_tok);
-                                tg.observe(out_tok);
-                                emitted.push_back(out_tok);
-                                if (ok) {
+                                target_dist_into(s, tg, row_cursor + j, host_sampler.work_dist());
+                                const dynamo::cache::HostVerifyStepResult vres = host_sampler.verify_draft_row(
+                                    host_sampler.work_dist(), s.draft_dists[j], s.vin[1u + j], s.seed,
+                                    static_cast<uint64_t>(dec_base_len[i]) + j, &s.rng);
+                                tg.observe(vres.token);
+                                emitted.push_back(vres.token);
+                                if (vres.accepted) {
                                     ++accepted;
                                 } else {
                                     break;
                                 }
                             }
                             if (accepted == 1u + K) {
-                                const armature::cache::SparseDist p_bonus = target_dist(s, tg, row_cursor + K);
-                                const int32_t btok = armature::cache::sample_dist(p_bonus, &s.rng);
-                                emitted.push_back(btok >= 0 ? btok : 0);
+                                target_dist_into(s, tg, row_cursor + K, host_sampler.work_dist());
+                                const int32_t btok = host_sampler.sample_bonus_row(
+                                    host_sampler.work_dist(), s.seed, static_cast<uint64_t>(dec_base_len[i]) + K, &s.rng);
+                                emitted.push_back(btok);
                             }
                             if (s.round_used_sampled_win) {
                                 s.sampled_win.observe(accepted - 1u, dec_ms + s.last_draft_ms);
@@ -2354,7 +2338,8 @@ struct NemoChonkEngine::Impl {
                         }
                         s.last_draft_ms = 0.0;
                         if (s.morph != nullptr) s.morph->record_outcome(0u, 0u);
-                        const int32_t tok = pick_token(s, s.think, row_cursor, all_greedy);
+                        const int32_t tok =
+                            pick_token(s, s.think, row_cursor, all_greedy, static_cast<uint64_t>(dec_base_len[i]));
                         accept_token(s, tok, dec_base_len[i] + 1u);
                         if (s.active && graph->mtp_enabled()) {
                             const auto h_span = graph->trunk_hidden_row_bytes(h_cursor);
@@ -2479,7 +2464,8 @@ struct NemoChonkEngine::Impl {
                     maybe_capture_prefix_snapshot(*pf, pf->prefill_pos);
                 } else {
                     pf->prefilling = false;
-                    const int32_t first_tok = pick_token(*pf, pf->think, 0u, greedy_pf);
+                    const int32_t first_tok =
+                        pick_token(*pf, pf->think, 0u, greedy_pf, static_cast<uint64_t>(plen) - 1u);
                     accept_token(*pf, first_tok, plen);
 
                     if (pf->active && graph->mtp_enabled()) {
@@ -2629,6 +2615,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     }
     m.kv_pages_total.store(m.graph->state_pool().num_pages(), std::memory_order_relaxed);
     m.kv_pages_free.store(m.graph->state_pool().free_pages(), std::memory_order_relaxed);
+    m.host_sampler.reserve(m.graph->vocab_size());
 
     m.server_info.model_id              = cfg.served_model_name.empty() ? "nemochonk-nano-95b-a7b" : cfg.served_model_name;
     m.server_info.model_root            = cfg.model_path;

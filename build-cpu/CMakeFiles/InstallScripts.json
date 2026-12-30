@@ -1,0 +1,8 @@
+{
+	"InstallScripts" : 
+	[
+		"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/cmake_install.cmake",
+		"/opt/code/dynamo/.worktrees/swarm-44a2c83a-dyn-w11-armature-0c022d32/build-cpu/armature/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
