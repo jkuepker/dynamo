@@ -1,9 +1,17 @@
 # STATE.md — `dynamo` (v2, multi-model)
 
 **Last Updated:** 2026-12-29
-**Branch:** `main` (**Wave 7 COMPLETE & M5 Max Hardware-Verified (`armature @ 1a8abc0`, `4e8872e..590d240`, `fleetq #21384, #21387, #21393, #21394`)**: `NemoChonk-95B` **`2.07×` 4K prefill (`446.7 -> 923.4 tok/s`, TTFT `9,170 -> 4,436 ms`)** + CoW DSA snapshots + factor-tape commit + single-cmdbuf MTP chain; `Muse-Glimmer-1.5-30B` **`+30.0%` 4K prefill (`653.6 -> 849.9 tok/s`, TTFT `-1,447 ms`, `0-bit` tile-reuse NAX)** + **`+46.8%` sustained / `+52.4%` burst `T=0.7` comb-tree decode (`23.5 -> 34.5 tok/s`, `1.79 -> 3.71 tok/step`)** via `armature::cache::spec_verify_tree_sampled` + `B>=4` batched NAX decode (`c=16 48.5 tok/s`); fixed `qwen4_backend` `Q8_B32` mask mismatch & `kv_pool.cpp` FP16 scale-overflow `Inf->NaN` bug + `test_wave7_research`)
+**Branch:** `main` (**Wave 7 + Wave 8 `TRUNK_FP8` COMPLETE & M5 Max Hardware-Verified (`armature @ 1a8abc0`, `4e8872e..20737c8`, `fleetq #21384..#21401`)**: `NemoChonk-95B` **`2.07×–2.96×` 4K prefill (`446.7 -> 923.4–1,062.1 tok/s`)** + Wave 8 opt-in `DYNAMO_NC_W8_TRUNK_FP8=1` (`20737c8`: **`-3.92 GiB` wired RAM** `55.68 -> 51.76 GiB`, **`+33.8%` to `+44.0%` `--spec off` decode `39.1 -> 52.3–56.0 tok/s`**, `0-bit` `T=0` `off == mtp` parity, `8/8 nc_` CTests PASS); `Muse-Glimmer-1.5-30B` **`+30.0%` 4K prefill (`653.6 -> 849.9 tok/s`)** + **`+46.8%` sustained / `+52.4%` burst `T=0.7` comb-tree decode (`23.5 -> 34.5 tok/s`)** + `B>=4` batched NAX (`c=16 64.2 vs 34.6 tok/s = 1.86×` agg / `2.38×` per-stream); fixed `qwen4_backend` `Q8_B32` mask & `kv_pool.cpp` FP16 scale-overflow `Inf->NaN`)
 
 ## Current Focus
+
+**Wave 8 (`20737c8`, `fleetq #21401`): `NemoChonk-95B` Per-Row FP8 E4M3 Trunk + `lm_head` Tier (`DYNAMO_NC_W8_TRUNK_FP8=1`) — COMPLETE & M5 MAX VERIFIED.**
+- Streaming load-time BF16→FP8 E4M3 quantization (`nc_fp8.hpp`, `nc_weights.{hpp,cpp}`, `shaders/nemochonk/nc_fp8_{gemv,prefill_nax}.metal`, `tests/nemochonk/test_nc_wave8_fp8.mm`) drops `7.849 GiB` BF16 trunk + `lm_head` via `madvise(MADV_DONTNEED)` and wires `3.930 GiB` FP8 + FP32 row scales (**`-3.92 GiB` net wired RAM**, `55.68 -> 51.76 GiB`), salted into `build_fp` / prefix-cache fingerprint.
+- Verified on M5 Max (`-DDYNAMO_WERROR=ON` `0` warnings, `594` kernel prefixes OK, **`8/8` `nc_` GPU CTests PASS**):
+  - Real 95B `T=0` `0-bit` parity (`--strict-rows-exact`, `off == mtp`): **`PASS_0BIT`** (`NC95B_FP8_T0_PARITY=PASS_0BIT`).
+  - Real 95B `--spec off` decode (`gen-dump`, `#21401` vs `#21398` BF16): **`39.1 -> 52.3 tok/s` (`+33.8%`; peak `56.0 tok/s`, `+44.0%`)**.
+  - Real 95B 4K `mtp` (`#21401`): BF16 default hit **`1,062.1 / 1,051.2 tok/s`** prefill (`43.0` burst decode) vs `TRUNK_FP8=1` `991.1 / 937.1` prefill (`48.4` burst decode); `MOE_S2_1PASS=1` (`1,008.2 / 867.0`) confirmed opt-in default OFF. Both `TRUNK_FP8` and `MOE_S2_1PASS` remain clean opt-in flags.
+  - Real 30B `Muse-Glimmer-1.5` diagnostic crossover (`#21398`, `size=128, gen=16, reps=2, spec=off`): `BATCH_NAX=ON` vs `OFF`: `c=4 38.2 vs 36.2`, **`c=8 53.1 vs 36.0 (1.48×)`**, **`c=16 64.2 vs 34.6 tok/s (1.86× agg / 2.38× per-stream)`**; `MG15_T0_PARITY=PASS_0BIT` & `NC95B_T0_PARITY=PASS_0BIT`.
 
 **Wave 7 (`armature @ 1a8abc0`): NemoChonk-95B Prefill Surge (`2.07×`), Muse-Glimmer-1.5 Tile-Reuse NAX (`+30%`) & `T=0.7` Comb-Tree Verify (`+47%`), and KV/Registry Bugfixes — COMPLETE & VERIFIED.**
 - **`NemoChonk-95B` Wave 7 (`4e8872e`, `fleetq #21384, #21387`):**
