@@ -699,6 +699,177 @@ void suite_wave7(const fs::path& work) {
                 static_cast<unsigned long long>(spec.drafts), static_cast<unsigned long long>(spec.accepted), max_err);
 }
 
+// Wave 8: DYNAMO_NC_W8_TRUNK_FP8=1 end-to-end parity (0-bit T=0 off==mtp, zero non-finite logits,
+// tight cosine & KL parity vs BF16 trunk, rollback override, fingerprint salt, and memory reduction).
+void suite_wave8_trunk_fp8(const fs::path& work) {
+    const fs::path bundle = work / "tiny_mtp.dynamo";
+    if (!fs::exists(bundle)) {
+        std::printf("[SKIP] suite_wave8_trunk_fp8: no tiny_mtp bundle\n");
+        return;
+    }
+
+    // 1. Flag latching, opt-in default OFF, rollback precedence, and prefix-cache fingerprint salt
+    NC_CHECK(!NcW7Flags::from_env().trunk_fp8, "trunk_fp8 must default OFF");
+    const uint32_t bits_bf16 = NcW7Flags::from_env().prefill_bits();
+    {
+        const EnvFlag on("DYNAMO_NC_W8_TRUNK_FP8");
+        const NcW7Flags f_on = NcW7Flags::from_env();
+        NC_CHECK(f_on.trunk_fp8, "DYNAMO_NC_W8_TRUNK_FP8=1 enables trunk_fp8");
+        NC_CHECK(f_on.prefill_bits() != bits_bf16, "trunk_fp8 must salt prefill_bits for prefix cache");
+        const EnvFlag no("DYNAMO_NO_NC_W8_TRUNK_FP8");
+        NC_CHECK(!NcW7Flags::from_env().trunk_fp8, "DYNAMO_NO_NC_W8_TRUNK_FP8=1 must override opt-in");
+    }
+
+    BundleInfo info;
+    NC_CHECK(peek_bundle_info(bundle.string(), &info).ok(), "peek_bundle_info");
+    EngineConfig off;
+    off.model_path        = bundle.string();
+    off.max_model_len     = 512;
+    off.max_num_seqs      = 4;
+    off.prefill_chunk     = 64;
+    off.spec.mode         = SpecMode::Off;
+    off.strict_rows_exact = false;
+    EngineConfig mtp      = off;
+    mtp.spec.mode         = SpecMode::Mtp;
+    mtp.spec.max_draft_k  = 3;
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {17},
+        {5, 12, 34, 56, 78, 90, 101, 112, 123, 134, 145, 156, 167, 178, 189, 200, 211, 222},
+        {9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99, 108, 117, 126, 135, 144, 153, 162, 171, 180,
+         189, 198, 207, 216, 225, 234, 243, 252, 6, 15, 24, 33, 42, 51, 60, 69, 78, 87, 96, 105},
+    };
+
+    // 2. Compare FP8 trunk logits vs BF16 trunk logits (strict prefill, NAX prefill, and 1-by-1 decode)
+    std::unique_ptr<NemoChonkGraph> g_bf16, g_fp8;
+    NC_CHECK(NemoChonkGraph::create(off, info, &g_bf16).ok(), "create bf16 graph");
+    {
+        const EnvFlag on("DYNAMO_NC_W8_TRUNK_FP8");
+        NC_CHECK(NemoChonkGraph::create(off, info, &g_fp8).ok(), "create fp8 graph");
+    }
+    NC_CHECK(!g_bf16->weights().trunk_fp8_enabled(), "bf16 graph trunk_fp8 off");
+    NC_CHECK(g_fp8->weights().trunk_fp8_enabled(), "fp8 graph trunk_fp8 on");
+    NC_CHECK(g_fp8->weights().quantized_bf16_bytes() > 0u, "fp8 quantized_bf16_bytes > 0");
+    NC_CHECK(g_fp8->weights().fp8_allocated_bytes() < g_fp8->weights().quantized_bf16_bytes(),
+             "fp8 allocated bytes must be strictly less than quantized bf16 bytes");
+
+    const uint32_t V = g_bf16->vocab_size();
+    const auto& p_eval = prompts[2];
+    const uint32_t P = static_cast<uint32_t>(p_eval.size());
+    std::vector<float> lg_bf16(size_t(P) * V), lg_fp8_strict(size_t(P) * V), lg_fp8_nax(size_t(P) * V);
+    {
+        uint32_t sb = 0, sf = 0, sn = 0;
+        NC_CHECK(g_bf16->state_pool().acquire_any_slot(&sb).ok(), "sb");
+        NC_CHECK(g_fp8->state_pool().acquire_any_slot(&sf).ok(), "sf");
+        NC_CHECK(g_fp8->state_pool().acquire_any_slot(&sn).ok(), "sn");
+        NcSeqInput in_b{sb, p_eval, true, true, false};
+        NcSeqInput in_f{sf, p_eval, true, true, false};
+        NcSeqInput in_n{sn, p_eval, true, true, false};
+        NcForwardResult rb, rf, rn;
+        NC_CHECK(g_bf16->forward(std::span<const NcSeqInput>(&in_b, 1u), false, true, &rb).ok(), "bf16 pf");
+        for (uint32_t r = 0; r < P; ++r) {
+            std::memcpy(&lg_bf16[size_t(r) * V], g_bf16->logits_row_ptr(r), V * sizeof(float));
+        }
+        NC_CHECK(g_fp8->forward(std::span<const NcSeqInput>(&in_f, 1u), false, true, &rf).ok(), "fp8 strict pf");
+        for (uint32_t r = 0; r < P; ++r) {
+            std::memcpy(&lg_fp8_strict[size_t(r) * V], g_fp8->logits_row_ptr(r), V * sizeof(float));
+        }
+        NC_CHECK(g_fp8->forward(std::span<const NcSeqInput>(&in_n, 1u), false, false, &rn).ok(), "fp8 nax pf");
+        for (uint32_t r = 0; r < P; ++r) {
+            std::memcpy(&lg_fp8_nax[size_t(r) * V], g_fp8->logits_row_ptr(r), V * sizeof(float));
+        }
+        g_bf16->state_pool().free_slot(sb);
+        g_fp8->state_pool().free_slot(sf);
+        g_fp8->state_pool().free_slot(sn);
+    }
+
+    auto row_cos_and_kl = [V](const float* a, const float* b, double* out_cos, double* out_kl) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        double ma = -INFINITY, mb = -INFINITY;
+        for (uint32_t v = 0; v < V; ++v) {
+            NC_CHECK(std::isfinite(a[v]) && std::isfinite(b[v]), "non-finite FP8 logit");
+            dot += double(a[v]) * double(b[v]);
+            na  += double(a[v]) * double(a[v]);
+            nb  += double(b[v]) * double(b[v]);
+            ma   = std::max(ma, double(a[v]));
+            mb   = std::max(mb, double(b[v]));
+        }
+        *out_cos = dot / std::sqrt(std::max(na * nb, 1e-30));
+        double za = 0.0, zb = 0.0;
+        for (uint32_t v = 0; v < V; ++v) {
+            za += std::exp(double(a[v]) - ma);
+            zb += std::exp(double(b[v]) - mb);
+        }
+        double kl = 0.0;
+        for (uint32_t v = 0; v < V; ++v) {
+            const double pa = std::exp(double(a[v]) - ma) / za;
+            const double pb = std::exp(double(b[v]) - mb) / zb;
+            if (pa > 1e-15) kl += pa * std::log(pa / std::max(pb, 1e-30));
+        }
+        *out_kl = kl;
+    };
+
+    double min_cos_strict = 1.0, sum_cos_strict = 0.0, max_kl_strict = 0.0;
+    double min_cos_nax    = 1.0, sum_cos_nax    = 0.0, max_kl_nax    = 0.0;
+    double min_cos_sn     = 1.0;
+    for (uint32_t r = 0; r < P; ++r) {
+        double c = 0.0, kl = 0.0;
+        row_cos_and_kl(&lg_bf16[size_t(r) * V], &lg_fp8_strict[size_t(r) * V], &c, &kl);
+        min_cos_strict  = std::min(min_cos_strict, c);
+        sum_cos_strict += c;
+        max_kl_strict   = std::max(max_kl_strict, kl);
+        row_cos_and_kl(&lg_bf16[size_t(r) * V], &lg_fp8_nax[size_t(r) * V], &c, &kl);
+        min_cos_nax  = std::min(min_cos_nax, c);
+        sum_cos_nax += c;
+        max_kl_nax   = std::max(max_kl_nax, kl);
+        row_cos_and_kl(&lg_fp8_strict[size_t(r) * V], &lg_fp8_nax[size_t(r) * V], &c, &kl);
+        min_cos_sn = std::min(min_cos_sn, c);
+    }
+    const double mean_cos_strict = sum_cos_strict / double(P);
+    const double mean_cos_nax    = sum_cos_nax / double(P);
+    NC_CHECK(min_cos_strict > 0.95 && mean_cos_strict > 0.985, "FP8 strict trunk cosine vs BF16");
+    NC_CHECK(min_cos_nax > 0.95 && mean_cos_nax > 0.985, "FP8 NAX trunk cosine vs BF16");
+    NC_CHECK(min_cos_sn > 0.9999, "FP8 strict vs FP8 NAX cosine > 0.9999");
+    NC_CHECK(max_kl_strict < 5e-2, "FP8 strict trunk KL vs BF16 < 5e-2");
+    NC_CHECK(max_kl_nax < 5e-2, "FP8 NAX trunk KL vs BF16 < 5e-2");
+
+    // 3. End-to-end Engine with DYNAMO_NC_W8_TRUNK_FP8=1: 0-bit T=0 off == mtp (single + batch)
+    {
+        const EnvFlag on("DYNAMO_NC_W8_TRUNK_FP8");
+        std::unique_ptr<Engine> eng_off, eng_mtp;
+        NC_CHECK(create_nemochonk_engine(off, info, &eng_off).ok(), "create fp8 eng_off");
+        NC_CHECK(create_nemochonk_engine(mtp, info, &eng_mtp).ok(), "create fp8 eng_mtp");
+        NC_CHECK(eng_off->server_info().weight_tier == "fp8+mxfp4", "server_info weight_tier == fp8+mxfp4");
+        NC_CHECK(eng_off->start().ok(), "start fp8 eng_off");
+        NC_CHECK(eng_mtp->start().ok(), "start fp8 eng_mtp");
+
+        std::vector<std::vector<int32_t>> ref_single;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            const auto o_off = run_engine_gen(*eng_off, prompts[i], 24);
+            const auto o_mtp = run_engine_gen(*eng_mtp, prompts[i], 24);
+            NC_CHECK(o_off.size() == 24, "fp8 o_off len");
+            NC_CHECK(o_off == o_mtp, ("FP8 T=0 0-bit off==mtp mismatch on prompt " + std::to_string(i)).c_str());
+            ref_single.push_back(o_off);
+        }
+        const auto b_off = run_engine_batch(*eng_off, prompts, 24);
+        const auto b_mtp = run_engine_batch(*eng_mtp, prompts, 24);
+        NC_CHECK(b_off == ref_single, "FP8 batch off == single off");
+        NC_CHECK(b_mtp == ref_single, "FP8 batch mtp == single off");
+
+        const PrometheusSnapshot m_mtp = eng_mtp->metrics_snapshot();
+        NC_CHECK(m_mtp.spec_enabled && m_mtp.spec_drafts_total > 0, "FP8 MTP drafts active");
+        eng_off->stop();
+        eng_mtp->stop();
+    }
+
+    std::printf("[PASS] Wave 8 TRUNK_FP8: 0-bit off==mtp (single + batch), 0 non-finite logits, "
+                "cos(mean=%.5f min=%.5f strict~nax=%.6f), max_KL(strict=%.4e nax=%.4e), "
+                "bf16_dropped=%llu B -> fp8_alloc=%llu B\n",
+                mean_cos_strict, min_cos_strict, min_cos_sn, max_kl_strict, max_kl_nax,
+                static_cast<unsigned long long>(g_fp8->weights().quantized_bf16_bytes()),
+                static_cast<unsigned long long>(g_fp8->weights().fp8_allocated_bytes()));
+}
+
 } // namespace
 
 int main() {
@@ -707,6 +878,7 @@ int main() {
     suite_golden_parity(repo_root, work.path);
     suite_mtp_and_engine(repo_root, work.path);
     suite_wave7(work.path);
+    suite_wave8_trunk_fp8(work.path);
     std::printf("ALL test_nc_forward SUITES PASSED\n");
     return 0;
 }

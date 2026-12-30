@@ -168,6 +168,7 @@ struct NcW7Flags {
     bool mtp_chain    = true;  // greedy MTP depths in one command buffer
     bool mtp_int4     = false; // INT4 lm_head copy for drafting (opt-in: extra wired memory, gain unproven)
     bool moe_s2_1pass = false; // stage 2 without the low BF16 half of `inter` (opt-in: changes prefill bits)
+    bool trunk_fp8    = false; // Wave 8: load-time per-row FP8 E4M3 trunk + lm_head (opt-in, default OFF)
 
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
@@ -187,12 +188,14 @@ struct NcW7Flags {
         f.mtp_chain    = !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MTP_CHAIN");
         f.mtp_int4     = opt_in("DYNAMO_NC_W7_MTP_INT4_HEAD", "DYNAMO_NO_NC_W7_MTP_INT4_HEAD");
         f.moe_s2_1pass = opt_in("DYNAMO_NC_W7_MOE_S2_1PASS", "DYNAMO_NO_NC_W7_MOE_S2_1PASS");
+        f.trunk_fp8    = opt_in("DYNAMO_NC_W8_TRUNK_FP8", "DYNAMO_NO_NC_W8_TRUNK_FP8");
         return f;
     }
 
     // Flags that can change prefill bits, for the prefix-cache fingerprint.
     uint32_t prefill_bits() const noexcept {
-        return (moe_chunk ? 1u : 0u) | (dsa_nax ? 2u : 0u) | (moe_s2_1pass ? 4u : 0u);
+        return (moe_chunk ? 1u : 0u) | (dsa_nax ? 2u : 0u) | (moe_s2_1pass ? 4u : 0u) |
+               (trunk_fp8 ? 8u : 0u);
     }
 };
 

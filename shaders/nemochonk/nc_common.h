@@ -351,6 +351,83 @@ static inline float nc_ue8m0_to_f32(uchar s) {
     return as_type<float>(uint(s) << 23);
 }
 
+// 256-entry OCP FP8 E4M3FN -> F32 LUT (0x7F / 0xFF map safely to 0.0f; quantizer saturates to [-448, 448]).
+#define NC_E4M3_F32_ROW(scale)                                                               \
+    (1.0f * (scale)), (1.125f * (scale)), (1.25f * (scale)), (1.375f * (scale)),             \
+    (1.5f * (scale)), (1.625f * (scale)), (1.75f * (scale)), (1.875f * (scale))
+
+constant float kNcE4m3Lut[256] = {
+    // Positive subnormals (e = 0)
+    0.0f, 0x1p-9f, 0x1p-8f, 0x1.8p-8f, 0x1p-7f, 0x1.4p-7f, 0x1.8p-7f, 0x1.cp-7f,
+    // Positive normals (e = 1..14)
+    NC_E4M3_F32_ROW(0x1p-6f), NC_E4M3_F32_ROW(0x1p-5f), NC_E4M3_F32_ROW(0x1p-4f), NC_E4M3_F32_ROW(0x1p-3f),
+    NC_E4M3_F32_ROW(0x1p-2f), NC_E4M3_F32_ROW(0x1p-1f), NC_E4M3_F32_ROW(0x1p0f),  NC_E4M3_F32_ROW(0x1p1f),
+    NC_E4M3_F32_ROW(0x1p2f),  NC_E4M3_F32_ROW(0x1p3f),  NC_E4M3_F32_ROW(0x1p4f),  NC_E4M3_F32_ROW(0x1p5f),
+    NC_E4M3_F32_ROW(0x1p6f),  NC_E4M3_F32_ROW(0x1p7f),
+    // Positive e = 15 (m = 0..6 -> 256..448, m = 7 -> 0.0f)
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f,
+    // Negative subnormals (e = 0)
+    -0.0f, -0x1p-9f, -0x1p-8f, -0x1.8p-8f, -0x1p-7f, -0x1.4p-7f, -0x1.8p-7f, -0x1.cp-7f,
+    // Negative normals (e = 1..14)
+    NC_E4M3_F32_ROW(-0x1p-6f), NC_E4M3_F32_ROW(-0x1p-5f), NC_E4M3_F32_ROW(-0x1p-4f), NC_E4M3_F32_ROW(-0x1p-3f),
+    NC_E4M3_F32_ROW(-0x1p-2f), NC_E4M3_F32_ROW(-0x1p-1f), NC_E4M3_F32_ROW(-0x1p0f),  NC_E4M3_F32_ROW(-0x1p1f),
+    NC_E4M3_F32_ROW(-0x1p2f),  NC_E4M3_F32_ROW(-0x1p3f),  NC_E4M3_F32_ROW(-0x1p4f),  NC_E4M3_F32_ROW(-0x1p5f),
+    NC_E4M3_F32_ROW(-0x1p6f),  NC_E4M3_F32_ROW(-0x1p7f),
+    // Negative e = 15 (m = 0..6 -> -256..-448, m = 7 -> 0.0f)
+    -256.0f, -288.0f, -320.0f, -352.0f, -384.0f, -416.0f, -448.0f, 0.0f
+};
+
+#undef NC_E4M3_F32_ROW
+
+// 256-entry OCP FP8 E4M3FN -> exact BF16 bits LUT (every finite E4M3 value is exact in BF16).
+#define NC_E4M3_BF16_ROW(s, e)                                                                  \
+    ushort((s) | (((e) + 120u) << 7) | 0x00u), ushort((s) | (((e) + 120u) << 7) | 0x10u),       \
+    ushort((s) | (((e) + 120u) << 7) | 0x20u), ushort((s) | (((e) + 120u) << 7) | 0x30u),       \
+    ushort((s) | (((e) + 120u) << 7) | 0x40u), ushort((s) | (((e) + 120u) << 7) | 0x50u),       \
+    ushort((s) | (((e) + 120u) << 7) | 0x60u), ushort((s) | (((e) + 120u) << 7) | 0x70u)
+
+constant ushort kNcE4m3Bf16Lut[256] = {
+    0x0000u, 0x3B00u, 0x3B80u, 0x3BC0u, 0x3C00u, 0x3C20u, 0x3C40u, 0x3C60u,
+    NC_E4M3_BF16_ROW(0x0000u,  1u), NC_E4M3_BF16_ROW(0x0000u,  2u),
+    NC_E4M3_BF16_ROW(0x0000u,  3u), NC_E4M3_BF16_ROW(0x0000u,  4u),
+    NC_E4M3_BF16_ROW(0x0000u,  5u), NC_E4M3_BF16_ROW(0x0000u,  6u),
+    NC_E4M3_BF16_ROW(0x0000u,  7u), NC_E4M3_BF16_ROW(0x0000u,  8u),
+    NC_E4M3_BF16_ROW(0x0000u,  9u), NC_E4M3_BF16_ROW(0x0000u, 10u),
+    NC_E4M3_BF16_ROW(0x0000u, 11u), NC_E4M3_BF16_ROW(0x0000u, 12u),
+    NC_E4M3_BF16_ROW(0x0000u, 13u), NC_E4M3_BF16_ROW(0x0000u, 14u),
+    0x4380u, 0x4390u, 0x43A0u, 0x43B0u, 0x43C0u, 0x43D0u, 0x43E0u, 0x0000u,
+    0x8000u, 0xBB00u, 0xBB80u, 0xBBC0u, 0xBC00u, 0xBC20u, 0xBC40u, 0xBC60u,
+    NC_E4M3_BF16_ROW(0x8000u,  1u), NC_E4M3_BF16_ROW(0x8000u,  2u),
+    NC_E4M3_BF16_ROW(0x8000u,  3u), NC_E4M3_BF16_ROW(0x8000u,  4u),
+    NC_E4M3_BF16_ROW(0x8000u,  5u), NC_E4M3_BF16_ROW(0x8000u,  6u),
+    NC_E4M3_BF16_ROW(0x8000u,  7u), NC_E4M3_BF16_ROW(0x8000u,  8u),
+    NC_E4M3_BF16_ROW(0x8000u,  9u), NC_E4M3_BF16_ROW(0x8000u, 10u),
+    NC_E4M3_BF16_ROW(0x8000u, 11u), NC_E4M3_BF16_ROW(0x8000u, 12u),
+    NC_E4M3_BF16_ROW(0x8000u, 13u), NC_E4M3_BF16_ROW(0x8000u, 14u),
+    0xC380u, 0xC390u, 0xC3A0u, 0xC3B0u, 0xC3C0u, 0xC3D0u, 0xC3E0u, 0x0000u
+};
+
+#undef NC_E4M3_BF16_ROW
+
+static inline void nc_unpack_e4m3_16(uint4 v, thread float out[16]) {
+    out[ 0] = kNcE4m3Lut[v.x & 0xFFu];
+    out[ 1] = kNcE4m3Lut[(v.x >> 8) & 0xFFu];
+    out[ 2] = kNcE4m3Lut[(v.x >> 16) & 0xFFu];
+    out[ 3] = kNcE4m3Lut[v.x >> 24];
+    out[ 4] = kNcE4m3Lut[v.y & 0xFFu];
+    out[ 5] = kNcE4m3Lut[(v.y >> 8) & 0xFFu];
+    out[ 6] = kNcE4m3Lut[(v.y >> 16) & 0xFFu];
+    out[ 7] = kNcE4m3Lut[v.y >> 24];
+    out[ 8] = kNcE4m3Lut[v.z & 0xFFu];
+    out[ 9] = kNcE4m3Lut[(v.z >> 8) & 0xFFu];
+    out[10] = kNcE4m3Lut[(v.z >> 16) & 0xFFu];
+    out[11] = kNcE4m3Lut[v.z >> 24];
+    out[12] = kNcE4m3Lut[v.w & 0xFFu];
+    out[13] = kNcE4m3Lut[(v.w >> 8) & 0xFFu];
+    out[14] = kNcE4m3Lut[(v.w >> 16) & 0xFFu];
+    out[15] = kNcE4m3Lut[v.w >> 24];
+}
+
 // IEEE F32 -> sortable uint32 order key: NaN -> 0 (ranks below every finite/-inf), -0 == +0.
 static inline uint nc_float_okey(float x) {
     const uint u = as_type<uint>(x);

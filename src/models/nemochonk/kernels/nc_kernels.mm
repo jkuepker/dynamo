@@ -329,6 +329,96 @@ void NcKernels::lm_head_seed_dots(MetalCommandStream& st, BufferView x, BufferVi
                              32u, 1u, 1u, bufs, 4u, &p, sizeof(p));
 }
 
+void NcKernels::fp8_linear(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale, BufferView y,
+                           uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                           bool strict_rows_exact, bool use_nax,
+                           uint32_t x_stride, uint32_t y_stride) const {
+    if (rows == 0 || n == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const uint32_t ys = (y_stride != 0u) ? y_stride : n;
+    const BufferView bufs[4] = {x, w_fp8, row_scale, y};
+    NcGemvParams p{n, k, rows, xs, ys, out_f32 ? 1u : 0u, 0u, 0u};
+
+    const bool can_nax = !strict_rows_exact && use_nax && nc_prefill_nax_enabled() &&
+                         rows > kExactMaxRows && (k % 8u == 0u) && (xs % 8u == 0u);
+    if (can_nax) {
+        if (rows >= 128u && (k % 64u == 0u)) {
+            st.dispatch_threadgroups(pipe(NcKernel::Fp8GemmNaxReuse128x64), ceil_div(n, 64u), ceil_div(rows, 128u), 1u,
+                                     128u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+        } else if (rows >= 32u) {
+            st.dispatch_threadgroups(pipe(NcKernel::Fp8GemmNax64x64), ceil_div(n, 64u), ceil_div(rows, 64u), 1u,
+                                     128u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+        } else {
+            st.dispatch_threadgroups(pipe(NcKernel::Fp8GemmNax16x64), ceil_div(n, 64u), ceil_div(rows, 16u), 1u,
+                                     128u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+        }
+        return;
+    }
+
+    if (rows == 1u) {
+        st.dispatch_threadgroups(pipe(NcKernel::Fp8GemvR1), ceil_div(n, 32u), 1u, 1u,
+                                 256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+    } else {
+        st.dispatch_threadgroups(pipe(NcKernel::Fp8GemvR4), ceil_div(n, 16u), ceil_div(rows, 4u), 1u,
+                                 256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+    }
+}
+
+void NcKernels::fp8_linear_relu2_sparse(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale,
+                                        BufferView y, uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                                        bool strict_rows_exact, bool use_nax,
+                                        uint32_t x_stride, uint32_t y_stride,
+                                        int sparse_override) const {
+    if (rows == 0 || n == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const uint32_t ys = (y_stride != 0u) ? y_stride : n;
+    const bool can_nax = !strict_rows_exact && use_nax && nc_prefill_nax_enabled() &&
+                         rows > kExactMaxRows && (k % 8u == 0u) && (xs % 8u == 0u);
+    const bool want_sparse = (sparse_override >= 0) ? (sparse_override != 0) : nc_sparse_w2_enabled();
+    if (can_nax || !want_sparse || (xs % 8u != 0u) || (k % 16u != 0u)) {
+        fp8_linear(st, x, w_fp8, row_scale, y, rows, n, k, out_f32, strict_rows_exact, use_nax, x_stride, y_stride);
+        return;
+    }
+
+    const BufferView bufs[4] = {x, w_fp8, row_scale, y};
+    NcGemvParams p{n, k, rows, xs, ys, out_f32 ? 1u : 0u, 0u, 0u};
+    if (rows == 1u) {
+        st.dispatch_threadgroups(pipe(NcKernel::Fp8GemvSparseR1), ceil_div(n, 32u), 1u, 1u,
+                                 256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+    } else {
+        st.dispatch_threadgroups(pipe(NcKernel::Fp8GemvSparseR4), ceil_div(n, 16u), ceil_div(rows, 4u), 1u,
+                                 256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+    }
+}
+
+void NcKernels::fp8_lm_head_seed_dots(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale,
+                                      BufferView seed_ids, BufferView out_seed_logits,
+                                      uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
+                                      uint32_t x_stride) const {
+    if (rows == 0 || num_seeds == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const BufferView bufs[5] = {x, w_fp8, row_scale, seed_ids, out_seed_logits};
+    NcLmSeedParams p{vocab_size, k, rows, xs, num_seeds, 0u, 0u, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::Fp8LmHeadSeedDots), num_seeds, 1u, 1u,
+                             32u, 1u, 1u, bufs, 5u, &p, sizeof(p));
+}
+
+void NcKernels::fp8_gdp_proj_fused(MetalCommandStream& st, BufferView x,
+                                   const std::array<BufferView, 4>& w_fp8,
+                                   const std::array<BufferView, 4>& row_scales,
+                                   BufferView out_qkv, BufferView out_gate,
+                                   const NcGdpProjParams& p) const {
+    if (p.rows == 0) return;
+    const BufferView bufs[11] = {x, w_fp8[0], w_fp8[1], w_fp8[2], w_fp8[3],
+                                 row_scales[0], row_scales[1], row_scales[2], row_scales[3],
+                                 out_qkv, out_gate};
+    const uint32_t gx = ceil_div(p.n_q, 64u) + ceil_div(p.n_k, 64u) +
+                        ceil_div(p.n_v, 64u) + ceil_div(p.n_gate, 64u);
+    const bool big = p.rows >= 32u;
+    st.dispatch_threadgroups(pipe(big ? NcKernel::Fp8GdpProjFusedNax64x64 : NcKernel::Fp8GdpProjFusedNax16x64),
+                             gx, ceil_div(p.rows, big ? 64u : 16u), 1u, 128u, 1u, 1u, bufs, 11u, &p, sizeof(p));
+}
+
 void NcKernels::argmax_f32(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                            uint32_t rows, uint32_t vocab, uint32_t stride) const {
     if (rows == 0) return;

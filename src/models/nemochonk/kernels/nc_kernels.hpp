@@ -72,6 +72,16 @@ enum class NcKernel : uint32_t {
     GdpTapeWrite,
     DraftHeadQuantize,
     DraftHeadGemv,
+    Fp8GemvR1,
+    Fp8GemvR4,
+    Fp8GemvSparseR1,
+    Fp8GemvSparseR4,
+    Fp8LmHeadSeedDots,
+    Fp8GemmNax64x64,
+    Fp8GemmNax16x64,
+    Fp8GemmNaxReuse128x64,
+    Fp8GdpProjFusedNax64x64,
+    Fp8GdpProjFusedNax16x64,
     Count
 };
 
@@ -122,6 +132,16 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_gdp_tape_write",
     "nc_draft_head_quantize",
     "nc_draft_head_gemv",
+    "nc_fp8_gemv_r1",
+    "nc_fp8_gemv_r4",
+    "nc_fp8_gemv_sparse_r1",
+    "nc_fp8_gemv_sparse_r4",
+    "nc_fp8_lm_head_seed_dots",
+    "nc_fp8_gemm_nax_64x64",
+    "nc_fp8_gemm_nax_16x64",
+    "nc_fp8_gemm_nax_reuse_128x64",
+    "nc_fp8_gdp_proj_fused_nax_64x64",
+    "nc_fp8_gdp_proj_fused_nax_16x64",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -268,6 +288,71 @@ public:
                            BufferView seed_ids, BufferView out_seed_logits,
                            uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
                            uint32_t x_stride = 0) const;
+
+    // Wave 8 per-row FP8 E4M3 linear projection: rows-exact GEMV when strict_rows_exact || rows <= 4 || !use_nax;
+    // else NAX GEMM (16x64 / 64x64 / tile-reuse 128x64).
+    void fp8_linear(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale, BufferView y,
+                    uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                    bool strict_rows_exact, bool use_nax = true,
+                    uint32_t x_stride = 0, uint32_t y_stride = 0) const;
+
+    // Post-`clamped_relu2` W2 FP8 projection (0-bit identical to `fp8_linear` on GEMV steps).
+    void fp8_linear_relu2_sparse(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale,
+                                 BufferView y, uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                                 bool strict_rows_exact, bool use_nax = true,
+                                 uint32_t x_stride = 0, uint32_t y_stride = 0,
+                                 int sparse_override = -1) const;
+
+    // Early-reject seed logits for FP8 `lm_head` (0-bit identical to `fp8_linear`).
+    void fp8_lm_head_seed_dots(MetalCommandStream& st, BufferView x, BufferView w_fp8, BufferView row_scale,
+                               BufferView seed_ids, BufferView out_seed_logits,
+                               uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
+                               uint32_t x_stride = 0) const;
+
+    // Fused 4 FP8 GDP input projections (wq, wk, wv, wo_gate); writes packed q|k|v and gate.
+    void fp8_gdp_proj_fused(MetalCommandStream& st, BufferView x,
+                            const std::array<BufferView, 4>& w_fp8,
+                            const std::array<BufferView, 4>& row_scales,
+                            BufferView out_qkv, BufferView out_gate,
+                            const NcGdpProjParams& p) const;
+
+    // Monomorphic wrappers dispatching BF16 or FP8 based on `NcLinearWeight::is_fp8`.
+    void linear(MetalCommandStream& st, BufferView x, const NcLinearWeight& w, BufferView y,
+                uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                bool strict_rows_exact, bool use_nax = true,
+                uint32_t x_stride = 0, uint32_t y_stride = 0) const {
+        if (w.is_fp8) {
+            fp8_linear(st, x, w.data, w.scales, y, rows, n, k, out_f32, strict_rows_exact, use_nax, x_stride, y_stride);
+        } else {
+            bf16_linear(st, x, w.data, y, rows, n, k, out_f32, strict_rows_exact, use_nax, x_stride, y_stride);
+        }
+    }
+
+    void linear_relu2_sparse(MetalCommandStream& st, BufferView x, const NcLinearWeight& w, BufferView y,
+                             uint32_t rows, uint32_t n, uint32_t k, bool out_f32,
+                             bool strict_rows_exact, bool use_nax = true,
+                             uint32_t x_stride = 0, uint32_t y_stride = 0,
+                             int sparse_override = -1) const {
+        if (w.is_fp8) {
+            fp8_linear_relu2_sparse(st, x, w.data, w.scales, y, rows, n, k, out_f32, strict_rows_exact, use_nax,
+                                    x_stride, y_stride, sparse_override);
+        } else {
+            bf16_linear_relu2_sparse(st, x, w.data, y, rows, n, k, out_f32, strict_rows_exact, use_nax,
+                                     x_stride, y_stride, sparse_override);
+        }
+    }
+
+    void lm_head_seed_dots(MetalCommandStream& st, BufferView x, const NcLinearWeight& w,
+                           BufferView seed_ids, BufferView out_seed_logits,
+                           uint32_t rows, uint32_t vocab_size, uint32_t k, uint32_t num_seeds,
+                           uint32_t x_stride = 0) const {
+        if (w.is_fp8) {
+            fp8_lm_head_seed_dots(st, x, w.data, w.scales, seed_ids, out_seed_logits, rows, vocab_size, k, num_seeds,
+                                  x_stride);
+        } else {
+            lm_head_seed_dots(st, x, w.data, seed_ids, out_seed_logits, rows, vocab_size, k, num_seeds, x_stride);
+        }
+    }
 
     void argmax_f32(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                     uint32_t rows, uint32_t vocab, uint32_t stride = 0) const;

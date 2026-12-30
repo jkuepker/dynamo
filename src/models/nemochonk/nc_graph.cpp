@@ -73,7 +73,8 @@ int32_t sample_host_single(const float* logits,
 Hash256 compute_nc_cache_fingerprint(const EngineConfig& cfg,
                                      const BundleInfo& info,
                                      uint32_t page_tokens,
-                                     bool mtp_enabled) noexcept {
+                                     bool mtp_enabled,
+                                     const NcW7Flags& w7) noexcept {
     armature::hash::Blake3Hasher h;
     h.update(std::string_view("dynamo.nemochonk.recurrent_prefix.v1"));
     h.update_u32(static_cast<uint32_t>(info.family));
@@ -90,7 +91,7 @@ Hash256 compute_nc_cache_fingerprint(const EngineConfig& cfg,
     h.update_u32(cfg.strict_rows_exact ? 1u : 0u);
     h.update_u32(nc_prefill_nax_enabled() ? 1u : 0u);
     h.update_u32(nc_moe_nax_enabled() ? 1u : 0u);
-    h.update_u32(NcW7Flags::from_env().prefill_bits());
+    h.update_u32(w7.prefill_bits());
     return h.finalize();
 }
 
@@ -199,7 +200,7 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     BundleLoadOptions bopts{};
     bopts.wire_weights_on_start = cfg.wire_weights_on_start;
     bopts.prefault_unwired      = cfg.prefault_unwired;
-    NCG_TRY(NcWeights::load(cfg.model_path, g->dev_.get(), bopts, g->cfg_, &g->weights_));
+    NCG_TRY(NcWeights::load(cfg.model_path, g->dev_.get(), bopts, g->cfg_, &g->weights_, g->w7_.trunk_fp8));
 
     const bool want_mtp = (cfg.spec.mode == SpecMode::Mtp);
     if (want_mtp && !g->weights_->mtp.valid) {
@@ -237,7 +238,7 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     NCG_TRY(NcStatePool::create(*g->dev_, g->cfg_, max_slots, max_model_len, page_tokens,
                                 cfg.ram_cache_max_bytes, g->mtp_depth_, &g->pool_, popts));
     NCG_TRY(g->alloc_workspace());
-    if (g->mtp_enabled_ && g->w7_.mtp_int4) NCG_TRY(g->build_draft_head());
+    if (g->mtp_enabled_ && g->w7_.mtp_int4 && !g->w7_.trunk_fp8) NCG_TRY(g->build_draft_head());
     *out = std::move(g);
     return Status::Ok();
 }
@@ -338,12 +339,12 @@ Status NemoChonkGraph::alloc_workspace() {
 
 Status NemoChonkGraph::build_draft_head() {
     const uint32_t V = cfg_.vocab_size, D = cfg_.dim;
-    if (D % 32u != 0u) return Status::Ok();  // keep drafting with the BF16 head
+    if (D % 32u != 0u || weights_->output.is_fp8) return Status::Ok();  // keep drafting with the native/FP8 head
     NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * D / 2u), &draft_blocks_));
     NCG_TRY(dev_->alloc_unwired_shared(align256(uint64_t(V) * (D / 32u) * 2u), &draft_scales_));
     uint64_t ev = 0;
     NCG_TRY(stream_->begin_frame());
-    kernels_.draft_head_quantize(*stream_, weights_->output, draft_blocks_.view(), draft_scales_.view(), V, D);
+    kernels_.draft_head_quantize(*stream_, weights_->output.data, draft_blocks_.view(), draft_scales_.view(), V, D);
     NCG_TRY(stream_->commit(&ev));
     return stream_->wait_event(ev);
 }
@@ -379,10 +380,10 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const uint32_t T_sp = T - r_sparse0;
 
     // Q, K, V + Indexer K (always) + Indexer weights_proj & Q LayerNorm (only on sparse rows T_sp > 0)
-    kernels_.bf16_linear(st, x_in, bw.dsa_wq, ws_dsa_q_.view(), T, Q, D, false, exact_rows);
-    kernels_.bf16_linear(st, x_in, bw.dsa_wk, ws_dsa_k_.view(), T, KV, D, false, exact_rows);
-    kernels_.bf16_linear(st, x_in, bw.dsa_wv, ws_dsa_v_.view(), T, KV, D, false, exact_rows);
-    kernels_.bf16_linear(st, x_in, bw.idx_wk, ws_idx_k_.view(), T, IHD, D, false, exact_rows);
+    kernels_.linear(st, x_in, bw.dsa_wq, ws_dsa_q_.view(), T, Q, D, false, exact_rows);
+    kernels_.linear(st, x_in, bw.dsa_wk, ws_dsa_k_.view(), T, KV, D, false, exact_rows);
+    kernels_.linear(st, x_in, bw.dsa_wv, ws_dsa_v_.view(), T, KV, D, false, exact_rows);
+    kernels_.linear(st, x_in, bw.idx_wk, ws_idx_k_.view(), T, IHD, D, false, exact_rows);
     if (T_sp > 0u) {
         const BufferView x_sp  = x_in.slice(uint64_t(r_sparse0) * D * 2u, uint64_t(T_sp) * D * 2u);
         const BufferView w_sp  = ws_idx_w_.view(uint64_t(r_sparse0) * IH * 2u, uint64_t(T_sp) * IH * 2u);
@@ -397,7 +398,7 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     if (T_sp > 0u) {
         const BufferView qn_sp = ws_idx_qn_.view(uint64_t(r_sparse0) * D * 2u, uint64_t(T_sp) * D * 2u);
         const BufferView q_sp  = ws_idx_q_.view(uint64_t(r_sparse0) * IH * IHD * 2u, uint64_t(T_sp) * IH * IHD * 2u);
-        kernels_.bf16_linear(st, qn_sp, bw.idx_wq_b, q_sp, T_sp, IH * IHD, D, false, exact_rows);
+        kernels_.linear(st, qn_sp, bw.idx_wq_b, q_sp, T_sp, IH * IHD, D, false, exact_rows);
     }
     kernels_.layernorm_bf16(st, ws_idx_k_.view(), bw.idx_k_norm_w, bw.idx_k_norm_b, ws_idx_k_.view(),
                             T, IHD, cfg_.indexer_norm_eps);
@@ -528,7 +529,7 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     }
     st.stage_barrier(StageBarrier::DispatchToDispatch);
     prof_.mark(st, NcPhase::DsaAttn);
-    kernels_.bf16_linear(st, ws_dsa_o_.view(), bw.dsa_wo, out_buf, T, D, Q, false, exact_rows);
+    kernels_.linear(st, ws_dsa_o_.view(), bw.dsa_wo, out_buf, T, D, Q, false, exact_rows);
     prof_.mark(st, NcPhase::DsaOut);
 }
 
@@ -545,8 +546,8 @@ void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
 
     // Router logits (FP32) + down_proj (latent) + shared_w1 (independent!)
     kernels_.bf16_linear(st, sc_norm_in, bw.moe_gate, ws_router_lg_.view(), T, E, D, true, exact_rows);
-    kernels_.bf16_linear(st, sc_norm_in, bw.moe_down_proj, ws_moe_z_.view(), T, L, D, false, exact_rows);
-    kernels_.bf16_linear(st, ffn_norm_in, bw.shared_w1, ws_ffn_h_.view(), T, S, D, false, exact_rows);
+    kernels_.linear(st, sc_norm_in, bw.moe_down_proj, ws_moe_z_.view(), T, L, D, false, exact_rows);
+    kernels_.linear(st, ffn_norm_in, bw.shared_w1, ws_ffn_h_.view(), T, S, D, false, exact_rows);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
     kernels_.moe_router_topk(st, ws_router_lg_.view(), bw.moe_router_bias, ws_topk_ids_.view(), ws_topk_w_.view(),
@@ -555,7 +556,7 @@ void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
     // Shared expert down proj (post-clamped_relu2 activation-sparse W2 fast path)
-    kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.shared_w2, shared_out, T, D, S, false, exact_rows);
+    kernels_.linear_relu2_sparse(st, ws_ffn_h_.view(), bw.shared_w2, shared_out, T, D, S, false, exact_rows);
 
     // Routed MXFP4 experts. Only the grouped NAX path can use a bounded `inter`, so rows-exact work
     // (and a tail too short for NAX) keeps the smaller chunk whose `inter` holds every pair.
@@ -579,7 +580,7 @@ void NemoChonkGraph::encode_shortcut_moe(const NcBlockWeights& bw,
 
     kernels_.rmsnorm_bf16(st, ws_moe_y_.view(), bw.moe_expert_norm, ws_moe_y_.view(), T, L, cfg_.rms_norm_eps);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
-    kernels_.bf16_linear(st, ws_moe_y_.view(), bw.moe_up_proj, routed_out, T, D, L, false, exact_rows);
+    kernels_.linear(st, ws_moe_y_.view(), bw.moe_up_proj, routed_out, T, D, L, false, exact_rows);
     prof_.mark(st, NcPhase::MoeOut);
 }
 
@@ -706,16 +707,26 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             const uint32_t QD = cfg_.gdp_q_dim(), KD = cfg_.gdp_k_dim(), VD = cfg_.gdp_v_dim(), OD = cfg_.gdp_o_dim();
             if (w7_.gdp_fuse && !exact_rows && T > kExactMaxRows && nc_prefill_nax_enabled() && D % 8u == 0u) {
                 const NcGdpProjParams gp{T, D, QD, KD, VD, OD, NH, NH * HR};
-                kernels_.gdp_proj_fused(st, ws_x_norm_.view(),
-                                        {bw.gdp_wq, bw.gdp_wk, bw.gdp_wv, bw.gdp_wo_gate, bw.gdp_w_decay, bw.gdp_w_beta},
-                                        ws_gdp_qkv_.view(), ws_gdp_gate_.view(), ws_gdp_dec_.view(),
-                                        ws_gdp_beta_.view(), gp);
+                if (bw.gdp_wq.is_fp8) {
+                    kernels_.fp8_gdp_proj_fused(
+                        st, ws_x_norm_.view(),
+                        {bw.gdp_wq.data, bw.gdp_wk.data, bw.gdp_wv.data, bw.gdp_wo_gate.data},
+                        {bw.gdp_wq.scales, bw.gdp_wk.scales, bw.gdp_wv.scales, bw.gdp_wo_gate.scales},
+                        ws_gdp_qkv_.view(), ws_gdp_gate_.view(), gp);
+                    kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_decay, ws_gdp_dec_.view(), T, NH, D, false, exact_rows);
+                    kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_beta, ws_gdp_beta_.view(), T, NH * HR, D, false, exact_rows);
+                } else {
+                    kernels_.gdp_proj_fused(
+                        st, ws_x_norm_.view(),
+                        {bw.gdp_wq.data, bw.gdp_wk.data, bw.gdp_wv.data, bw.gdp_wo_gate.data, bw.gdp_w_decay, bw.gdp_w_beta},
+                        ws_gdp_qkv_.view(), ws_gdp_gate_.view(), ws_gdp_dec_.view(), ws_gdp_beta_.view(), gp);
+                }
                 st.stage_barrier(StageBarrier::DispatchToDispatch);
             } else {
-                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wq, ws_gdp_q_.view(), T, QD, D, false, exact_rows);
-                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wk, ws_gdp_k_.view(), T, KD, D, false, exact_rows);
-                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wv, ws_gdp_v_.view(), T, VD, D, false, exact_rows);
-                kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_wo_gate, ws_gdp_gate_.view(), T, OD, D, false, exact_rows);
+                kernels_.linear(st, ws_x_norm_.view(), bw.gdp_wq, ws_gdp_q_.view(), T, QD, D, false, exact_rows);
+                kernels_.linear(st, ws_x_norm_.view(), bw.gdp_wk, ws_gdp_k_.view(), T, KD, D, false, exact_rows);
+                kernels_.linear(st, ws_x_norm_.view(), bw.gdp_wv, ws_gdp_v_.view(), T, VD, D, false, exact_rows);
+                kernels_.linear(st, ws_x_norm_.view(), bw.gdp_wo_gate, ws_gdp_gate_.view(), T, OD, D, false, exact_rows);
                 kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_decay, ws_gdp_dec_.view(), T, NH, D, false, exact_rows);
                 kernels_.bf16_linear(st, ws_x_norm_.view(), bw.gdp_w_beta, ws_gdp_beta_.view(), T, NH * HR, D, false, exact_rows);
                 st.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -765,7 +776,7 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             prof_.mark(st, NcPhase::GdpScan);
 
-            kernels_.bf16_linear(st, ws_gdp_o_.view(), bw.gdp_wo, ws_mix_out_.view(), T, D, OD, false, exact_rows);
+            kernels_.linear(st, ws_gdp_o_.view(), bw.gdp_wo, ws_mix_out_.view(), T, D, OD, false, exact_rows);
             prof_.mark(st, NcPhase::GdpOut);
         } else {
             encode_dsa_block(bw, sp.mixer_ordinal, ws_x_norm_.view(), ws_mix_out_.view(), T, max_ctx, exact_rows);
@@ -784,12 +795,12 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
             kernels_.wide_read_rmsnorm(st, ws_streams_.view(), bw.ffn_wr.read_logit, bw.ffn_norm,
                                        ws_ffn_norm_.view(), T, S, D, cfg_.rms_norm_eps);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
-            kernels_.bf16_linear(st, ws_ffn_norm_.view(), bw.dense_w1, ws_ffn_h_.view(), T, H, D, false, exact_rows);
+            kernels_.linear(st, ws_ffn_norm_.view(), bw.dense_w1, ws_ffn_h_.view(), T, H, D, false, exact_rows);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             kernels_.clamped_relu2_bf16(st, ws_ffn_h_.view(), ws_ffn_h_.view(), T * H, cfg_.tanh_clamp_scale);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
-            kernels_.bf16_linear_relu2_sparse(st, ws_ffn_h_.view(), bw.dense_w2, ws_routed_out_.view(),
-                                              T, D, H, false, exact_rows);
+            kernels_.linear_relu2_sparse(st, ws_ffn_h_.view(), bw.dense_w2, ws_routed_out_.view(),
+                                         T, D, H, false, exact_rows);
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             prof_.mark(st, NcPhase::DenseMlp);
             kernels_.wide_write(st, ws_streams_.view(), ws_routed_out_.view(), BufferView{},
@@ -861,9 +872,9 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         }
 
         // LM head: always exact rows-exact GEMV when force_rows_exact or active_logit_rows <= 4
-        kernels_.bf16_linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
-                             active_logit_rows, cfg_.vocab_size, D, /*out_f32=*/true,
-                             exact_rows || (active_logit_rows <= kExactMaxRows));
+        kernels_.linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
+                        active_logit_rows, cfg_.vocab_size, D, /*out_f32=*/true,
+                        exact_rows || (active_logit_rows <= kExactMaxRows));
         if (greedy_only) {
             st.stage_barrier(StageBarrier::DispatchToDispatch);
             kernels_.argmax_f32(st, ws_logits_.view(), ws_argmax_.view(), active_logit_rows, cfg_.vocab_size);
@@ -915,7 +926,7 @@ void NemoChonkGraph::encode_mtp_step(BufferView tok_ids, uint32_t T, uint32_t pr
     // x0 = [en | hn] @ mtp_linear^T
     kernels_.mtp_concat_bf16(st, ws_mtp_en_.view(), ws_mtp_hn_.view(), ws_mtp_cat_.view(), T, D);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
-    kernels_.bf16_linear(st, ws_mtp_cat_.view(), mw.linear, ws_mtp_x0_.view(), T, D, 2u * D, false, exact_rows);
+    kernels_.linear(st, ws_mtp_cat_.view(), mw.linear, ws_mtp_x0_.view(), T, D, 2u * D, false, exact_rows);
     st.stage_barrier(StageBarrier::DispatchToDispatch);
 
     // Single-stream DSA: h1 = x0 + DSA(rmsnorm(x0, att_norm))
@@ -953,8 +964,8 @@ void NemoChonkGraph::encode_mtp_step(BufferView tok_ids, uint32_t T, uint32_t pr
             kernels_.draft_head_gemv(st, ws_logit_in_.view(), draft_blocks_.view(), draft_scales_.view(),
                                      ws_logits_.view(), R_draft, cfg_.vocab_size, D);
         } else {
-            kernels_.bf16_linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
-                                 R_draft, cfg_.vocab_size, D, /*out_f32=*/true, true);
+            kernels_.linear(st, ws_logit_in_.view(), weights_->output, ws_logits_.view(),
+                            R_draft, cfg_.vocab_size, D, /*out_f32=*/true, true);
         }
         st.stage_barrier(StageBarrier::DispatchToDispatch);
         kernels_.argmax_f32(st, ws_logits_.view(), argmax_out, R_draft, cfg_.vocab_size);
@@ -2389,7 +2400,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
         pcfg.min_unpinned_tokens = nc_min_cache_tokens();
         pcfg.family              = "nemochonk";
         pcfg.build_fp            = compute_nc_cache_fingerprint(
-            cfg, info, m.graph->state_pool().page_tokens(), m.graph->mtp_enabled());
+            cfg, info, m.graph->state_pool().page_tokens(), m.graph->mtp_enabled(), m.graph->w7_flags());
         if (!cow || want_ssd) NCG_TRY(m.prefix_cache.open(pcfg));
         m.prefix_cache_on = cow || m.prefix_cache.is_open();
         ssd_cache_active  = m.prefix_cache.is_open() && want_ssd;
@@ -2404,7 +2415,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.server_info.model_id              = cfg.served_model_name.empty() ? "nemochonk-nano-95b-a7b" : cfg.served_model_name;
     m.server_info.model_root            = cfg.model_path;
     m.server_info.system_fingerprint    = "dynamo-nemochonk-metal4";
-    m.server_info.weight_tier           = "bf16+mxfp4";
+    m.server_info.weight_tier           = m.graph->w7_flags().trunk_fp8 ? "fp8+mxfp4" : "bf16+mxfp4";
     m.server_info.draft_tier            = m.spec_k > 0u ? "mtp" : "none";
     m.server_info.kv_dtype              = "bf16";
     m.server_info.spec_mode             = m.spec_k > 0u ? "mtp" : "off";

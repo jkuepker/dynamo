@@ -107,6 +107,7 @@ public:
     bool           mtp_enabled() const noexcept { return mtp_enabled_; }
     uint32_t       mtp_depth() const noexcept { return mtp_depth_; }
     const NcConfig& config() const noexcept { return cfg_; }
+    const NcWeights& weights() const noexcept { return *weights_; }
     NcStatePool&    state_pool() noexcept { return *pool_; }
     const NcStatePool& state_pool() const noexcept { return *pool_; }
 
