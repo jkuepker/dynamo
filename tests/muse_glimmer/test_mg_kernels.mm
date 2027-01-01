@@ -765,6 +765,59 @@ void test_fastgemv() {
 }
 
 // =========================================================================================================
+// Test: C2R1 register-ALU NVFP4 decode == byte-pair LUT decode, 0-bit, every row-block kernel
+// =========================================================================================================
+void test_alugemv() {
+    std::printf("[alugemv] register-ALU decode vs byte-pair LUT (0-bit)\n");
+    const bool saved_fast = K().fast_gemv(), saved_alu = K().alu_gemv();
+    K().set_fast_gemv(true);
+    std::mt19937_64 rng(0xC2A11ULL);
+    size_t bad = 0, cases = 0;
+    const uint32_t row_counts[] = {1, 2, 4, 5, 8, 16, 31, 32};
+    for (int trial = 0; trial < 6; ++trial) {
+        const uint32_t k = (trial % 3 == 0) ? 6656u : (trial % 3 == 1 ? 2048u : 19968u);
+        const uint32_t n_mats = 1u + uint32_t(trial % 4);
+        HostNv h[4];
+        DevNv dh[4];
+        NvFp4Weight w[4];
+        for (uint32_t i = 0; i < n_mats; ++i) {
+            h[i] = rand_nv(1u + uint32_t(rng() % 300u), k);
+            for (auto& v : h[i].w) v = uint8_t(rng());  // all 256 packed bytes, incl. the -0 nibble
+            if (trial >= 3) {  // extreme / subnormal / signed-zero scales
+                for (auto& v : h[i].s) v = uint8_t(uint8_t(rng() % 0x7Eu) | uint8_t((rng() & 1u) << 7));
+            }
+            dh[i] = upload(h[i]);
+            w[i] = dh[i].view(h[i]);
+        }
+        for (uint32_t rows : row_counts) {
+            Buf bx = make_buf_from(rand_bf16(size_t(rows) * k, trial == 2 ? 300.0f : 1.0f));
+            for (int f32 = 0; f32 < 2; ++f32) {
+                Buf out[2][4];
+                for (int mode = 0; mode < 2; ++mode) {
+                    BufferView yv[4];
+                    for (uint32_t i = 0; i < n_mats; ++i) {
+                        out[mode][i] = make_buf(size_t(rows) * h[i].n * (f32 ? 4u : 2u));
+                        fill_sentinel(out[mode][i]);
+                        yv[i] = out[mode][i].view();
+                    }
+                    K().set_alu_gemv(mode != 0);
+                    REQUIRE_OK(run_frame([&](MetalCommandStream& s) -> Status {
+                        return K().nvfp4_gemv(s, bx.view(), rows, 0, w, yv, n_mats, f32 != 0);
+                    }));
+                }
+                for (uint32_t i = 0; i < n_mats; ++i) {
+                    ++cases;
+                    bad += any_diff(out[0][i], out[1][i], size_t(rows) * h[i].n * (f32 ? 4u : 2u)) ? 1u : 0u;
+                }
+            }
+        }
+    }
+    report(bad == 0, "ALU vs LUT GEMV (R = 1..32, BF16/FP32, 1..4 mats): %zu / %zu cases differ", bad, cases);
+    K().set_fast_gemv(saved_fast);
+    K().set_alu_gemv(saved_alu);
+}
+
+// =========================================================================================================
 // Test: premise of tree early rejection. The head recomputed on (a) a gathered column subset and (b) a compacted row
 // subset must reproduce the full [R, V] head, for both verify paths (strict GEMV and bf16 NAX).
 // =========================================================================================================
@@ -1254,6 +1307,77 @@ void test_attn() {
 }
 
 // =========================================================================================================
+// Test: C2R1 GQA-grouped decode / tree verify == per-head kernel, 0-bit
+// =========================================================================================================
+void test_gqa_attn() {
+    std::printf("[gqa] grouped-head attention vs per-head kernel (0-bit)\n");
+    const bool saved = K().gqa_attn();
+    K().set_gqa_attn(true);
+    K().set_gqa_ht_cap(0);
+    report(K().attn_heads_per_tg(1, 32, 2) == 4 && K().attn_heads_per_tg(8, 32, 2) == 8 &&
+               K().attn_heads_per_tg(32, 32, 2) == 16 && K().attn_heads_per_tg(32, 32, 8) == 4 &&
+               K().attn_heads_per_tg(1, 4, 2) == 2 && K().attn_heads_per_tg(1, 2, 2) == 1,
+           "heads-per-threadgroup policy");
+    std::mt19937_64 rng(0xC26A0ULL);
+    size_t bad = 0, cases = 0;
+    const uint32_t pos0 = 2060, HQ = 32;
+    for (uint32_t hkv : {2u, 8u}) {
+        KvPool kv = make_pool(pos0 + 40, hkv, 32);
+        for (int trial = 0; trial < 14; ++trial) {
+            const uint32_t rows = trial < 4 ? (trial == 0 ? 1u : trial == 1 ? 2u : trial == 2 ? 9u : 32u)
+                                            : 1u + uint32_t(rng() % 32u);
+            const bool tree = (trial % 2) == 1;
+            const uint32_t window = (trial % 4) < 2 ? kMgSlidingWindow : 0u;
+            // short contexts too: fewer keys than the 8 partials leaves some of them empty
+            const uint32_t p0 = trial % 7 == 6 ? uint32_t(rng() % 4u) : pos0;
+            std::vector<uint16_t> q = rand_bf16(size_t(rows) * HQ * 128, trial % 5 == 4 ? 6.0f : 1.5f);
+            std::vector<int32_t> pos(rows);
+            std::vector<uint32_t> masks(rows), depth(rows);
+            for (uint32_t t = 0; t < rows; ++t) {  // random ancestor-closed tree
+                const int parent = t == 0 ? -1 : int(rng() % t);
+                masks[t] = (parent < 0 ? 0u : masks[uint32_t(parent)]) | (1u << t);
+                depth[t] = parent < 0 ? 0u : depth[uint32_t(parent)] + 1u;
+                pos[t] = int32_t(p0 + (tree ? depth[t] : t));
+            }
+            Buf bq = make_buf_from(q), bpos = make_buf_from(pos), bmask = make_buf_from(masks);
+            AttnArgs a;
+            a.q = bq.view();
+            a.k_pool = kv.bk.view();
+            a.v_pool = kv.bv.view();
+            a.page_table = kv.bpt.view();
+            a.positions = bpos.view();
+            a.masks = bmask.view();
+            a.use_mask = tree;
+            a.rows = rows;
+            a.hq = HQ;
+            a.hkv = hkv;
+            a.pos0 = p0;
+            a.window = window;
+            a.page_tokens = kv.page_tokens;
+            Buf ref = make_buf(size_t(rows) * HQ * 256);
+            fill_sentinel(ref);
+            a.out = ref.view();
+            K().set_gqa_attn(false);
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().attn_decode(s, a); }));
+            K().set_gqa_attn(true);
+            for (uint32_t cap : {0u, 2u, 4u, 8u, 16u}) {
+                K().set_gqa_ht_cap(cap);
+                Buf out = make_buf(size_t(rows) * HQ * 256);
+                fill_sentinel(out);
+                a.out = out.view();
+                REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().attn_decode(s, a); }));
+                ++cases;
+                bad += any_diff(ref, out, size_t(rows) * HQ * 256) ? 1u : 0u;
+            }
+            K().set_gqa_ht_cap(0);
+        }
+    }
+    report(bad == 0, "GQA vs per-head attention (SWA/full, causal/tree, R = 1..32, HT 2..16): %zu / %zu cases differ",
+           bad, cases);
+    K().set_gqa_attn(saved);
+}
+
+// =========================================================================================================
 // Test: NAX attention prefill
 // =========================================================================================================
 void test_prefill() {
@@ -1729,9 +1853,11 @@ int main(int argc, char** argv) {
         if (want(sel, "head")) test_head();
         if (want(sel, "gemv")) test_gemv();
         if (want(sel, "fastgemv")) test_fastgemv();
+        if (want(sel, "alugemv")) test_alugemv();
         if (want(sel, "subhead")) test_subhead();
         if (want(sel, "nax")) test_nax();
         if (want(sel, "attn")) test_attn();
+        if (want(sel, "gqa")) test_gqa_attn();
         if (want(sel, "prefill")) test_prefill();
         if (want(sel, "dflash")) test_dflash();
         if (bench && want(sel, "abba")) bench_nax();

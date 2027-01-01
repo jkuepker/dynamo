@@ -9,11 +9,13 @@
 // Fused projections: up to MG_GEMV_MAX_MATS matrices sharing X in one dispatch (Q + K + V + G, gate + up);
 // grid.y selects the matrix. Threadgroup = 4 simdgroups x 2 output columns = 8 columns; rows walk in blocks of 8
 // (weights decoded once per block).
+// mg_nvfp4_gemv_alu_rb{1,4,8} (default): same arithmetic and bits; E2M1 decodes in registers instead of through the
+// byte-pair table, and the row block is sized to R (rollback: DYNAMO_NO_MG_C2R1_ALU_GEMV=1).
 // Buffers: 0 X BF16 [R, x_stride] | 1..4 W u8 [N_m, K/2] | 5..8 S u8 E4M3 [N_m, K/16] | 9..12 Y | 13 params
 
 #include "mg_common.h"
 
-constant constexpr uint kMgGemvRB  = 8u;   // rows per register block
+constant constexpr uint kMgGemvRB  = 8u;   // rows per register block (reference / LUT kernels)
 constant constexpr uint kMgGemvCPS = 2u;   // output columns per simdgroup
 
 static inline void mg_load_x16(device const ushort* xr, thread float* xf) {
@@ -35,6 +37,19 @@ static inline void mg_decode_w16(uint2 wv, thread float* wf) {
     }
 }
 
+// Branchless ALU decode of one group, bit-identical to the table: |e2m1| * 2 is the nibble of 0xC8643210 picked by
+// the 3 magnitude bits; halve, then OR in the sign bit (nibble 8 -> -0.0f). Word x holds columns 0..7, y 8..15.
+static inline void mg_decode_w16_alu(uint2 wv, thread float* wf) {
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint2  nib = (wv >> (4u * j)) & 0xFu;
+        const uint2  mag = (uint2(0xC8643210u) >> ((nib & 7u) << 2u)) & 0xFu;
+        const float2 e   = as_type<float2>(as_type<uint2>(float2(mag) * 0.5f) | ((nib & 8u) << 28u));
+        wf[j]      = e.x;
+        wf[8u + j] = e.y;
+    }
+}
+
 static inline float mg_dot16(thread const float* wf, thread const float* xf) {
     float p = wf[0] * xf[0];
     _Pragma("clang loop unroll(full)")
@@ -44,7 +59,9 @@ static inline float mg_dot16(thread const float* wf, thread const float* xf) {
     return p;
 }
 
-template <bool LUT>
+enum class MgGemvDecode { Bits, Lut, Alu };
+
+template <MgGemvDecode DEC, uint RB = kMgGemvRB>
 static inline void mg_nvfp4_gemv_body(
     device const ushort*   x,
     device const uchar*    w0,
@@ -88,11 +105,11 @@ static inline void mg_nvfp4_gemv_body(
     const float gs   = p.gscale[mat];
     const uint  ys   = p.y_stride[mat];
 
-    for (uint rb = 0u; rb < p.rows; rb += kMgGemvRB) {
-        const uint nr = min(kMgGemvRB, p.rows - rb);
-        float acc[kMgGemvRB][kMgGemvCPS];
+    for (uint rb = 0u; rb < p.rows; rb += RB) {
+        const uint nr = min(RB, p.rows - rb);
+        float acc[RB][kMgGemvCPS];
         _Pragma("clang loop unroll(full)")
-        for (uint r = 0u; r < kMgGemvRB; ++r) {
+        for (uint r = 0u; r < RB; ++r) {
             acc[r][0] = 0.0f;
             acc[r][1] = 0.0f;
         }
@@ -103,7 +120,9 @@ static inline void mg_nvfp4_gemv_body(
             for (uint c = 0u; c < kMgGemvCPS; ++c) {
                 const ulong n = ulong(n0 + min(c, ncol - 1u));
                 const uint2 wv = *reinterpret_cast<device const uint2*>(W + n * (K / 2u) + ulong(g) * 8u);
-                if (LUT) {
+                if (DEC == MgGemvDecode::Alu) {
+                    mg_decode_w16_alu(wv, wf[c]);
+                } else if (DEC == MgGemvDecode::Lut) {
                     mg_decode_w16_lut(wv, wf[c]);
                 } else {
                     mg_decode_w16(wv, wf[c]);
@@ -157,7 +176,7 @@ kernel void mg_nvfp4_gemv(
     uint                   sg   [[simdgroup_index_in_threadgroup]],
     uint                   lane [[thread_index_in_simdgroup]])
 {
-    mg_nvfp4_gemv_body<false>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
+    mg_nvfp4_gemv_body<MgGemvDecode::Bits>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
 }
 
 kernel void mg_nvfp4_gemv_lut(
@@ -179,5 +198,33 @@ kernel void mg_nvfp4_gemv_lut(
     uint                   sg   [[simdgroup_index_in_threadgroup]],
     uint                   lane [[thread_index_in_simdgroup]])
 {
-    mg_nvfp4_gemv_body<true>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
+    mg_nvfp4_gemv_body<MgGemvDecode::Lut>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);
 }
+
+#define MG_GEMV_ALU_KERNEL(RB)                                                                                \
+kernel void mg_nvfp4_gemv_alu_rb##RB(                                                                         \
+    device const ushort*   x    [[buffer(0)]],                                                                \
+    device const uchar*    w0   [[buffer(1)]],                                                                \
+    device const uchar*    w1   [[buffer(2)]],                                                                \
+    device const uchar*    w2   [[buffer(3)]],                                                                \
+    device const uchar*    w3   [[buffer(4)]],                                                                \
+    device const uchar*    s0   [[buffer(5)]],                                                                \
+    device const uchar*    s1   [[buffer(6)]],                                                                \
+    device const uchar*    s2   [[buffer(7)]],                                                                \
+    device const uchar*    s3   [[buffer(8)]],                                                                \
+    device void*           y0   [[buffer(9)]],                                                                \
+    device void*           y1   [[buffer(10)]],                                                               \
+    device void*           y2   [[buffer(11)]],                                                               \
+    device void*           y3   [[buffer(12)]],                                                               \
+    constant MgGemvParams& p    [[buffer(13)]],                                                               \
+    uint2                  tg   [[threadgroup_position_in_grid]],                                             \
+    uint                   sg   [[simdgroup_index_in_threadgroup]],                                           \
+    uint                   lane [[thread_index_in_simdgroup]])                                                \
+{                                                                                                             \
+    mg_nvfp4_gemv_body<MgGemvDecode::Alu, RB##u>(x, w0, w1, w2, w3, s0, s1, s2, s3, y0, y1, y2, y3, p, tg, sg, lane);\
+}
+
+MG_GEMV_ALU_KERNEL(1)
+MG_GEMV_ALU_KERNEL(4)
+MG_GEMV_ALU_KERNEL(8)
+#undef MG_GEMV_ALU_KERNEL

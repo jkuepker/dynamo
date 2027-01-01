@@ -121,6 +121,10 @@ Status MgKernels::init(MetalDevice& dev) {
     MG_TRY(need(MgKernel::DfCandidateSelector, 512));
     MG_TRY(need(MgKernel::AttnDecode, 256));
     MG_TRY(need(MgKernel::DfAttnBlock, 256));
+    for (MgKernel k : {MgKernel::AttnDecodeGqa2, MgKernel::AttnDecodeGqa4, MgKernel::AttnDecodeGqa8,
+                       MgKernel::AttnDecodeGqa16}) {
+        MG_TRY(need(k, 256));
+    }
     MG_TRY(need(MgKernel::NaxBf16LutReuseBm256, 256));
     MG_TRY(need(MgKernel::NaxSwigluReuseBm128, 256));
     MG_TRY(need(MgKernel::NaxQkvgBm128, 256));
@@ -145,6 +149,12 @@ Status MgKernels::init(MetalDevice& dev) {
     };
     alu_db_  = env_opt_in("DYNAMO_MG_W10_NAX_ALU_DB", "DYNAMO_NO_MG_W10_NAX_ALU_DB");
     attn_pf_ = !env_set("DYNAMO_NO_MG_W10_ATTN_PF");
+    gqa_attn_ = !env_set("DYNAMO_NO_MG_C2R1_GQA_ATTN");
+    alu_gemv_ = !env_set("DYNAMO_NO_MG_C2R1_ALU_GEMV");
+    gqa_ht_cap_ = 0;
+    if (const char* v = std::getenv("DYNAMO_MG_C2R1_GQA_HT"); v != nullptr && v[0] != '\0') {
+        gqa_ht_cap_ = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    }
     ready_ = true;
     return Status::Ok();
 }
@@ -209,7 +219,12 @@ Status MgKernels::nvfp4_gemv(MetalCommandStream& s, const BufferView& x, uint32_
             b[9 + i] = dummy_.view();
         }
     }
-    encode(s, pipeline(fast_gemv_ ? MgKernel::Nvfp4GemvLut : MgKernel::Nvfp4Gemv), ceil_div(p.n_max, 8u), n_mats, 1, 128, b, p);
+    MgKernel kernel = fast_gemv_ ? MgKernel::Nvfp4GemvLut : MgKernel::Nvfp4Gemv;
+    if (fast_gemv_ && alu_gemv_) {
+        kernel = rows == 1u ? MgKernel::Nvfp4GemvAluRb1
+                            : (rows <= 4u ? MgKernel::Nvfp4GemvAluRb4 : MgKernel::Nvfp4GemvAluRb8);
+    }
+    encode(s, pipeline(kernel), ceil_div(p.n_max, 8u), n_mats, 1, 128, b, p);
     return Status::Ok();
 }
 
@@ -521,9 +536,34 @@ Status MgKernels::attn_decode(MetalCommandStream& s, const AttnArgs& a) {
     MG_REQUIRE(ready_, "MgKernels::attn_decode: not initialised");
     MgAttnParams p{};
     MG_TRY(attn_params(a, &p));
-    encode(s, pipeline(MgKernel::AttnDecode), a.rows, a.hq, 1, 32u * MG_ATTN_SPLITS,
+    const uint32_t ht = attn_heads_per_tg(a.rows, a.hq, a.hkv);
+    MgKernel kernel = MgKernel::AttnDecode;
+    switch (ht) {
+        case 2u:  kernel = MgKernel::AttnDecodeGqa2; break;
+        case 4u:  kernel = MgKernel::AttnDecodeGqa4; break;
+        case 8u:  kernel = MgKernel::AttnDecodeGqa8; break;
+        case 16u: kernel = MgKernel::AttnDecodeGqa16; break;
+        default:  break;
+    }
+    encode(s, pipeline(kernel), a.rows, a.hq / ht, 1, 32u * MG_ATTN_SPLITS,
            std::array<BufferView, 7>{a.q, a.k_pool, a.v_pool, a.page_table, a.positions, opt(a.masks), a.out}, p);
     return Status::Ok();
+}
+
+// A threadgroup holds 8 simdgroups whatever HT is, so a larger HT reads less KV but runs fewer threadgroups per row
+// and holds more partials in registers. Few rows therefore take a smaller HT to keep enough threadgroups in flight.
+uint32_t MgKernels::attn_heads_per_tg(uint32_t rows, uint32_t hq, uint32_t hkv) const noexcept {
+    if (!gqa_attn_ || hkv == 0u || (hq % hkv) != 0u) {
+        return 1u;
+    }
+    const uint32_t group = hq / hkv;
+    const uint32_t cap = gqa_ht_cap_ != 0u ? gqa_ht_cap_ : (rows <= 1u ? 4u : (rows <= 8u ? 8u : 16u));
+    for (uint32_t ht : {16u, 8u, 4u, 2u}) {
+        if (ht <= cap && group != 0u && (group % ht) == 0u) {
+            return ht;
+        }
+    }
+    return 1u;
 }
 
 Status MgKernels::df_attn_block(MetalCommandStream& s, const AttnArgs& a) {
