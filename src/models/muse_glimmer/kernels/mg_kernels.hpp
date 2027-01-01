@@ -299,8 +299,8 @@ public:
     void set_gqa_ht_cap(uint32_t cap) noexcept { gqa_ht_cap_ = cap; }  // 0 = row-count policy
     bool alu_gemv() const noexcept { return alu_gemv_; }
     void set_alu_gemv(bool on) noexcept { alu_gemv_ = on; }
-    // C2R2 (default ON, DYNAMO_NO_MG_C2R2_GQA_TR2=1): multi-row attn_decode shares each K / V read across 2 rows x 4
-    // heads. Bit-identical; off while a HT cap override is set.
+    // C2R2 (opt-in OFF after M5 Max A/B: DYNAMO_MG_C2R2_GQA_TR2=1): multi-row attn_decode shares each K / V read
+    // across 2 rows x 4 heads. Bit-identical; off while a HT cap override is set.
     bool gqa_tr2() const noexcept { return gqa_tr2_; }
     void set_gqa_tr2(bool on) noexcept { gqa_tr2_ = on; }
     bool attn_uses_tr2(uint32_t rows, uint32_t hq, uint32_t hkv) const noexcept;
@@ -427,7 +427,7 @@ private:
     bool alu_db_     = true;
     bool attn_pf_    = true;
     bool gqa_attn_   = true;
-    bool gqa_tr2_    = true;
+    bool gqa_tr2_    = false;
     bool alu_gemv_   = true;
     uint32_t gqa_ht_cap_ = 0;
 };

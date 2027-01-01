@@ -81,7 +81,8 @@ inline constexpr const char* kEnvProfile      = "DYNAMO_MG_PROFILE";         // 
 // Campaign 2 R2 rollbacks (strict {0,1}: only the exact value "1" rolls back; latched at engine / kernel init).
 inline constexpr const char* kEnvNoGrid2k     = "DYNAMO_NO_MG_C2R2_GRID2K";       // prompt passes <= 1024 rows
 inline constexpr const char* kEnvNoBurstDrain = "DYNAMO_NO_MG_C2R2_BURST_DRAIN";  // interleave decode with burst prefills
-inline constexpr const char* kEnvNoGqaTr2     = "DYNAMO_NO_MG_C2R2_GQA_TR2";      // one row per attention threadgroup
+inline constexpr const char* kEnvGqaTr2       = "DYNAMO_MG_C2R2_GQA_TR2";         // opt-in (default OFF after M5 Max bench): 2 rows x 4 heads/TG
+inline constexpr const char* kEnvNoGqaTr2     = "DYNAMO_NO_MG_C2R2_GQA_TR2";      // kill switch: one row per attention threadgroup
 
 inline bool mg_rollback_set(const char* name) noexcept {
     const char* v = std::getenv(name);
