@@ -1,7 +1,8 @@
 // tests/test_cli_parse.cpp — Round 5 regression & deterministic-seed randomized property tests:
 //   Strict CLI numeric parsers (`server/cli_parse.hpp` used by `src/main_serve.cpp`):
 //     - Rejects negative wraparound (`"-1"`), leading signs/spaces, trailing garbage (`"8080xyz"`),
-//       integer overflow, `<< 30` overflow (`"17179869184"`), and non-finite floats (`"nan"`, `"inf"`).
+//       integer overflow, `<< 30` overflow (`"17179869184"`), non-finite floats (`"nan"`, `"inf"`), hex floats,
+//       and empty CSV items (helpers added for `src/main_bench.cpp`).
 
 #include "server/cli_parse.hpp"
 
@@ -12,6 +13,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -93,6 +95,120 @@ void test_targeted_regressions() {
     }
 
     std::printf("[PASS] test_targeted_regressions\n");
+}
+
+void test_bench_helper_regressions() {
+    const std::string nul("1\0" "2", 3);
+
+    int32_t i = 7;
+    for (const char* bad : {"", "-", "+1", " 1", "1 ", "--1", "1-2", "0x1", "1.0", "2147483648", "-2147483649"}) {
+        CLI_CHECK(!parse_i32(bad, &i) && i == 7, bad);
+    }
+    CLI_CHECK(!parse_i32(nul, &i) && !parse_i32("1", nullptr), "i32 NUL / null out");
+    CLI_CHECK(parse_i32("2147483647", &i) && i == INT32_MAX, "INT32_MAX");
+    CLI_CHECK(parse_i32("-2147483648", &i) && i == INT32_MIN, "INT32_MIN");
+
+    double d = 7.0;
+    for (const char* bad : {"", " 1", "\t1", "1 ", "1x", "0x10", "0X1p4", "-0x1", "nan", "inf", "-inf", "1e309",
+                            "-1e309", "1e-400", "1,5", "--1"}) {
+        CLI_CHECK(!parse_f64(bad, &d) && d == 7.0, bad);
+    }
+    CLI_CHECK(!parse_f64(nul, &d) && !parse_f64("1", nullptr), "f64 NUL / null out");
+    CLI_CHECK(parse_f64("-2.5", &d) && d == -2.5, "f64 negative");
+    CLI_CHECK(parse_f64("1e3", &d) && d == 1000.0, "f64 scientific");
+    float f = 7.0f;
+    CLI_CHECK(!parse_f32("0x1p-1", &f) && f == 7.0f, "f32 hex float rejected");
+
+    uint64_t bytes = 7u;
+    for (const char* bad : {"", "-1", "-0", "-0.5", " 1", "1gb", "nan", "inf", "0x10", "17179869184", "1e300"}) {
+        CLI_CHECK(!parse_gib_f64_to_bytes(bad, &bytes) && bytes == 7u, bad);
+    }
+    CLI_CHECK(!parse_gib_f64_to_bytes(nul, &bytes) && !parse_gib_f64_to_bytes("1", nullptr), "gib NUL / null out");
+    CLI_CHECK(parse_gib_f64_to_bytes("0", &bytes) && bytes == 0u, "gib 0");
+    CLI_CHECK(parse_gib_f64_to_bytes("0.5", &bytes) && bytes == (1ULL << 29), "gib 0.5");
+    CLI_CHECK(parse_gib_f64_to_bytes("64", &bytes) && bytes == (64ULL << 30), "gib 64");
+    CLI_CHECK(parse_gib_f64_to_bytes("17179869183", &bytes) && bytes == (kMaxGiB << 30), "gib max");
+
+    std::vector<uint32_t> u = {7u};
+    for (const char* bad : {"", ",", "1,", ",1", "1,,2", "1, 2", " 1", "1 ", "-1", "1,-1", "+1", "1;2", "1,x",
+                            "4294967296", "0x10"}) {
+        CLI_CHECK(!parse_u32_list(bad, &u) && u == std::vector<uint32_t>{7u}, bad);
+    }
+    CLI_CHECK(!parse_u32_list(nul, &u) && !parse_u32_list("1", nullptr), "u32 list NUL / null out");
+    CLI_CHECK(parse_u32_list("128,1024,4294967295", &u) && (u == std::vector<uint32_t>{128u, 1024u, UINT32_MAX}),
+              "u32 list");
+
+    std::vector<int32_t> s = {7};
+    for (const char* bad : {"", "1,", "1,,2", "1, 2", "2147483648", "1,+2"}) {
+        CLI_CHECK(!parse_i32_list(bad, &s) && s == std::vector<int32_t>{7}, bad);
+    }
+    CLI_CHECK(!parse_i32_list("1", nullptr), "i32 list null out");
+    CLI_CHECK(parse_i32_list("200000,-1,0", &s) && (s == std::vector<int32_t>{200000, -1, 0}), "i32 list");
+
+    std::printf("[PASS] test_bench_helper_regressions\n");
+}
+
+void test_bench_helper_property() {
+    std::mt19937_64 rng(0xBE7C4C11ull);
+    constexpr uint32_t kTrials = 2000u;
+
+    for (uint32_t t = 0; t < kTrials; ++t) {
+        // CSV roundtrip, then one random corruption that must reject the whole list without touching `out`.
+        const size_t n = 1u + rng() % 8u;
+        std::vector<uint32_t> u;
+        std::vector<int32_t> s;
+        std::string ucsv, scsv;
+        for (size_t k = 0; k < n; ++k) {
+            u.push_back(static_cast<uint32_t>(rng() >> (rng() % 64u)));
+            s.push_back(static_cast<int32_t>(static_cast<uint32_t>(rng())));
+            if (k > 0) {
+                ucsv += ',';
+                scsv += ',';
+            }
+            ucsv += std::to_string(u.back());
+            scsv += std::to_string(s.back());
+        }
+        std::vector<uint32_t> got_u;
+        std::vector<int32_t> got_s;
+        CLI_CHECK(parse_u32_list(ucsv, &got_u) && got_u == u, "prop: u32 list roundtrip");
+        CLI_CHECK(parse_i32_list(scsv, &got_s) && got_s == s, "prop: i32 list roundtrip");
+        int32_t one = 0;
+        CLI_CHECK(parse_i32(std::to_string(s[0]), &one) && one == s[0], "prop: i32 roundtrip");
+
+        static constexpr char kJunk[] = {'x', ' ', '+', '.', ';', 'e', '\t', '\0'};
+        const char junk = kJunk[rng() % sizeof(kJunk)];
+        std::string bad = ucsv;
+        bad.insert(rng() % (bad.size() + 1u), 1, junk);
+        got_u = {7u};
+        CLI_CHECK(!parse_u32_list(bad, &got_u) && got_u == std::vector<uint32_t>{7u}, "prop: junk rejects u32 list");
+        const std::string empty_item = (rng() & 1u) ? ucsv + "," : "," + ucsv;
+        CLI_CHECK(!parse_u32_list(empty_item, &got_u), "prop: empty item rejected");
+
+        // f64 / GiB: exact roundtrip of q/1024 values, plus corruption.
+        const uint64_t q = rng() % (1ULL << 40);
+        const double want = static_cast<double>(q) / 1024.0;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.17g", want);
+        double d = -1.0;
+        uint64_t bytes = 0;
+        CLI_CHECK(parse_f64(buf, &d) && d == want, "prop: f64 roundtrip");
+        CLI_CHECK(parse_gib_f64_to_bytes(buf, &bytes) && bytes == (q << 20), "prop: GiB bytes exact");
+        const std::string neg = "-" + std::string(buf);
+        CLI_CHECK(!parse_gib_f64_to_bytes(neg, &bytes), "prop: negative GiB rejected");
+        CLI_CHECK(parse_f64(neg, &d) && d == -want, "prop: negative f64 accepted");
+
+        const char tail = (junk == 'e' || junk == '.') ? 'q' : junk;  // "1." is a valid float
+        CLI_CHECK(!parse_f64(std::string(buf) + tail, &d), "prop: trailing junk rejects f64");
+        CLI_CHECK(!parse_gib_f64_to_bytes(std::string(buf) + tail, &bytes), "prop: trailing junk rejects GiB");
+        std::snprintf(buf, sizeof(buf), "%a", want);
+        CLI_CHECK(!parse_f64(buf, &d), "prop: hex float rejected");
+
+        // GiB overflow boundary: everything >= 2^34 GiB must fail.
+        const uint64_t over = (1ULL << 34) + rng() % (1ULL << 40);
+        CLI_CHECK(!parse_gib_f64_to_bytes(std::to_string(over), &bytes), "prop: GiB overflow rejected");
+    }
+
+    std::printf("[PASS] test_bench_helper_property (%u trials)\n", kTrials);
 }
 
 void test_cli_parser_property() {
@@ -194,6 +310,8 @@ int main() {
     std::printf("=== CLI Parser Round 5 Safety & Property Suite ===\n");
     test_targeted_regressions();
     test_cli_parser_property();
+    test_bench_helper_regressions();
+    test_bench_helper_property();
     if (g_failures != 0) {
         std::fprintf(stderr, "=== FAILED (%d failures) ===\n", g_failures);
         return 1;

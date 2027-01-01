@@ -45,6 +45,7 @@ struct NcSnapshotStats {
     uint64_t bytes        = 0;  // private bytes (GDP state + metadata); shared pages are not included
     uint64_t pinned_bytes = 0;
     uint64_t evictions    = 0;
+    uint64_t clear_dsa_cow_skips = 0;  // see NcStatePool::clear_dsa_cow_skips()
 };
 
 class NcStatePool final {
@@ -136,6 +137,8 @@ public:
 
     // Zeroes `[pos_begin, pos_end)` in `dsa_ordinal` (K, V, IK) for `slot`'s allocated pages.
     void     clear_dsa_layer_range(uint32_t slot, uint32_t dsa_ordinal, uint32_t pos_begin, uint32_t pos_end) noexcept;
+    // Page spans `clear_dsa_layer_range` left un-zeroed because the page was shared and no COW page was free.
+    uint64_t clear_dsa_cow_skips() const noexcept;
     int32_t  slot_page_id(uint32_t slot, uint32_t logical_page) const noexcept;
 
     // Kernel views
@@ -245,6 +248,7 @@ private:
     uint64_t                               snap_tick_      = 0;
     uint64_t                               snap_hits_      = 0;
     uint64_t                               snap_evictions_ = 0;
+    uint64_t                               clear_dsa_cow_skips_ = 0;
 };
 
 } // namespace dynamo::nemochonk
