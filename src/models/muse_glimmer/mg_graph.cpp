@@ -348,7 +348,8 @@ struct MuseGlimmerEngine::Impl {
                                  mc.window,
                                  rg.capacity,
                                  (prefill_nax.load() ? 1u : 0u) |
-                                     (prefill_nax.load() && swiglu_nax ? 2u : 0u)};  // NAX prompt passes change cached KV numerics
+                                     (prefill_nax.load() && swiglu_nax ? 2u : 0u) |
+                                     (prefill_nax.load() && pf_fuse ? 4u : 0u)};  // NAX prompt passes change cached KV numerics
         h.update(ints, sizeof(ints));
         h.update(info.model_fp.data(), info.model_fp.size());
         const Hash256 js = format::blake3_hash(info.json_meta.data(), info.json_meta.size());

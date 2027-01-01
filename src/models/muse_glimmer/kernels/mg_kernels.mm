@@ -123,6 +123,7 @@ Status MgKernels::init(MetalDevice& dev) {
     MG_TRY(need(MgKernel::DfAttnBlock, 256));
     MG_TRY(need(MgKernel::NaxBf16LutReuseBm256, 256));
     MG_TRY(need(MgKernel::NaxSwigluReuseBm128, 256));
+    MG_TRY(need(MgKernel::NaxQkvgBm128, 256));
     MG_TRY(dev.alloc_shared(4096, 256, &dummy_));
     std::memset(dummy_.host_ptr, 0, 4096);
     const char* slow = std::getenv("DYNAMO_NO_MG_FAST_GEMV");
