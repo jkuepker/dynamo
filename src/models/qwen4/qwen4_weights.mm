@@ -9,12 +9,15 @@
 
 #include "format/bundle_mmap.hpp"
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -61,6 +64,85 @@ uint64_t Qwen4Weights::unwired_bytes() const noexcept {
     return n;
 }
 const Hash256& Qwen4Weights::model_fp() const noexcept { return impl_->model_fp; }
+
+HostMemory query_host_memory() noexcept {
+    HostMemory m{};
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    const mach_port_t host = mach_host_self();
+    vm_size_t page = 0;
+    if (host_page_size(host, &page) == KERN_SUCCESS &&
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &n) == KERN_SUCCESS) {
+        m.available_bytes = (uint64_t(vs.free_count) + vs.inactive_count) * page;
+        m.pressure_events = vs.compressions + vs.swapouts;
+        m.ok = true;
+    }
+    (void)mach_port_deallocate(mach_task_self(), host);
+    return m;
+}
+
+PrefaultResult Qwen4Weights::auto_prefault_unwired(const PrefaultPolicy& pol, HostMemory (*mem)() noexcept) const noexcept {
+    PrefaultResult r{};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::pair<uintptr_t, uint64_t>> ranges = impl_->unwired;
+    if (impl_->bundle && impl_->bundle->unwired_data_ptr() != nullptr) {
+        ranges.emplace_back(reinterpret_cast<uintptr_t>(impl_->bundle->unwired_data_ptr()),
+                            impl_->bundle->unwired_mapped_bytes());
+    }
+    for (const auto& rg : ranges) r.table_bytes += rg.second;
+    if (r.table_bytes == 0 || pol.chunk_bytes == 0) return r;
+    const HostMemory m0 = mem();
+    r.available_before = r.available_after = m0.available_bytes;
+    if (!m0.ok) {
+        r.outcome = "skipped: host memory statistics unavailable";
+        return r;
+    }
+    if (m0.available_bytes < r.table_bytes + pol.start_headroom) {
+        r.outcome = "skipped: not enough free memory";
+        return r;
+    }
+    constexpr uint64_t kPressureSlack = 1024;  // pages per chunk: background noise of an idle host
+    uint64_t pressure = m0.pressure_events;
+    for (const auto& [base, len] : ranges) {
+        for (uint64_t off = 0; off < len; off += pol.chunk_bytes) {
+            const HostMemory m = mem();
+            r.available_after = m.available_bytes;
+            const char* stop = !m.ok ? "stopped: host memory statistics unavailable"
+                               : m.available_bytes < pol.stop_headroom ? "stopped: memory headroom reached"
+                               : m.pressure_events > pressure + kPressureSlack ? "stopped: memory compression or swap active"
+                                                               : nullptr;
+            if (stop != nullptr) {
+                r.outcome = stop;
+                r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return r;
+            }
+            const uint64_t n = std::min(pol.chunk_bytes, len - off);
+            auto* p = reinterpret_cast<uint8_t*>(base + off);
+            // The mapping is MADV_RANDOM (no read-ahead): lift that for the sequential sweep only.
+            (void)::madvise(p, static_cast<size_t>(n), MADV_SEQUENTIAL);
+            (void)::madvise(p, static_cast<size_t>(n), MADV_WILLNEED);
+            constexpr size_t kStripes = 8;
+            dispatch_apply(kStripes, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t s) {
+                const volatile uint8_t* q = p;
+                const uint64_t lo = n / kStripes * s;
+                const uint64_t hi = s + 1u == kStripes ? n : n / kStripes * (s + 1u);
+                uint8_t acc = 0;
+                for (uint64_t i = lo; i < hi; i += 16384u) {
+                    acc = static_cast<uint8_t>(acc ^ q[i]);
+                }
+                if (hi > lo) acc = static_cast<uint8_t>(acc ^ q[hi - 1u]);
+                (void)acc;
+            });
+            (void)::madvise(p, static_cast<size_t>(n), MADV_RANDOM);
+            r.done_bytes += n;
+            pressure = m.pressure_events;
+        }
+    }
+    r.available_after = mem().available_bytes;
+    r.outcome = "complete";
+    r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
 
 void Qwen4Weights::track_buffer(const MetalBuffer& buf) { impl_->track(buf); }
 

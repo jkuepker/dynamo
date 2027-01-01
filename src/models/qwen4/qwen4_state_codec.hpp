@@ -38,7 +38,21 @@
 
 namespace dynamo::qwen4 {
 
+// R2 single-pass prefix snapshot: the recurrent sections of a snapshot at `prompt_len`, written by the GPU in the
+// prompt pass that crosses it, so capture() can run later (after the request finished) although the live state has
+// moved on. Unwired and demand-paged: a slot that never captures costs no RAM. Paged K / V rows and QSA keys below
+// prompt_len are immutable once written and are read from their live buffers.
+struct StagedSnapshot {
+    MetalBuffer gdn_state, gdn_conv, ple_ring, qsa_tail, mtp_last_x;
+    int32_t     ple_ctx[2] = {0, 0};
+    uint32_t    prompt_len = 0;
+    bool        mtp_ready  = false;
+    bool        valid      = false;
+    bool        allocated() const noexcept { return gdn_state.valid(); }
+};
+
 struct Qwen4SlotState final : FamilySlotState {
+    StagedSnapshot             staged;
     std::array<MetalBuffer, 2> gdn_state;
     std::array<MetalBuffer, 2> gdn_conv;
     MetalBuffer                gdn_tape;
@@ -86,6 +100,8 @@ struct Qwen4SlotState final : FamilySlotState {
     static Status create(MetalDevice& device, const Qwen4Config& cfg, uint32_t max_model_len,
                          std::unique_ptr<Qwen4SlotState>* out, bool with_mtp = false,
                          uint32_t gdn_tape_rows = kGdnTapeRows);
+    // Allocate the staging buffers on first use (idempotent).
+    Status   ensure_staged(MetalDevice& device, const Qwen4Config& cfg);
     // Zero every recurrent buffer and reset cursors / n-gram context (cold admission).
     void     reset(int32_t eos) noexcept;
     uint64_t wired_bytes() const noexcept;

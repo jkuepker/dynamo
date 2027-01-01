@@ -472,7 +472,7 @@ kernel void qw4_gdn_prefill_nax_scan(
     auto Sh = op_s.template get_destination_cooperative_tensor<t_r128, t_n, bfloat>();
     auto Sl = op_s.template get_destination_cooperative_tensor<t_r128, t_n, bfloat>();
 
-    for (uint c = 0u; c < p.n_chunks; ++c) {
+    for (uint c = p.chunk0; c < p.n_chunks; ++c) {
         device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
         t_r128 tWh(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
         t_r128 tWl(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_LO), extents<int, 128, 64>(), array<int, 2>{1, 128});
@@ -1210,7 +1210,7 @@ kernel void qw4_gdn_prefill_nax_scan_p6n(
     auto Sh = op_s.template get_destination_cooperative_tensor<t_r128, t_n, bfloat>();
     auto Sl = op_s.template get_destination_cooperative_tensor<t_r128, t_n, bfloat>();
 
-    for (uint c = 0u; c < p.n_chunks; ++c) {
+    for (uint c = p.chunk0; c < p.n_chunks; ++c) {
         device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
         t_r128 tWh(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
         t_r128 tWl(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_LO), extents<int, 128, 64>(), array<int, 2>{1, 128});
@@ -1523,7 +1523,7 @@ kernel void qw4_gdn_prefill_nax_scan_p6p(
         S.load(tS0);
     }
 
-    for (uint c = 0u; c < p.n_chunks; ++c) {
+    for (uint c = p.chunk0; c < p.n_chunks; ++c) {
         device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
         t_r128 tWh(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
         t_r128 tWl(reinterpret_cast<device bfloat*>(rec + QW4_NAX_GDN_W_LO), extents<int, 128, 64>(), array<int, 2>{1, 128});
@@ -2052,7 +2052,7 @@ kernel void qw4_gdn_prefill_nax_scan_p6r(
         S.load(tS0);
     }
 
-    for (uint c = 0u; c < p.n_chunks; ++c) {
+    for (uint c = p.chunk0; c < p.n_chunks; ++c) {
         device uchar* rec = P.rec + (ulong(c) * p.hv + j) * QW4_NAX_GDN_REC_BYTES;
         t_h128 tW16(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_W_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});
         t_h128 tQ16(reinterpret_cast<device half*>(rec + QW4_NAX_GDN_QP_HI), extents<int, 128, 64>(), array<int, 2>{1, 128});

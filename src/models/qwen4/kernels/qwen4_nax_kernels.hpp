@@ -414,6 +414,11 @@ struct NaxGdnArgs {
     uint32_t   hk         = 16;
     uint32_t   qkv_stride = 0;
     bool       skip_norm  = false; // true when gdn_prefill_conv_norm already populated workspace planes
+    // R2 mid-pass checkpoint: with 0 < mid_tokens < tokens (multiple of 64) the scan runs as two dispatches,
+    // state_in -> state_mid over [0, mid_tokens) and state_mid -> state_out over the rest. The recurrence state is FP32
+    // at every chunk boundary, so the store / load is exact and the result is 0-bit == the unsplit scan.
+    BufferView state_mid;          // F32 [hv, 128, 128]
+    uint32_t   mid_tokens = 0;     // 0 => no checkpoint
 };
 
 struct NaxGdnConvNormArgs {

@@ -496,6 +496,11 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
                  "nax gdn_chunk: state views too small / unaligned");
     QW4N_REQUIRE(has(a.out, uint64_t(a.tokens) * a.hv * QW4_GDN_DV * 2u) && aligned16(a.out),
                  "nax gdn_chunk: out view too small / unaligned");
+    if (a.mid_tokens != 0) {
+        QW4N_REQUIRE((a.mid_tokens % QW4_NAX_GDN_C) == 0 && a.mid_tokens < a.tokens,
+                     "nax gdn_chunk: mid_tokens must be an interior multiple of 64");
+        QW4N_REQUIRE(has(a.state_mid, sbytes) && aligned16(a.state_mid), "nax gdn_chunk: state_mid too small / unaligned");
+    }
     Qw4NaxGdnParams p{a.tokens, w.n_chunks, a.hv, a.hk, qs, w.t_pad, 0, 0};
     if (!a.skip_norm) {
         const std::array<BufferView, 2> b = {a.qkv, a.workspace};
@@ -511,9 +516,19 @@ Status Qwen4NaxKernels::gdn_chunk(MetalCommandStream& s, const NaxGdnArgs& a) co
     }
     barrier(s);
     {
-        const std::array<BufferView, 4> b = {a.workspace, a.state_in, a.state_out, a.out};
         const NaxKernel sk = mixed ? NaxKernel::GdnScanP6r
                                    : (opts_.p6p_gdn_prefill ? NaxKernel::GdnScanP6p : NaxKernel::GdnScan);
+        BufferView s_in = a.state_in;
+        if (a.mid_tokens != 0) {
+            Qw4NaxGdnParams head = p;
+            head.n_chunks = a.mid_tokens / QW4_NAX_GDN_C;
+            const std::array<BufferView, 4> hb = {a.workspace, a.state_in, a.state_mid, a.out};
+            encode(s, pipeline(sk), QW4_GDN_DV / QW4_NAX_GDN_SW, a.hv, 1, QW4_NAX_GDN_SCAN_THREADS, hb, head);
+            barrier(s);
+            p.chunk0 = head.n_chunks;
+            s_in = a.state_mid;
+        }
+        const std::array<BufferView, 4> b = {a.workspace, s_in, a.state_out, a.out};
         encode(s, pipeline(sk), QW4_GDN_DV / QW4_NAX_GDN_SW, a.hv, 1, QW4_NAX_GDN_SCAN_THREADS, b, p);
     }
     return Status::Ok();

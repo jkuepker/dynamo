@@ -191,6 +191,26 @@ struct ResidencyAudit {
     uint32_t weight_shards                   = 0; // DynamoQ: residency shards holding weights (<= 20)
 };
 
+// R2 guarded auto-prefault of the unwired PLE slab (Qwen4Weights::auto_prefault_unwired).
+struct PrefaultPolicy {
+    uint64_t start_headroom = 24ull << 30;  // start only if free + inactive >= slab bytes + this
+    uint64_t stop_headroom  = 16ull << 30;  // re-checked before every chunk: stop below this
+    uint64_t chunk_bytes    = 1ull << 30;
+};
+struct HostMemory {
+    uint64_t available_bytes = 0;  // free + inactive pages (host_statistics64)
+    uint64_t pressure_events = 0;  // cumulative compressions + swapouts
+    bool     ok              = false;
+};
+HostMemory query_host_memory() noexcept;
+
+struct PrefaultResult {
+    uint64_t    table_bytes = 0, done_bytes = 0;
+    uint64_t    available_before = 0, available_after = 0;
+    double      ms = 0.0;
+    const char* outcome = "skipped: no unwired slab";  // static string
+};
+
 struct WeightLoadOptions {
     bool wire_weights_on_start = true;
     bool prefault_unwired      = false;
@@ -273,6 +293,11 @@ public:
     // Bytes of the unwired PLE slab reachable from any engine Metal buffer / residency set (MUST be 0).
     uint64_t       unwired_ple_bytes_in_residency_sets() const noexcept;
     ResidencyAudit audit() const noexcept;
+
+    // Touch the unwired PLE slab into the page cache, chunk by chunk, only while `mem` reports enough headroom and the
+    // memory compressor / swap stays idle. Never fails: a stop leaves the remaining pages demand-paged.
+    PrefaultResult auto_prefault_unwired(const PrefaultPolicy& policy = {},
+                                         HostMemory (*mem)() noexcept = &query_host_memory) const noexcept;
 
     const void* unwired_base() const noexcept;
     uint64_t    unwired_bytes() const noexcept;

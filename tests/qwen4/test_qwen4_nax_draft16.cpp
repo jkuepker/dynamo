@@ -1692,6 +1692,12 @@ std::filesystem::path find_repo_root() {
     return std::filesystem::current_path();
 }
 
+} // namespace
+
+#include "qwen4_r2_cases.hpp"
+
+namespace {
+
 void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root,
                                           const std::filesystem::path& work_dir) {
     std::error_code ec;
@@ -1715,7 +1721,9 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
            << "tc['rope_parameters'].update({'mrope_section':[11,11,10],'partial_rotary_factor':0.25})\n"
            << "qt.write_checkpoint(Path('" << ck_dir.string() << "'), cfg, qt.make_tiny_tensors(cfg, seed=11))\n"
            << "shutil.copy2(Path('" << ck_dir.string() << "') / 'config.json', Path('" << tgt_dir.string() << "') / 'config.json')\n"
-           << "pk.pack(Path('" << ck_dir.string() << "'), Path('" << tgt_dir.string() << "') / 'target.dynamo', include_mtp=True, metadata_overrides={'im_end_id':275,'served_model_name':'qwen4-tiny','git_sha':'d2test'})\n";
+           << "pk.pack(Path('" << ck_dir.string() << "'), Path('" << tgt_dir.string() << "') / 'target.dynamo', include_mtp=True, metadata_overrides={'im_end_id':275,'served_model_name':'qwen4-tiny','git_sha':'d2test'})\n"
+           << "from tools.packers.qwen4.dynamoq import pack_dynamoq as pd\n"
+           << "pd.pack_tiny_dynamoq_bundle(Path('" << ck_dir.string() << "'), Path('" << tgt_dir.string() << "') / 'target-dq.dynamo', include_mtp=True, backend='numpy')\n";
     }
     const std::string cmd = "uv run --with numpy --with safetensors python '" + py_script + "' > '" +
                             (work_dir / "mk_tiny.log").string() + "' 2>&1";
@@ -1997,6 +2005,20 @@ void test_engine_nax_draft16_and_tap_dump(const std::filesystem::path& repo_root
             std::printf("[e2e-d3] Tier-0 Suffix + NAX-Draft-16 cascade: suffix_steps=%llu nd16_steps=%llu parity=0-bit PASS\n",
                         (unsigned long long)pc.suffix_steps, (unsigned long long)pc.dflash2_steps);
         }
+    }
+
+    // 7. Round 2: single-pass snapshot, batched c = 2..4 verify, MorphSpec, prefault policy (qwen4_r2_cases.hpp)
+    clear_d3_env();
+    ::setenv("DYNAMO_P6D_BRANCH_THRESH", "0.001", 1);
+    {
+        const EngineConfig off_cfg = make_cfg(SpecMode::Off, ""), nd_cfg = make_cfg(SpecMode::NaxDraft16, nd16_path);
+        r2::test_policies(off_cfg.model_path);
+        r2::test_snapshot(open_qwen4, off_cfg);
+        r2::test_batch_spec(open_qwen4, off_cfg, nd_cfg);
+        EngineConfig dq_off = off_cfg, dq_nd = nd_cfg;
+        dq_off.model_path = dq_nd.model_path = (tgt_dir / "target-dq.dynamo").string();
+        r2::test_batch_spec_dynamoq(open_qwen4, dq_off, dq_nd);
+        r2::test_morph(open_qwen4, off_cfg, nd_cfg);
     }
 
     clear_d3_env();

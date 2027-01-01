@@ -473,6 +473,21 @@ public:
         bool     dense_dec_on = false, dense_nax_on = false, moe_dec_on = false, moe_pf_on = false, fv_on = false;
     };
     P6vCounters        debug_p6v_counters() const noexcept;
+    // Round 2 engagement (tests / A-B); each stays 0 under its DYNAMO_NO_Q4_R2_* rollback.
+    struct R2Counters {
+        uint64_t snap_checkpoints = 0;   // prompt checkpoints staged without an extra pass
+        uint64_t deferred_captures = 0;  // snapshot exports queued until after the request
+        uint64_t batch_spec_steps = 0, batch_spec_rows = 0, batch_spec_drafted = 0, batch_spec_accepted = 0;
+        uint64_t batch_spec_gate_closed = 0;
+        uint64_t morph_bypass_steps = 0, morph_grafts = 0;
+        uint32_t busy_chunk_rows = 0;
+        bool     batch_spec_on = false, morph_on = false;
+    };
+    R2Counters         debug_r2_counters() const noexcept;
+    // Test hook: k > 0 drafts up to k tokens per slot on every feasible 2..4-slot tick (no payoff gate / planner).
+    void               debug_force_batch_spec(uint32_t k) noexcept;
+    // Test hook: never bypass ND16 and always graft the top MorphSpec branch (no verify-cost check).
+    void               debug_force_morph_graft(bool on) noexcept;
 
     // P6T `dynamo-bench --mode nd16-rollout-dump`: greedy NAX-Draft-16 spec generation of `gen_tokens` tokens (the
     // prompt-end pick included) on a fresh slot; every ND16 spec step S records (root_tok, top_k_ids [D, 16],

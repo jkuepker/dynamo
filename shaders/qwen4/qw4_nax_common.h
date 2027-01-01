@@ -109,8 +109,8 @@ struct Qw4NaxGdnParams {
     qw4_u32 hv;
     qw4_u32 hk;
     qw4_u32 qkv_stride;     // elements between rows of post-conv qkv
-    qw4_u32 t_pad;          // n_chunks * 64
-    qw4_u32 _pad0;
+    qw4_u32 t_pad;          // n_chunks * 64 of the whole call (plane strides; == n_chunks * 64 unless a scan is split)
+    qw4_u32 chunk0;         // scan only: first 64-token chunk of this dispatch (R2 mid-pass checkpoint; else 0)
     qw4_u32 _pad1;
 };
 

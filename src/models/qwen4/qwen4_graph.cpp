@@ -12,6 +12,7 @@
 #include "qwen4_nax_draft16.hpp"
 #include "qwen4_solospec_lora.hpp"
 #include "qwen4_spec_cascade.hpp"
+#include "qwen4_spec_gate.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_tree_verify.hpp"
 #include "../../../shaders/qwen4/qw4_nd16.h"
@@ -26,6 +27,9 @@
 #include "cache/spec_host_sampling.hpp"
 #include "format/fitq_container.hpp"
 #include "format/hash.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
+
+#include "armature/morph_spec.hpp"
 
 #include <dispatch/dispatch.h>
 #include <sys/stat.h>
@@ -125,6 +129,7 @@ struct PassReq {
     bool             force_taps = false; // tap-dump: capture AttnNext + X_39 taps even with no drafter loaded
     bool             skip_ingest = false; // tap-dump / P6W: skip drafter KV ring ingest after trunk pass
     uint32_t         ingest_start_row = 0; // P6W: skip prompt rows outside direct_kv_ingest sliding window
+    uint32_t         snap_pos = 0;         // R2: != 0: stage the recurrent state at this position (pos0, pos0 + rows]
 };
 
 struct MtpRun {
@@ -136,6 +141,15 @@ struct BSlot {
     SequenceKVState* kv  = nullptr;
     Qwen4SlotState*  st  = nullptr;
     uint32_t         pos = 0;
+};
+
+// R2 batched linear verify: rows [r0, r0 + rows) of a Mode::Verify frame belong to one slot (positions pos..).
+struct VSlot {
+    SequenceKVState* kv   = nullptr;
+    Qwen4SlotState*  st   = nullptr;
+    uint32_t         pos  = 0;
+    uint32_t         r0   = 0;
+    uint32_t         rows = 0;
 };
 
 struct Fwd {
@@ -164,6 +178,14 @@ struct Fwd {
     const Qwen4SoloSpecLora* lora = nullptr;
     uint32_t                 lora_row0 = 1;
     bool                     moe_shared_only = false;
+    // R2 single-pass snapshot (Prompt mode): position strictly inside this pass whose recurrent state is checkpointed
+    // into `snap` while the pass runs (0 = none; a checkpoint at the pass end is one blit after the last layer).
+    StagedSnapshot*          snap = nullptr;
+    uint32_t                 snap_pos = 0;
+    // R2 batched verify (Mode::Verify, kv / st unset): row-independent kernels run over all rows, every stateful kernel
+    // once per slot on its own <= 8 rows, exactly as that slot's solo linear verify dispatches it.
+    const VSlot*             vs = nullptr;
+    uint32_t                 n_vs = 0;
 };
 
 // Teacher-forced log-softmax row -> top-k entries (+ the actual token when outside the top-k). NaN logits are
@@ -736,6 +758,25 @@ struct Qwen4Engine::Impl {
     //   no_p6k_prefill_drain : DYNAMO_NO_P6K_PREFILL_DRAIN=1 -> one prefill_step of ONE prefilling request per tick
     //   no_p6k_min_snap      : DYNAMO_NO_P6K_MIN_SNAP=1      -> capture a snapshot for every P >= 64 (even 65..127)
     bool no_p6k_prefill_drain = false, no_p6k_min_snap = false;
+    // ---- Round 2 (latched once in create) ----
+    //   no_q4_r2_snap : DYNAMO_NO_Q4_R2_SINGLE_PASS_SNAP=1 -> split the prompt at floor64(P), capture before token 0
+    //   no_q4_r2_batch_spec : DYNAMO_NO_Q4_R2_BATCH_SPEC=1  -> 2..4 decoding requests always take decode_batch
+    //   no_q4_r2_busy_chunk : DYNAMO_NO_Q4_R2_BUSY_CHUNK=1  -> cfg.busy_chunk uncapped while others decode
+    //   no_q4_r2_morph      : DYNAMO_NO_Q4_R2_MORPH_SPEC=1  -> ND16 cascade keeps the suffix automaton
+    //   q4_r2_batch_spec_nax: DYNAMO_Q4_R2_BATCH_SPEC_NAX=1 -> opt-in tolerance-equal NAX routes in the batched verify
+    bool q4_r2_batch_spec_nax = false;
+    bool no_q4_r2_snap = false, no_q4_r2_batch_spec = false, no_q4_r2_busy_chunk = false, no_q4_r2_morph = false;
+    Qwen4SpecGate bs_gate;                                   // worker thread (exec_mu)
+    armature::cache::VerifyLatencyCurve bs_curve, solo_curve; // batched step (measured) / solo verify (silicon table)
+    double   nd16_draft_ms = 1.5;                            // EMA of one cold ND16 draft frame
+    std::atomic<bool>     morph_force_graft{false};          // test hook: no bypass, always graft the longest branch
+    std::atomic<uint32_t> bs_force_k{0};                     // test hook: bypass the gate + planner, draft up to k
+    std::shared_ptr<const armature::cache::MorphVocabTable>         morph_vocab;
+    std::shared_ptr<armature::cache::MorphSessionCorpus>            morph_corpus;
+    std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>> morph;  // one per slot state
+    std::atomic<uint64_t> c_r2_checkpoints{0}, c_r2_deferred{0};
+    std::atomic<uint64_t> c_r2_bs_steps{0}, c_r2_bs_rows{0}, c_r2_bs_drafted{0}, c_r2_bs_accepted{0}, c_r2_bs_closed{0};
+    std::atomic<uint64_t> c_r2_morph_bypass{0}, c_r2_morph_grafts{0};
     // ---- P6L rollback flags (qwen4-v1.5.0) ------------------------------------------------------------------
     bool no_p6l_mtp_opt = false;
     bool no_p6l_qsa_bq32 = false;
@@ -970,6 +1011,7 @@ struct Qwen4Engine::Impl {
         // never shared with any other kernel), plain8 lm_head argmax workspace, decode-once int8 scratch (Dev routes),
         // BM=16 lm_head NAX argmax workspace, FitqMoeP6v gu [P, 2 d_ff] / y [P, d_model] scratch.
         MetalBuffer fq_p6v_ws[8], fq_p6v_head_ws, fq_p6v_wdec, fq_p6v_lm_nax_ws, fq_p6v_gu, fq_p6v_y;
+        MetalBuffer bs_top_ids, bs_top_probs;  // R2 batched spec: per-slot copies of the ND16 top-2 rows
         MetalBuffer taps, df_ids;       // P6 DFlash2: AttnNext taps [RX, taps * D] + block ids [8] (drafter only)
         MetalBuffer df_t16_bval, df_t16_bid, df_t16_val, df_t16_id; // P6b DFlash2 GPU top-16 scratch + outputs
         // Phase D Stage D-3 branched tree verify scratch + compacted commit buffers
@@ -1045,6 +1087,10 @@ struct Qwen4Engine::Impl {
         int32_t  tok = 0;
         uint32_t mtp_logged = 0;          // next MTP row whose debug logits are recorded
         int32_t  mtp_cow_page = -1;       // page < start / pt copy-on-written for MTP row start - 1 (private)
+        bool     staged = false;          // R2: the capture reads the slot's staged checkpoint (set by prefill_init)
+        bool     defer = false;           // R2 (serving): leave the capture pending; flush_deferred() runs it later
+        bool     cap_pending = false;     // R2 out: staged and not captured yet
+        bool     extend_pending = false;  // R2 out: cap_at == P: MTP row P - 1 still needs its mtp_extend
         bool     screen = false;          // M5: greedy prompt-end pick may take the HeadScreen (no last-row logits)
         bool     screened = false;        // M5 out: the prompt-end pick took it (sc.logits is not the last row)
         DebugForwardResult* dbg = nullptr;
@@ -1070,6 +1116,13 @@ struct Qwen4Engine::Impl {
         uint32_t          k = 4;          // adaptive MTP draft length
         std::unique_ptr<SuffixCascade> cas; // P6 Tier-0 cascade (prompt + every emitted token ingested)
     };
+    // R2: a finished request whose prefix snapshot is still staged; it holds its slot until flush_deferred().
+    struct DeferredSnap {
+        uint32_t             seq_id = 0;
+        std::vector<int32_t> ids;
+        PrefillJob           j;
+    };
+    std::deque<DeferredSnap> deferred;   // exec_mu
     struct Pending {
         GenerationRequest req;
         TokenCallback     cb;
@@ -2161,7 +2214,13 @@ struct Qwen4Engine::Impl {
         if (df != nullptr || nd16 != nullptr) {
             // P6 AttnNext (+ optional X_39 pre-mixer) taps [RX, effective_tap_stride()] BF16 + drafter block ids.
             Q4_TRY(alloc_rt(uint64_t(RX) * effective_tap_stride() * 2u, &sc.taps));
-            Q4_TRY(alloc_rt(uint64_t(std::max<uint32_t>({kDfMaxBlock, kNd16BlockSize, kMaxTreeRows})) * 4u, &sc.df_ids));
+            Q4_TRY(alloc_rt(uint64_t(std::max<uint32_t>({kDfMaxBlock, kNd16BlockSize, kMaxTreeRows})) * 4u *
+                                  (nd16 != nullptr ? Qwen4SpecGate::kMaxSlots : 1u),
+                              &sc.df_ids));
+            if (nd16 != nullptr) {
+                Q4_TRY(alloc_rt(uint64_t(Qwen4SpecGate::kMaxSlots) * kMaxTreeRows * 2u * 4u, &sc.bs_top_ids));
+                Q4_TRY(alloc_rt(uint64_t(Qwen4SpecGate::kMaxSlots) * kMaxTreeRows * 2u * 4u, &sc.bs_top_probs));
+            }
             if (df != nullptr) {
                 const uint64_t t16_r = kDfMaxBlock - 1u;
                 const uint64_t t16_b = top16_blocks(V);
@@ -4048,7 +4107,7 @@ struct Qwen4Engine::Impl {
         // run the routed experts on the grouped NAX MoE prefill kernels (tolerance-equal, not rows-exact). The shared
         // expert stays on its STRICT / BM=16 route (m_shg / m_shu / m_sho / m_shgate are sized max(RX, 16) rows) and
         // the combine is moe_combine_inv (shared + HcWrite), exactly as on prompt passes.
-        const bool batch_moe_nax = ((p6o_batch_moe_nax && f.mode == Mode::Batch) ||
+        const bool batch_moe_nax = ((p6o_batch_moe_nax && (f.mode == Mode::Batch || f.n_vs != 0)) ||
                                     (p6w_verify_moe_nax && f.mode == Mode::Verify)) &&
                                    f.batch_nax && !f.nax && rows >= p6w_batch_moe_nax_min_r &&
                                    !dq.opts().strict_rows_exact && dq_moe_nax_ok(X, rows, p6w_batch_moe_nax_min_r);
@@ -4400,6 +4459,16 @@ struct Qwen4Engine::Impl {
         nc.x = sc.ple_g.view(); nc.w = P.norm_conv; nc.y = sc.ple_gn.view();
         Q4_TRY(k.rmsnorm(*stream, nc));
         barrier();
+        if (f.snap != nullptr) {
+            // R2 checkpoint: the PLE conv ring after row snap_pos - 1 (the 9 rows before snap_pos; >= 64 rows precede it).
+            const uint32_t m = f.snap_pos - f.pos0;
+            RingCommitArgs rc{};
+            rc.old_state = f.st->ple_ring[f.st->ple_cur].view();
+            rc.rows = sc.ple_gn.view(uint64_t(m - QW4_PLE_CONV_LAGS) * W * 2u);
+            rc.new_state = f.snap->ple_ring.view(); rc.lags = QW4_PLE_CONV_LAGS; rc.channels = W;
+            rc.accepted = QW4_PLE_CONV_LAGS; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0;
+            Q4_TRY(k.ring_commit(*stream, rc));
+        }
         if (f.mode == Mode::Batch && !no_m4_batch_conv) {
             // M4: one launch over the per-slot descriptors written by decode_batch (bit-identical per slot).
             PleConvBatchArgs ba{};
@@ -4414,6 +4483,16 @@ struct Qwen4Engine::Impl {
                 ca.gn = sc.ple_gn.view(ro); ca.ring_in = st.ple_ring[st.ple_cur].view(); ca.w = P.conv;
                 ca.g = sc.ple_g.view(ro); ca.x = sc.X.view(ro); ca.ring_out = st.ple_ring[st.ple_cur ^ 1u].view();
                 ca.rows = 1; ca.channels = W;
+                Q4_TRY(k.ple_conv(*stream, ca));
+            }
+        } else if (f.n_vs != 0) {
+            for (uint32_t b = 0; b < f.n_vs; ++b) {
+                const VSlot& s = f.vs[b];
+                const uint64_t ro = uint64_t(s.r0) * W * 2u;
+                PleConvArgs ca{};
+                ca.gn = sc.ple_gn.view(ro); ca.ring_in = s.st->ple_ring[s.st->ple_cur].view(); ca.w = P.conv;
+                ca.g = sc.ple_g.view(ro); ca.x = sc.X.view(ro); ca.ring_out = s.st->ple_ring[s.st->ple_cur ^ 1u].view();
+                ca.rows = s.rows; ca.channels = W;
                 Q4_TRY(k.ple_conv(*stream, ca));
             }
         } else if (f.tree != nullptr && (f.tree->is_tree != 0 || f.rows > QW4_MAX_ROWS)) {
@@ -4500,7 +4579,27 @@ struct Qwen4Engine::Impl {
         // DYNAMO_NO_P6P_GDN_PREFILL=1.
         const bool p6p_gdn = f.mode == Mode::Prompt && f.nax && p6p_gdn_on() &&
                              C == 2u * Hk * QW4_GDN_DK + Hv * QW4_GDN_DV;
-        if (fuse_conv_rec) {
+        if (f.n_vs != 0) {
+            for (uint32_t b = 0; b < f.n_vs; ++b) {
+                const VSlot& s = f.vs[b];
+                Qwen4SlotState& st = *s.st;
+                GdnConvRecurrentGatesArgs ra{};
+                ra.mixed = sc.mixed.view(uint64_t(s.r0) * C * 2u);
+                ra.conv_state_in = st.gdn_conv[st.conv_cur].view(L.sub * cs, cs);
+                ra.conv_w = G.conv;
+                ra.conv_state_out = st.gdn_conv[st.conv_cur ^ 1u].view(L.sub * cs, cs);
+                ra.a = sc.ga.view(uint64_t(s.r0) * Hv * 2u); ra.b = sc.gb.view(uint64_t(s.r0) * Hv * 2u);
+                ra.a_log = G.a_log; ra.dt_bias = G.dt_bias;
+                ra.state_in = st.gdn_state[st.gdn_cur].view(L.sub * ss, ss);
+                ra.state_out = st.gdn_state[st.gdn_cur ^ 1u].view(L.sub * ss, ss);
+                ra.out = sc.gout.view(uint64_t(s.r0) * Hv * 128u * 2u);
+                ra.rows = s.rows; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
+                ra.a_stride = Hv; ra.b_stride = Hv;
+                ra.write_tape = s.rows > 1; ra.tape = tape_view(st, L.sub); ra.tape_row_bytes = trb;
+                ra.tape_mixed_off = gdn_tape_mixed_off(Hk, Hv);
+                Q4_TRY(k.gdn_conv_recurrent_gates(*stream, ra));
+            }
+        } else if (fuse_conv_rec) {
             if (f.mode == Mode::Batch) {
                 GdnConvRecurrentBatchGatesArgs ba{};
                 ba.slots = sc.gdn_conv_rec_slots.view(uint64_t(L.sub) * kMaxDecodeBatch * sizeof(Qw4GdnConvBatchGatesSlot));
@@ -4610,6 +4709,17 @@ struct Qwen4Engine::Impl {
                     na.qkv = sc.conv_out.view(); na.beta = sc.beta.view(); na.g = sc.g.view(); na.workspace = sc.nax_ws.view();
                     na.state_in = S; na.state_out = S; na.out = sc.gout.view(); na.tokens = rows; na.hv = Hv; na.hk = Hk;
                     na.skip_norm = p6p_gdn;  // planes already populated by gdn_prefill_conv_norm (P6p)
+                    if (f.snap != nullptr) {
+                        // R2 checkpoint: recurrence state at snap_pos + the 3 conv rows before it.
+                        const uint32_t m = f.snap_pos - f.pos0;
+                        na.mid_tokens = m; na.state_mid = f.snap->gdn_state.view(L.sub * ss, ss);
+                        RingCommitArgs rc{};
+                        rc.old_state = st.gdn_conv[st.conv_cur].view(L.sub * cs, cs);
+                        rc.rows = sc.mixed.view(uint64_t(m - 3u) * C * 2u);
+                        rc.new_state = f.snap->gdn_conv.view(L.sub * cs, cs); rc.lags = 3; rc.channels = C;
+                        rc.accepted = 3; rc.src_row_bytes = C * 2u; rc.src_off_bytes = 0;
+                        Q4_TRY(k.ring_commit(*stream, rc));
+                    }
                     Q4_TRY(nax.gdn_chunk(*stream, na));
                     barrier();
                 } else {
@@ -4701,6 +4811,14 @@ struct Qwen4Engine::Impl {
         return lin(f, sc.gnorm.view(), G.fq_out, G.dq_out, G.out, sc.y.view(), rows, D, Hv * 128u, /*hc_fuse=*/true);
     }
 
+    // Rows of the sparse-attention block starting at row r0. R2: a block never crosses the checkpoint, so the prompt tail
+    // is scored with the tile a resumed prompt uses.
+    uint32_t qsa_block_rows(const Fwd& f, uint32_t r0) const noexcept {
+        uint32_t n = std::min(qsa_row_block, f.rows - r0);
+        if (f.snap != nullptr && f.pos0 + r0 < f.snap_pos) n = std::min(n, f.snap_pos - f.pos0 - r0);
+        return n;
+    }
+
     Status encode_attn(const Fwd& f, const LayerWeights& L, bool keep_xin_rot = false) {
         const uint32_t Hq = mc.num_heads, Hk = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
         const uint32_t rows = f.rows, fl = L.sub, bg = mc.budget_groups();
@@ -4779,6 +4897,15 @@ struct Qwen4Engine::Impl {
                 qc.k_stride = qk_w;
                 Q4_TRY(k.qsa_compress(*stream, qc));
             }
+        } else if (f.n_vs != 0) {
+            for (uint32_t b = 0; b < f.n_vs; ++b) {
+                const VSlot& s = f.vs[b];
+                QsaCompressArgs qc{};
+                qc.k_rows = sc.qk.view(s.r0 * qk_row + koff); qc.tail = tail_view(*s.st, fl); qc.w_norm = A.idx_k_norm;
+                qc.inv_freq = sc.inv_freq.view(); qc.pool = s.st->qsa_keys[fl].view(); qc.pos0 = s.pos;
+                qc.rows = s.rows; qc.k_stride = qk_w;
+                Q4_TRY(k.qsa_compress(*stream, qc));
+            }
         } else if (f.tree == nullptr) {
             QsaCompressArgs qc{};
             qc.k_rows = sc.qk.view(koff); qc.tail = tail_view(*f.st, fl); qc.w_norm = A.idx_k_norm;
@@ -4845,12 +4972,24 @@ struct Qwen4Engine::Impl {
                 tc.k_rows = sc.qk.view(koff); tc.tail = tail_view(*f.st, fl); tc.pos0 = f.pos0; tc.accepted = rows;
                 tc.k_stride = qk_w;
                 Q4_TRY(k.qsa_tail_commit(*stream, tc));
+                if (f.snap != nullptr) {
+                    // R2 checkpoint: the 4 raw indexer keys before snap_pos (the MTP layer rewrites row snap_pos - 1 on
+                    // a resume and then reads the other three).
+                    const uint64_t tb = uint64_t(QW4_QSA_RATIO) * QW4_QSA_DIM * 2u;
+                    tc.pos0 = f.snap_pos - QW4_QSA_RATIO; tc.accepted = QW4_QSA_RATIO;
+                    tc.k_rows = sc.qk.view(uint64_t(tc.pos0 - f.pos0) * qk_row + koff);
+                    tc.tail = f.snap->qsa_tail.view(uint64_t(fl) * tb, tb);
+                    Q4_TRY(k.qsa_tail_commit(*stream, tc));
+                }
             }
-            KvAppendArgs ka{};
-            ka.k = sc.kn.view(); ka.v = sc.v.view(); ka.page_table = f.kv->full_page_table_gpu;
-            ka.k_pool = kvv[fl].kv_cache_k; ka.v_pool = kvv[fl].kv_cache_v; ka.rows = rows; ka.pos0 = f.pos0; ka.hk = Hk;
-            ka.head_dim = hd; ka.page_tokens = pt;
-            Q4_TRY(k.kv_append(*stream, ka));
+            for (uint32_t b = 0; b < std::max(1u, f.n_vs); ++b) {
+                const VSlot s = f.n_vs != 0 ? f.vs[b] : VSlot{f.kv, f.st, f.pos0, 0u, rows};
+                KvAppendArgs ka{};
+                ka.k = sc.kn.view(s.r0 * kvr); ka.v = sc.v.view(s.r0 * kvr); ka.page_table = s.kv->full_page_table_gpu;
+                ka.k_pool = kvv[fl].kv_cache_k; ka.v_pool = kvv[fl].kv_cache_v; ka.rows = s.rows; ka.pos0 = s.pos;
+                ka.hk = Hk; ka.head_dim = hd; ka.page_tokens = pt;
+                Q4_TRY(k.kv_append(*stream, ka));
+            }
         }
         barrier();
         if (f.mode == Mode::Verify && f.tree == nullptr) {
@@ -4874,7 +5013,34 @@ struct Qwen4Engine::Impl {
         aa.heads = Hq; aa.hk = Hk; aa.head_dim = hd; aa.page_tokens = pt;
         aa.q_row_stride = Hq * hd; aa.q_head_stride = hd; aa.g_row_stride = 2u * Hq * hd; aa.g_head_stride = 2u * hd;
         aa.o_row_stride = Hq * hd; aa.o_head_stride = hd; aa.sel_stride = bg;
-        if (f.mode == Mode::Batch) {
+        if (f.n_vs != 0) {
+            for (uint32_t b = 0; b < f.n_vs; ++b) {
+                const VSlot& s = f.vs[b];
+                aa.q = sc.q.view(uint64_t(s.r0) * Hq * hd * 2u);
+                aa.gate = sc.qg.view(uint64_t(s.r0) * 2u * Hq * hd * 2u + uint64_t(hd) * 2u);
+                aa.out = sc.attn_out.view(uint64_t(s.r0) * Hq * hd * 2u);
+                aa.page_table = s.kv->full_page_table_gpu; aa.rows = s.rows; aa.pos0 = s.pos;
+                aa.sparse = (s.pos + s.rows) / QW4_QSA_RATIO > bg;
+                if (aa.sparse) {
+                    barrier();  // the score / top-k scratch is shared by the slots
+                    QsaScoreArgs qs{};
+                    qs.q = sc.qi.view(uint64_t(s.r0) * ih * 128u * 2u); qs.pool = s.st->qsa_keys[fl].view();
+                    qs.scores = sc.scores.view(); qs.rows = s.rows; qs.pos0 = s.pos; qs.n_heads = ih;
+                    qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u;
+                    Q4_TRY(k.qsa_score(*stream, qs));
+                    barrier();
+                    QsaTopkArgs tk{};
+                    tk.scores = sc.scores.view(); tk.sel = sc.sel.view(); tk.sel_count = sc.sel_count.view();
+                    tk.rows = s.rows; tk.pos0 = s.pos; tk.budget_groups = bg; tk.sel_stride = bg;
+                    Q4_TRY(k.qsa_topk(*stream, tk));
+                    barrier();
+                    aa.sel = sc.sel.view(); aa.sel_count = sc.sel_count.view();
+                }
+                Q4_TRY(k.attn_decode(*stream, aa));
+            }
+            barrier();
+            Q4_TRY(prof_split("attn_core"));
+        } else if (f.mode == Mode::Batch) {
             bool any_sparse_b = false;
             for (uint32_t b = 0; b < rows; ++b) {
                 const BSlot& s = f.bs[b];
@@ -5023,8 +5189,8 @@ struct Qwen4Engine::Impl {
                 // FP32 dot order differs from the IEEE kernel). A row's block size is the same cold / chunked /
                 // resumed (pass boundaries sit on the 64 grid), so the tile choice never breaks 64-grid parity.
                 const bool nax_qsa = use_nax && !no_m5_nax_qsa && nax.opts().m5_qsa;
-                for (uint32_t r0 = 0; r0 < rows; r0 += qsa_row_block) {
-                    const uint32_t n = std::min(qsa_row_block, rows - r0);
+                for (uint32_t r0 = 0; r0 < rows; r0 += qsa_block_rows(f, r0)) {
+                    const uint32_t n = qsa_block_rows(f, r0);
                     if (nax_qsa) {
                         NaxQsaScoreArgs ns{};
                         ns.q = sc.qi.view(uint64_t(r0) * ih * 128u * 2u); ns.pool = st.qsa_keys[fl].view();
@@ -5157,7 +5323,7 @@ struct Qwen4Engine::Impl {
         // (same rf-path conditions as Qwen4Kernels::moe_layer; otherwise it caps at 8 rows)
         const bool rf = k.opts().roofline_moe && a16(sc.x_in.view()) && a16(sc.m_h.view()) &&
                         a16(Mw.experts.w_down) && (Mw.experts.d_model % 8u) == 0;
-        const uint32_t blk = (f.mode == Mode::Batch && rf) ? kMaxDecodeBatch : kMoeRowBlock;
+        const uint32_t blk = ((f.mode == Mode::Batch || f.n_vs != 0) && rf) ? kMaxDecodeBatch : kMoeRowBlock;
         for (uint32_t r0 = 0; r0 < f.rows; r0 += blk) {
             const uint32_t n = std::min(blk, f.rows - r0);
             MoeLayerArgs a{};
@@ -5368,6 +5534,8 @@ struct Qwen4Engine::Impl {
         bool       mixer_last = false;  // M4: mixer (+ logits) over row n - 1 only -> sc.mh row 0
         bool       use_q4_head = false; // P6R T > 0: compute logits via rotated Q4-g64 draft head
         BufferView logits;              // valid: + lm_head -> F32 [n, V] (n <= 64)
+        StagedSnapshot* snap = nullptr; // R2: see Fwd::snap (MTP QSA tail of the cache rows before snap_pos)
+        uint32_t   snap_pos = 0;
     };
 
     Status encode_mtp(const MtpReq& r) {
@@ -5419,6 +5587,7 @@ struct Qwen4Engine::Impl {
         Fwd f{};
         f.mode = r.mode; f.mtp = true; f.rows = n; f.kv = r.kv; f.st = r.st; f.pos0 = r.c0; f.positions = r.positions;
         f.nax = r.mode == Mode::Prompt && n >= kNaxMinRows && nax_enabled() && !no_m4_nax_all;
+        f.snap = r.snap; f.snap_pos = r.snap_pos;
         if (f.nax) c_nax_m4.fetch_add(1, std::memory_order_relaxed);
         // P6n: rows-exact (non-NAX) passes of n <= 8 rows run fc_embedding + fc_hidden + HcWrite as ONE dispatch
         // (qw4_mtp_fc_hc_write, 0-bit == the two GEMVs + hc_write below; DYNAMO_NO_P6N_MTP_FC_FUSE=1 reverts).
@@ -5570,6 +5739,11 @@ struct Qwen4Engine::Impl {
         const uint32_t saved = kv.seq_len;
         if (first_write < saved) kv.seq_len = first_write;
         Status s = mgr->ensure_capacity(kv, target);
+        if (!s.ok() && !deferred.empty()) {
+            // R2: finished requests waiting for their snapshot export still hold pages.
+            flush_deferred();
+            s = mgr->ensure_capacity(kv, target);
+        }
         kv.seq_len = saved;
         return s;
     }
@@ -5640,7 +5814,9 @@ struct Qwen4Engine::Impl {
     // Prompt pass: `rows` consecutive prompt tokens of one slot (+ MTP warm rows).
     // =========================================================================================================
     Status run_pass(const PassReq& p, int32_t* out_tok, MtpRun* mr = nullptr) {
-        if (p.rows == 0 || p.rows > R) return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad pass rows");
+        if (p.rows == 0 || p.rows > max_pass_rows() || (p.collect && p.rows > R)) {
+            return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad pass rows");
+        }
         if (p.pos0 + p.rows > cfg.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "qwen4: context overflow");
         Q4_TRY(check_ids(p.ids, p.rows));
         Qwen4SlotState& st = *p.st;
@@ -5699,6 +5875,20 @@ struct Qwen4Engine::Impl {
         f.taps = p.force_taps || p6_taps_on();
         f.capture_pre_mixer = f.taps && tap_pre_mixer;
         if (f.nax && !no_m4_nax_all) c_nax_m4.fetch_add(1, std::memory_order_relaxed);
+        // R2 checkpoint: inside the pass (per-layer, NAX passes only) or, at the pass end, one blit of the live state.
+        const uint32_t pend = p.pos0 + p.rows;
+        const bool snap_mid = p.snap_pos != 0 && p.snap_pos < pend, snap_end = p.snap_pos == pend;
+        if (p.snap_pos != 0) {
+            if (p.snap_pos > pend || p.snap_pos < p.pos0 + kResumeGranularity || (p.snap_pos % kResumeGranularity) != 0 ||
+                (snap_mid && !f.nax) || !st.staged.allocated()) {
+                return Status::Err(ErrorCode::InvalidArgument, "qwen4: bad staged snapshot position");
+            }
+            st.staged.valid = false;
+        }
+        if (snap_mid) {
+            f.snap = &st.staged;
+            f.snap_pos = p.snap_pos;
+        }
         Q4_TRY(encode_trunk(f, E));
         if (f.taps && !p.skip_ingest) {
             // P6: the drafter ring ingests prompt rows within its sliding window.
@@ -5751,7 +5941,28 @@ struct Qwen4Engine::Impl {
             r.kv = p.kv; r.st = p.st; r.c0 = c0; r.n = mn; r.from_last_x = p.pos0 > 0; r.x_row0 = 0;
             r.save_row = static_cast<int32_t>(p.rows - 1u); r.ids = sc.mids.view(); r.positions = sc.mpos.view();
             r.mode = Mode::Prompt; r.mixer = p.mtp_mixer;
+            if (snap_mid) {
+                r.snap = &st.staged; r.snap_pos = p.snap_pos;
+                // X[snap_pos - 1], read before the MTP fusion overwrites sc.X.
+                encode_small_copy(sc.X.view(uint64_t(p.snap_pos - p.pos0 - 1u) * W * 2u), st.staged.mtp_last_x.view(),
+                                  uint64_t(W) * 2u, /*pre_barrier=*/true);
+            }
             Q4_TRY(encode_mtp(r));
+        }
+        if (snap_end) {
+            barrier(StageBarrier::DispatchToBlit);
+            if (mc.num_gdn() > 0) {
+                const MetalBuffer &gs = st.gdn_state[st.gdn_cur], &gc = st.gdn_conv[st.conv_cur ^ 1u];
+                stream->copy_buffer(gs.view(), st.staged.gdn_state.view(), gs.size);
+                stream->copy_buffer(gc.view(), st.staged.gdn_conv.view(), gc.size);
+            }
+            if (mc.ple.present) {
+                const MetalBuffer& pr = st.ple_ring[st.ple_cur ^ 1u];
+                stream->copy_buffer(pr.view(), st.staged.ple_ring.view(), pr.size);
+            }
+            stream->copy_buffer(st.qsa_tail.view(), st.staged.qsa_tail.view(), st.qsa_tail.size);
+            if (st.with_mtp) stream->copy_buffer(st.mtp_last_x.view(), st.staged.mtp_last_x.view(), st.mtp_last_x.size);
+            barrier(StageBarrier::BlitToDispatch);
         }
         const auto t_commit = Clock::now();
         const auto tg = Clock::now();
@@ -5784,6 +5995,13 @@ struct Qwen4Engine::Impl {
         p.kv->seq_len = p.pos0 + p.rows;
         if (mc.num_gdn() > 0) st.conv_cur ^= 1u;
         if (mc.ple.present) st.ple_cur ^= 1u;
+        if (p.snap_pos != 0) {
+            compute_ple_ctx(st.ple_ctx, p.ids, p.snap_pos - p.pos0, st.staged.ple_ctx);
+            st.staged.prompt_len = p.snap_pos;
+            st.staged.mtp_ready = mtp;
+            st.staged.valid = true;
+            c_r2_checkpoints.fetch_add(1, std::memory_order_relaxed);
+        }
         advance_ple_ctx(st, p.ids, p.rows);
         if (st.with_mtp) st.mtp_ready = mtp;
         st.cached_mtp_valid = false;
@@ -6072,6 +6290,7 @@ struct Qwen4Engine::Impl {
         Fwd f{};
         f.mode = Mode::Batch; f.rows = B; f.bs = bs; f.positions = sc.pos.view();
         f.taps = p6_taps_on() && p6_df_warm;  // DF_WARM: the drafter stays warm through plain steps too
+        f.capture_pre_mixer = f.taps && tap_pre_mixer;
         // P6i: BM=16 NAX tile for the DynamoQ dense projections of B >= 6 slots. Off (rows-exact GEMV, 0-bit == B = 1)
         // under strict_rows_exact, DYNAMO_NO_P6I_BATCH_NAX, DYNAMO_NO_P6C_DQ_SHARED_ROT / DYNAMO_P6_A8_PREFILL.
         f.batch_nax = dynamoq && !no_nax && !no_p6i_batch_nax && !dq.opts().strict_rows_exact && dq.opts().nax &&
@@ -6876,6 +7095,9 @@ struct Qwen4Engine::Impl {
         }
         if (p6_nd16_ready()) {
             const uint32_t sfx_max_k = std::min<uint32_t>(kmax, cfg.max_model_len - kv->seq_len - 1u);
+            if (cas.morph() != nullptr) {
+                return p6_morph_nd16_step(cas, kv, st, t0, sp, seed, sfx_max_k, out, tier_out, dbg_logits, fz);
+            }
             const CascadeDecision d = cas.decide(sfx_max_k, /*dflash2_ok=*/false, /*mtp_ok=*/false);
             if (d.tier == DraftTier::Suffix && d.n >= 1) {
                 *tier_out = DraftTier::Suffix;
@@ -6928,6 +7150,465 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // R2 MorphSpec on the ND16 tier (greedy only, see SuffixCascade::attach_morph): verify the train-free chain when its
+    // expected tokens / ms beat the neural draft by the planner's margin, else draft with ND16 and graft MorphSpec
+    // branches onto its tree. Either way the target verify decides every token.
+    Status p6_morph_nd16_step(SuffixCascade& cas, SequenceKVState* kv, Qwen4SlotState* st, int32_t t0,
+                              const SamplingParams* sp, uint64_t seed, uint32_t max_chain, SpecOut* out,
+                              DraftTier* tier_out, std::vector<float>* dbg_logits, const SpecFuse* fz) {
+        namespace ac = armature::cache;
+        const uint32_t room = cfg.max_model_len - kv->seq_len - 1u;
+        const uint32_t max_k = std::min<uint32_t>(no_p6d_tree16 ? kMaxSpecK : (kMaxTreeRows - 1u), room);
+        int32_t toks[kMaxTokensPerStep] = {};
+        float probs[kMaxTokensPerStep] = {};
+        const uint32_t n = cas.propose_train_free(toks, probs, max_chain);
+        uint32_t depth = 0;
+        if (n > 0 && !morph_force_graft.load(std::memory_order_relaxed) && check_ids(toks, n).ok()) {
+            const Nd16SlotCache& nc = nd16_cache(st);
+            ac::DraftSlotInput in{};
+            in.p_chain = std::span<const float>(probs, n);
+            in.neural_ema = cas.neural_step_prob();
+            in.neural_max_depth = max_k;
+            ac::DraftPlannerConfig pc{};
+            // A draft fused into the previous commit frame is already paid for.
+            pc.neural_draft_ms = (nc.valid && nc.S == kv->seq_len && nc.t0 == t0) ? 0.0 : nd16_draft_ms;
+            pc.max_total_rows = max_k + 1u;
+            pc.max_per_slot_depth = max_k;
+            const ac::DraftSourceDecision d = ac::choose_draft_source_and_depth(in, solo_curve, pc);
+            if (d.source == ac::DraftSource::TrainFree) depth = std::min(d.depth, n);
+        }
+        if (depth > 0) {
+            *tier_out = DraftTier::Suffix;
+            Q4_TRY(p6_verify_step(kv, st, t0, sp, seed, toks, depth, nullptr, out, p6_df_warm, dbg_logits));
+            cas.record_train_free(depth, out->accepted);
+            c_r2_morph_bypass.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(state_mu);
+            p6c.suffix_steps += 1; p6c.suffix_drafted += depth; p6c.suffix_accepted += out->accepted;
+            return Status::Ok();
+        }
+        *tier_out = DraftTier::NaxDraft16;
+        Q4_TRY(p6_nd16_step(kv, st, t0, sp, seed, max_k, out, dbg_logits, fz, &cas));
+        cas.record_train_free(0, 0);
+        std::lock_guard<std::mutex> lk(state_mu);
+        p6c.dflash2_steps += 1; p6c.dflash2_drafted += out->k; p6c.dflash2_accepted += out->accepted;
+        return Status::Ok();
+    }
+
+    // Appends the best MorphSpec branch to a greedy ND16 plan as the root's last child (a suffix of the DFS preorder, so
+    // the rest of the plan is unchanged) when the verify-cost table says the extra rows pay. `tprobs`: ND16 top-2 row 0.
+    void morph_graft(const SuffixCascade& cas, uint32_t max_rows, const float* tprobs, TreePlan* plan) {
+        namespace ac = armature::cache;
+        const uint32_t R0 = plan->R, kids = plan->child_count[0];
+        uint32_t branch_points = 0;
+        for (uint32_t u = 0; u < R0; ++u) branch_points += plan->child_count[u] > 1u ? 1u : 0u;
+        if (kids == 1u) ++branch_points;
+        if (R0 >= max_rows || kids == 0u || branch_points > kMaxTreeBranchPoints) return;
+        int32_t excl[kMaxTreeRows] = {};
+        for (uint32_t c = 0; c < kids; ++c) excl[c] = plan->token_ids[plan->children[0][c]];
+        ac::MorphGraft g[2];
+        const uint32_t ng = cas.morph()->propose_multi_grafts(g, std::min(max_rows - R0, ac::MorphGraft::kMaxDepth),
+                                                              std::span<const int32_t>(excl, kids));
+        if (ng == 0u) return;
+        // The branch only helps when the target leaves the root's existing children.
+        const double miss = std::clamp(1.0 - double(tprobs[0]) - (kids > 1u ? double(tprobs[1]) : 0.0), 0.0, 1.0);
+        const double p = std::clamp<double>(cas.neural_step_prob(), 0.0, 1.0);
+        double base = 1.0, run = 1.0;
+        for (uint32_t d = 1; d < R0; ++d) base += (run *= p);
+        const float* vm = qwen4_nd16_ver_ms(fitq);
+        double best = base / double(vm[R0]), gain = 0.0;
+        uint32_t best_g = 0, best_n = 0;
+        for (uint32_t q = 0; q < ng; ++q) {
+            gain = 0.0;
+            double path = std::min(miss, double(g[q].probs[0]));
+            for (uint32_t d = 0; d < g[q].length && R0 + d + 1u <= max_rows; ++d) {
+                if (d > 0) path *= double(g[q].probs[d]);
+                gain += path;
+                const double rate = (base + gain) / double(vm[R0 + d + 1u]);
+                if (rate > best) {
+                    best = rate;
+                    best_g = q;
+                    best_n = d + 1u;
+                }
+            }
+        }
+        if (morph_force_graft.load(std::memory_order_relaxed)) {
+            best_g = 0;
+            best_n = std::min(g[0].length, max_rows - R0);
+        }
+        if (best_n == 0u) return;
+        int32_t toks[kMaxTreeRows] = {};
+        int8_t par[kMaxTreeRows] = {};
+        std::copy_n(plan->token_ids, R0, toks);
+        std::copy_n(plan->parent, R0, par);
+        for (uint32_t d = 0; d < best_n; ++d) {
+            toks[R0 + d] = g[best_g].tokens[d];
+            par[R0 + d] = static_cast<int8_t>(d == 0 ? 0u : R0 + d - 1u);
+        }
+        TreePlan grown{};
+        if (!check_ids(toks, R0 + best_n).ok() || !build_tree_plan_branched(toks, par, R0 + best_n, &grown).ok()) return;
+        *plan = grown;
+        c_r2_morph_grafts.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // =========================================================================================================
+    // R2 batched speculative step: 2..4 greedy slots, each [t0, d1..dk] (R_b <= 8), verified in one frame of
+    // R_total <= 16 rows and committed independently. Drafts come from the train-free cascade or ND16.
+    // =========================================================================================================
+    bool batch_spec_feasible(const std::vector<Active*>& dec) const {
+        if (no_q4_r2_batch_spec || no_batch || dec.size() < 2u || dec.size() > Qwen4SpecGate::kMaxSlots) return false;
+        if (df != nullptr || solospec != nullptr || !p6_has_suffix()) return false;
+        // The per-slot stateful kernels exist only on the fused decode path.
+        if (no_p6h_decode_fuse || !k.opts().p6h_decode_fuse || no_p6i_gdn_conv_fuse || no_m5_replay_all) return false;
+        for (const Active* a : dec) {
+            if (!a->cas || sampled_sp(&a->req.sampling) || !p6_feasible(*a->kv, &a->req.sampling)) return false;
+        }
+        return true;
+    }
+
+    // Encodes one ND16 block per slot of `mask` into the open frame (anchors staged by nd16_stage_batch) and copies the
+    // top-2 rows out of the drafter's shared scratch.
+    void nd16_stage_batch(uint32_t b, int32_t anchor) {
+        const uint32_t B = nd16->config().block_size;
+        auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr) + size_t(b) * kMaxTreeRows;
+        di[0] = anchor;
+        for (uint32_t j = 1; j < B; ++j) di[j] = nd16->config().mask_token_id;
+    }
+    Status nd16_encode_batch(uint32_t b, uint32_t slot, uint32_t S) {
+        const uint32_t B = nd16->config().block_size;
+        const uint64_t bytes = uint64_t(B) * 2u * 4u, off = uint64_t(b) * kMaxTreeRows * 2u * 4u;
+        barrier();
+        Q4_TRY(embed_rows(sc.df_ids.view(uint64_t(b) * kMaxTreeRows * 4u), nd16->x0_scratch(), B, 1));
+        barrier(StageBarrier::DispatchToBlit);
+        Q4_TRY(nd16->encode_block(*stream, slot, nd16->x0_scratch(), S, B, nullptr, nullptr,
+                                  /*fused_shortlist_top2=*/!nd16->shortlist_topk_enabled(), /*use_a8=*/true));
+        barrier(StageBarrier::DispatchToBlit);
+        stream->copy_buffer(nd16->top_ids_view(), sc.bs_top_ids.view(off), bytes);
+        stream->copy_buffer(nd16->top_probs_view(), sc.bs_top_probs.view(off), bytes);
+        barrier(StageBarrier::BlitToDispatch);
+        return Status::Ok();
+    }
+    void nd16_capture_batch(uint32_t b, const Qwen4SlotState* st, uint32_t S, int32_t t0) {
+        const NaxDraft16Config& c = nd16->config();
+        const size_t n = size_t(c.block_size) * 2u, off = size_t(b) * kMaxTreeRows * 2u;
+        Nd16SlotCache& nc = nd16_cache(st);
+        std::copy_n(static_cast<const int32_t*>(sc.bs_top_ids.host_ptr) + off, n, nc.top_ids.begin());
+        std::copy_n(static_cast<const float*>(sc.bs_top_probs.host_ptr) + off, n, nc.top_probs.begin());
+        nc.out_rows = c.block_size - c.output_row_offset;
+        nc.has_topk = nc.has_hfinal = false;
+        nc.carry_valid = false;
+        nc.S = S;
+        nc.t0 = t0;
+        nc.valid = true;
+    }
+
+    struct BatchDraft {
+        int32_t  toks[kMaxTokensPerStep] = {};
+        float    probs[kMaxTokensPerStep] = {};
+        uint32_t n = 0;              // chain length available
+        uint32_t k = 0;              // drafts verified
+        bool     train_free = false;
+    };
+
+    // One batched step. *emitted == 0 on return: nothing was worth drafting, no target state changed.
+    Status batch_spec_step(const std::vector<Active*>& dec, SpecOut* outs, BatchDraft* dr, uint32_t* emitted,
+                           uint32_t* rows_out) {
+        const uint32_t B = static_cast<uint32_t>(dec.size()), fm = mc.num_full();
+        const bool use_nd = p6_nd16_ready();
+        *emitted = 0;
+        // ---- drafts ------------------------------------------------------------------------------------------
+        if (use_nd) {
+            bool need[Qwen4SpecGate::kMaxSlots] = {};
+            bool any = false;
+            for (uint32_t b = 0; b < B; ++b) {
+                const Active& a = *dec[b];
+                const uint32_t slot = state_index(a.st), S = a.kv->seq_len;
+                const Nd16SlotCache& nc = nd16_cache(a.st);
+                need[b] = !(nc.valid && nc.S == S && nc.t0 == a.toks.back() && nd16->slot_kv_len(slot) >= S &&
+                            nd16->slot_valid_pos_lo(slot) <= S);
+                if (!need[b]) continue;
+                any = true;
+                if (nd16->slot_kv_len(slot) < S || nd16->slot_valid_pos_lo(slot) > S) nd16->reset_slot(slot, S);
+                nd16_stage_batch(b, a.toks.back());
+            }
+            if (any) {
+                const auto td = Clock::now();
+                ProfScope ps(this, "bs_draft");
+                Q4_TRY(stream->begin_frame());
+                for (uint32_t b = 0; b < B; ++b) {
+                    if (need[b]) Q4_TRY(nd16_encode_batch(b, state_index(dec[b]->st), dec[b]->kv->seq_len));
+                }
+                Q4_TRY(prof_finish_frame("nd16_block", "bs_draft", td, 0.0));
+                for (uint32_t b = 0; b < B; ++b) {
+                    if (need[b]) nd16_capture_batch(b, dec[b]->st, dec[b]->kv->seq_len, dec[b]->toks.back());
+                }
+            }
+        }
+        auto value = [](const float* p, uint32_t n) {
+            double e = 0.0, run = 1.0;
+            for (uint32_t i = 0; i < n; ++i) e += (run *= double(p[i]));
+            return e;
+        };
+        armature::cache::DraftSlotInput in[Qwen4SpecGate::kMaxSlots];
+        for (uint32_t b = 0; b < B; ++b) {
+            const Active& a = *dec[b];
+            BatchDraft& d = dr[b];
+            d = BatchDraft{};
+            const uint32_t left = a.req.sampling.max_tokens > a.gen ? a.req.sampling.max_tokens - a.gen : 1u;
+            const uint32_t ctx_left = cfg.max_model_len > a.kv->seq_len + 1u ? cfg.max_model_len - a.kv->seq_len - 1u : 0u;
+            const uint32_t cap = std::min<uint32_t>({kMaxTokensPerStep - 1u, kMaxSpecK, left - 1u, ctx_left});
+            d.n = a.cas->propose_train_free(d.toks, d.probs, cap);
+            if (d.n > 0 && !check_ids(d.toks, d.n).ok()) d.n = 0;
+            d.train_free = d.n > 0;
+            if (use_nd) {
+                const Nd16SlotCache& nc = nd16_cache(a.st);
+                const uint32_t n = std::min(cap, nc.out_rows);
+                int32_t nt[kMaxTokensPerStep] = {};
+                float np[kMaxTokensPerStep] = {};
+                for (uint32_t j = 0; j < n; ++j) {
+                    nt[j] = nc.top_ids[size_t(j) * 2u];
+                    const float p = nc.top_probs[size_t(j) * 2u];
+                    np[j] = p > 0.0f ? std::min(p, 1.0f) : 0.0f;
+                }
+                if (n > 0 && check_ids(nt, n).ok() && value(np, n) > value(d.probs, d.n)) {
+                    std::copy_n(nt, n, d.toks);
+                    std::copy_n(np, n, d.probs);
+                    d.n = n;
+                    d.train_free = false;
+                }
+            }
+            in[b].p_chain = std::span<const float>(d.probs, d.n);
+        }
+        const uint32_t max_rows = std::min<uint32_t>(kMaxTreeRows, verify_keep_rows());
+        if (max_rows <= B) return Status::Ok();
+        const uint32_t force = bs_force_k.load(std::memory_order_relaxed);
+        if (force != 0u) {
+            const uint32_t each = std::min(force, max_rows / B - 1u);
+            for (uint32_t b = 0; b < B; ++b) dr[b].k = std::min(dr[b].n, each);
+        } else {
+            armature::cache::DraftPlannerConfig pc{};  // the drafts exist already: no neural pass to price
+            pc.max_total_rows = max_rows;
+            pc.max_per_slot_depth = kMaxTokensPerStep - 1u;
+            const auto plan = armature::cache::plan_batched_draft_depths(
+                std::span<const armature::cache::DraftSlotInput>(in, B), bs_curve, pc);
+            for (uint32_t b = 0; b < B && b < plan.slots.size(); ++b) dr[b].k = std::min(dr[b].n, plan.slots[b].depth);
+        }
+        VSlot vs[Qwen4SpecGate::kMaxSlots];
+        uint32_t Rt = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            vs[b] = VSlot{dec[b]->kv, dec[b]->st, dec[b]->kv->seq_len, Rt, dr[b].k + 1u};
+            Rt += vs[b].rows;
+        }
+        if (Rt == B) return Status::Ok();
+        *rows_out = Rt;
+        // ---- verify frame ------------------------------------------------------------------------------------
+        for (uint32_t b = 0; b < B; ++b) Q4_TRY(ensure_cap(*vs[b].kv, vs[b].pos + vs[b].rows, vs[b].pos));
+        refresh_kv_views(*vs[0].kv);  // pool planes are shared; page tables come from each slot
+        auto* ids = static_cast<int32_t*>(sc.ids.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            ids[vs[b].r0] = dec[b]->toks.back();
+            std::copy_n(dr[b].toks, dr[b].k, ids + vs[b].r0 + 1u);
+            set_positions(sc.pos, vs[b].r0, vs[b].rows, vs[b].pos);
+        }
+        Q4_TRY(check_ids(ids, Rt));
+        BufferView E{};
+        double ple_ms = 0.0;
+        if (mc.ple.present) {
+            const auto tp0 = Clock::now();
+            const uint32_t si = next_ple_stage();
+            E = sc.ple_e[si].view();
+            for (uint32_t b = 0; b < B; ++b) {
+                Q4_TRY(ple_gather_rows(ids + vs[b].r0, vs[b].rows, vs[b].st->ple_ctx,
+                                       ple_row_ids[si].data() + size_t(vs[b].r0) * QW4_PLE_HEADS,
+                                       static_cast<uint16_t*>(sc.ple_e[si].host_ptr) + size_t(vs[b].r0) * mc.ple.embed_dim));
+            }
+            ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            vs[b].st->cached_mtp_valid = false;
+            vs[b].st->cached_df_valid = false;
+            nd16_cache(vs[b].st).valid = false;
+            nd16_cache(vs[b].st).carry_valid = false;
+        }
+        const bool vscr = !no_m5_batch_screen && !dq_screen_ok && screen_allowed() && Rt <= k.opts().m5_batch_screen_hi;
+        const auto t_ver = Clock::now();
+        const std::string vkey = "bs_ver_" + std::to_string(Rt);
+        ProfScope ps_v(this, vkey);
+        Q4_TRY(stream->begin_frame());
+        Fwd f{};
+        f.mode = Mode::Verify; f.rows = Rt; f.positions = sc.pos.view(); f.vs = vs; f.n_vs = B;
+        f.taps = p6_taps_on();
+        f.capture_pre_mixer = f.taps && tap_pre_mixer;
+        // Rows-exact by default, like decode_batch at 2..4 slots, so c = 2..4 greedy output stays 0-bit == spec off. The
+        // Fast-Verify NAX routes (dense BM=16, HcRead, grouped MoE at >= 12 rows) are only tolerance-equal: opt-in.
+        f.batch_nax = q4_r2_batch_spec_nax && p6q_fast_verify_on(Rt);
+        p6q_fv_begin(f.batch_nax);
+        p6r_hc_min_frame = (f.batch_nax && !no_p6t_verify_r16) ? kP6rR16HcBatchMin : 0u;
+        struct HcMinReset {
+            uint32_t& v;
+            ~HcMinReset() { v = 0u; }
+        } hc_min_reset{p6r_hc_min_frame};
+        Q4_TRY(encode_trunk(f, E));
+        {
+            const bool mn = verify_mixer_nax(f.batch_nax, Rt);
+            Q4_TRY(hc_read(w->mixer, 0, Rt, false, sc.h.view(), mn, nullptr, 0,
+                           mn ? NaxDenseTile::T16x64 : NaxDenseTile::T64x64));
+        }
+        barrier();
+        Q4_TRY(prof_split("mixer"));
+        if (vscr) {
+            Q4_TRY(batch_screen(Rt));
+        } else if (can_dq_lm_head_argmax(Rt)) {
+            Q4_TRY(head_argmax_greedy(sc.h.view(), Rt));
+        } else if (f.batch_nax && can_dq_nax_lm_head_argmax(Rt)) {
+            Q4_TRY(head_nax_argmax_greedy(sc.h.view(), Rt));
+        } else {
+            Q4_TRY(verify_head_logits(f.batch_nax, sc.h.view(), sc.logits.view(), Rt));
+            barrier();
+            ArgmaxArgs am{};
+            am.logits = sc.logits.view(); am.ids = sc.am_ids.view(); am.vals = sc.am_vals.view(); am.rows = Rt;
+            am.vocab = V;
+            Q4_TRY(k.argmax(*stream, am));
+        }
+        p6q_fv_end();
+        p6r_hc_min_frame = 0u;
+        Q4_TRY(prof_finish_frame("lm_head", vkey, t_ver, ple_ms));
+        // ---- accept (per slot, longest greedy prefix + correction / bonus) -----------------------------------
+        const auto* am = static_cast<const int32_t*>(sc.am_ids.host_ptr);
+        uint32_t m[Qwen4SpecGate::kMaxSlots] = {};
+        bool next[Qwen4SpecGate::kMaxSlots] = {};
+        for (uint32_t b = 0; b < B; ++b) {
+            const int32_t* di = ids + vs[b].r0;
+            const int32_t* ai = am + vs[b].r0;
+            uint32_t acc = 0;
+            while (acc < dr[b].k && di[acc + 1u] == ai[acc]) ++acc;
+            outs[b].toks.assign(di + 1, di + 1 + acc);
+            outs[b].toks.push_back(ai[acc]);
+            outs[b].k = dr[b].k;
+            outs[b].accepted = acc;
+            m[b] = acc + 1u;
+            Q4_TRY(check_ids(outs[b].toks.data(), m[b]));
+            SpecFuse fz{};
+            fz.sp = &dec[b]->req.sampling; fz.prompt_len = dec[b]->prompt_len; fz.gen = dec[b]->gen;
+            fz.cancel = dec[b]->req.cancel_flag ? dec[b]->req.cancel_flag.get() : nullptr;
+            next[b] = use_nd && !no_p6s_nd16_fuse && !spec_finishes(fz, outs[b].toks) &&
+                      vs[b].pos + m[b] + 2u <= cfg.max_model_len;
+            if (next[b]) nd16_stage_batch(b, outs[b].toks.back());
+        }
+        // ---- commit frame: every slot's solo commit on its own rows, then the next ND16 drafts ---------------
+        const auto t_com = Clock::now();
+        ProfScope ps_c(this, "bs_commit");
+        Q4_TRY(stream->begin_frame());
+        const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim(), ih = mc.idx_heads;
+        const uint32_t trb = gdn_tape_row_bytes(Hk, Hv), qk_w = (ih + 1u) * 128u;
+        const uint64_t cs = uint64_t(3) * C * 2, ss = uint64_t(Hv) * 128u * 128u * 4u;
+        for (uint32_t b = 0; b < B; ++b) {
+            Qwen4SlotState& st = *vs[b].st;
+            if (fm > 0) {
+                QsaTailCommitAllArgs ta{};
+                ta.k_rows = sc.ikeep.view((uint64_t(vs[b].r0) * qk_w + uint64_t(ih) * 128u) * 2u);
+                ta.tail = st.qsa_tail.view(); ta.layers = fm; ta.k_layer_stride = verify_keep_rows() * qk_w * 2u;
+                ta.tail_layer_stride = QW4_QSA_RATIO * QW4_QSA_DIM * 2u; ta.pos0 = vs[b].pos; ta.accepted = m[b];
+                ta.k_stride = qk_w;
+                Q4_TRY(k.qsa_tail_commit_all(*stream, ta));
+            }
+            if (m[b] == vs[b].rows) continue;  // all accepted: the verify halves are the committed state
+            if (mc.num_gdn() > 0) {
+                GdnReplayAllArgs ra{};
+                ra.tape = st.gdn_tape.view(); ra.state_in = st.gdn_state[st.gdn_cur].view();
+                ra.state_out = st.gdn_state[st.gdn_cur ^ 1u].view(); ra.layers = mc.num_gdn();
+                ra.tape_layer_stride = gdn_tape_rows() * trb; ra.state_layer_stride = static_cast<uint32_t>(ss);
+                ra.accepted = m[b]; ra.hv = Hv; ra.hk = Hk; ra.tape_row_bytes = trb;
+                Q4_TRY(k.gdn_replay_all(*stream, ra));
+                RingCommitAllArgs rc{};
+                rc.old_state = st.gdn_conv[st.conv_cur].view(); rc.rows = st.gdn_tape.view();
+                rc.new_state = st.gdn_conv[st.conv_cur ^ 1u].view(); rc.layers = mc.num_gdn();
+                rc.state_layer_stride = static_cast<uint32_t>(cs); rc.rows_layer_stride = gdn_tape_rows() * trb;
+                rc.lags = 3; rc.channels = C; rc.accepted = m[b]; rc.src_row_bytes = trb;
+                rc.src_off_bytes = gdn_tape_mixed_off(Hk, Hv);
+                Q4_TRY(k.ring_commit_all(*stream, rc));
+            }
+            if (mc.ple.present) {
+                RingCommitArgs rc{};
+                rc.old_state = st.ple_ring[st.ple_cur].view(); rc.rows = sc.ple_gn.view(uint64_t(vs[b].r0) * W * 2u);
+                rc.new_state = st.ple_ring[st.ple_cur ^ 1u].view(); rc.lags = QW4_PLE_CONV_LAGS; rc.channels = W;
+                rc.accepted = m[b]; rc.src_row_bytes = W * 2u; rc.src_off_bytes = 0;
+                Q4_TRY(k.ring_commit(*stream, rc));
+            }
+        }
+        if (f.taps) {
+            for (uint32_t b = 0; b < B; ++b) Q4_TRY(p6_ingest(vs[b].st, vs[b].r0, m[b], vs[b].pos));
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            if (!next[b]) continue;
+            const uint32_t slot = state_index(vs[b].st), S1 = vs[b].pos + m[b];
+            next[b] = nd16->slot_kv_len(slot) >= S1 && nd16->slot_valid_pos_lo(slot) <= S1;
+            if (next[b]) Q4_TRY(nd16_encode_batch(b, slot, S1));
+        }
+        Q4_TRY(prof_finish_frame("p6_commit_tail", "bs_commit", t_com, 0.0));
+        for (uint32_t b = 0; b < B; ++b) {
+            Qwen4SlotState& st = *vs[b].st;
+            vs[b].kv->seq_len = vs[b].pos + m[b];
+            if (mc.num_gdn() > 0) {
+                st.gdn_cur ^= 1u;
+                st.conv_cur ^= 1u;
+            }
+            if (mc.ple.present) st.ple_cur ^= 1u;
+            advance_ple_ctx(st, ids + vs[b].r0, m[b]);
+            st.mtp_ready = false;  // like decode_batch: the trunk advanced without the MTP layer
+            if (next[b]) nd16_capture_batch(b, vs[b].st, vs[b].pos + m[b], outs[b].toks.back());
+            *emitted += m[b];
+        }
+        return Status::Ok();
+    }
+
+    // True when the tick was handled. Otherwise *wasted_ms (>= 0) is draft time the caller adds to its decode_batch tick.
+    bool batch_spec_decode(const std::vector<Active*>& dec, double* wasted_ms) {
+        const uint32_t B = static_cast<uint32_t>(dec.size());
+        if (bs_force_k.load(std::memory_order_relaxed) == 0u && !bs_gate.allow(B)) return false;
+        SpecOut outs[Qwen4SpecGate::kMaxSlots];
+        BatchDraft dr[Qwen4SpecGate::kMaxSlots];
+        uint32_t emitted = 0, rows = 0;
+        const auto t0 = Clock::now();
+        Status st = batch_spec_step(dec, outs, dr, &emitted, &rows);
+        const double ms = ms_since(t0);
+        if (!st.ok()) {
+            for (Active* a : dec) finish(*a, FinishReason::Error, {}, st.message);
+            return true;
+        }
+        if (emitted == 0) {
+            *wasted_ms = ms;
+            return false;
+        }
+        bs_curve.observe(B, rows, ms);
+        if (bs_gate.record_spec(B, ms, emitted)) c_r2_bs_closed.fetch_add(1, std::memory_order_relaxed);
+        c_r2_bs_steps.fetch_add(1, std::memory_order_relaxed);
+        c_r2_bs_rows.fetch_add(rows, std::memory_order_relaxed);
+        for (uint32_t b = 0; b < B; ++b) {
+            Active& a = *dec[b];
+            const SpecOut& so = outs[b];
+            const bool tf = dr[b].train_free && so.k > 0;
+            a.cas->record_train_free(tf ? so.k : 0u, tf ? so.accepted : 0u);
+            if (!tf && so.k > 0) a.cas->note_neural(so.k, so.accepted);
+            c_r2_bs_drafted.fetch_add(so.k, std::memory_order_relaxed);
+            c_r2_bs_accepted.fetch_add(so.accepted, std::memory_order_relaxed);
+            if (so.k > 0) {
+                a.m.spec_steps += 1;
+                a.m.spec_proposed += so.k;
+                a.m.spec_accepted += so.accepted;
+                std::lock_guard<std::mutex> lk(state_mu);
+                metrics.spec_drafts_total += 1;
+                metrics.spec_draft_tokens_total += so.k;
+                metrics.spec_accepted_total += so.accepted;
+                (tf ? metrics.suffix_draft_tokens_tot : metrics.dflash2_draft_tokens_tot) += so.k;
+                (tf ? metrics.suffix_accepted_tot : metrics.dflash2_accepted_tot) += so.accepted;
+            }
+            for (int32_t t : so.toks) {
+                if (emit(a, t)) break;
+            }
+        }
+        return true;
+    }
+
     // Exact pre-commit ND16 greedy planner (used under DYNAMO_NO_P6S_ND16_ADAPTIVE_K=1): mirrors
     // Qwen4NaxDraft16::propose_tree + the cap_k straight-chain truncation verbatim.
     static Status nd16_build_legacy_plan(int32_t t0, const int32_t* tids, const float* tprobs, uint32_t B,
@@ -6963,7 +7644,8 @@ struct Qwen4Engine::Impl {
     // NAX-Draft-16 tier step (Phase D §4.4): embed [t0, MASK x (B-1)] -> adaptive-K + smart tree propose
     // (T=0 greedy or T>0 exact top-16 shortlist Mode B RRS without replacement) -> p6_verify_tree16_step -> ingest/fuse.
     Status p6_nd16_step(SequenceKVState* kv, Qwen4SlotState* st, int32_t t0, const SamplingParams* sp, uint64_t seed,
-                        uint32_t max_k, SpecOut* out, std::vector<float>* dbg_logits, const SpecFuse* fz = nullptr) {
+                        uint32_t max_k, SpecOut* out, std::vector<float>* dbg_logits, const SpecFuse* fz = nullptr,
+                        SuffixCascade* cas = nullptr) {
         if (nd16 == nullptr) return Status::Err(ErrorCode::Unsupported, "qwen4: NAX-Draft-16 drafter not loaded");
         const uint32_t S = kv->seq_len, slot = state_index(st);
         const uint32_t B = nd16->config().block_size;
@@ -7002,6 +7684,7 @@ struct Qwen4Engine::Impl {
                                       /*fused_shortlist_top2=*/!nd16->shortlist_topk_enabled(),
                                       /*use_a8=*/true));
             Q4_TRY(prof_finish_frame("nd16_block", "nd16_draft", t_draft_begin, 0.0));
+            nd16_draft_ms += 0.2 * (ms_since(t_draft_begin) - nd16_draft_ms);
             nd16_capture_draft(nc);
         }
         // This step's draft (cached or just captured) is the Prediction Carry source of the next block: copied now,
@@ -7044,9 +7727,15 @@ struct Qwen4Engine::Impl {
                     Q4_TRY(qwen4_nd16_build_greedy_plan(t0, tids, tprobs, k_star, max_br, p6d_branch_thresh, &plan));
                 }
             }
+            if (cas != nullptr && cas->morph() != nullptr && max_br > 0u) {
+                morph_graft(*cas, std::min<uint32_t>(max_k + 1u, kMaxTreeRows), tprobs, &plan);
+            }
+            uint32_t plan_depth = 0;
+            for (uint32_t u = 0; u < plan.R; ++u) plan_depth = std::max(plan_depth, plan.depth[u]);
             Q4_TRY(check_ids(plan.token_ids, plan.R));
             Q4_TRY(p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits, /*restore_mtail=*/false, fz));
             nc.carry_m = static_cast<uint32_t>(out->toks.size());
+            if (cas != nullptr) cas->note_neural(plan_depth, out->accepted);
             return Status::Ok();
         }
 
@@ -8250,6 +8939,7 @@ struct Qwen4Engine::Impl {
     // =========================================================================================================
     Status acquire(uint32_t seq_id, SequenceKVState** kv, Qwen4SlotState** st, uint32_t* idx) {
         *kv = nullptr;
+        flush_deferred();  // R2: a new sequence sees every finished request's prefix and may need its slot
         if (fail_next_acquire.exchange(false)) return Status::Err(ErrorCode::Busy, "qwen4: injected acquire failure");
         Status as = mgr->acquire_slot(seq_id, kv);
         if (!as.ok() || *kv == nullptr) {
@@ -8327,10 +9017,55 @@ struct Qwen4Engine::Impl {
         // into two passes for a prefix too short to pay back, so it is skipped (P == 64 and P >= 128 unchanged).
         j.cap_at = (capture && snapshots_enabled() && ns > j.start && (no_p6k_min_snap || ns >= 128u || j.P == ns)) ? ns : 0u;
         j.pos = j.start;
+        // R2: stage the checkpoint inside the pass that crosses it. No staging memory -> the eager split path.
+        j.staged = j.cap_at != 0 && !no_q4_r2_snap && j.st->ensure_staged(*dev, mc).ok();
+        j.cap_pending = j.extend_pending = false;
         j.mtp_logged = j.start > 0 ? j.start - 1u : 0u;
         // P6: the drafter ring is not part of the prefix snapshot -> a resumed prompt starts with a hole below start.
         if (df != nullptr) df->reset_slot(state_index(j.st), j.start);
         if (nd16 != nullptr) nd16->reset_slot(state_index(j.st), j.start);
+    }
+
+    // Largest prompt pass: R, plus (R2) a < 64-row prompt tail absorbed into the last chunk. RX covers it.
+    uint32_t max_pass_rows() const noexcept { return no_q4_r2_snap ? R : R + kResumeGranularity - 1u; }
+
+    // Export + radix / SSD insertion of the job's snapshot (the slot must still hold its pages).
+    Status capture_job(const PrefillJob& j) {
+        // Only the pages completed by THIS sequence ([start / pt, cap_at / pt)) are mirrored: full pages
+        // below start / pt are shared radix pages restored by the lookup and must never be written.
+        Q4_TRY(codec->mirror_qsa_keys_to_pool(*j.kv, j.start, j.cap_at,
+                                              j.dbg != nullptr ? &j.dbg->mirrored_page_ids : nullptr));
+        // The page below start / pt that this job copy-on-wrote (MTP row start - 1 rewritten) is private to
+        // the slot: mirror its MTP-layer QSA keys too, so its KV and index planes agree once inserted.
+        if (j.mtp_cow_page >= 0 && uint32_t(j.mtp_cow_page) < j.start / pt && codec->with_mtp()) {
+            Q4_TRY(codec->mirror_mtp_qsa_keys_page(*j.kv, uint32_t(j.mtp_cow_page),
+                                                   j.dbg != nullptr ? &j.dbg->mtp_cow_mirrored_page_ids : nullptr));
+        }
+        Status s = mgr->capture_prompt_snapshot(*j.kv, *stream, j.ids, j.cap_at);
+        j.st->staged.valid = false;
+        return s;
+    }
+
+    // MTP row P - 1 paired with the first generated token, for a snapshot at the prompt end (see mtp_extend).
+    Status extend_job(PrefillJob& j) {
+        if (!j.extend_pending) return Status::Ok();
+        j.extend_pending = false;
+        return j.st->with_mtp && j.st->mtp_ready ? mtp_extend(j.kv, j.st, j.P - 1u, j.tok) : Status::Ok();
+    }
+
+    // R2: run the captures of finished requests and release their slots. Called when nothing decodes or prefills, before
+    // any slot is acquired, and at shutdown, so a steadily decoding request is never stalled by one. A failed capture
+    // only loses a cache entry: the request it belongs to has already completed.
+    void flush_deferred() {
+        while (!deferred.empty()) {
+            DeferredSnap d = std::move(deferred.front());
+            deferred.pop_front();
+            d.j.ids = d.ids.data();
+            Status s = extend_job(d.j);
+            if (s.ok()) s = capture_job(d.j);
+            if (!s.ok()) std::fprintf(stderr, "warning: qwen4: prefix snapshot skipped: %s\n", s.message.c_str());
+            mgr->release_slot(d.seq_id);
+        }
     }
 
     Status ensure_dumps() {
@@ -8416,9 +9151,14 @@ struct Qwen4Engine::Impl {
         } join{this};
         const uint32_t P = j.P;
         const uint32_t f64 = (P / kResumeGranularity) * kResumeGranularity;
+        // R2: a >= 16-row tail runs inside the last chunk's pass (0-bit == its own pass: the NAX kernels are row-exact
+        // across 64-grid pass splits). A 1..15-row tail keeps its own pass: it runs on the IEEE kernels, and a prompt
+        // resumed at floor64(P) could not reproduce NAX rows there.
+        const bool single = !no_q4_r2_snap && nax_enabled() && (P - f64) >= kNaxMinRows;
         auto pass_end = [&](uint32_t pos, uint32_t bud) {
             uint32_t end = std::min(P, pos + std::min(R, bud));
-            if (j.cap_at != 0 && pos < j.cap_at && end > j.cap_at) end = j.cap_at;
+            if (single && !j.collect && end == f64 && pos < f64) end = P;
+            if (j.cap_at != 0 && pos < j.cap_at && end > j.cap_at && !(single && j.staged)) end = j.cap_at;
             if (nax_enabled() && (P - f64) < kNaxMinRows && pos < f64 && end > f64) end = f64;
             return end;
         };
@@ -8453,6 +9193,8 @@ struct Qwen4Engine::Impl {
                 }
             }
             if (j.mtp && j.cap_at != 0 && end == j.cap_at && end < P) p.mtp_next_tok = j.ids[end];
+            const bool crosses = j.cap_at != 0 && pos < j.cap_at && end >= j.cap_at;
+            if (crosses && j.staged) p.snap_pos = j.cap_at;
             if (j.collect) Q4_TRY(ensure_dumps());
             MtpRun mr{};
             if (j.all_rows) {
@@ -8491,19 +9233,13 @@ struct Qwen4Engine::Impl {
                 }
             }
             if (j.collect && j.dbg != nullptr) collect_debug(p, j.all_rows, j.dbg);
-            if (j.cap_at != 0 && end == j.cap_at) {
-                if (end == P && j.mtp && j.st->with_mtp && j.st->mtp_ready) Q4_TRY(mtp_extend(j.kv, j.st, P - 1u, j.tok));
-                // Only the pages completed by THIS sequence ([start / pt, cap_at / pt)) are mirrored: full pages
-                // below start / pt are shared radix pages restored by the lookup and must never be written.
-                Q4_TRY(codec->mirror_qsa_keys_to_pool(*j.kv, j.start, j.cap_at,
-                                                      j.dbg != nullptr ? &j.dbg->mirrored_page_ids : nullptr));
-                // The page below start / pt that this job copy-on-wrote (MTP row start - 1 rewritten) is private to
-                // the slot: mirror its MTP-layer QSA keys too, so its KV and index planes agree once inserted.
-                if (j.mtp_cow_page >= 0 && uint32_t(j.mtp_cow_page) < j.start / pt && codec->with_mtp()) {
-                    Q4_TRY(codec->mirror_mtp_qsa_keys_page(*j.kv, uint32_t(j.mtp_cow_page),
-                                                           j.dbg != nullptr ? &j.dbg->mtp_cow_mirrored_page_ids : nullptr));
+            if (crosses) {
+                j.extend_pending = end == P && j.cap_at == P && j.mtp && j.st->with_mtp && j.st->mtp_ready;
+                j.cap_pending = j.staged && j.defer;
+                if (!j.cap_pending) {
+                    Q4_TRY(extend_job(j));
+                    Q4_TRY(capture_job(j));
                 }
-                Q4_TRY(mgr->capture_prompt_snapshot(*j.kv, *stream, j.ids, j.cap_at));
             }
             j.pos = end;
         }
@@ -8542,7 +9278,15 @@ struct Qwen4Engine::Impl {
         // Requests that never held a slot (empty / oversized prompt, acquire() Busy) own no /slots entry: they must
         // not clobber the status of the live request bound to state_idx (default 0).
         if (a.kv != nullptr) {
-            mgr->release_slot(a.seq_id);
+            if (a.pj.cap_pending) {
+                // R2: the slot keeps its pages until flush_deferred() has exported the prefix snapshot.
+                a.pj.cap_pending = false;
+                a.pj.sp = nullptr;
+                c_r2_deferred.fetch_add(1, std::memory_order_relaxed);
+                deferred.push_back(DeferredSnap{a.seq_id, std::move(a.req.prompt_tokens), a.pj});
+            } else {
+                mgr->release_slot(a.seq_id);
+            }
             a.kv = nullptr;
             set_status(a.state_idx, false, 0, 0, 0);
         }
@@ -8552,6 +9296,12 @@ struct Qwen4Engine::Impl {
         }
         a.done = true;
         if (a.cb) a.cb(ev);
+        if (a.cas && a.cas->morph() != nullptr && morph_corpus != nullptr && fr != FinishReason::Error && a.gen > 1u) {
+            // The last token may be a stop token: never learn it. Bounded so a long prompt cannot stall the worker.
+            constexpr size_t kMaxPublish = 16384;
+            const size_t n = a.toks.size() - 1u, take = std::min(n, kMaxPublish);
+            morph_corpus->publish_sequence(std::span<const int32_t>(a.toks.data() + (n - take), take));
+        }
     }
 
     // Emit one generated token; returns true when the request finished.
@@ -8629,6 +9379,7 @@ struct Qwen4Engine::Impl {
         j.kv = a.kv; j.st = a.st; j.ids = a.req.prompt_tokens.data(); j.P = P; j.start = m.matched_tokens;
         j.mtp = mtp_active; j.sp = &a.req.sampling; j.seed = a.seed;
         j.screen = true; // serving: the greedy first token may come from the prompt-end HeadScreen
+        j.defer = true;  // R2: token 0 first, prefix snapshot export after the request
         prefill_init(j, /*capture=*/true);
         a.prefilling = true;
     }
@@ -8656,10 +9407,25 @@ struct Qwen4Engine::Impl {
         if (p6_spec_active()) {
             // P6 Tier-0 cascade of this request: the automaton sees the prompt and then every emitted token.
             if (SuffixCascade::create(p6_cascade_config(), p6_suffix_on && p6_has_suffix(), &a.cas).ok()) {
-                a.cas->ingest(a.toks.data(), a.toks.size());
+                // R2 MorphSpec: greedy only. Its drafts depend on earlier requests (shared corpus), which would change
+                // what a seeded T > 0 request samples.
+                if (a.state_idx < morph.size() && a.cas->suffix_enabled() && !sampled_sp(&a.req.sampling)) {
+                    armature::cache::MorphSpecDrafter* md = morph[a.state_idx].get();
+                    std::vector<int32_t> stops = p6_cascade_config().stop_ids;
+                    stops.insert(stops.end(), a.req.sampling.stop_token_ids.begin(), a.req.sampling.stop_token_ids.end());
+                    md->reset();
+                    md->set_stop_ids(stops);
+                    a.cas->attach_morph(md);
+                    md->ingest_prompt(a.toks);
+                } else {
+                    a.cas->ingest(a.toks.data(), a.toks.size());
+                }
             }
         }
-        emit(a, a.pj.tok);
+        if (emit(a, a.pj.tok)) return;
+        // R2: the snapshot's last MTP row, before any decode step moves the MTP state on.
+        if (a.pj.cap_pending) st = extend_job(a.pj);
+        if (!st.ok()) finish(a, FinishReason::Error, {}, st.message);
     }
 
     void spec_decode(Active& a) {
@@ -8756,6 +9522,9 @@ struct Qwen4Engine::Impl {
             spec_decode(*dec[0]);
             return;
         }
+        const bool bs = batch_spec_feasible(dec);
+        double wasted_ms = 0.0;
+        if (bs && batch_spec_decode(dec, &wasted_ms)) return;
         const uint32_t step = no_batch ? 1u : kMaxDecodeBatch;
         for (size_t i0 = 0; i0 < dec.size(); i0 += step) {
             const uint32_t B = static_cast<uint32_t>(std::min<size_t>(step, dec.size() - i0));
@@ -8764,7 +9533,17 @@ struct Qwen4Engine::Impl {
                 Active& a = *dec[i0 + b];
                 ds[b] = DecSlot{a.kv, a.st, a.toks.back(), &a.req.sampling, a.seed, -1};
             }
+            const auto t_dec = Clock::now();
             Status st = decode_batch(ds, B, /*screen=*/true);
+            if (bs && st.ok()) {
+                const double ms = ms_since(t_dec);
+                bs_curve.observe(B, B, ms);
+                bs_gate.record_decode(B, ms, B);
+                // Drafting that produced nothing worth verifying is a losing probe.
+                if (wasted_ms > 0.0 && bs_gate.record_spec(B, ms + wasted_ms, B)) {
+                    c_r2_bs_closed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             for (uint32_t b = 0; b < B; ++b) {
                 Active& a = *dec[i0 + b];
                 if (!st.ok()) {
@@ -8773,6 +9552,49 @@ struct Qwen4Engine::Impl {
                     emit(a, ds[b].out_tok);
                 }
             }
+        }
+    }
+
+    // R2: at most 512 prompt rows between two decode steps. Under strict_rows_exact the configured chunk is kept.
+    uint32_t busy_chunk_rows() const noexcept {
+        return (no_q4_r2_busy_chunk || cfg.strict_rows_exact) ? cfg.busy_chunk : std::min(cfg.busy_chunk, 512u);
+    }
+
+    // R2 MorphSpec state (create, ND16 mode only). Without a loadable tokenizer the drafters run without a vocab table.
+    void init_morph() {
+        namespace ac = armature::cache;
+        namespace fs = std::filesystem;
+        const float* vm = qwen4_nd16_ver_ms(fitq);
+        solo_curve.default_slope_ms = double(vm[kMaxTreeRows] - vm[2]) / double(kMaxTreeRows - 2u);
+        solo_curve.default_anchor_ms = double(vm[2]) - solo_curve.default_slope_ms;
+        bs_curve.default_slope_ms = solo_curve.default_slope_ms;
+        bs_curve.default_anchor_ms = solo_curve.default_anchor_ms;
+        bs_curve.default_slot_ms = solo_curve.default_slope_ms;
+        if (no_q4_r2_morph || !p6_nd16_ready() || !p6_suffix_on) return;
+        std::vector<std::string> dirs;
+        if (!cfg.tokenizer_dir.empty()) dirs.push_back(cfg.tokenizer_dir);
+        if (!cfg.model_path.empty()) {
+            std::error_code ec;
+            const fs::path p(cfg.model_path);
+            const fs::path base = fs::is_directory(p, ec) ? p : p.parent_path();
+            for (const char* rel : {".", "tokenizer", "Qwen/Qwen4-35B-A3B-FP8"}) dirs.push_back((base / rel).string());
+        }
+        const std::vector<int32_t> stops = p6_cascade_config().stop_ids;
+        for (const std::string& d : dirs) {
+            std::unique_ptr<Tokenizer> tok;
+            for (const TokenizerKind kind : {TokenizerKind::Qwen4Tiktoken, TokenizerKind::Qwen4HfTokenizerJson}) {
+                if (load_qwen4_tokenizer(kind, d, &tok, /*require_canonical_vocab=*/false).ok() && tok) break;
+                tok.reset();
+            }
+            if (!tok || tok->vocab_size_real() == 0u || tok->vocab_size_real() > V) continue;
+            morph_vocab = ac::MorphVocabTable::from_tokenizer(*tok, stops);
+            break;
+        }
+        morph_corpus = std::make_shared<ac::MorphSessionCorpus>(ac::MorphSpecConfig::default_preset(), morph_vocab);
+        const ac::MorphSpecConfig mcfg = states.size() > 4u ? ac::MorphSpecConfig::compact_slot_preset()
+                                                            : ac::MorphSpecConfig::default_preset();
+        for (size_t i = 0; i < states.size(); ++i) {
+            morph.push_back(std::make_unique<ac::MorphSpecDrafter>(mcfg, stops, morph_vocab, morph_corpus));
         }
     }
 
@@ -8811,7 +9633,8 @@ struct Qwen4Engine::Impl {
             // Prefill budget of this tick (busy_chunk while others decode, else prefill_chunk), then one decode step.
             const bool any_dec = !dec.empty();
             uint32_t budget = std::max(kResumeGranularity,
-                                       ((any_dec ? cfg.busy_chunk : cfg.prefill_chunk) / kResumeGranularity) * kResumeGranularity);
+                                       ((any_dec ? busy_chunk_rows() : cfg.prefill_chunk) / kResumeGranularity) *
+                                           kResumeGranularity);
             if (no_p6k_prefill_drain) {
                 if (pre != nullptr) prefill_step(*pre, budget);
             } else if (pre != nullptr) {
@@ -8845,6 +9668,7 @@ struct Qwen4Engine::Impl {
             }
             decode_step(dec);
             active.remove_if([](const Active& a) { return a.done; }); // node-based: live entries never move
+            if (active.empty()) flush_deferred();
         }
         // Shutdown: cancel everything still queued or running.
         std::lock_guard<std::mutex> ex(exec_mu);
@@ -8852,6 +9676,7 @@ struct Qwen4Engine::Impl {
             if (!a.done) finish(a, FinishReason::Cancelled, {});
         }
         active.clear();
+        flush_deferred();
         std::deque<Pending> left;
         {
             std::lock_guard<std::mutex> lk(queue_mu);
@@ -8940,6 +9765,11 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6j_hc_mix_wht = env_flag("DYNAMO_NO_P6J_HC_MIX_WHT");
     I.no_p6k_prefill_drain = env_flag("DYNAMO_NO_P6K_PREFILL_DRAIN");
     I.no_p6k_min_snap = env_flag("DYNAMO_NO_P6K_MIN_SNAP");
+    I.no_q4_r2_snap = env_flag("DYNAMO_NO_Q4_R2_SINGLE_PASS_SNAP");
+    I.no_q4_r2_batch_spec = env_flag("DYNAMO_NO_Q4_R2_BATCH_SPEC");
+    I.q4_r2_batch_spec_nax = env_flag("DYNAMO_Q4_R2_BATCH_SPEC_NAX") && !I.no_q4_r2_batch_spec;
+    I.no_q4_r2_busy_chunk = env_flag("DYNAMO_NO_Q4_R2_BUSY_CHUNK");
+    I.no_q4_r2_morph = env_flag("DYNAMO_NO_Q4_R2_MORPH_SPEC");
     I.w10_pass4k = env_flag("DYNAMO_QW4_W10_PASS4K") && !env_flag("DYNAMO_NO_QW4_W10_PASS4K");
     I.no_p6l_mtp_opt = env_flag("DYNAMO_NO_P6L_MTP_OPT");
     I.no_p6l_qsa_opt = env_flag("DYNAMO_NO_P6L_QSA_OPT");
@@ -9266,7 +10096,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     const uint32_t pass_cap = I.no_m5_pass2048 ? kMaxPassRowsM4 : (I.w10_pass4k ? kMaxPassRowsW10 : kMaxPassRows);
     I.R = std::clamp<uint32_t>((std::min(I.cfg.prefill_chunk, pass_cap) / kResumeGranularity) * kResumeGranularity,
                                kResumeGranularity, pass_cap);
-    I.RX = I.R + std::max<uint32_t>(QW4_MAX_ROWS, I.verify_keep_rows());
+    I.RX = I.R + std::max<uint32_t>(QW4_MAX_ROWS, I.verify_keep_rows()) + (I.no_q4_r2_snap ? 0u : kResumeGranularity);
     I.Gcap = (I.cfg.max_model_len + QW4_QSA_RATIO - 1u) / QW4_QSA_RATIO + 1u;
     I.qsa_row_block = kQsaRowBlock;
     const bool use_bq2g8 = !I.no_p6l_qsa_bq2g8 && I.nax.opts().p6l_qsa_bq2g8;
@@ -9351,6 +10181,18 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         }
     }
     Q4_TRY(I.wire_runtime());
+    I.init_morph();
+    // R2: warm the unwired PLE slab when the host has room (the explicit --prefault-unwired path already did).
+    if (mc.ple.present && !I.cfg.prefault_unwired && !env_flag("DYNAMO_NO_Q4_R2_PLE_PREFAULT")) {
+        const PrefaultResult pr = I.w->auto_prefault_unwired();
+        if (pr.table_bytes > 0) {
+            constexpr double kGiB = double(1ull << 30);
+            std::fprintf(stderr,
+                         "[qwen4] PLE auto-prefault %s: %.2f / %.2f GiB in %.0f ms (free+inactive %.1f -> %.1f GiB)\n",
+                         pr.outcome, double(pr.done_bytes) / kGiB, double(pr.table_bytes) / kGiB, pr.ms,
+                         double(pr.available_before) / kGiB, double(pr.available_after) / kGiB);
+        }
+    }
     if (mc.ple.present && !I.no_m5_ple_opt) I.pool_start(); // joined in ~Impl (also on any later create failure)
 
     I.status.resize(nslots);
@@ -9845,6 +10687,27 @@ Qwen4Engine::P6tCounters Qwen4Engine::debug_p6t_counters() const noexcept {
     c.verify_r16_on = !I.no_p6t_verify_r16;
     return c;
 }
+
+Qwen4Engine::R2Counters Qwen4Engine::debug_r2_counters() const noexcept {
+    const Impl& I = *impl_;
+    R2Counters c{};
+    c.snap_checkpoints = I.c_r2_checkpoints.load();
+    c.deferred_captures = I.c_r2_deferred.load();
+    c.batch_spec_steps = I.c_r2_bs_steps.load();
+    c.batch_spec_rows = I.c_r2_bs_rows.load();
+    c.batch_spec_drafted = I.c_r2_bs_drafted.load();
+    c.batch_spec_accepted = I.c_r2_bs_accepted.load();
+    c.batch_spec_gate_closed = I.c_r2_bs_closed.load();
+    c.morph_bypass_steps = I.c_r2_morph_bypass.load();
+    c.morph_grafts = I.c_r2_morph_grafts.load();
+    c.morph_on = !I.morph.empty();
+    c.batch_spec_on = !I.no_q4_r2_batch_spec;
+    c.busy_chunk_rows = I.busy_chunk_rows();
+    return c;
+}
+
+void Qwen4Engine::debug_force_batch_spec(uint32_t k) noexcept { impl_->bs_force_k.store(k); }
+void Qwen4Engine::debug_force_morph_graft(bool on) noexcept { impl_->morph_force_graft.store(on); }
 
 Qwen4Engine::P6vCounters Qwen4Engine::debug_p6v_counters() const noexcept {
     const Impl& I = *impl_;

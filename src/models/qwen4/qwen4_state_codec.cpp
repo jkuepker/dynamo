@@ -78,7 +78,27 @@ Status Qwen4SlotState::create(MetalDevice& dev, const Qwen4Config& c, uint32_t m
     return Status::Ok();
 }
 
+Status Qwen4SlotState::ensure_staged(MetalDevice& dev, const Qwen4Config& c) {
+    if (staged.allocated()) return Status::Ok();
+    StagedSnapshot s;
+    auto alloc = [&](uint64_t bytes, MetalBuffer* out) -> Status {
+        Status st = dev.alloc_unwired_shared(((std::max<uint64_t>(bytes, 16) + 16383u) / 16384u) * 16384u, out);
+        if (!st.ok()) return st;
+        if (out->host_ptr == nullptr) return Status::Err(ErrorCode::BackendError, "qwen4 staged snapshot: not host visible");
+        return Status::Ok();
+    };
+    Status st = alloc(gdn_conv_bytes(c), &s.gdn_conv);
+    if (st.ok()) st = alloc(ple_ring_bytes(c), &s.ple_ring);
+    if (st.ok()) st = alloc(qsa_tail_bytes(c, with_mtp), &s.qsa_tail);
+    if (st.ok() && with_mtp) st = alloc(mtp_x_bytes(c), &s.mtp_last_x);
+    if (st.ok()) st = alloc(gdn_state_bytes(c), &s.gdn_state);
+    if (!st.ok()) return st;
+    staged = std::move(s);
+    return Status::Ok();
+}
+
 void Qwen4SlotState::reset(int32_t eos) noexcept {
+    staged.valid = false;
     for (uint32_t i = 0; i < 2; ++i) {
         std::memset(gdn_state[i].host_ptr, 0, static_cast<size_t>(gdn_state[i].size));
         std::memset(gdn_conv[i].host_ptr, 0, static_cast<size_t>(gdn_conv[i].size));
@@ -228,13 +248,15 @@ Status Qwen4StateCodec::capture(const SequenceKVState& slot, MetalCommandStream&
     uint8_t* p = out->payload.ptr;
 
     if (st->with_mtp != with_mtp_) return cerr("capture: slot / codec MTP layout mismatch");
-    std::memcpy(p + L.off[0], st->gdn_state[st->gdn_cur].host_ptr, L.size[0]);
-    std::memcpy(p + L.off[1], st->gdn_conv[st->conv_cur].host_ptr, L.size[1]);
-    std::memcpy(p + L.off[2], st->qsa_tail.host_ptr, L.size[2]);
+    // R2: recurrent sections come from the staged checkpoint when the pass wrote one for exactly this length.
+    const StagedSnapshot* sg = st->staged.valid && st->staged.prompt_len == prompt_len ? &st->staged : nullptr;
+    std::memcpy(p + L.off[0], (sg ? sg->gdn_state : st->gdn_state[st->gdn_cur]).host_ptr, L.size[0]);
+    std::memcpy(p + L.off[1], (sg ? sg->gdn_conv : st->gdn_conv[st->conv_cur]).host_ptr, L.size[1]);
+    std::memcpy(p + L.off[2], (sg ? sg->qsa_tail : st->qsa_tail).host_ptr, L.size[2]);
     if (L.size[3] > 0) {
         const uint64_t rb = ple_ring_bytes(cfg_);
-        std::memcpy(p + L.off[3], st->ple_ring[st->ple_cur].host_ptr, rb);
-        std::memcpy(p + L.off[3] + rb, st->ple_ctx, 2u * sizeof(int32_t));
+        std::memcpy(p + L.off[3], (sg ? sg->ple_ring : st->ple_ring[st->ple_cur]).host_ptr, rb);
+        std::memcpy(p + L.off[3] + rb, sg ? sg->ple_ctx : st->ple_ctx, 2u * sizeof(int32_t));
     }
     if (L.size[4] > 0) {
         const uint32_t pt = page_tokens();
@@ -258,8 +280,8 @@ Status Qwen4StateCodec::capture(const SequenceKVState& slot, MetalCommandStream&
         }
     }
     if (L.n > 5) {
-        std::memcpy(p + L.off[5], st->mtp_last_x.host_ptr, mtp_x_bytes(cfg_));
-        const uint32_t flags[4] = {st->mtp_ready ? 1u : 0u, 0u, 0u, 0u};
+        std::memcpy(p + L.off[5], (sg ? sg->mtp_last_x : st->mtp_last_x).host_ptr, mtp_x_bytes(cfg_));
+        const uint32_t flags[4] = {(sg ? sg->mtp_ready : st->mtp_ready) ? 1u : 0u, 0u, 0u, 0u};
         std::memcpy(p + L.off[5] + mtp_x_bytes(cfg_), flags, sizeof(flags));
     }
     out->num_sections = L.n;

@@ -26,6 +26,10 @@
 #include <memory>
 #include <vector>
 
+namespace armature::cache {
+class MorphSpecDrafter;
+}
+
 namespace dynamo::qwen4 {
 
 struct SamplingFilterScratch; // qwen4_graph.hpp
@@ -149,8 +153,24 @@ public:
     // suffix tier would never wake up). DFlash2 telemetry is fed separately through note_dflash2().
     void record_outcome(const CascadeDecision& d, uint32_t accepted);
 
+    // R2 MorphSpec (greedy requests): `m` (engine-owned, one per slot, already reset) replaces the suffix automaton for
+    // this request. Call before the first ingest().
+    void attach_morph(armature::cache::MorphSpecDrafter* m) noexcept;
+    armature::cache::MorphSpecDrafter* morph() const noexcept { return morph_; }
+
+    // Train-free chain of <= max_k tokens with per-step conditional acceptance estimates; 0 when nothing is worth
+    // proposing. MorphSpec supplies calibrated probabilities; the suffix automaton passes the decide() take rule and
+    // gets a fixed estimate by match length.
+    uint32_t propose_train_free(int32_t* toks, float* probs, uint32_t max_k) const;
+    // Outcome of a train-free chain (proposed > 0), or a tick of the hysteresis cooldown (0, 0).
+    void     record_train_free(uint32_t proposed, uint32_t accepted);
+
+    // Neural drafter acceptance: EMA of accepted tokens at the verified depth -> per-step conditional probability.
+    void  note_neural(uint32_t depth, uint32_t accepted) noexcept;
+    float neural_step_prob() const noexcept;
+
     size_t last_match_len() const noexcept;
-    bool   suffix_enabled() const noexcept { return suffix_ != nullptr; }
+    bool   suffix_enabled() const noexcept { return drafter_ != nullptr; }
 
     // telemetry (dynamo_suffix_* / dynamo_dflash2_* counters)
     uint64_t suffix_draft_tokens() const noexcept { return suffix_draft_tokens_; }
@@ -164,6 +184,10 @@ private:
 
     CascadeConfig                    cfg_;
     std::unique_ptr<SuffixAutomaton> suffix_;
+    armature::cache::MorphSpecDrafter* morph_ = nullptr;
+    SuffixAutomaton*                 drafter_ = nullptr;  // suffix_.get() or morph_
+    double                           neural_depth_    = 0.0;
+    double                           neural_accepted_ = 0.0;
     uint64_t                         suffix_draft_tokens_  = 0;
     uint64_t                         suffix_accepted_      = 0;
     uint64_t                         dflash2_draft_tokens_ = 0;

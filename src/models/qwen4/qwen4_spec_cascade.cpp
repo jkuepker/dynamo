@@ -7,6 +7,8 @@
 
 #include "cache/suffix_automaton.hpp"
 
+#include "armature/morph_spec.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -317,27 +319,28 @@ Status SuffixCascade::create(const CascadeConfig& cfg, bool suffix_enabled, std:
         c->suffix_ = cache::create_suffix_automaton(c->cfg_.min_ngram, c->cfg_.confident_match, c->cfg_.max_copy_k,
                                                     c->cfg_.cooldown_steps, c->cfg_.stop_ids);
         if (!c->suffix_) return Status::Err(ErrorCode::OutOfMemory, "SuffixCascade::create: automaton allocation");
+        c->drafter_ = c->suffix_.get();
     }
     *out = std::move(c);
     return Status::Ok();
 }
 
 void SuffixCascade::reset() {
-    if (suffix_) suffix_->reset();
+    if (drafter_) drafter_->reset();
 }
 
 void SuffixCascade::ingest(const int32_t* toks, size_t n) {
-    if (suffix_ && toks != nullptr && n > 0) suffix_->ingest(toks, n);
+    if (drafter_ && toks != nullptr && n > 0) drafter_->ingest(toks, n);
 }
 
 CascadeDecision SuffixCascade::decide(uint32_t max_k, bool dflash2_available, bool mtp_available) const {
     CascadeDecision d{};
     max_k = std::min<uint32_t>(max_k, kMaxTokensPerStep - 1u);
     if (max_k == 0) return d; // no room for drafts: plain R = 1 step
-    if (suffix_) {
+    if (drafter_) {
         const uint32_t kk = std::min(max_k, cfg_.max_copy_k);
-        const uint32_t ns = suffix_->propose(d.drafts, kk);
-        d.match_len = suffix_->last_match_len();
+        const uint32_t ns = drafter_->propose(d.drafts, kk);
+        d.match_len = drafter_->last_match_len();
         if (ns > 0 && (ns >= cfg_.take_min || d.match_len >= cfg_.confident_match)) {
             d.tier = DraftTier::Suffix;
             d.n    = ns;
@@ -354,18 +357,63 @@ CascadeDecision SuffixCascade::decide(uint32_t max_k, bool dflash2_available, bo
 }
 
 void SuffixCascade::record_outcome(const CascadeDecision& d, uint32_t accepted) {
-    if (!suffix_) return;
+    if (!drafter_) return;
     if (d.tier == DraftTier::Suffix && d.n > 0) {
         const uint32_t acc = std::min(accepted, d.n);
-        suffix_->record_outcome(d.n, acc);
+        drafter_->record_outcome(d.n, acc);
         suffix_draft_tokens_ += d.n;
         suffix_accepted_ += acc;
     } else {
-        suffix_->record_outcome(0, 0); // ticks the automaton's hysteresis cooldown
+        drafter_->record_outcome(0, 0); // ticks the automaton's hysteresis cooldown
     }
 }
 
-size_t SuffixCascade::last_match_len() const noexcept { return suffix_ ? suffix_->last_match_len() : 0u; }
+size_t SuffixCascade::last_match_len() const noexcept { return drafter_ ? drafter_->last_match_len() : 0u; }
+
+void SuffixCascade::attach_morph(armature::cache::MorphSpecDrafter* m) noexcept {
+    morph_ = m;
+    drafter_ = m != nullptr ? static_cast<SuffixAutomaton*>(m) : suffix_.get();
+}
+
+uint32_t SuffixCascade::propose_train_free(int32_t* toks, float* probs, uint32_t max_k) const {
+    max_k = std::min<uint32_t>({max_k, cfg_.max_copy_k, kMaxTokensPerStep - 1u});
+    if (drafter_ == nullptr || max_k == 0u) return 0u;
+    if (morph_ != nullptr) {
+        armature::cache::MorphGraft g[1];
+        if (morph_->propose_multi_grafts(g, max_k) == 0u) return 0u;
+        const uint32_t n = std::min(g[0].length, max_k);
+        std::copy_n(g[0].tokens.begin(), n, toks);
+        std::copy_n(g[0].probs.begin(), n, probs);
+        return n;
+    }
+    const uint32_t n = drafter_->propose(toks, max_k);
+    const bool confident = drafter_->last_match_len() >= cfg_.confident_match;
+    if (n == 0u || (n < cfg_.take_min && !confident)) return 0u;
+    std::fill_n(probs, n, confident ? 0.9f : 0.7f);
+    return n;
+}
+
+void SuffixCascade::record_train_free(uint32_t proposed, uint32_t accepted) {
+    if (drafter_ == nullptr) return;
+    accepted = std::min(accepted, proposed);
+    drafter_->record_outcome(proposed, accepted);
+    suffix_draft_tokens_ += proposed;
+    suffix_accepted_ += accepted;
+}
+
+void SuffixCascade::note_neural(uint32_t depth, uint32_t accepted) noexcept {
+    if (depth == 0u) return;
+    accepted = std::min(accepted, depth);
+    const double a = neural_depth_ > 0.0 ? 0.2 : 1.0;
+    neural_depth_ += a * (double(depth) - neural_depth_);
+    neural_accepted_ += a * (double(accepted) - neural_accepted_);
+}
+
+float SuffixCascade::neural_step_prob() const noexcept {
+    if (!(neural_depth_ > 0.0)) return 0.7f;  // no verified draft yet
+    const auto d = static_cast<uint32_t>(std::max(1L, std::lround(neural_depth_)));
+    return static_cast<float>(armature::cache::neural_step_prob_from_acceptance_rate(neural_accepted_ / neural_depth_, d));
+}
 
 void SuffixCascade::note_dflash2(uint32_t proposed, uint32_t accepted) noexcept {
     dflash2_draft_tokens_ += proposed;
