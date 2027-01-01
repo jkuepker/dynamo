@@ -98,6 +98,9 @@ enum class NcKernel : uint32_t {
     GdpProjFusedNaxReuse128x64,
     GdpWyPrepNax,
     GdpWyScanNax,
+    Bf16GemvLmHeadR4,
+    Mxfp4MoeNaxStage1Wreuse,
+    Mxfp4MoeNaxStage2Wreuse,
     Count
 };
 
@@ -174,6 +177,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_gdp_proj_fused_nax_reuse_128x64",
     "nc_gdp_wy_prep_nax",
     "nc_gdp_wy_scan_nax",
+    "nc_bf16_gemv_lm_head_r4",
+    "nc_mxfp4_moe_nax_stage1_wreuse",
+    "nc_mxfp4_moe_nax_stage2_wreuse",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -214,7 +220,7 @@ inline constexpr uint64_t nc_moe_workspace_bytes(uint32_t num_tokens, uint32_t t
            nc_align256(P * 4u) +
            nc_align256(mt_hi * 8u) +
            nc_align256(16u) +
-           nc_align256(nw * 24u);
+           nc_align256(nw * 32u);
 }
 
 // Exact greedy token comparator matching `nc_argmax_f32`: NaN -> -inf, lowest token id wins ties.
@@ -302,6 +308,9 @@ public:
     void set_w10_moe_s1_bn128(bool on) noexcept { w10_moe_s1_bn128_ = on; }
     bool w10_bf16_reuse() const noexcept { return w10_bf16_reuse_; }
     void set_w10_bf16_reuse(bool on) noexcept { w10_bf16_reuse_ = on; }
+    // Latched Round 1 kernel levers (DYNAMO_NO_NC_R1_*), mutable for unit A/B tests.
+    bool r1_moe_wreuse() const noexcept { return r1_moe_wreuse_; }
+    void set_r1_moe_wreuse(bool on) noexcept { r1_moe_wreuse_ = on; }
     uint32_t moe_nax_tile_m(uint32_t k_in, uint32_t n_inter) const noexcept {
         return (w9_moe_nax64_ && (k_in % 64u == 0u) && (n_inter % 64u == 0u)) ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7;
     }
@@ -357,7 +366,8 @@ public:
                         BufferView decay, BufferView beta, BufferView a_log, BufferView dt_bias,
                         BufferView ssm_state, uint32_t state_stride_floats, BufferView chunks, BufferView seqs,
                         BufferView workspace, BufferView out, uint32_t num_chunks, uint32_t num_seqs,
-                        uint32_t num_heads, float l2_eps) const;
+                        uint32_t num_heads, float l2_eps,
+                        uint32_t ckpt_chunk = 0u, int32_t ckpt_rec = -1, uint32_t ckpt_seq = 0u) const;
     void gdp_tape_write(MetalCommandStream& st, BufferView k, BufferView v, BufferView decay, BufferView beta,
                         BufferView tape, BufferView tok_tape, uint32_t tape_stride,
                         uint32_t num_tokens, uint32_t num_heads, uint32_t num_householder) const;
@@ -422,6 +432,9 @@ public:
                             BufferView y, BufferView d_active_rows,
                             uint32_t max_rows, uint32_t n, uint32_t k,
                             uint32_t x_stride = 0, uint32_t y_stride = 0) const;
+    void bf16_lm_head_active(MetalCommandStream& st, BufferView x, BufferView w, BufferView y,
+                             BufferView d_active_rows, uint32_t max_rows, uint32_t n, uint32_t k,
+                             uint32_t x_stride = 0, uint32_t y_stride = 0) const;
     void argmax_f32_active(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                            BufferView d_active_rows, uint32_t max_rows, uint32_t vocab, uint32_t stride = 0) const;
 
@@ -570,6 +583,7 @@ private:
     bool        w10_moe_s2_bn128_ = true;
     bool        w10_moe_s1_bn128_ = true;
     bool        w10_bf16_reuse_   = true;
+    bool        r1_moe_wreuse_    = true;
 };
 
 } // namespace dynamo::nemochonk

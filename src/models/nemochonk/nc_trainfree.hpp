@@ -112,4 +112,35 @@ inline bool nc_morph_confident_chain(uint32_t len,
     return len >= min_len && expected_accepted >= min_exp;
 }
 
+// Round 1 strengthened cost-aware MorphSpec bypass gate:
+// Compares zero-draft-cost MorphSpec chain throughput `(1 + E_morph) / verify_ms(1 + len)` against
+// live neural MTP throughput `(1 + neural_acc_ema) / (neural_draft_ms + verify_ms(1 + max_k))`
+// (same throughput margin criterion as `MorphSpecDrafter::should_bypass_neural`).
+// Prevents weak `p=0.45` k=2 chains from replacing a stronger neural MTP drafter, while still
+// allowing immediate bypass on `--spec suffix` / batch copy-only (`!has_neural_mtp`).
+inline bool nc_morph_should_bypass_neural(uint32_t len,
+                                          uint32_t max_k,
+                                          double expected_accepted,
+                                          bool has_neural_mtp,
+                                          double neural_acc_ema,
+                                          double verify_base_ms = 24.0,
+                                          double verify_per_row_ms = 2.0,
+                                          double neural_draft_ms = 6.0,
+                                          double margin = 0.05) noexcept {
+    if (len == 0u || max_k == 0u) return false;
+    if (!has_neural_mtp) return true;
+    const double e_morph  = std::isfinite(expected_accepted) ? std::max(0.0, expected_accepted) : 0.0;
+    const double e_neural = std::isfinite(neural_acc_ema) ? std::max(0.0, neural_acc_ema) : 0.0;
+    const double v_base   = (std::isfinite(verify_base_ms) && verify_base_ms > 0.0) ? verify_base_ms : 24.0;
+    const double v_row    = (std::isfinite(verify_per_row_ms) && verify_per_row_ms >= 0.0) ? verify_per_row_ms : 2.0;
+    const double d_ms     = (std::isfinite(neural_draft_ms) && neural_draft_ms >= 0.0) ? neural_draft_ms : 0.0;
+    const double m        = (std::isfinite(margin) && margin >= 0.0) ? margin : 0.05;
+
+    const double morph_step  = std::max(1e-6, v_base + v_row * double(len));
+    const double neural_step = std::max(1e-6, d_ms + v_base + v_row * double(max_k));
+    const double morph_tps   = (1.0 + e_morph) / morph_step;
+    const double neural_tps  = (1.0 + e_neural) / neural_step;
+    return morph_tps >= (1.0 + m) * neural_tps;
+}
+
 } // namespace dynamo::nemochonk

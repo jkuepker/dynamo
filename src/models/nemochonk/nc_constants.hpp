@@ -187,6 +187,12 @@ struct NcW7Flags {
     bool w10_bf16_reuse   = false; // opt-in DYNAMO_NC_W10_BF16_REUSE=1: 128x64 weight-tile reuse for BF16 NAX
     bool w10_gdp_wy       = true;  // chunk-parallel Compact-WY GDP prefill (never with strict rows-exact)
 
+    // Round 1 levers (all default ON, latched once at init; rollback via DYNAMO_NO_NC_R1_*=1).
+    bool r1_kv_only_mtp_pf = true; // KV-only MTP prefill on non-drafting rows (0-bit MTP KV)
+    bool r1_single_pass4k  = true; // mid-pass GDP checkpoint at snap target + deferred post-token-1 export
+    bool r1_moe_wreuse     = true; // BM=128 (2x64) MXFP4 MoE W-tile decode-once + packed windows (0-bit == NAX64)
+    bool r1_bf16_nosync_er = true; // zero-sync device-side `ws_active_rows_` early-reject on BF16 lm_head
+
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
         return nc_env_flag_disabled(on) && !nc_env_flag_disabled(off);
@@ -219,6 +225,11 @@ struct NcW7Flags {
         f.w10_moe_s1_bn128  = opt_in("DYNAMO_NC_W10_MOE_S1_BN128", "DYNAMO_NO_NC_W10_MOE_S1_BN128");
         f.w10_bf16_reuse    = opt_in("DYNAMO_NC_W10_BF16_REUSE", "DYNAMO_NO_NC_W10_BF16_REUSE");
         f.w10_gdp_wy        = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_GDP_WY");
+
+        f.r1_kv_only_mtp_pf = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_KV_ONLY_MTP_PF");
+        f.r1_single_pass4k  = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_SINGLE_PASS4K");
+        f.r1_moe_wreuse     = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_MOE_WREUSE");
+        f.r1_bf16_nosync_er = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_BF16_NOSYNC_ER");
         return f;
     }
 

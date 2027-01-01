@@ -85,6 +85,9 @@ public:
     int32_t  state_in_record(uint32_t slot) const noexcept;
     int32_t  current_record(uint32_t slot) const noexcept;
     int32_t  spec_record(uint32_t slot, uint32_t j) const noexcept;
+    // Dedicated unwired mid-pass prefix-cache checkpoint record (1 record total, zero wired UMA bloat).
+    int32_t  checkpoint_ssm_record() const noexcept { return ckpt_ssm_rec_; }
+    int32_t  checkpoint_conv_record() const noexcept { return ckpt_conv_rec_; }
 
     // Factor tape (see NcPoolOptions::factor_tape). GDP state then lives in one record per slot; conv history
     // still uses the swapped records above.
@@ -106,6 +109,7 @@ public:
     // `n_tokens` must be > 0, <= max_model_len, and an exact multiple of `page_tokens()`.
     size_t   prefix_snapshot_bytes(uint32_t n_tokens) const noexcept;
     Status   export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<uint8_t> out) const;
+    Status   export_checkpoint_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<uint8_t> out) const;
     Status   import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<const uint8_t> data);
 
     // In-memory snapshots: private copy of the GDP + conv record, shared references to the DSA pages.
@@ -114,6 +118,9 @@ public:
     // `tokens.size()` must be page-aligned and equal to the slot's committed length.
     Status   capture_snapshot(uint32_t slot, std::span<const int32_t> tokens,
                               const armature::cache::RecurrentEntryMeta& meta, bool pinned);
+    // Mid-pass checkpoint variant: reads GDP SSM/Conv from the checkpoint record; `tokens.size() <= seq_len`.
+    Status   capture_checkpoint_snapshot(uint32_t slot, std::span<const int32_t> tokens,
+                                         const armature::cache::RecurrentEntryMeta& meta, bool pinned);
     // Longest stored prefix of `tokens` with at most `max_match` tokens (0 = none).
     size_t   find_snapshot(std::span<const int32_t> tokens, size_t max_match) const;
     // Resets `slot` and restores the snapshot of exactly `tokens`.
@@ -163,7 +170,12 @@ private:
 
     size_t state_bytes() const noexcept;
     void   copy_state_out(const Slot& s, uint32_t slot, uint8_t* dst) const noexcept;
+    void   copy_state_records_out(int32_t ssm_rec, int32_t conv_rec, uint8_t* dst) const noexcept;
     void   copy_state_in(const Slot& s, uint32_t slot, const uint8_t* src) noexcept;
+    Status export_prefix_snapshot_from(uint32_t slot, uint32_t n_tokens, int32_t ssm_rec, int32_t conv_rec,
+                                       bool exact_len, std::span<uint8_t> out) const;
+    Status capture_snapshot_from(uint32_t slot, std::span<const int32_t> tokens, int32_t ssm_rec, int32_t conv_rec,
+                                 bool exact_len, const armature::cache::RecurrentEntryMeta& meta, bool pinned);
     void   copy_page(int32_t src, int32_t dst) noexcept;
     int32_t* page_row(uint32_t slot) const noexcept;
     int32_t alloc_page();  // evicts snapshots when the free list is empty; -1 when exhausted
@@ -182,6 +194,8 @@ private:
     uint32_t num_pages_          = 0;
     uint32_t spec_per_slot_      = 0;
     uint32_t total_records_      = 0;
+    int32_t  ckpt_ssm_rec_       = -1;
+    int32_t  ckpt_conv_rec_      = -1;
 
     uint32_t num_gdp_             = 0;
     uint32_t num_dsa_total_       = 0;

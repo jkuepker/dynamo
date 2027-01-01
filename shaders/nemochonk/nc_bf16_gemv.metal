@@ -15,12 +15,13 @@ static inline void nc_bf16_gemv_impl(
     constant NcGemvParams& p,
     uint2                  tg,
     uint                   sg,
-    uint                   lane)
+    uint                   lane,
+    uint                   eff_rows)
 {
     const uint n0 = (tg.x * SG + sg) * NR;
     const uint r0 = tg.y * RMAX;
-    if (n0 >= p.n || r0 >= p.rows) return;
-    const uint R = min(RMAX, p.rows - r0);
+    if (n0 >= p.n || r0 >= eff_rows) return;
+    const uint R = min(RMAX, eff_rows - r0);
     const uint nr = min(NR, p.n - n0);
     const uint kv = p.k >> 3;
     const uint k_rem = p.k & 7u;
@@ -106,7 +107,7 @@ kernel void nc_bf16_gemv_r1(
     uint                   sg   [[simdgroup_index_in_threadgroup]],
     uint                   lane [[thread_index_in_simdgroup]])
 {
-    nc_bf16_gemv_impl<1u, 4u, 8u>(x, w, y, p, tg, sg, lane);
+    nc_bf16_gemv_impl<1u, 4u, 8u>(x, w, y, p, tg, sg, lane, p.rows);
 }
 
 // Monomorphic R <= 4 (and tiled arbitrary R) variant: Grid (ceil(N / 16), ceil(rows / 4)) x 256 threads
@@ -119,7 +120,24 @@ kernel void nc_bf16_gemv_r4(
     uint                   sg   [[simdgroup_index_in_threadgroup]],
     uint                   lane [[thread_index_in_simdgroup]])
 {
-    nc_bf16_gemv_impl<4u, 2u, 8u>(x, w, y, p, tg, sg, lane);
+    nc_bf16_gemv_impl<4u, 2u, 8u>(x, w, y, p, tg, sg, lane, p.rows);
+}
+
+// Round 1 device-predicated `d_active_rows` BF16 LM head GEMV (`DYNAMO_NO_NC_R1_BF16_NOSYNC_ER=1` rollback):
+//   Reads `eff_rows = clamp(d_active_rows[0], 1, p.rows)` on-device, eliminating the mid-verify CPU sync!
+//   Grid: (ceil(N / 16), ceil(rows / 4)) x 256 threads (0-bit identical to `nc_bf16_gemv_{r1,r4}`)
+kernel void nc_bf16_gemv_lm_head_r4(
+    device const ushort*   x             [[buffer(0)]],
+    device const ushort*   w             [[buffer(1)]],
+    device void*           y             [[buffer(2)]],
+    device const uint*     d_active_rows [[buffer(3)]],
+    constant NcGemvParams& p             [[buffer(4)]],
+    uint2                  tg            [[threadgroup_position_in_grid]],
+    uint                   sg            [[simdgroup_index_in_threadgroup]],
+    uint                   lane          [[thread_index_in_simdgroup]])
+{
+    const uint eff_rows = (p.rows == 0u) ? 0u : min(p.rows, max(1u, d_active_rows[0]));
+    nc_bf16_gemv_impl<4u, 2u, 8u>(x, w, y, p, tg, sg, lane, eff_rows);
 }
 
 // ---------------------------------------------------------------------------------------------------------

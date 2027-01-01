@@ -36,9 +36,10 @@ typedef float    nc_f32;
 #define NC_ROUTER_MAX_E      512u
 #define NC_ROUTER_MAX_TOPK   32u
 #define NC_IDX_MAX_HEADS     8u
-#define NC_MOE_NAX_TILE_M    64u
-#define NC_MOE_NAX_TILE_M_W7 32u
-#define NC_MAX_LM_SEEDS      64u
+#define NC_MOE_NAX_TILE_M        64u
+#define NC_MOE_NAX_TILE_M_W7     32u
+#define NC_MOE_NAX_TILE_M_WREUSE 128u
+#define NC_MAX_LM_SEEDS          64u
 
 // W10 Compact-WY GDP prefill (`nc_gdp_wy_prefill_nax.metal`): dk = 128, dv = 64, 3 reflections only.
 #define NC_GDP_WY_CHUNK      16u
@@ -166,16 +167,16 @@ struct NcMoeParams {
     nc_u32 bn128_mask;          // W10: bit 0 = stage 1, bit 1 = stage 2 use 128-wide N tiles (sizes indirect args)
 };
 
-// W10 Compact-WY GDP prefill
+// W10 Compact-WY GDP prefill (+ R1 mid-pass prefix-cache checkpoint dump)
 struct NcGdpWyParams {
     nc_u32 num_chunks;
     nc_u32 num_seqs;
     nc_u32 num_heads;
     nc_u32 state_stride_floats;
     nc_f32 l2_eps;
-    nc_u32 _pad0;
-    nc_u32 _pad1;
-    nc_u32 _pad2;
+    nc_u32 ckpt_chunk;          // R1: 1-based chunk index (ci + 1 == ckpt_chunk) to dump S (0 = none)
+    nc_i32 ckpt_rec;            // R1: state record index for mid-pass checkpoint (-1 = none)
+    nc_u32 ckpt_seq;            // R1: sequence index (tg.z == ckpt_seq) that writes checkpoint
 };
 
 // W7 fused GDP input projections: six [n_i, k] weights share one X; q | k | v land in one packed row.

@@ -377,6 +377,18 @@ kernel void nc_gdp_wy_scan_nax(
             op3.run(tVhi, tK, st);
             op3.run(tVlo, tK, st);
         }
+
+        // R1 single-pass prefix-cache mid-chunk checkpoint: dump FP32 state S at the exact 16-row WY boundary
+        // without splitting the prompt into two passes or reloading state from memory.
+        if (p.ckpt_rec >= 0 && tg.z == p.ckpt_seq && (ci + 1u) == p.ckpt_chunk) {
+            const ulong cb = ulong(uint(p.ckpt_rec)) * p.state_stride_floats + head_off;
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < st.get_capacity(); ++i) {
+                if (!st.is_valid_element(i)) continue;
+                const auto c = st.get_multidimensional_index(i);
+                state[cb + uint(c[1]) * NC_GDP_DK + sg * 32u + uint(c[0])] = st[i];
+            }
+        }
     }
 
     if (seq.w >= 0) {

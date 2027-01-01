@@ -123,6 +123,7 @@ Status NcKernels::init(MetalDevice& dev, const EngineConfig& cfg) {
     w10_moe_s2_bn128_ = f.w10_moe_s2_bn128;
     w10_moe_s1_bn128_ = f.w10_moe_s1_bn128;
     w10_bf16_reuse_   = f.w10_bf16_reuse;
+    r1_moe_wreuse_    = f.r1_moe_wreuse;
     ready_ = true;
     return Status::Ok();
 }
@@ -234,9 +235,11 @@ void NcKernels::gdp_wy_prefill(MetalCommandStream& st, BufferView q, BufferView 
                                BufferView decay, BufferView beta, BufferView a_log, BufferView dt_bias,
                                BufferView ssm_state, uint32_t state_stride_floats, BufferView chunks, BufferView seqs,
                                BufferView workspace, BufferView out, uint32_t num_chunks, uint32_t num_seqs,
-                               uint32_t num_heads, float l2_eps) const {
+                               uint32_t num_heads, float l2_eps,
+                               uint32_t ckpt_chunk, int32_t ckpt_rec, uint32_t ckpt_seq) const {
     if (num_chunks == 0 || num_seqs == 0) return;
-    const NcGdpWyParams p{num_chunks, num_seqs, num_heads, state_stride_floats, l2_eps, 0u, 0u, 0u};
+    const NcGdpWyParams p{num_chunks, num_seqs, num_heads, state_stride_floats, l2_eps,
+                          ckpt_chunk, ckpt_rec, ckpt_seq};
     const BufferView prep_bufs[8] = {q, k, decay, beta, a_log, dt_bias, chunks, workspace};
     st.dispatch_threadgroups(pipe(NcKernel::GdpWyPrepNax), num_chunks, num_heads, 1u,
                              128u, 1u, 1u, prep_bufs, 8u, &p, sizeof(p));
@@ -470,6 +473,18 @@ void NcKernels::fp8_lm_head_active(MetalCommandStream& st, BufferView x, BufferV
     }
 }
 
+void NcKernels::bf16_lm_head_active(MetalCommandStream& st, BufferView x, BufferView w, BufferView y,
+                                    BufferView d_active_rows, uint32_t max_rows, uint32_t n, uint32_t k,
+                                    uint32_t x_stride, uint32_t y_stride) const {
+    if (max_rows == 0 || n == 0) return;
+    const uint32_t xs = (x_stride != 0u) ? x_stride : k;
+    const uint32_t ys = (y_stride != 0u) ? y_stride : n;
+    const BufferView bufs[4] = {x, w, y, d_active_rows};
+    NcGemvParams p{n, k, max_rows, xs, ys, 1u, 0u, 0u};
+    st.dispatch_threadgroups(pipe(NcKernel::Bf16GemvLmHeadR4), ceil_div(n, 16u), ceil_div(max_rows, 4u), 1u,
+                             256u, 1u, 1u, bufs, 4u, &p, sizeof(p));
+}
+
 void NcKernels::argmax_f32_active(MetalCommandStream& st, BufferView logits, BufferView out_ids,
                                   BufferView d_active_rows, uint32_t max_rows, uint32_t vocab, uint32_t stride) const {
     if (max_rows == 0) return;
@@ -539,18 +554,34 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     const uint32_t P = num_tokens * topk;
     const bool can_nax   = use_nax && moe_nax_eligible(num_tokens, k_in, n_inter, strict_rows_exact);
     const bool use_nax64 = can_nax && w9_moe_nax64_ && (k_in % 64u == 0u) && (n_inter % 64u == 0u);
-    const uint32_t tile_m = use_nax64 ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7;
-    const uint32_t max_tiles = nc_moe_max_tiles(num_tokens, topk, E, tile_m);
-
-    // Wave 10 split-plane path: `inter` = BF16 hi plane + lo plane (same total bytes as the ushort2 layout).
+    // Wave 10 opt-in split-plane path takes precedence when explicitly enabled (`DYNAMO_NC_W10_MOE_S2_BN128=1`).
     const bool use_split = use_nax64 && w10_moe_s2_bn128_ && (k_in % 128u == 0u);
     const bool s1_bn128  = use_split && w10_moe_s1_bn128_ && (n_inter % 128u == 0u);
-    const uint32_t bn_mask = (s1_bn128 ? 1u : 0u) | (use_split ? 2u : 0u);
+    // Round 1 W-reuse path: BM=128 (2 x 64 M-tiles per decoded W tile) + packed pair windows (`win_tiles >= 4`).
+    const bool use_wreuse = use_nax64 && !use_split && r1_moe_wreuse_ && (win_tiles == 0u || win_tiles >= 4u);
+
+    const uint32_t tile_m      = use_wreuse ? NC_MOE_NAX_TILE_M_WREUSE
+                                            : (use_nax64 ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7);
+    const uint32_t max_tiles   = nc_moe_max_tiles(num_tokens, topk, E, tile_m);
+    const uint32_t max_tiles64 = nc_moe_max_tiles(num_tokens, topk, E, NC_MOE_NAX_TILE_M);
+    const uint32_t max_tiles32 = nc_moe_max_tiles(num_tokens, topk, E, NC_MOE_NAX_TILE_M_W7);
+    const uint32_t bn_mask     = use_wreuse ? 4u : ((s1_bn128 ? 1u : 0u) | (use_split ? 2u : 0u));
     if (!can_nax) win_tiles = 0u;  // the rows-exact path indexes `inter` by pair
-    const uint32_t num_windows = win_tiles == 0u ? 1u : ceil_div(max_tiles, win_tiles);
+    // For `use_wreuse`, `win_tiles` is in 64-row units (`R_win = win_tiles * 64` actual pairs/window) so it always
+    // fits inside caller workspaces sized with `nc_moe_workspace_bytes(..., NC_MOE_NAX_TILE_M)`.
+    const uint32_t win_unit    = use_wreuse ? NC_MOE_NAX_TILE_M : tile_m;
+    const uint32_t win_cap_mt  = use_wreuse ? max_tiles64 : max_tiles;
+    const uint32_t ind_stride  = use_wreuse ? 32u : 24u;
+    const uint32_t nwin_alloc  = win_tiles == 0u ? 1u : ceil_div(std::max(max_tiles, max_tiles32), win_tiles);
+    uint32_t       num_windows = win_tiles == 0u ? 1u : ceil_div(max_tiles, win_tiles);
+    if (use_wreuse && win_tiles > 0u) {
+        const uint32_t r_win = win_tiles * NC_MOE_NAX_TILE_M;
+        const uint32_t step  = r_win - NC_MOE_NAX_TILE_M_WREUSE + 1u;
+        num_windows = std::min(nwin_alloc, std::max(1u, ceil_div(P, step)));
+    }
     const uint64_t inter_rows  = win_tiles == 0u
                                      ? uint64_t(P)
-                                     : uint64_t(std::min(win_tiles, max_tiles)) * tile_m;
+                                     : uint64_t(std::min(win_tiles, win_cap_mt)) * win_unit;
 
     const uint64_t inter_bytes  = nc_align256(inter_rows * n_inter * 4u);
     const uint64_t part_bytes   = nc_align256(uint64_t(P) * k_in * 4u);
@@ -565,7 +596,8 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     const BufferView sorted_v = workspace.slice(cur, sorted_bytes); cur += sorted_bytes;
     const BufferView tiles_v  = workspace.slice(cur, tiles_bytes);  cur += tiles_bytes;
     const BufferView meta_v   = workspace.slice(cur, 16u);          cur += nc_align256(16u);
-    const BufferView ind_v    = win_tiles == 0u ? meta_v : workspace.slice(cur, uint64_t(num_windows) * 24u);
+    const BufferView ind_v    = win_tiles == 0u ? meta_v
+                                                : workspace.slice(cur, uint64_t(nwin_alloc) * ind_stride);
 
     NcMoeParams p{num_tokens, E, topk, k_in, n_inter, clamp_scale, max_tiles, win_tiles, 0u,
                   s2_single_pass ? 1u : 0u, tile_m, bn_mask};
@@ -584,20 +616,28 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
         const BufferView s2_old[8] = {inter_v, w2.blocks, w2.scales, offs_v, sorted_v, tiles_v, meta_v, part_v};
         const BufferView s1_new[9] = {x_bf16, w1.blocks, w1.scales, offs_v, sorted_v, tiles_v, meta_v, hi_v, lo_v};
         const BufferView s2_new[9] = {hi_v, w2.blocks, w2.scales, offs_v, sorted_v, tiles_v, meta_v, lo_v, part_v};
-        const BufferView* s1_bufs = use_split ? s1_new : s1_old;
-        const BufferView* s2_bufs = use_split ? s2_new : s2_old;
-        const uint32_t    nbufs   = use_split ? 9u : 8u;
-        const NcKernel s1_k = use_split ? (s1_bn128 ? NcKernel::Mxfp4MoeNaxStage1Bn128 : NcKernel::Mxfp4MoeNaxStage1Split)
-                                        : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage1 : NcKernel::Mxfp4MoeNaxStage1W7);
-        const NcKernel s2_k = use_split ? NcKernel::Mxfp4MoeNaxStage2Bn128
-                                        : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage2 : NcKernel::Mxfp4MoeNaxStage2W7);
+        const BufferView s1_wr[9]  = {x_bf16, w1.blocks, w1.scales, offs_v, sorted_v, tiles_v, meta_v, inter_v, ind_v};
+        const BufferView s2_wr[9]  = {inter_v, w2.blocks, w2.scales, offs_v, sorted_v, tiles_v, meta_v, part_v, ind_v};
+        const BufferView* s1_bufs = use_wreuse ? s1_wr : (use_split ? s1_new : s1_old);
+        const BufferView* s2_bufs = use_wreuse ? s2_wr : (use_split ? s2_new : s2_old);
+        const uint32_t    nbufs   = (use_wreuse || use_split) ? 9u : 8u;
+        const NcKernel s1_k = use_wreuse
+            ? NcKernel::Mxfp4MoeNaxStage1Wreuse
+            : (use_split ? (s1_bn128 ? NcKernel::Mxfp4MoeNaxStage1Bn128 : NcKernel::Mxfp4MoeNaxStage1Split)
+                         : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage1 : NcKernel::Mxfp4MoeNaxStage1W7));
+        const NcKernel s2_k = use_wreuse
+            ? NcKernel::Mxfp4MoeNaxStage2Wreuse
+            : (use_split ? NcKernel::Mxfp4MoeNaxStage2Bn128
+                         : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage2 : NcKernel::Mxfp4MoeNaxStage2W7));
         // `inter` is reused by every window, so stage 2 of window w must finish before stage 1 of w + 1.
         for (uint32_t w = 0; w < num_windows; ++w) {
-            p.win_base = w * win_tiles;
-            const uint32_t ty = win_tiles == 0u ? max_tiles : std::min(win_tiles, max_tiles - p.win_base);
+            p.win_base = use_wreuse ? w : (w * win_tiles);
+            const uint32_t ty = use_wreuse
+                ? max_tiles
+                : (win_tiles == 0u ? max_tiles : std::min(win_tiles, max_tiles - p.win_base));
             auto launch = [&](NcKernel k, const BufferView* bufs, uint32_t gx, uint64_t ind_off) {
                 if (indirect && win_tiles != 0u) {
-                    st.dispatch_threadgroups_indirect(pipe(k), ind_v.gpu_addr + uint64_t(w) * 24u + ind_off,
+                    st.dispatch_threadgroups_indirect(pipe(k), ind_v.gpu_addr + uint64_t(w) * ind_stride + ind_off,
                                                       128u, 1u, 1u, bufs, nbufs, &p, sizeof(p));
                 } else {
                     st.dispatch_threadgroups(pipe(k), gx, ty, 1u, 128u, 1u, 1u, bufs, nbufs, &p, sizeof(p));

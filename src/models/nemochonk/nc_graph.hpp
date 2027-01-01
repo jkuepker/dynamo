@@ -31,6 +31,7 @@ struct NcSeqInput {
     bool                     verify      = false;  // speculative verify (writes row j>=1 into spec record j-1)
     std::span<const int32_t> seed_hints{};         // optional recent token IDs for early-reject lm_head seeds
     bool                     no_early_reject = false;  // host will bias logits, so unbiased pruning is unsound
+    uint32_t                 checkpoint_tokens = 0;    // R1: if 0 < k < tokens.size(), dump GDP state after row k-1
 };
 
 struct NcLogitRow {
@@ -123,6 +124,8 @@ public:
     uint64_t early_reject_saved_rows() const noexcept { return early_reject_saved_rows_; }
     const NcProfiler& profiler() const noexcept { return prof_; }
     const NcW7Flags&  w7_flags() const noexcept { return w7_; }
+    void              set_r1_kv_only_mtp_pf(bool on) noexcept { w7_.r1_kv_only_mtp_pf = on; }
+    void              set_r1_bf16_nosync_er(bool on) noexcept { w7_.r1_bf16_nosync_er = on; }
     void     reset_research_stats() noexcept {
         early_reject_checks_     = 0;
         early_reject_triggers_   = 0;
@@ -137,17 +140,23 @@ private:
     // Encodes one MTP block pass over the T descriptor rows at `desc_off_`, reading token ids from `tok_ids` and
     // writing R_draft greedy ids to `argmax_out`. `prev_rows` = valid rows of ws_mtp_hnext_ on entry.
     void encode_mtp_step(BufferView tok_ids, uint32_t T, uint32_t prev_rows, uint32_t max_ctx,
-                         uint32_t R_draft, BufferView argmax_out, bool exact_rows);
+                         uint32_t R_draft, BufferView argmax_out, bool exact_rows, bool kv_only_draft = false);
     BufferView desc_rows(const MetalBuffer& b, uint32_t row0 = 0u) const noexcept {
         return b.view(uint64_t(desc_off_ + row0) * 4u);
     }
+    void encode_dsa_kv_only(const NcBlockWeights& bw,
+                            uint32_t dsa_ordinal,
+                            BufferView x_in,
+                            uint32_t T,
+                            bool exact_rows);
     void encode_dsa_block(const NcBlockWeights& bw,
                           uint32_t dsa_ordinal,
                           BufferView x_in,
                           BufferView out_buf,
                           uint32_t T,
                           uint32_t max_ctx,
-                          bool exact_rows);
+                          bool exact_rows,
+                          bool write_kv = true);
     void encode_shortcut_moe(const NcBlockWeights& bw,
                              BufferView sc_norm_in,
                              BufferView ffn_norm_in,
@@ -222,9 +231,10 @@ private:
     std::vector<uint32_t> mtp_prev_last_;
 
     // Row descriptors past `desc_chain0_` belong to chained MTP depths, which share one command buffer.
-    bool     moe_force_simt_ = false;
-    uint32_t desc_off_    = 0;
-    uint32_t desc_chain0_ = 0;
+    bool     moe_force_simt_  = false;
+    uint32_t desc_off_        = 0;
+    uint32_t desc_chain0_     = 0;
+    uint32_t desc_draft_meta0_ = 0;
 
     // Factor-tape descriptors and the INT4 draft head (absent when its flag is off)
     MetalBuffer desc_ssm_in_, desc_ssm_out_, desc_tok_tape_, desc_replay_;
