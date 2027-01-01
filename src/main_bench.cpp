@@ -14,6 +14,7 @@
 // (Qwen4Engine::dump_nd16_rollout, reached through family() == Qwen4 + static_cast; no RTTI, no Metal types).
 #include "models/qwen4/qwen4_graph.hpp"
 #include "server/cli_parse.hpp"
+#include "bench_metrics.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -526,6 +527,11 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
 
 struct RunOutcome {
     dynamo::RequestMetrics metrics{};
+    Clock::time_point first_tok_tp{};
+    Clock::time_point second_tok_tp{};
+    Clock::time_point end_tp{};
+    bool has_first_tok_tp = false;
+    bool has_second_tok_tp = false;
     double ttft_ms = 0.0;
     double total_ms = 0.0;
     double prefill_tok_s = 0.0;
@@ -574,7 +580,10 @@ RunOutcome run_sync_request(dynamo::Engine& engine,
 
     const auto t_start = Clock::now();
     std::atomic<bool> saw_first{false};
+    std::atomic<bool> saw_second{false};
     auto ttft_ms = std::make_shared<std::atomic<double>>(0.0);
+    auto first_tp_ns = std::make_shared<std::atomic<int64_t>>(0);
+    auto second_tp_ns = std::make_shared<std::atomic<int64_t>>(0);
     auto gen_cnt = std::make_shared<std::atomic<uint32_t>>(0);
     auto completed = std::make_shared<std::atomic<bool>>(false);
     auto tok_mu = std::make_shared<std::mutex>();
@@ -582,25 +591,50 @@ RunOutcome run_sync_request(dynamo::Engine& engine,
 
     const dynamo::Status st = engine.submit(
         std::move(req),
-        [&, t_start, ttft_ms, gen_cnt, completed, tok_mu, collected_tokens](
+        [&, t_start, ttft_ms, first_tp_ns, second_tp_ns, gen_cnt, completed, tok_mu, collected_tokens](
             const dynamo::TokenStreamEvent& ev) {
             if (!ev.token_ids.empty()) {
+                const auto now_tp = Clock::now();
+                const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           now_tp.time_since_epoch())
+                                           .count();
+                const uint32_t prev_cnt = gen_cnt->fetch_add(static_cast<uint32_t>(ev.token_ids.size()));
                 bool expected = false;
                 if (saw_first.compare_exchange_strong(expected, true)) {
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+                    const double ms = std::chrono::duration<double, std::milli>(now_tp - t_start).count();
+                    first_tp_ns->store(now_ns);
                     ttft_ms->store(ms);
                 }
-                gen_cnt->fetch_add(static_cast<uint32_t>(ev.token_ids.size()));
+                if (prev_cnt + static_cast<uint32_t>(ev.token_ids.size()) >= 2u) {
+                    bool exp2 = false;
+                    if (saw_second.compare_exchange_strong(exp2, true)) {
+                        second_tp_ns->store(now_ns);
+                    }
+                }
                 std::lock_guard<std::mutex> lk(*tok_mu);
                 collected_tokens->insert(collected_tokens->end(), ev.token_ids.begin(), ev.token_ids.end());
             }
             if (ev.finish_reason != dynamo::FinishReason::None) {
                 bool was_done = completed->exchange(true);
                 if (!was_done) {
+                    const auto end_tp = Clock::now();
                     RunOutcome out;
                     out.metrics = ev.metrics;
-                    out.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
-                    out.ttft_ms = saw_first.load() ? ttft_ms->load() : out.total_ms;
+                    out.end_tp = end_tp;
+                    out.has_first_tok_tp = saw_first.load();
+                    out.has_second_tok_tp = saw_second.load();
+                    if (out.has_first_tok_tp) {
+                        out.first_tok_tp = Clock::time_point(std::chrono::nanoseconds(first_tp_ns->load()));
+                    } else {
+                        out.first_tok_tp = end_tp;
+                    }
+                    if (out.has_second_tok_tp) {
+                        out.second_tok_tp = Clock::time_point(std::chrono::nanoseconds(second_tp_ns->load()));
+                    } else {
+                        out.second_tok_tp = out.first_tok_tp;
+                    }
+                    out.total_ms = std::chrono::duration<double, std::milli>(end_tp - t_start).count();
+                    out.ttft_ms = out.has_first_tok_tp ? ttft_ms->load() : out.total_ms;
                     out.generated_tokens = std::max(ev.metrics.completion_tokens, gen_cnt->load());
                     {
                         std::lock_guard<std::mutex> lk(*tok_mu);
@@ -1038,6 +1072,7 @@ struct BenchCli {
     int dflash_tree = -1; // -1 = auto/env, 0 = chain, 1 = tree
     std::vector<uint32_t> sizes = {128, 1024, 4096, 16384};
     bool sizes_explicit = false;
+    bool ram_cache_explicit = false;
     std::vector<uint32_t> concurrency = {1};
     uint32_t gen_tokens = 128;
     uint32_t reps = 3;
@@ -1169,6 +1204,9 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.ssd_cache_dir = need(i, "--ssd-cache-dir");
         } else if (a == "--ssd-cache-gb") {
             c.engine_cfg.ssd_cache_max_bytes = cli_gib_bytes("--ssd-cache-gb", need(i, "--ssd-cache-gb"));
+        } else if (a == "--ram-cache-gb") {
+            c.engine_cfg.ram_cache_max_bytes = cli_gib_bytes("--ram-cache-gb", need(i, "--ram-cache-gb"));
+            c.ram_cache_explicit = true;
         } else if (a == "--kv-dtype") {
             c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
         } else if (a == "--spec") {
@@ -1441,7 +1479,7 @@ BenchCli parse_cli(int argc, char** argv) {
         const uint64_t min_pages = pages_per_seq * static_cast<uint64_t>(max_conc) + 16ULL;
         const uint64_t approx_page_bytes = static_cast<uint64_t>(page_toks) * 32768ULL; // 8 MiB at 256 toks BF16
         const uint64_t min_ram_bytes = min_pages * approx_page_bytes;
-        if (c.engine_cfg.ram_cache_max_bytes < min_ram_bytes) {
+        if (!c.ram_cache_explicit && c.engine_cfg.ram_cache_max_bytes < min_ram_bytes) {
             c.engine_cfg.ram_cache_max_bytes = min_ram_bytes;
         }
     }
@@ -1685,10 +1723,8 @@ int run_speed_sweep(dynamo::Engine& engine, const BenchCli& cli) {
                         return run_sync_request(engine, rid, std::move(prompt), sp);
                     }));
                 }
-                double sum_ttft_ms = 0.0;
-                double max_ttft_ms = 0.0;
-                double sum_stream_decode_tok_s = 0.0;
-                uint64_t total_gen_tokens = 0;
+                std::vector<dynamo::bench::StreamDecodeSample> samples;
+                samples.reserve(conc);
                 uint64_t total_proposed = 0;
                 uint64_t total_accepted = 0;
                 uint64_t total_steps = 0;
@@ -1699,30 +1735,50 @@ int run_speed_sweep(dynamo::Engine& engine, const BenchCli& cli) {
                                   << "): " << r.error << "\n";
                         return 5;
                     }
-                    sum_ttft_ms += r.ttft_ms;
-                    max_ttft_ms = std::max(max_ttft_ms, r.ttft_ms);
-                    sum_stream_decode_tok_s += r.decode_tok_s;
-                    total_gen_tokens += r.generated_tokens;
+                    dynamo::bench::StreamDecodeSample s{};
+                    s.first_tok_ms =
+                        std::chrono::duration<double, std::milli>(r.first_tok_tp - batch_t0).count();
+                    s.second_tok_ms =
+                        std::chrono::duration<double, std::milli>(r.second_tok_tp - batch_t0).count();
+                    s.has_second_tok = r.has_second_tok_tp;
+                    s.end_ms =
+                        std::chrono::duration<double, std::milli>(r.end_tp - batch_t0).count();
+                    s.decode_ms = (r.metrics.decode_ms > 0.0)
+                                      ? r.metrics.decode_ms
+                                      : std::max(0.0, r.total_ms - r.ttft_ms);
+                    s.ttft_ms = r.ttft_ms;
+                    s.decode_tok_s = r.decode_tok_s;
+                    s.generated_tokens = r.generated_tokens;
+                    samples.push_back(s);
                     total_proposed += r.metrics.spec_proposed;
                     total_accepted += r.metrics.spec_accepted;
                     total_steps += r.metrics.spec_steps;
                 }
                 const double wall_ms =
                     std::chrono::duration<double, std::milli>(Clock::now() - batch_t0).count();
-                const double mean_ttft_ms = sum_ttft_ms / static_cast<double>(conc);
-                const double mean_stream_decode = sum_stream_decode_tok_s / static_cast<double>(conc);
-                const double agg_throughput_tok_s =
-                    (wall_ms > 0.0) ? (1000.0 * static_cast<double>(total_gen_tokens) / wall_ms) : 0.0;
+                const auto bm = dynamo::bench::compute_concurrent_batch_metrics(samples, wall_ms);
+                const auto msnap = engine.metrics_snapshot();
                 const SpecTelemetry cst = compute_spec_telemetry(
                     static_cast<uint32_t>(total_proposed),
                     static_cast<uint32_t>(total_accepted),
                     static_cast<uint32_t>(total_steps));
 
                 std::cout << "concurrency=" << conc << " size=" << sz << " rep=" << rep
-                          << " mean_ttft=" << std::fixed << std::setprecision(2) << mean_ttft_ms << "ms"
-                          << " max_ttft=" << max_ttft_ms << "ms"
-                          << " stream_decode=" << std::setprecision(1) << mean_stream_decode << "tok/s"
-                          << " agg_decode=" << agg_throughput_tok_s << "tok/s"
+                          << " mean_ttft=" << std::fixed << std::setprecision(2) << bm.mean_ttft_ms << "ms"
+                          << " max_ttft=" << bm.max_ttft_ms << "ms"
+                          << " steady_win=" << bm.steady_decode_window_ms << "ms"
+                          << " decode_win=" << bm.decode_window_ms << "ms"
+                          << " wall=" << bm.wall_ms << "ms"
+                          << " steady_c=" << bm.steady_eff_active_c
+                          << " eff_c=" << bm.eff_active_decode_c
+                          << " steady_stream=" << std::setprecision(1) << bm.steady_stream_decode_tok_s << "tok/s"
+                          << " steady_agg=" << bm.steady_agg_decode_tok_s << "tok/s"
+                          << " stream_decode=" << bm.mean_stream_decode_tok_s << "tok/s"
+                          << " agg_decode=" << bm.agg_decode_tok_s << "tok/s"
+                          << " e2e_tok_s=" << bm.e2e_gen_tok_s << "tok/s"
+                          << " kv_pages=" << msnap.kv_pages_used << "/" << msnap.kv_pages_total
+                          << " ssd_hits=" << msnap.ssd_cache_hits_total
+                          << " ssd_read_bytes=" << msnap.ssd_cache_read_bytes_tot
                           << " spec_acc=" << cst.spec_accepted << "/" << cst.spec_proposed
                           << " spec_steps=" << cst.spec_steps
                           << " avg_draft_k=" << std::setprecision(2) << cst.avg_draft_k
@@ -1734,12 +1790,25 @@ int run_speed_sweep(dynamo::Engine& engine, const BenchCli& cli) {
                 conc_json << "    {\"concurrency\":" << conc
                           << ",\"prompt_tokens\":" << sz
                           << ",\"rep\":" << rep
-                          << ",\"wall_ms\":" << wall_ms
-                          << ",\"mean_ttft_ms\":" << mean_ttft_ms
-                          << ",\"max_ttft_ms\":" << max_ttft_ms
-                          << ",\"mean_stream_decode_tok_s\":" << mean_stream_decode
-                          << ",\"agg_decode_tok_s\":" << agg_throughput_tok_s
-                          << ",\"total_generated_tokens\":" << total_gen_tokens
+                          << ",\"wall_ms\":" << bm.wall_ms
+                          << ",\"decode_window_ms\":" << bm.decode_window_ms
+                          << ",\"steady_decode_window_ms\":" << bm.steady_decode_window_ms
+                          << ",\"eff_active_decode_c\":" << bm.eff_active_decode_c
+                          << ",\"steady_eff_active_c\":" << bm.steady_eff_active_c
+                          << ",\"mean_ttft_ms\":" << bm.mean_ttft_ms
+                          << ",\"max_ttft_ms\":" << bm.max_ttft_ms
+                          << ",\"mean_stream_decode_tok_s\":" << bm.mean_stream_decode_tok_s
+                          << ",\"weighted_stream_decode_tok_s\":" << bm.weighted_stream_decode_tok_s
+                          << ",\"agg_decode_tok_s\":" << bm.agg_decode_tok_s
+                          << ",\"steady_stream_decode_tok_s\":" << bm.steady_stream_decode_tok_s
+                          << ",\"steady_agg_decode_tok_s\":" << bm.steady_agg_decode_tok_s
+                          << ",\"e2e_gen_tok_s\":" << bm.e2e_gen_tok_s
+                          << ",\"kv_pages_used\":" << msnap.kv_pages_used
+                          << ",\"kv_pages_total\":" << msnap.kv_pages_total
+                          << ",\"ssd_cache_hits_total\":" << msnap.ssd_cache_hits_total
+                          << ",\"ssd_cache_read_bytes_total\":" << msnap.ssd_cache_read_bytes_tot
+                          << ",\"total_generated_tokens\":" << bm.total_generated_tokens
+                          << ",\"total_decode_tokens\":" << bm.total_decode_tokens
                           << ",\"spec_proposed\":" << cst.spec_proposed
                           << ",\"spec_accepted\":" << cst.spec_accepted
                           << ",\"spec_steps\":" << cst.spec_steps
