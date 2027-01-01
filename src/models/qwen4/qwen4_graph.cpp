@@ -9040,6 +9040,10 @@ struct Qwen4Engine::Impl {
         flush_deferred();  // R2: a new sequence sees every finished request's prefix and may need its slot
         if (fail_next_acquire.exchange(false)) return Status::Err(ErrorCode::Busy, "qwen4: injected acquire failure");
         Status as = mgr->acquire_slot(seq_id, kv);
+        if ((!as.ok() || *kv == nullptr) && !deferred.empty()) {
+            flush_deferred();
+            as = mgr->acquire_slot(seq_id, kv);
+        }
         if (!as.ok() || *kv == nullptr) {
             *kv = nullptr;
             return as.ok() ? Status::Err(ErrorCode::Busy, "qwen4: no KV slot") : as;
@@ -9152,17 +9156,23 @@ struct Qwen4Engine::Impl {
     }
 
     // R2: run the captures of finished requests and release their slots. Called when nothing decodes or prefills, before
-    // any slot is acquired, and at shutdown, so a steadily decoding request is never stalled by one. A failed capture
-    // only loses a cache entry: the request it belongs to has already completed.
+    // any slot is acquired, when the deferred queue hits its bound, and at shutdown, so a steadily decoding request is
+    // never stalled and continuous traffic cannot starve slots. A failed capture only loses a cache entry: the request
+    // it belongs to has already completed.
+    void flush_one_deferred() {
+        if (deferred.empty()) return;
+        DeferredSnap d = std::move(deferred.front());
+        deferred.pop_front();
+        d.j.ids = d.ids.data();
+        Status s = extend_job(d.j);
+        if (s.ok()) s = capture_job(d.j);
+        if (!s.ok()) std::fprintf(stderr, "warning: qwen4: prefix snapshot skipped: %s\n", s.message.c_str());
+        mgr->release_slot(d.seq_id);
+    }
+
     void flush_deferred() {
         while (!deferred.empty()) {
-            DeferredSnap d = std::move(deferred.front());
-            deferred.pop_front();
-            d.j.ids = d.ids.data();
-            Status s = extend_job(d.j);
-            if (s.ok()) s = capture_job(d.j);
-            if (!s.ok()) std::fprintf(stderr, "warning: qwen4: prefix snapshot skipped: %s\n", s.message.c_str());
-            mgr->release_slot(d.seq_id);
+            flush_one_deferred();
         }
     }
 
@@ -9376,13 +9386,21 @@ struct Qwen4Engine::Impl {
         // Requests that never held a slot (empty / oversized prompt, acquire() Busy) own no /slots entry: they must
         // not clobber the status of the live request bound to state_idx (default 0).
         if (a.kv != nullptr) {
-            if (a.pj.cap_pending) {
+            const DeferredSnapDecision dec = qwen4_finish_deferred_policy(a.pj.cap_pending, fr, states.size());
+            if (dec.queue_deferred) {
                 // R2: the slot keeps its pages until flush_deferred() has exported the prefix snapshot.
                 a.pj.cap_pending = false;
                 a.pj.sp = nullptr;
                 c_r2_deferred.fetch_add(1, std::memory_order_relaxed);
                 deferred.push_back(DeferredSnap{a.seq_id, std::move(a.req.prompt_tokens), a.pj});
+                while (deferred.size() > dec.max_deferred_queued) {
+                    flush_one_deferred();
+                }
             } else {
+                a.pj.cap_pending = false;
+                a.pj.extend_pending = false;
+                a.pj.sp = nullptr;
+                if (dec.discard_staged && a.st != nullptr) a.st->staged.valid = false;
                 mgr->release_slot(a.seq_id);
             }
             a.kv = nullptr;
@@ -10826,6 +10844,10 @@ Qwen4Engine::R2Counters Qwen4Engine::debug_r2_counters() const noexcept {
 
 void Qwen4Engine::debug_force_batch_spec(uint32_t k) noexcept { impl_->bs_force_k.store(k); }
 void Qwen4Engine::debug_force_morph_graft(bool on) noexcept { impl_->morph_force_graft.store(on); }
+size_t Qwen4Engine::debug_deferred_count() const {
+    std::lock_guard<std::mutex> ex(impl_->exec_mu);
+    return impl_->deferred.size();
+}
 
 Qwen4Engine::P6vCounters Qwen4Engine::debug_p6v_counters() const noexcept {
     const Impl& I = *impl_;

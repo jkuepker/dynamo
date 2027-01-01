@@ -60,8 +60,10 @@ public:
                          const NcPoolOptions& opts = {});
 
     uint32_t num_slots() const noexcept { return max_slots_; }
+    uint32_t max_model_len() const noexcept { return max_model_len_; }
+    uint32_t spec_records_per_slot() const noexcept { return spec_per_slot_; }
     uint32_t num_pages() const noexcept { return num_pages_; }
-    uint32_t free_pages() const noexcept { return static_cast<uint32_t>(free_pages_.size()); }
+    uint32_t free_pages() const noexcept;
     uint32_t page_tokens() const noexcept { return page_tokens_; }
     uint32_t max_pages_per_slot() const noexcept { return max_pages_per_slot_; }
     uint32_t total_records() const noexcept { return total_records_; }
@@ -172,20 +174,30 @@ private:
     void   copy_state_out(const Slot& s, uint32_t slot, uint8_t* dst) const noexcept;
     void   copy_state_records_out(int32_t ssm_rec, int32_t conv_rec, uint8_t* dst) const noexcept;
     void   copy_state_in(const Slot& s, uint32_t slot, const uint8_t* src) noexcept;
-    Status export_prefix_snapshot_from(uint32_t slot, uint32_t n_tokens, int32_t ssm_rec, int32_t conv_rec,
-                                       bool exact_len, std::span<uint8_t> out) const;
-    Status capture_snapshot_from(uint32_t slot, std::span<const int32_t> tokens, int32_t ssm_rec, int32_t conv_rec,
-                                 bool exact_len, const armature::cache::RecurrentEntryMeta& meta, bool pinned);
+    Status export_prefix_snapshot_from_locked(uint32_t slot, uint32_t n_tokens, int32_t ssm_rec, int32_t conv_rec,
+                                              bool exact_len, std::span<uint8_t> out) const;
+    Status capture_snapshot_from_locked(uint32_t slot, std::span<const int32_t> tokens, int32_t ssm_rec,
+                                        int32_t conv_rec, bool exact_len,
+                                        const armature::cache::RecurrentEntryMeta& meta, bool pinned);
     void   copy_page(int32_t src, int32_t dst) noexcept;
     int32_t* page_row(uint32_t slot) const noexcept;
-    int32_t alloc_page();  // evicts snapshots when the free list is empty; -1 when exhausted
+    int32_t current_record_locked(uint32_t slot) const noexcept;
+    int32_t gdp_record_locked(uint32_t slot) const noexcept;
+    Status  ensure_capacity_locked(uint32_t slot, uint32_t target_len);
+    void    commit_tokens_locked(uint32_t slot, uint32_t new_len) noexcept;
+    void    reset_slot_locked(uint32_t slot) noexcept;
+    int32_t alloc_page_locked();  // evicts snapshots when the free list is empty; -1 when exhausted
+    void    release_page_locked(int32_t pid) noexcept;
+    int32_t alloc_page();
     void    release_page(int32_t pid) noexcept;
     bool    evict_one_locked(const Snapshot* keep) noexcept;
     void    erase_snapshot_locked(size_t i) noexcept;
     void    enforce_pin_share_locked(const Snapshot* keep) noexcept;
     Snapshot* find_exact_locked(std::span<const int32_t> tokens) noexcept;
 
-    void release_pages(Slot& s) noexcept;
+    void release_pages_locked(Slot& s) noexcept;
+
+    friend struct NcStatePoolTestPeer;
 
     uint32_t max_slots_          = 0;
     uint32_t max_model_len_      = 0;

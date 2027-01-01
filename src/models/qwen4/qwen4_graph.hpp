@@ -489,6 +489,8 @@ public:
     void               debug_force_batch_spec(uint32_t k) noexcept;
     // Test hook: never bypass ND16 and always graft the top MorphSpec branch (no verify-cost check).
     void               debug_force_morph_graft(bool on) noexcept;
+    // Test hook: number of slots currently held in the deferred snapshot queue.
+    size_t             debug_deferred_count() const;
 
     // P6T `dynamo-bench --mode nd16-rollout-dump`: greedy NAX-Draft-16 spec generation of `gen_tokens` tokens (the
     // prompt-end pick included) on a fresh slot; every ND16 spec step S records (root_tok, top_k_ids [D, 16],
@@ -512,5 +514,29 @@ private:
     Qwen4Engine();
     std::unique_ptr<Impl> impl_;
 };
+
+// Round 4: pure decision policy for finish() deferred-snapshot queuing & bounding.
+// When fr == FinishReason::Error, any pending deferred snapshot MUST be discarded and the slot
+// released immediately; otherwise cap_pending queues up to max_deferred_queued slots.
+struct DeferredSnapDecision {
+    bool   queue_deferred      = false;
+    bool   discard_staged      = false;
+    size_t max_deferred_queued = 1;
+};
+
+inline constexpr DeferredSnapDecision qwen4_finish_deferred_policy(bool cap_pending,
+                                                                   FinishReason fr,
+                                                                   size_t num_slots) noexcept {
+    DeferredSnapDecision d{};
+    d.max_deferred_queued = (num_slots / 2u > 1u) ? (num_slots / 2u) : 1u;
+    if (cap_pending && fr != FinishReason::Error) {
+        d.queue_deferred = true;
+        d.discard_staged = false;
+    } else {
+        d.queue_deferred = false;
+        d.discard_staged = cap_pending || (fr == FinishReason::Error);
+    }
+    return d;
+}
 
 } // namespace dynamo::qwen4

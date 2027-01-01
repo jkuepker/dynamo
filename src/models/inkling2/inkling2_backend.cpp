@@ -99,6 +99,8 @@ public:
         d.max_model_len_cap     = 1048576u;
         d.default_prefill_chunk = v018.prefill_chunk;  // 4096 (v0.18.0 dynamo-serve)
         d.default_busy_chunk    = v018.busy_chunk;     // 2048
+        // Static wired MemoryArena sized for default prefill_chunk = 4096 (3.5 GiB).
+        d.fixed_wired_workspace_bytes = 3584ULL * 1024ULL * 1024ULL;
         *out = std::move(d);
         return Status::Ok();
     }

@@ -125,4 +125,17 @@ Status parse_nc_pattern(std::string_view pattern,
 // Parse & validate NemoChonk `.dynamo` v2 json_meta into `NcConfig`.
 Status parse_nc_config(std::string_view json_meta, NcConfig* out);
 
+// Canonical NemoChonk-Nano-95B-A7B geometry (fallback when json_meta is absent).
+NcConfig nc_canonical_config(bool has_mtp = false);
+
+// Overflow-safe estimate of fixed wired activation/scratch workspace bytes allocated by NemoChonkGraph.
+uint64_t nc_estimate_workspace_bytes(const NcConfig& cfg,
+                                     uint32_t max_tokens = kNcPrefillChunkDefault + kNcPrefillTailRows) noexcept;
+
+// Overflow-safe estimate of per-slot GDP recurrent + conv state bytes (~49.1 MiB on canonical 95B).
+uint64_t nc_estimate_per_slot_state_bytes(const NcConfig& cfg,
+                                          uint32_t spec_records = kMaxTrainFreeDepth,
+                                          uint32_t max_model_len = 65536u,
+                                          uint32_t page_tokens = 256u) noexcept;
+
 } // namespace dynamo::nemochonk

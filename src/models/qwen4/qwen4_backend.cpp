@@ -70,6 +70,8 @@ public:
         d.max_model_len_cap        = 1048576;
         d.default_prefill_chunk    = 4096;
         d.default_busy_chunk       = 2048;
+        // Fixed wired activation / scratch workspace allocated by init_scratch() (~640 MiB at 4096-row prefill).
+        d.fixed_wired_workspace_bytes = 640ULL * 1024ULL * 1024ULL;
         // Roadmap §8.1 step 5: gdn_state[2] 2x60 MiB + 5.8 MiB tape + 8.9 MiB GDN conv + 0.4 MiB PLE conv + 20 KiB QSA tail.
         d.per_slot_wired_state_bytes = 135ULL * 1024ULL * 1024ULL;
         *out = std::move(d);

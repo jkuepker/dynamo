@@ -161,6 +161,7 @@ int main(int argc, char** argv) {
             CHECK(ink->defaults(bi, &d).ok());
             CHECK(d.served_model_name == "inkling-2-mini");
             CHECK(d.metallib_name == "inkling2.metallib");
+            CHECK(d.fixed_wired_workspace_bytes == 3584ULL * 1024ULL * 1024ULL);
             CHECK(!d.tokenizer_dir_candidates.empty());
             BundleInfo wrong;
             wrong.family = ModelFamily::Qwen4;
@@ -188,6 +189,7 @@ int main(int argc, char** argv) {
             CHECK(d.supported_kv_mask == (1u << static_cast<uint32_t>(KVDtype::BF16)));
             CHECK(d.default_max_model_len == 65536u);
             CHECK(d.max_model_len_cap == 1048576u);
+            CHECK(d.fixed_wired_workspace_bytes == 640ULL * 1024ULL * 1024ULL);
             CHECK(d.per_slot_wired_state_bytes == 135ULL * 1024ULL * 1024ULL);
             EngineConfig mtp_cfg{};
             mtp_cfg.spec.mode = SpecMode::Mtp;
@@ -360,6 +362,10 @@ int main(int argc, char** argv) {
         const Status mm = ModelRegistry::resolve(v2nc.string(), ModelFamily::Qwen4, &be, &ri);
         CHECK(!mm.ok() && mm.code == ErrorCode::InvalidArgument && be == nullptr);
         if (const ModelBackend* nc = ModelRegistry::find(ModelFamily::NemoChonk)) {
+            ModelDefaults nd;
+            CHECK(nc->defaults(ri, &nd).ok());
+            CHECK(nd.fixed_wired_workspace_bytes >= (700ULL << 20));
+            CHECK(nd.per_slot_wired_state_bytes >= (45ULL << 20));
             KVGeometrySpec s{};
             CHECK(nc->kv_geometry_spec(ri, EngineConfig{}, &s).ok());
             CHECK(s.num_full_layers == 8 && s.num_kv_heads == 1 && s.head_dim == 256 && s.index_key_dim == 128);
@@ -608,6 +614,14 @@ int main(int argc, char** argv) {
     } else {
         std::fprintf(stderr, "NOTE: dynamo-bench not found at %s; skipping run_info_mode subprocess checks\n",
                      bench_bin.c_str());
+    }
+
+    if (const ModelBackend* mg = ModelRegistry::find(ModelFamily::MuseGlimmer)) {
+        BundleInfo mg_bi;
+        mg_bi.family = ModelFamily::MuseGlimmer;
+        ModelDefaults mg_d;
+        CHECK(mg->defaults(mg_bi, &mg_d).ok());
+        CHECK(mg_d.fixed_wired_workspace_bytes == 320ULL * 1024ULL * 1024ULL);
     }
 
     fs::remove_all(tmp, ec);

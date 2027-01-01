@@ -52,7 +52,9 @@ public:
         d.max_model_len_cap        = 1048576;
         d.default_prefill_chunk    = 1024;  // prompt pass grid (multiple of the kv page; DYNAMO_NO_MG_V2_PREFILL=1)
         d.default_busy_chunk       = 1024;
-        d.per_slot_wired_state_bytes = 0;  // SWA / drafter rings are unwired (demand-paged)
+        // Fixed wired activation / scratch workspace allocated by alloc_scratch() (~320 MiB at 1024-row pass + taps).
+        d.fixed_wired_workspace_bytes = 320ULL * 1024ULL * 1024ULL;
+        d.per_slot_wired_state_bytes  = 0;  // SWA / drafter rings are unwired (demand-paged)
         *out = std::move(d);
         return Status::Ok();
     }

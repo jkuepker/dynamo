@@ -56,9 +56,18 @@ public:
         d.default_max_model_len = 65536;
         d.max_model_len_cap     = 1048576;
         // `DYNAMO_NO_NC_W10_CHUNK4K=1` restores 2048. An explicit --prefill-chunk overrides either value.
-        d.default_prefill_chunk = NcW7Flags::from_env().w10_chunk4k ? kNcPrefillChunkDefault : kNcPrefillChunkLegacy;
+        const NcW7Flags w7 = NcW7Flags::from_env();
+        d.default_prefill_chunk = w7.w10_chunk4k ? kNcPrefillChunkDefault : kNcPrefillChunkLegacy;
         d.default_busy_chunk    = 2048;
-        d.per_slot_wired_state_bytes = 0;  // GDP + DSA state is unwired (demand-paged)
+        NcConfig c = nc_canonical_config(has_mtp);
+        if (!info.json_meta.empty()) {
+            NcConfig parsed;
+            if (parse_nc_config(info.json_meta, &parsed).ok()) c = std::move(parsed);
+        }
+        const uint32_t max_tokens = d.default_prefill_chunk + (w7.r2_tail128 ? kNcPrefillTailRows : 0u);
+        d.fixed_wired_workspace_bytes = nc_estimate_workspace_bytes(c, max_tokens);
+        d.per_slot_wired_state_bytes  = nc_estimate_per_slot_state_bytes(c, kMaxTrainFreeDepth,
+                                                                         d.default_max_model_len, 256u);
         *out = std::move(d);
         return Status::Ok();
     }

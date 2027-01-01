@@ -15,27 +15,21 @@
 #include "metal_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <thread>
 #include <time.h>
 
 namespace dynamo {
 
 namespace {
 
-inline constexpr uint64_t kInlineConstSlabBytes = 2ULL * 1024ULL * 1024ULL; // 2 MiB per ring slot (>8K dispatches)
-inline constexpr uint64_t kInlineConstAlign     = 64ULL;                    // 64 B constant address alignment
-inline constexpr uint64_t kDummyZeroBytes       = kDynamoPageAlign;         // 16 KiB zeroed guard buffer
-inline constexpr uint64_t kWaitTimeoutMs        = 30000ULL;                 // 30 s per wait slice
-
-struct StreamTelemetry {
-    std::atomic<double>   last_gpu_duration_us{0.0};
-    std::atomic<uint64_t> committed_seq{0};
-    std::atomic<uint64_t> feedback_seq{0};
-    std::atomic<uint64_t> waited_seq{0};
-    std::atomic<bool>     has_gpu_error{false};
-    std::mutex            err_mu;
-    std::string           last_error_msg;
-};
+inline constexpr uint64_t kInlineConstSlabBytes  = 2ULL * 1024ULL * 1024ULL; // 2 MiB per ring slot (>8K dispatches)
+inline constexpr uint64_t kInlineConstAlign      = 64ULL;                    // 64 B constant address alignment
+inline constexpr uint64_t kDummyZeroBytes        = kDynamoPageAlign;         // 16 KiB zeroed guard buffer
+inline constexpr uint64_t kWaitTimeoutMs         = 30000ULL;                 // 30 s per wait slice
+inline constexpr uint64_t kFeedbackWaitTimeoutMs = 500ULL;                   // bounded wait for MTL4CommitFeedback
 
 struct AllocatorRingSlot {
     id<MTL4CommandAllocator> allocator            = nil;
@@ -203,6 +197,7 @@ public:
             active_slot_ = slot_idx;
             dispatches_in_frame_ = 0;
             last_pso_ = nil;
+            frame_error_ = Status::Ok();
             in_frame_ = true;
         }
         return Status::Ok();
@@ -241,10 +236,12 @@ public:
         const BufferView* buffers, uint32_t num_buffers,
         const void* inline_params, uint32_t inline_bytes,
         uint32_t threadgroup_mem_bytes) override {
-        if (!in_frame_ || enc_ == nil || !pipeline.valid() || pipeline.impl->pso == nil) return;
+        if (!in_frame_ || enc_ == nil || !frame_error_.ok() || !pipeline.valid() || pipeline.impl->pso == nil) return;
         if (grid_x == 0 || grid_y == 0 || grid_z == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
 
-        bind_dispatch_state(pipeline, buffers, num_buffers, inline_params, inline_bytes, threadgroup_mem_bytes);
+        if (!bind_dispatch_state(pipeline, buffers, num_buffers, inline_params, inline_bytes, threadgroup_mem_bytes)) {
+            return;
+        }
 
         [enc_ dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
              threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
@@ -258,10 +255,12 @@ public:
         const BufferView* buffers, uint32_t num_buffers,
         const void* inline_params, uint32_t inline_bytes,
         uint32_t threadgroup_mem_bytes) override {
-        if (!in_frame_ || enc_ == nil || !pipeline.valid() || pipeline.impl->pso == nil) return;
+        if (!in_frame_ || enc_ == nil || !frame_error_.ok() || !pipeline.valid() || pipeline.impl->pso == nil) return;
         if (indirect_args_gpu_addr == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
 
-        bind_dispatch_state(pipeline, buffers, num_buffers, inline_params, inline_bytes, threadgroup_mem_bytes);
+        if (!bind_dispatch_state(pipeline, buffers, num_buffers, inline_params, inline_bytes, threadgroup_mem_bytes)) {
+            return;
+        }
 
         [enc_ dispatchThreadgroupsWithIndirectBuffer:static_cast<MTLGPUAddress>(indirect_args_gpu_addr)
                                threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
@@ -269,7 +268,7 @@ public:
     }
 
     void stage_barrier(StageBarrier barrier) override {
-        if (!in_frame_ || enc_ == nil) return;
+        if (!in_frame_ || enc_ == nil || !frame_error_.ok()) return;
         MTLStages after_stages  = MTLStageDispatch;
         MTLStages before_stages = MTLStageDispatch;
 
@@ -298,7 +297,7 @@ public:
     }
 
     void copy_buffer(const BufferView& src, const BufferView& dst, uint64_t bytes) override {
-        if (!in_frame_ || enc_ == nil || bytes == 0) return;
+        if (!in_frame_ || enc_ == nil || !frame_error_.ok() || bytes == 0) return;
         if (!src.valid() || !dst.valid()) return;
         if (src.buffer->mtl_buffer == nil || dst.buffer->mtl_buffer == nil) return;
 
@@ -313,7 +312,7 @@ public:
     }
 
     void fill_buffer(const BufferView& dst, uint64_t bytes, uint8_t value) override {
-        if (!in_frame_ || enc_ == nil || bytes == 0 || !dst.valid()) return;
+        if (!in_frame_ || enc_ == nil || !frame_error_.ok() || bytes == 0 || !dst.valid()) return;
         if (dst.buffer->mtl_buffer == nil) return;
 
         const uint64_t safe_bytes = std::min(bytes, dst.size);
@@ -329,6 +328,25 @@ public:
         if (!in_frame_ || enc_ == nil) {
             return Status::Err(ErrorCode::InvalidArgument,
                                "MetalCommandStream::commit called without an active frame");
+        }
+
+        if (!frame_error_.ok()) {
+            @autoreleasepool {
+                AllocatorRingSlot& slot = ring_[active_slot_];
+                [enc_ endEncoding];
+                enc_ = nil;
+                last_pso_ = nil;
+                [slot.cmd_buf endCommandBuffer];
+                in_frame_ = false;
+                has_pending_io_wait_ = false;
+                pending_io_wait_value_ = 0;
+            }
+            if (out_signal_value != nullptr) {
+                *out_signal_value = 0;
+            }
+            Status err = std::move(frame_error_);
+            frame_error_ = Status::Ok();
+            return err;
         }
 
         @autoreleasepool {
@@ -357,27 +375,26 @@ public:
             std::shared_ptr<StreamTelemetry> telem = telemetry_;
             const uint64_t fb_seq = sig;
             if (telem) {
-                telem->committed_seq.store(fb_seq, std::memory_order_relaxed);
+                telem->mark_committed(fb_seq);
             }
             MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
                 if (telem == nullptr) return;
+                bool has_err = false;
+                std::string err_msg;
+                double dur_us = 0.0;
                 if (feedback != nil) {
                     if (feedback.error != nil) {
-                        std::lock_guard<std::mutex> lk(telem->err_mu);
-                        telem->last_error_msg = std::string([[feedback.error localizedDescription] UTF8String]);
-                        telem->has_gpu_error.store(true, std::memory_order_release);
+                        has_err = true;
+                        err_msg = std::string([[feedback.error localizedDescription] UTF8String]);
                     }
                     const double start_s = static_cast<double>(feedback.GPUStartTime);
                     const double end_s   = static_cast<double>(feedback.GPUEndTime);
                     if (end_s >= start_s && end_s > 0.0) {
-                        telem->last_gpu_duration_us.store((end_s - start_s) * 1.0e6,
-                                                          std::memory_order_relaxed);
+                        dur_us = (end_s - start_s) * 1.0e6;
                     }
                 }
-                uint64_t prev = telem->feedback_seq.load(std::memory_order_relaxed);
-                while (prev < fb_seq &&
-                       !telem->feedback_seq.compare_exchange_weak(prev, fb_seq, std::memory_order_release)) {}
+                telem->deliver_feedback(fb_seq, has_err, err_msg, dur_us);
             }];
 
             id<MTL4CommandBuffer> cbs[1] = {slot.cmd_buf};
@@ -402,6 +419,7 @@ public:
         };
         if (completed_event_value() >= event_value) {
             record_waited();
+            wait_for_feedback(event_value);
             return check_gpu_error();
         }
 
@@ -416,6 +434,7 @@ public:
             }
         }
         record_waited();
+        wait_for_feedback(event_value);
         return check_gpu_error();
     }
 
@@ -436,10 +455,7 @@ public:
         if (!telemetry_) return 0.0;
         const uint64_t target = telemetry_->waited_seq.load(std::memory_order_acquire);
         if (target > 0) {
-            for (int i = 0; i < 2000 && telemetry_->feedback_seq.load(std::memory_order_acquire) < target; ++i) {
-                struct timespec ts{0, 1000};
-                nanosleep(&ts, nullptr);
-            }
+            wait_for_feedback(target);
         }
         return telemetry_->last_gpu_duration_us.load(std::memory_order_relaxed);
     }
@@ -449,13 +465,14 @@ public:
     }
 
 private:
-    Status check_gpu_error() {
-        if (telemetry_ && telemetry_->has_gpu_error.exchange(false, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> lk(telemetry_->err_mu);
-            return Status::Err(ErrorCode::BackendError,
-                               "GPU execution error: " + telemetry_->last_error_msg);
+    void wait_for_feedback(uint64_t event_value) const noexcept {
+        if (telemetry_) {
+            (void)telemetry_->wait_for_feedback(event_value, kFeedbackWaitTimeoutMs);
         }
-        return Status::Ok();
+    }
+
+    Status check_gpu_error() {
+        return telemetry_ ? telemetry_->consume_gpu_error() : Status::Ok();
     }
 
     uint64_t stage_inline_constants(const void* data, uint32_t bytes) {
@@ -474,8 +491,15 @@ private:
         const uint64_t chunk_bytes = std::max<uint64_t>(kInlineConstSlabBytes,
                                                         align_up_u64(aligned_len, kDynamoPageAlign));
         MetalBuffer extra;
-        if (!cdev_->alloc_shared(chunk_bytes, kDynamoPageAlign, &extra).ok()) {
-            return dummy_zero_buf_.gpu_addr;
+        Status alloc_st = cdev_->alloc_shared(chunk_bytes, kDynamoPageAlign, &extra);
+        if (!alloc_st.ok()) {
+            if (frame_error_.ok()) {
+                frame_error_ = Status::Err(
+                    alloc_st.code == ErrorCode::Ok ? ErrorCode::OutOfMemory : alloc_st.code,
+                    "MetalCommandStream: inline constant overflow allocation failed (" +
+                        std::to_string(chunk_bytes) + " B): " + alloc_st.message);
+            }
+            return 0;
         }
         std::memcpy(extra.host_ptr, data, bytes);
         const uint64_t gpu_va = extra.gpu_addr;
@@ -486,18 +510,28 @@ private:
         return gpu_va;
     }
 
-    void bind_dispatch_state(
+    bool bind_dispatch_state(
         const MetalPipeline& pipeline,
         const BufferView* buffers, uint32_t num_buffers,
         const void* inline_params, uint32_t inline_bytes,
         uint32_t threadgroup_mem_bytes) {
+        if (!frame_error_.ok()) return false;
+
+        const uint32_t capped_bufs = std::min(num_buffers, kMaxArgTableSlots);
+        uint64_t param_addr = 0;
+        if (inline_params != nullptr && inline_bytes > 0 && capped_bufs < kMaxArgTableSlots) {
+            param_addr = stage_inline_constants(inline_params, inline_bytes);
+            if (param_addr == 0) {
+                return false;
+            }
+        }
+
         id<MTLComputePipelineState> pso = pipeline.impl->pso;
         if (last_pso_ != pso) {
             [enc_ setComputePipelineState:pso];
             last_pso_ = pso;
         }
 
-        const uint32_t capped_bufs = std::min(num_buffers, kMaxArgTableSlots);
         for (uint32_t i = 0; i < capped_bufs; ++i) {
             const uint64_t addr = (buffers != nullptr && buffers[i].valid() && buffers[i].gpu_addr != 0)
                                       ? buffers[i].gpu_addr
@@ -505,8 +539,7 @@ private:
             [arg_table_ setAddress:static_cast<MTLGPUAddress>(addr) atIndex:i];
         }
 
-        if (inline_params != nullptr && inline_bytes > 0 && capped_bufs < kMaxArgTableSlots) {
-            const uint64_t param_addr = stage_inline_constants(inline_params, inline_bytes);
+        if (param_addr != 0) {
             [arg_table_ setAddress:static_cast<MTLGPUAddress>(param_addr) atIndex:capped_bufs];
         }
 
@@ -514,6 +547,7 @@ private:
             const NSUInteger tg_len = static_cast<NSUInteger>(align_up_u64(threadgroup_mem_bytes, 16));
             [enc_ setThreadgroupMemoryLength:tg_len atIndex:0];
         }
+        return true;
     }
 
     ConcreteMetalDevice*                              cdev_                 = nullptr;
@@ -536,6 +570,7 @@ private:
     bool                                              in_frame_             = false;
     bool                                              has_pending_io_wait_  = false;
     uint64_t                                          pending_io_wait_value_ = 0;
+    Status                                            frame_error_          = Status::Ok();
     std::shared_ptr<StreamTelemetry>                  telemetry_;
 };
 

@@ -164,4 +164,12 @@ Status mg_resolve_spec_mode(SpecMode requested, bool drafter_available, SpecMode
 // Sibling companion drafter path: "<dir>/<stem>-assistant.dynamo" for "<dir>/<stem>.dynamo".
 std::string mg_default_assistant_path(const std::string& target_path);
 
+// NaN/+-Inf-safe top-k + actual-token prompt logprobs extractor (strict weak ordering; never emits NaN).
+void mg_append_prompt_logprobs(const float* logits,
+                               uint32_t vocab_size,
+                               uint32_t top_k,
+                               int32_t actual_token,
+                               std::vector<int32_t>* order_scratch,
+                               std::vector<LogprobEntry>* out);
+
 } // namespace dynamo::muse_glimmer

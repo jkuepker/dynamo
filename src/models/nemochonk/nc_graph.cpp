@@ -641,7 +641,28 @@ Status NemoChonkGraph::forward(std::span<const NcSeqInput> seqs,
         return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: too many seqs");
     }
 
-    // 1. Validate & populate CPU-side unified descriptor arrays
+    // 0. Upfront bounds validation BEFORE mutating pool pages or encoding Metal work.
+    {
+        uint64_t check_total_tokens = 0;
+        uint64_t check_logit_rows   = 0;
+        const uint32_t max_len      = pool_->max_model_len();
+        const uint32_t spec_cap     = pool_->spec_records_per_slot();
+        for (const NcSeqInput& s : seqs) {
+            if (s.tokens.empty()) continue;
+            if (!pool_->slot_active(s.slot)) {
+                return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: inactive or invalid slot");
+            }
+            const uint32_t pos0 = pool_->seq_len(s.slot);
+            NCG_TRY(nc_validate_forward_seq(s, pos0, cfg_.vocab_size, max_len, max_tokens_, spec_cap,
+                                            &check_total_tokens, &check_logit_rows));
+        }
+        if (check_logit_rows > max_logits_rows_) {
+            return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: exceeds max_logits_rows");
+        }
+        if (check_total_tokens == 0) return Status::Ok();
+    }
+
+    // 1. Populate CPU-side unified descriptor arrays
     uint32_t total_tokens = 0;
     uint32_t max_ctx      = 0;
     std::vector<NcLogitRow> logit_rows;
@@ -2119,6 +2140,10 @@ struct NemoChonkEngine::Impl {
     }
 
     Status run_plp(const std::vector<int32_t>& tokens, uint32_t top_k, PromptLogprobsResult* out) {
+        if (out == nullptr) {
+            return Status::Err(ErrorCode::InvalidArgument, "run_plp: null out");
+        }
+        NCG_TRY(nc_validate_prompt_tokens(tokens, graph->vocab_size(), graph->state_pool().max_model_len()));
         const auto t0 = Clock::now();
         uint32_t slot = 0;
         NCG_TRY(graph->state_pool().acquire_any_slot(&slot));
@@ -3078,9 +3103,12 @@ Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_
                                              uint32_t top_k,
                                              PromptLogprobsResult* out) {
     if (!is_ready()) return Status::Err(ErrorCode::Busy, "NemoChonkEngine not ready");
-    if (out == nullptr || prompt_tokens.empty()) {
+    if (out == nullptr) {
         return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: invalid args");
     }
+    const Status val_st = nc_validate_prompt_tokens(prompt_tokens, impl_->graph->vocab_size(),
+                                                    impl_->graph->state_pool().max_model_len());
+    if (!val_st.ok()) return val_st;
     std::shared_ptr<PlpJob> job;
     std::future<Status>     fut;
     {

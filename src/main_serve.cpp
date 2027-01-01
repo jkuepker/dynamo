@@ -723,29 +723,35 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Startup wired-memory + per-slot wired state budget check (roadmap §8.1 / §11).
-    if (defaults.per_slot_wired_state_bytes > 0 || engine_cfg.wire_weights_on_start) {
+    // Startup wired-memory + workspace + per-slot wired state budget check (roadmap §8.1 / §11).
+    if (defaults.per_slot_wired_state_bytes > 0 || defaults.fixed_wired_workspace_bytes > 0 ||
+        engine_cfg.wire_weights_on_start) {
         std::unique_ptr<dynamo::MetalDevice> probe_dev;
         if (dynamo::MetalDevice::create(&probe_dev).ok() && probe_dev) {
             const uint64_t wired_budget = probe_dev->wired_budget_bytes();
             const uint64_t wired_weights = engine_cfg.wire_weights_on_start ? info.wired_data_bytes : 0ULL;
+            const uint64_t fixed_ws = defaults.fixed_wired_workspace_bytes;
             const uint64_t per_slot_wired = defaults.per_slot_wired_state_bytes;
             const uint64_t seqs = static_cast<uint64_t>(engine_cfg.max_num_seqs);
-            const bool slot_mul_overflow = (per_slot_wired > 0 && seqs > UINT64_MAX / per_slot_wired);
-            const uint64_t slot_state_bytes = slot_mul_overflow ? UINT64_MAX : (seqs * per_slot_wired);
-            if (wired_budget > 0 &&
-                (slot_mul_overflow || slot_state_bytes > wired_budget ||
-                 wired_weights > wired_budget - slot_state_bytes)) {
+            uint64_t total_wired = 0;
+            bool overflow = false;
+            if (dynamo::wired_budget_exceeded(wired_budget, wired_weights, fixed_ws, seqs, per_slot_wired,
+                                              &total_wired, &overflow)) {
+                const bool slot_mul_ov = (per_slot_wired > 0 && seqs > UINT64_MAX / per_slot_wired);
+                const uint64_t slot_state_bytes = slot_mul_ov ? UINT64_MAX : (seqs * per_slot_wired);
                 fmt::print(stderr,
                            "[dynamo-serve] Error: wired memory budget exceeded for {} "
-                           "(weights={:.2f} GiB + slots {}x{:.1f} MiB={:.2f} GiB > wired_budget={:.2f} GiB). "
+                           "(weights={:.2f} GiB + workspace={:.2f} GiB + slots {}x{:.1f} MiB={:.2f} GiB "
+                           "> wired_budget={:.2f} GiB{}). "
                            "Lower --max-num-seqs or raise iogpu.wired_limit_mb.\n",
                            family_name,
                            static_cast<double>(wired_weights) / kGiB,
+                           static_cast<double>(fixed_ws) / kGiB,
                            engine_cfg.max_num_seqs,
                            static_cast<double>(per_slot_wired) / (1024.0 * 1024.0),
-                           slot_mul_overflow ? 0.0 : (static_cast<double>(slot_state_bytes) / kGiB),
-                           static_cast<double>(wired_budget) / kGiB);
+                           slot_mul_ov ? 0.0 : (static_cast<double>(slot_state_bytes) / kGiB),
+                           static_cast<double>(wired_budget) / kGiB,
+                           overflow ? ", arithmetic overflow" : "");
                 return 2;
             }
         }

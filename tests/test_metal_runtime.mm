@@ -5,7 +5,9 @@
 
 #include "dynamo/format.hpp"
 #include "dynamo/metal_ctx.hpp"
+#include "metal/metal_internal.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <sys/mman.h>
 #include <thread>
@@ -569,6 +572,233 @@ bool test_mmap_and_unified_stream(dynamo::MetalDevice& dev, const std::filesyste
     return true;
 }
 
+// Round 4 Item 2a: Verify acquire-release feedback synchronization prevents async GPU errors
+// from slipping past wait_event(k) and poisoning request k + 1.
+bool test_r4_wait_event_feedback_sync() {
+    std::mt19937_64 rng(0x4F00D004ull);
+    constexpr uint32_t kFrames = 150;
+    auto telem = std::make_shared<dynamo::StreamTelemetry>();
+
+    uint32_t injected_errors = 0;
+    uint32_t caught_errors   = 0;
+
+    for (uint32_t frame = 1; frame <= kFrames; ++frame) {
+        const bool inject_err = (rng() % 5u) == 0u;
+        const uint32_t delay_us = static_cast<uint32_t>(rng() % 400u);
+        const std::string expected_msg = "injected_gpu_fault_frame_" + std::to_string(frame);
+        if (inject_err) ++injected_errors;
+
+        telem->mark_committed(frame);
+
+        // Simulate Metal 4 async MTL4CommitFeedback arriving AFTER MTLSharedEvent signals.
+        std::thread fb_thread([telem, frame, inject_err, delay_us, expected_msg]() {
+            if (delay_us > 0u) {
+                std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+            }
+            telem->deliver_feedback(frame, inject_err, inject_err ? expected_msg : "", 123.5);
+        });
+
+        const bool synced = telem->wait_for_feedback(frame, 1000u);
+        CHECK_TRUE(synced, "wait_for_feedback must observe async feedback completion");
+        CHECK_TRUE(telem->feedback_seq.load(std::memory_order_acquire) >= frame,
+                   "feedback_seq >= event_value after wait_for_feedback");
+
+        const dynamo::Status st = telem->consume_gpu_error();
+        fb_thread.join();
+
+        if (inject_err) {
+            CHECK_TRUE(!st.ok() && st.code == dynamo::ErrorCode::BackendError,
+                       "async GPU error delivered on exact failing frame");
+            CHECK_TRUE(st.message.find(expected_msg) != std::string::npos,
+                       "GPU error message matches exact failing frame");
+            ++caught_errors;
+        } else {
+            CHECK_TRUE(st.ok(), "clean frame must never inherit an error from a previous frame");
+        }
+    }
+    CHECK_TRUE(injected_errors > 10u && caught_errors == injected_errors,
+               "every injected async GPU error caught on its exact frame");
+
+    // Verify wait_for_feedback is bounded when a feedback callback never arrives (timeout without hang).
+    telem->mark_committed(kFrames + 1u);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool timed_out = !telem->wait_for_feedback(kFrames + 1u, 15u);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK_TRUE(timed_out && elapsed_ms >= 10 && elapsed_ms < 500, "bounded timeout on missing feedback");
+
+    std::printf("[PASS] test_r4_wait_event_feedback_sync (%u frames, %u errors caught)\n", kFrames, caught_errors);
+    return true;
+}
+
+// Round 4 Items 2b + 2c: Ephemeral wired-budget accounting (shared/private/shard transfer/unwired bypass)
+// + stage_inline_constants overflow failure propagates OutOfMemory instead of silently using dummy_zero_buf_!
+bool test_r4_wired_budget_and_inline_overflow(dynamo::MetalDevice& dev) {
+    auto* cdev = dynamic_cast<dynamo::ConcreteMetalDevice*>(&dev);
+    CHECK_TRUE(cdev != nullptr, "ConcreteMetalDevice downcast");
+
+    const uint64_t orig_budget = dev.wired_budget_bytes();
+    struct BudgetRestorer {
+        dynamo::ConcreteMetalDevice* d;
+        uint64_t b;
+        ~BudgetRestorer() { d->set_wired_budget_bytes_for_test(b); }
+    } restorer{cdev, orig_budget};
+
+    // --- 2c. Ephemeral wired accounting + deterministic randomized property test ---
+    const uint64_t base_wired = cdev->residency().total_wired_residency_bytes();
+    constexpr uint64_t kHeadroom = 16ULL * 1024ULL * 1024ULL; // 16 MiB tight test budget above baseline
+    const uint64_t tight_budget = base_wired + kHeadroom;
+    cdev->set_wired_budget_bytes_for_test(tight_budget);
+
+    {
+        // Unwired shared buffer MUST NOT consume wired budget even if larger than headroom!
+        dynamo::MetalBuffer unwired_big;
+        CHECK_STATUS(dev.alloc_unwired_shared(kHeadroom + 4ULL * 1024ULL * 1024ULL, &unwired_big));
+        CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == base_wired,
+                   "alloc_unwired_shared does not consume wired budget");
+
+        // Shared buffer within headroom succeeds & updates ephemeral_wired_bytes.
+        dynamo::MetalBuffer b1;
+        CHECK_STATUS(dev.alloc_shared(6ULL * 1024ULL * 1024ULL, dynamo::kDynamoPageAlign, &b1));
+        CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == base_wired + 6ULL * 1024ULL * 1024ULL,
+                   "alloc_shared accounted in ephemeral wired residency");
+
+        // Promoting to persistent shard transfers bytes without double-counting!
+        const uint64_t before_promote = cdev->residency().total_wired_residency_bytes();
+        const uint64_t shard_before   = cdev->residency().wired_bytes();
+        CHECK_STATUS(dev.add_to_residency_shard(5, b1));
+        CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == before_promote,
+                   "add_to_residency_shard does not double-count ephemeral wired bytes");
+        CHECK_TRUE(cdev->residency().wired_bytes() == shard_before + 6ULL * 1024ULL * 1024ULL,
+                   "add_to_residency_shard adds bytes to persistent wired_bytes");
+
+        // Private buffer exceeding remaining 10 MiB headroom must fail with OutOfMemory.
+        dynamo::MetalBuffer over_priv;
+        const dynamo::Status st_priv = dev.alloc_private(12ULL * 1024ULL * 1024ULL, dynamo::kDynamoPageAlign, &over_priv);
+        CHECK_TRUE(!st_priv.ok() && st_priv.code == dynamo::ErrorCode::OutOfMemory,
+                   "alloc_private exceeding wired budget returns OutOfMemory");
+
+        // Shared buffer exceeding remaining 10 MiB headroom must fail with OutOfMemory.
+        dynamo::MetalBuffer over_sh;
+        const dynamo::Status st_sh = dev.alloc_shared(12ULL * 1024ULL * 1024ULL, dynamo::kDynamoPageAlign, &over_sh);
+        CHECK_TRUE(!st_sh.ok() && st_sh.code == dynamo::ErrorCode::OutOfMemory,
+                   "alloc_shared exceeding wired budget returns OutOfMemory");
+    }
+    CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == base_wired,
+               "freeing buffers restores exact baseline wired residency");
+
+    // Randomized property test over 250 steps: shared/private/unwired allocs, shard promotions, frees.
+    {
+        struct LiveBuf {
+            dynamo::MetalBuffer buf;
+            uint64_t            wired_bytes = 0;
+            bool                in_shard    = false;
+        };
+        std::vector<LiveBuf> live;
+        uint64_t shadow_wired = base_wired;
+        std::mt19937_64 rng(0x5A1E2027ull);
+
+        for (uint32_t step = 0; step < 250u; ++step) {
+            const uint32_t op = static_cast<uint32_t>(rng() % 100u);
+            if (op < 45u && live.size() < 24u) {
+                const uint64_t pages = 1u + (rng() % 256u); // 16 KiB .. 4 MiB
+                const uint64_t bytes = pages * dynamo::kDynamoPageAlign;
+                const uint32_t kind  = static_cast<uint32_t>(rng() % 3u);
+                dynamo::MetalBuffer mb;
+                dynamo::Status st = dynamo::Status::Ok();
+                if (kind == 0u) {
+                    st = dev.alloc_shared(bytes, dynamo::kDynamoPageAlign, &mb);
+                } else if (kind == 1u) {
+                    st = dev.alloc_private(bytes, dynamo::kDynamoPageAlign, &mb);
+                } else {
+                    st = dev.alloc_unwired_shared(bytes, &mb);
+                }
+                const bool wired = (kind != 2u);
+                const bool should_fit = !wired || (shadow_wired + bytes <= tight_budget);
+                CHECK_TRUE(st.ok() == should_fit, "property: alloc matches exact wired budget oracle");
+                if (st.ok()) {
+                    if (wired) shadow_wired += bytes;
+                    live.push_back(LiveBuf{std::move(mb), wired ? bytes : 0u, false});
+                } else {
+                    CHECK_TRUE(st.code == dynamo::ErrorCode::OutOfMemory, "property: rejection code is OutOfMemory");
+                }
+            } else if (op < 70u && !live.empty()) {
+                const size_t idx = static_cast<size_t>(rng() % live.size());
+                if (live[idx].wired_bytes > 0u && !live[idx].in_shard) {
+                    const uint32_t shard = static_cast<uint32_t>(rng() % dynamo::kMaxResidencyShards);
+                    CHECK_STATUS(dev.add_to_residency_shard(shard, live[idx].buf));
+                    live[idx].in_shard = true;
+                }
+            } else if (!live.empty()) {
+                const size_t idx = static_cast<size_t>(rng() % live.size());
+                shadow_wired -= live[idx].wired_bytes;
+                live.erase(live.begin() + static_cast<std::ptrdiff_t>(idx));
+            }
+            CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == shadow_wired,
+                       "property: total_wired_residency_bytes == shadow_wired");
+            CHECK_TRUE(shadow_wired <= tight_budget, "property: wired residency never exceeds budget");
+        }
+        live.clear();
+        CHECK_TRUE(cdev->residency().total_wired_residency_bytes() == base_wired,
+                   "property: all wired bytes reclaimed after clear");
+    }
+
+    // --- 2b. stage_inline_constants overflow failure must NOT silently bind dummy_zero_buf_ ---
+    cdev->set_wired_budget_bytes_for_test(orig_budget);
+    std::unique_ptr<dynamo::MetalCommandStream> stream;
+    CHECK_STATUS(dynamo::MetalCommandStream::create(dev, dynamo::kMaxArgTableSlots, &stream));
+
+    dynamo::MetalPipeline p_scale;
+    CHECK_STATUS(dev.get_pipeline("k_scale_bias_tg", &p_scale));
+
+    dynamo::MetalBuffer src_buf, dst_buf;
+    CHECK_STATUS(dev.alloc_shared(256 * sizeof(float), 256, &src_buf));
+    CHECK_STATUS(dev.alloc_shared(256 * sizeof(float), 256, &dst_buf));
+    auto* src_f = static_cast<float*>(src_buf.host_ptr);
+    auto* dst_f = static_cast<float*>(dst_buf.host_ptr);
+    for (uint32_t i = 0; i < 256u; ++i) {
+        src_f[i] = 2.0f;
+        dst_f[i] = 777.0f; // sentinel: must NOT be overwritten when overflow fails!
+    }
+
+    // Tighten wired budget to 512 KiB headroom so a 2 MiB inline-constant overflow slab MUST fail with OutOfMemory.
+    const uint64_t stream_wired = cdev->residency().total_wired_residency_bytes();
+    cdev->set_wired_budget_bytes_for_test(stream_wired + 512ULL * 1024ULL);
+
+    CHECK_STATUS(stream->begin_frame());
+    const dynamo::BufferView bufs[3] = {src_buf.view(), dynamo::BufferView{}, dst_buf.view()};
+    const ScaleBiasParams params{3.0f, 5.0f, 256u, 0u};
+    // Inline slab is 2 MiB = 32768 * 64 B aligned slots; dispatch 32770 times to trigger overflow.
+    for (uint32_t i = 0; i < 32770u; ++i) {
+        stream->dispatch_threadgroups(p_scale, 1, 1, 1, 256, 1, 1, bufs, 3, &params, sizeof(params),
+                                      256 * sizeof(float));
+    }
+    uint64_t fail_sig = 999u;
+    const dynamo::Status ov_st = stream->commit(&fail_sig);
+    CHECK_TRUE(!ov_st.ok() && ov_st.code == dynamo::ErrorCode::OutOfMemory,
+               "inline constant overflow allocation failure propagates OutOfMemory on commit()");
+    CHECK_TRUE(fail_sig == 0u, "failed frame does not signal an event");
+    // Because the failed frame was aborted without committing, the sentinel in dst_buf must be completely untouched!
+    for (uint32_t i = 0; i < 256u; ++i) {
+        CHECK_TRUE(dst_f[i] == 777.0f, "aborted overflow frame never executed kernel with zeroed constants");
+    }
+
+    // Restore budget and confirm the command stream recovers cleanly on the very next frame!
+    cdev->set_wired_budget_bytes_for_test(orig_budget);
+    CHECK_STATUS(stream->begin_frame());
+    stream->dispatch_threadgroups(p_scale, 1, 1, 1, 256, 1, 1, bufs, 3, &params, sizeof(params), 256 * sizeof(float));
+    uint64_t ok_sig = 0u;
+    CHECK_STATUS(stream->commit(&ok_sig));
+    CHECK_TRUE(ok_sig > 0u, "recovered frame signals valid event");
+    CHECK_STATUS(stream->wait_event(ok_sig));
+    for (uint32_t i = 0; i < 256u; ++i) {
+        CHECK_TRUE(std::fabs(dst_f[i] - 11.0f) < 1e-5f, "recovered frame computes exact 2*3 + 5 == 11");
+    }
+
+    std::printf("[PASS] test_r4_wired_budget_and_inline_overflow\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -598,7 +828,9 @@ int main() {
 
         const bool ok = test_device_and_residency(*dev) &&
                         test_arena(*dev) &&
-                        test_mmap_and_unified_stream(*dev, tmp_dir);
+                        test_mmap_and_unified_stream(*dev, tmp_dir) &&
+                        test_r4_wait_event_feedback_sync() &&
+                        test_r4_wired_budget_and_inline_overflow(*dev);
 
         std::filesystem::remove_all(tmp_dir);
         if (!ok) {

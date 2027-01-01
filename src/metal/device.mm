@@ -258,9 +258,17 @@ Status ConcreteMetalDevice::alloc_shared(uint64_t bytes, uint64_t alignment, Met
     @autoreleasepool {
         id<MTLBuffer> mtl_buf = nil;
         uint64_t alloc_len = align_up_u64(bytes, std::max<uint64_t>(eff_align, 256));
-
         if (eff_align > kDynamoPageAlign) {
             alloc_len = align_up_u64(bytes, eff_align);
+        } else if (eff_align == kDynamoPageAlign) {
+            alloc_len = align_up_u64(bytes, kDynamoPageAlign);
+        }
+        Status budget_st = residency_->check_wired_budget(alloc_len);
+        if (!budget_st.ok()) {
+            return budget_st;
+        }
+
+        if (eff_align > kDynamoPageAlign) {
             void* raw_ptr = nullptr;
             if (posix_memalign(&raw_ptr, static_cast<size_t>(eff_align), static_cast<size_t>(alloc_len)) != 0 ||
                 raw_ptr == nullptr) {
@@ -278,9 +286,6 @@ Status ConcreteMetalDevice::alloc_shared(uint64_t bytes, uint64_t alignment, Met
                 return Status::Err(ErrorCode::OutOfMemory, "alloc_shared: newBufferWithBytesNoCopy failed");
             }
         } else {
-            if (eff_align == kDynamoPageAlign) {
-                alloc_len = align_up_u64(bytes, kDynamoPageAlign);
-            }
             mtl_buf = [device_ newBufferWithLength:static_cast<NSUInteger>(alloc_len)
                                            options:MTLResourceStorageModeShared];
             if (mtl_buf == nil) {
@@ -291,6 +296,10 @@ Status ConcreteMetalDevice::alloc_shared(uint64_t bytes, uint64_t alignment, Met
                 ([mtl_buf gpuAddress] % eff_align) != 0) {
                 mtl_buf = nil;
                 const uint64_t page_len = align_up_u64(bytes, kDynamoPageAlign);
+                budget_st = residency_->check_wired_budget(page_len);
+                if (!budget_st.ok()) {
+                    return budget_st;
+                }
                 void* raw_ptr = nullptr;
                 if (posix_memalign(&raw_ptr, static_cast<size_t>(kDynamoPageAlign),
                                    static_cast<size_t>(page_len)) != 0 ||
@@ -316,7 +325,10 @@ Status ConcreteMetalDevice::alloc_shared(uint64_t bytes, uint64_t alignment, Met
         impl->mtl_buffer = mtl_buf;
         impl->alloc_bytes = alloc_len;
         impl->unwired_only = false;
-        residency_->register_ephemeral(impl.get());
+        Status reg_st = residency_->register_ephemeral(impl.get());
+        if (!reg_st.ok()) {
+            return reg_st;
+        }
 
         out->impl = std::move(impl);
         out->size = bytes;
@@ -357,7 +369,10 @@ Status ConcreteMetalDevice::alloc_unwired_shared(uint64_t bytes, MetalBuffer* ou
         impl->mtl_buffer = mtl_buf;
         impl->alloc_bytes = page_len;
         impl->unwired_only = true;
-        residency_->register_ephemeral(impl.get());
+        Status reg_st = residency_->register_ephemeral(impl.get());
+        if (!reg_st.ok()) {
+            return reg_st;
+        }
 
         out->impl = std::move(impl);
         out->size = bytes;
@@ -379,6 +394,10 @@ Status ConcreteMetalDevice::alloc_private(uint64_t bytes, uint64_t alignment, Me
     if (alloc_len > caps_.max_buffer_length) {
         return Status::Err(ErrorCode::OutOfMemory, "alloc_private exceeds MTLDevice maxBufferLength");
     }
+    Status budget_st = residency_->check_wired_budget(alloc_len);
+    if (!budget_st.ok()) {
+        return budget_st;
+    }
 
     @autoreleasepool {
         id<MTLBuffer> mtl_buf = [device_ newBufferWithLength:static_cast<NSUInteger>(alloc_len)
@@ -391,7 +410,10 @@ Status ConcreteMetalDevice::alloc_private(uint64_t bytes, uint64_t alignment, Me
         impl->mtl_buffer = mtl_buf;
         impl->alloc_bytes = alloc_len;
         impl->unwired_only = false;
-        residency_->register_ephemeral(impl.get());
+        Status reg_st = residency_->register_ephemeral(impl.get());
+        if (!reg_st.ok()) {
+            return reg_st;
+        }
 
         out->impl = std::move(impl);
         out->size = bytes;
@@ -416,6 +438,10 @@ Status ConcreteMetalDevice::wrap_mmap_readonly(void* page_aligned_ptr, uint64_t 
     if (bytes > caps_.max_buffer_length) {
         return Status::Err(ErrorCode::OutOfMemory, "wrap_mmap_readonly exceeds MTLDevice maxBufferLength");
     }
+    Status budget_st = residency_->check_wired_budget(bytes);
+    if (!budget_st.ok()) {
+        return budget_st;
+    }
 
     @autoreleasepool {
         // Caller owns the mmap lifetime until MetalBuffer is destroyed -> deallocator:nil.
@@ -432,7 +458,10 @@ Status ConcreteMetalDevice::wrap_mmap_readonly(void* page_aligned_ptr, uint64_t 
         impl->mtl_buffer = mtl_buf;
         impl->alloc_bytes = bytes;
         impl->unwired_only = false;
-        residency_->register_ephemeral(impl.get());
+        Status reg_st = residency_->register_ephemeral(impl.get());
+        if (!reg_st.ok()) {
+            return reg_st;
+        }
 
         out->impl = std::move(impl);
         out->size = bytes;

@@ -76,6 +76,60 @@ struct NcResearchStats {
     uint64_t morph_corpus_pubs       = 0;  // Completed sequences published to engine L2 MorphSessionCorpus
 };
 
+// Upfront validation helpers shared by NemoChonkEngine::eval_prompt_logprobs, Impl::run_plp, and
+// NemoChonkGraph::forward (also exercised directly by unit & property tests).
+inline Status nc_validate_prompt_tokens(std::span<const int32_t> tokens,
+                                        uint32_t vocab_size,
+                                        uint32_t max_model_len) {
+    if (tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "nemochonk: prompt tokens cannot be empty");
+    }
+    if (tokens.size() > max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "nemochonk: prompt exceeds max_model_len");
+    }
+    for (int32_t tok : tokens) {
+        if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument, "nemochonk: token id out of vocab range");
+        }
+    }
+    return Status::Ok();
+}
+
+inline Status nc_validate_forward_seq(const NcSeqInput& s,
+                                      uint32_t pos0,
+                                      uint32_t vocab_size,
+                                      uint32_t max_model_len,
+                                      uint32_t max_tokens,
+                                      uint32_t spec_records_per_slot,
+                                      uint64_t* inout_total_tokens,
+                                      uint64_t* inout_logit_rows) {
+    if (s.tokens.empty()) return Status::Ok();
+    const uint64_t n = static_cast<uint64_t>(s.tokens.size());
+    const uint64_t prev_total = inout_total_tokens ? *inout_total_tokens : 0ULL;
+    if (n > max_tokens || prev_total > max_tokens - n) {
+        return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: exceeds max_tokens");
+    }
+    if (static_cast<uint64_t>(pos0) + n > max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "NemoChonkGraph::forward: exceeds max_model_len");
+    }
+    const uint64_t max_verify_n = 1ULL + static_cast<uint64_t>(spec_records_per_slot);
+    if (s.verify && n > max_verify_n) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "NemoChonkGraph::forward: verify rows exceed 1 + spec_records_per_slot");
+    }
+    for (int32_t tok : s.tokens) {
+        if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument, "NemoChonkGraph::forward: token id out of vocab range");
+        }
+    }
+    if (inout_total_tokens) *inout_total_tokens = prev_total + n;
+    if (inout_logit_rows) {
+        if (s.all_logits) *inout_logit_rows += n;
+        else if (s.want_logits) *inout_logit_rows += 1ULL;
+    }
+    return Status::Ok();
+}
+
 class NemoChonkGraph final {
 public:
     static Status create(const EngineConfig& cfg,

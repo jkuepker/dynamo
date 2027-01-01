@@ -35,8 +35,30 @@ struct ModelDefaults {
     uint32_t                 max_model_len_cap     = 1048576;
     uint32_t                 default_prefill_chunk = 4096;
     uint32_t                 default_busy_chunk    = 2048;
-    uint64_t                 per_slot_wired_state_bytes = 0; // Family wired state per slot (0 => none)
+    uint64_t                 fixed_wired_workspace_bytes = 0; // Fixed wired activation/scratch workspace (0 => none)
+    uint64_t                 per_slot_wired_state_bytes  = 0; // Family wired state per slot (0 => none)
 };
+
+// Overflow-safe check for macOS UMA startup wired-memory guard:
+// returns true iff wired_weights + fixed_workspace + max_num_seqs * per_slot_state > wired_budget
+// (when wired_budget > 0; returns false if wired_budget == 0).
+inline constexpr bool wired_budget_exceeded(uint64_t wired_budget,
+                                            uint64_t wired_weights,
+                                            uint64_t fixed_workspace,
+                                            uint64_t max_num_seqs,
+                                            uint64_t per_slot_state,
+                                            uint64_t* out_total = nullptr,
+                                            bool* out_overflow = nullptr) noexcept {
+    const bool mul_ov = (per_slot_state > 0 && max_num_seqs > UINT64_MAX / per_slot_state);
+    const uint64_t slot_bytes = mul_ov ? UINT64_MAX : (max_num_seqs * per_slot_state);
+    const bool add1_ov = mul_ov || (fixed_workspace > UINT64_MAX - slot_bytes);
+    const uint64_t ws_plus_slots = add1_ov ? UINT64_MAX : (fixed_workspace + slot_bytes);
+    const bool add2_ov = add1_ov || (wired_weights > UINT64_MAX - ws_plus_slots);
+    const uint64_t total = add2_ov ? UINT64_MAX : (wired_weights + ws_plus_slots);
+    if (out_total != nullptr) *out_total = total;
+    if (out_overflow != nullptr) *out_overflow = add2_ov;
+    return wired_budget > 0 && (add2_ov || total > wired_budget);
+}
 
 // Shared CPU types are provided by `armature` (re-declaring an identical alias is legal and keeps this header
 // self-contained; `dynamo/tokenizer.hpp` / `dynamo/kv_cache.hpp` declare the same aliases).

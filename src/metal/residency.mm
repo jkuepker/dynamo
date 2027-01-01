@@ -33,6 +33,7 @@ ResidencyManager::~ResidencyManager() {
         }
         ephemeral_ptrs_.clear();
         total_wired_bytes_.store(0, std::memory_order_relaxed);
+        ephemeral_wired_bytes_.store(0, std::memory_order_relaxed);
     }
 }
 
@@ -73,18 +74,51 @@ Status ResidencyManager::init(id<MTLDevice> device, uint64_t wired_budget_bytes)
     return Status::Ok();
 }
 
-void ResidencyManager::register_ephemeral(MetalBufferImpl* buf) {
-    if (buf == nullptr || buf->mtl_buffer == nil) return;
+Status ResidencyManager::check_wired_budget(uint64_t additional_bytes) const {
+    if (additional_bytes == 0) return Status::Ok();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (wired_budget_bytes_ == 0) return Status::Ok();
+    const uint64_t cur_shard = total_wired_bytes_.load(std::memory_order_relaxed);
+    const uint64_t cur_eph   = ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+    const uint64_t cur_total = (cur_shard > UINT64_MAX - cur_eph) ? UINT64_MAX : (cur_shard + cur_eph);
+    if (additional_bytes > wired_budget_bytes_ || cur_total > wired_budget_bytes_ - additional_bytes) {
+        return Status::Err(ErrorCode::OutOfMemory,
+                           "Wired allocation (" + std::to_string(additional_bytes) +
+                               " B) plus current wired residency (" + std::to_string(cur_total) +
+                               " B) exceeds wired_budget_bytes (" + std::to_string(wired_budget_bytes_) + " B)");
+    }
+    return Status::Ok();
+}
+
+Status ResidencyManager::register_ephemeral(MetalBufferImpl* buf) {
+    if (buf == nullptr || buf->mtl_buffer == nil) return Status::Ok();
     @autoreleasepool {
         std::lock_guard<std::mutex> lock(mu_);
+        void* key = (__bridge void*)buf->mtl_buffer;
+        if (!buf->unwired_only && wired_budget_bytes_ > 0 && ephemeral_ptrs_.find(key) == ephemeral_ptrs_.end()) {
+            const uint64_t cur_shard = total_wired_bytes_.load(std::memory_order_relaxed);
+            const uint64_t cur_eph   = ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+            const uint64_t cur_total = (cur_shard > UINT64_MAX - cur_eph) ? UINT64_MAX : (cur_shard + cur_eph);
+            if (buf->alloc_bytes > wired_budget_bytes_ || cur_total > wired_budget_bytes_ - buf->alloc_bytes) {
+                return Status::Err(ErrorCode::OutOfMemory,
+                                   "Ephemeral wired buffer (" + std::to_string(buf->alloc_bytes) +
+                                       " B) plus current wired residency (" + std::to_string(cur_total) +
+                                       " B) exceeds wired_budget_bytes (" + std::to_string(wired_budget_bytes_) +
+                                       " B)");
+            }
+        }
         buf->residency = this;
         buf->shard_idx = -1;
-        void* key = (__bridge void*)buf->mtl_buffer;
         if (ephemeral_ptrs_.insert(key).second) {
             [state_.ephemeral_set addAllocation:buf->mtl_buffer];
             state_.ephemeral_dirty = true;
+            if (!buf->unwired_only) {
+                buf->counted_ephemeral_wired = true;
+                ephemeral_wired_bytes_.fetch_add(buf->alloc_bytes, std::memory_order_relaxed);
+            }
         }
     }
+    return Status::Ok();
 }
 
 void ResidencyManager::unregister_buffer(MetalBufferImpl* buf) noexcept {
@@ -93,9 +127,17 @@ void ResidencyManager::unregister_buffer(MetalBufferImpl* buf) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
         void* key = (__bridge void*)buf->mtl_buffer;
         if (buf->shard_idx < 0) {
-            if (ephemeral_ptrs_.erase(key) > 0 && state_.ephemeral_set != nil) {
-                [state_.ephemeral_set removeAllocation:buf->mtl_buffer];
-                state_.ephemeral_dirty = true;
+            if (ephemeral_ptrs_.erase(key) > 0) {
+                if (state_.ephemeral_set != nil) {
+                    [state_.ephemeral_set removeAllocation:buf->mtl_buffer];
+                    state_.ephemeral_dirty = true;
+                }
+                if (buf->counted_ephemeral_wired) {
+                    const uint64_t prev = ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+                    ephemeral_wired_bytes_.store(prev >= buf->alloc_bytes ? (prev - buf->alloc_bytes) : 0,
+                                                 std::memory_order_relaxed);
+                    buf->counted_ephemeral_wired = false;
+                }
             }
         } else {
             const uint32_t s = static_cast<uint32_t>(buf->shard_idx);
@@ -148,8 +190,12 @@ Status ResidencyManager::add_to_shard(uint32_t shard_idx, const MetalBuffer& buf
                                    std::to_string(impl->shard_idx));
         }
 
-        const uint64_t cur_wired = total_wired_bytes_.load(std::memory_order_relaxed);
-        if (wired_budget_bytes_ > 0 && cur_wired + impl->alloc_bytes > wired_budget_bytes_) {
+        const uint64_t cur_shard = total_wired_bytes_.load(std::memory_order_relaxed);
+        const uint64_t cur_eph   = ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+        const uint64_t cur_total = (cur_shard > UINT64_MAX - cur_eph) ? UINT64_MAX : (cur_shard + cur_eph);
+        const uint64_t delta     = impl->counted_ephemeral_wired ? 0ULL : impl->alloc_bytes;
+        if (wired_budget_bytes_ > 0 &&
+            (delta > wired_budget_bytes_ || cur_total > wired_budget_bytes_ - delta)) {
             return Status::Err(ErrorCode::OutOfMemory,
                                "Wiring buffer (" + std::to_string(impl->alloc_bytes) +
                                    " B) exceeds wired_budget_bytes (" + std::to_string(wired_budget_bytes_) + " B)");
@@ -160,6 +206,11 @@ Status ResidencyManager::add_to_shard(uint32_t shard_idx, const MetalBuffer& buf
             [state_.ephemeral_set removeAllocation:impl->mtl_buffer];
             state_.ephemeral_dirty = true;
         }
+        if (impl->counted_ephemeral_wired) {
+            ephemeral_wired_bytes_.store(cur_eph >= impl->alloc_bytes ? (cur_eph - impl->alloc_bytes) : 0,
+                                         std::memory_order_relaxed);
+            impl->counted_ephemeral_wired = false;
+        }
 
         shard_ptrs_[shard_idx].insert(key);
         [state_.shards[shard_idx] addAllocation:impl->mtl_buffer];
@@ -167,7 +218,7 @@ Status ResidencyManager::add_to_shard(uint32_t shard_idx, const MetalBuffer& buf
         state_.shard_bytes[shard_idx] += impl->alloc_bytes;
         impl->shard_idx = static_cast<int32_t>(shard_idx);
         impl->residency = this;
-        total_wired_bytes_.store(cur_wired + impl->alloc_bytes, std::memory_order_relaxed);
+        total_wired_bytes_.store(cur_shard + impl->alloc_bytes, std::memory_order_relaxed);
     }
     return Status::Ok();
 }

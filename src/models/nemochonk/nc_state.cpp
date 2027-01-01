@@ -130,8 +130,14 @@ Status NcStatePool::create(MetalDevice& dev,
     return Status::Ok();
 }
 
+uint32_t NcStatePool::free_pages() const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return static_cast<uint32_t>(free_pages_.size());
+}
+
 Status NcStatePool::acquire_any_slot(uint32_t* out_slot) {
     if (out_slot == nullptr) return Status::Err(ErrorCode::InvalidArgument, "acquire_any_slot: null out");
+    std::lock_guard<std::mutex> lk(snap_mu_);
     for (uint32_t s = 0; s < max_slots_; ++s) {
         if (!slots_[s].active) {
             slots_[s].active      = true;
@@ -145,17 +151,16 @@ Status NcStatePool::acquire_any_slot(uint32_t* out_slot) {
     return Status::Err(ErrorCode::Busy, "NcStatePool: no free sequence slots");
 }
 
-void NcStatePool::release_pages(Slot& s) noexcept {
-    for (int32_t pid : s.pages) release_page(pid);
+void NcStatePool::release_pages_locked(Slot& s) noexcept {
+    for (int32_t pid : s.pages) release_page_locked(pid);
     s.pages.clear();
     s.replay = 0;
 }
 
-void NcStatePool::free_slot(uint32_t slot) noexcept {
+void NcStatePool::reset_slot_locked(uint32_t slot) noexcept {
     if (slot >= max_slots_) return;
     Slot& s = slots_[slot];
-    release_pages(s);
-    s.active      = false;
+    release_pages_locked(s);
     s.state_valid = false;
     s.seq_len     = 0;
     auto* pt = static_cast<int32_t*>(page_table_buf_.host_ptr);
@@ -163,30 +168,32 @@ void NcStatePool::free_slot(uint32_t slot) noexcept {
         std::memset(pt + static_cast<size_t>(slot) * max_pages_per_slot_, 0xFF,
                     static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t));
     }
+}
+
+void NcStatePool::free_slot(uint32_t slot) noexcept {
+    if (slot >= max_slots_) return;
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    reset_slot_locked(slot);
+    slots_[slot].active = false;
 }
 
 void NcStatePool::reset_slot(uint32_t slot) noexcept {
     if (slot >= max_slots_) return;
-    Slot& s = slots_[slot];
-    release_pages(s);
-    s.state_valid = false;
-    s.seq_len     = 0;
-    auto* pt = static_cast<int32_t*>(page_table_buf_.host_ptr);
-    if (pt != nullptr) {
-        std::memset(pt + static_cast<size_t>(slot) * max_pages_per_slot_, 0xFF,
-                    static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t));
-    }
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    reset_slot_locked(slot);
 }
 
 bool NcStatePool::slot_active(uint32_t slot) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     return slot < max_slots_ && slots_[slot].active;
 }
 
 uint32_t NcStatePool::seq_len(uint32_t slot) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     return slot < max_slots_ ? slots_[slot].seq_len : 0u;
 }
 
-Status NcStatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
+Status NcStatePool::ensure_capacity_locked(uint32_t slot, uint32_t target_len) {
     if (slot >= max_slots_ || !slots_[slot].active) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::ensure_capacity: inactive slot");
     }
@@ -197,7 +204,7 @@ Status NcStatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
     const uint32_t need = (target_len + page_tokens_ - 1u) / page_tokens_;
     auto* pt = static_cast<int32_t*>(page_table_buf_.host_ptr) + static_cast<size_t>(slot) * max_pages_per_slot_;
     while (s.pages.size() < need) {
-        const int32_t pid = alloc_page();
+        const int32_t pid = alloc_page_locked();
         if (pid < 0) {
             return Status::Err(ErrorCode::OutOfMemory, "NcStatePool: KV page pool exhausted");
         }
@@ -207,20 +214,29 @@ Status NcStatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
     return Status::Ok();
 }
 
+Status NcStatePool::ensure_capacity(uint32_t slot, uint32_t target_len) {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return ensure_capacity_locked(slot, target_len);
+}
+
 Status NcStatePool::ensure_writable(uint32_t slot, uint32_t pos_begin, uint32_t pos_end) {
-    Status st = ensure_capacity(slot, pos_end);
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    Status st = ensure_capacity_locked(slot, pos_end);
     if (!st.ok() || pos_begin >= pos_end) return st;
     Slot& s = slots_[slot];
     for (uint32_t p = pos_begin / page_tokens_; p <= (pos_end - 1u) / page_tokens_; ++p) {
         const int32_t old = s.pages[p];
+        if (old < 0 || static_cast<size_t>(old) >= page_refs_.size()) {
+            return Status::Err(ErrorCode::BackendError, "NcStatePool::ensure_writable: corrupt page id");
+        }
         if (page_refs_[static_cast<size_t>(old)] <= 1u) continue;
-        const int32_t pid = alloc_page();
+        const int32_t pid = alloc_page_locked();
         if (pid < 0) return Status::Err(ErrorCode::OutOfMemory, "NcStatePool: KV page pool exhausted");
-        // alloc_page may have evicted the last other owner; the copy is then redundant but still correct.
+        // alloc_page_locked may have evicted the last other owner; the copy is then redundant but still correct.
         copy_page(old, pid);
         s.pages[p]        = pid;
         page_row(slot)[p] = pid;
-        release_page(old);
+        release_page_locked(old);
     }
     return Status::Ok();
 }
@@ -229,21 +245,30 @@ int32_t* NcStatePool::page_row(uint32_t slot) const noexcept {
     return static_cast<int32_t*>(page_table_buf_.host_ptr) + static_cast<size_t>(slot) * max_pages_per_slot_;
 }
 
-int32_t NcStatePool::alloc_page() {
-    if (free_pages_.empty()) {
-        std::lock_guard<std::mutex> lk(snap_mu_);
-        while (free_pages_.empty() && evict_one_locked(nullptr)) {}
-    }
+int32_t NcStatePool::alloc_page_locked() {
+    while (free_pages_.empty() && evict_one_locked(nullptr)) {}
     if (free_pages_.empty()) return -1;
     const int32_t pid = free_pages_.back();
     free_pages_.pop_back();
+    if (pid < 0 || static_cast<size_t>(pid) >= page_refs_.size()) return -1;
     page_refs_[static_cast<size_t>(pid)] = 1u;
     return pid;
 }
 
-void NcStatePool::release_page(int32_t pid) noexcept {
+void NcStatePool::release_page_locked(int32_t pid) noexcept {
+    if (pid < 0 || static_cast<size_t>(pid) >= page_refs_.size()) return;
     uint32_t& refs = page_refs_[static_cast<size_t>(pid)];
     if (refs > 0u && --refs == 0u) free_pages_.push_back(pid);
+}
+
+int32_t NcStatePool::alloc_page() {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return alloc_page_locked();
+}
+
+void NcStatePool::release_page(int32_t pid) noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    release_page_locked(pid);
 }
 
 void NcStatePool::copy_page(int32_t src, int32_t dst) noexcept {
@@ -260,28 +285,45 @@ void NcStatePool::copy_page(int32_t src, int32_t dst) noexcept {
     copy(ik_slab_buf_, ik_layer_bytes_, ik_page);
 }
 
+int32_t NcStatePool::current_record_locked(uint32_t slot) const noexcept {
+    return slot < max_slots_ ? slots_[slot].cur : -1;
+}
+
+int32_t NcStatePool::gdp_record_locked(uint32_t slot) const noexcept {
+    if (slot >= max_slots_) return -1;
+    return opts_.factor_tape ? static_cast<int32_t>(slot) : current_record_locked(slot);
+}
+
 int32_t NcStatePool::gdp_record(uint32_t slot) const noexcept {
-    return opts_.factor_tape ? static_cast<int32_t>(slot) : current_record(slot);
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return gdp_record_locked(slot);
 }
 
 int32_t NcStatePool::gdp_in_record(uint32_t slot) const noexcept {
-    return state_in_record(slot) < 0 ? -1 : gdp_record(slot);
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (slot >= max_slots_ || !slots_[slot].state_valid) return -1;
+    return gdp_record_locked(slot);
 }
 
 int32_t NcStatePool::tape_write_row(uint32_t slot, uint32_t j) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (!opts_.factor_tape || slot >= max_slots_ || j >= spec_per_slot_) return -1;
     return static_cast<int32_t>((slot * 2u + (slots_[slot].tape_bank ^ 1u)) * spec_per_slot_ + j);
 }
 
 int32_t NcStatePool::replay_row0(uint32_t slot) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (slot >= max_slots_) return -1;
     return static_cast<int32_t>((slot * 2u + slots_[slot].tape_bank) * spec_per_slot_);
 }
 
 uint32_t NcStatePool::replay_count(uint32_t slot) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     return slot < max_slots_ ? slots_[slot].replay : 0u;
 }
 
 void NcStatePool::replay_done(uint32_t slot) noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (slot < max_slots_) slots_[slot].replay = 0u;
 }
 
@@ -291,26 +333,35 @@ BufferView NcStatePool::tape_layer(uint32_t gdp_ordinal) const noexcept {
 }
 
 int32_t NcStatePool::state_in_record(uint32_t slot) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (slot >= max_slots_ || !slots_[slot].state_valid) return -1;
     return slots_[slot].cur;
 }
 
 int32_t NcStatePool::current_record(uint32_t slot) const noexcept {
-    return slot < max_slots_ ? slots_[slot].cur : -1;
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return current_record_locked(slot);
 }
 
 int32_t NcStatePool::spec_record(uint32_t slot, uint32_t j) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (slot >= max_slots_ || j >= slots_[slot].spec.size()) return -1;
     return slots_[slot].spec[j];
 }
 
-void NcStatePool::commit_tokens(uint32_t slot, uint32_t new_len) noexcept {
+void NcStatePool::commit_tokens_locked(uint32_t slot, uint32_t new_len) noexcept {
     if (slot >= max_slots_) return;
     slots_[slot].seq_len     = new_len;
     slots_[slot].state_valid = (new_len > 0);
 }
 
+void NcStatePool::commit_tokens(uint32_t slot, uint32_t new_len) noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    commit_tokens_locked(slot, new_len);
+}
+
 void NcStatePool::accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (slot >= max_slots_) return;
     Slot& s = slots_[slot];
     if (accepted_rows >= 2u && (accepted_rows - 2u) < s.spec.size()) {
@@ -337,9 +388,9 @@ size_t NcStatePool::prefix_snapshot_bytes(uint32_t n_tokens) const noexcept {
     return gdp_state_bytes + gdp_conv_bytes + dsa_bytes;
 }
 
-Status NcStatePool::export_prefix_snapshot_from(uint32_t slot, uint32_t n_tokens,
-                                                int32_t ssm_rec, int32_t conv_rec,
-                                                bool exact_len, std::span<uint8_t> out) const {
+Status NcStatePool::export_prefix_snapshot_from_locked(uint32_t slot, uint32_t n_tokens,
+                                                       int32_t ssm_rec, int32_t conv_rec,
+                                                       bool exact_len, std::span<uint8_t> out) const {
     if (slot >= max_slots_ || !slots_[slot].active || !slots_[slot].state_valid) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: invalid/uncommitted slot");
     }
@@ -393,15 +444,25 @@ Status NcStatePool::export_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
     if (slot >= max_slots_) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: invalid slot");
     }
-    return export_prefix_snapshot_from(slot, n_tokens, gdp_record(slot), slots_[slot].cur, /*exact_len=*/true, out);
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return export_prefix_snapshot_from_locked(slot, n_tokens, gdp_record_locked(slot), slots_[slot].cur,
+                                              /*exact_len=*/true, out);
 }
 
 Status NcStatePool::export_checkpoint_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<uint8_t> out) const {
-    return export_prefix_snapshot_from(slot, n_tokens, ckpt_ssm_rec_, ckpt_conv_rec_, /*exact_len=*/false, out);
+    if (slot >= max_slots_) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: invalid slot");
+    }
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return export_prefix_snapshot_from_locked(slot, n_tokens, ckpt_ssm_rec_, ckpt_conv_rec_, /*exact_len=*/false, out);
 }
 
 Status NcStatePool::import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std::span<const uint8_t> data) {
-    if (slot >= max_slots_ || !slots_[slot].active) {
+    if (slot >= max_slots_) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::import_prefix_snapshot: inactive slot");
+    }
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    if (!slots_[slot].active) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::import_prefix_snapshot: inactive slot");
     }
     const size_t want = prefix_snapshot_bytes(n_tokens);
@@ -410,10 +471,10 @@ Status NcStatePool::import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
                            "NcStatePool::import_prefix_snapshot: invalid n_tokens or payload size");
     }
 
-    reset_slot(slot);
-    Status st = ensure_capacity(slot, n_tokens);
+    reset_slot_locked(slot);
+    Status st = ensure_capacity_locked(slot, n_tokens);
     if (!st.ok()) {
-        reset_slot(slot);
+        reset_slot_locked(slot);
         return st;
     }
 
@@ -446,7 +507,7 @@ Status NcStatePool::import_prefix_snapshot(uint32_t slot, uint32_t n_tokens, std
         }
     }
 
-    commit_tokens(slot, n_tokens);
+    commit_tokens_locked(slot, n_tokens);
     return Status::Ok();
 }
 
@@ -463,14 +524,14 @@ void NcStatePool::copy_state_records_out(int32_t ssm_rec, int32_t conv_rec, uint
 }
 
 void NcStatePool::copy_state_out(const Slot& s, uint32_t slot, uint8_t* dst) const noexcept {
-    copy_state_records_out(gdp_record(slot), s.cur, dst);
+    copy_state_records_out(gdp_record_locked(slot), s.cur, dst);
 }
 
 void NcStatePool::copy_state_in(const Slot& s, uint32_t slot, const uint8_t* src) noexcept {
     if (num_gdp_ == 0u) return;
     const size_t ssm  = size_t(gdp_state_rec_floats_) * sizeof(float);
     const size_t conv = size_t(gdp_conv_rec_elems_) * sizeof(uint16_t);
-    std::memcpy(static_cast<uint8_t*>(gdp_state_buf_.host_ptr) + size_t(gdp_record(slot)) * ssm, src, ssm);
+    std::memcpy(static_cast<uint8_t*>(gdp_state_buf_.host_ptr) + size_t(gdp_record_locked(slot)) * ssm, src, ssm);
     std::memcpy(static_cast<uint8_t*>(gdp_conv_buf_.host_ptr) + size_t(s.cur) * conv, src + ssm, conv);
 }
 
@@ -487,7 +548,7 @@ NcStatePool::Snapshot* NcStatePool::find_exact_locked(std::span<const int32_t> t
 }
 
 void NcStatePool::erase_snapshot_locked(size_t i) noexcept {
-    for (int32_t pid : snaps_[i]->pages) release_page(pid);
+    for (int32_t pid : snaps_[i]->pages) release_page_locked(pid);
     snap_bytes_ -= snaps_[i]->bytes();
     snaps_.erase(snaps_.begin() + static_cast<std::ptrdiff_t>(i));
 }
@@ -530,16 +591,20 @@ void NcStatePool::enforce_pin_share_locked(const Snapshot* keep) noexcept {
     }
 }
 
-Status NcStatePool::capture_snapshot_from(uint32_t slot, std::span<const int32_t> tokens,
-                                          int32_t ssm_rec, int32_t conv_rec, bool exact_len,
-                                          const armature::cache::RecurrentEntryMeta& meta, bool pinned) {
-    const uint32_t n = static_cast<uint32_t>(tokens.size());
-    const bool len_ok = exact_len ? (slots_[slot].seq_len == n) : (n <= slots_[slot].seq_len);
-    if (!snapshots_enabled() || slot >= max_slots_ || !slots_[slot].active || !slots_[slot].state_valid ||
-        (exact_len && slots_[slot].replay != 0u) || n == 0u || n % page_tokens_ != 0u || !len_ok) {
+Status NcStatePool::capture_snapshot_from_locked(uint32_t slot, std::span<const int32_t> tokens,
+                                                 int32_t ssm_rec, int32_t conv_rec, bool exact_len,
+                                                 const armature::cache::RecurrentEntryMeta& meta, bool pinned) {
+    if (!snapshots_enabled() || slot >= max_slots_) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: slot is not at a page boundary");
     }
     const Slot& s = slots_[slot];
+    const bool size_ok = tokens.size() > 0u && tokens.size() <= max_model_len_;
+    const uint32_t n = size_ok ? static_cast<uint32_t>(tokens.size()) : 0u;
+    const bool len_ok = exact_len ? (s.seq_len == n) : (n <= s.seq_len);
+    if (!s.active || !s.state_valid || (exact_len && s.replay != 0u) ||
+        !size_ok || (n % page_tokens_) != 0u || !len_ok) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: slot is not at a page boundary");
+    }
     const uint32_t n_pages = n / page_tokens_;
     if (s.pages.size() < n_pages) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: insufficient slot pages");
@@ -551,8 +616,12 @@ Status NcStatePool::capture_snapshot_from(uint32_t slot, std::span<const int32_t
     e->pages.assign(s.pages.begin(), s.pages.begin() + n_pages);
     e->meta = meta;
 
-    std::lock_guard<std::mutex> lk(snap_mu_);
     if (e->bytes() > opts_.snapshot_ram_bytes) return Status::Ok();  // can never fit
+    for (int32_t pid : e->pages) {
+        if (pid < 0 || static_cast<size_t>(pid) >= page_refs_.size()) {
+            return Status::Err(ErrorCode::BackendError, "NcStatePool::capture_snapshot: corrupt page id");
+        }
+    }
     for (int32_t pid : e->pages) ++page_refs_[static_cast<size_t>(pid)];
     if (Snapshot* old = find_exact_locked(tokens)) {
         pinned = pinned || old->pinned;
@@ -575,15 +644,21 @@ Status NcStatePool::capture_snapshot_from(uint32_t slot, std::span<const int32_t
 
 Status NcStatePool::capture_snapshot(uint32_t slot, std::span<const int32_t> tokens,
                                      const armature::cache::RecurrentEntryMeta& meta, bool pinned) {
-    if (slot >= max_slots_) {
+    if (!snapshots_enabled() || slot >= max_slots_) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: invalid slot");
     }
-    return capture_snapshot_from(slot, tokens, gdp_record(slot), slots_[slot].cur, /*exact_len=*/true, meta, pinned);
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return capture_snapshot_from_locked(slot, tokens, gdp_record_locked(slot), slots_[slot].cur,
+                                        /*exact_len=*/true, meta, pinned);
 }
 
 Status NcStatePool::capture_checkpoint_snapshot(uint32_t slot, std::span<const int32_t> tokens,
                                                 const armature::cache::RecurrentEntryMeta& meta, bool pinned) {
-    return capture_snapshot_from(slot, tokens, ckpt_ssm_rec_, ckpt_conv_rec_, /*exact_len=*/false, meta, pinned);
+    if (!snapshots_enabled() || slot >= max_slots_) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::capture_snapshot: invalid slot");
+    }
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return capture_snapshot_from_locked(slot, tokens, ckpt_ssm_rec_, ckpt_conv_rec_, /*exact_len=*/false, meta, pinned);
 }
 
 size_t NcStatePool::find_snapshot(std::span<const int32_t> tokens, size_t max_match) const {
@@ -601,13 +676,16 @@ size_t NcStatePool::find_snapshot(std::span<const int32_t> tokens, size_t max_ma
 
 Status NcStatePool::restore_snapshot(uint32_t slot, std::span<const int32_t> tokens,
                                      armature::cache::RecurrentEntryMeta* meta, bool* pinned) {
-    if (slot >= max_slots_ || !slots_[slot].active) {
+    if (slot >= max_slots_) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::restore_snapshot: inactive slot");
     }
     std::lock_guard<std::mutex> lk(snap_mu_);
+    if (!slots_[slot].active) {
+        return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::restore_snapshot: inactive slot");
+    }
     Snapshot* e = find_exact_locked(tokens);
     if (e == nullptr) return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::restore_snapshot: no such snapshot");
-    reset_slot(slot);
+    reset_slot_locked(slot);
     Slot& s = slots_[slot];
     s.pages = e->pages;
     for (size_t p = 0; p < s.pages.size(); ++p) {
@@ -615,7 +693,7 @@ Status NcStatePool::restore_snapshot(uint32_t slot, std::span<const int32_t> tok
         page_row(slot)[p] = s.pages[p];
     }
     copy_state_in(s, slot, e->state.data());
-    commit_tokens(slot, static_cast<uint32_t>(tokens.size()));
+    commit_tokens_locked(slot, static_cast<uint32_t>(tokens.size()));
     e->tick = ++snap_tick_;
     ++snap_hits_;
     if (meta != nullptr) *meta = e->meta;
@@ -647,6 +725,7 @@ NcSnapshotStats NcStatePool::snapshot_stats() const {
 }
 
 uint32_t NcStatePool::page_refs(int32_t page_id) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     return page_id >= 0 && static_cast<uint32_t>(page_id) < num_pages_ ? page_refs_[static_cast<size_t>(page_id)] : 0u;
 }
 
@@ -710,6 +789,7 @@ void NcStatePool::clear_dsa_layer_range(uint32_t slot,
 }
 
 int32_t NcStatePool::slot_page_id(uint32_t slot, uint32_t logical_page) const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
     if (slot >= max_slots_ || logical_page >= slots_[slot].pages.size()) return -1;
     return slots_[slot].pages[logical_page];
 }

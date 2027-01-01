@@ -254,4 +254,186 @@ Status parse_nc_config(std::string_view json_meta, NcConfig* out) {
     return Status::Ok();
 }
 
+namespace {
+
+inline constexpr uint64_t sat_add(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+inline constexpr uint64_t sat_mul(uint64_t a, uint64_t b) noexcept {
+    return (a != 0u && b > UINT64_MAX / a) ? UINT64_MAX : (a * b);
+}
+
+inline constexpr uint64_t sat_align(uint64_t v, uint64_t a) noexcept {
+    if (a <= 1u) return v;
+    const uint64_t rem = a - 1u;
+    if (v > UINT64_MAX - rem) return UINT64_MAX;
+    return (v + rem) & ~rem;
+}
+
+inline constexpr uint64_t sat_buf256(uint64_t bytes) noexcept {
+    return sat_align(bytes < 256u ? 256u : bytes, 256u);
+}
+
+} // namespace
+
+NcConfig nc_canonical_config(bool has_mtp) {
+    NcConfig c{};
+    c.dim                  = kCanonDim;
+    c.vocab_size           = kCanonVocab;
+    c.n_layers             = kCanonSublayers;
+    c.hybrid_layer_pattern = std::string(kCanonHybridPattern);
+    c.hidden_dim           = kCanonHiddenDim;
+    c.num_residuals        = kCanonNumResiduals;
+    c.gdp_qk_heads         = kCanonGdpHeads;
+    c.gdp_v_heads          = kCanonGdpHeads;
+    c.gdp_qk_head_dim      = kGdpDk;
+    c.gdp_v_head_dim       = kGdpDv;
+    c.gdp_conv_kernel      = kGdpConvKernel;
+    c.gdp_householder      = kGdpMaxHouseholder;
+    c.dsa_heads            = kCanonDsaHeads;
+    c.dsa_kv_heads         = kCanonDsaKvHeads;
+    c.dsa_head_dim         = kCanonDsaHeadDim;
+    c.index_heads          = kCanonIndexHeads;
+    c.index_head_dim       = kCanonIndexHeadDim;
+    c.index_topk           = kCanonIndexTopk;
+    c.num_experts          = kCanonNumExperts;
+    c.moe_topk             = kCanonMoeTopk;
+    c.expert_hidden_dim    = kCanonExpertHidden;
+    c.expert_latent_dim    = kCanonExpertLatent;
+    c.shared_hidden_dim    = kCanonSharedHidden;
+    c.has_mtp              = has_mtp;
+    c.mtp_depth            = has_mtp ? kCanonMtpDepth : 0u;
+    c.num_gdp              = kCanonGdpBlocks;
+    c.num_dsa              = kCanonDsaBlocks;
+    c.num_dense            = kCanonDenseFfn;
+    c.num_moe              = kCanonMoeBlocks;
+    return c;
+}
+
+uint64_t nc_estimate_workspace_bytes(const NcConfig& cfg, uint32_t max_tokens) noexcept {
+    const uint64_t T = max_tokens;
+    const uint64_t D = cfg.dim;
+    const uint64_t S = cfg.num_residuals;
+    const uint64_t max_logits_rows = std::max<uint64_t>(64u, std::min<uint64_t>(T, 64u));
+
+    uint64_t total = 0;
+    auto add_buf = [&](uint64_t bytes) noexcept {
+        total = sat_add(total, sat_buf256(bytes));
+    };
+
+    // Streams + residual & norm activations (ws_streams_, x_norm, sc_norm, ffn_norm, mix_out, routed_out,
+    // shared_out, h_final).
+    add_buf(sat_mul(sat_mul(T, S), sat_mul(D, 2u)));
+    const uint64_t td2 = sat_mul(sat_mul(T, D), 2u);
+    for (int i = 0; i < 7; ++i) add_buf(td2);
+
+    // GDP shared workspace buffers.
+    if (cfg.num_gdp > 0) {
+        const uint64_t q_dim = sat_mul(cfg.gdp_qk_heads, cfg.gdp_qk_head_dim);
+        const uint64_t k_dim = sat_mul(cfg.gdp_householder, q_dim);
+        const uint64_t o_dim = sat_mul(cfg.gdp_v_heads, cfg.gdp_v_head_dim);
+        const uint64_t v_dim = sat_mul(cfg.gdp_householder, o_dim);
+        const uint64_t c_ch  = sat_add(sat_add(q_dim, k_dim), v_dim);
+        add_buf(sat_mul(sat_mul(T, q_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, k_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, v_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, c_ch), 2u));
+        add_buf(sat_mul(sat_mul(T, o_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, cfg.gdp_v_heads), 2u));
+        add_buf(sat_mul(sat_mul(T, sat_mul(cfg.gdp_v_heads, cfg.gdp_householder)), 2u));
+        add_buf(sat_mul(sat_mul(T, o_dim), 2u));
+        // Compact-WY descriptors.
+        const uint64_t wy_chunks = sat_add(T / 16u, sat_mul(kMaxBatchSeqs, 2u));
+        add_buf(sat_mul(wy_chunks, 8u));
+        add_buf(sat_mul(kMaxBatchSeqs, 16u));
+    }
+
+    // DSA + Lightning Indexer shared workspace buffers.
+    if (cfg.num_dsa > 0 || cfg.has_mtp) {
+        const uint64_t dsa_q  = sat_mul(cfg.dsa_heads, cfg.dsa_head_dim);
+        const uint64_t dsa_kv = sat_mul(cfg.dsa_kv_heads, cfg.dsa_head_dim);
+        const uint64_t idx_q  = sat_mul(cfg.index_heads, cfg.index_head_dim);
+        add_buf(sat_mul(sat_mul(T, dsa_q), 2u));
+        add_buf(sat_mul(sat_mul(T, dsa_kv), 2u));
+        add_buf(sat_mul(sat_mul(T, dsa_kv), 2u));
+        add_buf(sat_mul(sat_mul(T, dsa_q), 2u));
+        add_buf(td2);
+        add_buf(sat_mul(sat_mul(T, idx_q), 2u));
+        add_buf(sat_mul(sat_mul(T, cfg.index_head_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, cfg.index_heads), 2u));
+        const uint64_t idx_topk_rows = std::min<uint64_t>(T, kNcDsaNaxChunkRows);
+        add_buf(sat_mul(sat_mul(idx_topk_rows, cfg.index_topk), 4u));
+    }
+
+    // Dense / Shared FFN workspace.
+    const uint64_t max_ffn_h = std::max<uint64_t>(cfg.hidden_dim, cfg.shared_hidden_dim);
+    if (max_ffn_h > 0) {
+        add_buf(sat_mul(sat_mul(T, max_ffn_h), 2u));
+    }
+
+    // MoE shared workspace buffers.
+    if (cfg.num_moe > 0 || cfg.has_mtp) {
+        add_buf(sat_mul(sat_mul(T, cfg.num_experts), 4u));
+        add_buf(sat_mul(sat_mul(T, cfg.moe_topk), 4u));
+        add_buf(sat_mul(sat_mul(T, cfg.moe_topk), 4u));
+        add_buf(sat_mul(sat_mul(T, cfg.expert_latent_dim), 2u));
+        add_buf(sat_mul(sat_mul(T, cfg.expert_latent_dim), 2u));
+    }
+
+    // Logits input / argmax.
+    add_buf(sat_mul(sat_mul(max_logits_rows, D), 2u));
+    add_buf(sat_mul(max_logits_rows, 4u));
+
+    // Built-in MTP shared workspace.
+    if (cfg.has_mtp) {
+        for (int i = 0; i < 6; ++i) add_buf(td2);
+        add_buf(sat_mul(td2, 2u));  // ws_mtp_cat_
+    }
+
+    // Step descriptors (fixed small overhead).
+    const uint64_t desc_n = sat_add(sat_add(std::max<uint64_t>(T, max_logits_rows),
+                                            sat_mul(kMaxMtpDepth, kMaxBatchSeqs)),
+                                    max_logits_rows);
+    for (int i = 0; i < 5; ++i) add_buf(sat_mul(desc_n, 4u));
+    for (int i = 0; i < 3; ++i) add_buf(sat_mul(T, 4u));
+    add_buf(sat_mul(sat_add(kMaxBatchSeqs, 1u), 4u));
+    add_buf(sat_mul(kMaxBatchSeqs, 4u));
+    add_buf(sat_mul(kMaxBatchSeqs, 4u));
+    add_buf(sat_mul(kMaxBatchSeqs, 8u));
+    add_buf(sat_mul(kMaxLmEarlyRejectSeeds, 4u));
+    add_buf(sat_mul(sat_mul(kExactMaxRows, kMaxLmEarlyRejectSeeds), 4u));
+    add_buf(256u);
+
+    return total;
+}
+
+uint64_t nc_estimate_per_slot_state_bytes(const NcConfig& cfg,
+                                          uint32_t spec_records,
+                                          uint32_t max_model_len,
+                                          uint32_t page_tokens) noexcept {
+    uint64_t total = 0;
+    if (cfg.num_gdp > 0) {
+        const uint64_t ssm_layer_floats =
+            sat_align(sat_mul(sat_mul(cfg.gdp_v_heads, cfg.gdp_v_head_dim), cfg.gdp_qk_head_dim), 64u);
+        const uint64_t ssm_rec_bytes = sat_mul(sat_mul(ssm_layer_floats, cfg.num_gdp), 4u);
+        total = sat_add(total, ssm_rec_bytes);
+
+        const uint64_t q_dim = sat_mul(cfg.gdp_qk_heads, cfg.gdp_qk_head_dim);
+        const uint64_t k_dim = sat_mul(cfg.gdp_householder, q_dim);
+        const uint64_t v_dim = sat_mul(cfg.gdp_householder, sat_mul(cfg.gdp_v_heads, cfg.gdp_v_head_dim));
+        const uint64_t conv_ch = sat_add(sat_add(q_dim, k_dim), v_dim);
+        const uint64_t conv_hist = cfg.gdp_conv_kernel > 0u ? (cfg.gdp_conv_kernel - 1u) : 0u;
+        const uint64_t conv_layer_elems = sat_align(sat_mul(conv_hist, conv_ch), 128u);
+        const uint64_t conv_rec_bytes = sat_mul(sat_mul(conv_layer_elems, cfg.num_gdp), 2u);
+        const uint64_t conv_recs_per_slot = sat_add(1u, spec_records);
+        total = sat_add(total, sat_mul(conv_rec_bytes, conv_recs_per_slot));
+    }
+    if (page_tokens > 0u && max_model_len > 0u) {
+        const uint64_t max_pages = sat_add(max_model_len, page_tokens - 1u) / page_tokens;
+        total = sat_add(total, sat_align(sat_mul(max_pages, sizeof(int32_t)), 256u));
+    }
+    return total;
+}
+
 } // namespace dynamo::nemochonk

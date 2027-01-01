@@ -12,11 +12,14 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,12 +38,75 @@ inline constexpr bool is_pow2_u64(uint64_t x) noexcept {
     return x != 0 && (x & (x - 1)) == 0;
 }
 
+// Acquire-release synchronization between Metal 4 commit feedback handlers and wait_event().
+// Guarantees that an async MTL4CommitFeedback error for frame `seq` is observed by `wait_event(seq)`
+// before it returns, preventing a GPU fault from leaking into a subsequent request.
+struct StreamTelemetry {
+    std::atomic<double>     last_gpu_duration_us{0.0};
+    std::atomic<uint64_t>   committed_seq{0};
+    std::atomic<uint64_t>   feedback_seq{0};
+    std::atomic<uint64_t>   waited_seq{0};
+    std::atomic<bool>       has_gpu_error{false};
+    std::mutex              err_mu;
+    std::string             last_error_msg;
+    std::mutex              fb_mu;
+    std::condition_variable fb_cv;
+
+    void mark_committed(uint64_t seq) noexcept {
+        uint64_t prev = committed_seq.load(std::memory_order_relaxed);
+        while (prev < seq && !committed_seq.compare_exchange_weak(prev, seq, std::memory_order_release)) {}
+    }
+
+    void deliver_feedback(uint64_t seq, bool has_error, const std::string& error_msg, double duration_us) {
+        if (has_error) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            last_error_msg = error_msg;
+            has_gpu_error.store(true, std::memory_order_release);
+        }
+        if (duration_us > 0.0) {
+            last_gpu_duration_us.store(duration_us, std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> lk(fb_mu);
+            uint64_t prev = feedback_seq.load(std::memory_order_relaxed);
+            while (prev < seq && !feedback_seq.compare_exchange_weak(prev, seq, std::memory_order_release)) {}
+        }
+        fb_cv.notify_all();
+    }
+
+    bool wait_for_feedback(uint64_t event_value, uint64_t timeout_ms) noexcept {
+        if (event_value == 0) return true;
+        const uint64_t committed = committed_seq.load(std::memory_order_acquire);
+        const uint64_t target = (event_value < committed) ? event_value : committed;
+        if (target == 0) return true;
+        if (feedback_seq.load(std::memory_order_acquire) >= target) return true;
+        for (int i = 0; i < 16; ++i) {
+            if (feedback_seq.load(std::memory_order_acquire) >= target) return true;
+            std::this_thread::yield();
+        }
+        std::unique_lock<std::mutex> lk(fb_mu);
+        return fb_cv.wait_until(
+            lk,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms),
+            [&]() { return feedback_seq.load(std::memory_order_acquire) >= target; });
+    }
+
+    Status consume_gpu_error() {
+        if (has_gpu_error.exchange(false, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            return Status::Err(ErrorCode::BackendError, "GPU execution error: " + last_error_msg);
+        }
+        return Status::Ok();
+    }
+};
+
 struct MetalBufferImpl {
-    id<MTLBuffer>     mtl_buffer   = nil;
-    ResidencyManager* residency    = nullptr;
-    uint64_t          alloc_bytes  = 0;
-    int32_t           shard_idx    = -1;   // -1 = in ephemeral (unwired) set; 0..23 = persistent wired shard
-    bool              unwired_only = false; // True for alloc_unwired_shared (forbidden in persistent shards)
+    id<MTLBuffer>     mtl_buffer              = nil;
+    ResidencyManager* residency               = nullptr;
+    uint64_t          alloc_bytes             = 0;
+    int32_t           shard_idx               = -1;    // -1 = in ephemeral set; 0..23 = persistent wired shard
+    bool              unwired_only            = false; // True for alloc_unwired_shared (forbidden in persistent shards)
+    bool              counted_ephemeral_wired = false; // True iff alloc_bytes is accounted in ephemeral_wired_bytes_
 
     ~MetalBufferImpl();
 };
@@ -70,8 +136,12 @@ public:
 
     Status init(id<MTLDevice> device, uint64_t wired_budget_bytes);
 
-    // Register newly created buffer in ephemeral residency (no requestResidency / zero idle wiring).
-    void register_ephemeral(MetalBufferImpl* buf);
+    // Pre-check whether `additional_bytes` of wired-eligible memory fit within `wired_budget_bytes_`.
+    Status check_wired_budget(uint64_t additional_bytes) const;
+
+    // Register newly created buffer in ephemeral residency. Wired-eligible buffers (!unwired_only)
+    // are accounted against `wired_budget_bytes_` and rejected with OutOfMemory if over budget.
+    Status register_ephemeral(MetalBufferImpl* buf);
 
     // Called from ~MetalBufferImpl() to remove buffer from ephemeral or persistent shard.
     void unregister_buffer(MetalBufferImpl* buf) noexcept;
@@ -93,11 +163,27 @@ public:
         return total_wired_bytes_.load(std::memory_order_relaxed);
     }
 
+    uint64_t ephemeral_wired_bytes() const noexcept {
+        return ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t total_wired_residency_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return total_wired_bytes_.load(std::memory_order_relaxed) +
+               ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+    }
+
+    void set_wired_budget_bytes_for_test(uint64_t budget_bytes) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        wired_budget_bytes_ = budget_bytes;
+    }
+
 private:
     mutable std::mutex         mu_;
     id<MTLDevice>              device_             = nil;
     uint64_t                   wired_budget_bytes_ = 0;
     std::atomic<uint64_t>      total_wired_bytes_{0};
+    std::atomic<uint64_t>      ephemeral_wired_bytes_{0};
     uint64_t                   committed_gen_      = 1;
     uint32_t                   active_shard_mask_  = 0;
     MetalResidencyImpl         state_;
@@ -129,9 +215,13 @@ public:
     Status add_to_residency_shard(uint32_t shard_idx, const MetalBuffer& buf) override;
     Status commit_residency_shards() override;
 
-    // Internal accessors for src/metal/*.mm
+    // Internal accessors for src/metal/*.mm and unit tests
     id<MTLDevice>     mtl_device() const noexcept { return device_; }
     ResidencyManager& residency() noexcept { return *residency_; }
+    void              set_wired_budget_bytes_for_test(uint64_t budget_bytes) noexcept {
+        wired_budget_bytes_ = budget_bytes;
+        if (residency_) residency_->set_wired_budget_bytes_for_test(budget_bytes);
+    }
 
 private:
     Status try_autoload_default_metallib_locked();

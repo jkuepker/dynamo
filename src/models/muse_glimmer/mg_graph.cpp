@@ -2131,6 +2131,85 @@ Status MuseGlimmerEngine::submit(GenerationRequest req, TokenCallback on_event) 
     return Status::Ok();
 }
 
+void mg_append_prompt_logprobs(const float* l,
+                               uint32_t V,
+                               uint32_t top_k,
+                               int32_t act,
+                               std::vector<int32_t>* order_scratch,
+                               std::vector<LogprobEntry>* out) {
+    if (l == nullptr || out == nullptr || V == 0u) return;
+    auto sane = [](float v) noexcept -> float {
+        return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v;
+    };
+
+    double mx = -std::numeric_limits<double>::infinity();
+    uint32_t n_pos_inf = 0u;
+    for (uint32_t v = 0; v < V; ++v) {
+        const double sv = static_cast<double>(sane(l[v]));
+        if (sv > mx) mx = sv;
+        if (std::isinf(sv) && sv > 0.0) ++n_pos_inf;
+    }
+
+    double lse = 0.0;
+    const bool mx_pos_inf = std::isinf(mx) && mx > 0.0;
+    const bool mx_neg_inf = std::isinf(mx) && mx < 0.0;
+    if (!mx_pos_inf && !mx_neg_inf) {
+        double z = 0.0;
+        for (uint32_t v = 0; v < V; ++v) {
+            const double sv = static_cast<double>(sane(l[v]));
+            z += std::exp(sv - mx);
+        }
+        lse = mx + std::log(z);
+    }
+
+    auto token_logprob = [&](int32_t tok) noexcept -> float {
+        const float sv = sane(l[tok]);
+        if (mx_neg_inf) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        if (mx_pos_inf) {
+            if (std::isinf(sv) && sv > 0.0f) {
+                return static_cast<float>(-std::log(static_cast<double>(n_pos_inf)));
+            }
+            return -std::numeric_limits<float>::infinity();
+        }
+        if (std::isinf(sv) && sv < 0.0f) {
+            return -std::numeric_limits<float>::infinity();
+        }
+        return static_cast<float>(static_cast<double>(sv) - lse);
+    };
+
+    const uint32_t K = std::min(top_k, V);
+    if (K > 0u) {
+        std::vector<int32_t> local_order;
+        std::vector<int32_t>& order = (order_scratch != nullptr) ? *order_scratch : local_order;
+        order.resize(V);
+        for (uint32_t v = 0; v < V; ++v) order[v] = static_cast<int32_t>(v);
+        std::partial_sort(order.begin(), order.begin() + K, order.end(), [l, &sane](int32_t a, int32_t b) {
+            const float va = sane(l[a]);
+            const float vb = sane(l[b]);
+            return va > vb || (va == vb && a < b);
+        });
+        for (uint32_t r = 0; r < K; ++r) {
+            out->push_back(LogprobEntry{order[r], token_logprob(order[r]), static_cast<int32_t>(r + 1u)});
+        }
+    }
+
+    if (act >= 0 && static_cast<uint32_t>(act) < V) {
+        bool in_top = false;
+        for (const LogprobEntry& x : *out) in_top |= (x.token_id == act);
+        if (!in_top) {
+            const float vact = sane(l[act]);
+            int32_t rank = 1;
+            for (uint32_t v = 0; v < V; ++v) {
+                const float vv = sane(l[v]);
+                rank += (vv > vact || (vv == vact && static_cast<int32_t>(v) < act)) ? 1 : 0;
+            }
+            out->push_back(LogprobEntry{act, token_logprob(act), rank});
+        }
+    }
+}
+
 Status MuseGlimmerEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt, uint32_t top_k,
                                                PromptLogprobsResult* out) {
     Impl& I = *impl_;
@@ -2150,39 +2229,13 @@ Status MuseGlimmerEngine::eval_prompt_logprobs(const std::vector<int32_t>& promp
     out->prompt_token_ids = prompt;
     out->rows.assign(P, {});
     const uint32_t V = I.mc.vocab;
-    const uint32_t K = std::min(top_k, V);
     std::vector<int32_t> order(V);
     // log_softmax (T = 1) of the softcapped logits of row j - 1 -> entries of prompt row j.
     auto on_rows = [&](uint32_t row0, uint32_t n) {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t j = row0 + i + 1u;
             if (j >= P) continue;
-            const float* l = I.logits_row(i);
-            double mx = -INFINITY;
-            for (uint32_t v = 0; v < V; ++v) mx = std::max(mx, double(l[v]));
-            double z = 0.0;
-            for (uint32_t v = 0; v < V; ++v) z += std::exp(double(l[v]) - mx);
-            const double lse = mx + std::log(z);
-            std::vector<LogprobEntry>& e = out->rows[j];
-            if (K > 0) {
-                for (uint32_t v = 0; v < V; ++v) order[v] = static_cast<int32_t>(v);
-                std::partial_sort(order.begin(), order.begin() + K, order.end(), [l](int32_t a, int32_t b) {
-                    return l[a] > l[b] || (l[a] == l[b] && a < b);
-                });
-                for (uint32_t r = 0; r < K; ++r) {
-                    e.push_back(LogprobEntry{order[r], float(double(l[order[r]]) - lse), static_cast<int32_t>(r + 1u)});
-                }
-            }
-            const int32_t act = prompt[j];
-            bool in_top = false;
-            for (const LogprobEntry& x : e) in_top |= x.token_id == act;
-            if (!in_top) {
-                int32_t rank = 1;
-                for (uint32_t v = 0; v < V; ++v) {
-                    rank += (l[v] > l[act] || (l[v] == l[act] && static_cast<int32_t>(v) < act)) ? 1 : 0;
-                }
-                e.push_back(LogprobEntry{act, float(double(l[act]) - lse), rank});
-            }
+            mg_append_prompt_logprobs(I.logits_row(i), V, top_k, prompt[j], &order, &out->rows[j]);
         }
     };
     Status s = Status::Ok();
