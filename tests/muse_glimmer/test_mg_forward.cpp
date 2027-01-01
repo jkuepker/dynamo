@@ -812,6 +812,53 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 12. C2R1 GQA attention + ALU GEMV (default ON): 0-bit vs rollback, T = 0 spec == off ----------------------
+    {
+        const char* const kNo[] = {"DYNAMO_NO_MG_C2R1_GQA_ATTN", "DYNAMO_NO_MG_C2R1_ALU_GEMV"};
+        const std::vector<int32_t> ids = random_ids(48, V, 1201);
+        SamplingParams sm;
+        sm.temperature = 0.0f;
+        for (const bool strict : {true, false}) {
+            std::vector<std::vector<int32_t>> tokens;
+            std::vector<std::vector<float>> logits;
+            for (const bool rollback : {true, false}) {
+                for (const char* k : kNo) {
+                    if (rollback) ::setenv(k, "1", 1);
+                    else ::unsetenv(k);
+                }
+                for (const SpecMode mode : {SpecMode::Off, SpecMode::DFlash2}) {
+                    auto e = make_engine(fx, mode, strict, 256, false, 2);
+                    if (!e) continue;
+                    e->debug_set_prefill_nax(false);  // prompt pass through the decode attention kernel too
+                    MgDebugOptions o;
+                    o.all_logits = true;
+                    MgDebugResult r;
+                    CHECK_OK(e->debug_forward(ids, o, &r));
+                    logits.push_back(r.logits);
+                    std::vector<std::vector<int32_t>> out;
+                    CHECK_OK(e->debug_spec_batch({ids, ids}, 32, sm, &out));
+                    CHECK(out.size() == 2);
+                    if (!out.empty()) tokens.push_back(out[0]);
+                    if (mode == SpecMode::DFlash2) {
+                        // oracle drafts force multi-row tree verify through the grouped kernel
+                        std::vector<std::vector<int32_t>> forced;
+                        e->debug_reset_counters();
+                        CHECK_OK(e->debug_spec_batch({ids, ids}, 32, sm, &forced, &out));
+                        CHECK(forced == out && e->debug_counters().spec_accepted > 0);
+                    }
+                }
+            }
+            // order: rollback off, rollback dflash2, new off, new dflash2
+            CHECK(logits.size() == 4 && tokens.size() == 4);
+            if (logits.size() == 4 && tokens.size() == 4) {
+                CHECK(bitwise_equal(logits[0], logits[2]) && bitwise_equal(logits[1], logits[3]));
+                CHECK(tokens[0] == tokens[2] && tokens[1] == tokens[3]);
+                if (strict) CHECK(tokens[2] == tokens[3]);  // T = 0 spec == off
+            }
+        }
+        std::printf("  C2R1 GQA attention + ALU GEMV: compared against rollback\n");
+    }
+
     if (g_fail != 0) {
         std::fprintf(stderr, "test_mg_forward: %d check(s) FAILED\n", g_fail);
         return 1;

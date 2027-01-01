@@ -87,6 +87,13 @@ enum class MgKernel : uint32_t {
     NaxSwigluReuseBm128,
     NaxBf16AluDbBm128,
     NaxQkvgBm128,
+    AttnDecodeGqa2,
+    AttnDecodeGqa4,
+    AttnDecodeGqa8,
+    AttnDecodeGqa16,
+    Nvfp4GemvAluRb1,
+    Nvfp4GemvAluRb4,
+    Nvfp4GemvAluRb8,
     Count
 };
 
@@ -125,6 +132,13 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_nvfp4_nax_swiglu_reuse_bm128",
     "mg_nvfp4_nax_bf16_alu_db_bm128",
     "mg_nvfp4_nax_qkvg_bm128",
+    "mg_attn_decode_gqa2",
+    "mg_attn_decode_gqa4",
+    "mg_attn_decode_gqa8",
+    "mg_attn_decode_gqa16",
+    "mg_nvfp4_gemv_alu_rb1",
+    "mg_nvfp4_gemv_alu_rb4",
+    "mg_nvfp4_gemv_alu_rb8",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -274,6 +288,17 @@ public:
     void set_alu_db(bool on) noexcept { alu_db_ = on; }
     bool attn_pf() const noexcept { return attn_pf_; }
     void set_attn_pf(bool on) noexcept { attn_pf_ = on; }
+    // Campaign 2 R1 (default ON; bit-identical to the paths they replace, latched at init):
+    //   gqa_attn : attn_decode shares each K / V read across HT query heads (DYNAMO_NO_MG_C2R1_GQA_ATTN=1).
+    //              DYNAMO_MG_C2R1_GQA_HT=2|4|8|16 overrides the row-count policy's HT cap (tuning).
+    //   alu_gemv : the fast strict GEMV decodes NVFP4 in registers (DYNAMO_NO_MG_C2R1_ALU_GEMV=1).
+    bool gqa_attn() const noexcept { return gqa_attn_; }
+    void set_gqa_attn(bool on) noexcept { gqa_attn_ = on; }
+    void set_gqa_ht_cap(uint32_t cap) noexcept { gqa_ht_cap_ = cap; }  // 0 = row-count policy
+    bool alu_gemv() const noexcept { return alu_gemv_; }
+    void set_alu_gemv(bool on) noexcept { alu_gemv_ = on; }
+    // Query heads per threadgroup that attn_decode will use; 1 = the per-head kernel.
+    uint32_t attn_heads_per_tg(uint32_t rows, uint32_t hq, uint32_t hkv) const noexcept;
     const MetalPipeline& pipeline(MgKernel k) const noexcept { return pipes_[static_cast<size_t>(k)]; }
 
     // ---- NVFP4 embed / GEMV / NAX GEMM ----------------------------------------------------------------------
@@ -394,6 +419,9 @@ private:
     bool swiglu_nax_ = false;
     bool alu_db_     = true;
     bool attn_pf_    = true;
+    bool gqa_attn_   = true;
+    bool alu_gemv_   = true;
+    uint32_t gqa_ht_cap_ = 0;
 };
 
 } // namespace dynamo::muse_glimmer
