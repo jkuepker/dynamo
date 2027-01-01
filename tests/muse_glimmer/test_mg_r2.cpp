@@ -249,8 +249,8 @@ void check_graft_accept(const Fixture& fx) {
 }
 
 void check_fused_prefill(const Fixture& fx) {
-    auto fused = make_engine(fx, SpecMode::Off, false);
-    auto split = make_engine(fx, SpecMode::Off, false, "DYNAMO_NO_MG_R2_PF_FUSE");
+    auto fused = make_engine(fx, SpecMode::Off, false, "DYNAMO_MG_R2_PF_FUSE");
+    auto split = make_engine(fx, SpecMode::Off, false);
     if (!fused || !split) return;
     if (!fused->prefill_nax_enabled()) {
         std::printf("  [SKIP] fused prefill: no NAX prompt pass on this device\n");

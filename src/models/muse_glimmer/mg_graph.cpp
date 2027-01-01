@@ -379,7 +379,7 @@ struct MuseGlimmerEngine::Impl {
         fused_qkvg = !env_on(kEnvNoFusedQkvg);
         batch_draft = !env_on(kEnvNoBatchDraft);
         multi_graft = !env_on(kEnvNoMultiGraft);
-        pf_fuse = !env_on(kEnvNoPfFuse);
+        pf_fuse = env_on(kEnvPfFuse) && !env_on(kEnvNoPfFuse);
         early_reject = env_on(kEnvEarlyReject) && !env_on(kEnvNoEarlyReject);
 
         MG_TRY(MetalDevice::create(&dev));

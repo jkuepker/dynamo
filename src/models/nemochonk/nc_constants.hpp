@@ -197,7 +197,7 @@ struct NcW7Flags {
     // Round 2 levers (default ON, latched once at init; rollback via DYNAMO_NO_NC_R2_*=1).
     bool r2_deep_morph = true;  // single-seq train-free chains up to kMaxTrainFreeDepth on the rows-exact verify
     bool r2_cost_plan  = true;  // armature cost-aware MorphSpec-vs-MTP planner with measured step latencies
-    bool r2_moe_mloop  = true;  // MoE W-reuse threadgroups cover 4 x 64-row M-tiles (0-bit == 2 x 64)
+    bool r2_moe_mloop  = false; // OPT-IN (DYNAMO_NC_R2_MOE_MLOOP=1): 32 KiB TG SRAM regressed M5 Max 4K PF -4.5%
     bool r2_tail128    = true;  // a <= 128-row prompt tail above the prefill chunk runs in the same pass
 
     // Both names are true when set and not "0"; the NO_ form wins.
@@ -240,7 +240,7 @@ struct NcW7Flags {
 
         f.r2_deep_morph = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_DEEP_MORPH");
         f.r2_cost_plan  = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_COST_PLAN");
-        f.r2_moe_mloop  = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_MOE_MLOOP");
+        f.r2_moe_mloop  = opt_in("DYNAMO_NC_R2_MOE_MLOOP", "DYNAMO_NO_NC_R2_MOE_MLOOP");
         f.r2_tail128    = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_TAIL128");
         return f;
     }

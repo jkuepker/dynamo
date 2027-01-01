@@ -150,15 +150,18 @@ void test_r2_policies() {
     {
         EnvGuard g1("DYNAMO_NO_NC_W9_MORPH_SPEC", nullptr);
         const NcW7Flags f = NcW7Flags::from_env();
-        NC_CHECK(f.w9_morph_spec && f.r2_deep_morph && f.r2_cost_plan && f.r2_moe_mloop && f.r2_tail128,
-                 "R2 levers default ON");
+        NC_CHECK(f.w9_morph_spec && f.r2_deep_morph && f.r2_cost_plan && !f.r2_moe_mloop && f.r2_tail128,
+                 "R2 default levers ON (r2_moe_mloop opt-in OFF)");
     }
-    for (const char* name : {"DYNAMO_NO_NC_R2_DEEP_MORPH", "DYNAMO_NO_NC_R2_COST_PLAN", "DYNAMO_NO_NC_R2_MOE_MLOOP",
-                             "DYNAMO_NO_NC_R2_TAIL128"}) {
+    for (const char* name : {"DYNAMO_NO_NC_R2_DEEP_MORPH", "DYNAMO_NO_NC_R2_COST_PLAN", "DYNAMO_NO_NC_R2_TAIL128"}) {
         EnvGuard g(name, "1");
         const NcW7Flags f = NcW7Flags::from_env();
-        NC_CHECK(uint32_t(f.r2_deep_morph) + uint32_t(f.r2_cost_plan) + uint32_t(f.r2_moe_mloop) +
-                     uint32_t(f.r2_tail128) == 3u, "each rollback disables exactly one lever");
+        NC_CHECK(uint32_t(f.r2_deep_morph) + uint32_t(f.r2_cost_plan) + uint32_t(f.r2_tail128) == 2u,
+                 "each rollback disables exactly one lever");
+    }
+    {
+        EnvGuard g("DYNAMO_NC_R2_MOE_MLOOP", "1");
+        NC_CHECK(NcW7Flags::from_env().r2_moe_mloop, "opt-in DYNAMO_NC_R2_MOE_MLOOP=1 enables mloop");
     }
 
     NC_CHECK(nc_absorb_prefill_tail(4096u, 4200u, 4096u, 4224u, 0u) == 4200u, "short tail absorbed");
