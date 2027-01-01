@@ -386,7 +386,7 @@ struct MuseGlimmerEngine::Impl {
         batch_draft = !env_on(kEnvNoBatchDraft);
         multi_graft = !env_on(kEnvNoMultiGraft);
         pf_fuse = env_on(kEnvPfFuse) && !env_on(kEnvNoPfFuse);
-        dyn_budget = !env_on(kEnvNoDynBudget);
+        dyn_budget = env_on(kEnvDynBudget) && !env_on(kEnvNoDynBudget);
         bs_verify_curve.default_anchor_ms = 14.0;
         bs_verify_curve.default_slot_ms = 0.5;
         bs_verify_curve.default_slope_ms = 0.45;

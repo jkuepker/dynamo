@@ -242,7 +242,7 @@ void check_spec_parity(const Fixture& fx) {
     sp.ignore_eos = true;
 
     const char* rollbacks[] = {nullptr, "DYNAMO_NO_MG_R2_BATCH_DRAFT", "DYNAMO_NO_MG_R2_MULTI_GRAFT",
-                               "DYNAMO_NO_MG_R3_DYN_BUDGET"};
+                               "DYNAMO_MG_R3_DYN_BUDGET"};
     for (const SpecMode mode : {SpecMode::DFlash2, SpecMode::SuffixDFlash2}) {
         for (const char* rb : rollbacks) {
             auto e = make_engine(fx, mode, true, rb);
@@ -284,10 +284,10 @@ void check_spec_parity(const Fixture& fx) {
             } else {
                 CHECK(k.graft_rows > 0u);
             }
-            if (which == "DYNAMO_NO_MG_R3_DYN_BUDGET") {
-                CHECK(k.dyn_budget_steps == 0u && k.dyn_budget_skewed == 0u);
-            } else if (which.empty()) {
+            if (which == "DYNAMO_MG_R3_DYN_BUDGET") {
                 CHECK(k.dyn_budget_steps > 0u);
+            } else if (which.empty()) {
+                CHECK(k.dyn_budget_steps == 0u && k.dyn_budget_skewed == 0u);
             }
         }
     }
