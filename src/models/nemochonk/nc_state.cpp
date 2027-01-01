@@ -730,6 +730,7 @@ NcSnapshotStats NcStatePool::snapshot_stats() const {
     r.entries   = snaps_.size();
     r.bytes     = snap_bytes_;
     r.evictions = snap_evictions_;
+    r.clear_dsa_cow_skips = clear_dsa_cow_skips_;
     for (const auto& e : snaps_) {
         if (e->pinned) r.pinned_bytes += e->bytes();
     }
@@ -813,11 +814,18 @@ void NcStatePool::clear_dsa_layer_range(uint32_t slot,
                     std::memset(kl + row0 * k_row, 0, size_t(span) * k_row);
                     std::memset(vl + row0 * k_row, 0, size_t(span) * k_row);
                     std::memset(ikl + row0 * ik_row, 0, size_t(span) * ik_row);
+                } else if (page_refs_[static_cast<size_t>(pid)] > 1u) {
+                    ++clear_dsa_cow_skips_;  // still shared: zeroing would corrupt the other owners
                 }
             }
         }
         pos += span;
     }
+}
+
+uint64_t NcStatePool::clear_dsa_cow_skips() const noexcept {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    return clear_dsa_cow_skips_;
 }
 
 int32_t NcStatePool::slot_page_id(uint32_t slot, uint32_t logical_page) const noexcept {

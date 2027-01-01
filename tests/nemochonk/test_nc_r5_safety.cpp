@@ -1,7 +1,7 @@
 // tests/nemochonk/test_nc_r5_safety.cpp — Round 5 regression & deterministic-seed randomized property tests:
 //   1. NcStatePool::clear_dsa_layer_range: COW preservation on snapshot-restored slots (direct caller
 //      without prior ensure_writable can NEVER corrupt shared snapshot pages), plus safe skip when the
-//      page pool is completely exhausted and a page remains shared.
+//      page pool is completely exhausted and a page remains shared, counted by clear_dsa_cow_skips().
 //   2. NcStatePool::export_prefix_snapshot_from_locked: invalid/corrupt pid (< 0 or >= num_pages_)
 //      rejected with ErrorCode::BackendError (targeted + 200-trial randomized property test).
 //   3. Multi-threaded concurrent ensure_capacity / free_slot / clear_dsa_layer_range / snapshot stress
@@ -129,6 +129,12 @@ bool check_slot_dsa_range_bytes(const NcStatePool& pool,
     return true;
 }
 
+// Both read paths of the skip counter must agree.
+void check_cow_skips(const NcStatePool& pool, uint64_t want, const char* msg) {
+    NC_R5_CHECK(pool.clear_dsa_cow_skips() == want, msg);
+    NC_R5_CHECK(pool.snapshot_stats().clear_dsa_cow_skips == want, msg);
+}
+
 // 1a. Targeted regression: direct clear_dsa_layer_range on snapshot-restored slot performs COW and never
 //     corrupts shared snapshot pages (and safely skips if pool is exhausted while still shared).
 void test_clear_dsa_cow_preservation(MetalDevice& dev) {
@@ -176,7 +182,11 @@ void test_clear_dsa_cow_preservation(MetalDevice& dev) {
 
     // Direct call to clear_dsa_layer_range on s1 WITHOUT calling ensure_writable first!
     // Clear positions [4, 20) (spans both logical page 0 and page 1) on DSA layer 1.
+    check_cow_skips(*pool, 0u, "no skips before any clear");
     pool->clear_dsa_layer_range(s1, 1u, 4u, 20u);
+    check_cow_skips(*pool, 0u, "successful COW is not a skip");
+    pool->clear_dsa_layer_range(s1, 1u, 4u, 20u);
+    check_cow_skips(*pool, 0u, "private pages are not a skip");
 
     NC_R5_CHECK(pool->check_invariants(), "invariants hold after direct clear_dsa_layer_range COW");
     // s1 must have been given private COW pages for both logical page 0 and page 1!
@@ -236,13 +246,111 @@ void test_clear_dsa_cow_preservation(MetalDevice& dev) {
         NC_R5_CHECK(tight->free_pages() == 0u, "tight pool has 0 free pages");
 
         // Direct clear_dsa_layer_range on b cannot allocate COW page; must skip memset so a is untouched!
+        check_cow_skips(*tight, 0u, "no skips before exhausted clear");
         tight->clear_dsa_layer_range(b, 0u, 0u, 32u);
+        check_cow_skips(*tight, 2u, "two shared page-spans skipped");
+        tight->clear_dsa_layer_range(b, 1u, 4u, 12u);
+        check_cow_skips(*tight, 3u, "partial single-page span counts once");
+        tight->clear_dsa_layer_range(b, 2u, 5u, 21u);
+        check_cow_skips(*tight, 5u, "range straddling two pages counts twice");
+        tight->clear_dsa_layer_range(c, 0u, 0u, 32u);
+        check_cow_skips(*tight, 5u, "private pages on a full pool are not a skip");
+        for (uint32_t d = 0; d < cfg.total_dsa_kv_layers(); ++d) {
+            NC_R5_CHECK(check_slot_dsa_range_bytes(*tight, cfg, b, d, 0u, 32u, false, 0x33u),
+                        "b's still-shared pages are left as they were");
+            NC_R5_CHECK(check_slot_dsa_range_bytes(*tight, cfg, a, d, 0u, 32u, false, 0x33u),
+                        "a's pages intact on every layer");
+        }
         NC_R5_CHECK(tight->check_invariants(), "tight pool invariants hold after skipped COW clear");
         NC_R5_CHECK(check_slot_dsa_range_bytes(*tight, cfg, a, 0u, 0u, 32u, false, 0x33u),
                     "a's shared pages remain 100% intact when COW pool is exhausted");
     }
 
     std::printf("[PASS] test_clear_dsa_cow_preservation\n");
+}
+
+// 1a'. Randomized skip accounting: random pool size, snapshot sharing, leftover free pages and clear range.
+//      While the sibling `a` is alive, exactly (spans - free pages) shared spans are skipped; once `a` is freed
+//      the snapshot is the only other owner, eviction makes the pages private and nothing is skipped.
+void test_clear_dsa_cow_skip_property(MetalDevice& dev) {
+    const NcConfig cfg = make_tiny_pool_cfg();
+    constexpr uint32_t kPageTok = 16;
+    constexpr uint32_t kTrials  = 200;
+    const uint64_t page_bytes = uint64_t(cfg.total_dsa_kv_layers()) * kPageTok * (2u * 16u + 8u) * 2u;
+
+    NcPoolOptions opts{};
+    opts.factor_tape        = true;
+    opts.snapshot_ram_bytes = 256u << 10;
+
+    std::mt19937_64 rng(0xC0D5C1B5ull);
+    uint32_t trials_with_skips = 0;
+    for (uint32_t t = 0; t < kTrials; ++t) {
+        const uint32_t pool_pages = 4u + static_cast<uint32_t>(rng() % 5u);  // 4..8
+        std::unique_ptr<NcStatePool> pool;
+        NC_R5_CHECK(NcStatePool::create(dev, cfg, 4u, 64u, kPageTok, page_bytes * pool_pages, 1u, &pool, opts).ok(),
+                    "prop: create pool");
+        if (!pool) return;
+
+        uint32_t a = 0, b = 0, c = 0, d = 0;
+        NC_R5_CHECK(pool->acquire_any_slot(&a).ok() && pool->acquire_any_slot(&b).ok() &&
+                        pool->acquire_any_slot(&c).ok() && pool->acquire_any_slot(&d).ok(),
+                    "prop: acquire slots");
+        const uint32_t n_pages = 1u + static_cast<uint32_t>(rng() % 4u);
+        const uint32_t n_tok   = n_pages * kPageTok;
+        const uint8_t  tag     = static_cast<uint8_t>(rng());
+        std::vector<int32_t> key(n_tok);
+        for (uint32_t i = 0; i < n_tok; ++i) key[i] = static_cast<int32_t>(1000 + i);
+        NC_R5_CHECK(pool->ensure_writable(a, 0, n_tok).ok(), "prop: ensure_writable a");
+        fill_slot_dsa_pattern(*pool, cfg, a, n_tok, tag);
+        pool->commit_tokens(a, n_tok);
+        NC_R5_CHECK(pool->capture_snapshot(a, key, {}, (rng() & 1u) != 0u).ok(), "prop: capture");
+        NC_R5_CHECK(pool->restore_snapshot(b, key, nullptr, nullptr).ok(), "prop: restore b");
+
+        const bool a_alive = (rng() % 4u) != 0u;
+        if (!a_alive) pool->free_slot(a);
+
+        // Drain the pool down to `leave` free pages (0 half of the time).
+        const uint32_t leave = (rng() & 1u) ? 0u : static_cast<uint32_t>(rng() % 3u);
+        for (uint32_t filler : {c, d}) {
+            const uint32_t avail = pool->free_pages() > leave ? pool->free_pages() - leave : 0u;
+            if (avail > 0u) {
+                NC_R5_CHECK(pool->ensure_capacity(filler, std::min(avail, 4u) * kPageTok).ok(), "prop: drain");
+            }
+        }
+
+        const uint32_t dsa   = static_cast<uint32_t>(rng() % cfg.total_dsa_kv_layers());
+        const uint32_t begin = static_cast<uint32_t>(rng() % n_tok);
+        const uint32_t end   = begin + 1u + static_cast<uint32_t>(rng() % (n_tok - begin));
+        const uint32_t first_page  = begin / kPageTok;
+        const uint32_t spans       = (end - 1u) / kPageTok - first_page + 1u;
+        const uint32_t free_before = pool->free_pages();
+        const uint32_t want        = a_alive && spans > free_before ? spans - free_before : 0u;
+
+        pool->clear_dsa_layer_range(b, dsa, begin, end);
+        check_cow_skips(*pool, want, "prop: skip count matches oracle");
+        NC_R5_CHECK(pool->check_invariants(), "prop: invariants after clear");
+
+        // Spans are processed in order: the first `spans - want` are zeroed, the skipped rest are untouched.
+        for (uint32_t p = first_page; p < first_page + spans; ++p) {
+            const uint32_t lo = std::max(begin, p * kPageTok);
+            const uint32_t hi = std::min(end, (p + 1u) * kPageTok);
+            const bool zeroed = p - first_page < spans - want;
+            NC_R5_CHECK(check_slot_dsa_range_bytes(*pool, cfg, b, dsa, lo, hi, zeroed, tag), "prop: b span bytes");
+        }
+        if (a_alive) {
+            for (uint32_t l = 0; l < cfg.total_dsa_kv_layers(); ++l) {
+                NC_R5_CHECK(check_slot_dsa_range_bytes(*pool, cfg, a, l, 0u, n_tok, false, tag),
+                            "prop: sibling bit-identical");
+            }
+        }
+
+        // Repeating the clear re-counts exactly the skipped spans.
+        pool->clear_dsa_layer_range(b, dsa, begin, end);
+        check_cow_skips(*pool, 2u * uint64_t{want}, "prop: repeated clear re-counts skipped spans");
+        if (want > 0u) ++trials_with_skips;
+    }
+    NC_R5_CHECK(trials_with_skips > kTrials / 8u, "prop: exhaustion path exercised");
+    std::printf("[PASS] test_clear_dsa_cow_skip_property (%u trials, %u with skips)\n", kTrials, trials_with_skips);
 }
 
 // 1b. Invalid pid guard in export_prefix_snapshot_from_locked (targeted + 200-trial randomized property test).
@@ -426,6 +534,7 @@ int main() {
     NC_R5_CHECK(MetalDevice::create(&dev).ok(), "MetalDevice::create");
     if (dev) {
         test_clear_dsa_cow_preservation(*dev);
+        test_clear_dsa_cow_skip_property(*dev);
         test_export_invalid_pid_guard_property(*dev);
         test_concurrent_clear_capacity_free_property(*dev);
     }

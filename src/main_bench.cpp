@@ -13,6 +13,7 @@
 // The ONE family header here: `--mode nd16-rollout-dump` is a Qwen4 NAX-Draft-16 training-data tool
 // (Qwen4Engine::dump_nd16_rollout, reached through family() == Qwen4 + static_cast; no RTTI, no Metal types).
 #include "models/qwen4/qwen4_graph.hpp"
+#include "server/cli_parse.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +32,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -188,27 +190,44 @@ uint8_t parse_draft_tier(const std::string& s) {
     throw std::invalid_argument("Unknown --draft-tier: " + s);
 }
 
-std::vector<uint32_t> parse_u32_list(const std::string& csv) {
-    std::vector<uint32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) {
-            out.push_back(static_cast<uint32_t>(std::stoul(item)));
-        }
-    }
+// Strict CLI value parsing: any malformed value throws, and main() reports it and exits non-zero.
+[[noreturn]] void bad_value(const char* flag, const std::string& v, const char* expected) {
+    throw std::invalid_argument(std::string("Invalid value for ") + flag + ": '" + v + "' (expected " + expected + ")");
+}
+
+uint32_t cli_u32(const char* flag, const std::string& v) {
+    uint32_t out = 0;
+    if (!dynamo::cli::parse_u32(v, &out)) bad_value(flag, v, "an unsigned 32-bit integer");
     return out;
 }
 
-std::vector<int32_t> parse_i32_list(const std::string& csv) {
+uint64_t cli_u64(const char* flag, const std::string& v) {
+    uint64_t out = 0;
+    if (!dynamo::cli::parse_u64(v, &out)) bad_value(flag, v, "an unsigned 64-bit integer");
+    return out;
+}
+
+float cli_f32(const char* flag, const std::string& v) {
+    float out = 0.0f;
+    if (!dynamo::cli::parse_f32(v, &out)) bad_value(flag, v, "a finite decimal number");
+    return out;
+}
+
+uint64_t cli_gib_bytes(const char* flag, const std::string& v) {
+    uint64_t out = 0;
+    if (!dynamo::cli::parse_gib_f64_to_bytes(v, &out)) bad_value(flag, v, "a non-negative GiB count below 2^34");
+    return out;
+}
+
+std::vector<uint32_t> cli_u32_list(const char* flag, const std::string& v) {
+    std::vector<uint32_t> out;
+    if (!dynamo::cli::parse_u32_list(v, &out)) bad_value(flag, v, "comma-separated unsigned integers, no spaces");
+    return out;
+}
+
+std::vector<int32_t> cli_i32_list(const char* flag, const std::string& v) {
     std::vector<int32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) {
-            out.push_back(static_cast<int32_t>(std::stol(item)));
-        }
-    }
+    if (!dynamo::cli::parse_i32_list(v, &out)) bad_value(flag, v, "comma-separated 32-bit integers, no spaces");
     return out;
 }
 
@@ -349,7 +368,9 @@ bool json_parse_int_array(const std::string& s, size_t& i, std::vector<int32_t>*
         const size_t b = i;
         while (i < s.size() && (s[i] == '-' || (s[i] >= '0' && s[i] <= '9'))) ++i;
         if (i == b) return false;
-        out->push_back(static_cast<int32_t>(std::stol(s.substr(b, i - b))));
+        int32_t id = 0;
+        if (!dynamo::cli::parse_i32(std::string_view(s).substr(b, i - b), &id)) return false;
+        out->push_back(id);
         json_skip_ws(s, i);
         if (i >= s.size()) return false;
         if (s[i] == ',') { ++i; continue; }
@@ -415,7 +436,9 @@ bool parse_token_line(const std::string& line, std::vector<int32_t>* out) {
         if (line[i] == '-') ++i;
         while (i < line.size() && line[i] >= '0' && line[i] <= '9') ++i;
         if (i == b || (i == b + 1 && line[b] == '-')) return false;
-        out->push_back(static_cast<int32_t>(std::stol(line.substr(b, i - b))));
+        int32_t id = 0;
+        if (!dynamo::cli::parse_i32(std::string_view(line).substr(b, i - b), &id)) return false;
+        out->push_back(id);
     }
     return !out->empty();
 }
@@ -451,6 +474,7 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
         throw std::runtime_error("Truncated safetensors header in " + path);
     }
     const uint64_t base = sizeof(hlen) + hlen;
+    const uint64_t file_bytes = std::filesystem::file_size(path);
 
     std::vector<std::vector<int32_t>> prompts;
     for (uint32_t idx = 0;; ++idx) {
@@ -467,8 +491,24 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
             comma == std::string::npos || br_close == std::string::npos) {
             throw std::runtime_error("Malformed data_offsets for " + key);
         }
-        const uint64_t a = std::stoull(hdr.substr(br_open + 1, comma - br_open - 1));
-        const uint64_t b = std::stoull(hdr.substr(comma + 1, br_close - comma - 1));
+        // JSON permits whitespace around array elements; parse_u64 does not.
+        const auto offset_at = [&hdr, &key](size_t from, size_t to) {
+            std::string_view sv = std::string_view(hdr).substr(from, to - from);
+            const size_t first = sv.find_first_not_of(" \t\r\n");
+            sv = first == std::string_view::npos
+                     ? std::string_view{}
+                     : sv.substr(first, sv.find_last_not_of(" \t\r\n") - first + 1);
+            uint64_t v = 0;
+            if (!dynamo::cli::parse_u64(sv, &v)) {
+                throw std::runtime_error("Malformed data_offsets for " + key);
+            }
+            return v;
+        };
+        const uint64_t a = offset_at(br_open + 1, comma);
+        const uint64_t b = offset_at(comma + 1, br_close);
+        if (b < a || (b - a) % sizeof(int32_t) != 0 || !range_within(base, b, file_bytes)) {
+            throw std::runtime_error("Out-of-range data_offsets for " + key);
+        }
         const size_t count = static_cast<size_t>((b - a) / sizeof(int32_t));
         std::vector<int32_t> ids(count);
         in.seekg(static_cast<std::streamoff>(base + a));
@@ -1013,7 +1053,7 @@ struct BenchCli {
     float temperature = 0.0f;
     uint64_t seed = 42;
     std::string golden_path;
-    std::string prompt_ids_csv;
+    std::vector<int32_t> prompt_ids;
     uint32_t top_k = 20;
     bool top_k_explicit = false;
     std::string out_dir;
@@ -1128,7 +1168,7 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--ssd-cache-dir") {
             c.engine_cfg.ssd_cache_dir = need(i, "--ssd-cache-dir");
         } else if (a == "--ssd-cache-gb") {
-            c.engine_cfg.ssd_cache_max_bytes = static_cast<uint64_t>(std::stod(need(i, "--ssd-cache-gb")) * (1ULL << 30));
+            c.engine_cfg.ssd_cache_max_bytes = cli_gib_bytes("--ssd-cache-gb", need(i, "--ssd-cache-gb"));
         } else if (a == "--kv-dtype") {
             c.engine_cfg.kv_dtype = parse_kv_dtype(need(i, "--kv-dtype"));
         } else if (a == "--spec") {
@@ -1165,7 +1205,7 @@ BenchCli parse_cli(int argc, char** argv) {
                 c.engine_cfg.spec.mode = dynamo::SpecMode::Cascade;
             }
         } else if (a == "--dflash-k") {
-            c.dflash_k = static_cast<uint32_t>(std::stoul(need(i, "--dflash-k")));
+            c.dflash_k = cli_u32("--dflash-k", need(i, "--dflash-k"));
             if (c.dflash_k == 0 || c.dflash_k > 16u) {
                 throw std::invalid_argument("--dflash-k must be in 1..16");
             }
@@ -1184,7 +1224,7 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--draft-tier") {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));
         } else if (a == "--spec-k") {
-            uint32_t sk = static_cast<uint32_t>(std::stoul(need(i, "--spec-k")));
+            uint32_t sk = cli_u32("--spec-k", need(i, "--spec-k"));
             if (sk > 16u) throw std::invalid_argument("--spec-k must be in 0..16");
             c.spec_k_requested = sk;
             // EngineConfig contract (types.hpp SpecConfig): 1 + max_draft_k <= kMaxTokensPerStep (rows-exact verify,
@@ -1192,19 +1232,19 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(sk, bench_wire::kMaxDraftK);
             if (c.dflash_k == 0) c.dflash_k = sk;
         } else if (a == "--cut") {
-            c.engine_cfg.spec.fixed_cut = std::stof(need(i, "--cut"));
+            c.engine_cfg.spec.fixed_cut = cli_f32("--cut", need(i, "--cut"));
         } else if (a == "--no-adaptive-cut") {
             c.engine_cfg.spec.adaptive_cut = false;
         } else if (a == "--per-step-tau") {
-            c.engine_cfg.spec.per_step_tau = std::stof(need(i, "--per-step-tau"));
+            c.engine_cfg.spec.per_step_tau = cli_f32("--per-step-tau", need(i, "--per-step-tau"));
         } else if (a == "--prefill-chunk") {
-            c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
+            c.engine_cfg.prefill_chunk = cli_u32("--prefill-chunk", need(i, "--prefill-chunk"));
         } else if (a == "--busy-chunk") {
-            c.engine_cfg.busy_chunk = static_cast<uint32_t>(std::stoul(need(i, "--busy-chunk")));
+            c.engine_cfg.busy_chunk = cli_u32("--busy-chunk", need(i, "--busy-chunk"));
         } else if (a == "--max-model-len") {
-            c.engine_cfg.max_model_len = static_cast<uint32_t>(std::stoul(need(i, "--max-model-len")));
+            c.engine_cfg.max_model_len = cli_u32("--max-model-len", need(i, "--max-model-len"));
         } else if (a == "--max-num-seqs") {
-            c.engine_cfg.max_num_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-num-seqs")));
+            c.engine_cfg.max_num_seqs = cli_u32("--max-num-seqs", need(i, "--max-num-seqs"));
         } else if (a == "--int8-qk") {
             c.engine_cfg.enable_int8_qk_prefill = true;
         } else if (a == "--no-macro-fused") {
@@ -1218,27 +1258,24 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--no-head-screen") {
             c.engine_cfg.spec.enable_head_screen = false;
         } else if (a == "--sizes") {
-            c.sizes = parse_u32_list(need(i, "--sizes"));
+            c.sizes = cli_u32_list("--sizes", need(i, "--sizes"));
             c.sizes_explicit = true;
         } else if (a == "--concurrency") {
-            c.concurrency = parse_u32_list(need(i, "--concurrency"));
-            if (c.concurrency.empty()) {
-                c.concurrency = {1};
-            }
+            c.concurrency = cli_u32_list("--concurrency", need(i, "--concurrency"));
         } else if (a == "--gen") {
-            c.gen_tokens = static_cast<uint32_t>(std::stoul(need(i, "--gen")));
+            c.gen_tokens = cli_u32("--gen", need(i, "--gen"));
         } else if (a == "--reps") {
-            c.reps = static_cast<uint32_t>(std::stoul(need(i, "--reps")));
+            c.reps = cli_u32("--reps", need(i, "--reps"));
         } else if (a == "--temp") {
-            c.temperature = std::stof(need(i, "--temp"));
+            c.temperature = cli_f32("--temp", need(i, "--temp"));
         } else if (a == "--seed") {
-            c.seed = std::stoull(need(i, "--seed"));
+            c.seed = cli_u64("--seed", need(i, "--seed"));
         } else if (a == "--abba") {
             c.abba = true;
         } else if (a == "--cycles") {
-            c.cycles = static_cast<uint32_t>(std::stoul(need(i, "--cycles")));
+            c.cycles = cli_u32("--cycles", need(i, "--cycles"));
         } else if (a == "--abba-prompt") {
-            c.abba_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--abba-prompt")));
+            c.abba_prompt_tokens = cli_u32("--abba-prompt", need(i, "--abba-prompt"));
         } else if (a == "--arm-a-spec") {
             c.arm_a_spec = parse_arm_spec(need(i, "--arm-a-spec"), &c);
         } else if (a == "--arm-b-spec") {
@@ -1256,32 +1293,32 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--arm-b-screen") {
             c.arm_b_screen = parse_bool_arg(need(i, "--arm-b-screen"));
         } else if (a == "--arm-a-cut") {
-            c.arm_a_cut = std::stof(need(i, "--arm-a-cut"));
+            c.arm_a_cut = cli_f32("--arm-a-cut", need(i, "--arm-a-cut"));
         } else if (a == "--arm-b-cut") {
-            c.arm_b_cut = std::stof(need(i, "--arm-b-cut"));
+            c.arm_b_cut = cli_f32("--arm-b-cut", need(i, "--arm-b-cut"));
         } else if (a == "--golden") {
             c.golden_path = need(i, "--golden");
         } else if (a == "--prompt-ids") {
-            c.prompt_ids_csv = need(i, "--prompt-ids");
+            c.prompt_ids = cli_i32_list("--prompt-ids", need(i, "--prompt-ids"));
         } else if (a == "--top-k") {
-            c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
+            c.top_k = cli_u32("--top-k", need(i, "--top-k"));
             c.top_k_explicit = true;
         } else if (a == "--out") {
             c.out_dir = need(i, "--out");
         } else if (a == "--prompt-len") {
-            c.tap_prompt_len = static_cast<uint32_t>(std::stoul(need(i, "--prompt-len")));
+            c.tap_prompt_len = cli_u32("--prompt-len", need(i, "--prompt-len"));
         } else if (a == "--prompts-file") {
             c.prompts_file = need(i, "--prompts-file");
         } else if (a == "--prompt-tokens-file") {
             c.prompt_tokens_file = need(i, "--prompt-tokens-file");
         } else if (a == "--max-prompts") {
-            c.max_prompt_count = static_cast<uint32_t>(std::stoul(need(i, "--max-prompts")));
+            c.max_prompt_count = cli_u32("--max-prompts", need(i, "--max-prompts"));
         } else if (a == "--skip-existing") {
             c.skip_existing = true;
         } else if (a == "--max-prompt-tokens") {
-            c.max_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--max-prompt-tokens")));
+            c.max_prompt_tokens = cli_u32("--max-prompt-tokens", need(i, "--max-prompt-tokens"));
         } else if (a == "--min-prompt-tokens") {
-            c.min_prompt_tokens = static_cast<uint32_t>(std::stoul(need(i, "--min-prompt-tokens")));
+            c.min_prompt_tokens = cli_u32("--min-prompt-tokens", need(i, "--min-prompt-tokens"));
         } else if (a == "--json-out") {
             c.json_out = need(i, "--json-out");
         } else {
@@ -1391,7 +1428,11 @@ BenchCli parse_cli(int argc, char** argv) {
         max_sz = std::max(max_sz, sz);
     }
     if (max_sz > 0u) {
-        const uint32_t needed_ctx = ((max_sz + c.gen_tokens + 255u) / 256u) * 256u + 256u;
+        const uint64_t wide_ctx = ((uint64_t{max_sz} + c.gen_tokens + 255u) / 256u) * 256u + 256u;
+        if (wide_ctx > UINT32_MAX) {
+            throw std::invalid_argument("--sizes + --gen exceeds the 32-bit context length");
+        }
+        const uint32_t needed_ctx = static_cast<uint32_t>(wide_ctx);
         if (needed_ctx > c.engine_cfg.max_model_len) {
             c.engine_cfg.max_model_len = needed_ctx;
         }
@@ -1720,8 +1761,8 @@ int run_golden_dump(dynamo::Engine& engine, const BenchCli& cli) {
     std::vector<std::vector<int32_t>> prompts;
     if (!cli.golden_path.empty()) {
         prompts = read_golden_prompt_ids(cli.golden_path);
-    } else if (!cli.prompt_ids_csv.empty()) {
-        prompts.push_back(parse_i32_list(cli.prompt_ids_csv));
+    } else if (!cli.prompt_ids.empty()) {
+        prompts.push_back(cli.prompt_ids);
     } else {
         std::cerr << "Specify --golden <path> or --prompt-ids 1,2,3 for golden-dump\n";
         return 2;
@@ -2355,8 +2396,8 @@ int run_tap_dump(dynamo::Engine& engine, const BenchCli& cli) {
         return run_tap_dump_batch(engine, cli);
     }
     std::vector<int32_t> prompt;
-    if (!cli.prompt_ids_csv.empty()) {
-        prompt = parse_i32_list(cli.prompt_ids_csv);
+    if (!cli.prompt_ids.empty()) {
+        prompt = cli.prompt_ids;
     } else {
         if (cli.tap_prompt_len == 0) {
             std::cerr << "--prompt-len must be > 0\n";
