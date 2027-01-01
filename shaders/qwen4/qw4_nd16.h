@@ -200,7 +200,7 @@ struct Qw4Nd16DynConvParams {
     qw4_nd16_u32 G;          // H / group_size (dyn row stride is 4 * G)
     qw4_nd16_u32 branch;     // 0 | 1
     qw4_nd16_u32 has_res;    // 1: acc += res[t, ch]
-    qw4_nd16_u32 pad0;
+    qw4_nd16_u32 block_rows; // 0: single block; >0: per-slot block size (no tap across slot boundary)
     qw4_nd16_u32 pad1;
 };
 
@@ -232,7 +232,7 @@ struct Qw4Nd16DynConvWhtParams {
     qw4_nd16_u32 sign_mode;
     qw4_nd16_u32 seed_lo;
     qw4_nd16_u32 seed_hi;
-    qw4_nd16_u32 _pad0;
+    qw4_nd16_u32 block_rows; // 0: single block; >0: per-slot block size (no tap across slot boundary)
     qw4_nd16_u32 _pad1;
     qw4_nd16_u32 _pad2;
 };

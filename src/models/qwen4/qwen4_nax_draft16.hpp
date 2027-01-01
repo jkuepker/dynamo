@@ -87,9 +87,11 @@ public:
     // Loads a `.dynamo` v2 drafter bundle (kQw4FlagDrafterBundle) and resolves qw4_nd16_* Metal pipelines.
     static Status load(MetalDevice& dev, const NaxDraft16Options& opts, std::unique_ptr<Qwen4NaxDraft16>* out);
 
-    // Allocates an un-packed synthetic benchmark instance in RAM at explicit geometry (used by --bench).
+    // Allocates an un-packed synthetic benchmark instance in RAM at explicit geometry (used by --bench / unit tests).
     static Status create_synthetic_for_bench(MetalDevice& dev, const NaxDraft16Config& cfg, bool wire_weights,
-                                             std::unique_ptr<Qwen4NaxDraft16>* out);
+                                             std::unique_ptr<Qwen4NaxDraft16>* out, uint32_t slots = 1u);
+
+    static constexpr uint32_t kNd16MaxBatchSlots = 4u;
 
     const NaxDraft16Config& config() const noexcept { return cfg_; }
     const Hash256&          model_fp() const noexcept { return model_fp_; }
@@ -116,6 +118,14 @@ public:
     const float*    logits_host() const noexcept { return static_cast<const float*>(logits_.host_ptr); }
     const int32_t*  top_ids_host() const noexcept { return static_cast<const int32_t*>(top_ids_.host_ptr); }
     const float*    top_probs_host() const noexcept { return static_cast<const float*>(top_probs_.host_ptr); }
+    const int32_t*  batch_slot_top_ids_host(uint32_t b, uint32_t rows = 0u) const noexcept {
+        const uint32_t r = rows ? rows : cfg_.block_size;
+        return top_ids_host() + (size_t(b) * r + cfg_.output_row_offset) * 2u;
+    }
+    const float*    batch_slot_top_probs_host(uint32_t b, uint32_t rows = 0u) const noexcept {
+        const uint32_t r = rows ? rows : cfg_.block_size;
+        return top_probs_host() + (size_t(b) * r + cfg_.output_row_offset) * 2u;
+    }
 
     // Phase T / SoloSpec: drafter hidden rows, top-16 shortlist outputs and Prediction Carry staging.
     // hfinal_host(): BF16 [rows, H] residual stream after the last layer (pre final norm) of the last encode_block;
@@ -188,6 +198,15 @@ public:
     Status encode_block(MetalCommandStream& s, uint32_t slot, const BufferView& x0, uint32_t pos0, uint32_t rows,
                         const uint32_t* anc_mask = nullptr, const uint8_t* depths = nullptr,
                         bool fused_shortlist_top2 = false, bool use_a8 = false);
+
+    // Round 3 (D1a): multi-slot batched block forward (`1 <= n_slots <= kNd16MaxBatchSlots`, each `rows` in
+    // `output_row_offset + 1 .. cfg_.block_size`, `M_total = n_slots * rows <= 64`). Sweeps all WHT-INT4 weights
+    // ONCE across `n_slots` NAX `BM=16` M-tiles (zero extra TG SRAM); per-slot QK-norm/RoPE/KV-append & attention
+    // run over disjoint slices of the batched projection buffers. Results for slot `b` live at
+    // `batch_slot_top_ids_host(b, rows)` / `batch_slot_top_probs_host(b, rows)` (`rows - output_row_offset` rows).
+    Status encode_block_batch(MetalCommandStream& s, const uint32_t* slot_ids, const uint32_t* pos0s, uint32_t n_slots,
+                              const BufferView& x0_batch, uint32_t rows, bool fused_shortlist_top2 = true,
+                              bool use_a8 = false);
 
     // Runs `encode_block` on `x0` (`cfg_.block_size` rows), synchronizes GPU, reads top-2 candidates per row,
     // and emits a validated DFS-preorder `TreePlan` (`R <= 16`, `<= min(max_branches, 3)` branch points).
@@ -309,10 +328,14 @@ private:
     Status encode_rmsnorm(MetalCommandStream& s, const BufferView& x, const BufferView& w, const BufferView& y,
                           uint32_t rows, uint32_t dim, uint32_t x_stride, uint32_t y_stride) const;
     Status encode_dyn_conv(MetalCommandStream& s, const BufferView& x, const BufferView& dyn, const BufferView& base,
-                           uint32_t branch, const BufferView* res, const BufferView& out, uint32_t rows) const;
+                           uint32_t branch, const BufferView* res, const BufferView& out, uint32_t rows,
+                           uint32_t block_rows = 0u) const;
     Status encode_layer_pass(MetalCommandStream& s, uint32_t l, Slot& sl, const BufferView& x_inout, uint32_t pos0,
                              uint32_t rows, bool in_block, const uint32_t* anc_mask, const uint8_t* depths,
                              bool use_a8 = false) const;
+    Status encode_layer_pass_multi(MetalCommandStream& s, uint32_t l, const uint32_t* slot_ids, const uint32_t* pos0s,
+                                   uint32_t n_slots, const BufferView& x_inout, uint32_t rows_per_slot, bool in_block,
+                                   const uint32_t* anc_mask, const uint8_t* depths, bool use_a8 = false) const;
 
     NaxDraft16Config cfg_;
     // DYNAMO_NO_P6G_ND16_ALIGN=1 (read at construction): legacy slot-reuse rule (only a forward pos0 jump drops ring K/V).
@@ -352,6 +375,7 @@ private:
 
     std::array<MetalPipeline, PipeCount> pipes_{};
     std::vector<Slot>                    slots_;
+    uint32_t                             max_blk_rows_ = 0u;
 
     // Shared runtime buffers
     MetalBuffer              inv_freq_;  // F32 [hd/2]

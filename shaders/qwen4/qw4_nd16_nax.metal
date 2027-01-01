@@ -320,13 +320,13 @@ kernel void qw4_nd16_gemm_nax_i4_sg128(
 // =========================================================================================================
 // P6W: qw4_nd16_shortlist_nax_top2 — fused sg128 NAX shortlist GEMM + in-TG per-row top-2 & sum_exp block
 // summary (32 B per (row, 128-col block), eliminating the 3.93 MB FP32 logits DRAM write + 7.86 MB 2-pass scan).
-// Grid: (ceil(N / 128), 1) x 128 threads. Requires M <= 16, K % 128 == 0.
+// Grid: (ceil(N / 128), ceil(M / 16)) x 128 threads. K % 128 == 0. Zero extra TG SRAM (<= 9.5 KiB).
 // Output buffer `blocks` stores Qw4Nd16ShortlistBlock[M * n_blocks] indexed [row * n_blocks + tg.x].
 // =========================================================================================================
 template <bool FULL>
 static inline void nd16_shortlist_sg32_to_tg(device const uchar* w, device const ushort* s, device const void* x_rot,
                                              threadgroup float (*tg_y)[QW4_ND16_SG128_BN], constant Qw4Nd16NaxParams& p,
-                                             uint n0, uint sg_col0, uint lane, threadgroup float* tg_s0,
+                                             uint m0, uint n0, uint sg_col0, uint lane, threadgroup float* tg_s0,
                                              threadgroup float* tg_s1) {
     using namespace mpp::tensor_ops;
     constexpr int BM = int(QW4_ND16_BM);
@@ -345,7 +345,7 @@ static inline void nd16_shortlist_sg32_to_tg(device const uchar* w, device const
     constexpr auto desc = matmul2d_descriptor(BM, BN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> op;
 
-    auto sA0 = nd16_slice<GK, BM, FULL>(tA, 0, 0);
+    auto sA0 = nd16_slice<GK, BM, FULL>(tA, 0, int(m0));
     auto sB0 = nd16_slice<GK, BN, FULL>(tB, 0, int(n0));
     auto p0  = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
     auto p1  = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
@@ -363,9 +363,9 @@ static inline void nd16_shortlist_sg32_to_tg(device const uchar* w, device const
         tg_s1[lane] = (FULL || n_col < p.N) ? dq_scale(s[ulong(n_col) * ulong(KG) + (g + 1u)], bf) : 0.0f;
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), 0);
+        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), int(m0));
         auto tB0 = nd16_slice<GK, BN, FULL>(tB, int(g * QW4_ND16_GK), int(n0));
-        auto tA1 = nd16_slice<GK, BM, FULL>(tA, int((g + 1u) * QW4_ND16_GK), 0);
+        auto tA1 = nd16_slice<GK, BM, FULL>(tA, int((g + 1u) * QW4_ND16_GK), int(m0));
         auto tB1 = nd16_slice<GK, BN, FULL>(tB, int((g + 1u) * QW4_ND16_GK), int(n0));
         op.run(tA0, tB0, p0);
         op.run(tA1, tB1, p1);
@@ -381,7 +381,7 @@ static inline void nd16_shortlist_sg32_to_tg(device const uchar* w, device const
         if (g > 0u) simdgroup_barrier(mem_flags::mem_threadgroup);
         tg_s0[lane] = (FULL || n_col < p.N) ? dq_scale(s[ulong(n_col) * ulong(KG) + g], bf) : 0.0f;
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), 0);
+        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), int(m0));
         auto tB0 = nd16_slice<GK, BN, FULL>(tB, int(g * QW4_ND16_GK), int(n0));
         op.run(tA0, tB0, p0);
         _Pragma("clang loop unroll(full)")
@@ -398,7 +398,7 @@ static inline void nd16_shortlist_sg32_to_tg(device const uchar* w, device const
             const auto c = acc.get_multidimensional_index(i);
             const uint lc = uint(c[0]);
             const uint lm = uint(c[1]);
-            tg_y[lm][sg_col0 + lc] = (FULL || (lm < p.M && n0 + lc < p.N)) ? acc[i] : -INFINITY;
+            tg_y[lm][sg_col0 + lc] = (FULL || (m0 + lm < p.M && n0 + lc < p.N)) ? acc[i] : -INFINITY;
         }
     }
 }
@@ -419,15 +419,16 @@ kernel void qw4_nd16_shortlist_nax_top2(
     threadgroup float tg_y[QW4_ND16_BM][QW4_ND16_SG128_BN];
 
     const uint blk_n0 = tg.x * QW4_ND16_SG128_BN;
-    if (blk_n0 >= p.N) return;
+    const uint m0 = tg.y * QW4_ND16_BM;
+    if (blk_n0 >= p.N || m0 >= p.M) return;
     const uint sg_col0 = sg * QW4_ND16_SG_BN;
     const uint n0 = blk_n0 + sg_col0;
 
     if (n0 < p.N) {
-        if ((QW4_ND16_BM <= p.M) && (n0 + QW4_ND16_SG_BN <= p.N)) {
-            nd16_shortlist_sg32_to_tg<true>(w, s, x_rot, tg_y, p, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg]);
+        if ((m0 + QW4_ND16_BM <= p.M) && (n0 + QW4_ND16_SG_BN <= p.N)) {
+            nd16_shortlist_sg32_to_tg<true>(w, s, x_rot, tg_y, p, m0, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg]);
         } else {
-            nd16_shortlist_sg32_to_tg<false>(w, s, x_rot, tg_y, p, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg]);
+            nd16_shortlist_sg32_to_tg<false>(w, s, x_rot, tg_y, p, m0, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg]);
         }
     } else {
         for (uint r = 0u; r < QW4_ND16_BM; ++r) {
@@ -439,7 +440,8 @@ kernel void qw4_nd16_shortlist_nax_top2(
     // 16 rows x 8 lanes/row = 128 threads; each 8-lane sub-group lives inside one simdgroup.
     const uint row = tid >> 3u;
     const uint lane8 = tid & 7u;
-    if (row >= p.M) return;
+    const uint global_row = m0 + row;
+    if (global_row >= p.M) return;
 
     float v0 = -INFINITY, v1 = -INFINITY;
     uint  i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu;
@@ -504,7 +506,7 @@ kernel void qw4_nd16_shortlist_nax_top2(
         b._pad0 = 0u;
         b._pad1 = 0u;
         b._pad2 = 0u;
-        blocks[ulong(row) * ulong(n_blocks) + tg.x] = b;
+        blocks[ulong(global_row) * ulong(n_blocks) + tg.x] = b;
     }
 }
 
@@ -703,8 +705,8 @@ template <bool FULL>
 static inline void nd16_shortlist_a8_sg32_to_tg(device const uchar* w, device const ushort* s, device const char* x_q,
                                                 device const float* x_sx,
                                                 threadgroup float (*tg_y)[QW4_ND16_SG128_BN],
-                                                constant Qw4Nd16NaxParams& p, uint n0, uint sg_col0, uint lane,
-                                                threadgroup float* tg_s0, threadgroup float* tg_s1,
+                                                constant Qw4Nd16NaxParams& p, uint m0, uint n0, uint sg_col0,
+                                                uint lane, threadgroup float* tg_s0, threadgroup float* tg_s1,
                                                 threadgroup float* tg_sx0, threadgroup float* tg_sx1) {
     using namespace mpp::tensor_ops;
     constexpr int BM = int(QW4_ND16_BM);
@@ -723,7 +725,7 @@ static inline void nd16_shortlist_a8_sg32_to_tg(device const uchar* w, device co
     constexpr auto desc = matmul2d_descriptor(BM, BN, GK, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroup> op;
 
-    auto sA0 = nd16_slice<GK, BM, FULL>(tA, 0, 0);
+    auto sA0 = nd16_slice<GK, BM, FULL>(tA, 0, int(m0));
     auto sB0 = nd16_slice<GK, BN, FULL>(tB, 0, int(n0));
     auto p0  = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int>();
     auto p1  = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int>();
@@ -740,14 +742,15 @@ static inline void nd16_shortlist_a8_sg32_to_tg(device const uchar* w, device co
         tg_s0[lane] = (FULL || n_col < p.N) ? dq_scale(s[ulong(n_col) * ulong(KG) + g], bf) : 0.0f;
         tg_s1[lane] = (FULL || n_col < p.N) ? dq_scale(s[ulong(n_col) * ulong(KG) + (g + 1u)], bf) : 0.0f;
         if (lane < QW4_ND16_BM) {
-            tg_sx0[lane] = (FULL || lane < p.M) ? x_sx[ulong(lane) * ulong(KG) + g] : 0.0f;
-            tg_sx1[lane] = (FULL || lane < p.M) ? x_sx[ulong(lane) * ulong(KG) + (g + 1u)] : 0.0f;
+            const uint m_row = m0 + lane;
+            tg_sx0[lane] = (FULL || m_row < p.M) ? x_sx[ulong(m_row) * ulong(KG) + g] : 0.0f;
+            tg_sx1[lane] = (FULL || m_row < p.M) ? x_sx[ulong(m_row) * ulong(KG) + (g + 1u)] : 0.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), 0);
+        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), int(m0));
         auto tB0 = nd16_slice<GK, BN, FULL>(tB, int(g * QW4_ND16_GK), int(n0));
-        auto tA1 = nd16_slice<GK, BM, FULL>(tA, int((g + 1u) * QW4_ND16_GK), 0);
+        auto tA1 = nd16_slice<GK, BM, FULL>(tA, int((g + 1u) * QW4_ND16_GK), int(m0));
         auto tB1 = nd16_slice<GK, BN, FULL>(tB, int((g + 1u) * QW4_ND16_GK), int(n0));
         op.run(tA0, tB0, p0);
         op.run(tA1, tB1, p1);
@@ -766,10 +769,11 @@ static inline void nd16_shortlist_a8_sg32_to_tg(device const uchar* w, device co
         if (g > 0u) simdgroup_barrier(mem_flags::mem_threadgroup);
         tg_s0[lane] = (FULL || n_col < p.N) ? dq_scale(s[ulong(n_col) * ulong(KG) + g], bf) : 0.0f;
         if (lane < QW4_ND16_BM) {
-            tg_sx0[lane] = (FULL || lane < p.M) ? x_sx[ulong(lane) * ulong(KG) + g] : 0.0f;
+            const uint m_row = m0 + lane;
+            tg_sx0[lane] = (FULL || m_row < p.M) ? x_sx[ulong(m_row) * ulong(KG) + g] : 0.0f;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), 0);
+        auto tA0 = nd16_slice<GK, BM, FULL>(tA, int(g * QW4_ND16_GK), int(m0));
         auto tB0 = nd16_slice<GK, BN, FULL>(tB, int(g * QW4_ND16_GK), int(n0));
         op.run(tA0, tB0, p0);
         _Pragma("clang loop unroll(full)")
@@ -788,7 +792,7 @@ static inline void nd16_shortlist_a8_sg32_to_tg(device const uchar* w, device co
             const auto c = acc.get_multidimensional_index(i);
             const uint lc = uint(c[0]);
             const uint lm = uint(c[1]);
-            tg_y[lm][sg_col0 + lc] = (FULL || (lm < p.M && n0 + lc < p.N)) ? acc[i] : -INFINITY;
+            tg_y[lm][sg_col0 + lc] = (FULL || (m0 + lm < p.M && n0 + lc < p.N)) ? acc[i] : -INFINITY;
         }
     }
 }
@@ -812,16 +816,17 @@ kernel void qw4_nd16_shortlist_nax_a8_top2(
     threadgroup float tg_y[QW4_ND16_BM][QW4_ND16_SG128_BN];
 
     const uint blk_n0 = tg.x * QW4_ND16_SG128_BN;
-    if (blk_n0 >= p.N) return;
+    const uint m0 = tg.y * QW4_ND16_BM;
+    if (blk_n0 >= p.N || m0 >= p.M) return;
     const uint sg_col0 = sg * QW4_ND16_SG_BN;
     const uint n0 = blk_n0 + sg_col0;
 
     if (n0 < p.N) {
-        if ((QW4_ND16_BM <= p.M) && (n0 + QW4_ND16_SG_BN <= p.N)) {
-            nd16_shortlist_a8_sg32_to_tg<true>(w, s, x_q, x_sx, tg_y, p, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg],
+        if ((m0 + QW4_ND16_BM <= p.M) && (n0 + QW4_ND16_SG_BN <= p.N)) {
+            nd16_shortlist_a8_sg32_to_tg<true>(w, s, x_q, x_sx, tg_y, p, m0, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg],
                                                tg_sx0[sg], tg_sx1[sg]);
         } else {
-            nd16_shortlist_a8_sg32_to_tg<false>(w, s, x_q, x_sx, tg_y, p, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg],
+            nd16_shortlist_a8_sg32_to_tg<false>(w, s, x_q, x_sx, tg_y, p, m0, n0, sg_col0, lane, tg_s0[sg], tg_s1[sg],
                                                 tg_sx0[sg], tg_sx1[sg]);
         }
     } else {
@@ -833,7 +838,8 @@ kernel void qw4_nd16_shortlist_nax_a8_top2(
 
     const uint row = tid >> 3u;
     const uint lane8 = tid & 7u;
-    if (row >= p.M) return;
+    const uint global_row = m0 + row;
+    if (global_row >= p.M) return;
 
     float v0 = -INFINITY, v1 = -INFINITY;
     uint  i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu;
@@ -898,6 +904,6 @@ kernel void qw4_nd16_shortlist_nax_a8_top2(
         b._pad0 = 0u;
         b._pad1 = 0u;
         b._pad2 = 0u;
-        blocks[ulong(row) * ulong(n_blocks) + tg.x] = b;
+        blocks[ulong(global_row) * ulong(n_blocks) + tg.x] = b;
     }
 }

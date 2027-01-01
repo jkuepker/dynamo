@@ -65,6 +65,8 @@ inline constexpr const char* kEnvNoMultiGraft = "DYNAMO_NO_MG_R2_MULTI_GRAFT";  
 // Fused q|k|v|g BM128 is OPT-IN (32 KiB TG SRAM regressed M5 Max 4K PF -5.5%). NO_ overrides the opt-in.
 inline constexpr const char* kEnvPfFuse       = "DYNAMO_MG_R2_PF_FUSE";
 inline constexpr const char* kEnvNoPfFuse     = "DYNAMO_NO_MG_R2_PF_FUSE";      // four separate q / k / v / g GEMMs
+// Round 3 rollbacks (latched at engine init).
+inline constexpr const char* kEnvNoDynBudget  = "DYNAMO_NO_MG_R3_DYN_BUDGET";   // uniform row_cap = kMaxStepRows / B in spec_batch
 // Round 1 rollbacks (latched at engine init).
 inline constexpr const char* kEnvNoWindowIngest = "DYNAMO_NO_MG_R1_WINDOW_INGEST";  // ingest all rows, AllToAll taps
 inline constexpr const char* kEnvNoNaxDraft     = "DYNAMO_NO_MG_R1_NAX_DRAFT";      // SIMT GEMV drafter block

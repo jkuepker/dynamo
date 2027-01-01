@@ -234,6 +234,7 @@ inline void test_batch_spec(const OpenFn& open, EngineConfig off_cfg, EngineConf
     };
     const Arm arms[] = {{"nd16 k=3", &nd_cfg, 3u, nullptr},
                         {"nd16 k=7", &nd_cfg, 7u, nullptr},
+                        {"nd16 batch rb", &nd_cfg, 3u, "DYNAMO_NO_Q4_R3_BATCH_ND16"},
                         {"suffix k=3", &sfx_cfg, 3u, nullptr},
                         {"nd16 gated", &nd_cfg, 0u, nullptr},
                         {"nd16 no fuse", &nd_cfg, 3u, "DYNAMO_NO_P6S_ND16_FUSE"},
@@ -262,30 +263,45 @@ inline void test_batch_spec(const OpenFn& open, EngineConfig off_cfg, EngineConf
         e->stop();
         CHECK(ok == n);
         const bool rolled = a.env != nullptr && std::string(a.env) == "DYNAMO_NO_Q4_R2_BATCH_SPEC";
+        const bool batch_nd_rb = a.env != nullptr && std::string(a.env) == "DYNAMO_NO_Q4_R3_BATCH_ND16";
         if (rolled) CHECK(c.batch_spec_steps == 0 && !c.batch_spec_on);
         else if (a.force != 0u) {
             CHECK(c.batch_spec_steps > 0 && c.batch_spec_drafted > 0);
-            if (!sfx) CHECK(c.batch_spec_accepted > 0 && c.batch_spec_accepted < c.batch_spec_drafted);
+            if (!sfx) {
+                CHECK(c.batch_spec_accepted > 0 && c.batch_spec_accepted < c.batch_spec_drafted);
+                if (batch_nd_rb) CHECK(c.r3_batch_nd16_calls == 0 && !c.r3_batch_nd16_on);
+                else CHECK(c.r3_batch_nd16_calls > 0 && c.r3_batch_nd16_slots >= 2u * c.r3_batch_nd16_calls &&
+                           c.r3_batch_nd16_on);
+            }
         }
-        std::printf("[r2] batched verify %-12s: %u/%u requests == spec off, steps=%llu rows=%llu drafted=%llu accepted=%llu\n",
+        std::printf("[r2] batched verify %-13s: %u/%u requests == spec off, steps=%llu rows=%llu drafted=%llu accepted=%llu "
+                    "batch_nd16=%llu(%llu)\n",
                     a.name, ok, n, (unsigned long long)c.batch_spec_steps, (unsigned long long)c.batch_spec_rows,
-                    (unsigned long long)c.batch_spec_drafted, (unsigned long long)c.batch_spec_accepted);
+                    (unsigned long long)c.batch_spec_drafted, (unsigned long long)c.batch_spec_accepted,
+                    (unsigned long long)c.r3_batch_nd16_calls, (unsigned long long)c.r3_batch_nd16_slots);
     }
-    // Busy chunk: capped at 512 unless strict or rolled back.
-    for (const int mode : {0, 1, 2}) {
+    // Busy chunk (R3): 1024u (2048u when >= 2 prefilling), 512u under DYNAMO_NO_Q4_R3_BUSY_CHUNK=1, cfg.busy_chunk
+    // under DYNAMO_NO_Q4_R2_BUSY_CHUNK=1 or strict_rows_exact.
+    for (const int mode : {0, 1, 2, 3}) {
         std::unique_ptr<Env> env;
-        if (mode == 1) env = std::make_unique<Env>("DYNAMO_NO_Q4_R2_BUSY_CHUNK", "1");
+        if (mode == 1) env = std::make_unique<Env>("DYNAMO_NO_Q4_R3_BUSY_CHUNK", "1");
+        if (mode == 2) env = std::make_unique<Env>("DYNAMO_NO_Q4_R2_BUSY_CHUNK", "1");
         EngineConfig c = off_cfg;
-        c.busy_chunk = 1024;
-        c.strict_rows_exact = mode == 2;
+        c.busy_chunk = 2048;
+        c.strict_rows_exact = (mode == 3);
         std::unique_ptr<Qwen4Engine> e;
         CHECK_OK(open(c, &e));
-        if (e) CHECK(e->debug_r2_counters().busy_chunk_rows == (mode == 0 ? 512u : 1024u));
+        if (e) {
+            const auto rc = e->debug_r2_counters();
+            const uint32_t exp_1 = (mode == 0) ? 1024u : (mode == 1 ? 512u : 2048u);
+            const uint32_t exp_m = (mode == 1) ? 512u : 2048u;
+            CHECK(rc.busy_chunk_rows == exp_1 && rc.busy_chunk_rows_multi == exp_m);
+        }
     }
 }
 
-// DynamoQ target: the batched verify is 0-bit in strict and default mode. DYNAMO_Q4_R2_BATCH_SPEC_NAX=1 opts into the
-// tolerance-equal Fast-Verify / grouped NAX MoE routes: only engagement and completion are asserted there.
+// DynamoQ target (R3 D1b): Fast-Verify NAX is default ON when !strict_rows_exact (matching c=1 spec_step);
+// strict_rows_exact and DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX=1 both force 0-bit rows-exact verify (nax_moe == 0).
 inline void test_batch_spec_dynamoq(const OpenFn& open, EngineConfig off_cfg, EngineConfig nd_cfg) {
     for (EngineConfig* c : {&off_cfg, &nd_cfg}) {
         c->max_model_len = 512;
@@ -297,16 +313,16 @@ inline void test_batch_spec_dynamoq(const OpenFn& open, EngineConfig off_cfg, En
     struct Arm {
         const char* name;
         bool        strict, solo;
-        bool        nax;
+        bool        nax_rollback;
     };
     const Arm arms[] = {{"strict", true, false, false},
-                        {"default", false, false, false},
-                        {"default, NAX opt-in", false, false, true},
+                        {"default (NAX on)", false, false, false},
+                        {"default, NAX rollback", false, false, true},
                         {"default, solo spec", false, true, false}};
     for (const Arm& a : arms) {
         const bool strict = a.strict;
         std::unique_ptr<Env> env;
-        if (a.nax) env = std::make_unique<Env>("DYNAMO_Q4_R2_BATCH_SPEC_NAX", "1");
+        if (a.nax_rollback) env = std::make_unique<Env>("DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX", "1");
         off_cfg.strict_rows_exact = nd_cfg.strict_rows_exact = strict;
         std::unique_ptr<Qwen4Engine> off, e;
         CHECK_OK(open(off_cfg, &off));
@@ -336,9 +352,9 @@ inline void test_batch_spec_dynamoq(const OpenFn& open, EngineConfig off_cfg, En
         const uint64_t nax_moe = e->debug_p6o_counters().batch_moe_nax;
         e->stop();
         CHECK(full == n && (a.solo ? c.batch_spec_steps == 0 : (c.batch_spec_steps > 0 && c.batch_spec_accepted > 0)));
-        // The solo verify keeps its own (tolerance-equal) Fast-Verify default: reported, not asserted.
-        if (a.nax) CHECK(nax_moe > 0);
-        else if (!a.solo) CHECK(same == n && nax_moe == 0);
+        const bool expect_nax = !strict && !a.nax_rollback && !a.solo;
+        if (expect_nax) CHECK(nax_moe > 0 && c.batch_spec_nax_on);
+        else if (!a.solo) CHECK(same == n && nax_moe == 0 && !c.batch_spec_nax_on);
         std::printf("[r2] batched verify dynamoq %s: %u/%u requests == solo spec off, steps=%llu rows=%llu accepted=%llu "
                     "nax_moe_layers=%llu\n", a.name, same, n, (unsigned long long)c.batch_spec_steps,
                     (unsigned long long)c.batch_spec_rows, (unsigned long long)c.batch_spec_accepted,

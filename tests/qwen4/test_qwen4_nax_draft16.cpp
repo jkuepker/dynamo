@@ -4684,6 +4684,142 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Round 3 (D1a) property test: multi-slot Qwen4NaxDraft16::encode_block_batch (n_slots = 2..4) vs serial
+    // encode_block per slot, with distinct slot KV rings / positions, for both v1 (dyn_conv=0, off=0) and v2/v3
+    // (dyn_conv=1, off=1), across exact BF16, fused_shortlist_top2 BF16, and A8 + fused_shortlist_top2.
+    {
+        for (bool dyn_conv : {false, true}) {
+            NaxDraft16Config cfg{};
+            cfg.layers = 2u;
+            cfg.hidden = 512u;
+            cfg.heads = 4u;
+            cfg.kv_heads = 2u;
+            cfg.inter = 1024u;
+            cfg.shortlist_size = 512u;
+            cfg.block_size = 16u;
+            cfg.has_dyn_conv = dyn_conv;
+            cfg.conv_kp_dim = dyn_conv ? 256u : 0u;
+            cfg.conv_group_size = dyn_conv ? 8u : 0u;
+            cfg.direct_kv_ingest = dyn_conv;
+            cfg.output_row_offset = dyn_conv ? 1u : 0u;
+            std::unique_ptr<Qwen4NaxDraft16> nd;
+            CHECK_OK(Qwen4NaxDraft16::create_synthetic_for_bench(*g.dev, cfg, false, &nd, 4u));
+            const uint32_t B = cfg.block_size, H = cfg.hidden, Fin = cfg.fusion_in();
+            const uint32_t out_rows = B - cfg.output_row_offset;
+
+            std::mt19937 rng(dyn_conv ? 73021u : 73011u);
+            std::normal_distribution<float> dist(0.0f, 0.4f);
+
+            // Populate each of the 4 slots with distinct ring KV lengths via encode_ingest.
+            const std::array<uint32_t, 4> pos0s = {12u, 27u, 7u, 35u};
+            MetalBuffer taps_buf;
+            CHECK_OK(g.dev->alloc_shared(uint64_t(40u) * Fin * 2u, 128u, &taps_buf));
+            for (uint32_t sl = 0; sl < 4u; ++sl) {
+                auto* tp = static_cast<uint16_t*>(taps_buf.host_ptr);
+                for (size_t i = 0; i < size_t(pos0s[sl]) * Fin; ++i) tp[i] = f32_to_bf16_u16(dist(rng));
+                nd->reset_slot(sl, 0u);
+                CHECK_OK(g.s->begin_frame());
+                CHECK_OK(nd->encode_ingest(*g.s, sl, taps_buf.view(), Fin, pos0s[sl], 0u));
+                uint64_t ev = 0;
+                CHECK_OK(g.s->commit(&ev));
+                CHECK_OK(g.s->wait_event(ev));
+            }
+
+            // Stage distinct random x0 blocks for all 4 slots.
+            std::vector<uint16_t> x0_all(size_t(4u) * B * H);
+            for (auto& v : x0_all) v = f32_to_bf16_u16(dist(rng));
+
+            // Compute serial exact-BF16 and serial A8+fused references for every slot.
+            std::array<std::vector<int32_t>, 4> ref_id, ref_a8_id;
+            std::array<std::vector<float>, 4>   ref_pr, ref_a8_pr;
+            std::array<std::vector<uint16_t>, 4> ref_hf, ref_a8_hf;
+            for (uint32_t sl = 0; sl < 4u; ++sl) {
+                auto run_serial = [&](bool ft2, bool a8, std::vector<int32_t>* id, std::vector<float>* pr,
+                                      std::vector<uint16_t>* hf) {
+                    std::memcpy(nd->x0_scratch().host_ptr, x0_all.data() + size_t(sl) * B * H, size_t(B) * H * 2u);
+                    CHECK_OK(g.s->begin_frame());
+                    CHECK_OK(nd->encode_block(*g.s, sl, nd->x0_scratch(), pos0s[sl], B, nullptr, nullptr, ft2, a8));
+                    uint64_t ev = 0;
+                    CHECK_OK(g.s->commit(&ev));
+                    CHECK_OK(g.s->wait_event(ev));
+                    id->assign(nd->top_ids_host(), nd->top_ids_host() + size_t(out_rows) * 2u);
+                    pr->assign(nd->top_probs_host(), nd->top_probs_host() + size_t(out_rows) * 2u);
+                    hf->assign(nd->hfinal_host(), nd->hfinal_host() + size_t(B) * H);
+                };
+                run_serial(false, false, &ref_id[sl], &ref_pr[sl], &ref_hf[sl]);
+                run_serial(true,  true,  &ref_a8_id[sl], &ref_a8_pr[sl], &ref_a8_hf[sl]);
+            }
+
+            // Test n_slots = 2, 3, 4 across BF16 unfused, BF16 fused_top2, and A8 + fused_top2.
+            for (uint32_t ns : {2u, 3u, 4u}) {
+                const std::array<uint32_t, 4> sids = {3u, 1u, 0u, 2u}; // non-identity slot order
+                std::array<uint32_t, 4> ps{};
+                auto* x0p = static_cast<uint16_t*>(nd->x0_scratch().host_ptr);
+                for (uint32_t b = 0; b < ns; ++b) {
+                    ps[b] = pos0s[sids[b]];
+                    std::memcpy(x0p + size_t(b) * B * H, x0_all.data() + size_t(sids[b]) * B * H, size_t(B) * H * 2u);
+                }
+
+                // (a) BF16 fused_top2 vs exact serial BF16
+                {
+                    CHECK_OK(g.s->begin_frame());
+                    CHECK_OK(nd->encode_block_batch(*g.s, sids.data(), ps.data(), ns, nd->x0_scratch(), B, true, false));
+                    uint64_t ev = 0;
+                    CHECK_OK(g.s->commit(&ev));
+                    CHECK_OK(g.s->wait_event(ev));
+                    float max_dp = 0.0f;
+                    bool ids_ok = true;
+                    double d2 = 0.0, n2 = 0.0;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        const uint32_t sl = sids[b];
+                        const int32_t* gid = nd->batch_slot_top_ids_host(b, B);
+                        const float*   gpr = nd->batch_slot_top_probs_host(b, B);
+                        for (size_t i = 0; i < size_t(out_rows) * 2u; ++i) {
+                            if (gid[i] != ref_id[sl][i]) ids_ok = false;
+                            max_dp = std::max(max_dp, std::fabs(gpr[i] - ref_pr[sl][i]));
+                        }
+                        const uint16_t* ghf = nd->hfinal_host() + size_t(b) * B * H;
+                        for (size_t i = 0; i < size_t(B) * H; ++i) {
+                            const double df = double(bf16_u16_to_f32(ghf[i])) - double(bf16_u16_to_f32(ref_hf[sl][i]));
+                            const double rf = double(bf16_u16_to_f32(ref_hf[sl][i]));
+                            d2 += df * df; n2 += rf * rf;
+                        }
+                    }
+                    const double rel = n2 > 0.0 ? std::sqrt(d2 / n2) : std::sqrt(d2);
+                    CHECK(ids_ok && max_dp <= 1e-4f && rel <= 1e-6);
+                }
+
+                // (b) A8 + fused_top2 vs exact serial BF16 & serial A8
+                {
+                    CHECK_OK(g.s->begin_frame());
+                    CHECK_OK(nd->encode_block_batch(*g.s, sids.data(), ps.data(), ns, nd->x0_scratch(), B, true, true));
+                    uint64_t ev = 0;
+                    CHECK_OK(g.s->commit(&ev));
+                    CHECK_OK(g.s->wait_event(ev));
+                    double d2_bf = 0.0, n2_bf = 0.0, d2_a8 = 0.0, n2_a8 = 0.0;
+                    size_t nonfin = 0;
+                    for (uint32_t b = 0; b < ns; ++b) {
+                        const uint32_t sl = sids[b];
+                        const uint16_t* ghf = nd->hfinal_host() + size_t(b) * B * H;
+                        for (size_t i = 0; i < size_t(B) * H; ++i) {
+                            const float gf = bf16_u16_to_f32(ghf[i]);
+                            if (!std::isfinite(gf)) ++nonfin;
+                            const double rf = double(bf16_u16_to_f32(ref_hf[sl][i]));
+                            const double af = double(bf16_u16_to_f32(ref_a8_hf[sl][i]));
+                            d2_bf += (gf - rf) * (gf - rf); n2_bf += rf * rf;
+                            d2_a8 += (gf - af) * (gf - af); n2_a8 += af * af;
+                        }
+                    }
+                    const double rel_bf = n2_bf > 0.0 ? std::sqrt(d2_bf / n2_bf) : 0.0;
+                    const double rel_a8 = n2_a8 > 0.0 ? std::sqrt(d2_a8 / n2_a8) : 0.0;
+                    CHECK(nonfin == 0u && rel_bf < 8e-2 && rel_a8 < 1e-2);
+                }
+            }
+            std::printf("[r3] nd16 encode_block_batch dyn=%d off=%u: n_slots=2..4 BF16 exact + A8 fused parity PASS\n",
+                        int(dyn_conv), cfg.output_row_offset);
+        }
+    }
+
     if (do_bench) {
         bench_nd16_35b(g);
     }

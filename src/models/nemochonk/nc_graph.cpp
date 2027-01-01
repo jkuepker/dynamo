@@ -1197,6 +1197,9 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
     if (chain_depth == 0u || chain_depth > kMaxMtpDepth) {
         return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: bad chain depth");
     }
+    if (seqs.size() > kMaxMtpSeqs) {
+        return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds kMaxMtpSeqs");
+    }
 
     auto* p_tok_ids  = static_cast<int32_t*>(desc_tok_ids_.host_ptr);
     auto* p_tok_pos  = static_cast<int32_t*>(desc_tok_pos_.host_ptr);
@@ -1205,8 +1208,9 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
 
     uint32_t T = 0;
     uint32_t max_ctx = 0;
-    std::vector<uint32_t> draft_rows;
-    std::vector<uint32_t> next_prev_last(seqs.size(), 0u);
+    std::array<uint32_t, kMaxMtpSeqs> draft_rows{};
+    uint32_t n_draft_rows = 0u;
+    std::array<uint32_t, kMaxMtpSeqs> next_prev_last{};
 
     for (uint32_t si = 0; si < static_cast<uint32_t>(seqs.size()); ++si) {
         const NcMtpSeq& s = seqs[si];
@@ -1226,22 +1230,22 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
             } else if (s.h_row >= 0) {
                 p_h_code[t] = s.h_row + static_cast<int32_t>(j);
             } else {
-                const uint32_t prev_r = (s.prev_seq < mtp_prev_last_.size()) ? mtp_prev_last_[s.prev_seq] : 0u;
+                const uint32_t prev_r = (s.prev_seq < mtp_prev_last_len_) ? mtp_prev_last_[s.prev_seq] : 0u;
                 p_h_code[t] = -static_cast<int32_t>(prev_r) - 1;
             }
         }
         next_prev_last[si] = T + n - 1u;
-        if (s.want_draft) draft_rows.push_back(T + n - 1u);
+        if (s.want_draft) draft_rows[n_draft_rows++] = T + n - 1u;
         T += n;
         max_ctx = std::max(max_ctx, s.pos0 + n);
     }
     if (T == 0) return Status::Ok();
-    if (draft_rows.empty()) chain_depth = 1u;
-    if (out_drafts.size() < draft_rows.size() * chain_depth) {
+    if (n_draft_rows == 0u) chain_depth = 1u;
+    if (out_drafts.size() < size_t(n_draft_rows) * chain_depth) {
         return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: out_drafts too small");
     }
 
-    const uint32_t R_draft = static_cast<uint32_t>(draft_rows.size());
+    const uint32_t R_draft = n_draft_rows;
     if (R_draft * chain_depth > max_logits_rows_ || (chain_depth > 1u && R_draft > kMaxBatchSeqs)) {
         return Status::Err(ErrorCode::InvalidArgument, "mtp_forward: exceeds max_logits_rows");
     }
@@ -1310,8 +1314,12 @@ Status NemoChonkGraph::mtp_forward(std::span<const NcMtpSeq> seqs, std::span<int
 
     last_logit_rows_ = R_draft;
     last_mtp_rows_   = (chain_depth > 1u || kv_only_draft) ? R_draft : T;
-    if (chain_depth > 1u) next_prev_last.clear();  // row i now belongs to drafting sequence i
-    mtp_prev_last_   = std::move(next_prev_last);
+    if (chain_depth > 1u) {
+        mtp_prev_last_len_ = 0u;  // row i now belongs to drafting sequence i
+    } else {
+        mtp_prev_last_len_ = static_cast<uint32_t>(seqs.size());
+        std::copy_n(next_prev_last.begin(), mtp_prev_last_len_, mtp_prev_last_.begin());
+    }
     return Status::Ok();
 }
 
@@ -1343,8 +1351,8 @@ void NemoChonkGraph::stage_mtp_prev_hidden_rows(std::span<const uint8_t> bf16_ro
                 bf16_rows.data(), bf16_rows.size());
     last_mtp_rows_ = std::max<uint32_t>(last_mtp_rows_, dst_row0 + num_rows);
     if (dst_row0 == 0u && num_rows == 1u) {
-        if (mtp_prev_last_.empty()) mtp_prev_last_.push_back(0u);
-        else mtp_prev_last_[0] = 0u;
+        mtp_prev_last_[0] = 0u;
+        if (mtp_prev_last_len_ == 0u) mtp_prev_last_len_ = 1u;
     }
 }
 
@@ -1438,6 +1446,8 @@ struct NemoChonkEngine::Impl {
     uint32_t                               verify_k = 0;  // train-free depth limit (>= spec_k)
     bool                                   morph_spec_on = false;
     NcSpecLatency                          spec_latency;
+    armature::cache::DraftPlannerScratch   planner_scratch;
+    armature::cache::BatchedDraftPlan      planner_plan;
     std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
     std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
     std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>> slot_morph;
@@ -1655,12 +1665,20 @@ struct NemoChonkEngine::Impl {
         const bool has_neural  = allow_neural_mtp && graph->mtp_enabled();
         if (s.morph != nullptr) {
             double exp_acc = 0.0;
-            const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, deep_k), &exp_acc);
             const double margin = double(s.morph->config().neural_bypass_margin);
-            if (graph->w7_flags().r2_cost_plan) {
+            if (graph->w7_flags().r2_cost_plan && graph->w7_flags().r3_planner) {
+                float probs[kMaxTrainFreeDepth]{};
+                const uint32_t mk = s.morph->propose_chain_with_probs(
+                    std::span<int32_t>(drafts, deep_k), std::span<float>(probs, deep_k), &exp_acc);
+                k = nc_plan_morph_depth_into(
+                    std::span<const float>(probs, mk), has_neural ? max_k : 0u, double(s.neural_rate.value()),
+                    spec_latency, &planner_scratch, &planner_plan, spec_latency.catchup_ms_per_row, margin);
+            } else if (graph->w7_flags().r2_cost_plan) {
+                const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, deep_k), &exp_acc);
                 k = nc_plan_morph_depth(mk, exp_acc, has_neural ? max_k : 0u, double(s.neural_rate.value()),
                                         spec_latency, margin);
             } else {
+                const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, deep_k), &exp_acc);
                 const double v_base = std::max(0.5, s.verify_ms_ema * 0.80);
                 const double v_row  = std::max(0.05, (s.verify_ms_ema * 0.20) / double(std::max<uint32_t>(1u, spec_k)));
                 if (nc_morph_should_bypass_neural(mk, max_k, exp_acc, has_neural, s.neural_mtp_ema,
@@ -1966,7 +1984,12 @@ struct NemoChonkEngine::Impl {
                 j.s->mtp_kv_pos = j.catchup_pos0 + static_cast<uint32_t>(j.catchup_toks.size());
             }
         }
-        if (n_want == 0u) return;
+        if (n_want == 0u) {
+            uint32_t catchup_rows = 0u;
+            for (const auto& r : req) catchup_rows += static_cast<uint32_t>(r.tokens.size());
+            if (catchup_rows > 0u) spec_latency.observe_catchup(catchup_rows, ms_since(t_mtp0));
+            return;
+        }
 
         if (chain) {
             const double draft_ms = ms_since(t_mtp0);
@@ -2919,6 +2942,8 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.kv_pages_total.store(m.graph->state_pool().num_pages(), std::memory_order_relaxed);
     m.kv_pages_free.store(m.graph->state_pool().free_pages(), std::memory_order_relaxed);
     m.host_sampler.reserve(m.graph->vocab_size());
+    m.planner_scratch.reserve(kMaxBatchSeqs, 1u + kMaxTrainFreeDepth);
+    m.planner_plan.slots.reserve(kMaxBatchSeqs);
 
     m.server_info.model_id              = cfg.served_model_name.empty() ? "nemochonk-nano-95b-a7b" : cfg.served_model_name;
     m.server_info.model_root            = cfg.model_path;

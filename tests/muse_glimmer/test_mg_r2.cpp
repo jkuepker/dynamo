@@ -140,6 +140,72 @@ void check_graft_plan() {
     CHECK(mg_append_grafts(&tight, b, 5, 3, 1000) == 1u && tight.rows == 5u && mg_plan_valid(tight));
 }
 
+// Round 3 (D2b): dynamic spec_batch row budgets via zero-alloc plan_batched_draft_depths_into.
+void check_dyn_budget() {
+    armature::cache::VerifyLatencyCurve curve;
+    curve.default_anchor_ms = 14.0;
+    curve.default_slot_ms = 0.5;
+    curve.default_slope_ms = 0.45;
+    armature::cache::DraftLatencyEma draft_ema;
+    draft_ema.default_base_ms = 2.0;
+    draft_ema.default_per_depth_ms = 0.0;
+    draft_ema.observe(15u, 1.8);
+
+    armature::cache::DraftPlannerScratch scratch;
+    armature::cache::BatchedDraftPlan plan;
+    scratch.reserve(kMaxSpecBatch, kMaxStepRows);
+    plan.slots.reserve(kMaxSpecBatch);
+    const size_t cap0 = plan.slots.capacity();
+
+    // Skewed c=4 batch: slot 0 has high acceptance (p=0.92), slots 1..3 have low acceptance (p=0.08).
+    std::array<float, kMaxDraftK> hi{}, lo{};
+    hi.fill(0.92f);
+    lo.fill(0.08f);
+    std::array<armature::cache::DraftSlotInput, 4> in{};
+    in[0].p_chain = hi;
+    for (size_t b = 1; b < 4; ++b) in[b].p_chain = lo;
+
+    const MgSpecBatchBudget sk = mg_allocate_spec_batch_budgets(in, curve, draft_ema, &scratch, &plan, kMaxStepRows);
+    CHECK(sk.total_rows <= kMaxStepRows);
+    CHECK(sk.row_caps[0] >= 16u && sk.row_caps[0] <= kMaxTreeRows);
+    for (size_t b = 1; b < 4; ++b) CHECK(sk.row_caps[b] >= 1u && sk.row_caps[b] <= 4u);
+    CHECK(plan.slots.capacity() == cap0);
+
+    // Balanced c=4 batch: all slots equal high acceptance -> each gets 8 rows (= kMaxStepRows / 4).
+    for (size_t b = 0; b < 4; ++b) in[b].p_chain = hi;
+    const MgSpecBatchBudget eq = mg_allocate_spec_batch_budgets(in, curve, draft_ema, &scratch, &plan, kMaxStepRows);
+    CHECK(eq.total_rows == kMaxStepRows);
+    for (size_t b = 0; b < 4; ++b) CHECK(eq.row_caps[b] == 8u);
+
+    // Randomized property test across B = 2..4: invariants + zero steady-state reallocations.
+    std::mt19937 rng(20270304u);
+    std::uniform_real_distribution<float> pd(0.0f, 1.0f);
+    for (int it = 0; it < 200; ++it) {
+        const uint32_t B = 2u + (rng() % 3u);
+        std::array<std::array<float, kMaxDraftK>, kMaxSpecBatch> probs{};
+        std::array<armature::cache::DraftSlotInput, kMaxSpecBatch> pin{};
+        for (uint32_t b = 0; b < B; ++b) {
+            const uint32_t len = rng() % (kMaxDraftK + 1u);
+            for (uint32_t j = 0; j < len; ++j) probs[b][j] = pd(rng);
+            pin[b].p_chain = std::span<const float>(probs[b].data(), len);
+        }
+        const MgSpecBatchBudget bud = mg_allocate_spec_batch_budgets(
+            std::span<const armature::cache::DraftSlotInput>(pin.data(), B), curve, draft_ema, &scratch, &plan,
+            kMaxStepRows);
+        uint32_t sum = 0u;
+        for (uint32_t b = 0; b < B; ++b) {
+            CHECK(bud.depths[b] <= pin[b].p_chain.size());
+            CHECK(bud.row_caps[b] >= 1u + bud.depths[b] && bud.row_caps[b] <= kMaxTreeRows);
+            sum += bud.row_caps[b];
+        }
+        CHECK(sum == bud.total_rows && sum <= kMaxStepRows);
+        CHECK(plan.slots.capacity() == cap0);
+    }
+    std::printf("  dyn_budget: skewed caps=[%u,%u,%u,%u] total=%u, balanced=[%u,%u,%u,%u] PASS\n",
+                sk.row_caps[0], sk.row_caps[1], sk.row_caps[2], sk.row_caps[3], sk.total_rows,
+                eq.row_caps[0], eq.row_caps[1], eq.row_caps[2], eq.row_caps[3]);
+}
+
 std::vector<std::vector<int32_t>> make_prompts(uint32_t V) {
     std::vector<std::vector<int32_t>> prompts = {random_ids(40, V, 3), random_ids(5, V, 4), random_ids(300, V, 5)};
     const std::vector<int32_t> motif = random_ids(10, V, 909);
@@ -175,7 +241,8 @@ void check_spec_parity(const Fixture& fx) {
     sp.temperature = 0.0f;
     sp.ignore_eos = true;
 
-    const char* rollbacks[] = {nullptr, "DYNAMO_NO_MG_R2_BATCH_DRAFT", "DYNAMO_NO_MG_R2_MULTI_GRAFT"};
+    const char* rollbacks[] = {nullptr, "DYNAMO_NO_MG_R2_BATCH_DRAFT", "DYNAMO_NO_MG_R2_MULTI_GRAFT",
+                               "DYNAMO_NO_MG_R3_DYN_BUDGET"};
     for (const SpecMode mode : {SpecMode::DFlash2, SpecMode::SuffixDFlash2}) {
         for (const char* rb : rollbacks) {
             auto e = make_engine(fx, mode, true, rb);
@@ -195,11 +262,14 @@ void check_spec_parity(const Fixture& fx) {
                 for (size_t i = 0; i < B; ++i) bad += (got[i] != ref[i]) + (forced[i] != ref[i]);
             }
             const MgCounters k = e->debug_counters();
-            std::printf("  %s %s: %u mismatches; draft frames %llu, batched blocks %llu, graft rows %llu / accepts %llu\n",
+            std::printf("  %s %s: %u mismatches; draft frames %llu, batched blocks %llu, graft rows %llu / accepts %llu, "
+                        "dyn_budget %llu (skewed %llu)\n",
                         mg_spec_mode_name(mode), rb != nullptr ? rb : "default", bad,
                         static_cast<unsigned long long>(k.df_draft_frames),
                         static_cast<unsigned long long>(k.df_batched_blocks),
-                        static_cast<unsigned long long>(k.graft_rows), static_cast<unsigned long long>(k.graft_accepts));
+                        static_cast<unsigned long long>(k.graft_rows), static_cast<unsigned long long>(k.graft_accepts),
+                        static_cast<unsigned long long>(k.dyn_budget_steps),
+                        static_cast<unsigned long long>(k.dyn_budget_skewed));
             CHECK(bad == 0);
             const std::string which = rb != nullptr ? rb : "";
             // With suffix mode every batched step of these prompts may be served by MorphSpec, leaving <= 1 slot that
@@ -213,6 +283,11 @@ void check_spec_parity(const Fixture& fx) {
                 CHECK(k.graft_rows == 0u && k.graft_accepts == 0u);
             } else {
                 CHECK(k.graft_rows > 0u);
+            }
+            if (which == "DYNAMO_NO_MG_R3_DYN_BUDGET") {
+                CHECK(k.dyn_budget_steps == 0u && k.dyn_budget_skewed == 0u);
+            } else if (which.empty()) {
+                CHECK(k.dyn_budget_steps > 0u);
             }
         }
     }
@@ -280,6 +355,7 @@ void check_fused_prefill(const Fixture& fx) {
 
 int main() {
     check_graft_plan();
+    check_dyn_budget();
     Fixture fx;
     if (!make_fixture(&fx)) {
         std::fprintf(stderr, "FAIL: fixture generation\n");

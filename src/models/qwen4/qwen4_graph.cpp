@@ -758,17 +758,24 @@ struct Qwen4Engine::Impl {
     //   no_p6k_prefill_drain : DYNAMO_NO_P6K_PREFILL_DRAIN=1 -> one prefill_step of ONE prefilling request per tick
     //   no_p6k_min_snap      : DYNAMO_NO_P6K_MIN_SNAP=1      -> capture a snapshot for every P >= 64 (even 65..127)
     bool no_p6k_prefill_drain = false, no_p6k_min_snap = false;
-    // ---- Round 2 (latched once in create) ----
+    // ---- Round 2 / Round 3 (latched once in create) ----
     //   no_q4_r2_snap : DYNAMO_NO_Q4_R2_SINGLE_PASS_SNAP=1 -> split the prompt at floor64(P), capture before token 0
     //   no_q4_r2_batch_spec : DYNAMO_NO_Q4_R2_BATCH_SPEC=1  -> 2..4 decoding requests always take decode_batch
+    //   no_q4_r2_batch_spec_nax : DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX=1 -> rollback Fast-Verify NAX in batched verify
     //   no_q4_r2_busy_chunk : DYNAMO_NO_Q4_R2_BUSY_CHUNK=1  -> cfg.busy_chunk uncapped while others decode
+    //   no_q4_r3_busy_chunk : DYNAMO_NO_Q4_R3_BUSY_CHUNK=1  -> restore Round 2 512-row busy_chunk cap
     //   no_q4_r2_morph      : DYNAMO_NO_Q4_R2_MORPH_SPEC=1  -> ND16 cascade keeps the suffix automaton
-    //   q4_r2_batch_spec_nax: DYNAMO_Q4_R2_BATCH_SPEC_NAX=1 -> opt-in tolerance-equal NAX routes in the batched verify
+    //   no_q4_r3_batch_nd16 : DYNAMO_NO_Q4_R3_BATCH_ND16=1  -> rollback multi-slot batched ND16 encode_block_batch
+    //   q4_r2_batch_spec_nax: default ON when !strict_rows_exact && !no_q4_r2_batch_spec && !no_q4_r2_batch_spec_nax
     bool q4_r2_batch_spec_nax = false;
-    bool no_q4_r2_snap = false, no_q4_r2_batch_spec = false, no_q4_r2_busy_chunk = false, no_q4_r2_morph = false;
+    bool no_q4_r2_snap = false, no_q4_r2_batch_spec = false, no_q4_r2_batch_spec_nax = false;
+    bool no_q4_r2_busy_chunk = false, no_q4_r2_morph = false;
+    bool no_q4_r3_batch_nd16 = false, no_q4_r3_busy_chunk = false;
     Qwen4SpecGate bs_gate;                                   // worker thread (exec_mu)
     armature::cache::VerifyLatencyCurve bs_curve, solo_curve; // batched step (measured) / solo verify (silicon table)
-    double   nd16_draft_ms = 1.5;                            // EMA of one cold ND16 draft frame
+    armature::cache::DraftLatencyEma    nd16_draft_ema;      // EMA of one ND16 block draft frame
+    armature::cache::DraftPlannerScratch bs_planner_scratch; // persistent zero-alloc scratch for batch_spec_step
+    armature::cache::BatchedDraftPlan    bs_plan;            // persistent zero-alloc output plan for batch_spec_step
     std::atomic<bool>     morph_force_graft{false};          // test hook: no bypass, always graft the longest branch
     std::atomic<uint32_t> bs_force_k{0};                     // test hook: bypass the gate + planner, draft up to k
     std::shared_ptr<const armature::cache::MorphVocabTable>         morph_vocab;
@@ -777,6 +784,7 @@ struct Qwen4Engine::Impl {
     std::atomic<uint64_t> c_r2_checkpoints{0}, c_r2_deferred{0};
     std::atomic<uint64_t> c_r2_bs_steps{0}, c_r2_bs_rows{0}, c_r2_bs_drafted{0}, c_r2_bs_accepted{0}, c_r2_bs_closed{0};
     std::atomic<uint64_t> c_r2_morph_bypass{0}, c_r2_morph_grafts{0};
+    std::atomic<uint64_t> c_r3_batch_nd16_calls{0}, c_r3_batch_nd16_slots{0};
     // ---- P6L rollback flags (qwen4-v1.5.0) ------------------------------------------------------------------
     bool no_p6l_mtp_opt = false;
     bool no_p6l_qsa_bq32 = false;
@@ -7171,7 +7179,14 @@ struct Qwen4Engine::Impl {
             in.neural_max_depth = max_k;
             ac::DraftPlannerConfig pc{};
             // A draft fused into the previous commit frame is already paid for.
-            pc.neural_draft_ms = (nc.valid && nc.S == kv->seq_len && nc.t0 == t0) ? 0.0 : nd16_draft_ms;
+            if (nc.valid && nc.S == kv->seq_len && nc.t0 == t0) {
+                pc.neural_draft_ms = 0.0;
+                pc.neural_draft_ms_per_depth = 0.0;
+            } else {
+                pc.neural_draft_ms = nd16_draft_ema.base_ms();
+                pc.neural_draft_ms_per_depth = nd16_draft_ema.per_depth_ms();
+                nd16_draft_ema.apply(pc);
+            }
             pc.max_total_rows = max_k + 1u;
             pc.max_per_slot_depth = max_k;
             const ac::DraftSourceDecision d = ac::choose_draft_source_and_depth(in, solo_curve, pc);
@@ -7301,6 +7316,41 @@ struct Qwen4Engine::Impl {
         nc.valid = true;
     }
 
+    // Round 3 (D1a): encode 2..4 ND16 blocks in a single weight sweep via encode_block_batch (zero extra TG SRAM).
+    Status nd16_encode_batch_multi(const uint32_t* slot_ids, const uint32_t* pos0s, const int32_t* anchors,
+                                   uint32_t n_slots) {
+        const uint32_t blk = nd16->config().block_size;
+        const int32_t mask_id = nd16->config().mask_token_id;
+        auto* di = static_cast<int32_t*>(sc.df_ids.host_ptr);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            int32_t* row = di + size_t(i) * blk;
+            row[0] = anchors[i];
+            for (uint32_t j = 1; j < blk; ++j) row[j] = mask_id;
+        }
+        barrier();
+        Q4_TRY(embed_rows(sc.df_ids.view(), nd16->x0_scratch(), n_slots * blk, 1));
+        barrier(StageBarrier::DispatchToBlit);
+        Q4_TRY(nd16->encode_block_batch(*stream, slot_ids, pos0s, n_slots, nd16->x0_scratch(), blk,
+                                        /*fused_shortlist_top2=*/true, /*use_a8=*/true));
+        c_r3_batch_nd16_calls.fetch_add(1, std::memory_order_relaxed);
+        c_r3_batch_nd16_slots.fetch_add(n_slots, std::memory_order_relaxed);
+        return Status::Ok();
+    }
+    void nd16_capture_batch_multi(uint32_t i, const Qwen4SlotState* st, uint32_t S, int32_t t0) {
+        const NaxDraft16Config& c = nd16->config();
+        const uint32_t out_rows = c.block_size - c.output_row_offset;
+        const size_t n = size_t(out_rows) * 2u;
+        Nd16SlotCache& nc = nd16_cache(st);
+        std::copy_n(nd16->batch_slot_top_ids_host(i, c.block_size), n, nc.top_ids.begin());
+        std::copy_n(nd16->batch_slot_top_probs_host(i, c.block_size), n, nc.top_probs.begin());
+        nc.out_rows = out_rows;
+        nc.has_topk = nc.has_hfinal = false;
+        nc.carry_valid = false;
+        nc.S = S;
+        nc.t0 = t0;
+        nc.valid = true;
+    }
+
     struct BatchDraft {
         int32_t  toks[kMaxTokensPerStep] = {};
         float    probs[kMaxTokensPerStep] = {};
@@ -7318,7 +7368,11 @@ struct Qwen4Engine::Impl {
         // ---- drafts ------------------------------------------------------------------------------------------
         if (use_nd) {
             bool need[Qwen4SpecGate::kMaxSlots] = {};
-            bool any = false;
+            uint32_t need_b[Qwen4SpecGate::kMaxSlots] = {};
+            uint32_t need_slot[Qwen4SpecGate::kMaxSlots] = {};
+            uint32_t need_pos0[Qwen4SpecGate::kMaxSlots] = {};
+            int32_t  need_anc[Qwen4SpecGate::kMaxSlots] = {};
+            uint32_t n_need = 0;
             for (uint32_t b = 0; b < B; ++b) {
                 const Active& a = *dec[b];
                 const uint32_t slot = state_index(a.st), S = a.kv->seq_len;
@@ -7326,20 +7380,37 @@ struct Qwen4Engine::Impl {
                 need[b] = !(nc.valid && nc.S == S && nc.t0 == a.toks.back() && nd16->slot_kv_len(slot) >= S &&
                             nd16->slot_valid_pos_lo(slot) <= S);
                 if (!need[b]) continue;
-                any = true;
                 if (nd16->slot_kv_len(slot) < S || nd16->slot_valid_pos_lo(slot) > S) nd16->reset_slot(slot, S);
-                nd16_stage_batch(b, a.toks.back());
+                need_b[n_need] = b;
+                need_slot[n_need] = slot;
+                need_pos0[n_need] = S;
+                need_anc[n_need] = a.toks.back();
+                ++n_need;
             }
-            if (any) {
+            if (n_need > 0u) {
+                const bool use_multi = !no_q4_r3_batch_nd16 && n_need >= 2u;
+                if (!use_multi) {
+                    for (uint32_t i = 0; i < n_need; ++i) nd16_stage_batch(need_b[i], need_anc[i]);
+                }
                 const auto td = Clock::now();
                 ProfScope ps(this, "bs_draft");
                 Q4_TRY(stream->begin_frame());
-                for (uint32_t b = 0; b < B; ++b) {
-                    if (need[b]) Q4_TRY(nd16_encode_batch(b, state_index(dec[b]->st), dec[b]->kv->seq_len));
+                if (use_multi) {
+                    Q4_TRY(nd16_encode_batch_multi(need_slot, need_pos0, need_anc, n_need));
+                } else {
+                    for (uint32_t i = 0; i < n_need; ++i) {
+                        Q4_TRY(nd16_encode_batch(need_b[i], need_slot[i], need_pos0[i]));
+                    }
                 }
                 Q4_TRY(prof_finish_frame("nd16_block", "bs_draft", td, 0.0));
-                for (uint32_t b = 0; b < B; ++b) {
-                    if (need[b]) nd16_capture_batch(b, dec[b]->st, dec[b]->kv->seq_len, dec[b]->toks.back());
+                nd16_draft_ema.observe(nd16->config().block_size, ms_since(td) / double(n_need));
+                for (uint32_t i = 0; i < n_need; ++i) {
+                    const uint32_t b = need_b[i];
+                    if (use_multi) {
+                        nd16_capture_batch_multi(i, dec[b]->st, need_pos0[i], need_anc[i]);
+                    } else {
+                        nd16_capture_batch(b, dec[b]->st, need_pos0[i], need_anc[i]);
+                    }
                 }
             }
         }
@@ -7388,9 +7459,11 @@ struct Qwen4Engine::Impl {
             armature::cache::DraftPlannerConfig pc{};  // the drafts exist already: no neural pass to price
             pc.max_total_rows = max_rows;
             pc.max_per_slot_depth = kMaxTokensPerStep - 1u;
-            const auto plan = armature::cache::plan_batched_draft_depths(
-                std::span<const armature::cache::DraftSlotInput>(in, B), bs_curve, pc);
-            for (uint32_t b = 0; b < B && b < plan.slots.size(); ++b) dr[b].k = std::min(dr[b].n, plan.slots[b].depth);
+            armature::cache::plan_batched_draft_depths_into(
+                std::span<const armature::cache::DraftSlotInput>(in, B), bs_curve, pc, &bs_planner_scratch, &bs_plan);
+            for (uint32_t b = 0; b < B && b < bs_plan.slots.size(); ++b) {
+                dr[b].k = std::min(dr[b].n, bs_plan.slots[b].depth);
+            }
         }
         VSlot vs[Qwen4SpecGate::kMaxSlots];
         uint32_t Rt = 0;
@@ -7438,8 +7511,8 @@ struct Qwen4Engine::Impl {
         f.mode = Mode::Verify; f.rows = Rt; f.positions = sc.pos.view(); f.vs = vs; f.n_vs = B;
         f.taps = p6_taps_on();
         f.capture_pre_mixer = f.taps && tap_pre_mixer;
-        // Rows-exact by default, like decode_batch at 2..4 slots, so c = 2..4 greedy output stays 0-bit == spec off. The
-        // Fast-Verify NAX routes (dense BM=16, HcRead, grouped MoE at >= 12 rows) are only tolerance-equal: opt-in.
+        // Fast-Verify NAX routes (dense BM=16, HcRead, grouped MoE) are default ON when !cfg.strict_rows_exact
+        // (matching c=1 spec_step; rollback DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX=1). Under --strict-rows-exact stays 0-bit.
         f.batch_nax = q4_r2_batch_spec_nax && p6q_fast_verify_on(Rt);
         p6q_fv_begin(f.batch_nax);
         p6r_hc_min_frame = (f.batch_nax && !no_p6t_verify_r16) ? kP6rR16HcBatchMin : 0u;
@@ -7538,11 +7611,29 @@ struct Qwen4Engine::Impl {
         if (f.taps) {
             for (uint32_t b = 0; b < B; ++b) Q4_TRY(p6_ingest(vs[b].st, vs[b].r0, m[b], vs[b].pos));
         }
+        uint32_t next_b[Qwen4SpecGate::kMaxSlots] = {};
+        uint32_t next_slot[Qwen4SpecGate::kMaxSlots] = {};
+        uint32_t next_pos0[Qwen4SpecGate::kMaxSlots] = {};
+        int32_t  next_anc[Qwen4SpecGate::kMaxSlots] = {};
+        uint32_t n_next = 0;
         for (uint32_t b = 0; b < B; ++b) {
             if (!next[b]) continue;
             const uint32_t slot = state_index(vs[b].st), S1 = vs[b].pos + m[b];
             next[b] = nd16->slot_kv_len(slot) >= S1 && nd16->slot_valid_pos_lo(slot) <= S1;
-            if (next[b]) Q4_TRY(nd16_encode_batch(b, slot, S1));
+            if (!next[b]) continue;
+            next_b[n_next] = b;
+            next_slot[n_next] = slot;
+            next_pos0[n_next] = S1;
+            next_anc[n_next] = outs[b].toks.back();
+            ++n_next;
+        }
+        const bool next_multi = !no_q4_r3_batch_nd16 && n_next >= 2u;
+        if (next_multi) {
+            Q4_TRY(nd16_encode_batch_multi(next_slot, next_pos0, next_anc, n_next));
+        } else {
+            for (uint32_t i = 0; i < n_next; ++i) {
+                Q4_TRY(nd16_encode_batch(next_b[i], next_slot[i], next_pos0[i]));
+            }
         }
         Q4_TRY(prof_finish_frame("p6_commit_tail", "bs_commit", t_com, 0.0));
         for (uint32_t b = 0; b < B; ++b) {
@@ -7555,8 +7646,15 @@ struct Qwen4Engine::Impl {
             if (mc.ple.present) st.ple_cur ^= 1u;
             advance_ple_ctx(st, ids + vs[b].r0, m[b]);
             st.mtp_ready = false;  // like decode_batch: the trunk advanced without the MTP layer
-            if (next[b]) nd16_capture_batch(b, vs[b].st, vs[b].pos + m[b], outs[b].toks.back());
             *emitted += m[b];
+        }
+        for (uint32_t i = 0; i < n_next; ++i) {
+            const uint32_t b = next_b[i];
+            if (next_multi) {
+                nd16_capture_batch_multi(i, vs[b].st, next_pos0[i], next_anc[i]);
+            } else {
+                nd16_capture_batch(b, vs[b].st, next_pos0[i], next_anc[i]);
+            }
         }
         return Status::Ok();
     }
@@ -7684,7 +7782,7 @@ struct Qwen4Engine::Impl {
                                       /*fused_shortlist_top2=*/!nd16->shortlist_topk_enabled(),
                                       /*use_a8=*/true));
             Q4_TRY(prof_finish_frame("nd16_block", "nd16_draft", t_draft_begin, 0.0));
-            nd16_draft_ms += 0.2 * (ms_since(t_draft_begin) - nd16_draft_ms);
+            nd16_draft_ema.observe(B, ms_since(t_draft_begin));
             nd16_capture_draft(nc);
         }
         // This step's draft (cached or just captured) is the Prediction Carry source of the next block: copied now,
@@ -9555,9 +9653,14 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // R2: at most 512 prompt rows between two decode steps. Under strict_rows_exact the configured chunk is kept.
-    uint32_t busy_chunk_rows() const noexcept {
-        return (no_q4_r2_busy_chunk || cfg.strict_rows_exact) ? cfg.busy_chunk : std::min(cfg.busy_chunk, 512u);
+    // R3: 1024 prompt rows between decode steps (2048 when >= 2 requests are prefilling) to avoid thrashing all 256
+    // MoE experts. Under strict_rows_exact or DYNAMO_NO_Q4_R2_BUSY_CHUNK=1 the configured chunk is kept;
+    // DYNAMO_NO_Q4_R3_BUSY_CHUNK=1 restores the Round 2 512-row cap.
+    uint32_t busy_chunk_rows(uint32_t live_pre_count = 1u) const noexcept {
+        if (no_q4_r2_busy_chunk || cfg.strict_rows_exact) return cfg.busy_chunk;
+        if (no_q4_r3_busy_chunk) return std::min(cfg.busy_chunk, 512u);
+        const uint32_t cap = (live_pre_count >= 2u) ? 2048u : 1024u;
+        return std::min(cfg.busy_chunk, cap);
     }
 
     // R2 MorphSpec state (create, ND16 mode only). Without a loadable tokenizer the drafters run without a vocab table.
@@ -9570,6 +9673,10 @@ struct Qwen4Engine::Impl {
         bs_curve.default_slope_ms = solo_curve.default_slope_ms;
         bs_curve.default_anchor_ms = solo_curve.default_anchor_ms;
         bs_curve.default_slot_ms = solo_curve.default_slope_ms;
+        nd16_draft_ema.default_base_ms = 1.5;
+        nd16_draft_ema.default_per_depth_ms = 0.0;
+        bs_planner_scratch.reserve(Qwen4SpecGate::kMaxSlots, kMaxTreeRows);
+        bs_plan.slots.reserve(Qwen4SpecGate::kMaxSlots);
         if (no_q4_r2_morph || !p6_nd16_ready() || !p6_suffix_on) return;
         std::vector<std::string> dirs;
         if (!cfg.tokenizer_dir.empty()) dirs.push_back(cfg.tokenizer_dir);
@@ -9618,9 +9725,11 @@ struct Qwen4Engine::Impl {
             // Cancellation of decoding requests.
             std::vector<Active*> dec;
             Active* pre = nullptr;
+            uint32_t live_pre_count = 0;
             for (Active& a : active) {
                 if (a.done) continue;
                 if (a.prefilling) {
+                    ++live_pre_count;
                     if (pre == nullptr) pre = &a;
                     continue;
                 }
@@ -9632,9 +9741,10 @@ struct Qwen4Engine::Impl {
             }
             // Prefill budget of this tick (busy_chunk while others decode, else prefill_chunk), then one decode step.
             const bool any_dec = !dec.empty();
-            uint32_t budget = std::max(kResumeGranularity,
-                                       ((any_dec ? busy_chunk_rows() : cfg.prefill_chunk) / kResumeGranularity) *
-                                           kResumeGranularity);
+            uint32_t budget = std::max(
+                kResumeGranularity,
+                ((any_dec ? busy_chunk_rows(live_pre_count) : cfg.prefill_chunk) / kResumeGranularity) *
+                    kResumeGranularity);
             if (no_p6k_prefill_drain) {
                 if (pre != nullptr) prefill_step(*pre, budget);
             } else if (pre != nullptr) {
@@ -9767,9 +9877,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_p6k_min_snap = env_flag("DYNAMO_NO_P6K_MIN_SNAP");
     I.no_q4_r2_snap = env_flag("DYNAMO_NO_Q4_R2_SINGLE_PASS_SNAP");
     I.no_q4_r2_batch_spec = env_flag("DYNAMO_NO_Q4_R2_BATCH_SPEC");
-    I.q4_r2_batch_spec_nax = env_flag("DYNAMO_Q4_R2_BATCH_SPEC_NAX") && !I.no_q4_r2_batch_spec;
+    I.no_q4_r2_batch_spec_nax = env_flag("DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX");
+    I.q4_r2_batch_spec_nax = !I.cfg.strict_rows_exact && !I.no_q4_r2_batch_spec && !I.no_q4_r2_batch_spec_nax;
     I.no_q4_r2_busy_chunk = env_flag("DYNAMO_NO_Q4_R2_BUSY_CHUNK");
     I.no_q4_r2_morph = env_flag("DYNAMO_NO_Q4_R2_MORPH_SPEC");
+    I.no_q4_r3_batch_nd16 = env_flag("DYNAMO_NO_Q4_R3_BATCH_ND16");
+    I.no_q4_r3_busy_chunk = env_flag("DYNAMO_NO_Q4_R3_BUSY_CHUNK");
     I.w10_pass4k = env_flag("DYNAMO_QW4_W10_PASS4K") && !env_flag("DYNAMO_NO_QW4_W10_PASS4K");
     I.no_p6l_mtp_opt = env_flag("DYNAMO_NO_P6L_MTP_OPT");
     I.no_p6l_qsa_opt = env_flag("DYNAMO_NO_P6L_QSA_OPT");
@@ -10700,9 +10813,14 @@ Qwen4Engine::R2Counters Qwen4Engine::debug_r2_counters() const noexcept {
     c.batch_spec_gate_closed = I.c_r2_bs_closed.load();
     c.morph_bypass_steps = I.c_r2_morph_bypass.load();
     c.morph_grafts = I.c_r2_morph_grafts.load();
+    c.r3_batch_nd16_calls = I.c_r3_batch_nd16_calls.load();
+    c.r3_batch_nd16_slots = I.c_r3_batch_nd16_slots.load();
     c.morph_on = !I.morph.empty();
     c.batch_spec_on = !I.no_q4_r2_batch_spec;
-    c.busy_chunk_rows = I.busy_chunk_rows();
+    c.batch_spec_nax_on = I.q4_r2_batch_spec_nax && I.p6q_fast_verify_on(kMaxTreeRows);
+    c.r3_batch_nd16_on = !I.no_q4_r3_batch_nd16 && I.p6_nd16_ready();
+    c.busy_chunk_rows = I.busy_chunk_rows(1u);
+    c.busy_chunk_rows_multi = I.busy_chunk_rows(2u);
     return c;
 }
 

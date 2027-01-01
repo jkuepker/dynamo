@@ -111,4 +111,77 @@ Status mg_accept_sampled_tree(const MgTreePlan& p,
 // Lowest-id argmax (NaN never wins) of `n` logits with optional additive bias.
 int32_t mg_argmax_biased(const float* logits, uint32_t n, const std::vector<std::pair<int32_t, float>>& bias) noexcept;
 
+// Round 3 (D2b): dynamic per-slot row budgets for `spec_batch` (2..4 slots, total rows <= kMaxStepRows = 32).
+// Runs zero-alloc `armature::cache::plan_batched_draft_depths_into` over the slots' candidate conditional
+// probabilities, then distributes remaining slack rows within `max_total_rows` to high-expected-acceptance slots
+// for #2 comb teeth and MorphSpec multi-grafts (high-acceptance slots reach 16..24 rows, low-acceptance stay 1..4).
+struct MgSpecBatchBudget {
+    std::array<uint32_t, kMaxSpecBatch> depths{};    // planned #1 chain depth per slot (<= avail[b])
+    std::array<uint32_t, kMaxSpecBatch> row_caps{};  // tree row budget per slot (>= 1 + depths[b], sum <= max_total_rows)
+    uint32_t                            total_rows = 0;
+};
+
+inline MgSpecBatchBudget mg_allocate_spec_batch_budgets(
+    std::span<const armature::cache::DraftSlotInput> inputs,
+    const armature::cache::VerifyLatencyCurve& curve,
+    const armature::cache::DraftLatencyEma& draft_ema,
+    armature::cache::DraftPlannerScratch* scratch,
+    armature::cache::BatchedDraftPlan* plan,
+    uint32_t max_total_rows = kMaxStepRows,
+    bool price_neural_draft = false) noexcept {
+    MgSpecBatchBudget out{};
+    const uint32_t B = static_cast<uint32_t>(std::min<size_t>(inputs.size(), kMaxSpecBatch));
+    if (B == 0u) return out;
+    const uint32_t budget = std::max<uint32_t>(B, std::min<uint32_t>(max_total_rows, kMaxStepRows));
+    for (uint32_t b = 0; b < B; ++b) out.row_caps[b] = 1u;
+    out.total_rows = B;
+    if (scratch == nullptr || plan == nullptr) return out;
+
+    armature::cache::DraftPlannerConfig pc{};
+    if (price_neural_draft) {
+        pc.neural_draft_ms           = draft_ema.base_ms();
+        pc.neural_draft_ms_per_depth = draft_ema.per_depth_ms();
+        draft_ema.apply(pc);
+    }
+    pc.max_total_rows     = budget;
+    pc.max_per_slot_depth = kMaxDraftK;
+    armature::cache::plan_batched_draft_depths_into(inputs.first(B), curve, pc, scratch, plan);
+
+    std::array<double, kMaxSpecBatch> exp_acc{};
+    uint32_t used = 0u;
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint32_t d     = (b < plan->slots.size()) ? plan->slots[b].depth : 0u;
+        const uint32_t cap_b = std::min<uint32_t>(kMaxDraftK, kMaxTreeRows - 1u);
+        out.depths[b]        = std::min(d, cap_b);
+        out.row_caps[b]      = 1u + out.depths[b];
+        exp_acc[b]           = (b < plan->slots.size()) ? plan->slots[b].expected_accepted : 0.0;
+        used                += out.row_caps[b];
+    }
+    // Distribute remaining row budget within `budget` to active slots in descending order of expected acceptance
+    // so strong slots get room for #2 comb teeth + MorphSpec multi-grafts while weak slots stay at 1..4 rows.
+    uint32_t slack = (budget > used) ? (budget - used) : 0u;
+    std::array<uint32_t, kMaxSpecBatch> order{};
+    for (uint32_t b = 0; b < B; ++b) order[b] = b;
+    for (uint32_t i = 0; i < B; ++i) {
+        for (uint32_t j = i + 1u; j < B; ++j) {
+            if (exp_acc[order[j]] > exp_acc[order[i]] ||
+                (exp_acc[order[j]] == exp_acc[order[i]] && out.depths[order[j]] > out.depths[order[i]])) {
+                std::swap(order[i], order[j]);
+            }
+        }
+    }
+    for (uint32_t idx = 0; idx < B && slack > 0u; ++idx) {
+        const uint32_t b = order[idx];
+        if (out.depths[b] == 0u) continue;
+        const uint32_t tree_max = std::min<uint32_t>(kMaxTreeRows, 1u + 2u * out.depths[b] + 8u);
+        if (tree_max <= out.row_caps[b]) continue;
+        const uint32_t add = std::min<uint32_t>(slack, tree_max - out.row_caps[b]);
+        out.row_caps[b]   += add;
+        used              += add;
+        slack             -= add;
+    }
+    out.total_rows = used;
+    return out;
+}
+
 } // namespace dynamo::muse_glimmer

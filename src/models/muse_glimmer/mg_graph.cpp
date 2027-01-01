@@ -167,12 +167,17 @@ struct MuseGlimmerEngine::Impl {
     bool         batch_nax = false, prefill_drain = true, batch_spec = true, sampled_tree = true;
     // Wave 9: swiglu_nax is opt-in (DYNAMO_MG_W9_SWIGLU_NAX=1); morph_spec is ON (DYNAMO_NO_MG_W9_MORPH_SPEC=1).
     bool         swiglu_nax = false, morph_spec = false;
-    bool         batch_draft = true, multi_graft = true, pf_fuse = true;
+    bool         batch_draft = true, multi_graft = true, pf_fuse = true, dyn_budget = true;
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Round 1 levers (rollbacks kEnvNo*, latched at init).
     bool         window_ingest = true, two_cmdbuf = true;
     MgSpecGate   spec_gate;  // batched-spec payoff gate
+    // Round 3: zero-alloc dynamic spec_batch planner state (reserved once at create).
+    armature::cache::VerifyLatencyCurve  bs_verify_curve;
+    armature::cache::DraftLatencyEma     df_draft_ema;
+    armature::cache::DraftPlannerScratch bs_planner_scratch;
+    armature::cache::BatchedDraftPlan    bs_plan;
     Hash256      fp{};
 
     // ---- Metal / weights / cache -----------------------------------------------------------------------------
@@ -248,6 +253,7 @@ struct MuseGlimmerEngine::Impl {
         armature::cache::MorphSpecDrafter* morph = nullptr;
         std::vector<int32_t> morph_seq;
         uint32_t          adaptive_k = kMaxDraftK;
+        armature::cache::MtpAcceptanceEma df_rate{};  // online DFlash-2 acceptance EMA for dynamic spec_batch budgets
         std::vector<int32_t> out;  // tokens emitted this step (reserved once)
         std::array<int32_t, kMaxSeeds> recent{};  // last generated tokens (early-rejection seed columns)
         uint32_t n_recent = 0;
@@ -380,6 +386,14 @@ struct MuseGlimmerEngine::Impl {
         batch_draft = !env_on(kEnvNoBatchDraft);
         multi_graft = !env_on(kEnvNoMultiGraft);
         pf_fuse = env_on(kEnvPfFuse) && !env_on(kEnvNoPfFuse);
+        dyn_budget = !env_on(kEnvNoDynBudget);
+        bs_verify_curve.default_anchor_ms = 14.0;
+        bs_verify_curve.default_slot_ms = 0.5;
+        bs_verify_curve.default_slope_ms = 0.45;
+        df_draft_ema.default_base_ms = 2.0;
+        df_draft_ema.default_per_depth_ms = 0.0;
+        bs_planner_scratch.reserve(kMaxSpecBatch, kMaxStepRows);
+        bs_plan.slots.reserve(kMaxSpecBatch);
         early_reject = env_on(kEnvEarlyReject) && !env_on(kEnvNoEarlyReject);
 
         MG_TRY(MetalDevice::create(&dev));
@@ -1173,6 +1187,7 @@ struct MuseGlimmerEngine::Impl {
         uint32_t                        pos0 = 0, row0 = 0, k = 0;
         std::array<int32_t, kMaxDraftK> chain{};
         std::array<int32_t, kMaxDraftK> alt{};
+        std::array<float, kMaxDraftK>   chain_probs{};  // per-step conditional acceptance probs for dynamic budgeting
         bool                            from_suffix = false, from_df = false, has_alt = false;
         bool                            need_df = false;  // a drafter block is still to be run for this step
         uint32_t                        max_k = 0;
@@ -1277,6 +1292,7 @@ struct MuseGlimmerEngine::Impl {
         j.k = 0;
         j.from_suffix = j.from_df = j.has_alt = j.need_df = false;
         j.alt.fill(-1);
+        j.chain_probs.fill(0.0f);
         if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
         const uint32_t pos0 = a.pos;
         if (pos0 + 2u > max_len || row_cap < 2u) return Status::Ok();
@@ -1308,23 +1324,38 @@ struct MuseGlimmerEngine::Impl {
                 if (a.morph != nullptr) {
                     const uint32_t sfx_cap = std::min<uint32_t>(
                         max_k, cfg.spec.suffix_max_k > 0u ? cfg.spec.suffix_max_k : kMaxDraftK);
-                    const uint32_t comb_rows = can_use_alt ? std::max<uint32_t>(max_rows, 2u) : (sfx_cap + 1u);
                     std::array<int32_t, kMaxDraftK> m_chain{};
                     std::array<int32_t, kMaxDraftK> m_alt{};
+                    std::array<float, kMaxDraftK>   m_probs{};
                     m_alt.fill(-1);
                     double exp_acc = 0.0;
-                    uint32_t mk = a.morph->propose_flat_comb(
-                        std::span<int32_t>(m_chain.data(), sfx_cap),
-                        std::span<int32_t>(m_alt.data(), can_use_alt ? sfx_cap : 0u),
-                        sfx_cap,
-                        comb_rows,
-                        &exp_acc);
-                    for (uint32_t s = 0; s < mk; ++s) {
-                        if (m_chain[s] < 0 || static_cast<uint32_t>(m_chain[s]) >= mc.vocab) {
-                            mk = s;
-                            break;
+                    uint32_t mk = 0u;
+                    if (dyn_budget) {
+                        mk = a.morph->propose_chain_with_probs(
+                            std::span<int32_t>(m_chain.data(), sfx_cap),
+                            std::span<float>(m_probs.data(), sfx_cap),
+                            &exp_acc);
+                        for (uint32_t s = 0; s < mk; ++s) {
+                            if (m_chain[s] < 0 || static_cast<uint32_t>(m_chain[s]) >= mc.vocab) {
+                                mk = s;
+                                break;
+                            }
                         }
-                        if (m_alt[s] < 0 || static_cast<uint32_t>(m_alt[s]) >= mc.vocab) m_alt[s] = -1;
+                    } else {
+                        const uint32_t comb_rows = can_use_alt ? std::max<uint32_t>(max_rows, 2u) : (sfx_cap + 1u);
+                        mk = a.morph->propose_flat_comb(
+                            std::span<int32_t>(m_chain.data(), sfx_cap),
+                            std::span<int32_t>(m_alt.data(), can_use_alt ? sfx_cap : 0u),
+                            sfx_cap,
+                            comb_rows,
+                            &exp_acc);
+                        for (uint32_t s = 0; s < mk; ++s) {
+                            if (m_chain[s] < 0 || static_cast<uint32_t>(m_chain[s]) >= mc.vocab) {
+                                mk = s;
+                                break;
+                            }
+                            if (m_alt[s] < 0 || static_cast<uint32_t>(m_alt[s]) >= mc.vocab) m_alt[s] = -1;
+                        }
                     }
                     const bool df_ready = has_dflash_mode(spec_mode) && df != nullptr && a.st->df_end() == pos0;
                     const uint32_t min_match = std::min<uint32_t>(
@@ -1336,8 +1367,20 @@ struct MuseGlimmerEngine::Impl {
                         (mk >= 3u && exp_acc >= 1.25));
                     if (take_morph) {
                         k = mk;
+                        if (dyn_budget && can_use_alt) {
+                            a.morph->augment_neural_comb(
+                                std::span<const int32_t>(m_chain.data(), k),
+                                {},
+                                std::span<int32_t>(m_alt.data(), k));
+                            for (uint32_t s = 0; s < k; ++s) {
+                                if (m_alt[s] < 0 || static_cast<uint32_t>(m_alt[s]) >= mc.vocab || m_alt[s] == m_chain[s]) {
+                                    m_alt[s] = -1;
+                                }
+                            }
+                        }
                         for (uint32_t s = 0; s < k; ++s) {
                             chain[s] = m_chain[s];
+                            j.chain_probs[s] = dyn_budget ? std::clamp(m_probs[s], 0.0f, 1.0f) : 0.75f;
                             if (can_use_alt) alt[s] = m_alt[s];
                         }
                         from_suffix = true;
@@ -1346,6 +1389,7 @@ struct MuseGlimmerEngine::Impl {
                     }
                 } else if (a.sa != nullptr) {
                     k = a.sa->propose(chain.data(), max_k);
+                    for (uint32_t s = 0; s < k; ++s) j.chain_probs[s] = 0.70f;
                     from_suffix = k > 0;
                 }
             }
@@ -1359,6 +1403,7 @@ struct MuseGlimmerEngine::Impl {
 
     // One command buffer for all `n` slots: each slot's deferred rows, then the block that reads them; one wait.
     Status spec_draft_df(SpecJob* const* js, uint32_t n) {
+        const auto td = Clock::now();
         MG_TRY(begin());
         Status ds = Status::Ok();
         for (uint32_t i = 0; i < n && ds.ok(); ++i) {
@@ -1369,6 +1414,7 @@ struct MuseGlimmerEngine::Impl {
         }
         MG_TRY(end());
         MG_TRY(ds);
+        if (n > 0u && df != nullptr) df_draft_ema.observe(df->k_rows(), ms_since(td) / double(n));
         ctr.df_draft_frames += 1;
         if (n > 1u) ctr.df_batched_blocks += n;
         if (profile) {
@@ -1387,11 +1433,17 @@ struct MuseGlimmerEngine::Impl {
         std::array<int32_t, kMaxDraftK>& alt = j.alt;
         uint32_t& k = j.k;
         const uint32_t kk = std::min<uint32_t>({df->k_rows(), j.max_k, std::max<uint32_t>(1u, a.adaptive_k)});
+        const double emp_step = armature::cache::neural_step_prob_from_acceptance_rate(
+            double(a.df_rate.value()), std::max<uint32_t>(1u, a.adaptive_k));
         std::array<float, kMaxDraftK> df_alt_probs{};
         for (uint32_t s = 0; s < kk; ++s) {
             const int32_t p = df->picks(io_slot)[s];
             if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
             chain[k] = p;
+            const float pp = std::clamp(df->pick_prob(s, io_slot), 0.0f, 1.0f);
+            j.chain_probs[k] = (a.df_rate.samples >= 2u)
+                                   ? std::clamp(0.5f * pp + 0.5f * static_cast<float>(emp_step), 0.0f, 1.0f)
+                                   : pp;
             if (can_use_alt) {
                 alt[k] = df->alt(s, io_slot);
                 df_alt_probs[k] = df->alt_prob(s, io_slot);
@@ -1550,6 +1602,7 @@ struct MuseGlimmerEngine::Impl {
         // adaptive draft length (DFlash-2): full accept -> +2, fewer than half -> shrink
         const uint32_t accepted = m - 1u;
         if (from_df && !oracle_driven) {
+            a.df_rate.observe(k, accepted);
             if (accepted >= k) {
                 a.adaptive_k = std::min<uint32_t>(kMaxDraftK, k + 2u);
             } else if (2u * accepted < k) {
@@ -1634,7 +1687,9 @@ struct MuseGlimmerEngine::Impl {
     // nothing was changed and the caller decodes instead. out[b].proposed == 0 marks a plain decode row.
     Status spec_batch(Active* const* acts, uint32_t B, bool* did, SpecOut* out, const Oracle* oracles = nullptr) {
         *did = false;
-        const uint32_t row_cap = kMaxStepRows / B;
+        const uint32_t uniform_cap = kMaxStepRows / B;
+        const bool use_dyn = dyn_budget && oracles == nullptr;
+        const uint32_t propose_cap = use_dyn ? kMaxTreeRows : uniform_cap;
         std::array<SpecJob, kMaxSpecBatch> jobs{};
         std::array<SpecJob*, kMaxSpecBatch> pend{};
         uint32_t n_pend = 0;
@@ -1644,10 +1699,10 @@ struct MuseGlimmerEngine::Impl {
             jobs[b].a = acts[b];
             const Oracle* oc = oracles != nullptr ? &oracles[b] : nullptr;
             if (batch_draft) {
-                MG_TRY(spec_propose_head(jobs[b], oc, row_cap));
+                MG_TRY(spec_propose_head(jobs[b], oc, propose_cap));
                 if (jobs[b].need_df) pend[n_pend++] = &jobs[b];
             } else {
-                MG_TRY(spec_propose(jobs[b], oc, row_cap));
+                MG_TRY(spec_propose(jobs[b], oc, propose_cap));
             }
         }
         if (n_pend > 0u) {
@@ -1656,19 +1711,44 @@ struct MuseGlimmerEngine::Impl {
         }
         for (uint32_t b = 0; b < B; ++b) any = any || jobs[b].k > 0;
         if (!any) return Status::Ok();
+        std::array<uint32_t, kMaxSpecBatch> row_caps{};
+        row_caps.fill(uniform_cap);
+        if (use_dyn) {
+            std::array<armature::cache::DraftSlotInput, kMaxSpecBatch> pin{};
+            for (uint32_t b = 0; b < B; ++b) {
+                pin[b].p_chain = std::span<const float>(jobs[b].chain_probs.data(), jobs[b].k);
+            }
+            const MgSpecBatchBudget bud = mg_allocate_spec_batch_budgets(
+                std::span<const armature::cache::DraftSlotInput>(pin.data(), B),
+                bs_verify_curve, df_draft_ema, &bs_planner_scratch, &bs_plan, kMaxStepRows,
+                /*price_neural_draft=*/false);
+            any = false;
+            bool skewed = false;
+            for (uint32_t b = 0; b < B; ++b) {
+                jobs[b].k = std::min(jobs[b].k, bud.depths[b]);
+                row_caps[b] = bud.row_caps[b];
+                any = any || jobs[b].k > 0;
+                skewed = skewed || row_caps[b] > uniform_cap;
+            }
+            if (!any) return Status::Ok();
+            ctr.dyn_budget_steps += 1;
+            if (skewed) ctr.dyn_budget_skewed += 1;
+        }
         Frame F;
         F.ng = B;
         for (uint32_t b = 0; b < B; ++b) {
             SpecJob& j = jobs[b];
             j.row0 = F.rows;
-            MG_TRY(spec_plan(j, row_cap));
+            MG_TRY(spec_plan(j, row_caps[b]));
             F.g[b] = Group{j.a->kv, j.a->st, j.row0, j.plan.rows, j.pos0, j.plan.rows > 1u};
             F.rows += j.plan.rows;
         }
         F.nax_gemm = fast_verify.load() && !strict && F.rows >= kFastVerifyMinR;
         F.taps = df != nullptr;
         F.head_rows = F.rows;
+        const auto t_vf = Clock::now();
         MG_TRY(run_frame(F));
+        bs_verify_curve.observe(B, F.rows, ms_since(t_vf));
         (F.nax_gemm ? ctr.fast_verify_frames : ctr.strict_verify_frames) += 1;
         ctr.spec_batch_frames += 1;
         // Accept every sequence before any commit (all read the same head).
@@ -1926,7 +2006,11 @@ struct MuseGlimmerEngine::Impl {
             std::array<int32_t, kMaxBatch> toks{};
             const auto td = Clock::now();
             const Status st = decode_core(dec.data(), nd, toks.data());
-            if (st.ok() && nd >= 2) spec_gate.record_decode(nd, ms_since(td), nd);
+            if (st.ok() && nd >= 2) {
+                const double dec_ms = ms_since(td);
+                spec_gate.record_decode(nd, dec_ms, nd);
+                if (nd <= kMaxSpecBatch) bs_verify_curve.observe(nd, nd, dec_ms);
+            }
             for (uint32_t b = 0; b < nd; ++b) {
                 if (!st.ok()) {
                     finish(*dec[b], FinishReason::Error, st.message);

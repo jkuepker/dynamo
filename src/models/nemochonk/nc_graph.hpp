@@ -234,7 +234,9 @@ private:
     uint32_t last_trunk_rows_   = 0;
     uint32_t last_mtp_rows_     = 0;
     uint32_t last_logit_rows_   = 0;
-    std::vector<uint32_t> mtp_prev_last_;
+    static constexpr size_t             kMaxMtpSeqs = 4u * kMaxBatchSeqs;
+    std::array<uint32_t, kMaxMtpSeqs>   mtp_prev_last_{};
+    uint32_t                            mtp_prev_last_len_ = 0;
 
     // Row descriptors past `desc_chain0_` belong to chained MTP depths, which share one command buffer.
     bool     moe_force_simt_  = false;

@@ -473,15 +473,16 @@ public:
         bool     dense_dec_on = false, dense_nax_on = false, moe_dec_on = false, moe_pf_on = false, fv_on = false;
     };
     P6vCounters        debug_p6v_counters() const noexcept;
-    // Round 2 engagement (tests / A-B); each stays 0 under its DYNAMO_NO_Q4_R2_* rollback.
+    // Round 2 / Round 3 engagement (tests / A-B); each stays 0 under its DYNAMO_NO_Q4_R{2,3}_* rollback.
     struct R2Counters {
         uint64_t snap_checkpoints = 0;   // prompt checkpoints staged without an extra pass
         uint64_t deferred_captures = 0;  // snapshot exports queued until after the request
         uint64_t batch_spec_steps = 0, batch_spec_rows = 0, batch_spec_drafted = 0, batch_spec_accepted = 0;
         uint64_t batch_spec_gate_closed = 0;
         uint64_t morph_bypass_steps = 0, morph_grafts = 0;
-        uint32_t busy_chunk_rows = 0;
-        bool     batch_spec_on = false, morph_on = false;
+        uint64_t r3_batch_nd16_calls = 0, r3_batch_nd16_slots = 0;
+        uint32_t busy_chunk_rows = 0, busy_chunk_rows_multi = 0;
+        bool     batch_spec_on = false, batch_spec_nax_on = false, morph_on = false, r3_batch_nd16_on = false;
     };
     R2Counters         debug_r2_counters() const noexcept;
     // Test hook: k > 0 drafts up to k tokens per slot on every feasible 2..4-slot tick (no payoff gate / planner).

@@ -492,6 +492,7 @@ kernel void qw4_nd16_dyn_conv_wht128(
     const ulong brow = ulong(2u * p.branch) * p.H;
     const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
     const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    const uint  t_loc = (p.block_rows != 0u) ? (t % p.block_rows) : t;
     float v[4];
     _Pragma("clang loop unroll(full)")
     for (uint i = 0u; i < 4u; ++i) {
@@ -499,7 +500,7 @@ kernel void qw4_nd16_dyn_conv_wht128(
         const uint g  = ch / p.group_size;
         const float k_0 = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
         float acc = k_0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
-        if (t > 0u) {
+        if (t_loc > 0u) {
             const float k_1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
             acc = acc + k_1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
         }
@@ -698,7 +699,8 @@ kernel void qw4_nd16_dyn_conv(
     const ulong brow = ulong(2u * p.branch) * p.H;
     const float k0   = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
     float acc        = k0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
-    if (t > 0u) {
+    const uint  t_loc = (p.block_rows != 0u) ? (t % p.block_rows) : t;
+    if (t_loc > 0u) {
         const float k1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
         acc = acc + k1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
     }
@@ -1039,6 +1041,7 @@ kernel void qw4_nd16_dyn_conv_wht128_q8(
     const ulong brow = ulong(2u * p.branch) * p.H;
     const ulong seed = dq_seed(p.seed_lo, p.seed_hi);
     const uint  sb   = dq_lane_signs<4u>(p.sign_mode, sign_bits, seed, k0);
+    const uint  t_loc = (p.block_rows != 0u) ? (t % p.block_rows) : t;
     float v[4];
     _Pragma("clang loop unroll(full)")
     for (uint i = 0u; i < 4u; ++i) {
@@ -1046,7 +1049,7 @@ kernel void qw4_nd16_dyn_conv_wht128_q8(
         const uint g  = ch / p.group_size;
         const float k_0 = nd16_bf2f(base[brow + ch]) + nd16_bf2f(dyn[drow + g]);
         float acc = k_0 * nd16_bf2f(x[ulong(t) * p.H + ch]);
-        if (t > 0u) {
+        if (t_loc > 0u) {
             const float k_1 = nd16_bf2f(base[brow + p.H + ch]) + nd16_bf2f(dyn[drow + p.G + g]);
             acc = acc + k_1 * nd16_bf2f(x[ulong(t - 1u) * p.H + ch]);
         }

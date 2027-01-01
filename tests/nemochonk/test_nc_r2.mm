@@ -150,13 +150,17 @@ void test_r2_policies() {
     {
         EnvGuard g1("DYNAMO_NO_NC_W9_MORPH_SPEC", nullptr);
         const NcW7Flags f = NcW7Flags::from_env();
-        NC_CHECK(f.w9_morph_spec && f.r2_deep_morph && f.r2_cost_plan && !f.r2_moe_mloop && f.r2_tail128,
-                 "R2 default levers ON (r2_moe_mloop opt-in OFF)");
+        NC_CHECK(f.w9_morph_spec && f.r2_deep_morph && f.r2_cost_plan && !f.r2_moe_mloop && f.r2_tail128 &&
+                     f.r3_planner,
+                 "R2/R3 default levers ON (r2_moe_mloop opt-in OFF)");
     }
-    for (const char* name : {"DYNAMO_NO_NC_R2_DEEP_MORPH", "DYNAMO_NO_NC_R2_COST_PLAN", "DYNAMO_NO_NC_R2_TAIL128"}) {
+    for (const char* name :
+         {"DYNAMO_NO_NC_R2_DEEP_MORPH", "DYNAMO_NO_NC_R2_COST_PLAN", "DYNAMO_NO_NC_R2_TAIL128",
+          "DYNAMO_NO_NC_R3_PLANNER"}) {
         EnvGuard g(name, "1");
         const NcW7Flags f = NcW7Flags::from_env();
-        NC_CHECK(uint32_t(f.r2_deep_morph) + uint32_t(f.r2_cost_plan) + uint32_t(f.r2_tail128) == 2u,
+        NC_CHECK(uint32_t(f.r2_deep_morph) + uint32_t(f.r2_cost_plan) + uint32_t(f.r2_tail128) +
+                         uint32_t(f.r3_planner) == 3u,
                  "each rollback disables exactly one lever");
     }
     {
@@ -170,11 +174,52 @@ void test_r2_policies() {
     NC_CHECK(nc_absorb_prefill_tail(512u, 600u, 4096u, 4224u, 512u) == 512u, "busy decode keeps its cap");
     NC_CHECK(nc_absorb_prefill_tail(4096u, 4200u, 4096u, 4096u, 0u) == 4096u, "disabled without headroom");
 
-    const NcSpecLatency lat;
+    NcSpecLatency lat;
     NC_CHECK(nc_plan_morph_depth(0u, 0.0, 3u, 0.5, lat) == 0u, "empty chain");
     NC_CHECK(nc_plan_morph_depth(7u, 6.9, 3u, 0.5, lat) == 7u, "confident chain runs deep");
     NC_CHECK(nc_plan_morph_depth(2u, 0.6, 3u, 0.95, lat) == 0u, "weak chain never displaces strong MTP");
     NC_CHECK(nc_plan_morph_depth(7u, 0.5, 0u, 0.0, lat) <= kMaxMtpDepth, "weak chain without MTP stays shallow");
+
+    // Round 3 (D2a): zero-alloc plan_batched_draft_depths_into + DraftLatencyEma + catch-up debt pricing.
+    {
+        lat.observe_draft(1u, 3.5);
+        lat.observe_draft(3u, 9.5);
+        NC_CHECK(lat.draft.samples == 2u && lat.draft.predict_ms(3u) > lat.draft.predict_ms(1u),
+                 "DraftLatencyEma tracks increasing depth latency");
+        const double cu0 = lat.catchup_ms_per_row;
+        lat.observe_catchup(4u, 4.0);
+        NC_CHECK(lat.catchup_ms_per_row > cu0, "observe_catchup updates catch-up EMA");
+
+        armature::cache::DraftPlannerScratch scratch;
+        armature::cache::BatchedDraftPlan    plan;
+        scratch.reserve(kMaxBatchSeqs, 1u + kMaxTrainFreeDepth);
+        plan.slots.reserve(kMaxBatchSeqs);
+        const size_t cap_before = plan.slots.capacity();
+
+        const std::array<float, 7> strong = {0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.98f};
+        NC_CHECK(nc_plan_morph_depth_into(strong, 3u, 0.5, lat, &scratch, &plan, 0.35) == 7u,
+                 "strong chain still bypasses with catch-up debt");
+
+        // Borderline chain: beats MTP with 0 catch-up debt, but high catch-up debt flips back to neural MTP.
+        const std::array<float, 3> borderline = {0.82f, 0.78f, 0.72f};
+        const uint32_t d_free = nc_plan_morph_depth_into(borderline, 3u, 0.72, lat, &scratch, &plan, 0.0);
+        const uint32_t d_debt = nc_plan_morph_depth_into(borderline, 3u, 0.72, lat, &scratch, &plan, 4.0);
+        NC_CHECK(d_free > 0u && d_debt == 0u, "catch-up debt pricing blocks marginal train-free bypass");
+
+        // Randomized property test: depth in [0, len], zero steady-state capacity growth.
+        Rng prng(20270303u);
+        std::uniform_real_distribution<float> pd(0.0f, 1.0f);
+        for (int it = 0; it < 128; ++it) {
+            const uint32_t len = 1u + uint32_t(prng() % kMaxTrainFreeDepth);
+            std::array<float, kMaxTrainFreeDepth> p{};
+            for (uint32_t i = 0; i < len; ++i) p[i] = pd(prng);
+            const uint32_t nd = uint32_t(prng() % 4u);
+            const uint32_t d  = nc_plan_morph_depth_into(
+                std::span<const float>(p.data(), len), nd, double(pd(prng)), lat, &scratch, &plan, 0.35);
+            NC_CHECK(d <= len, "planned depth must not exceed chain length");
+            NC_CHECK(plan.slots.capacity() == cap_before, "zero steady-state plan reallocation");
+        }
+    }
     std::printf("  -> PASS\n");
 }
 

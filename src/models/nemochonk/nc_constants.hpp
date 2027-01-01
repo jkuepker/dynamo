@@ -200,6 +200,9 @@ struct NcW7Flags {
     bool r2_moe_mloop  = false; // OPT-IN (DYNAMO_NC_R2_MOE_MLOOP=1): 32 KiB TG SRAM regressed M5 Max 4K PF -4.5%
     bool r2_tail128    = true;  // a <= 128-row prompt tail above the prefill chunk runs in the same pass
 
+    // Round 3 levers (default ON, latched once at init; rollback via DYNAMO_NO_NC_R3_*=1).
+    bool r3_planner    = true;  // zero-alloc armature 490ee97 planner + DraftLatencyEma + catch-up debt + chain probs
+
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
         return nc_env_flag_disabled(on) && !nc_env_flag_disabled(off);
@@ -242,6 +245,7 @@ struct NcW7Flags {
         f.r2_cost_plan  = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_COST_PLAN");
         f.r2_moe_mloop  = opt_in("DYNAMO_NC_R2_MOE_MLOOP", "DYNAMO_NO_NC_R2_MOE_MLOOP");
         f.r2_tail128    = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_TAIL128");
+        f.r3_planner    = !nc_env_flag_disabled("DYNAMO_NO_NC_R3_PLANNER");
         return f;
     }
 

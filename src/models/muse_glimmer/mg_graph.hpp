@@ -92,6 +92,7 @@ struct MgCounters {
     uint64_t df_draft_frames = 0, df_batched_blocks = 0;  // draft command buffers / blocks that shared one
     uint64_t graft_rows = 0, graft_accepts = 0;           // MorphSpec branch rows verified / steps accepted on one
     uint64_t pf_fused_layers = 0;                         // layer passes that took the fused q | k | v | g kernel
+    uint64_t dyn_budget_steps = 0, dyn_budget_skewed = 0; // Round 3: dynamic spec_batch row budgets / skewed steps
 };
 
 class MuseGlimmerEngine final : public Engine {

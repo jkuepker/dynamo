@@ -144,21 +144,68 @@ inline bool nc_morph_should_bypass_neural(uint32_t len,
 }
 
 // Online step-latency model shared by all slots of the engine (single-sequence decode). Priors are the M5 Max
-// BF16 measurements; `verify` adapts from every verify step and `draft_ms_per_depth` from every MTP draft.
+// BF16 measurements; `verify` adapts from every verify step, `draft` (`DraftLatencyEma`) from every MTP draft, and
+// `catchup_ms_per_row` from KV-only MTP catch-up passes.
 struct NcSpecLatency {
     armature::cache::VerifyLatencyCurve verify{};
-    double                              draft_ms_per_depth = 3.0;
+    armature::cache::DraftLatencyEma    draft{};
+    double                              catchup_ms_per_row = 0.35;
 
     NcSpecLatency() noexcept {
-        verify.default_anchor_ms = 24.0;
-        verify.default_slope_ms  = 3.0;
+        verify.default_anchor_ms   = 24.0;
+        verify.default_slope_ms    = 3.0;
+        draft.default_base_ms      = 0.0;
+        draft.default_per_depth_ms = 3.0;
     }
     void observe_verify(uint32_t rows, double ms) noexcept { verify.observe(1u, rows, ms); }
-    void observe_draft(uint32_t depth, double ms) noexcept {
-        if (depth == 0u || !std::isfinite(ms) || !(ms > 0.0)) return;
-        draft_ms_per_depth = 0.8 * draft_ms_per_depth + 0.2 * (ms / double(depth));
+    void observe_draft(uint32_t depth, double ms) noexcept { draft.observe(depth, ms); }
+    void observe_catchup(uint32_t rows, double ms) noexcept {
+        if (rows == 0u || !std::isfinite(ms) || !(ms > 0.0)) return;
+        const double per_row = std::clamp(ms / double(rows), 0.01, 5.0);
+        catchup_ms_per_row   = 0.8 * catchup_ms_per_row + 0.2 * per_row;
     }
 };
+
+// Round 3 zero-alloc cost-aware choice between a MorphSpec chain with exact per-step conditional probabilities
+// `p_chain` (`MorphSpecDrafter::propose_chain_with_probs`) and serial MTP drafting at depth `neural_depth`
+// (0 = no neural drafter), pricing deferred KV-only MTP catch-up debt via `neural_catchup_ms_per_skipped_row`.
+// Reuses caller's persistent `scratch` and `plan` (0 steady-state heap allocations).
+inline uint32_t nc_plan_morph_depth_into(std::span<const float> p_chain,
+                                         uint32_t neural_depth,
+                                         double neural_rate,
+                                         const NcSpecLatency& lat,
+                                         armature::cache::DraftPlannerScratch* scratch,
+                                         armature::cache::BatchedDraftPlan* plan,
+                                         double catchup_ms_per_row = -1.0,
+                                         double margin = 0.05) noexcept {
+    const uint32_t len = static_cast<uint32_t>(std::min<size_t>(p_chain.size(), kMaxTrainFreeDepth));
+    if (len == 0u || scratch == nullptr || plan == nullptr) return 0u;
+
+    armature::cache::DraftSlotInput in{};
+    in.p_chain = p_chain.first(len);
+    if (neural_depth > 0u) {
+        in.neural_ema = static_cast<float>(
+            armature::cache::neural_step_prob_from_acceptance_rate(neural_rate, neural_depth));
+        in.neural_max_depth = neural_depth;
+    }
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms           = lat.draft.base_ms();
+    cfg.neural_draft_ms_per_depth = lat.draft.per_depth_ms();
+    lat.draft.apply(cfg);
+    cfg.bypass_margin                     = margin;
+    cfg.max_total_rows                    = 1u + kMaxTrainFreeDepth;
+    cfg.max_per_slot_depth                = kMaxTrainFreeDepth;
+    cfg.neural_catchup_ms_per_skipped_row = (neural_depth > 0u)
+                                                ? (catchup_ms_per_row >= 0.0 ? catchup_ms_per_row : lat.catchup_ms_per_row)
+                                                : 0.0;
+    armature::cache::plan_batched_draft_depths_into(
+        std::span<const armature::cache::DraftSlotInput>(&in, 1u), lat.verify, cfg, scratch, plan);
+    if (!plan->slots.empty() && plan->slots[0].source == armature::cache::DraftSource::TrainFree) {
+        return neural_depth == 0u ? std::max(std::min(plan->slots[0].depth, len), std::min(len, kMaxMtpDepth))
+                                  : std::min(plan->slots[0].depth, len);
+    }
+    return neural_depth == 0u ? std::min(len, kMaxMtpDepth) : 0u;
+}
 
 // Round 2 cost-aware choice between a MorphSpec chain of `len` tokens (expected accepted `expected_accepted`)
 // and serial MTP drafting at depth `neural_depth` (0 = no neural drafter) whose measured accepted/proposed rate
@@ -185,10 +232,12 @@ inline uint32_t nc_plan_morph_depth(uint32_t len,
         in.neural_max_depth = neural_depth;
     }
     armature::cache::DraftPlannerConfig cfg{};
-    cfg.neural_draft_ms_per_depth = lat.draft_ms_per_depth;
-    cfg.bypass_margin             = margin;
-    cfg.max_total_rows            = 1u + kMaxTrainFreeDepth;
-    cfg.max_per_slot_depth        = kMaxTrainFreeDepth;
+    cfg.neural_draft_ms           = lat.draft.base_ms();
+    cfg.neural_draft_ms_per_depth = lat.draft.per_depth_ms();
+    lat.draft.apply(cfg);
+    cfg.bypass_margin      = margin;
+    cfg.max_total_rows     = 1u + kMaxTrainFreeDepth;
+    cfg.max_per_slot_depth = kMaxTrainFreeDepth;
     const auto d = armature::cache::choose_draft_source_and_depth(in, lat.verify, cfg);
     if (d.source == armature::cache::DraftSource::TrainFree) {
         // With no neural drafter to fall back on, keep the pre-R2 floor of <= 3 rows.
