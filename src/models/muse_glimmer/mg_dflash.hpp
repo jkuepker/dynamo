@@ -62,6 +62,11 @@ public:
     Status encode_ingest(MetalCommandStream& s, const BufferView& taps, uint32_t tap_rows_stride,
                          const MgIngestGroup* groups, uint32_t n_groups, bool nax);
 
+    // Block projections (q / k / v / o / gate / up / down / lm_head) on the NAX bf16 GEMM instead of the SIMT GEMV.
+    // Drafter only: it changes proposals (acceptance), never what the target verifies.
+    void set_nax_block(bool on) noexcept { nax_block_ = on; }
+    bool nax_block() const noexcept { return nax_block_; }
+
     // Draft one block anchored at (anchor_tok, anchor_pos). Requires st.df_len == anchor_pos (context complete).
     // `collect` copies per-layer x / hidden / fc rows into the debug buffers.
     Status encode_block(MetalCommandStream& s, MgSlotState& st, int32_t anchor_tok, uint32_t anchor_pos,
@@ -93,6 +98,11 @@ private:
     MgDraftConfig                   cfg_{};
     std::unique_ptr<MgDraftWeights> dw_;
     uint32_t                        max_rows_ = 0;
+    bool                            nax_block_ = false;
+
+    // y_i = x @ W_i^T over `rows` block rows (x dense [rows, W.k]); NAX when enabled and K allows it.
+    Status block_linear(MetalCommandStream& s, const BufferView& x, uint32_t rows, const NvFp4Weight* mats,
+                        const BufferView* ys, uint32_t n_mats, bool out_f32 = false);
 
     // ingest scratch
     MetalBuffer tapcat_, fco_, fcn_, ik_, iv_, ipos_;

@@ -32,6 +32,12 @@
 
 namespace dynamo::muse_glimmer {
 
+// Drafter context ring (all pending rows ingested): K then V bytes per layer for positions [first, df_len).
+struct MgDraftRingDebug {
+    uint32_t             df_lo = 0, df_len = 0, first = 0;
+    std::vector<uint8_t> live;
+};
+
 // Test-only synchronous hooks (run on the caller thread under the engine's execution lock).
 struct MgDebugOptions {
     bool     use_prefix_cache = false;   // lookup_and_restore + grid capture (like serving)
@@ -40,6 +46,7 @@ struct MgDebugOptions {
     uint32_t greedy_tokens    = 0;       // generated tokens (the first = argmax of the last prompt row)
     bool     spec             = false;   // generate with the engine's effective spec mode (B = 1 spec steps)
     bool     gen_logits       = false;   // record the logits behind every generated token (non-spec / R = 1 steps)
+    bool     collect_df_ring  = false;   // dump the visible drafter context after the last step
     // Draft oracle (spec only): drafts at depth d follow oracle[gen + d - 1] for d <= force_accept and are wrong after;
     // oracle_tooth puts the oracle token of depth force_accept + 1 into that depth's #2 tooth (chain gets a wrong one).
     std::vector<int32_t> oracle;
@@ -54,6 +61,7 @@ struct MgDebugResult {
     std::vector<uint16_t> taps;        // [num_taps][rows][H] BF16 (collect_layers, drafter loaded)
     std::vector<int32_t>  gen_tokens;
     std::vector<float>    gen_logits;  // [gen, V] (gen_logits, non-spec)
+    MgDraftRingDebug      df_ring;     // collect_df_ring
     uint32_t spec_steps = 0, spec_proposed = 0, spec_accepted = 0, tooth_accepts = 0, max_verify_rows = 0;
 };
 
@@ -77,6 +85,8 @@ struct MgCounters {
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0, tooth_accepts = 0;
     uint64_t suffix_steps = 0, dflash_steps = 0, fast_verify_frames = 0, strict_verify_frames = 0;
     uint64_t ingest_rows = 0, kv_fixups = 0;
+    uint64_t ingest_skipped_rows = 0;                  // prompt rows below the drafter window
+    uint64_t df_deferred_rows = 0, df_flushes = 0;     // 2-cmdbuf loop: rows held back / ingests of them
     uint64_t early_reject_steps = 0, early_reject_rows_saved = 0;  // verify steps that skipped >= 1 lm_head row
     uint64_t morph_steps = 0, morph_teeth_grafted = 0, morph_verify_learned = 0, morph_corpus_pubs = 0;
 };
@@ -114,6 +124,12 @@ public:
                             const SamplingParams& sp, std::vector<std::vector<int32_t>>* out,
                             // oracle drafts from these continuations (forced accept depths / teeth rotate per step)
                             const std::vector<std::vector<int32_t>>* oracle_truth = nullptr);
+
+    Status debug_df_ring(const std::vector<int32_t>& ids, MgDraftRingDebug* out);
+    void   debug_set_window_ingest(bool on) noexcept;
+    void   debug_set_two_cmdbuf(bool on) noexcept;
+    void   debug_set_nax_draft(bool on) noexcept;  // no-op without a drafter / NAX
+    bool   nax_draft_enabled() const noexcept;
 
     const MgConfig& config() const noexcept;
     SpecMode        effective_spec_mode() const noexcept;

@@ -92,6 +92,8 @@ Status MgSlotState::create(MetalDevice& dev, const MgRingGeometry& g, std::uniqu
 void MgSlotState::reset() noexcept {
     df_lo  = 0;
     df_len = 0;
+    df_pend_rows = 0;
+    df_pend_pos0 = 0;
 }
 
 bool mg_ring_fits(uint32_t capacity, uint32_t table_len, uint32_t window, uint32_t rows, uint32_t end_pos) noexcept {

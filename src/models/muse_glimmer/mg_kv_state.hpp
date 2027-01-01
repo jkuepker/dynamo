@@ -62,6 +62,12 @@ struct MgSlotState final : FamilySlotState {
     // DFlash-2 drafter context bookkeeping: positions [df_lo, df_len) are ingested.
     uint32_t df_lo  = 0;
     uint32_t df_len = 0;
+    // Deferred drafter ingest: accepted tap rows [num_taps][df_pend_cap][H] of positions df_pend_pos0 ..
+    // df_pend_pos0 + df_pend_rows - 1, ingested only when the drafter context is next needed.
+    MetalBuffer df_pend;
+    uint32_t    df_pend_cap = 0, df_pend_rows = 0, df_pend_pos0 = 0;
+    // One past the last position the drafter context covers once pending rows are ingested.
+    uint32_t df_end() const noexcept { return df_pend_rows > 0 ? df_pend_pos0 + df_pend_rows : df_len; }
 
     static Status create(MetalDevice& dev, const MgRingGeometry& g, std::unique_ptr<MgSlotState>* out);
     void          reset() noexcept;  // cold admission (ring contents are dead below every new write)
