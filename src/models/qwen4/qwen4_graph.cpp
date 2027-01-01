@@ -764,12 +764,14 @@ struct Qwen4Engine::Impl {
     //   no_q4_r2_batch_spec_nax : DYNAMO_NO_Q4_R2_BATCH_SPEC_NAX=1 -> rollback Fast-Verify NAX in batched verify
     //   no_q4_r2_busy_chunk : DYNAMO_NO_Q4_R2_BUSY_CHUNK=1  -> cfg.busy_chunk uncapped while others decode
     //   no_q4_r3_busy_chunk : DYNAMO_NO_Q4_R3_BUSY_CHUNK=1  -> restore Round 2 512-row busy_chunk cap
+    //   no_q4_c2r2_busy2k   : DYNAMO_NO_Q4_C2R2_BUSY2K=1     -> 1024-row last straggler, no burst decode hold
     //   no_q4_r2_morph      : DYNAMO_NO_Q4_R2_MORPH_SPEC=1  -> ND16 cascade keeps the suffix automaton
     //   no_q4_r3_batch_nd16 : DYNAMO_NO_Q4_R3_BATCH_ND16=1  -> rollback multi-slot batched ND16 encode_block_batch
     //   q4_r2_batch_spec_nax: default ON when !strict_rows_exact && !no_q4_r2_batch_spec && !no_q4_r2_batch_spec_nax
     bool q4_r2_batch_spec_nax = false;
     bool no_q4_r2_snap = false, no_q4_r2_batch_spec = false, no_q4_r2_batch_spec_nax = false;
     bool no_q4_r2_busy_chunk = false, no_q4_r2_morph = false;
+    bool no_q4_c2r2_busy2k = false;
     bool no_q4_r3_batch_nd16 = false, no_q4_r3_busy_chunk = false;
     Qwen4SpecGate bs_gate;                                   // worker thread (exec_mu)
     armature::cache::VerifyLatencyCurve bs_curve, solo_curve; // batched step (measured) / solo verify (silicon table)
@@ -9671,14 +9673,28 @@ struct Qwen4Engine::Impl {
         }
     }
 
-    // R3: 1024 prompt rows between decode steps (2048 when >= 2 requests are prefilling) to avoid thrashing all 256
-    // MoE experts. Under strict_rows_exact or DYNAMO_NO_Q4_R2_BUSY_CHUNK=1 the configured chunk is kept;
+    // R3: 1024 prompt rows between decode steps (2048 when >= 2 requests are prefilling, or C2R2 when the last one has
+    // >= 2048 rows left) to avoid thrashing all 256 MoE experts. Under strict_rows_exact or DYNAMO_NO_Q4_R2_BUSY_CHUNK=1 the configured chunk is kept;
     // DYNAMO_NO_Q4_R3_BUSY_CHUNK=1 restores the Round 2 512-row cap.
-    uint32_t busy_chunk_rows(uint32_t live_pre_count = 1u) const noexcept {
+    uint32_t busy_chunk_rows(uint32_t live_pre_count = 1u, uint32_t remaining_rows = 0u) const noexcept {
         if (no_q4_r2_busy_chunk || cfg.strict_rows_exact) return cfg.busy_chunk;
         if (no_q4_r3_busy_chunk) return std::min(cfg.busy_chunk, 512u);
-        const uint32_t cap = (live_pre_count >= 2u) ? 2048u : 1024u;
-        return std::min(cfg.busy_chunk, cap);
+        return q4_busy_chunk_cap(cfg.busy_chunk, live_pre_count, remaining_rows, !no_q4_c2r2_busy2k);
+    }
+
+    // C2R2: true while every decoding request only has its first token and a prompt admitted before the earliest of
+    // those first tokens is still prefilling. Later arrivals never qualify, so decode cannot be starved.
+    bool hold_decode_for_burst(const std::vector<Active*>& dec) const {
+        if (no_q4_c2r2_busy2k || dec.empty()) return false;
+        Clock::time_point first = dec[0]->t_dec;
+        for (const Active* a : dec) {
+            if (!a->done && a->gen > 1u) return false;
+            first = std::min(first, a->t_dec);
+        }
+        for (const Active& a : active) {
+            if (!a.done && a.prefilling && a.t0 <= first) return true;
+        }
+        return false;
     }
 
     // R2 MorphSpec state (create, ND16 mode only). Without a loadable tokenizer the drafters run without a vocab table.
@@ -9759,9 +9775,10 @@ struct Qwen4Engine::Impl {
             }
             // Prefill budget of this tick (busy_chunk while others decode, else prefill_chunk), then one decode step.
             const bool any_dec = !dec.empty();
+            const uint32_t pre_left = pre != nullptr ? pre->pj.P - pre->pj.pos : 0u;
             uint32_t budget = std::max(
                 kResumeGranularity,
-                ((any_dec ? busy_chunk_rows(live_pre_count) : cfg.prefill_chunk) / kResumeGranularity) *
+                ((any_dec ? busy_chunk_rows(live_pre_count, pre_left) : cfg.prefill_chunk) / kResumeGranularity) *
                     kResumeGranularity);
             if (no_p6k_prefill_drain) {
                 if (pre != nullptr) prefill_step(*pre, budget);
@@ -9794,7 +9811,7 @@ struct Qwen4Engine::Impl {
                     if (!a.done && !a.prefilling) dec.push_back(&a);
                 }
             }
-            decode_step(dec);
+            if (!hold_decode_for_burst(dec)) decode_step(dec);
             active.remove_if([](const Active& a) { return a.done; }); // node-based: live entries never move
             if (active.empty()) flush_deferred();
         }
@@ -9901,6 +9918,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.no_q4_r2_morph = env_flag("DYNAMO_NO_Q4_R2_MORPH_SPEC");
     I.no_q4_r3_batch_nd16 = env_flag("DYNAMO_NO_Q4_R3_BATCH_ND16");
     I.no_q4_r3_busy_chunk = env_flag("DYNAMO_NO_Q4_R3_BUSY_CHUNK");
+    {
+        const char* v = std::getenv(kEnvNoQ4C2r2Busy2k);
+        I.no_q4_c2r2_busy2k = v != nullptr && std::string_view(v) == "1";
+    }
     I.w10_pass4k = env_flag("DYNAMO_QW4_W10_PASS4K") && !env_flag("DYNAMO_NO_QW4_W10_PASS4K");
     I.no_p6l_mtp_opt = env_flag("DYNAMO_NO_P6L_MTP_OPT");
     I.no_p6l_qsa_opt = env_flag("DYNAMO_NO_P6L_QSA_OPT");

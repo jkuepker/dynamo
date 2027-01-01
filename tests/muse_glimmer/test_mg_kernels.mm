@@ -1318,18 +1318,26 @@ void test_gqa_attn() {
                K().attn_heads_per_tg(32, 32, 2) == 8 && K().attn_heads_per_tg(32, 32, 8) == 4 &&
                K().attn_heads_per_tg(1, 4, 2) == 2 && K().attn_heads_per_tg(1, 2, 2) == 1,
            "heads-per-threadgroup policy");
+    const bool saved_tr2 = K().gqa_tr2();
+    K().set_gqa_tr2(true);
+    report(K().attn_uses_tr2(2, 32, 2) && K().attn_uses_tr2(31, 32, 8) && !K().attn_uses_tr2(1, 32, 2) &&
+               !K().attn_uses_tr2(16, 4, 2),
+           "two-row tile policy");
     std::mt19937_64 rng(0xC26A0ULL);
     size_t bad = 0, cases = 0;
     const uint32_t pos0 = 2060, HQ = 32;
     for (uint32_t hkv : {2u, 8u}) {
         KvPool kv = make_pool(pos0 + 40, hkv, 32);
-        for (int trial = 0; trial < 14; ++trial) {
+        for (int trial = 0; trial < 40; ++trial) {
             const uint32_t rows = trial < 4 ? (trial == 0 ? 1u : trial == 1 ? 2u : trial == 2 ? 9u : 32u)
                                             : 1u + uint32_t(rng() % 32u);
             const bool tree = (trial % 2) == 1;
-            const uint32_t window = (trial % 4) < 2 ? kMgSlidingWindow : 0u;
-            // short contexts too: fewer keys than the 8 partials leaves some of them empty
-            const uint32_t p0 = trial % 7 == 6 ? uint32_t(rng() % 4u) : pos0;
+            // small windows put the two rows of a tile many keys apart (and let the window start inside the tree)
+            const uint32_t window = trial >= 30 ? 3u + uint32_t(rng() % 40u) : ((trial % 4) < 2 ? kMgSlidingWindow : 0u);
+            // short contexts too: fewer keys than the 8 partials leaves some of them empty; 2040.. puts the window
+            // edge between rows of one tile
+            const uint32_t p0 = trial % 7 == 6 ? uint32_t(rng() % 4u)
+                                               : (trial >= 14 && trial < 22 ? 2040u + uint32_t(rng() % 12u) : pos0);
             std::vector<uint16_t> q = rand_bf16(size_t(rows) * HQ * 128, trial % 5 == 4 ? 6.0f : 1.5f);
             std::vector<int32_t> pos(rows);
             std::vector<uint32_t> masks(rows), depth(rows);
@@ -1370,11 +1378,21 @@ void test_gqa_attn() {
                 bad += any_diff(ref, out, size_t(rows) * HQ * 256) ? 1u : 0u;
             }
             K().set_gqa_ht_cap(0);
+            // cap 0 above took the two-row tile; cover the one-row policy kernel too
+            K().set_gqa_tr2(false);
+            Buf one = make_buf(size_t(rows) * HQ * 256);
+            fill_sentinel(one);
+            a.out = one.view();
+            REQUIRE_OK(run_frame([&](MetalCommandStream& s) { return K().attn_decode(s, a); }));
+            ++cases;
+            bad += any_diff(ref, one, size_t(rows) * HQ * 256) ? 1u : 0u;
+            K().set_gqa_tr2(true);
         }
     }
     report(bad == 0, "GQA vs per-head attention (SWA/full, causal/tree, R = 1..32, HT 2..16): %zu / %zu cases differ",
            bad, cases);
     K().set_gqa_attn(saved);
+    K().set_gqa_tr2(saved_tr2);
 }
 
 // =========================================================================================================

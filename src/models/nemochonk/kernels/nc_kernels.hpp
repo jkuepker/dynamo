@@ -103,6 +103,7 @@ enum class NcKernel : uint32_t {
     Mxfp4MoeNaxStage2Wreuse,
     Mxfp4MoeNaxStage1Wreuse256,
     Mxfp4MoeNaxStage2Wreuse256,
+    DsaSparseMqa4,
     Count
 };
 
@@ -184,6 +185,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_mxfp4_moe_nax_stage2_wreuse",
     "nc_mxfp4_moe_nax_stage1_wreuse256",
     "nc_mxfp4_moe_nax_stage2_wreuse256",
+    "nc_dsa_sparse_mqa4",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -312,6 +314,9 @@ public:
     void set_w10_moe_s1_bn128(bool on) noexcept { w10_moe_s1_bn128_ = on; }
     bool w10_bf16_reuse() const noexcept { return w10_bf16_reuse_; }
     void set_w10_bf16_reuse(bool on) noexcept { w10_bf16_reuse_ = on; }
+    // C2R2 4-head grouped DSA MQA (default ON, DYNAMO_NO_NC_C2R2_MQA4=1): bit-identical to the 1-head kernel.
+    bool dsa_mqa4() const noexcept { return dsa_mqa4_; }
+    void set_dsa_mqa4(bool on) noexcept { dsa_mqa4_ = on; }
     // Latched Round 1 kernel levers (DYNAMO_NO_NC_R1_*), mutable for unit A/B tests.
     bool r1_moe_wreuse() const noexcept { return r1_moe_wreuse_; }
     void set_r1_moe_wreuse(bool on) noexcept { r1_moe_wreuse_ = on; }
@@ -591,6 +596,7 @@ private:
     bool        w10_bf16_reuse_   = true;
     bool        r1_moe_wreuse_    = true;
     bool        r2_moe_mloop_     = true;
+    bool        dsa_mqa4_         = true;
 };
 
 } // namespace dynamo::nemochonk

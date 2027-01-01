@@ -418,6 +418,59 @@ void test_draft_head(MetalDevice& dev, MetalCommandStream& st, const NcKernels& 
 
 } // namespace
 
+// C2R2: the 4-head grouped DSA MQA must equal the 1-head kernel bit for bit (dense, top-K, ragged and invalid rows).
+void test_dsa_mqa4(MetalDevice& dev, MetalCommandStream& st, NcKernels& K, Rng& rng) {
+    std::printf("[C2R2] 4-head grouped DSA MQA vs 1-head kernel (0-bit)...\n");
+    const uint32_t PT = 64, slots = 2, max_pages = 8, pages = 16, topk = 96;
+    const bool saved = K.dsa_mqa4();
+    size_t cases = 0;
+    for (uint32_t hd : {128u, 256u}) {
+        for (uint32_t nq : {1u, 2u, 3u, 4u, 6u, 16u, 32u, 33u}) {
+            const uint32_t T = 24, L = 400;
+            std::vector<int32_t> pt(size_t(slots) * max_pages);
+            for (uint32_t i = 0; i < pt.size(); ++i) pt[i] = int32_t((i * 5u + 3u) % pages);
+            pt[max_pages + 2] = -1;  // an unmapped page in slot 1
+            const auto bk = upload(dev, rand_bf16(rng, size_t(pages) * PT * hd, 1.0f));
+            const auto bv = upload(dev, rand_bf16(rng, size_t(pages) * PT * hd, 1.0f));
+            const auto bp = upload(dev, pt);
+            // ragged positions in both slots, plus invalid rows (slot -1, slot out of range, pos -1)
+            std::vector<int32_t> ts(T), tp(T);
+            for (uint32_t t = 0; t < T; ++t) {
+                ts[t] = int32_t(t % slots);
+                tp[t] = int32_t(t == 0 ? 0u : (t == 1 ? topk - 1u : (t == 2 ? topk : uint32_t(rng() % L))));
+            }
+            ts[3] = -1;
+            ts[4] = int32_t(slots);
+            tp[5] = -1;
+            std::vector<int32_t> tk(size_t(T) * topk);
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t e = 0; e < topk; ++e) tk[size_t(t) * topk + e] = int32_t(rng() % (L + 8u)) - 4;
+            }
+            for (uint32_t e = 0; e < topk; ++e) tk[size_t(6) * topk + e] = -1;  // a row that selects nothing
+            tp[6] = 300;
+            const auto bs = upload(dev, ts), bt = upload(dev, tp), bsel = upload(dev, tk);
+            const auto q  = upload(dev, rand_bf16(rng, size_t(T) * nq * hd, 1.5f));
+            const float as = 1.0f / std::sqrt(float(hd));
+            const uint64_t bytes = uint64_t(T) * nq * hd * 2u;
+            for (bool sparse : {false, true}) {
+                const auto o1 = poisoned(dev, bytes), o4 = poisoned(dev, bytes);
+                for (bool grouped : {false, true}) {
+                    K.set_dsa_mqa4(grouped);
+                    run(st, [&] {
+                        K.dsa_sparse_mqa(st, q.view(), bk.view(), bv.view(), bp.view(), bs.view(), bt.view(),
+                                         sparse ? bsel.view() : BufferView{}, (grouped ? o4 : o1).view(), T, max_pages,
+                                         PT, nq, hd, topk, as, pages, slots);
+                    });
+                }
+                NC_CHECK(std::memcmp(o1.host_ptr, o4.host_ptr, bytes) == 0, "4-head MQA == 1-head MQA");
+                ++cases;
+            }
+        }
+    }
+    K.set_dsa_mqa4(saved);
+    std::printf("  -> PASS (%zu cases 0-bit)\n", cases);
+}
+
 int main() {
     std::printf("=== NemoChonk Wave 7 GPU oracle suite ===\n");
     std::unique_ptr<MetalDevice> dev;
@@ -433,6 +486,7 @@ int main() {
     test_dsa_nax(*dev, *st, K, rng);
     test_factor_tape(*dev, *st, K, rng);
     test_draft_head(*dev, *st, K, rng);
+    test_dsa_mqa4(*dev, *st, K, rng);
     std::printf("=== NEMOCHONK WAVE 7 SUITE PASSED ===\n");
     return 0;
 }

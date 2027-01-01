@@ -733,6 +733,143 @@ kernel void nc_dsa_sparse_mqa(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// 9b. 4-head grouped MQA (DYNAMO_NO_NC_C2R2_MQA4=1 rolls back to 9). Same per-head arithmetic and bits as
+//     nc_dsa_sparse_mqa; one threadgroup serves 4 query heads, so each scattered K / V word is read once per 4 heads.
+//     Heads merge one at a time through s_o, keeping threadgroup memory below 9 KiB.
+//     Grid: (ceil(num_q_heads / 4), num_tokens) x 256 threads
+// ---------------------------------------------------------------------------------------------------------
+kernel void nc_dsa_sparse_mqa4(
+    device const ushort*    q          [[buffer(0)]],
+    device const ushort*    k_slab     [[buffer(1)]],
+    device const ushort*    v_slab     [[buffer(2)]],
+    device const int*       page_table [[buffer(3)]],
+    device const int*       tok_slot   [[buffer(4)]],
+    device const int*       tok_pos    [[buffer(5)]],
+    device const int*       topk_pos   [[buffer(6)]],
+    device ushort*          out_bf16   [[buffer(7)]],
+    constant NcDsaMqaParams& p         [[buffer(8)]],
+    uint2                   tg         [[threadgroup_position_in_grid]],
+    uint                    sg         [[simdgroup_index_in_threadgroup]],
+    uint                    lane       [[thread_index_in_simdgroup]])
+{
+    threadgroup float s_m[8][4];
+    threadgroup float s_l[8][4];
+    threadgroup float s_o[8][256];
+
+    const uint h0 = tg.x * 4u;
+    const uint t  = tg.y;
+    if (h0 >= p.num_q_heads || t >= p.num_tokens) return;
+
+    const uint hd = p.kv_head_dim;
+    const ulong q_off = (ulong(t) * p.num_q_heads + h0) * hd;
+    const int slot = tok_slot[t];
+    const int pos  = tok_pos[t];
+    if (slot < 0 || uint(slot) >= p.num_slots || pos < 0) {
+        if (sg == 0u) {
+            for (uint j = 0u; j < 4u && h0 + j < p.num_q_heads; ++j) {
+                for (uint d = lane; d < hd; d += 32u) out_bf16[q_off + ulong(j) * hd + d] = 0u;
+            }
+        }
+        return;
+    }
+
+    const uint L = uint(pos) + 1u;
+    const bool sparse = (p.use_topk != 0u) && (L > p.topk);
+    const uint n_items = sparse ? p.topk : L;
+    device const int* tk_row = sparse ? (topk_pos + ulong(t) * p.topk) : nullptr;
+    device const int* pt_row = page_table + ulong(uint(slot)) * p.max_pages_per_slot;
+
+    float qv[4][8];
+    float ov[4][8];
+    const uint elems = hd >> 5;  // 4 for hd=128, 8 for hd=256
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0u; j < 4u; ++j) {
+        const bool live = h0 + j < p.num_q_heads;
+        for (uint e = 0u; e < elems; ++e) {
+            qv[j][e] = live ? nc_bf2f(q[q_off + ulong(j) * hd + e * 32u + lane]) : 0.0f;
+            ov[j][e] = 0.0f;
+        }
+    }
+
+    float m_cur[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float l_cur[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint idx = sg; idx < n_items; idx += 8u) {
+        const int jk = sparse ? tk_row[idx] : int(idx);
+        if (jk < 0 || uint(jk) >= L) continue;
+        const uint p_idx = uint(jk) / p.page_tokens;
+        const uint p_off = uint(jk) % p.page_tokens;
+        if (p_idx >= p.max_pages_per_slot) continue;
+        const int pid = pt_row[p_idx];
+        if (pid < 0 || uint(pid) >= p.num_pages) continue;
+
+        const ulong kv_base = (ulong(uint(pid)) * p.page_tokens + p_off) * hd;
+        float kw[8];
+        float vw[8];
+        for (uint e = 0u; e < elems; ++e) {
+            kw[e] = nc_bf2f(k_slab[kv_base + e * 32u + lane]);
+            vw[e] = nc_bf2f(v_slab[kv_base + e * 32u + lane]);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 4u; ++j) {
+            float dot = 0.0f;
+            for (uint e = 0u; e < elems; ++e) {
+                dot = fma(qv[j][e], kw[e], dot);
+            }
+            const float score = nc_simd_sum(dot) * p.attn_scale;
+            const float m_new = max(m_cur[j], score);
+            const float alpha = (m_cur[j] == -INFINITY) ? 0.0f : precise::exp(m_cur[j] - m_new);
+            const float beta  = precise::exp(score - m_new);
+            l_cur[j] = fma(l_cur[j], alpha, beta);
+            for (uint e = 0u; e < elems; ++e) {
+                ov[j][e] = fma(ov[j][e], alpha, beta * vw[e]);
+            }
+            m_cur[j] = m_new;
+        }
+    }
+
+    if (lane == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 4u; ++j) {
+            s_m[sg][j] = m_cur[j];
+            s_l[sg][j] = l_cur[j];
+        }
+    }
+    for (uint j = 0u; j < 4u && h0 + j < p.num_q_heads; ++j) {
+        for (uint e = 0u; e < elems; ++e) {
+            s_o[sg][e * 32u + lane] = ov[j][e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const ulong o_off = q_off + ulong(j) * hd;
+            float gm = -INFINITY;
+            for (uint w = 0u; w < 8u; ++w) gm = max(gm, s_m[w][j]);
+            if (gm == -INFINITY) {
+                for (uint e = 0u; e < elems; ++e) out_bf16[o_off + e * 32u + lane] = 0u;
+            } else {
+                float gl = 0.0f;
+                float w_scale[8];
+                for (uint w = 0u; w < 8u; ++w) {
+                    const float sc = (s_m[w][j] == -INFINITY) ? 0.0f : precise::exp(s_m[w][j] - gm);
+                    w_scale[w] = sc;
+                    gl = fma(s_l[w][j], sc, gl);
+                }
+                const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+                for (uint e = 0u; e < elems; ++e) {
+                    const uint d = e * 32u + lane;
+                    float acc = 0.0f;
+                    for (uint w = 0u; w < 8u; ++w) {
+                        acc = fma(s_o[w][d], w_scale[w], acc);
+                    }
+                    out_bf16[o_off + d] = nc_f2bf(acc * inv_l);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // 10. MTP utility kernels (concat [en | hn], 2-way & 3-way BF16 residual add, row gather)
 // ---------------------------------------------------------------------------------------------------------
 kernel void nc_mtp_concat_bf16(

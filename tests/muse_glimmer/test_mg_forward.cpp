@@ -814,7 +814,7 @@ int main(int argc, char** argv) {
 
     // ---- 12. C2R1 GQA attention + ALU GEMV (default ON): 0-bit vs rollback, T = 0 spec == off ----------------------
     {
-        const char* const kNo[] = {"DYNAMO_NO_MG_C2R1_GQA_ATTN", "DYNAMO_NO_MG_C2R1_ALU_GEMV"};
+        const char* const kNo[] = {"DYNAMO_NO_MG_C2R1_GQA_ATTN", "DYNAMO_NO_MG_C2R1_ALU_GEMV", "DYNAMO_NO_MG_C2R2_GQA_TR2"};
         const std::vector<int32_t> ids = random_ids(48, V, 1201);
         SamplingParams sm;
         sm.temperature = 0.0f;
@@ -856,7 +856,91 @@ int main(int argc, char** argv) {
                 if (strict) CHECK(tokens[2] == tokens[3]);  // T = 0 spec == off
             }
         }
-        std::printf("  C2R1 GQA attention + ALU GEMV: compared against rollback\n");
+        std::printf("  C2R1/C2R2 GQA attention + ALU GEMV: compared against rollback\n");
+    }
+
+    // ---- 13. C2R2 2048-row prompt pass: rollback parity, cold == resumed across the 1024 grid, burst drain ------
+    {
+        ::unsetenv("DYNAMO_NO_MG_C2R2_GRID2K");
+        const std::vector<int32_t> a = random_ids(1500, V, 1301);
+        std::vector<int32_t> b = a;
+        const std::vector<int32_t> tail = random_ids(1200, V, 1302);
+        b.insert(b.end(), tail.begin(), tail.end());
+        for (int nax = 0; nax < 2; ++nax) {
+            std::vector<std::vector<float>> logits;
+            std::vector<std::vector<int32_t>> tokens;
+            for (const bool rollback : {true, false}) {
+                if (rollback) ::setenv("DYNAMO_NO_MG_C2R2_GRID2K", "1", 1);
+                else ::unsetenv("DYNAMO_NO_MG_C2R2_GRID2K");
+                auto ep = make_engine(fx, SpecMode::Off, true, 1024, true, 4);
+                if (!ep) continue;
+                CHECK(ep->server_info().prefill_chunk == (rollback ? 1024u : 2048u));
+                ep->debug_set_prefill_nax(nax != 0);
+                MgDebugOptions o;
+                o.use_prefix_cache = true;
+                o.greedy_tokens = 2;
+                MgDebugResult ra, resumed, cold;
+                CHECK_OK(ep->debug_forward(a, o, &ra));
+                o.greedy_tokens = 5;
+                o.gen_logits = true;
+                CHECK_OK(ep->debug_forward(b, o, &resumed));
+                CHECK(resumed.cached_tokens == 1024);
+                o.use_prefix_cache = false;
+                CHECK_OK(ep->debug_forward(b, o, &cold));
+                CHECK(resumed.gen_tokens == cold.gen_tokens && bitwise_equal(resumed.gen_logits, cold.gen_logits));
+                logits.push_back(cold.gen_logits);
+                tokens.push_back(cold.gen_tokens);
+            }
+            CHECK(logits.size() == 2);
+            if (logits.size() == 2) CHECK(bitwise_equal(logits[0], logits[1]) && tokens[0] == tokens[1]);
+        }
+
+        std::vector<std::vector<int32_t>> prompts;
+        for (uint32_t i = 0; i < 4; ++i) prompts.push_back(random_ids(600, V, 1310 + i));
+        for (const bool rollback : {true, false}) {
+            if (rollback) ::setenv("DYNAMO_NO_MG_C2R2_BURST_DRAIN", "1", 1);
+            else ::unsetenv("DYNAMO_NO_MG_C2R2_BURST_DRAIN");
+            auto e = make_engine(fx, SpecMode::Off, true, 32, false, 4, 32);
+            if (!e) continue;
+            std::vector<std::vector<int32_t>> ref;
+            for (const auto& p : prompts) {
+                MgDebugOptions o;
+                o.greedy_tokens = 6;
+                MgDebugResult r;
+                CHECK_OK(e->debug_forward(p, o, &r));
+                ref.push_back(r.gen_tokens);
+            }
+            e->debug_reset_counters();
+            CHECK_OK(e->start());
+            std::mutex mu;
+            std::condition_variable cv;
+            std::array<std::vector<int32_t>, 4> got;
+            uint32_t finished = 0;
+            for (uint32_t i = 0; i < 4; ++i) {
+                GenerationRequest rq;
+                rq.request_id = 100 + i;
+                rq.prompt_tokens = prompts[i];
+                rq.sampling.max_tokens = 6;
+                rq.sampling.ignore_eos = true;
+                CHECK_OK(e->submit(rq, [&, i](const TokenStreamEvent& ev) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    got[i].insert(got[i].end(), ev.token_ids.begin(), ev.token_ids.end());
+                    if (ev.finish_reason != FinishReason::None) {
+                        ++finished;
+                        cv.notify_all();
+                    }
+                }));
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::seconds(120), [&] { return finished == 4; });
+                CHECK(finished == 4);
+            }
+            e->stop();
+            for (uint32_t i = 0; i < 4 && i < ref.size(); ++i) CHECK(got[i] == ref[i]);
+            CHECK(rollback ? e->debug_counters().burst_drain_ticks == 0 : e->debug_counters().burst_drain_ticks > 0);
+        }
+        std::printf("  C2R2 2048-row pass + burst drain: compared against rollback\n");
     }
 
     if (g_fail != 0) {

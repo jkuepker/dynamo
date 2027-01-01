@@ -621,7 +621,13 @@ int main(int argc, char** argv) {
         mg_bi.family = ModelFamily::MuseGlimmer;
         ModelDefaults mg_d;
         CHECK(mg->defaults(mg_bi, &mg_d).ok());
+        CHECK(mg_d.fixed_wired_workspace_bytes == 704ULL * 1024ULL * 1024ULL);
+        CHECK(mg_d.default_prefill_chunk == 2048u);
+        ::setenv("DYNAMO_NO_MG_C2R2_GRID2K", "1", 1);
+        CHECK(mg->defaults(mg_bi, &mg_d).ok());
         CHECK(mg_d.fixed_wired_workspace_bytes == 320ULL * 1024ULL * 1024ULL);
+        CHECK(mg_d.default_prefill_chunk == 1024u);
+        ::unsetenv("DYNAMO_NO_MG_C2R2_GRID2K");
     }
 
     fs::remove_all(tmp, ec);

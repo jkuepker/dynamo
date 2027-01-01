@@ -229,4 +229,17 @@ inline constexpr const char* kEnvNoP6rFvA8        = "DYNAMO_NO_P6R_FV_A8";      
 inline constexpr const char* kEnvNoP6rSampledFuse = "DYNAMO_NO_P6R_SAMPLED_FUSE";  // T > 0 Commit + Next-Draft off
 inline constexpr const char* kEnvNoP6rSampledQ4Draft = "DYNAMO_NO_P6R_SAMPLED_Q4_DRAFT"; // T > 0 MTP Q4-g64 draft logits off
 
+// C2R2 4K straggler fix (DYNAMO_NO_Q4_C2R2_BUSY2K=1 rolls back; only the exact value "1").
+inline constexpr const char* kEnvNoQ4C2r2Busy2k = "DYNAMO_NO_Q4_C2R2_BUSY2K";
+inline constexpr uint32_t    kQ4BusyChunkRows   = 2048; // busy pass cap (never the 4096-row idle prefill chunk)
+
+// Prompt rows between decode steps: 2048 while >= 2 requests are prefilling, or (busy2k) while the last one still has
+// >= 2048 rows left; else 1024. Never above the configured busy_chunk.
+constexpr uint32_t q4_busy_chunk_cap(uint32_t busy_chunk, uint32_t live_pre_count, uint32_t remaining_rows,
+                                     bool busy2k) noexcept {
+    const bool wide = live_pre_count >= 2u || (busy2k && live_pre_count == 1u && remaining_rows >= kQ4BusyChunkRows);
+    const uint32_t cap = wide ? kQ4BusyChunkRows : kQ4BusyChunkRows / 2u;
+    return busy_chunk < cap ? busy_chunk : cap;
+}
+
 } // namespace dynamo::qwen4

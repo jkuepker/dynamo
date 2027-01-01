@@ -5338,6 +5338,58 @@ void test_p6k_prefill_sched(const fs::path& fx) {
         // own tick decodes after it); a drain that ignored busy_chunk would finish the prompt in 1 tick.
         CHECK(a.ticks_during_prefill >= 7u && b.ticks_during_prefill >= 7u);
     }
+
+    // (d) C2R2 burst hold: 4 prompts admitted before the first one completes enter decode together (the first
+    //     request's 2nd token comes after every first token); the rollback interleaves. Same tokens either way.
+    {
+        EngineConfig cfg = make_cfg(bundle, 512, false);
+        cfg.busy_chunk = 64;
+        cfg.prefill_chunk = 64;  // request 0 takes 8 ticks, so all four are admitted before its first token
+        cfg.max_num_seqs = 4;
+        std::unique_ptr<Qwen4Engine> e, ref;
+        CHECK_OK(open_engine(cfg, &e));
+        {
+            ScopedEnv se("DYNAMO_NO_Q4_C2R2_BUSY2K", "1");
+            CHECK_OK(open_engine(cfg, &ref));
+        }
+        if (!e || !ref) return;
+        const int32_t eos = e->config().eos_id;
+        SamplingParams dsp;
+        dsp.temperature = 0.0f;
+        dsp.max_tokens = 12;
+        dsp.ignore_eos = true;
+        auto scenario = [&](Qwen4Engine& eng, std::vector<std::vector<int32_t>>* out, uint32_t* others_ready) {
+            CHECK_OK(eng.start());
+            RunCollector c[4];
+            std::atomic<uint32_t> ready{0};
+            c[0].on_tok = [&](size_t n) {
+                if (n != 2) return;
+                uint32_t r = 0;
+                for (int i = 1; i < 4; ++i) {
+                    std::lock_guard<std::mutex> lk(c[i].m);
+                    r += c[i].toks.empty() ? 0u : 1u;
+                }
+                ready = r;
+            };
+            for (int i = 0; i < 4; ++i) {
+                submit_req(eng, make_ids(512, 9700u + static_cast<uint32_t>(i), eos, {}), dsp,
+                           5100u + static_cast<uint64_t>(i), &c[i]);
+            }
+            for (int i = 0; i < 4; ++i) {
+                CHECK(c[i].wait());
+                out->push_back(c[i].toks);
+            }
+            *others_ready = ready.load();
+            eng.stop();
+        };
+        std::vector<std::vector<int32_t>> a, b;
+        uint32_t ra = 0, rb = 0;
+        scenario(*e, &a, &ra);
+        scenario(*ref, &b, &rb);
+        std::printf("  [4 x 512 burst] others with a first token at request 0's 2nd token: default=%u rollback=%u\n", ra, rb);
+        CHECK(a == b);
+        CHECK(ra == 3u && rb < 3u);
+    }
 }
 
 // =========================================================================================================

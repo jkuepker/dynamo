@@ -50,10 +50,12 @@ public:
         d.supported_kv_mask        = 1u << static_cast<uint32_t>(KVDtype::BF16);
         d.default_max_model_len    = 65536;
         d.max_model_len_cap        = 1048576;
-        d.default_prefill_chunk    = 1024;  // prompt pass grid (multiple of the kv page; DYNAMO_NO_MG_V2_PREFILL=1)
+        const bool grid2k          = !mg_rollback_set(kEnvNoGrid2k);
+        d.default_prefill_chunk    = grid2k ? kMaxPassGrid : kMaxKvPageTokens;  // prompt pass grid (multiple of the kv page)
         d.default_busy_chunk       = 1024;
-        // Fixed wired activation / scratch workspace allocated by alloc_scratch() (~320 MiB at 1024-row pass + taps).
-        d.fixed_wired_workspace_bytes = 320ULL * 1024ULL * 1024ULL;
+        // Fixed wired activation / scratch workspace: ~320 MiB at a 1024-row pass; 1024 more rows add ~202 MiB of
+        // target scratch and ~160 MiB of drafter taps / ingest scratch.
+        d.fixed_wired_workspace_bytes = (grid2k ? 704ULL : 320ULL) * 1024ULL * 1024ULL;
         d.per_slot_wired_state_bytes  = 0;  // SWA / drafter rings are unwired (demand-paged)
         *out = std::move(d);
         return Status::Ok();

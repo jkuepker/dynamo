@@ -168,6 +168,7 @@ struct MuseGlimmerEngine::Impl {
     // Wave 9: swiglu_nax is opt-in (DYNAMO_MG_W9_SWIGLU_NAX=1); morph_spec is ON (DYNAMO_NO_MG_W9_MORPH_SPEC=1).
     bool         swiglu_nax = false, morph_spec = false;
     bool         batch_draft = true, multi_graft = true, pf_fuse = true, dyn_budget = true;
+    bool         burst_drain = true;  // C2R2: drain same-burst prompts before the first decode step
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Round 1 levers (rollbacks kEnvNo*, latched at init).
@@ -370,11 +371,13 @@ struct MuseGlimmerEngine::Impl {
         post_eps = mc.post_eps;
         if (cfg.kv_dtype != KVDtype::BF16) return err(ErrorCode::Unsupported, "only the BF16 KV pool is supported");
         G = cfg.kv_page_tokens;
-        if (G < 32 || G > kMaxPassGrid || (G % 32u) != 0) {
+        if (G < 32 || G > kMaxKvPageTokens || (G % 32u) != 0) {
             return err(ErrorCode::InvalidArgument, "kv_page_tokens must be a multiple of 32 in [32, 1024] (pass grid)");
         }
         C = G;
-        if (!env_on(kEnvNoV2Prefill)) C = std::max(G, (std::min(cfg.prefill_chunk, kMaxPassGrid) / G) * G);
+        const uint32_t pass_cap = mg_rollback_set(kEnvNoGrid2k) ? kMaxKvPageTokens : kMaxPassGrid;
+        if (!env_on(kEnvNoV2Prefill)) C = std::max(G, (std::min(cfg.prefill_chunk, pass_cap) / G) * G);
+        burst_drain = !mg_rollback_set(kEnvNoBurstDrain);
         M = std::max(C, kMaxStepRows);
         max_len = std::min(cfg.max_model_len, mc.max_positions);
         if (max_len < 2) return err(ErrorCode::InvalidArgument, "max_model_len too small");
@@ -1937,6 +1940,24 @@ struct MuseGlimmerEngine::Impl {
         }
     }
 
+    // True while every decoding request only has its first token and a prompt admitted before the earliest of those
+    // first tokens is still prefilling: decode then starts as one batch. Later arrivals never qualify (no starvation).
+    bool hold_decode_for_burst() const {
+        bool have = false;
+        Clock::time_point first{};
+        for (const auto& a : active) {
+            if (a->done || !a->decoding) continue;
+            if (a->gen > 1u) return false;
+            if (!have || a->t_dec < first) first = a->t_dec;
+            have = true;
+        }
+        if (!have) return false;
+        for (const auto& a : active) {
+            if (!a->done && !a->decoding && a->t_admit <= first) return true;
+        }
+        return false;
+    }
+
     void step() {
         for (auto& a : active) {
             if (!a->done && cancelled(*a)) finish(*a, FinishReason::Cancelled);
@@ -1968,6 +1989,10 @@ struct MuseGlimmerEngine::Impl {
         uint32_t nd = 0;
         for (auto& ap : active) {
             if (!ap->done && ap->decoding && nd < kMaxBatch) dec[nd++] = ap.get();
+        }
+        if (burst_drain && nd > 0 && hold_decode_for_burst()) {
+            nd = 0;
+            ctr.burst_drain_ticks += 1;
         }
         const bool spec_on = spec_mode != SpecMode::Off && spec_runtime.load();
         if (nd == 1 && spec_on) {

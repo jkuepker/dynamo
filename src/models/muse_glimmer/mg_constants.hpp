@@ -7,6 +7,7 @@
 // Contract: docs/plans/2026-12-19-muse-glimmer-15-dynamo.md.
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace dynamo::muse_glimmer {
 
@@ -37,7 +38,8 @@ inline constexpr uint32_t kTopK           = 16;   // DFlash-2 selector_top_k (MG
 inline constexpr uint32_t kMaxSelRank     = 256;  // DFlash-2 selector_rank (MG_SEL_MAX_RANK)
 inline constexpr uint32_t kNaxMinRows     = 32;   // prompt passes with >= 32 rows use the NAX GEMM / attention path
 inline constexpr uint32_t kFastVerifyMinR = 4;    // verify frames with R >= 4 rows use the NAX bf16 GEMM (Fast-Verify)
-inline constexpr uint32_t kMaxPassGrid    = 1024; // largest prompt pass (= kv_page_tokens, the resume grid)
+inline constexpr uint32_t kMaxPassGrid    = 2048; // largest prompt pass
+inline constexpr uint32_t kMaxKvPageTokens = 1024; // largest resume grid (kv_page_tokens); also the C2R2 rollback pass cap
 inline constexpr uint32_t kSpecRowMargin  = 32;   // ring slack for in-flight verify / block rows
 inline constexpr uint32_t kLogitRowBlock  = 32;   // lm_head rows per GEMV block (eval_prompt_logprobs / all-rows)
 
@@ -75,6 +77,16 @@ inline constexpr const char* kEnvNo2CmdBuf      = "DYNAMO_NO_MG_R1_2CMDBUF";    
 inline constexpr const char* kEnvNoC4Fix        = "DYNAMO_NO_MG_R1_C4_FIX";         // Wave 7 batched-spec gate
 inline constexpr const char* kEnvNoMorphSpec    = "DYNAMO_NO_MG_W9_MORPH_SPEC";     // suffix-automaton drafts
 inline constexpr const char* kEnvProfile      = "DYNAMO_MG_PROFILE";         // per-phase timing breakdown
+
+// Campaign 2 R2 rollbacks (strict {0,1}: only the exact value "1" rolls back; latched at engine / kernel init).
+inline constexpr const char* kEnvNoGrid2k     = "DYNAMO_NO_MG_C2R2_GRID2K";       // prompt passes <= 1024 rows
+inline constexpr const char* kEnvNoBurstDrain = "DYNAMO_NO_MG_C2R2_BURST_DRAIN";  // interleave decode with burst prefills
+inline constexpr const char* kEnvNoGqaTr2     = "DYNAMO_NO_MG_C2R2_GQA_TR2";      // one row per attention threadgroup
+
+inline bool mg_rollback_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 
 // Per-phase profile buckets (DYNAMO_MG_PROFILE=1).
 enum class Phase : uint32_t {

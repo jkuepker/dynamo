@@ -87,6 +87,7 @@ struct MgCounters {
     uint64_t suffix_steps = 0, dflash_steps = 0, fast_verify_frames = 0, strict_verify_frames = 0;
     uint64_t ingest_rows = 0, kv_fixups = 0;
     uint64_t ingest_skipped_rows = 0;                  // prompt rows below the drafter window
+    uint64_t burst_drain_ticks = 0;                    // ticks that held decode for same-burst prompts
     uint64_t df_deferred_rows = 0, df_flushes = 0;     // 2-cmdbuf loop: rows held back / ingests of them
     uint64_t early_reject_steps = 0, early_reject_rows_saved = 0;  // verify steps that skipped >= 1 lm_head row
     uint64_t morph_steps = 0, morph_teeth_grafted = 0, morph_verify_learned = 0, morph_corpus_pubs = 0;

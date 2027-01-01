@@ -2,6 +2,7 @@
 //   Qwen4 finish() FinishReason::Error deferred-snapshot non-leak & bounded deferred-queue flush policy
 //   (ensuring error paths release KV slots immediately and continuous traffic cannot starve acquire()).
 
+#include "models/qwen4/qwen4_constants.hpp"
 #include "models/qwen4/qwen4_graph.hpp"
 
 #include <algorithm>
@@ -172,8 +173,22 @@ void test_deferred_slot_conservation_property() {
 
 } // namespace
 
+// C2R2 busy-chunk policy over live_pre_count 0..4 and the straggler's remaining rows.
+void test_busy_chunk_cap() {
+    for (uint32_t live = 0; live <= 4; ++live) {
+        for (uint32_t left : {0u, 1u, 64u, 2047u, 2048u, 4096u}) {
+            const uint32_t wide = (live >= 2u || (live == 1u && left >= 2048u)) ? 2048u : 1024u;
+            Q4_R4_CHECK(q4_busy_chunk_cap(2048u, live, left, true) == wide, "busy2k cap");
+            Q4_R4_CHECK(q4_busy_chunk_cap(4096u, live, left, true) == wide, "never above 2048");
+            Q4_R4_CHECK(q4_busy_chunk_cap(64u, live, left, true) == 64u, "configured busy_chunk honored");
+            Q4_R4_CHECK(q4_busy_chunk_cap(2048u, live, left, false) == (live >= 2u ? 2048u : 1024u), "rollback cap");
+        }
+    }
+}
+
 int main() {
     std::printf("=== Qwen4 Round 4 Safety & Property Suite ===\n");
+    test_busy_chunk_cap();
     test_deferred_policy_regression();
     test_deferred_slot_conservation_property();
     if (g_failures != 0) {

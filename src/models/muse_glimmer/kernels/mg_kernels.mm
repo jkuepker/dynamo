@@ -5,6 +5,8 @@
 
 #include "mg_kernels.hpp"
 
+#include "../mg_constants.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -122,7 +124,7 @@ Status MgKernels::init(MetalDevice& dev) {
     MG_TRY(need(MgKernel::AttnDecode, 256));
     MG_TRY(need(MgKernel::DfAttnBlock, 256));
     for (MgKernel k : {MgKernel::AttnDecodeGqa2, MgKernel::AttnDecodeGqa4, MgKernel::AttnDecodeGqa8,
-                       MgKernel::AttnDecodeGqa16}) {
+                       MgKernel::AttnDecodeGqa16, MgKernel::AttnDecodeTr2}) {
         MG_TRY(need(k, 256));
     }
     MG_TRY(need(MgKernel::NaxBf16LutReuseBm256, 256));
@@ -150,6 +152,7 @@ Status MgKernels::init(MetalDevice& dev) {
     alu_db_  = env_opt_in("DYNAMO_MG_W10_NAX_ALU_DB", "DYNAMO_NO_MG_W10_NAX_ALU_DB");
     attn_pf_ = !env_set("DYNAMO_NO_MG_W10_ATTN_PF");
     gqa_attn_ = !env_set("DYNAMO_NO_MG_C2R1_GQA_ATTN");
+    gqa_tr2_  = !mg_rollback_set(kEnvNoGqaTr2);
     alu_gemv_ = !env_set("DYNAMO_NO_MG_C2R1_ALU_GEMV");
     gqa_ht_cap_ = 0;
     if (const char* v = std::getenv("DYNAMO_MG_C2R1_GQA_HT"); v != nullptr && v[0] != '\0') {
@@ -536,6 +539,11 @@ Status MgKernels::attn_decode(MetalCommandStream& s, const AttnArgs& a) {
     MG_REQUIRE(ready_, "MgKernels::attn_decode: not initialised");
     MgAttnParams p{};
     MG_TRY(attn_params(a, &p));
+    const std::array<BufferView, 7> bufs{a.q, a.k_pool, a.v_pool, a.page_table, a.positions, opt(a.masks), a.out};
+    if (attn_uses_tr2(a.rows, a.hq, a.hkv)) {
+        encode(s, pipeline(MgKernel::AttnDecodeTr2), ceil_div(a.rows, 2u), a.hq / 4u, 1, 32u * MG_ATTN_SPLITS, bufs, p);
+        return Status::Ok();
+    }
     const uint32_t ht = attn_heads_per_tg(a.rows, a.hq, a.hkv);
     MgKernel kernel = MgKernel::AttnDecode;
     switch (ht) {
@@ -545,9 +553,13 @@ Status MgKernels::attn_decode(MetalCommandStream& s, const AttnArgs& a) {
         case 16u: kernel = MgKernel::AttnDecodeGqa16; break;
         default:  break;
     }
-    encode(s, pipeline(kernel), a.rows, a.hq / ht, 1, 32u * MG_ATTN_SPLITS,
-           std::array<BufferView, 7>{a.q, a.k_pool, a.v_pool, a.page_table, a.positions, opt(a.masks), a.out}, p);
+    encode(s, pipeline(kernel), a.rows, a.hq / ht, 1, 32u * MG_ATTN_SPLITS, bufs, p);
     return Status::Ok();
+}
+
+bool MgKernels::attn_uses_tr2(uint32_t rows, uint32_t hq, uint32_t hkv) const noexcept {
+    return gqa_tr2_ && gqa_attn_ && gqa_ht_cap_ == 0u && rows >= 2u && hkv != 0u && (hq % hkv) == 0u &&
+           ((hq / hkv) % 4u) == 0u;
 }
 
 // A threadgroup holds 8 simdgroups whatever HT is, so a larger HT reads less KV but runs fewer threadgroups per row

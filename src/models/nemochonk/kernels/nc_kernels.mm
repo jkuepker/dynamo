@@ -125,6 +125,10 @@ Status NcKernels::init(MetalDevice& dev, const EngineConfig& cfg) {
     w10_bf16_reuse_   = f.w10_bf16_reuse;
     r1_moe_wreuse_    = f.r1_moe_wreuse;
     r2_moe_mloop_     = f.r2_moe_mloop;
+    {
+        const char* v = std::getenv("DYNAMO_NO_NC_C2R2_MQA4");  // strict: only "1" rolls back
+        dsa_mqa4_ = !(v != nullptr && v[0] == '1' && v[1] == '\0');
+    }
     ready_ = true;
     return Status::Ok();
 }
@@ -723,7 +727,9 @@ void NcKernels::dsa_sparse_mqa(MetalCommandStream& st, BufferView q, BufferView 
                                 use_tk ? topk_pos : dummy_.view(), out_bf16};
     NcDsaMqaParams p{num_tokens, max_pages_per_slot, page_tokens, num_q_heads, kv_head_dim, topk,
                      use_tk ? 1u : 0u, num_pages, num_slots, attn_scale, 0u, 0u};
-    st.dispatch_threadgroups(pipe(NcKernel::DsaSparseMqa), num_q_heads, num_tokens, 1u,
+    const bool grouped = dsa_mqa4_ && num_q_heads > 1u;
+    st.dispatch_threadgroups(pipe(grouped ? NcKernel::DsaSparseMqa4 : NcKernel::DsaSparseMqa),
+                             grouped ? ceil_div(num_q_heads, 4u) : num_q_heads, num_tokens, 1u,
                              256u, 1u, 1u, bufs, 8u, &p, sizeof(p));
 }
 
