@@ -86,6 +86,7 @@ enum class MgKernel : uint32_t {
     NaxBf16LutReuseBm256,
     NaxSwigluReuseBm128,
     NaxBf16AluDbBm128,
+    NaxQkvgBm128,
     Count
 };
 
@@ -123,6 +124,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(MgKernel::Count)> k
     "mg_nvfp4_nax_bf16_lut_reuse_bm256",
     "mg_nvfp4_nax_swiglu_reuse_bm128",
     "mg_nvfp4_nax_bf16_alu_db_bm128",
+    "mg_nvfp4_nax_qkvg_bm128",
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -299,6 +301,11 @@ public:
                     uint32_t y_stride = 0, bool out_f32 = false);
     // Composite prefill: (half paths) act_half -> barrier -> GEMM; (Bf16) GEMM straight from x.
     // `xh` / `rscale` are caller workspaces ([m, k] half, [m] F32) for the half paths.
+    // Fused q | k | v | g prompt pass: four NVFP4 matrices over the same BF16 x (dense outputs [m, n_i]).
+    // Eligible only where `nax_gemm` would take the BM128 tile-reuse kernel (m >= 128, equal K % 64 == 0).
+    bool   can_nax_qkvg(uint32_t m, const NvFp4Weight (&mats)[4]) const noexcept;
+    Status nax_qkvg(MetalCommandStream& s, const BufferView& x, uint32_t m, uint32_t x_stride,
+                    const NvFp4Weight (&mats)[4], const BufferView (&ys)[4]);
     Status nvfp4_prefill(MetalCommandStream& s, NaxPath path, const BufferView& x, uint32_t m, uint32_t x_stride,
                          const NvFp4Weight& w, const BufferView& y, const BufferView& xh, const BufferView& rscale,
                          uint32_t y_stride = 0, bool out_f32 = false);

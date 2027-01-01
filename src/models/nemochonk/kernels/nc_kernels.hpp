@@ -101,6 +101,8 @@ enum class NcKernel : uint32_t {
     Bf16GemvLmHeadR4,
     Mxfp4MoeNaxStage1Wreuse,
     Mxfp4MoeNaxStage2Wreuse,
+    Mxfp4MoeNaxStage1Wreuse256,
+    Mxfp4MoeNaxStage2Wreuse256,
     Count
 };
 
@@ -180,6 +182,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(NcKernel::Count)> k
     "nc_bf16_gemv_lm_head_r4",
     "nc_mxfp4_moe_nax_stage1_wreuse",
     "nc_mxfp4_moe_nax_stage2_wreuse",
+    "nc_mxfp4_moe_nax_stage1_wreuse256",
+    "nc_mxfp4_moe_nax_stage2_wreuse256",
 };
 
 inline constexpr uint64_t nc_align256(uint64_t n) noexcept { return (n + 255ull) & ~255ull; }
@@ -311,6 +315,8 @@ public:
     // Latched Round 1 kernel levers (DYNAMO_NO_NC_R1_*), mutable for unit A/B tests.
     bool r1_moe_wreuse() const noexcept { return r1_moe_wreuse_; }
     void set_r1_moe_wreuse(bool on) noexcept { r1_moe_wreuse_ = on; }
+    bool r2_moe_mloop() const noexcept { return r2_moe_mloop_; }
+    void set_r2_moe_mloop(bool on) noexcept { r2_moe_mloop_ = on; }
     uint32_t moe_nax_tile_m(uint32_t k_in, uint32_t n_inter) const noexcept {
         return (w9_moe_nax64_ && (k_in % 64u == 0u) && (n_inter % 64u == 0u)) ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7;
     }
@@ -584,6 +590,7 @@ private:
     bool        w10_moe_s1_bn128_ = true;
     bool        w10_bf16_reuse_   = true;
     bool        r1_moe_wreuse_    = true;
+    bool        r2_moe_mloop_     = true;
 };
 
 } // namespace dynamo::nemochonk

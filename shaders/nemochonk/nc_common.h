@@ -39,6 +39,7 @@ typedef float    nc_f32;
 #define NC_MOE_NAX_TILE_M        64u
 #define NC_MOE_NAX_TILE_M_W7     32u
 #define NC_MOE_NAX_TILE_M_WREUSE 128u
+#define NC_MOE_NAX_TILE_M_MLOOP  256u
 #define NC_MAX_LM_SEEDS          64u
 
 // W10 Compact-WY GDP prefill (`nc_gdp_wy_prefill_nax.metal`): dk = 128, dv = 64, 3 reflections only.

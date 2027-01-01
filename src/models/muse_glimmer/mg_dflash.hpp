@@ -60,7 +60,7 @@ public:
     // Ingest groups of tap rows (taps = BF16 [num_taps][tap_rows_stride][H]) into each group's drafter ring.
     // `nax` selects the NAX GEMM for the fc / k / v projections (groups' total rows >= 32). Updates df_lo / df_len.
     Status encode_ingest(MetalCommandStream& s, const BufferView& taps, uint32_t tap_rows_stride,
-                         const MgIngestGroup* groups, uint32_t n_groups, bool nax);
+                         const MgIngestGroup* groups, uint32_t n_groups, bool nax, uint32_t io_slot = 0);
 
     // Block projections (q / k / v / o / gate / up / down / lm_head) on the NAX bf16 GEMM instead of the SIMT GEMV.
     // Drafter only: it changes proposals (acceptance), never what the target verifies.
@@ -69,18 +69,28 @@ public:
 
     // Draft one block anchored at (anchor_tok, anchor_pos). Requires st.df_len == anchor_pos (context complete).
     // `collect` copies per-layer x / hidden / fc rows into the debug buffers.
+    // `io_slot` (< kMaxSpecBatch) selects the host-written inputs and the outputs, so several slots' ingests + blocks
+    // can share one command buffer. The GPU-only scratch is shared: the caller separates blocks with a barrier.
     Status encode_block(MetalCommandStream& s, MgSlotState& st, int32_t anchor_tok, uint32_t anchor_pos,
-                        bool collect = false);
+                        bool collect = false, uint32_t io_slot = 0);
 
     // Host-visible results of the last committed block (valid after the caller's wait).
-    const int32_t* picks() const noexcept { return static_cast<const int32_t*>(picks_.host_ptr); }      // [k_rows]
-    const float*   sel() const noexcept { return static_cast<const float*>(sel_.host_ptr); }            // [k_rows, 16]
-    const int32_t* cand_ids() const noexcept { return static_cast<const int32_t*>(top_ids_.host_ptr); } // [k_rows, 16]
-    const float*   cand_vals() const noexcept { return static_cast<const float*>(top_vals_.host_ptr); }  // [k_rows, 16]
+    const int32_t* picks(uint32_t slot = 0) const noexcept {  // [k_rows]
+        return static_cast<const int32_t*>(picks_.host_ptr) + size_t(slot) * k_rows();
+    }
+    const float* sel(uint32_t slot = 0) const noexcept {  // [k_rows, 16]
+        return static_cast<const float*>(sel_.host_ptr) + size_t(slot) * k_rows() * kTopK;
+    }
+    const int32_t* cand_ids(uint32_t slot = 0) const noexcept {  // [k_rows, 16]
+        return static_cast<const int32_t*>(top_ids_.host_ptr) + size_t(slot) * k_rows() * kTopK;
+    }
+    const float* cand_vals(uint32_t slot = 0) const noexcept {  // [k_rows, 16]
+        return static_cast<const float*>(top_vals_.host_ptr) + size_t(slot) * k_rows() * kTopK;
+    }
     // Runner-up (#2) selector candidate of draft row s (-1 if none), and the selector probabilities of pick / alt.
-    int32_t alt(uint32_t s) const noexcept;
-    float   pick_prob(uint32_t s) const noexcept;
-    float   alt_prob(uint32_t s) const noexcept;
+    int32_t alt(uint32_t s, uint32_t slot = 0) const noexcept;
+    float   pick_prob(uint32_t s, uint32_t slot = 0) const noexcept;
+    float   alt_prob(uint32_t s, uint32_t slot = 0) const noexcept;
 
     // Debug buffers (encode_block(collect = true) / last ingest).
     const uint16_t* debug_layer_x() const noexcept { return static_cast<const uint16_t*>(dbg_x_.host_ptr); }  // [L][B][H]

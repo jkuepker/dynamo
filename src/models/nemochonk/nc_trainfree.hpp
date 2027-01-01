@@ -143,4 +143,59 @@ inline bool nc_morph_should_bypass_neural(uint32_t len,
     return morph_tps >= (1.0 + m) * neural_tps;
 }
 
+// Online step-latency model shared by all slots of the engine (single-sequence decode). Priors are the M5 Max
+// BF16 measurements; `verify` adapts from every verify step and `draft_ms_per_depth` from every MTP draft.
+struct NcSpecLatency {
+    armature::cache::VerifyLatencyCurve verify{};
+    double                              draft_ms_per_depth = 3.0;
+
+    NcSpecLatency() noexcept {
+        verify.default_anchor_ms = 24.0;
+        verify.default_slope_ms  = 3.0;
+    }
+    void observe_verify(uint32_t rows, double ms) noexcept { verify.observe(1u, rows, ms); }
+    void observe_draft(uint32_t depth, double ms) noexcept {
+        if (depth == 0u || !std::isfinite(ms) || !(ms > 0.0)) return;
+        draft_ms_per_depth = 0.8 * draft_ms_per_depth + 0.2 * (ms / double(depth));
+    }
+};
+
+// Round 2 cost-aware choice between a MorphSpec chain of `len` tokens (expected accepted `expected_accepted`)
+// and serial MTP drafting at depth `neural_depth` (0 = no neural drafter) whose measured accepted/proposed rate
+// is `neural_rate`. Returns the train-free depth to verify (<= len), or 0 to leave the step to the next drafter.
+inline uint32_t nc_plan_morph_depth(uint32_t len,
+                                    double expected_accepted,
+                                    uint32_t neural_depth,
+                                    double neural_rate,
+                                    const NcSpecLatency& lat,
+                                    double margin = 0.05) noexcept {
+    len = std::min(len, kMaxTrainFreeDepth);
+    if (len == 0u || !std::isfinite(expected_accepted) || !(expected_accepted > 0.0)) return 0u;
+
+    float chain[kMaxTrainFreeDepth];
+    const float p = static_cast<float>(
+        armature::cache::neural_step_prob_from_acceptance_rate(expected_accepted / double(len), len));
+    for (uint32_t i = 0u; i < len; ++i) chain[i] = p;
+
+    armature::cache::DraftSlotInput in{};
+    in.p_chain = std::span<const float>(chain, len);
+    if (neural_depth > 0u) {
+        in.neural_ema = static_cast<float>(
+            armature::cache::neural_step_prob_from_acceptance_rate(neural_rate, neural_depth));
+        in.neural_max_depth = neural_depth;
+    }
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms_per_depth = lat.draft_ms_per_depth;
+    cfg.bypass_margin             = margin;
+    cfg.max_total_rows            = 1u + kMaxTrainFreeDepth;
+    cfg.max_per_slot_depth        = kMaxTrainFreeDepth;
+    const auto d = armature::cache::choose_draft_source_and_depth(in, lat.verify, cfg);
+    if (d.source == armature::cache::DraftSource::TrainFree) {
+        // With no neural drafter to fall back on, keep the pre-R2 floor of <= 3 rows.
+        return neural_depth == 0u ? std::max(std::min(d.depth, len), std::min(len, kMaxMtpDepth))
+                                  : std::min(d.depth, len);
+    }
+    return neural_depth == 0u ? std::min(len, kMaxMtpDepth) : 0u;
+}
+
 } // namespace dynamo::nemochonk

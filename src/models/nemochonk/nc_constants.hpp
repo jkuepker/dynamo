@@ -78,6 +78,7 @@ inline constexpr uint32_t kMoeMaxDim           = 4096;
 inline constexpr uint32_t kCanonMtpDepth           = 3;
 inline constexpr uint32_t kMaxMtpDepth             = 3;
 inline constexpr uint32_t kExactMaxRows            = 4;   // 1 anchor + <= 3 MTP drafts (rows-exact)
+inline constexpr uint32_t kMaxTrainFreeDepth       = 7;   // single-seq train-free drafts (1 anchor + 7 = 8 rows)
 inline constexpr uint32_t kMaxBatchSeqs            = 16;
 inline constexpr uint32_t kMaxResiduals            = 8;
 inline constexpr uint32_t kMaxBlocks               = 64;
@@ -177,7 +178,7 @@ struct NcW7Flags {
     bool w9_gdp_nax_reuse  = true; // 128x64 double-buffered reuse + SWAR decode for fused FP8 GDP NAX
     bool w9_moe_chunk4k    = true; // 4096-row MoE NAX bucketing (falls back to 1024 when disabled)
     bool w9_moe_nax64      = true; // double-buffered BM=64, BN=64, BK=64 MoE NAX (falls back to W7 BM=32)
-    bool w9_morph_spec     = false; // Phase 2B: opt-in MorphSpecDrafter + L2 MorphSessionCorpus (default OFF)
+    bool w9_morph_spec     = true;  // MorphSpecDrafter + L2 MorphSessionCorpus, greedy requests only
 
     // Wave 10 prefill levers: CHUNK4K & GDP_WY default ON (disabled via DYNAMO_NO_NC_W10_*=1);
     // MOE_S2_BN128, MOE_S1_BN128, and BF16_REUSE pruned to opt-in default OFF after M5 Max A/B.
@@ -192,6 +193,12 @@ struct NcW7Flags {
     bool r1_single_pass4k  = true; // mid-pass GDP checkpoint at snap target + deferred post-token-1 export
     bool r1_moe_wreuse     = true; // BM=128 (2x64) MXFP4 MoE W-tile decode-once + packed windows (0-bit == NAX64)
     bool r1_bf16_nosync_er = true; // zero-sync device-side `ws_active_rows_` early-reject on BF16 lm_head
+
+    // Round 2 levers (default ON, latched once at init; rollback via DYNAMO_NO_NC_R2_*=1).
+    bool r2_deep_morph = true;  // single-seq train-free chains up to kMaxTrainFreeDepth on the rows-exact verify
+    bool r2_cost_plan  = true;  // armature cost-aware MorphSpec-vs-MTP planner with measured step latencies
+    bool r2_moe_mloop  = true;  // MoE W-reuse threadgroups cover 4 x 64-row M-tiles (0-bit == 2 x 64)
+    bool r2_tail128    = true;  // a <= 128-row prompt tail above the prefill chunk runs in the same pass
 
     // Both names are true when set and not "0"; the NO_ form wins.
     static bool opt_in(const char* on, const char* off) noexcept {
@@ -219,7 +226,7 @@ struct NcW7Flags {
         f.w9_gdp_nax_reuse  = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_GDP_NAX_REUSE");
         f.w9_moe_chunk4k    = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_CHUNK4K");
         f.w9_moe_nax64      = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MOE_NAX64");
-        f.w9_morph_spec     = opt_in("DYNAMO_NC_W9_MORPH_SPEC", "DYNAMO_NO_NC_W9_MORPH_SPEC");
+        f.w9_morph_spec     = !nc_env_flag_disabled("DYNAMO_NO_NC_W9_MORPH_SPEC");
         f.w10_chunk4k       = !nc_env_flag_disabled("DYNAMO_NO_NC_W10_CHUNK4K");
         f.w10_moe_s2_bn128  = opt_in("DYNAMO_NC_W10_MOE_S2_BN128", "DYNAMO_NO_NC_W10_MOE_S2_BN128");
         f.w10_moe_s1_bn128  = opt_in("DYNAMO_NC_W10_MOE_S1_BN128", "DYNAMO_NO_NC_W10_MOE_S1_BN128");
@@ -230,6 +237,11 @@ struct NcW7Flags {
         f.r1_single_pass4k  = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_SINGLE_PASS4K");
         f.r1_moe_wreuse     = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_MOE_WREUSE");
         f.r1_bf16_nosync_er = !nc_env_flag_disabled("DYNAMO_NO_NC_R1_BF16_NOSYNC_ER");
+
+        f.r2_deep_morph = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_DEEP_MORPH");
+        f.r2_cost_plan  = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_COST_PLAN");
+        f.r2_moe_mloop  = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_MOE_MLOOP");
+        f.r2_tail128    = !nc_env_flag_disabled("DYNAMO_NO_NC_R2_TAIL128");
         return f;
     }
 
@@ -239,13 +251,14 @@ struct NcW7Flags {
                (trunk_fp8 ? 8u : 0u) | (w9_gdp_nax_reuse ? 16u : 0u) |
                (w9_moe_chunk4k ? 32u : 0u) | (w9_moe_nax64 ? 64u : 0u) |
                (w10_chunk4k ? 128u : 0u) | (w10_moe_s2_bn128 ? 256u : 0u) | (w10_moe_s1_bn128 ? 512u : 0u) |
-               (w10_bf16_reuse ? 1024u : 0u) | (w10_gdp_wy ? 2048u : 0u);
+               (w10_bf16_reuse ? 1024u : 0u) | (w10_gdp_wy ? 2048u : 0u) | (r2_tail128 ? 4096u : 0u);
     }
 };
 
 inline constexpr uint32_t kNcPrefillChunkDefault = 4096u;
 inline constexpr uint32_t kNcPrefillChunkLegacy  = 2048u;
 inline constexpr uint32_t kNcGdpWyMinRows        = 32u;  // shorter steps stay on the serial recurrence
+inline constexpr uint32_t kNcPrefillTailRows     = 128u; // templated-prompt tail absorbed into one pass
 
 // Chunk size of the next prefill forward. `cap` is the largest chunk the workspace takes; `busy_cap` bounds the
 // stall seen by running decodes (0 = no decode running). With `align_gdp`, later chunks leave room for the MTP
@@ -280,6 +293,14 @@ inline uint32_t nc_min_cache_tokens() noexcept {
     const unsigned long v = std::strtoul(e, &end, 10);
     if (*end != '\0') return kNcDefaultMinCacheTokens;
     return v > 0xFFFFFFFFul ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
+}
+
+// A prompt remainder at most `tail` rows past the regular chunk is prefilled in one pass (no decode waiting).
+// `max_rows` is the largest forward the workspace takes. The cut does not depend on whether speculation is on.
+inline constexpr uint32_t nc_absorb_prefill_tail(uint32_t chunk, uint32_t rem, uint32_t base, uint32_t max_rows,
+                                                 uint32_t busy_cap) noexcept {
+    if (busy_cap != 0u || max_rows <= base || rem <= chunk) return chunk;
+    return rem <= max_rows ? rem : chunk;
 }
 
 // Batched MTP policy: on Apple M5 Max (`nc95b-v1.0.0`), c=4 MTP is 29.7 tok/s vs 32.8 tok/s spec-off

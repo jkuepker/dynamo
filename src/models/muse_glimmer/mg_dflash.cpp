@@ -78,10 +78,10 @@ Status MgDrafter::alloc(MetalDevice& dev, uint32_t R) {
     MGD_TRY(alloc_buf(dev, uint64_t(R) * H * 2u, &fcn_));
     MGD_TRY(alloc_buf(dev, uint64_t(R) * c.kv_dim() * 2u, &ik_));
     MGD_TRY(alloc_buf(dev, uint64_t(R) * c.kv_dim() * 2u, &iv_));
-    MGD_TRY(alloc_buf(dev, uint64_t(R) * 4u, &ipos_));
-    MGD_TRY(alloc_buf(dev, B * 4u, &bids_));
-    MGD_TRY(alloc_buf(dev, B * 4u, &bpos_));
-    MGD_TRY(alloc_buf(dev, B * 4u, &bmask_));
+    MGD_TRY(alloc_buf(dev, uint64_t(kMaxSpecBatch) * R * 4u, &ipos_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * B * 4u, &bids_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * B * 4u, &bpos_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * B * 4u, &bmask_));
     for (MetalBuffer& x : x_) MGD_TRY(alloc_buf(dev, B * H * 2u, &x));
     MGD_TRY(alloc_buf(dev, B * H * 2u, &n_));
     MGD_TRY(alloc_buf(dev, B * c.kp_dim() * 2u, &kpa_));
@@ -98,11 +98,11 @@ Status MgDrafter::alloc(MetalDevice& dev, uint32_t R) {
     MGD_TRY(alloc_buf(dev, B * H * 2u, &md_));
     MGD_TRY(alloc_buf(dev, B * H * 2u, &hidden_));
     MGD_TRY(alloc_buf(dev, K * V * 4u, &logits_));
-    MGD_TRY(alloc_buf(dev, K * kTopK * 4u, &top_ids_));
-    MGD_TRY(alloc_buf(dev, K * kTopK * 4u, &top_vals_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * K * kTopK * 4u, &top_ids_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * K * kTopK * 4u, &top_vals_));
     MGD_TRY(alloc_buf(dev, K * c.sel_rank * 4u, &hp_));
-    MGD_TRY(alloc_buf(dev, K * 4u, &picks_));
-    MGD_TRY(alloc_buf(dev, K * kTopK * 4u, &sel_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * K * 4u, &picks_));
+    MGD_TRY(alloc_buf(dev, kMaxSpecBatch * K * kTopK * 4u, &sel_));
     MGD_TRY(alloc_buf(dev, 64u * 4u, &inv_freq_));
     MGD_TRY(alloc_buf(dev, uint64_t(c.layers) * B * H * 2u, &dbg_x_));
     mg_rope_inv_freq_fp32(c.rope_theta, static_cast<float*>(inv_freq_.host_ptr));
@@ -110,8 +110,9 @@ Status MgDrafter::alloc(MetalDevice& dev, uint32_t R) {
 }
 
 Status MgDrafter::encode_ingest(MetalCommandStream& s, const BufferView& taps, uint32_t tap_rows_stride,
-                                const MgIngestGroup* groups, uint32_t n_groups, bool nax) {
+                                const MgIngestGroup* groups, uint32_t n_groups, bool nax, uint32_t io_slot) {
     if (groups == nullptr || n_groups == 0) return Status::Ok();
+    if (io_slot >= kMaxSpecBatch) return bad("ingest: io slot");
     const MgDraftConfig& c = cfg_;
     const uint32_t H = c.hidden, KVd = c.kv_dim();
     // Groups must tile one contiguous tap-row range [lo, hi) in ascending order.
@@ -128,7 +129,8 @@ Status MgDrafter::encode_ingest(MetalCommandStream& s, const BufferView& taps, u
     }
     const uint32_t N = hi - lo;
     if (hi > tap_rows_stride || N > max_rows_) return bad("ingest: too many rows");
-    auto* ipos = static_cast<int32_t*>(ipos_.host_ptr);
+    const uint64_t ipos_base = uint64_t(io_slot) * max_rows_;
+    auto* ipos = static_cast<int32_t*>(ipos_.host_ptr) + ipos_base;
     for (uint32_t g = 0; g < n_groups; ++g) {
         for (uint32_t r = 0; r < groups[g].rows; ++r) ipos[groups[g].row0 - lo + r] = static_cast<int32_t>(groups[g].pos0 + r);
     }
@@ -155,7 +157,7 @@ Status MgDrafter::encode_ingest(MetalCommandStream& s, const BufferView& taps, u
             }
         }
         barrier(s);
-        MGD_TRY(k_->qk_norm_rope(s, ik_.view(), ik_.view(), ipos_.view(), N, c.hkv, QkNorm::Weighted, 1.0f, true,
+        MGD_TRY(k_->qk_norm_rope(s, ik_.view(), ik_.view(), ipos_.view(ipos_base * 4u), N, c.hkv, QkNorm::Weighted, 1.0f, true,
                                  inv_freq_.view(), L.k_norm, c.eps));
         barrier(s);
         for (uint32_t g = 0; g < n_groups; ++g) {
@@ -163,7 +165,7 @@ Status MgDrafter::encode_ingest(MetalCommandStream& s, const BufferView& taps, u
             const uint32_t r = G.row0 - lo;
             MGD_TRY(k_->kv_append(s, ik_.view(uint64_t(r) * KVd * 2u), iv_.view(uint64_t(r) * KVd * 2u),
                                   G.st->df_k_plane(l), G.st->df_v_plane(l), G.st->table(),
-                                  ipos_.view(uint64_t(r) * 4u), G.rows, c.hkv, G.st->geom.df_capacity));
+                                  ipos_.view((ipos_base + r) * 4u), G.rows, c.hkv, G.st->geom.df_capacity));
         }
         barrier(s);
     }
@@ -187,7 +189,8 @@ Status MgDrafter::block_linear(MetalCommandStream& s, const BufferView& x, uint3
 }
 
 Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t anchor_tok, uint32_t anchor_pos,
-                               bool collect) {
+                               bool collect, uint32_t io_slot) {
+    if (io_slot >= kMaxSpecBatch) return bad("block: io slot");
     const MgDraftConfig& c = cfg_;
     const uint32_t H = c.hidden, B = c.block_size, K = c.k_rows(), Kp = c.kp_dim();
     const MgRingGeometry& rg = st.geom;
@@ -196,9 +199,16 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
     if (rg.df_layers != c.layers || !mg_ring_fits(rg.df_capacity, rg.table_len, rg.df_window, B, anchor_pos + B)) {
         return bad("block: drafter ring bounds");
     }
-    auto* ids = static_cast<int32_t*>(bids_.host_ptr);
-    auto* pos = static_cast<int32_t*>(bpos_.host_ptr);
-    auto* msk = static_cast<uint32_t*>(bmask_.host_ptr);
+    const uint64_t in_off = uint64_t(io_slot) * B * 4u;
+    const BufferView bids = bids_.view(in_off, uint64_t(B) * 4u);
+    const BufferView bpos = bpos_.view(in_off, uint64_t(B) * 4u);
+    const BufferView bmask = bmask_.view(in_off, uint64_t(B) * 4u);
+    const uint64_t k0 = uint64_t(io_slot) * K;  // first output row of this slot
+    const BufferView top_ids = top_ids_.view(k0 * kTopK * 4u, uint64_t(K) * kTopK * 4u);
+    const BufferView top_vals = top_vals_.view(k0 * kTopK * 4u, uint64_t(K) * kTopK * 4u);
+    auto* ids = static_cast<int32_t*>(bids_.host_ptr) + uint64_t(io_slot) * B;
+    auto* pos = static_cast<int32_t*>(bpos_.host_ptr) + uint64_t(io_slot) * B;
+    auto* msk = static_cast<uint32_t*>(bmask_.host_ptr) + uint64_t(io_slot) * B;
     const uint32_t all = (B >= 32u) ? 0xFFFFFFFFu : ((1u << B) - 1u);
     for (uint32_t r = 0; r < B; ++r) {
         ids[r] = r == 0 ? anchor_tok : c.mask_id;
@@ -207,7 +217,7 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
     }
     MgKernels& k = *k_;
     // RAW target embedding (no embed norm) -> n = Standard(x, layers.0.input_layernorm).
-    MGD_TRY(k.embed_nvfp4(s, bids_.view(), tw_->embed, tcfg_.vocab, x_[0].view(), B, false, c.eps));
+    MGD_TRY(k.embed_nvfp4(s, bids, tw_->embed, tcfg_.vocab, x_[0].view(), B, false, c.eps));
     barrier(s);
     MGD_TRY(k.standard_rmsnorm(s, x_[0].view(), dw_->layers[0].in_norm, n_.view(), B, H, c.eps));
     uint32_t cur = 0;
@@ -227,17 +237,17 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
             MGD_TRY(block_linear(s, c_.view(), B, mats, ys, 3));
         }
         barrier(s);
-        MGD_TRY(k.qk_norm_rope(s, q_.view(), q_.view(), bpos_.view(), B, c.hq, QkNorm::Weighted, 1.0f, true,
+        MGD_TRY(k.qk_norm_rope(s, q_.view(), q_.view(), bpos, B, c.hq, QkNorm::Weighted, 1.0f, true,
                                inv_freq_.view(), L.q_norm, c.eps));
-        MGD_TRY(k.qk_norm_rope(s, kk_.view(), kk_.view(), bpos_.view(), B, c.hkv, QkNorm::Weighted, 1.0f, true,
+        MGD_TRY(k.qk_norm_rope(s, kk_.view(), kk_.view(), bpos, B, c.hkv, QkNorm::Weighted, 1.0f, true,
                                inv_freq_.view(), L.k_norm, c.eps));
         barrier(s);
-        MGD_TRY(k.kv_append(s, kk_.view(), vv_.view(), st.df_k_plane(l), st.df_v_plane(l), st.table(), bpos_.view(), B,
+        MGD_TRY(k.kv_append(s, kk_.view(), vv_.view(), st.df_k_plane(l), st.df_v_plane(l), st.table(), bpos, B,
                             c.hkv, rg.df_capacity));
         barrier(s);
         AttnArgs aa{};
         aa.q = q_.view(); aa.k_pool = st.df_k_plane(l); aa.v_pool = st.df_v_plane(l); aa.page_table = st.table();
-        aa.positions = bpos_.view(); aa.masks = bmask_.view(); aa.out = ao_.view();
+        aa.positions = bpos; aa.masks = bmask; aa.out = ao_.view();
         aa.rows = B; aa.hq = c.hq; aa.hkv = c.hkv; aa.pos0 = anchor_pos; aa.window = c.window;
         aa.page_tokens = rg.df_capacity; aa.use_mask = true; aa.window_from_pos0 = false; aa.lo_min = st.df_lo;
         MGD_TRY(k.attn_decode(s, aa));
@@ -298,23 +308,23 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
     }
     MGD_TRY(k.bf16_gemv(s, hid1, dw_->sel_hproj, hp_.view(), K, c.sel_rank, H, true));
     barrier(s);
-    MGD_TRY(k.df_top16(s, logits_.view(), K, c.vocab, top_ids_.view(), top_vals_.view(), 1.0f));
+    MGD_TRY(k.df_top16(s, logits_.view(), K, c.vocab, top_ids, top_vals, 1.0f));
     barrier(s);
-    MGD_TRY(k.softcap(s, top_vals_.view(), top_vals_.view(), K, kTopK, tcfg_.out_mult, tcfg_.softcap));
+    MGD_TRY(k.softcap(s, top_vals, top_vals, K, kTopK, tcfg_.out_mult, tcfg_.softcap));
     barrier(s);
     SelectorArgs sa{};
-    sa.cand_ids = top_ids_.view(); sa.cand_vals = top_vals_.view(); sa.hproj = hp_.view();
-    sa.pred = dw_->sel_pred; sa.succ = dw_->sel_succ; sa.picks = picks_.view(); sa.sel = sel_.view();
+    sa.cand_ids = top_ids; sa.cand_vals = top_vals; sa.hproj = hp_.view();
+    sa.pred = dw_->sel_pred; sa.succ = dw_->sel_succ; sa.picks = picks_.view(k0 * 4u, uint64_t(K) * 4u); sa.sel = sel_.view(k0 * kTopK * 4u, uint64_t(K) * kTopK * 4u);
     sa.k_rows = K; sa.rank = c.sel_rank; sa.vocab = c.vocab; sa.anchor = anchor_tok; sa.softcap = 0.0f;
     MGD_TRY(k.df_candidate_selector(s, sa));
     return Status::Ok();
 }
 
-int32_t MgDrafter::alt(uint32_t s) const noexcept {
-    if (s >= k_rows()) return -1;
-    const int32_t pick = picks()[s];
-    const float* v = sel() + uint64_t(s) * kTopK;
-    const int32_t* id = cand_ids() + uint64_t(s) * kTopK;
+int32_t MgDrafter::alt(uint32_t s, uint32_t slot) const noexcept {
+    if (s >= k_rows() || slot >= kMaxSpecBatch) return -1;
+    const int32_t pick = picks(slot)[s];
+    const float* v = sel(slot) + uint64_t(s) * kTopK;
+    const int32_t* id = cand_ids(slot) + uint64_t(s) * kTopK;
     int32_t best = -1;
     float bv = 0.0f;
     for (uint32_t j = 0; j < kTopK; ++j) {
@@ -327,11 +337,11 @@ int32_t MgDrafter::alt(uint32_t s) const noexcept {
     return best;
 }
 
-float MgDrafter::pick_prob(uint32_t s) const noexcept {
-    if (s >= k_rows()) return 0.0f;
-    const int32_t pick = picks()[s];
-    const float* v = sel() + uint64_t(s) * kTopK;
-    const int32_t* id = cand_ids() + uint64_t(s) * kTopK;
+float MgDrafter::pick_prob(uint32_t s, uint32_t slot) const noexcept {
+    if (s >= k_rows() || slot >= kMaxSpecBatch) return 0.0f;
+    const int32_t pick = picks(slot)[s];
+    const float* v = sel(slot) + uint64_t(s) * kTopK;
+    const int32_t* id = cand_ids(slot) + uint64_t(s) * kTopK;
     float mx = -INFINITY;
     for (uint32_t j = 0; j < kTopK; ++j) {
         if (std::isfinite(v[j])) mx = std::max(mx, v[j]);
@@ -347,11 +357,11 @@ float MgDrafter::pick_prob(uint32_t s) const noexcept {
     return z > 0.0 ? float(pp / z) : 0.0f;
 }
 
-float MgDrafter::alt_prob(uint32_t s) const noexcept {
-    const int32_t a = alt(s);
+float MgDrafter::alt_prob(uint32_t s, uint32_t slot) const noexcept {
+    const int32_t a = alt(s, slot);
     if (a < 0 || s >= k_rows()) return 0.0f;
-    const float* v = sel() + uint64_t(s) * kTopK;
-    const int32_t* id = cand_ids() + uint64_t(s) * kTopK;
+    const float* v = sel(slot) + uint64_t(s) * kTopK;
+    const int32_t* id = cand_ids(slot) + uint64_t(s) * kTopK;
     float mx = -INFINITY;
     for (uint32_t j = 0; j < kTopK; ++j) {
         if (std::isfinite(v[j])) mx = std::max(mx, v[j]);

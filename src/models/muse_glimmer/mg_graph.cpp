@@ -167,6 +167,7 @@ struct MuseGlimmerEngine::Impl {
     bool         batch_nax = false, prefill_drain = true, batch_spec = true, sampled_tree = true;
     // Wave 9: swiglu_nax is opt-in (DYNAMO_MG_W9_SWIGLU_NAX=1); morph_spec is ON (DYNAMO_NO_MG_W9_MORPH_SPEC=1).
     bool         swiglu_nax = false, morph_spec = false;
+    bool         batch_draft = true, multi_graft = true, pf_fuse = true;
     uint32_t     batch_nax_min = 4;  // DYNAMO_MG_W7_BATCH_NAX_MIN
     float        post_eps = 1e-8f;
     // Round 1 levers (rollbacks kEnvNo*, latched at init).
@@ -375,6 +376,9 @@ struct MuseGlimmerEngine::Impl {
         strict = cfg.strict_rows_exact;
         profile = env_on(kEnvProfile);
         fused_qkvg = !env_on(kEnvNoFusedQkvg);
+        batch_draft = !env_on(kEnvNoBatchDraft);
+        multi_graft = !env_on(kEnvNoMultiGraft);
+        pf_fuse = !env_on(kEnvNoPfFuse);
         early_reject = env_on(kEnvEarlyReject) && !env_on(kEnvNoEarlyReject);
 
         MG_TRY(MetalDevice::create(&dev));
@@ -662,15 +666,19 @@ struct MuseGlimmerEngine::Impl {
             const MgLayerWeights& L = w->layers[l];
             const bool swa = mc.full[l] == 0;
             barrier();
-            if (nax || !fused_qkvg) {
+            const NvFp4Weight qkvg[4] = {L.q, L.k, L.v, L.g};
+            const BufferView qkvg_y[4] = {sc.q.view(), sc.k.view(), sc.v.view(), sc.g.view()};
+            // Prompt passes only: verify / decode frames never carry >= 128 rows.
+            if (nax && pf_fuse && k.can_nax_qkvg(R, qkvg)) {
+                MG_TRY(k.nax_qkvg(s, sc.xn.view(), R, H, qkvg, qkvg_y));
+                ctr.pf_fused_layers += 1;
+            } else if (nax || !fused_qkvg) {
                 MG_TRY(linear(nax, sc.xn.view(), R, H, L.q, sc.q.view()));
                 MG_TRY(linear(nax, sc.xn.view(), R, H, L.k, sc.k.view()));
                 MG_TRY(linear(nax, sc.xn.view(), R, H, L.v, sc.v.view()));
                 MG_TRY(linear(nax, sc.xn.view(), R, H, L.g, sc.g.view()));
             } else {
-                const NvFp4Weight mats[4] = {L.q, L.k, L.v, L.g};
-                const BufferView ys[4] = {sc.q.view(), sc.k.view(), sc.v.view(), sc.g.view()};
-                MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, mats, ys, 4));
+                MG_TRY(k.nvfp4_gemv(s, sc.xn.view(), R, H, qkvg, qkvg_y, 4));
             }
             MG_TRY(pmark(Phase::AttnProj));
             barrier();
@@ -1026,7 +1034,7 @@ struct MuseGlimmerEngine::Impl {
     Status encode_tooth_fixup(Active& a, uint32_t pos0, uint32_t row, uint32_t d, uint32_t tap_row0) {
         const uint32_t KV = mc.kv_dim();
         const uint64_t rb = uint64_t(KV) * 2u;
-        static_cast<int32_t*>(sc.fixpos.host_ptr)[0] = static_cast<int32_t>(pos0 + d);
+        static_cast<int32_t*>(sc.fixpos.host_ptr)[d] = static_cast<int32_t>(pos0 + d);  // one entry per moved row
         const uint32_t src = pos0 + row;
         for (uint32_t l = 0; l < mc.layers; ++l) {
             Group G_{a.kv, a.st, 0, 1, pos0, true};
@@ -1042,7 +1050,7 @@ struct MuseGlimmerEngine::Impl {
                 off = uint64_t(src % rg.capacity) * rb;
             }
             if (off + rb > b.k.size) return err(ErrorCode::InvalidArgument, "fixup: source row outside the KV plane");
-            MG_TRY(kern.kv_append(*stream, b.k.slice(off, rb), b.v.slice(off, rb), b.k, b.v, b.table, sc.fixpos.view(), 1,
+            MG_TRY(kern.kv_append(*stream, b.k.slice(off, rb), b.v.slice(off, rb), b.k, b.v, b.table, sc.fixpos.view(uint64_t(d) * 4u, 4u), 1,
                                   mc.hkv, b.pt));
         }
         if (df != nullptr) {
@@ -1060,10 +1068,10 @@ struct MuseGlimmerEngine::Impl {
 
     // ---- deferred drafter ingest (2-cmdbuf spec loop) -----------------------------------------------------------
     // Encode the pending tap rows of `st` into the open frame.
-    Status encode_pending(MgSlotState& st) {
+    Status encode_pending(MgSlotState& st, uint32_t io_slot = 0) {
         if (df == nullptr || st.df_pend_rows == 0) return Status::Ok();
         const MgIngestGroup ig{&st, 0, st.df_pend_rows, st.df_pend_pos0};
-        MG_TRY(df->encode_ingest(*stream, st.df_pend.view(), st.df_pend_cap, &ig, 1, false));
+        MG_TRY(df->encode_ingest(*stream, st.df_pend.view(), st.df_pend_cap, &ig, 1, false, io_slot));
         ctr.ingest_rows += st.df_pend_rows;
         ctr.df_flushes += 1;
         st.df_pend_rows = 0;
@@ -1079,7 +1087,7 @@ struct MuseGlimmerEngine::Impl {
 
     // Keep the m accepted tap rows of the finished verify frame (an accepted #2 tooth sits in tree row `tooth_row`).
     // The GPU is idle on sc.taps here, so this is a plain host copy.
-    Status defer_taps(MgSlotState& st, uint32_t pos0, uint32_t m, uint32_t row0, bool tooth, uint32_t tooth_row) {
+    Status defer_taps(MgSlotState& st, uint32_t pos0, uint32_t m, uint32_t row0, const uint32_t* path) {
         if (st.df_pend_rows > 0 && (st.df_pend_pos0 + st.df_pend_rows != pos0 || st.df_pend_rows + m > st.df_pend_cap)) {
             MG_TRY(flush_pending(st));
         }
@@ -1090,7 +1098,7 @@ struct MuseGlimmerEngine::Impl {
         auto* dst = static_cast<uint8_t*>(st.df_pend.host_ptr);
         for (uint32_t t = 0; t < df->config().num_taps; ++t) {
             for (uint32_t r = 0; r < m; ++r) {
-                const uint32_t from = (tooth && r + 1u == m) ? tooth_row : r;
+                const uint32_t from = path[r];
                 std::memcpy(dst + (uint64_t(t) * st.df_pend_cap + st.df_pend_rows + r) * row,
                             src + (uint64_t(t) * M + row0 + from) * row, row);
             }
@@ -1165,6 +1173,8 @@ struct MuseGlimmerEngine::Impl {
         std::array<int32_t, kMaxDraftK> chain{};
         std::array<int32_t, kMaxDraftK> alt{};
         bool                            from_suffix = false, from_df = false, has_alt = false;
+        bool                            need_df = false;  // a drafter block is still to be run for this step
+        uint32_t                        max_k = 0;
         MgTreePlan                      plan{};
         MgAcceptResult                  acc{};
     };
@@ -1249,12 +1259,22 @@ struct MuseGlimmerEngine::Impl {
 
     // Draft for j.a with a tree budget of row_cap rows. j.k stays 0 when nothing can / may be drafted.
     Status spec_propose(SpecJob& j, const Oracle* oracle, uint32_t row_cap) {
+        MG_TRY(spec_propose_head(j, oracle, row_cap));
+        if (!j.need_df) return Status::Ok();
+        SpecJob* one = &j;
+        MG_TRY(spec_draft_df(&one, 1));
+        spec_propose_tail(j, 0);
+        return Status::Ok();
+    }
+
+    // Everything that needs no GPU work (oracle / MorphSpec / suffix drafts); sets j.need_df otherwise.
+    Status spec_propose_head(SpecJob& j, const Oracle* oracle, uint32_t row_cap) {
         Active& a = *j.a;
         const SamplingParams& sp = a.req.sampling;
         const bool greedy = !(sp.temperature > 0.0f);
         j.pos0 = a.pos;
         j.k = 0;
-        j.from_suffix = j.from_df = j.has_alt = false;
+        j.from_suffix = j.from_df = j.has_alt = j.need_df = false;
         j.alt.fill(-1);
         if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
         const uint32_t pos0 = a.pos;
@@ -1329,50 +1349,72 @@ struct MuseGlimmerEngine::Impl {
                 }
             }
             if (k == 0 && has_dflash_mode(spec_mode) && df != nullptr && a.st->df_end() == pos0) {
-                // one command buffer: the previous step's deferred rows, then the block that reads them
-                MG_TRY(begin());
-                Status ds = encode_pending(*a.st);
-                if (ds.ok()) ds = df->encode_block(*stream, *a.st, a.next_tok, pos0);
-                MG_TRY(end());
-                MG_TRY(ds);
-                if (profile) {
-                    prof_ms[static_cast<size_t>(Phase::Draft)] += ms_since(prof_t);
-                    prof_n[static_cast<size_t>(Phase::Draft)] += 1;
-                }
-                const uint32_t kk = std::min<uint32_t>({df->k_rows(), max_k, std::max<uint32_t>(1u, a.adaptive_k)});
-                std::array<float, kMaxDraftK> df_alt_probs{};
-                for (uint32_t s = 0; s < kk; ++s) {
-                    const int32_t p = df->picks()[s];
-                    if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
-                    chain[k] = p;
-                    if (can_use_alt) {
-                        alt[k] = df->alt(s);
-                        df_alt_probs[k] = df->alt_prob(s);
-                    }
-                    ++k;
-                }
-                from_df = k > 0;
-                j.has_alt = from_df && can_use_alt;
-                ctr.dflash_steps += from_df ? 1u : 0u;
-                if (from_df && can_use_alt && a.morph != nullptr) {
-                    std::array<int32_t, kMaxDraftK> aug_alt = alt;
-                    const uint32_t grafted = a.morph->augment_neural_comb(
-                        std::span<const int32_t>(chain.data(), k),
-                        std::span<const float>(df_alt_probs.data(), k),
-                        std::span<int32_t>(aug_alt.data(), k));
-                    if (grafted > 0u) {
-                        for (uint32_t s = 0; s < k; ++s) {
-                            if (aug_alt[s] >= 0 && static_cast<uint32_t>(aug_alt[s]) < mc.vocab &&
-                                aug_alt[s] != chain[s]) {
-                                alt[s] = aug_alt[s];
-                            }
-                        }
-                        ctr.morph_teeth_grafted += grafted;
-                    }
-                }
+                j.need_df = true;
+                j.max_k = max_k;
             }
         }
         return Status::Ok();
+    }
+
+    // One command buffer for all `n` slots: each slot's deferred rows, then the block that reads them; one wait.
+    Status spec_draft_df(SpecJob* const* js, uint32_t n) {
+        MG_TRY(begin());
+        Status ds = Status::Ok();
+        for (uint32_t i = 0; i < n && ds.ok(); ++i) {
+            Active& a = *js[i]->a;
+            if (i > 0u) stream->stage_barrier(StageBarrier::DispatchToDispatch);  // shared drafter scratch
+            ds = encode_pending(*a.st, i);
+            if (ds.ok()) ds = df->encode_block(*stream, *a.st, a.next_tok, js[i]->pos0, false, i);
+        }
+        MG_TRY(end());
+        MG_TRY(ds);
+        ctr.df_draft_frames += 1;
+        if (n > 1u) ctr.df_batched_blocks += n;
+        if (profile) {
+            prof_ms[static_cast<size_t>(Phase::Draft)] += ms_since(prof_t);
+            prof_n[static_cast<size_t>(Phase::Draft)] += 1;
+        }
+        return Status::Ok();
+    }
+
+    // Turns the drafter outputs of `io_slot` into j's chain / #2 teeth.
+    void spec_propose_tail(SpecJob& j, uint32_t io_slot) {
+        Active& a = *j.a;
+        const bool greedy = !(a.req.sampling.temperature > 0.0f);
+        const bool can_use_alt = greedy || sampled_tree;
+        std::array<int32_t, kMaxDraftK>& chain = j.chain;
+        std::array<int32_t, kMaxDraftK>& alt = j.alt;
+        uint32_t& k = j.k;
+        const uint32_t kk = std::min<uint32_t>({df->k_rows(), j.max_k, std::max<uint32_t>(1u, a.adaptive_k)});
+        std::array<float, kMaxDraftK> df_alt_probs{};
+        for (uint32_t s = 0; s < kk; ++s) {
+            const int32_t p = df->picks(io_slot)[s];
+            if (p < 0 || static_cast<uint32_t>(p) >= mc.vocab) break;
+            chain[k] = p;
+            if (can_use_alt) {
+                alt[k] = df->alt(s, io_slot);
+                df_alt_probs[k] = df->alt_prob(s, io_slot);
+            }
+            ++k;
+        }
+        j.from_df = k > 0;
+        j.has_alt = j.from_df && can_use_alt;
+        ctr.dflash_steps += j.from_df ? 1u : 0u;
+        if (j.from_df && can_use_alt && a.morph != nullptr) {
+            std::array<int32_t, kMaxDraftK> aug_alt = alt;
+            const uint32_t grafted = a.morph->augment_neural_comb(
+                std::span<const int32_t>(chain.data(), k),
+                std::span<const float>(df_alt_probs.data(), k),
+                std::span<int32_t>(aug_alt.data(), k));
+            if (grafted > 0u) {
+                for (uint32_t s = 0; s < k; ++s) {
+                    if (aug_alt[s] >= 0 && static_cast<uint32_t>(aug_alt[s]) < mc.vocab && aug_alt[s] != chain[s]) {
+                        alt[s] = aug_alt[s];
+                    }
+                }
+                ctr.morph_teeth_grafted += grafted;
+            }
+        }
     }
 
     // Build the tree of j (a single anchor row when j.k == 0) and reserve its KV rows.
@@ -1390,6 +1432,16 @@ struct MuseGlimmerEngine::Impl {
             const bool use_alt = (j.from_df || j.has_alt) && (greedy || sampled_tree);
             MG_TRY(mg_build_flat32(a.next_tok, j.chain.data(), j.k, use_alt ? j.alt.data() : nullptr,
                                    std::max(max_rows, j.k + 1u), &j.plan));
+            // MorphSpec branches fill the rows the comb left free. Greedy only (Mode B consumes its random stream by
+            // tree shape); no deeper than the chain, so a step never emits more than the chain allows.
+            if (multi_graft && greedy && a.morph != nullptr && j.plan.rows < max_rows) {
+                std::array<armature::cache::MorphGraft, 4> branches{};
+                const std::array<int32_t, 1> first{j.chain[0]};
+                const uint32_t nb = a.morph->propose_multi_grafts(branches, std::min<uint32_t>(j.k, 8u), first);
+                ctr.graft_rows += mg_append_grafts(&j.plan,
+                                                   std::span<const armature::cache::MorphGraft>(branches.data(), nb),
+                                                   max_rows, j.k, mc.vocab);
+            }
         }
         a.kv->seq_len = j.pos0;
         MG_TRY(mgr->ensure_capacity(*a.kv, j.pos0 + j.plan.rows));
@@ -1463,10 +1515,13 @@ struct MuseGlimmerEngine::Impl {
         const uint32_t m = acc.m;
         bool committed = false;
         if (two_cmdbuf) {
-            bool fixed = !acc.tooth;
-            if (acc.tooth) MG_TRY(host_tooth_fixup(a, pos0, acc.path[m - 1u], m - 1u, &fixed));
+            // Ascending order is safe: path[] increases strictly with path[i] >= i, so no later source is overwritten.
+            bool fixed = true;
+            for (uint32_t i = 1; i < m && fixed; ++i) {
+                if (acc.path[i] != i) MG_TRY(host_tooth_fixup(a, pos0, acc.path[i], i, &fixed));
+            }
             if (fixed) {
-                if (df != nullptr) MG_TRY(defer_taps(*a.st, pos0, m, j.row0, acc.tooth, acc.path[m - 1u]));
+                if (df != nullptr) MG_TRY(defer_taps(*a.st, pos0, m, j.row0, acc.path.data()));
                 committed = true;
             }
         }
@@ -1474,7 +1529,9 @@ struct MuseGlimmerEngine::Impl {
             if (df != nullptr) MG_TRY(flush_pending(*a.st));
             MG_TRY(begin());
             Status cs = Status::Ok();
-            if (acc.tooth) cs = encode_tooth_fixup(a, pos0, acc.path[m - 1u], m - 1u, j.row0);
+            for (uint32_t i = 1; i < m && cs.ok(); ++i) {
+                if (acc.path[i] != i) cs = encode_tooth_fixup(a, pos0, acc.path[i], i, j.row0);
+            }
             if (cs.ok() && df != nullptr) {
                 const MgIngestGroup ig{a.st, j.row0, m, pos0};
                 cs = df->encode_ingest(*stream, sc.taps.view(), M, &ig, 1, false);
@@ -1513,6 +1570,8 @@ struct MuseGlimmerEngine::Impl {
         ctr.spec_drafted += k;
         ctr.spec_accepted += accepted;
         ctr.tooth_accepts += acc.tooth ? 1u : 0u;
+        ctr.graft_accepts +=
+            (j.plan.graft_begin != 0u && acc.path[m - 1u] >= j.plan.graft_begin) ? 1u : 0u;
         return Status::Ok();
     }
 
@@ -1576,13 +1635,25 @@ struct MuseGlimmerEngine::Impl {
         *did = false;
         const uint32_t row_cap = kMaxStepRows / B;
         std::array<SpecJob, kMaxSpecBatch> jobs{};
+        std::array<SpecJob*, kMaxSpecBatch> pend{};
+        uint32_t n_pend = 0;
         bool any = false;
         for (uint32_t b = 0; b < B; ++b) {
             if (acts[b]->pos >= max_len) return Status::Ok();  // decode_core reports the overflow
             jobs[b].a = acts[b];
-            MG_TRY(spec_propose(jobs[b], oracles != nullptr ? &oracles[b] : nullptr, row_cap));
-            any = any || jobs[b].k > 0;
+            const Oracle* oc = oracles != nullptr ? &oracles[b] : nullptr;
+            if (batch_draft) {
+                MG_TRY(spec_propose_head(jobs[b], oc, row_cap));
+                if (jobs[b].need_df) pend[n_pend++] = &jobs[b];
+            } else {
+                MG_TRY(spec_propose(jobs[b], oc, row_cap));
+            }
         }
+        if (n_pend > 0u) {
+            MG_TRY(spec_draft_df(pend.data(), n_pend));
+            for (uint32_t i = 0; i < n_pend; ++i) spec_propose_tail(*pend[i], i);
+        }
+        for (uint32_t b = 0; b < B; ++b) any = any || jobs[b].k > 0;
         if (!any) return Status::Ok();
         Frame F;
         F.ng = B;
@@ -2145,7 +2216,7 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
     out->gen_tokens.push_back(first);
     a.next_tok = first;
     a.gen = 1;
-    if (o.spec && I.spec_mode != SpecMode::Off && o.oracle.empty()) {
+    if (o.spec && I.spec_mode != SpecMode::Off) {  // oracle drafts still get MorphSpec grafts
         I.init_active_drafter(a, ids.data(), P);
         I.ingest_active_committed(a, &first, 1);
     }

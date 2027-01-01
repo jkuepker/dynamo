@@ -947,9 +947,12 @@ kernel void nc_mxfp4_moe_nax_stage2_w7(
 //    * Uses the EXACT same `16 x 64 x 64` `matmul2d` op and K-loop order as Wave 9 `BM = 64` -> 0-bit identical!
 //    * Uses packed pair windows (`ir = (m0 + r) - p_base`) so `inter_u2` packs densely with zero tile padding
 //      (cutting 1K windows from 8 -> 3 and 4K windows from 15 -> 11) and coalesced `inter_u2` access!
-//    * 24.5 KiB TG SRAM (`sW[2][4096]` + `sA[4096]` + `s_pair[128]`), 64 FP32 accumulators/thread (zero spills).
+//    * `TM = 128`: 24 KiB TG SRAM (`sW[2][4096]` + `sA[4096]`), 64 FP32 accumulators/thread (zero spills).
+//    * Round 2 `TM = 256` (8 SGs, rollback `DYNAMO_NO_NC_R2_MOE_MLOOP=1`): 4 x 64 M-tiles share one W decode; each SG
+//      still owns two 16-row slices, so accumulators stay at 64 FP32/thread. TG memory is 16 + 16 = 32 KiB.
 // ---------------------------------------------------------------------------------------------------------
-kernel void nc_mxfp4_moe_nax_stage1_wreuse(
+template <uint TM>
+[[kernel]] void nc_mxfp4_moe_nax_stage1_wreuse_t(
     device const ushort*  x_bf16       [[buffer(0)]],
     device const uchar*   w1_blk       [[buffer(1)]],
     device const uchar*   w1_scl       [[buffer(2)]],
@@ -966,8 +969,7 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
     uint                  lane         [[thread_index_in_simdgroup]])
 {
     threadgroup bfloat sW[2][64 * 64];  // 16 KiB
-    threadgroup bfloat sA[64 * 64];     //  8 KiB (4 disjoint [16 x 64] per-SG slices)
-    threadgroup uint   s_pair[128];     // 0.5 KiB
+    threadgroup bfloat sA[(TM / 2u) * 64u];  // one [16 x 64] slice per SG (TM / 32 SGs)
 
     uint ti     = tg.y;
     uint p_base = 0u;
@@ -982,7 +984,7 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
     const uint  eid   = tile.x;
     const uint  m0    = tile.y;
     const uint  m_end = offs[eid + 1u];
-    const uint  m_cnt = (m_end > m0) ? min(NC_MOE_NAX_TILE_M_WREUSE, m_end - m0) : 0u;
+    const uint  m_cnt = (m_end > m0) ? min(TM, m_end - m0) : 0u;
     const uint  n0    = tg.x * 64u;
     if (n0 >= p.n_inter || m_cnt == 0u) return;
 
@@ -990,14 +992,14 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
     const uint  nb           = K >> 5;
     const ulong exp_row_base = ulong(eid) * p.n_inter;
 
-    s_pair[tid] = (tid < m_cnt) ? sorted_pairs[m0 + tid] : 0xFFFFFFFFu;
-    nc_mxfp4_decode_tile64x64(sW[0], w1_blk, w1_scl, exp_row_base, n0, p.n_inter, nb, 0u, tid);
+    // The decoder partitions one tile over 128 threads; a wider threadgroup shares that single decode.
+    if (tid < 128u) nc_mxfp4_decode_tile64x64(sW[0], w1_blk, w1_scl, exp_row_base, n0, p.n_inter, nb, 0u, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sg_m0 = sg * 16u;
     const uint rows0 = (sg_m0 < m_cnt) ? min(16u, m_cnt - sg_m0) : 0u;
     const bool live0 = rows0 > 0u;
-    const uint sg_m1 = 64u + sg * 16u;
+    const uint sg_m1 = TM / 2u + sg * 16u;
     const uint rows1 = (sg_m1 < m_cnt) ? min(16u, m_cnt - sg_m1) : 0u;
     const bool live1 = rows1 > 0u;
     threadgroup bfloat* sA_sg = sA + sg * (16u * 64u);
@@ -1020,7 +1022,7 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
     for (uint b0 = 0u; b0 < nb; b0 += 2u, s ^= 1u) {
         const uint k0 = b0 * 32u;
         if (b0 + 2u < nb) {
-            nc_mxfp4_decode_tile64x64(sW[s ^ 1u], w1_blk, w1_scl, exp_row_base, n0, p.n_inter, nb, b0 + 2u, tid);
+            if (tid < 128u) nc_mxfp4_decode_tile64x64(sW[s ^ 1u], w1_blk, w1_scl, exp_row_base, n0, p.n_inter, nb, b0 + 2u, tid);
         }
         tw_t tW(sW[s], extents<int, 64, 64>());
         if (live0) {
@@ -1030,7 +1032,7 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
                 const uint q     = u & 7u;
                 threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(sA_sg + r_loc * 64u + q * 8u);
                 if (r_loc < rows0) {
-                    const uint tok = s_pair[sg_m0 + r_loc] / p.topk;
+                    const uint tok = sorted_pairs[m0 + sg_m0 + r_loc] / p.topk;
                     *dst = *reinterpret_cast<device const uint4*>(x_bf16 + ulong(tok) * K + k0 + q * 8u);
                 } else {
                     *dst = uint4(0u);
@@ -1047,7 +1049,7 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
                 const uint q     = u & 7u;
                 threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(sA_sg + r_loc * 64u + q * 8u);
                 if (r_loc < rows1) {
-                    const uint tok = s_pair[sg_m1 + r_loc] / p.topk;
+                    const uint tok = sorted_pairs[m0 + sg_m1 + r_loc] / p.topk;
                     *dst = *reinterpret_cast<device const uint4*>(x_bf16 + ulong(tok) * K + k0 + q * 8u);
                 } else {
                     *dst = uint4(0u);
@@ -1090,7 +1092,8 @@ kernel void nc_mxfp4_moe_nax_stage1_wreuse(
     }
 }
 
-kernel void nc_mxfp4_moe_nax_stage2_wreuse(
+template <uint TM>
+[[kernel]] void nc_mxfp4_moe_nax_stage2_wreuse_t(
     device const ushort2* inter_u2     [[buffer(0)]],
     device const uchar*   w2_blk       [[buffer(1)]],
     device const uchar*   w2_scl       [[buffer(2)]],
@@ -1107,8 +1110,7 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
     uint                  lane         [[thread_index_in_simdgroup]])
 {
     threadgroup bfloat sW[2][64 * 64];  // 16 KiB
-    threadgroup bfloat sA[64 * 64];     //  8 KiB (4 disjoint [16 x 64] per-SG slices)
-    threadgroup uint   s_pair[128];     // 0.5 KiB
+    threadgroup bfloat sA[(TM / 2u) * 64u];  // one [16 x 64] slice per SG (TM / 32 SGs)
 
     uint ti     = tg.y;
     uint p_base = 0u;
@@ -1123,7 +1125,7 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
     const uint  eid   = tile.x;
     const uint  m0    = tile.y;
     const uint  m_end = offs[eid + 1u];
-    const uint  m_cnt = (m_end > m0) ? min(NC_MOE_NAX_TILE_M_WREUSE, m_end - m0) : 0u;
+    const uint  m_cnt = (m_end > m0) ? min(TM, m_end - m0) : 0u;
     const uint  n0    = tg.x * 64u;
     if (n0 >= p.k_in || m_cnt == 0u) return;
 
@@ -1131,14 +1133,14 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
     const uint  nb           = K >> 5;
     const ulong exp_row_base = ulong(eid) * p.k_in;
 
-    s_pair[tid] = (tid < m_cnt) ? sorted_pairs[m0 + tid] : 0xFFFFFFFFu;
-    nc_mxfp4_decode_tile64x64(sW[0], w2_blk, w2_scl, exp_row_base, n0, p.k_in, nb, 0u, tid);
+    // The decoder partitions one tile over 128 threads; a wider threadgroup shares that single decode.
+    if (tid < 128u) nc_mxfp4_decode_tile64x64(sW[0], w2_blk, w2_scl, exp_row_base, n0, p.k_in, nb, 0u, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint sg_m0 = sg * 16u;
     const uint rows0 = (sg_m0 < m_cnt) ? min(16u, m_cnt - sg_m0) : 0u;
     const bool live0 = rows0 > 0u;
-    const uint sg_m1 = 64u + sg * 16u;
+    const uint sg_m1 = TM / 2u + sg * 16u;
     const uint rows1 = (sg_m1 < m_cnt) ? min(16u, m_cnt - sg_m1) : 0u;
     const bool live1 = rows1 > 0u;
     threadgroup bfloat* sA_sg = sA + sg * (16u * 64u);
@@ -1163,7 +1165,7 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
     for (uint b0 = 0u; b0 < nb; b0 += 2u, s ^= 1u) {
         const uint k0 = b0 * 32u;
         if (b0 + 2u < nb) {
-            nc_mxfp4_decode_tile64x64(sW[s ^ 1u], w2_blk, w2_scl, exp_row_base, n0, p.k_in, nb, b0 + 2u, tid);
+            if (tid < 128u) nc_mxfp4_decode_tile64x64(sW[s ^ 1u], w2_blk, w2_scl, exp_row_base, n0, p.k_in, nb, b0 + 2u, tid);
         }
         tw_t tW(sW[s], extents<int, 64, 64>());
         if (live0) {
@@ -1256,7 +1258,7 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
             const uint n = n0 + uint(c[0]);
             const uint r = sg_m0 + uint(c[1]);
             if (r >= m_cnt || n >= p.k_in) continue;
-            const uint pr = s_pair[r];
+            const uint pr = sorted_pairs[m0 + r];
             part[ulong(pr) * p.k_in + n] = acc0[i];
         }
     }
@@ -1268,8 +1270,17 @@ kernel void nc_mxfp4_moe_nax_stage2_wreuse(
             const uint n = n0 + uint(c[0]);
             const uint r = sg_m1 + uint(c[1]);
             if (r >= m_cnt || n >= p.k_in) continue;
-            const uint pr = s_pair[r];
+            const uint pr = sorted_pairs[m0 + r];
             part[ulong(pr) * p.k_in + n] = acc1[i];
         }
     }
 }
+
+template [[host_name("nc_mxfp4_moe_nax_stage1_wreuse")]] [[kernel]]
+decltype(nc_mxfp4_moe_nax_stage1_wreuse_t<128u>) nc_mxfp4_moe_nax_stage1_wreuse_t<128u>;
+template [[host_name("nc_mxfp4_moe_nax_stage1_wreuse256")]] [[kernel]]
+decltype(nc_mxfp4_moe_nax_stage1_wreuse_t<256u>) nc_mxfp4_moe_nax_stage1_wreuse_t<256u>;
+template [[host_name("nc_mxfp4_moe_nax_stage2_wreuse")]] [[kernel]]
+decltype(nc_mxfp4_moe_nax_stage2_wreuse_t<128u>) nc_mxfp4_moe_nax_stage2_wreuse_t<128u>;
+template [[host_name("nc_mxfp4_moe_nax_stage2_wreuse256")]] [[kernel]]
+decltype(nc_mxfp4_moe_nax_stage2_wreuse_t<256u>) nc_mxfp4_moe_nax_stage2_wreuse_t<256u>;

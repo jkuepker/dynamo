@@ -113,6 +113,10 @@ public:
     bool           mtp_enabled() const noexcept { return mtp_enabled_; }
     uint32_t       mtp_depth() const noexcept { return mtp_depth_; }
     uint32_t       spec_depth() const noexcept { return spec_depth_; }
+    // Deepest train-free draft a single sequence may verify (`spec_depth()` unless R2 deep drafting is on).
+    uint32_t       verify_depth() const noexcept { return verify_depth_; }
+    // Regular prefill chunk; `max_tokens()` adds the tail a templated prompt may carry on top of it.
+    uint32_t       prefill_base() const noexcept { return prefill_base_; }
     const NcConfig& config() const noexcept { return cfg_; }
     const NcWeights& weights() const noexcept { return *weights_; }
     NcStatePool&    state_pool() noexcept { return *pool_; }
@@ -187,6 +191,8 @@ private:
     bool     mtp_enabled_     = false;
     uint32_t mtp_depth_       = 0;
     uint32_t spec_depth_      = 0;
+    uint32_t verify_depth_    = 0;
+    uint32_t prefill_base_    = 0;
 
     // Pre-allocated activation workspace (zero runtime allocations)
     MetalBuffer ws_streams_;

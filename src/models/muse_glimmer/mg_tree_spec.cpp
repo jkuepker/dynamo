@@ -44,6 +44,34 @@ Status mg_build_flat32(int32_t anchor, const int32_t* chain, uint32_t k, const i
     return Status::Ok();
 }
 
+uint32_t mg_append_grafts(MgTreePlan* p, std::span<const armature::cache::MorphGraft> branches, uint32_t max_rows,
+                          uint32_t max_depth, uint32_t vocab) noexcept {
+    if (p == nullptr || p->rows == 0 || p->graft_begin != 0) return 0u;
+    const uint32_t cap = std::min<uint32_t>(max_rows, kMaxTreeRows);
+    const uint32_t first = p->rows;
+    for (const armature::cache::MorphGraft& b : branches) {
+        const uint32_t len = std::min<uint32_t>({b.length, max_depth, kMaxDraftK, armature::cache::MorphGraft::kMaxDepth});
+        if (len == 0u || p->rows >= cap) continue;
+        bool taken = false;
+        for (uint32_t r = 1; r < p->rows; ++r) taken = taken || (p->parent[r] == 0 && p->token[r] == b.tokens[0]);
+        if (taken) continue;
+        uint32_t par = 0;
+        for (uint32_t d = 0; d < len && p->rows < cap; ++d) {
+            const int32_t t = b.tokens[d];
+            if (t < 0 || static_cast<uint32_t>(t) >= vocab) break;
+            const uint32_t r = p->rows++;
+            p->token[r]  = t;
+            p->depth[r]  = d + 1u;
+            p->parent[r] = static_cast<int32_t>(par);
+            p->mask[r]   = p->mask[par] | (1u << r);
+            par = r;
+        }
+    }
+    const uint32_t added = p->rows - first;
+    if (added > 0u) p->graft_begin = first;
+    return added;
+}
+
 bool mg_plan_valid(const MgTreePlan& p) noexcept {
     if (p.rows == 0 || p.rows > kMaxTreeRows || p.chain + 1 > p.rows || p.chain > kMaxDraftK) return false;
     if (p.parent[0] != -1 || p.depth[0] != 0 || p.mask[0] != 1u) return false;
@@ -53,6 +81,13 @@ bool mg_plan_valid(const MgTreePlan& p) noexcept {
         if (p.depth[r] != p.depth[par] + 1u) return false;
         if (p.mask[r] != (p.mask[par] | (1u << r))) return false;                // ancestors + self
         const bool chain_row = r <= p.chain;
+        if (p.graft_begin != 0u && r >= p.graft_begin) {
+            if (r <= p.chain || (par != 0 && static_cast<uint32_t>(par) < p.graft_begin)) return false;
+            for (uint32_t c = 1; c < r; ++c) {
+                if (p.parent[c] == par && p.token[c] == p.token[r]) return false;  // siblings are distinct
+            }
+            continue;
+        }
         if (chain_row && (static_cast<uint32_t>(par) != r - 1u || p.depth[r] != r)) return false;
         if (!chain_row) {
             if (static_cast<uint32_t>(par) >= p.chain + 1u) return false;        // teeth hang off the chain
@@ -62,7 +97,8 @@ bool mg_plan_valid(const MgTreePlan& p) noexcept {
     }
     for (uint32_t r = 0; r < p.rows; ++r) {
         for (uint32_t c = 0; c < p.rows; ++c) {
-            if (p.parent[c] == static_cast<int32_t>(r) && r > p.chain) return false;  // teeth are leaves
+            const bool graft_parent = p.graft_begin != 0u && r >= p.graft_begin;
+            if (p.parent[c] == static_cast<int32_t>(r) && r > p.chain && !graft_parent) return false;  // teeth are leaves
         }
     }
     return true;
@@ -88,14 +124,22 @@ MgAcceptResult mg_accept_greedy(const MgTreePlan& p, const int32_t* target) noex
                 }
             }
         }
+        if (next < 0 && p.graft_begin != 0u) {
+            for (uint32_t r = std::max(p.graft_begin, cur + 1u); r < p.rows; ++r) {
+                if (p.parent[r] == static_cast<int32_t>(cur) && p.token[r] == want) {
+                    next = static_cast<int32_t>(r);
+                    break;
+                }
+            }
+        }
         if (next < 0) break;
         a.emit[m - 1] = p.token[next];
         a.path[m] = static_cast<uint32_t>(next);
         ++m;
         cur = static_cast<uint32_t>(next);
         if (cur > p.chain) {
-            a.tooth = true;
-            break;  // teeth are leaves
+            a.tooth = true;  // off-chain accept: its KV rows must move to their logical slots
+            if (p.graft_begin == 0u || cur < p.graft_begin) break;  // teeth are leaves
         }
     }
     a.emit[m - 1] = target[cur];

@@ -503,6 +503,77 @@ kernel void mg_nvfp4_nax_bf16_lut_reuse_bm128(MG_NAX_ARGS(bfloat), uint sg [[sim
     mg_nax_reuse<32, 64, 4>(x, w, s, y, rscale, p, tg, wt, tid, sg);
 }
 
+// Round 2 fused q | k | v | g prompt-pass kernel (`DYNAMO_NO_MG_R2_PF_FUSE=1` rollback). One 256-thread group owns a
+// 64-column N tile and 128 rows of M: 8 simdgroups = 4 matrices x 2 row blocks of 64, so the four matrices read the
+// same activation rows at the same time. K chunk (64), weight reuse (128 rows) and FP32 accumulation match
+// `..._lut_reuse_bm128`. TG memory = 4 x [64 x 64] bfloat = 32 KiB, single-buffered (two barriers per K chunk).
+// A matrix with fewer columns than the widest one idles on the out-of-range N tiles.
+// Buffers: 0 X | 1..8 (W, S) x 4 | 9..12 Y x 4 | 13 params[4]. Grid (ceil(max n / 64), ceil(m / 128)).
+kernel void mg_nvfp4_nax_qkvg_bm128(
+    device bfloat*            x   [[buffer(0)]],
+    device const uchar*       w0  [[buffer(1)]],
+    device const uchar*       s0  [[buffer(2)]],
+    device const uchar*       w1  [[buffer(3)]],
+    device const uchar*       s1  [[buffer(4)]],
+    device const uchar*       w2  [[buffer(5)]],
+    device const uchar*       s2  [[buffer(6)]],
+    device const uchar*       w3  [[buffer(7)]],
+    device const uchar*       s3  [[buffer(8)]],
+    device void*              y0  [[buffer(9)]],
+    device void*              y1  [[buffer(10)]],
+    device void*              y2  [[buffer(11)]],
+    device void*              y3  [[buffer(12)]],
+    constant MgNaxGemmParams* p   [[buffer(13)]],
+    uint2                     tg  [[threadgroup_position_in_grid]],
+    uint                      tid [[thread_index_in_threadgroup]],
+    uint                      sg  [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint TILE = uint(kMgBN) * uint(kMgBK);
+    threadgroup bfloat wt[4u * TILE];
+
+    const uint n0 = tg.x * uint(kMgBN);
+    const uint m0 = tg.y * 128u + (sg >> 2) * 64u;
+    const uint mat = sg & 3u;
+    const uint K = p[0].k;
+    const int  mrows = m0 < p[0].m ? int(min(64u, p[0].m - m0)) : 0;
+    const bool live = mrows > 0 && n0 < p[mat].n;
+    const uint nc0 = n0 < p[0].n ? min(uint(kMgBN), p[0].n - n0) : 0u;
+    const uint nc1 = n0 < p[1].n ? min(uint(kMgBN), p[1].n - n0) : 0u;
+    const uint nc2 = n0 < p[2].n ? min(uint(kMgBN), p[2].n - n0) : 0u;
+    const uint nc3 = n0 < p[3].n ? min(uint(kMgBN), p[3].n - n0) : 0u;
+
+    constexpr auto desc = matmul2d_descriptor(64, kMgBN, kMgBK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ta = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using tw = tensor<threadgroup bfloat, extents<int, kMgBK, kMgBN>, tensor_inline>;
+    auto acc = op.template get_destination_cooperative_tensor<ta, tw, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    device bfloat* xb = x + ulong(live ? m0 : 0u) * p[0].x_stride;
+
+    for (uint k0 = 0u; k0 < K; k0 += uint(kMgBK)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mg_nax_decode_w64(wt,             w0, s0, K, n0, nc0, k0, tid, 256u);
+        mg_nax_decode_w64(wt + TILE,      w1, s1, K, n0, nc1, k0, tid, 256u);
+        mg_nax_decode_w64(wt + 2u * TILE, w2, s2, K, n0, nc2, k0, tid, 256u);
+        mg_nax_decode_w64(wt + 3u * TILE, w3, s3, K, n0, nc3, k0, tid, 256u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live) {
+            tw tW(wt + mat * TILE, extents<int, kMgBK, kMgBN>(), array<int, 2>{1, kMgBK});
+            ta tA(xb + k0, dextents<int, 2>(kMgBK, mrows), array<int, 2>{1, int(p[0].x_stride)});
+            op.run(tA, tW, acc);
+        }
+    }
+    if (live) {
+        device void* y = mat == 0u ? y0 : (mat == 1u ? y1 : (mat == 2u ? y2 : y3));
+        // use_rscale == 0 on this path: the rscale argument is never read.
+        mg_nax_epilogue(acc, y, reinterpret_cast<device const float*>(y), p[mat], m0, n0);
+    }
+}
+
 // Wave 10: the bm128 schedule (double-buffered, one barrier per K chunk) with the ALU weight decode.
 kernel void mg_nvfp4_nax_bf16_alu_db_bm128(MG_NAX_ARGS(bfloat), uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup bfloat wt[2 * MG_NAX_BN * MG_NAX_BK];
