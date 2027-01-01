@@ -712,24 +712,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- 11. Wave 9 Phase 2B MorphSpecDrafter (DYNAMO_MG_W9_MORPH_SPEC=1): 0-bit T = 0 spec == off -----------------
+    // ---- 11. Wave 9 Phase 2B MorphSpecDrafter (default ON): 0-bit T = 0 spec == off -----------------
     {
         struct ScopedEnv {
             const char* k;
             ScopedEnv(const char* name, const char* val) : k(name) { ::setenv(k, val, 1); }
             ~ScopedEnv() { ::unsetenv(k); }
         };
-        ::unsetenv("DYNAMO_MG_W9_MORPH_SPEC");
         ::unsetenv("DYNAMO_NO_MG_W9_MORPH_SPEC");
-        CHECK(!eng->morph_spec_enabled());
         {
-            ScopedEnv on("DYNAMO_MG_W9_MORPH_SPEC", "1");
             ScopedEnv no("DYNAMO_NO_MG_W9_MORPH_SPEC", "1");
             auto disabled = make_engine(fx, SpecMode::SuffixOnly, true, 256, false, 2);
             CHECK(disabled && !disabled->morph_spec_enabled());
         }
 
-        ScopedEnv on("DYNAMO_MG_W9_MORPH_SPEC", "1");
+        // default ON since Round 1
         auto off   = make_engine(fx, SpecMode::Off, true, 256, false, 4);
         auto sfx   = make_engine(fx, SpecMode::SuffixOnly, true, 256, false, 4);
         auto df2   = make_engine(fx, SpecMode::DFlash2, true, 256, false, 4);
@@ -810,7 +807,7 @@ int main(int argc, char** argv) {
             const auto g_sfx  = serve_one(*sfx);
             const auto g_sdf2 = serve_one(*sdf2);
             CHECK(g_sfx == g_off && g_sdf2 == g_off);
-            std::printf("  MorphSpec (DYNAMO_MG_W9_MORPH_SPEC=1): 0-bit off == suffix == dflash2 == suffix+dflash2 "
+            std::printf("  MorphSpec (default ON): 0-bit off == suffix == dflash2 == suffix+dflash2 "
                         "(early_reject off/on + L2 corpus)\n");
         }
     }

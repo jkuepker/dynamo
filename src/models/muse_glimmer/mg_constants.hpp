@@ -59,6 +59,12 @@ inline constexpr const char* kEnvNoV2Prefill  = "DYNAMO_NO_MG_V2_PREFILL";    //
 // GPU round trip per 96 tokens (lm_head is only ~1.5% of the profile). NO_ overrides the opt-in.
 inline constexpr const char* kEnvEarlyReject   = "DYNAMO_MG_EARLY_REJECT_LM";
 inline constexpr const char* kEnvNoEarlyReject = "DYNAMO_NO_MG_EARLY_REJECT_LM";
+// Round 1 rollbacks (latched at engine init).
+inline constexpr const char* kEnvNoWindowIngest = "DYNAMO_NO_MG_R1_WINDOW_INGEST";  // ingest all rows, AllToAll taps
+inline constexpr const char* kEnvNoNaxDraft     = "DYNAMO_NO_MG_R1_NAX_DRAFT";      // SIMT GEMV drafter block
+inline constexpr const char* kEnvNo2CmdBuf      = "DYNAMO_NO_MG_R1_2CMDBUF";        // eager commit + ingest cmdbuf
+inline constexpr const char* kEnvNoC4Fix        = "DYNAMO_NO_MG_R1_C4_FIX";         // Wave 7 batched-spec gate
+inline constexpr const char* kEnvNoMorphSpec    = "DYNAMO_NO_MG_W9_MORPH_SPEC";     // suffix-automaton drafts
 inline constexpr const char* kEnvProfile      = "DYNAMO_MG_PROFILE";         // per-phase timing breakdown
 
 // Per-phase profile buckets (DYNAMO_MG_PROFILE=1).

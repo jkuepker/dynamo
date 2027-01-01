@@ -175,6 +175,17 @@ Status MgDrafter::encode_ingest(MetalCommandStream& s, const BufferView& taps, u
     return Status::Ok();
 }
 
+Status MgDrafter::block_linear(MetalCommandStream& s, const BufferView& x, uint32_t rows, const NvFp4Weight* mats,
+                               const BufferView* ys, uint32_t n_mats, bool out_f32) {
+    if (nax_block_ && (mats[0].k % MG_NAX_BK) == 0) {
+        for (uint32_t i = 0; i < n_mats; ++i) {  // independent outputs: no barrier between matrices
+            MGD_TRY(mg_linear(*k_, s, true, x, rows, mats[i].k, mats[i], ys[i], 0, out_f32));
+        }
+        return Status::Ok();
+    }
+    return k_->nvfp4_gemv(s, x, rows, 0, mats, ys, n_mats, out_f32);
+}
+
 Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t anchor_tok, uint32_t anchor_pos,
                                bool collect) {
     const MgDraftConfig& c = cfg_;
@@ -213,7 +224,7 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
         {
             const NvFp4Weight mats[3] = {L.q, L.k, L.v};
             const BufferView ys[3] = {q_.view(), kk_.view(), vv_.view()};
-            MGD_TRY(k.nvfp4_gemv(s, c_.view(), B, H, mats, ys, 3));
+            MGD_TRY(block_linear(s, c_.view(), B, mats, ys, 3));
         }
         barrier(s);
         MGD_TRY(k.qk_norm_rope(s, q_.view(), q_.view(), bpos_.view(), B, c.hq, QkNorm::Weighted, 1.0f, true,
@@ -231,7 +242,10 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
         aa.page_tokens = rg.df_capacity; aa.use_mask = true; aa.window_from_pos0 = false; aa.lo_min = st.df_lo;
         MGD_TRY(k.attn_decode(s, aa));
         barrier(s);
-        MGD_TRY(k.nvfp4_gemv(s, ao_.view(), B, L.o, o_.view()));
+        {
+            const BufferView y = o_.view();
+            MGD_TRY(block_linear(s, ao_.view(), B, &L.o, &y, 1));
+        }
         barrier(s);
         // x' = x + conv(o, branch 1); n = Standard(x', post_attention_layernorm) from the unrounded sum.
         DynConvArgs cb{};
@@ -251,12 +265,15 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
         {
             const NvFp4Weight mats[2] = {L.gate, L.up};
             const BufferView ys[2] = {mg_.view(), mu_.view()};
-            MGD_TRY(k.nvfp4_gemv(s, c_.view(), B, H, mats, ys, 2));
+            MGD_TRY(block_linear(s, c_.view(), B, mats, ys, 2));
         }
         barrier(s);
         MGD_TRY(k.swiglu(s, mg_.view(), mu_.view(), act_.view(), B, c.inter));
         barrier(s);
-        MGD_TRY(k.nvfp4_gemv(s, act_.view(), B, L.down, md_.view()));
+        {
+            const BufferView y = md_.view();
+            MGD_TRY(block_linear(s, act_.view(), B, &L.down, &y, 1));
+        }
         barrier(s);
         const bool last = l + 1u == c.layers;
         DynConvArgs cd{};
@@ -275,7 +292,10 @@ Status MgDrafter::encode_block(MetalCommandStream& s, MgSlotState& st, int32_t a
     barrier(s);
     // Candidates: raw lm_head logits of rows 1..B-1 -> top-16 (raw order) -> softcap(raw * mult) on the 16.
     const BufferView hid1 = hidden_.view(uint64_t(H) * 2u, uint64_t(K) * H * 2u);
-    MGD_TRY(k.nvfp4_gemv(s, hid1, K, tw_->lm_head, logits_.view(), true));
+    {
+        const BufferView y = logits_.view();
+        MGD_TRY(block_linear(s, hid1, K, &tw_->lm_head, &y, 1, true));
+    }
     MGD_TRY(k.bf16_gemv(s, hid1, dw_->sel_hproj, hp_.view(), K, c.sel_rank, H, true));
     barrier(s);
     MGD_TRY(k.df_top16(s, logits_.view(), K, c.vocab, top_ids_.view(), top_vals_.view(), 1.0f));
