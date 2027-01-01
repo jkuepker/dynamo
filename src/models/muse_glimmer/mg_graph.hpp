@@ -89,6 +89,9 @@ struct MgCounters {
     uint64_t df_deferred_rows = 0, df_flushes = 0;     // 2-cmdbuf loop: rows held back / ingests of them
     uint64_t early_reject_steps = 0, early_reject_rows_saved = 0;  // verify steps that skipped >= 1 lm_head row
     uint64_t morph_steps = 0, morph_teeth_grafted = 0, morph_verify_learned = 0, morph_corpus_pubs = 0;
+    uint64_t df_draft_frames = 0, df_batched_blocks = 0;  // draft command buffers / blocks that shared one
+    uint64_t graft_rows = 0, graft_accepts = 0;           // MorphSpec branch rows verified / steps accepted on one
+    uint64_t pf_fused_layers = 0;                         // layer passes that took the fused q | k | v | g kernel
 };
 
 class MuseGlimmerEngine final : public Engine {

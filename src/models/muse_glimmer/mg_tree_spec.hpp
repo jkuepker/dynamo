@@ -11,8 +11,9 @@
 //
 // Greedy acceptance walks from row 0: the child whose token equals the target argmax of the current row (chain child
 // first, then the tooth) is accepted; the walk ends at a leaf or a miss, and the target argmax of the last accepted
-// row is the bonus token. An accepted tooth is the only non-contiguous row: the commit moves its KV (+ drafter tap)
-// row from slot pos0 + row to pos0 + depth.
+// row is the bonus token. Teeth and graft rows are the non-contiguous ones: the commit moves the KV (+ drafter tap)
+// row of every accepted path row whose slot pos0 + row differs from pos0 + depth, in ascending depth.
+// Greedy trees may append MorphSpec graft branches after the teeth (`mg_append_grafts`), in the rows the comb left.
 //
 // Mode B (T > 0, sampled_spec): full flat32 `#1+#2` comb trees (or chain-only when rolled back via
 // DYNAMO_NO_MG_W7_SAMPLED_TREE=1) with deterministic point-mass proposals (top-2 argmax DFlash-2 picks / suffix
@@ -22,6 +23,7 @@
 
 #include "mg_constants.hpp"
 
+#include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 #include "dynamo/types.hpp"
 
@@ -40,7 +42,14 @@ struct MgTreePlan {
     std::array<int32_t, kMaxTreeRows>  parent{};
     std::array<uint32_t, kMaxTreeRows> mask{};
     std::array<int32_t, kMaxDraftK + 1> tooth{};  // tooth row at depth d (index d), -1 if none
+    uint32_t graft_begin = 0;  // first graft-branch row (rows [graft_begin, rows)); 0 = none
 };
+
+// Appends up to `branches.size()` multi-token branches rooted at the anchor (greedy trees only), each truncated to
+// `max_depth` and to the row budget. A branch whose first token already is a child of the anchor is skipped, so the
+// branches stay disjoint. Returns the number of rows appended.
+uint32_t mg_append_grafts(MgTreePlan* p, std::span<const armature::cache::MorphGraft> branches, uint32_t max_rows,
+                          uint32_t max_depth, uint32_t vocab) noexcept;
 
 // Build a flat32 plan: `chain` = #1 drafts (k <= 15), `alt` (nullable) = #2 candidate per depth (-1 = none; an alt
 // equal to the chain token is skipped). Teeth are added by ascending depth while rows < max_rows (<= 31).

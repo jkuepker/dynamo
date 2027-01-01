@@ -196,12 +196,23 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
     const uint32_t max_slots     = std::clamp<uint32_t>(cfg.max_num_seqs, 1u, kMaxBatchSeqs);
     const uint32_t max_model_len = std::min<uint32_t>(cfg.max_model_len, g->cfg_.max_position_embeddings);
     const uint32_t page_tokens   = cfg.kv_page_tokens > 0 ? cfg.kv_page_tokens : 256u;
-    g->max_tokens_      = std::max<uint32_t>(16u, std::min<uint32_t>(cfg.prefill_chunk, max_model_len));
-    g->max_logits_rows_ = std::max<uint32_t>(64u, max_slots * (1u + g->spec_depth_));
+    g->prefill_base_    = std::max<uint32_t>(16u, std::min<uint32_t>(cfg.prefill_chunk, max_model_len));
+    // Room for a templated prompt's short tail on top of a 4096-row chunk (unwired per-row scratch only).
+    const bool tail128  = g->w7_.r2_tail128 && !cfg.strict_rows_exact && g->prefill_base_ >= kNcPrefillChunkDefault;
+    g->max_tokens_      = tail128 ? std::min<uint32_t>(g->prefill_base_ + kNcPrefillTailRows, max_model_len)
+                                  : g->prefill_base_;
+    // Train-free chains may run deeper than MTP, on one sequence at a time. An explicit smaller draft cap wins.
+    g->verify_depth_ = (g->w7_.r2_deep_morph && g->spec_depth_ == kMaxMtpDepth) ? kMaxTrainFreeDepth
+                                                                                : g->spec_depth_;
+    g->max_logits_rows_ =
+        std::max<uint32_t>(64u, max_slots * (1u + g->spec_depth_) + (g->verify_depth_ - g->spec_depth_));
     g->moe_exact_rows_  = std::min<uint32_t>(g->max_tokens_, kNcMoeChunkRowsLegacy);
     g->moe_chunk_rows_  = g->moe_exact_rows_;
     if (g->w7_.moe_chunk) {
-        const uint32_t chunk_cap = g->w7_.w9_moe_chunk4k ? kNcMoeChunkRowsW9 : kNcMoeChunkRowsW7;
+        // The MoE bucket must grow with the tail, or the tail rows cost a second expert sweep.
+        const uint32_t chunk_cap = g->w7_.w9_moe_chunk4k
+            ? kNcMoeChunkRowsW9 + (tail128 ? kNcPrefillTailRows : 0u)
+            : kNcMoeChunkRowsW7;
         const uint32_t tile_m    = g->kernels_.moe_nax_tile_m(g->cfg_.expert_latent_dim, g->cfg_.expert_hidden_dim);
         g->moe_chunk_rows_ = std::min<uint32_t>(g->max_tokens_, chunk_cap);
         g->moe_win_tiles_  = nc_moe_window_tiles(kNcMoeInterWindowBytes, g->cfg_.expert_hidden_dim, tile_m);
@@ -219,7 +230,7 @@ Status NemoChonkGraph::create(const EngineConfig& cfg,
         popts.snapshot_ram_bytes = cfg.ram_cache_max_bytes / 2u;
     }
     NCG_TRY(NcStatePool::create(*g->dev_, g->cfg_, max_slots, max_model_len, page_tokens,
-                                cfg.ram_cache_max_bytes, g->spec_depth_, &g->pool_, popts));
+                                cfg.ram_cache_max_bytes, g->verify_depth_, &g->pool_, popts));
     NCG_TRY(g->alloc_workspace());
     const bool want_draft_int4 = g->w7_.trunk_fp8
         ? (g->w7_.w9_fp8_draft_head && !nc_env_flag_disabled("DYNAMO_NO_NC_W7_MTP_INT4_HEAD"))
@@ -1366,7 +1377,7 @@ struct ActiveSeq {
     uint32_t          prefill_pos = 0;
     uint32_t          completion  = 0;
     int32_t           anchor      = 0;
-    std::array<int32_t, 1u + kMaxMtpDepth> vin{};
+    std::array<int32_t, 1u + kMaxTrainFreeDepth> vin{};
     uint32_t          ndraft      = 0;
     uint64_t          seed        = 0;
     uint64_t          rng         = 0;
@@ -1407,6 +1418,8 @@ struct ActiveSeq {
     double                                                  neural_mtp_ema          = 1.5;
     bool                                                    has_neural_mtp_ema      = false;
     double                                                  verify_ms_ema           = 30.0;
+    armature::cache::MtpAcceptanceEma                       neural_rate;  // MTP accepted / proposed
+    bool                                                    copy_proven             = false; // last copy round 100%
     double                                                  neural_draft_ms_ema     = 6.0;
     NcThinkGuard                                            think;
 };
@@ -1422,7 +1435,9 @@ struct NemoChonkEngine::Impl {
     std::vector<uint8_t>                   snap_staging;
     std::vector<int32_t>                   eos_ids;
     uint32_t                               spec_k = 0;
+    uint32_t                               verify_k = 0;  // train-free depth limit (>= spec_k)
     bool                                   morph_spec_on = false;
+    NcSpecLatency                          spec_latency;
     std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
     std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
     std::vector<std::unique_ptr<armature::cache::MorphSpecDrafter>> slot_morph;
@@ -1551,7 +1566,9 @@ struct NemoChonkEngine::Impl {
         if (!s.req.sampling.ignore_eos) {
             stops.insert(stops.end(), eos_ids.begin(), eos_ids.end());
         }
-        if (morph_spec_on && s.slot < slot_morph.size() && slot_morph[s.slot] != nullptr) {
+        // Sampled requests never take a MorphSpec draft: its shared corpus would make a seed depend on history.
+        s.neural_rate.reset(0.5f);
+        if (morph_spec_on && !seq_is_sampled(s) && s.slot < slot_morph.size() && slot_morph[s.slot] != nullptr) {
             s.morph = slot_morph[s.slot].get();
             s.morph->reset();
             s.morph->set_stop_ids(stops);
@@ -1625,28 +1642,37 @@ struct NemoChonkEngine::Impl {
         if (seq_is_sampled(s) || !seq_can_spec(s) || spec_k == 0u) return false;
         const uint32_t cur_len = graph->state_pool().seq_len(s.slot);
         if (cur_len + 2u > ecfg.max_model_len) return false;
-        const uint32_t max_k = std::min<uint32_t>(spec_k, ecfg.max_model_len - cur_len - 1u);
+        const uint32_t room  = ecfg.max_model_len - cur_len - 1u;
+        const uint32_t max_k = std::min<uint32_t>(spec_k, room);
         if (max_k == 0u) return false;
+        // Deeper than MTP only when this is the sole sequence (the 8-row verify is rows-exact either way).
+        const uint32_t deep_k = count_effective_concurrent_seqs() <= 1u ? std::min<uint32_t>(verify_k, room) : max_k;
 
-        int32_t  drafts[kMaxMtpDepth]{};
+        int32_t  drafts[kMaxTrainFreeDepth]{};
         uint32_t k             = 0u;
         bool     from_recycler = false;
         bool     from_morph    = false;
         const bool has_neural  = allow_neural_mtp && graph->mtp_enabled();
         if (s.morph != nullptr) {
             double exp_acc = 0.0;
-            const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, max_k), &exp_acc);
-            const double v_base = std::max(0.5, s.verify_ms_ema * 0.80);
-            const double v_row  = std::max(0.05, (s.verify_ms_ema * 0.20) / double(std::max<uint32_t>(1u, spec_k)));
-            if (nc_morph_should_bypass_neural(mk, max_k, exp_acc, has_neural, s.neural_mtp_ema,
-                                              v_base, v_row, s.neural_draft_ms_ema,
-                                              double(s.morph->config().neural_bypass_margin))) {
-                k          = mk;
-                from_morph = true;
+            const uint32_t mk = s.morph->propose_chain(std::span<int32_t>(drafts, deep_k), &exp_acc);
+            const double margin = double(s.morph->config().neural_bypass_margin);
+            if (graph->w7_flags().r2_cost_plan) {
+                k = nc_plan_morph_depth(mk, exp_acc, has_neural ? max_k : 0u, double(s.neural_rate.value()),
+                                        spec_latency, margin);
+            } else {
+                const double v_base = std::max(0.5, s.verify_ms_ema * 0.80);
+                const double v_row  = std::max(0.05, (s.verify_ms_ema * 0.20) / double(std::max<uint32_t>(1u, spec_k)));
+                if (nc_morph_should_bypass_neural(mk, max_k, exp_acc, has_neural, s.neural_mtp_ema,
+                                                  v_base, v_row, s.neural_draft_ms_ema, margin)) {
+                    k = mk;
+                }
             }
+            from_morph = k > 0u;
         }
         if (k == 0u && nc_context_copy_enabled() && s.context_copy) {
-            k = s.context_copy->propose(drafts, max_k);
+            // A copy chain has no calibrated confidence: go deep only right after a fully accepted one.
+            k = s.context_copy->propose(drafts, s.copy_proven ? deep_k : max_k);
         }
         if (k == 0u && s.recycler) {
             if (s.recycler_cooldown > 0u) {
@@ -1773,6 +1799,7 @@ struct NemoChonkEngine::Impl {
         s.draft_from_context_copy = false;
         s.draft_from_recycler     = false;
         s.draft_from_morph        = false;
+        s.copy_proven             = false;
         s.morph                   = nullptr;
         s.morph_all_tokens.clear();
         s.recycler.reset();
@@ -2426,7 +2453,7 @@ struct NemoChonkEngine::Impl {
                                     ? std::min<uint32_t>(1u + K, res.num_logit_rows)
                                     : (1u + K);
                                 const uint64_t valid_mask = (valid_rows >= 64u) ? ~0ULL : ((1ULL << valid_rows) - 1ULL);
-                                std::array<int32_t, 1u + kMaxMtpDepth> row_argmax{};
+                                std::array<int32_t, 1u + kMaxTrainFreeDepth> row_argmax{};
                                 for (uint32_t r = 0; r < valid_rows; ++r) {
                                     row_argmax[r] = graph->greedy_ids_ptr()[row_cursor + r];
                                 }
@@ -2451,7 +2478,13 @@ struct NemoChonkEngine::Impl {
                             !s.draft_from_morph && !s.draft_from_context_copy && !s.draft_from_recycler;
                         if (dec_ms > 0.0) {
                             s.verify_ms_ema = 0.8 * s.verify_ms_ema + 0.2 * dec_ms;
+                            if (dec_who.size() == 1u) spec_latency.observe_verify(1u + K, dec_ms);
                         }
+                        if (was_neural_mtp && K > 0u) {
+                            s.neural_rate.observe(K, accepted - 1u);
+                            spec_latency.observe_draft(K, s.last_draft_ms);
+                        }
+                        if (s.draft_from_context_copy) s.copy_proven = accepted == 1u + K;
                         if (was_neural_mtp && K > 0u) {
                             const double acc_d = double(accepted - 1u);
                             s.neural_mtp_ema = s.has_neural_mtp_ema ? (0.8 * s.neural_mtp_ema + 0.2 * acc_d) : acc_d;
@@ -2604,8 +2637,10 @@ struct NemoChonkEngine::Impl {
             // A running decode waits for this whole chunk, so it is held to `busy_chunk` while any is active.
             const bool decoding = std::any_of(seqs.begin(), seqs.end(),
                                               [](const ActiveSeq& s) { return s.active && !s.prefilling; });
-            uint32_t chunk = nc_prefill_chunk_tokens(pos0, rem, graph->max_tokens(), reserve_prev,
-                                                     decoding ? ecfg.busy_chunk : 0u, graph->w7_flags().w10_gdp_wy);
+            const uint32_t busy_cap = decoding ? ecfg.busy_chunk : 0u;
+            uint32_t chunk = nc_prefill_chunk_tokens(pos0, rem, graph->prefill_base(), reserve_prev, busy_cap,
+                                                     graph->w7_flags().w10_gdp_wy);
+            chunk = nc_absorb_prefill_tail(chunk, rem, graph->prefill_base(), graph->max_tokens(), busy_cap);
             // Round 1 single-pass 4K prefix checkpoint (`DYNAMO_NO_NC_R1_SINGLE_PASS4K=1` rollback):
             //   Instead of clamping `[0..4096)` down to `3840 + 256` (two 47 GB expert sweeps before token 1),
             //   write a mid-pass GDP SSM+Conv checkpoint at `mid_snap_target` inside ONE forward pass and defer
@@ -2836,6 +2871,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     NCG_TRY(NemoChonkGraph::create(cfg, info, &m.graph));
 
     m.spec_k = m.graph->spec_depth();
+    m.verify_k = m.graph->verify_depth();
     m.runtime_spec.store(m.spec_k > 0u, std::memory_order_relaxed);
     m.eos_ids = m.graph->config().stop_ids;
     if (m.eos_ids.empty()) m.eos_ids.push_back(kTokEos);
@@ -2898,9 +2934,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg,
     m.server_info.bundle_format_version = info.format_version;
     m.server_info.max_model_len         = cfg.max_model_len;
     m.server_info.max_num_seqs          = nslots;
-    m.server_info.prefill_chunk         = m.graph->max_tokens();
-    m.server_info.busy_chunk            = cfg.busy_chunk != 0u ? std::min(cfg.busy_chunk, m.graph->max_tokens())
-                                                               : m.graph->max_tokens();
+    m.server_info.prefill_chunk         = m.graph->prefill_base();
+    m.server_info.busy_chunk            = cfg.busy_chunk != 0u ? std::min(cfg.busy_chunk, m.graph->prefill_base())
+                                                               : m.graph->prefill_base();
     m.server_info.spec_max_k            = m.spec_k;
     m.server_info.ssd_cache_on          = ssd_cache_active;
 

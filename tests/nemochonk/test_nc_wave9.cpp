@@ -786,7 +786,7 @@ void test_w9_morph_spec_wiring() {
     ::unsetenv("DYNAMO_NC_W9_MORPH_SPEC");
     ::unsetenv("DYNAMO_NO_NC_W9_MORPH_SPEC");
     const NcW7Flags base_flags = NcW7Flags::from_env();
-    NC_CHECK(!base_flags.w9_morph_spec, "w9_morph_spec must default OFF");
+    NC_CHECK(base_flags.w9_morph_spec, "w9_morph_spec defaults ON (R2)");
     {
         ScopedEnv on("DYNAMO_NC_W9_MORPH_SPEC", "1");
         const NcW7Flags on_flags = NcW7Flags::from_env();
@@ -794,7 +794,7 @@ void test_w9_morph_spec_wiring() {
         NC_CHECK(on_flags.prefill_bits() == base_flags.prefill_bits(),
                  "w9_morph_spec must not alter prefill_bits()");
         ScopedEnv off("DYNAMO_NO_NC_W9_MORPH_SPEC", "1");
-        NC_CHECK(!NcW7Flags::from_env().w9_morph_spec, "DYNAMO_NO_NC_W9_MORPH_SPEC=1 overrides opt-in");
+        NC_CHECK(!NcW7Flags::from_env().w9_morph_spec, "DYNAMO_NO_NC_W9_MORPH_SPEC=1 rolls back");
     }
 
     // 2. NemoChonk train-free preset & confidence gate

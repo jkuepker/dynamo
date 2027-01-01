@@ -654,7 +654,10 @@ void suite_engine_prefix_cache_batch_guard_and_sampled_mtp(const fs::path& repo_
 
     std::unique_ptr<NemoChonkEngine> eng_off, eng_mtp;
     NC_CHECK(NemoChonkEngine::create(cfg_off, info, &eng_off).ok(), "create eng_off");
+    // Gate under test is the neural MTP bypass: keep draft-free MorphSpec (default ON) out of `spec_steps`.
+    ::setenv("DYNAMO_NO_NC_W9_MORPH_SPEC", "1", 1);
     NC_CHECK(NemoChonkEngine::create(cfg_nocache, info, &eng_mtp).ok(), "create eng_mtp");
+    ::unsetenv("DYNAMO_NO_NC_W9_MORPH_SPEC");
     NC_CHECK(eng_off->start().ok(), "start eng_off");
     NC_CHECK(eng_mtp->start().ok(), "start eng_mtp");
 

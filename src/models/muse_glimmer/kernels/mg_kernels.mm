@@ -275,6 +275,39 @@ Status MgKernels::nax_gemm(MetalCommandStream& s, NaxPath path, const BufferView
     return Status::Ok();
 }
 
+bool MgKernels::can_nax_qkvg(uint32_t m, const NvFp4Weight (&mats)[4]) const noexcept {
+    if (!ready_ || !fast_gemv_ || !tile_reuse_ || bm256_ || alu_db_ || m < 128u) return false;
+    for (const NvFp4Weight& w : mats) {
+        if (!valid_nvfp4(w) || w.k != mats[0].k || (w.k % MG_NAX_BK) != 0) return false;
+    }
+    return true;
+}
+
+Status MgKernels::nax_qkvg(MetalCommandStream& s, const BufferView& x, uint32_t m, uint32_t x_stride,
+                           const NvFp4Weight (&mats)[4], const BufferView (&ys)[4]) {
+    MG_REQUIRE(can_nax_qkvg(m, mats), "nax_qkvg: not eligible");
+    const uint32_t K = mats[0].k;
+    const uint32_t xs = or_default(x_stride, K);
+    MG_REQUIRE((xs % 8u) == 0 && aligned16(x) && has(x, span(m, xs, K, 2)), "nax_qkvg: x");
+    std::array<MgNaxGemmParams, 4> p{};
+    uint32_t n_max = 0;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        MG_REQUIRE(has(ys[i], span(m, mats[i].n, mats[i].n, 2)), "nax_qkvg: y");
+        p[i].m = m;
+        p[i].n = mats[i].n;
+        p[i].k = K;
+        p[i].x_stride = xs;
+        p[i].y_stride = mats[i].n;
+        p[i].gscale = mats[i].gscale;
+        n_max = std::max(n_max, mats[i].n);
+    }
+    encode(s, pipeline(MgKernel::NaxQkvgBm128), ceil_div(n_max, MG_NAX_BN), ceil_div(m, 128u), 1, 256,
+           std::array<BufferView, 13>{x, mats[0].w, mats[0].s, mats[1].w, mats[1].s, mats[2].w, mats[2].s, mats[3].w,
+                                      mats[3].s, ys[0], ys[1], ys[2], ys[3]},
+           p);
+    return Status::Ok();
+}
+
 Status MgKernels::nax_swiglu(MetalCommandStream& s, const BufferView& x, uint32_t m, uint32_t x_stride,
                              const NvFp4Weight& gate, const NvFp4Weight& up, const BufferView& y, uint32_t y_stride) {
     MG_REQUIRE(ready_, "MgKernels::nax_swiglu: not initialised");

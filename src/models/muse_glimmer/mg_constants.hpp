@@ -59,6 +59,10 @@ inline constexpr const char* kEnvNoV2Prefill  = "DYNAMO_NO_MG_V2_PREFILL";    //
 // GPU round trip per 96 tokens (lm_head is only ~1.5% of the profile). NO_ overrides the opt-in.
 inline constexpr const char* kEnvEarlyReject   = "DYNAMO_MG_EARLY_REJECT_LM";
 inline constexpr const char* kEnvNoEarlyReject = "DYNAMO_NO_MG_EARLY_REJECT_LM";
+// Round 2 rollbacks (latched at engine init).
+inline constexpr const char* kEnvNoBatchDraft = "DYNAMO_NO_MG_R2_BATCH_DRAFT";  // one draft command buffer per slot
+inline constexpr const char* kEnvNoMultiGraft = "DYNAMO_NO_MG_R2_MULTI_GRAFT";  // no MorphSpec branch grafts
+inline constexpr const char* kEnvNoPfFuse     = "DYNAMO_NO_MG_R2_PF_FUSE";      // four separate q / k / v / g GEMMs
 // Round 1 rollbacks (latched at engine init).
 inline constexpr const char* kEnvNoWindowIngest = "DYNAMO_NO_MG_R1_WINDOW_INGEST";  // ingest all rows, AllToAll taps
 inline constexpr const char* kEnvNoNaxDraft     = "DYNAMO_NO_MG_R1_NAX_DRAFT";      // SIMT GEMV drafter block

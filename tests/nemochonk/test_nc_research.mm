@@ -436,6 +436,8 @@ void suite_end_to_end_tiny_research_parity(const fs::path& repo_root, const fs::
         ScopedEnv e2("DYNAMO_NO_NC_EARLY_REJECT_LM", nullptr);
         ScopedEnv e3("DYNAMO_NO_NC_CONTEXT_COPY", nullptr);
         ScopedEnv e4("DYNAMO_NO_NC_DSA_DENSE2K", nullptr);
+        // Isolates ContextCopy: MorphSpec (default ON) would otherwise draft ahead of it.
+        ScopedEnv e5("DYNAMO_NO_NC_W9_MORPH_SPEC", "1");
 
         std::unique_ptr<NemoChonkEngine> eng_w6;
         NC_CHECK(NemoChonkEngine::create(cfg_mtp, info, &eng_w6).ok(), "create eng_w6");

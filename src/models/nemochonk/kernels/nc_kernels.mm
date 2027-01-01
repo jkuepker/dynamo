@@ -124,6 +124,7 @@ Status NcKernels::init(MetalDevice& dev, const EngineConfig& cfg) {
     w10_moe_s1_bn128_ = f.w10_moe_s1_bn128;
     w10_bf16_reuse_   = f.w10_bf16_reuse;
     r1_moe_wreuse_    = f.r1_moe_wreuse;
+    r2_moe_mloop_     = f.r2_moe_mloop;
     ready_ = true;
     return Status::Ok();
 }
@@ -560,7 +561,16 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     // Round 1 W-reuse path: BM=128 (2 x 64 M-tiles per decoded W tile) + packed pair windows (`win_tiles >= 4`).
     const bool use_wreuse = use_nax64 && !use_split && r1_moe_wreuse_ && (win_tiles == 0u || win_tiles >= 4u);
 
-    const uint32_t tile_m      = use_wreuse ? NC_MOE_NAX_TILE_M_WREUSE
+    // R2: 256-row tiles once the average expert has >= 32 rows (hot experts then exceed 128); short steps keep
+    // the smaller threadgroup. A packed window must hold a whole tile with headroom (>= 8 x 64 rows).
+    const bool use_mloop = use_wreuse && r2_moe_mloop_ && uint64_t(P) >= 32ull * E &&
+                           (win_tiles == 0u || win_tiles >= 8u) &&
+                           pipe(NcKernel::Mxfp4MoeNaxStage1Wreuse256).max_threads_per_threadgroup >= 256u &&
+                           pipe(NcKernel::Mxfp4MoeNaxStage2Wreuse256).max_threads_per_threadgroup >= 256u;
+    const uint32_t wreuse_m    = use_mloop ? NC_MOE_NAX_TILE_M_MLOOP : NC_MOE_NAX_TILE_M_WREUSE;
+    const uint32_t tg_threads  = use_mloop ? 256u : 128u;
+
+    const uint32_t tile_m      = use_wreuse ? wreuse_m
                                             : (use_nax64 ? NC_MOE_NAX_TILE_M : NC_MOE_NAX_TILE_M_W7);
     const uint32_t max_tiles   = nc_moe_max_tiles(num_tokens, topk, E, tile_m);
     const uint32_t max_tiles64 = nc_moe_max_tiles(num_tokens, topk, E, NC_MOE_NAX_TILE_M);
@@ -576,7 +586,7 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
     uint32_t       num_windows = win_tiles == 0u ? 1u : ceil_div(max_tiles, win_tiles);
     if (use_wreuse && win_tiles > 0u) {
         const uint32_t r_win = win_tiles * NC_MOE_NAX_TILE_M;
-        const uint32_t step  = r_win - NC_MOE_NAX_TILE_M_WREUSE + 1u;
+        const uint32_t step  = r_win - wreuse_m + 1u;
         num_windows = std::min(nwin_alloc, std::max(1u, ceil_div(P, step)));
     }
     const uint64_t inter_rows  = win_tiles == 0u
@@ -622,11 +632,11 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
         const BufferView* s2_bufs = use_wreuse ? s2_wr : (use_split ? s2_new : s2_old);
         const uint32_t    nbufs   = (use_wreuse || use_split) ? 9u : 8u;
         const NcKernel s1_k = use_wreuse
-            ? NcKernel::Mxfp4MoeNaxStage1Wreuse
+            ? (use_mloop ? NcKernel::Mxfp4MoeNaxStage1Wreuse256 : NcKernel::Mxfp4MoeNaxStage1Wreuse)
             : (use_split ? (s1_bn128 ? NcKernel::Mxfp4MoeNaxStage1Bn128 : NcKernel::Mxfp4MoeNaxStage1Split)
                          : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage1 : NcKernel::Mxfp4MoeNaxStage1W7));
         const NcKernel s2_k = use_wreuse
-            ? NcKernel::Mxfp4MoeNaxStage2Wreuse
+            ? (use_mloop ? NcKernel::Mxfp4MoeNaxStage2Wreuse256 : NcKernel::Mxfp4MoeNaxStage2Wreuse)
             : (use_split ? NcKernel::Mxfp4MoeNaxStage2Bn128
                          : (use_nax64 ? NcKernel::Mxfp4MoeNaxStage2 : NcKernel::Mxfp4MoeNaxStage2W7));
         // `inter` is reused by every window, so stage 2 of window w must finish before stage 1 of w + 1.
@@ -638,9 +648,9 @@ void NcKernels::mxfp4_moe_forward(MetalCommandStream& st, BufferView x_bf16,
             auto launch = [&](NcKernel k, const BufferView* bufs, uint32_t gx, uint64_t ind_off) {
                 if (indirect && win_tiles != 0u) {
                     st.dispatch_threadgroups_indirect(pipe(k), ind_v.gpu_addr + uint64_t(w) * ind_stride + ind_off,
-                                                      128u, 1u, 1u, bufs, nbufs, &p, sizeof(p));
+                                                      tg_threads, 1u, 1u, bufs, nbufs, &p, sizeof(p));
                 } else {
-                    st.dispatch_threadgroups(pipe(k), gx, ty, 1u, 128u, 1u, 1u, bufs, nbufs, &p, sizeof(p));
+                    st.dispatch_threadgroups(pipe(k), gx, ty, 1u, tg_threads, 1u, 1u, bufs, nbufs, &p, sizeof(p));
                 }
                 st.stage_barrier(StageBarrier::DispatchToDispatch);
             };
