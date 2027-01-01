@@ -407,9 +407,8 @@ struct MuseGlimmerEngine::Impl {
         prefill_nax = nax_ok && !env_on(kEnvNoPrefillNax);
         fast_verify = nax_ok && !strict && !env_on(kEnvNoFastVerify);
         batch_nax = nax_ok && !strict && !env_on("DYNAMO_NO_MG_W7_BATCH_NAX");
-        if (const char* v = std::getenv("DYNAMO_MG_W7_BATCH_NAX_MIN"); v != nullptr && v[0] != '\0') {
-            const unsigned long n = std::strtoul(v, nullptr, 10);
-            if (n >= 1 && n <= kMaxBatch) batch_nax_min = static_cast<uint32_t>(n);
+        if (const auto n = mg_parse_u32(std::getenv("DYNAMO_MG_W7_BATCH_NAX_MIN"))) {
+            batch_nax_min = std::clamp(*n, 1u, kMaxBatch);
         }
         prefill_drain = !env_on("DYNAMO_NO_MG_W7_PREFILL_DRAIN");
         batch_spec = !env_on("DYNAMO_NO_MG_W7_BATCH_SPEC");

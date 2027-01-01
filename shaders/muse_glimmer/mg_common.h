@@ -514,7 +514,7 @@ static inline void mg_attn_row_head(device const ushort* q, device const ushort*
                                     threadgroup float* t_m, threadgroup float* t_l, threadgroup float* t_acc) {
     const uint G    = max(p.hq / max(p.hkv, 1u), 1u);
     const uint kvh  = h / G;
-    const uint pr   = uint(positions[r]);
+    const uint pr   = positions[r] > 0 ? uint(positions[r]) : 0u;
     const uint base = (p.lo_mode == 0u) ? pr : p.pos0;
     uint lo = p.lo_min;
     if (p.window > 0u && base + 1u > p.window) {
@@ -585,7 +585,7 @@ static inline void mg_attn_row_head(device const ushort* q, device const ushort*
             L = fma(t_l[s], f, L);
             O = fma(t_acc[s * MG_HEAD_DIM + tid], f, O);
         }
-        out[ulong(r) * p.o_stride + ulong(h) * MG_HEAD_DIM + tid] = mg_f2bf(O / L);
+        out[ulong(r) * p.o_stride + ulong(h) * MG_HEAD_DIM + tid] = mg_f2bf((L > 0.0f) ? (O / L) : 0.0f);
     }
 }
 #endif // !MG_NAX

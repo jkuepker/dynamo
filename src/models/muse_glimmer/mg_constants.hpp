@@ -6,10 +6,29 @@
 // G0 fixture uses a reduced geometry) and only uses the kCanon* values below for audits / defaults.
 // Contract: docs/plans/2026-12-19-muse-glimmer-15-dynamo.md.
 
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
+#include <string_view>
 
 namespace dynamo::muse_glimmer {
+
+// Strict decimal env value: digits only (no sign, space, prefix or suffix), in uint32 range; else nullopt.
+inline std::optional<uint32_t> mg_parse_u32(const char* v) noexcept {
+    if (v == nullptr) return std::nullopt;
+    const std::string_view s(v);
+    uint32_t n = 0;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+    if (ec != std::errc{} || end != s.data() + s.size()) return std::nullopt;
+    return n;
+}
+
+// DYNAMO_MG_C2R1_GQA_HT: only the built kernel widths override the row-count policy; anything else is 0 (no override).
+inline uint32_t mg_parse_gqa_ht_cap(const char* v) noexcept {
+    const uint32_t n = mg_parse_u32(v).value_or(0u);
+    return (n == 2u || n == 4u || n == 8u || n == 16u) ? n : 0u;
+}
 
 // ---- canonical Muse-Glimmer-1.5-30B (contract §1, §6) ------------------------------------------------------------
 inline constexpr uint32_t kCanonVocab        = 202048;

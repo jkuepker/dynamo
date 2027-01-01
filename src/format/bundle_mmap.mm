@@ -80,14 +80,19 @@ Status read_header_and_json(int fd, const std::string& path, DynamoHeader* hdr, 
         st.message += " (" + path + ")";
         return st;
     }
+    st = armature::format::validate_bundle_layout(*hdr);
+    if (!st.ok()) {
+        return fmt_err(path, "validate_bundle_layout: " + st.message);
+    }
     if (hdr->total_file_bytes > file_size) {
         return fmt_err(path, "truncated .dynamo bundle (total_file_bytes > file size)");
     }
 
     if (hdr->json_meta_bytes > 0) {
-        if (hdr->json_meta_offset < kDynamoHeaderBytes ||
+        if (hdr->json_meta_bytes > armature::format::kMaxJsonMetaBytes ||
+            hdr->json_meta_offset < kDynamoHeaderBytes ||
             !range_within(hdr->json_meta_offset, hdr->json_meta_bytes, hdr->data_offset)) {
-            return fmt_err(path, "JSON metadata out of bounds (must lie in [4096, data_offset))");
+            return fmt_err(path, "JSON metadata out of bounds (must lie in [4096, data_offset) and <= 64 MiB)");
         }
         bi.json_meta.resize(static_cast<size_t>(hdr->json_meta_bytes));
         if (!read_exact_pread(fd, bi.json_meta.data(), bi.json_meta.size(), hdr->json_meta_offset)) {

@@ -179,7 +179,7 @@ Status MgStateCodec::restore(SequenceKVState& slot, MetalCommandStream&, const R
     const uint64_t total = uint64_t(geom_.num_swa) * 2u * layer_bytes;
     const SnapshotSectionDesc& d = snap.sections[0];
     if (snap.num_sections != 1 || !snap.payload.valid() || d.tag != kTagSwaRing || d.flags != rows || d.bytes != total ||
-        d.offset + d.bytes > snap.payload.size) {
+        d.offset > snap.payload.size || d.bytes > snap.payload.size - d.offset) {
         return cerr("restore: section mismatch (geometry changed?)");
     }
     if (st->swa_k.host_ptr == nullptr || st->swa_v.host_ptr == nullptr) return cerr("restore: ring not host visible");

@@ -89,7 +89,7 @@ static inline void mg_attn_gqa(device const ushort* q, device const ushort* k_po
     }
     const uint G    = max(p.hq / max(p.hkv, 1u), 1u);
     const uint kvh  = h0 / G;
-    const uint pr   = uint(positions[r]);
+    const uint pr   = positions[r] > 0 ? uint(positions[r]) : 0u;
     const uint base = (p.lo_mode == 0u) ? pr : p.pos0;
     uint lo = p.lo_min;
     if (p.window > 0u && base + 1u > p.window) {
@@ -181,7 +181,7 @@ static inline void mg_attn_gqa(device const ushort* q, device const ushort* k_po
                 L = fma(ls, f, L);
                 O = fma(t_acc[(s * MG_GQA_MERGE + j) * MG_HEAD_DIM + d], f, O);
             }
-            out[ulong(r) * p.o_stride + ulong(h0 + h) * MG_HEAD_DIM + d] = mg_f2bf(O / L);
+            out[ulong(r) * p.o_stride + ulong(h0 + h) * MG_HEAD_DIM + d] = mg_f2bf((L > 0.0f) ? (O / L) : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -287,7 +287,7 @@ kernel void mg_attn_decode_tr2(
             continue;
         }
         const uint r    = r0 + j;
-        const uint pr   = uint(positions[r]);
+        const uint pr   = positions[r] > 0 ? uint(positions[r]) : 0u;
         const uint base = (p.lo_mode == 0u) ? pr : p.pos0;
         uint l0 = p.lo_min;
         if (p.window > 0u && base + 1u > p.window) {
@@ -405,7 +405,7 @@ kernel void mg_attn_decode_tr2(
                 Ls = fma(ls, f, Ls);
                 O  = fma(t_acc[(s * MG_GQA_MERGE + a) * MG_HEAD_DIM + d], f, O);
             }
-            out[ulong(r0 + j) * p.o_stride + ulong(h) * MG_HEAD_DIM + d] = mg_f2bf(O / Ls);
+            out[ulong(r0 + j) * p.o_stride + ulong(h) * MG_HEAD_DIM + d] = mg_f2bf((Ls > 0.0f) ? (O / Ls) : 0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

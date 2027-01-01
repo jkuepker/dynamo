@@ -1396,6 +1396,84 @@ void test_gqa_attn() {
 }
 
 // =========================================================================================================
+// Test: rows with no visible key give 0 (not NaN) and negative positions act as 0, on every decode attention kernel
+// =========================================================================================================
+void test_attn_empty_rows() {
+    std::printf("[empty] masked-empty rows / negative positions, per-head and grouped kernels\n");
+    const bool saved = K().gqa_attn(), saved_tr2 = K().gqa_tr2();
+    std::mt19937_64 rng(0x5EC3B004ULL);
+    const uint32_t HQ = 32;
+    size_t diff = 0, nans = 0, nonzero = 0, cases = 0;
+    for (uint32_t hkv : {2u, 8u}) {
+        KvPool kv = make_pool(512, hkv, 32);
+        for (int trial = 0; trial < 60; ++trial) {
+            const uint32_t rows = trial == 0 ? 1u : 2u + uint32_t(rng() % 31u);
+            const bool tree = (trial % 3) != 2;
+            const uint32_t window = (trial % 2) ? 0u : 3u + uint32_t(rng() % 40u);
+            const uint32_t p0 = (trial % 4) < 2 ? 0u : 100u + uint32_t(rng() % 100u);
+            std::vector<uint16_t> q = rand_bf16(size_t(rows) * HQ * 128, 1.5f);
+            std::vector<int32_t> pos(rows), pos_nn(rows);
+            std::vector<uint32_t> masks(rows);
+            std::vector<bool> empty(rows, false);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint64_t kind = rng() % 4u;
+                pos[r] = kind == 0 ? -1 - int32_t(rng() % 1000u) : kind == 1 ? INT32_MIN : int32_t(p0 + rng() % 64u);
+                pos_nn[r] = std::max(pos[r], 0);
+                masks[r] = (rng() % 2u) ? 0u : uint32_t(rng()) & uint32_t((1ull << rows) - 1u);
+                // no committed key (pos0 == 0) and no tree key
+                empty[r] = tree && p0 == 0u && masks[r] == 0u;
+            }
+            Buf bq = make_buf_from(q), bpos = make_buf_from(pos), bnn = make_buf_from(pos_nn), bm = make_buf_from(masks);
+            AttnArgs a;
+            a.q = bq.view();
+            a.k_pool = kv.bk.view();
+            a.v_pool = kv.bv.view();
+            a.page_table = kv.bpt.view();
+            a.masks = bm.view();
+            a.use_mask = tree;
+            a.rows = rows;
+            a.hq = HQ;
+            a.hkv = hkv;
+            a.pos0 = p0;
+            a.window = window;
+            a.page_tokens = kv.page_tokens;
+            const size_t bytes = size_t(rows) * HQ * 256;
+            auto run = [&](const Buf& positions, bool gqa, bool tr2, uint32_t cap) {
+                K().set_gqa_attn(gqa);
+                K().set_gqa_tr2(tr2);
+                K().set_gqa_ht_cap(cap);
+                Buf out = make_buf(bytes);
+                fill_sentinel(out);
+                a.positions = positions.view();
+                a.out = out.view();
+                const Status st = run_frame([&](MetalCommandStream& s) { return K().attn_decode(s, a); });
+                if (!st.ok()) report(false, "attn_decode: %s", st.message.c_str());
+                return out;
+            };
+            const Buf ref = run(bnn, false, false, 0);  // per-head kernel, non-negative positions
+            for (size_t i = 0; i < bytes / 2; ++i) nans += (ref.as<uint16_t>()[i] & 0x7FFFu) > 0x7F80u ? 1u : 0u;
+            for (uint32_t r = 0; r < rows; ++r) {
+                if (!empty[r]) continue;
+                for (size_t i = 0; i < HQ * 128; ++i) nonzero += ref.as<uint16_t>()[r * HQ * 128 + i] != 0 ? 1u : 0u;
+            }
+            auto cmp = [&](const Buf& out) {
+                ++cases;
+                diff += any_diff(ref, out, bytes) ? 1u : 0u;
+            };
+            cmp(run(bpos, false, false, 0));
+            for (uint32_t cap : {0u, 2u, 4u, 8u, 16u}) cmp(run(bpos, true, false, cap));
+            cmp(run(bpos, true, true, 0));
+        }
+    }
+    report(diff == 0 && nans == 0 && nonzero == 0,
+           "empty rows / negative positions: %zu / %zu cases differ, %zu NaNs, %zu non-zero empty-row values", diff,
+           cases, nans, nonzero);
+    K().set_gqa_ht_cap(0);
+    K().set_gqa_attn(saved);
+    K().set_gqa_tr2(saved_tr2);
+}
+
+// =========================================================================================================
 // Test: NAX attention prefill
 // =========================================================================================================
 void test_prefill() {
@@ -1876,6 +1954,7 @@ int main(int argc, char** argv) {
         if (want(sel, "nax")) test_nax();
         if (want(sel, "attn")) test_attn();
         if (want(sel, "gqa")) test_gqa_attn();
+        if (want(sel, "empty")) test_attn_empty_rows();
         if (want(sel, "prefill")) test_prefill();
         if (want(sel, "dflash")) test_dflash();
         if (bench && want(sel, "abba")) bench_nax();

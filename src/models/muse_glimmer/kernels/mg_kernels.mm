@@ -154,10 +154,7 @@ Status MgKernels::init(MetalDevice& dev) {
     gqa_attn_ = !env_set("DYNAMO_NO_MG_C2R1_GQA_ATTN");
     gqa_tr2_  = mg_rollback_set(kEnvGqaTr2) && !mg_rollback_set(kEnvNoGqaTr2);
     alu_gemv_ = !env_set("DYNAMO_NO_MG_C2R1_ALU_GEMV");
-    gqa_ht_cap_ = 0;
-    if (const char* v = std::getenv("DYNAMO_MG_C2R1_GQA_HT"); v != nullptr && v[0] != '\0') {
-        gqa_ht_cap_ = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-    }
+    gqa_ht_cap_ = mg_parse_gqa_ht_cap(std::getenv("DYNAMO_MG_C2R1_GQA_HT"));
     ready_ = true;
     return Status::Ok();
 }
