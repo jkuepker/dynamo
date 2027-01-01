@@ -1058,6 +1058,11 @@ Status InklingGraph::encode_forward_48_visits(SequenceKVState& slot,
     if (num_tokens == 0 || num_tokens > max_chunk_rows_) {
         return Status::Err(ErrorCode::InvalidArgument, "num_tokens out of range");
     }
+    if (tokens != nullptr) {
+        Status tok_st = inkling_validate_tokens(std::span<const int32_t>(tokens, num_tokens),
+                                                weights_.config().dims.vocab_size_real);
+        if (!tok_st.ok()) return tok_st;
+    }
 
     const uint64_t tap_dst_byte_off =
         static_cast<uint64_t>(tap_dst_row_offset) * weights_.config().dims.hidden_size * 2ULL;
@@ -7789,9 +7794,12 @@ Status InklingGraph::eval_prompt_logprobs(SequenceKVState& slot,
                                           const std::vector<int32_t>& prompt_tokens,
                                           uint32_t top_k,
                                           PromptLogprobsResult* out) {
-    if (!out || prompt_tokens.empty()) {
-        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty prompt or null out");
+    if (!out) {
+        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: null out");
     }
+    Status val_st = inkling_validate_prompt_logprobs(
+        prompt_tokens, weights_.config().dims.vocab_size_real, cfg_.max_model_len);
+    if (!val_st.ok()) return val_st;
 
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t N = static_cast<uint32_t>(prompt_tokens.size());
@@ -7977,12 +7985,9 @@ Status InklingEngine::submit(GenerationRequest req, TokenCallback on_event) {
     if (!ready_.load(std::memory_order_acquire)) {
         return Status::Err(ErrorCode::Busy, "Engine not ready");
     }
-    if (req.prompt_tokens.empty()) {
-        return Status::Err(ErrorCode::InvalidArgument, "Empty prompt_tokens");
-    }
-    if (req.prompt_tokens.size() >= cfg_.max_model_len) {
-        return Status::Err(ErrorCode::ContextOverflow, "Prompt length exceeds max_model_len");
-    }
+    const uint32_t vocab_real = deps_.weights ? deps_.weights->config().dims.vocab_size_real : 0u;
+    Status val_st = inkling_validate_submit_prompt(req.prompt_tokens, vocab_real, cfg_.max_model_len);
+    if (!val_st.ok()) return val_st;
     if (req.request_id == 0u) {
         req.request_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -8003,6 +8008,12 @@ Status InklingEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_to
     if (!ready_.load(std::memory_order_acquire)) {
         return Status::Err(ErrorCode::Busy, "Engine not ready");
     }
+    if (!out) {
+        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: null out");
+    }
+    const uint32_t vocab_real = deps_.weights ? deps_.weights->config().dims.vocab_size_real : 0u;
+    Status val_st = inkling_validate_prompt_logprobs(prompt_tokens, vocab_real, cfg_.max_model_len);
+    if (!val_st.ok()) return val_st;
     std::lock_guard<std::mutex> exec_lk(exec_mu_);
     uint32_t free_slot_id = 0u;
     bool found_free = false;

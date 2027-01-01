@@ -41,35 +41,78 @@ inline constexpr bool is_pow2_u64(uint64_t x) noexcept {
 // Acquire-release synchronization between Metal 4 commit feedback handlers and wait_event().
 // Guarantees that an async MTL4CommitFeedback error for frame `seq` is observed by `wait_event(seq)`
 // before it returns, preventing a GPU fault from leaking into a subsequent request.
+// Uses a 64-slot sliding bitmap (`completed_mask`) anchored at `contiguous_feedback_seq` (with an
+// overflow set for rare >64-frame skew) so out-of-order GCD callback `N+1` before `N` can NEVER wake
+// `wait_for_feedback(N)` early and miss frame `N`'s GPU fault.
 struct StreamTelemetry {
-    std::atomic<double>     last_gpu_duration_us{0.0};
-    std::atomic<uint64_t>   committed_seq{0};
-    std::atomic<uint64_t>   feedback_seq{0};
-    std::atomic<uint64_t>   waited_seq{0};
-    std::atomic<bool>       has_gpu_error{false};
-    std::mutex              err_mu;
-    std::string             last_error_msg;
-    std::mutex              fb_mu;
-    std::condition_variable fb_cv;
+    std::atomic<double>          last_gpu_duration_us{0.0};
+    std::atomic<uint64_t>        committed_seq{0};
+    std::atomic<uint64_t>        contiguous_feedback_seq{0};
+    std::atomic<uint64_t>        waited_seq{0};
+    std::atomic<bool>            has_gpu_error{false};
+    std::mutex                   err_mu;
+    std::string                  last_error_msg;
+    mutable std::mutex           fb_mu;
+    uint64_t                     completed_mask{0};
+    std::unordered_set<uint64_t> overflow_delivered;
+    std::condition_variable      fb_cv;
 
     void mark_committed(uint64_t seq) noexcept {
         uint64_t prev = committed_seq.load(std::memory_order_relaxed);
         while (prev < seq && !committed_seq.compare_exchange_weak(prev, seq, std::memory_order_release)) {}
     }
 
+    bool is_delivered_locked(uint64_t seq) const noexcept {
+        const uint64_t base = contiguous_feedback_seq.load(std::memory_order_acquire);
+        if (seq <= base) return true;
+        const uint64_t offset = seq - base - 1u;
+        if (offset < 64u) {
+            return (completed_mask & (uint64_t{1} << offset)) != 0u;
+        }
+        return overflow_delivered.find(seq) != overflow_delivered.end();
+    }
+
+    bool is_delivered(uint64_t seq) const noexcept {
+        if (seq == 0u) return true;
+        if (contiguous_feedback_seq.load(std::memory_order_acquire) >= seq) return true;
+        std::lock_guard<std::mutex> lk(fb_mu);
+        return is_delivered_locked(seq);
+    }
+
     void deliver_feedback(uint64_t seq, bool has_error, const std::string& error_msg, double duration_us) {
         if (has_error) {
             std::lock_guard<std::mutex> lk(err_mu);
-            last_error_msg = error_msg;
+            if (!last_error_msg.empty()) {
+                last_error_msg += "; ";
+            }
+            last_error_msg += error_msg;
             has_gpu_error.store(true, std::memory_order_release);
         }
         if (duration_us > 0.0) {
             last_gpu_duration_us.store(duration_us, std::memory_order_relaxed);
         }
-        {
+        if (seq > 0u) {
             std::lock_guard<std::mutex> lk(fb_mu);
-            uint64_t prev = feedback_seq.load(std::memory_order_relaxed);
-            while (prev < seq && !feedback_seq.compare_exchange_weak(prev, seq, std::memory_order_release)) {}
+            uint64_t base = contiguous_feedback_seq.load(std::memory_order_relaxed);
+            if (seq > base) {
+                const uint64_t offset = seq - base - 1u;
+                if (offset < 64u) {
+                    completed_mask |= (uint64_t{1} << offset);
+                } else {
+                    overflow_delivered.insert(seq);
+                }
+                while ((completed_mask & uint64_t{1}) != 0u) {
+                    ++base;
+                    completed_mask >>= 1;
+                    if (!overflow_delivered.empty()) {
+                        const uint64_t newly_in_window = base + 64u;
+                        if (overflow_delivered.erase(newly_in_window) > 0u) {
+                            completed_mask |= (uint64_t{1} << 63);
+                        }
+                    }
+                }
+                contiguous_feedback_seq.store(base, std::memory_order_release);
+            }
         }
         fb_cv.notify_all();
     }
@@ -79,22 +122,27 @@ struct StreamTelemetry {
         const uint64_t committed = committed_seq.load(std::memory_order_acquire);
         const uint64_t target = (event_value < committed) ? event_value : committed;
         if (target == 0) return true;
-        if (feedback_seq.load(std::memory_order_acquire) >= target) return true;
+        if (contiguous_feedback_seq.load(std::memory_order_acquire) >= target) return true;
         for (int i = 0; i < 16; ++i) {
-            if (feedback_seq.load(std::memory_order_acquire) >= target) return true;
+            if (contiguous_feedback_seq.load(std::memory_order_acquire) >= target) return true;
             std::this_thread::yield();
         }
         std::unique_lock<std::mutex> lk(fb_mu);
         return fb_cv.wait_until(
             lk,
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms),
-            [&]() { return feedback_seq.load(std::memory_order_acquire) >= target; });
+            [&]() { return is_delivered_locked(target); });
     }
 
     Status consume_gpu_error() {
+        if (!has_gpu_error.load(std::memory_order_acquire)) {
+            return Status::Ok();
+        }
+        std::lock_guard<std::mutex> lk(err_mu);
         if (has_gpu_error.exchange(false, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> lk(err_mu);
-            return Status::Err(ErrorCode::BackendError, "GPU execution error: " + last_error_msg);
+            std::string msg = std::move(last_error_msg);
+            last_error_msg.clear();
+            return Status::Err(ErrorCode::BackendError, "GPU execution error: " + msg);
         }
         return Status::Ok();
     }
@@ -160,11 +208,11 @@ public:
     void attach_ephemeral_to_command_buffer(id<MTL4CommandBuffer> cb);
 
     uint64_t wired_bytes() const noexcept {
-        return total_wired_bytes_.load(std::memory_order_relaxed);
+        return total_wired_bytes_.load(std::memory_order_acquire);
     }
 
     uint64_t ephemeral_wired_bytes() const noexcept {
-        return ephemeral_wired_bytes_.load(std::memory_order_relaxed);
+        return ephemeral_wired_bytes_.load(std::memory_order_acquire);
     }
 
     uint64_t total_wired_residency_bytes() const noexcept {

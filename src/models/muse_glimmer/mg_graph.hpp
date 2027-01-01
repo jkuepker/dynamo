@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -171,5 +172,16 @@ void mg_append_prompt_logprobs(const float* logits,
                                int32_t actual_token,
                                std::vector<int32_t>* order_scratch,
                                std::vector<LogprobEntry>* out);
+
+// Vocab range validator shared by MuseGlimmerEngine::eval_prompt_logprobs and all debug_* hooks.
+inline Status mg_check_vocab(std::span<const int32_t> ids, uint32_t vocab_size, const char* ctx) {
+    for (int32_t t : ids) {
+        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               std::string(ctx != nullptr ? ctx : "muse_glimmer") + ": token outside vocab");
+        }
+    }
+    return Status::Ok();
+}
 
 } // namespace dynamo::muse_glimmer

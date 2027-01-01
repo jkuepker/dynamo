@@ -94,6 +94,9 @@ Status ResidencyManager::register_ephemeral(MetalBufferImpl* buf) {
     if (buf == nullptr || buf->mtl_buffer == nil) return Status::Ok();
     @autoreleasepool {
         std::lock_guard<std::mutex> lock(mu_);
+        if (buf->shard_idx >= 0) {
+            return Status::Ok();
+        }
         void* key = (__bridge void*)buf->mtl_buffer;
         if (!buf->unwired_only && wired_budget_bytes_ > 0 && ephemeral_ptrs_.find(key) == ephemeral_ptrs_.end()) {
             const uint64_t cur_shard = total_wired_bytes_.load(std::memory_order_relaxed);
@@ -201,24 +204,27 @@ Status ResidencyManager::add_to_shard(uint32_t shard_idx, const MetalBuffer& buf
                                    " B) exceeds wired_budget_bytes (" + std::to_string(wired_budget_bytes_) + " B)");
         }
 
-        // Remove from ephemeral set since persistent queue residency will cover it.
-        if (ephemeral_ptrs_.erase(key) > 0 && state_.ephemeral_set != nil) {
-            [state_.ephemeral_set removeAllocation:impl->mtl_buffer];
-            state_.ephemeral_dirty = true;
-        }
-        if (impl->counted_ephemeral_wired) {
-            ephemeral_wired_bytes_.store(cur_eph >= impl->alloc_bytes ? (cur_eph - impl->alloc_bytes) : 0,
-                                         std::memory_order_relaxed);
-            impl->counted_ephemeral_wired = false;
-        }
-
+        // Add to persistent shard and increment total_wired_bytes_ BEFORE decrementing
+        // ephemeral_wired_bytes_ so concurrent readers of `wired_bytes() + ephemeral_wired_bytes()`
+        // never observe a transient under-report dip.
         shard_ptrs_[shard_idx].insert(key);
         [state_.shards[shard_idx] addAllocation:impl->mtl_buffer];
         state_.shard_dirty[shard_idx] = true;
         state_.shard_bytes[shard_idx] += impl->alloc_bytes;
         impl->shard_idx = static_cast<int32_t>(shard_idx);
         impl->residency = this;
-        total_wired_bytes_.store(cur_shard + impl->alloc_bytes, std::memory_order_relaxed);
+        total_wired_bytes_.store(cur_shard + impl->alloc_bytes, std::memory_order_release);
+
+        // Remove from ephemeral set since persistent queue residency now covers it.
+        if (ephemeral_ptrs_.erase(key) > 0 && state_.ephemeral_set != nil) {
+            [state_.ephemeral_set removeAllocation:impl->mtl_buffer];
+            state_.ephemeral_dirty = true;
+        }
+        if (impl->counted_ephemeral_wired) {
+            ephemeral_wired_bytes_.store(cur_eph >= impl->alloc_bytes ? (cur_eph - impl->alloc_bytes) : 0,
+                                         std::memory_order_release);
+            impl->counted_ephemeral_wired = false;
+        }
     }
     return Status::Ok();
 }

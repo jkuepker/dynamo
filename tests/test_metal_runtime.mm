@@ -600,8 +600,8 @@ bool test_r4_wait_event_feedback_sync() {
 
         const bool synced = telem->wait_for_feedback(frame, 1000u);
         CHECK_TRUE(synced, "wait_for_feedback must observe async feedback completion");
-        CHECK_TRUE(telem->feedback_seq.load(std::memory_order_acquire) >= frame,
-                   "feedback_seq >= event_value after wait_for_feedback");
+        CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) >= frame,
+                   "contiguous_feedback_seq >= event_value after wait_for_feedback");
 
         const dynamo::Status st = telem->consume_gpu_error();
         fb_thread.join();
@@ -799,6 +799,288 @@ bool test_r4_wired_budget_and_inline_overflow(dynamo::MetalDevice& dev) {
     return true;
 }
 
+// Round 5 Item 3a: StreamTelemetry out-of-order deliver_feedback regression + 200-trial random permutation
+// property test (proving N+1 delivered before N NEVER wakes wait_for_feedback(N) early or misses N's fault!).
+bool test_r5_stream_telemetry_out_of_order() {
+    // --- Targeted regression: deliver_feedback(2) BEFORE deliver_feedback(1, err) ---
+    {
+        auto telem = std::make_shared<dynamo::StreamTelemetry>();
+        telem->mark_committed(1);
+        telem->mark_committed(2);
+
+        // Out-of-order: frame 2 completes cleanly BEFORE frame 1 faults!
+        telem->deliver_feedback(2, false, "", 50.0);
+        CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == 0u,
+                   "contiguous_feedback_seq must stay 0 when only seq 2 arrived");
+        CHECK_TRUE(telem->is_delivered(2) && !telem->is_delivered(1),
+                   "bitmap records seq 2 delivered and seq 1 still pending");
+
+        // wait_for_feedback(1) MUST NOT wake early on seq 2!
+        CHECK_TRUE(!telem->wait_for_feedback(1, 15u),
+                   "wait_for_feedback(1) must block (timeout) when only seq 2 arrived");
+        // wait_for_feedback(2) DOES wake because seq 2 itself is marked delivered.
+        CHECK_TRUE(telem->wait_for_feedback(2, 15u),
+                   "wait_for_feedback(2) wakes when seq 2 itself is delivered");
+
+        // Now deliver frame 1's GPU fault asynchronously while main thread waits on frame 1.
+        std::thread fault_thr([telem]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            telem->deliver_feedback(1, true, "frame1_gpu_fault_r5", 90.0);
+        });
+        CHECK_TRUE(telem->wait_for_feedback(1, 1000u),
+                   "wait_for_feedback(1) wakes once seq 1 is delivered");
+        fault_thr.join();
+
+        CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == 2u,
+                   "contiguous_feedback_seq advances to 2 once gap at 1 fills");
+        const dynamo::Status st = telem->consume_gpu_error();
+        CHECK_TRUE(!st.ok() && st.code == dynamo::ErrorCode::BackendError &&
+                       st.message.find("frame1_gpu_fault_r5") != std::string::npos,
+                   "frame 1 GPU fault caught without being missed due to out-of-order seq 2");
+        CHECK_TRUE(telem->consume_gpu_error().ok(), "error cleared after consume_gpu_error");
+    }
+
+    // --- Overflow window (>64 frames skew) targeted regression ---
+    {
+        auto telem = std::make_shared<dynamo::StreamTelemetry>();
+        constexpr uint64_t kSkew = 72u;
+        telem->mark_committed(kSkew);
+        for (uint64_t s = kSkew; s >= 2u; --s) {
+            telem->deliver_feedback(s, false, "", 10.0);
+            CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == 0u,
+                       "contiguous stays 0 while seq 1 missing (even >64 skew)");
+            CHECK_TRUE(telem->is_delivered(s) && !telem->is_delivered(1),
+                       "overflow & bitmap track delivered seqs accurately");
+        }
+        telem->deliver_feedback(1u, true, "skew_frame1_err", 12.0);
+        CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == kSkew,
+                   "contiguous advances across all 72 frames once seq 1 arrives");
+        CHECK_TRUE(!telem->consume_gpu_error().ok(), "skew frame 1 error observed");
+    }
+
+    // --- 200-trial deterministic-seed randomized permutation delivery property test ---
+    std::mt19937_64 rng(0x5E05C0DEull);
+    constexpr uint32_t kTrials = 200u;
+    for (uint32_t trial = 0; trial < kTrials; ++trial) {
+        const uint32_t N = 2u + static_cast<uint32_t>(rng() % 78u); // 2..79 (exercises both 64-bit mask & overflow)
+        std::vector<uint64_t> perm(N);
+        for (uint32_t i = 0; i < N; ++i) perm[i] = i + 1u;
+        std::shuffle(perm.begin(), perm.end(), rng);
+
+        // Pick a target frame to wait on concurrently from a waiter thread, and a random fault frame.
+        const uint64_t target_seq = 1u + (rng() % N);
+        const uint64_t fault_seq  = (trial % 2u == 0u) ? target_seq : (1u + (rng() % N));
+        const bool     has_fault  = (trial % 3u != 0u);
+
+        auto telem = std::make_shared<dynamo::StreamTelemetry>();
+        telem->mark_committed(N);
+
+        std::vector<bool> oracle_delivered(N + 1u, false);
+        std::atomic<bool> target_actually_delivered{false};
+        std::atomic<bool> early_wakeup{false};
+        std::atomic<bool> waiter_saw_true{false};
+
+        std::thread waiter([&]() {
+            const bool ok = telem->wait_for_feedback(target_seq, 2000u);
+            waiter_saw_true.store(ok, std::memory_order_release);
+            if (!target_actually_delivered.load(std::memory_order_acquire)) {
+                early_wakeup.store(true, std::memory_order_release);
+            }
+        });
+
+        for (uint32_t idx = 0; idx < N; ++idx) {
+            const uint64_t seq = perm[idx];
+            if (seq == target_seq) {
+                // Brief yield before delivering target so waiter thread is parked in wait_for_feedback.
+                std::this_thread::yield();
+                target_actually_delivered.store(true, std::memory_order_release);
+            }
+            const bool err_here = has_fault && (seq == fault_seq);
+            telem->deliver_feedback(seq, err_here, err_here ? ("perm_err_" + std::to_string(seq)) : "", 5.0);
+            oracle_delivered[seq] = true;
+
+            // Compute exact maximal contiguous prefix oracle.
+            uint64_t want_contig = 0;
+            while (want_contig < N && oracle_delivered[want_contig + 1u]) {
+                ++want_contig;
+            }
+            CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == want_contig,
+                       "prop: contiguous_feedback_seq matches exact maximal contiguous prefix");
+            CHECK_TRUE(telem->is_delivered(seq), "prop: delivered seq marked delivered");
+        }
+
+        waiter.join();
+        CHECK_TRUE(waiter_saw_true.load(), "prop: waiter completed without timeout");
+        CHECK_TRUE(!early_wakeup.load(), "prop: waiter NEVER woke before target_seq was delivered");
+        CHECK_TRUE(telem->contiguous_feedback_seq.load(std::memory_order_acquire) == N,
+                   "prop: contiguous_feedback_seq == N after full permutation");
+
+        const dynamo::Status err_st = telem->consume_gpu_error();
+        if (has_fault) {
+            CHECK_TRUE(!err_st.ok() && err_st.code == dynamo::ErrorCode::BackendError,
+                       "prop: injected GPU fault always observed");
+        } else {
+            CHECK_TRUE(err_st.ok(), "prop: fault-free trial reports Ok");
+        }
+    }
+
+    std::printf("[PASS] test_r5_stream_telemetry_out_of_order (%u random permutation trials)\n", kTrials);
+    return true;
+}
+
+// Round 5 Item 3c: Multi-threaded completed_event_value() monotonicity test.
+bool test_r5_completed_event_monotonicity(dynamo::MetalDevice& dev) {
+    std::unique_ptr<dynamo::MetalCommandStream> stream;
+    CHECK_STATUS(dynamo::MetalCommandStream::create(dev, dynamo::kMaxArgTableSlots, &stream));
+
+    dynamo::MetalPipeline p_scale;
+    CHECK_STATUS(dev.get_pipeline("k_scale_bias_tg", &p_scale));
+
+    dynamo::MetalBuffer src_buf, dst_buf;
+    CHECK_STATUS(dev.alloc_shared(256 * sizeof(float), 256, &src_buf));
+    CHECK_STATUS(dev.alloc_shared(256 * sizeof(float), 256, &dst_buf));
+    const dynamo::BufferView bufs[3] = {src_buf.view(), dynamo::BufferView{}, dst_buf.view()};
+    const ScaleBiasParams params{1.0f, 1.0f, 256u, 0u};
+
+    constexpr uint64_t kFrames = 60u;
+    std::atomic<bool> done{false};
+    std::atomic<uint32_t> regressions{0};
+    std::atomic<uint64_t> total_reads{0};
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 3; ++t) {
+        readers.emplace_back([&]() {
+            uint64_t prev = 0;
+            while (!done.load(std::memory_order_acquire)) {
+                const uint64_t cur = stream->completed_event_value();
+                if (cur < prev || cur > kFrames) {
+                    regressions.fetch_add(1, std::memory_order_relaxed);
+                }
+                prev = cur;
+                total_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+            const uint64_t final_v = stream->completed_event_value();
+            if (final_v < prev || final_v > kFrames) {
+                regressions.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    uint64_t last_sig = 0;
+    for (uint64_t f = 0; f < kFrames; ++f) {
+        CHECK_STATUS(stream->begin_frame());
+        stream->dispatch_threadgroups(p_scale, 1, 1, 1, 256, 1, 1, bufs, 3, &params, sizeof(params),
+                                      256 * sizeof(float));
+        CHECK_STATUS(stream->commit(&last_sig));
+    }
+    CHECK_STATUS(stream->wait_event(last_sig));
+    done.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+
+    CHECK_TRUE(regressions.load() == 0u, "completed_event_value is strictly monotonic across concurrent readers");
+    CHECK_TRUE(stream->completed_event_value() == kFrames, "final completed_event_value == kFrames");
+    CHECK_TRUE(total_reads.load() > 0u, "concurrent readers actively polled completed_event_value");
+
+    std::printf("[PASS] test_r5_completed_event_monotonicity (%llu frames, %llu concurrent reads)\n",
+                static_cast<unsigned long long>(kFrames),
+                static_cast<unsigned long long>(total_reads.load()));
+    return true;
+}
+
+// Round 5 Item 4: ResidencyManager::register_ephemeral shard-corruption zero-leak regression +
+// add_to_shard concurrent non-dip property test.
+bool test_r5_residency_shard_and_nondip(dynamo::MetalDevice& dev) {
+    auto* cdev = dynamic_cast<dynamo::ConcreteMetalDevice*>(&dev);
+    CHECK_TRUE(cdev != nullptr, "ConcreteMetalDevice downcast");
+    auto& res = cdev->residency();
+
+    const uint64_t base_shard = res.wired_bytes();
+    const uint64_t base_eph   = res.ephemeral_wired_bytes();
+    const uint64_t base_total = res.total_wired_residency_bytes();
+
+    // --- Targeted regression: add_to_shard -> register_ephemeral -> destroy must NOT corrupt shard or leak ---
+    {
+        dynamo::MetalBuffer b;
+        constexpr uint64_t kBytes = 4ULL * 1024ULL * 1024ULL;
+        CHECK_STATUS(dev.alloc_shared(kBytes, dynamo::kDynamoPageAlign, &b));
+        CHECK_STATUS(res.add_to_shard(7u, b));
+        CHECK_TRUE(b.impl->shard_idx == 7, "buffer assigned to shard 7");
+        CHECK_TRUE(res.wired_bytes() == base_shard + kBytes, "wired_bytes includes shard buffer");
+        CHECK_TRUE(res.ephemeral_wired_bytes() == base_eph, "ephemeral_wired_bytes excludes shard buffer");
+
+        // Re-registering an already-sharded buffer as ephemeral MUST be a safe no-op!
+        CHECK_STATUS(res.register_ephemeral(b.impl.get()));
+        CHECK_TRUE(b.impl->shard_idx == 7, "register_ephemeral did NOT overwrite shard_idx to -1");
+        CHECK_TRUE(res.wired_bytes() == base_shard + kBytes, "wired_bytes unchanged after register_ephemeral");
+        CHECK_TRUE(res.ephemeral_wired_bytes() == base_eph, "ephemeral_wired_bytes not double-counted");
+        CHECK_TRUE(res.total_wired_residency_bytes() == base_total + kBytes, "total wired bytes exact");
+    }
+    // After buffer destruction: both counters must return to exact baseline (zero leak!).
+    CHECK_TRUE(res.wired_bytes() == base_shard, "zero wired_bytes leak after destroy");
+    CHECK_TRUE(res.ephemeral_wired_bytes() == base_eph, "zero ephemeral_wired_bytes leak after destroy");
+    CHECK_TRUE(res.total_wired_residency_bytes() == base_total, "zero total wired leak after destroy");
+
+    // --- Concurrent non-dip property test during add_to_shard promotions ---
+    {
+        std::mt19937_64 rng(0xD1DF00D5ull);
+        constexpr uint32_t kIters = 120u;
+        std::atomic<uint64_t> expected_min_wired{base_total};
+        std::atomic<bool> stop{false};
+        std::atomic<uint32_t> dip_count{0};
+        std::atomic<uint64_t> samples{0};
+
+        // Reader continuously samples both lock-free (ephemeral first, then wired — matching release order)
+        // and locked total_wired_residency_bytes(), asserting zero transient under-report dips!
+        std::thread reader([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t min_w = expected_min_wired.load(std::memory_order_acquire);
+                const uint64_t eph   = res.ephemeral_wired_bytes();
+                const uint64_t sh    = res.wired_bytes();
+                const uint64_t sum   = eph + sh;
+                const uint64_t locked_tot = res.total_wired_residency_bytes();
+                if (sum < min_w || locked_tot < min_w) {
+                    dip_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                samples.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        std::vector<dynamo::MetalBuffer> live;
+        live.reserve(kIters);
+        uint64_t running_total = base_total;
+
+        for (uint32_t it = 0; it < kIters; ++it) {
+            const uint64_t pages = 1u + (rng() % 4u); // 16 KiB .. 64 KiB (<= 8 MiB total across 120 buffers)
+            const uint64_t bytes = pages * dynamo::kDynamoPageAlign;
+            const uint32_t shard = static_cast<uint32_t>(rng() % dynamo::kMaxResidencyShards);
+
+            dynamo::MetalBuffer b;
+            CHECK_STATUS(dev.alloc_shared(bytes, dynamo::kDynamoPageAlign, &b));
+            live.push_back(std::move(b));
+            running_total += bytes;
+            // Monotonically non-decreasing while reader is active (nothing freed until reader joins):
+            // true wired residency is strictly >= running_total throughout add_to_shard!
+            expected_min_wired.store(running_total, std::memory_order_release);
+
+            // Promote to shard: concurrent reader MUST NEVER observe eph + sh < running_total!
+            CHECK_STATUS(res.add_to_shard(shard, live.back()));
+            // Also poke register_ephemeral while sharded to verify idempotence under concurrency.
+            CHECK_STATUS(res.register_ephemeral(live.back().impl.get()));
+        }
+
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        live.clear();
+
+        CHECK_TRUE(dip_count.load() == 0u, "zero transient under-report dips observed during add_to_shard");
+        CHECK_TRUE(samples.load() > 0u, "concurrent non-dip reader sampled residency");
+        CHECK_TRUE(res.total_wired_residency_bytes() == base_total, "zero leak after non-dip property storm");
+    }
+
+    std::printf("[PASS] test_r5_residency_shard_and_nondip\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -830,7 +1112,10 @@ int main() {
                         test_arena(*dev) &&
                         test_mmap_and_unified_stream(*dev, tmp_dir) &&
                         test_r4_wait_event_feedback_sync() &&
-                        test_r4_wired_budget_and_inline_overflow(*dev);
+                        test_r4_wired_budget_and_inline_overflow(*dev) &&
+                        test_r5_stream_telemetry_out_of_order() &&
+                        test_r5_completed_event_monotonicity(*dev) &&
+                        test_r5_residency_shard_and_nondip(*dev);
 
         std::filesystem::remove_all(tmp_dir);
         if (!ok) {

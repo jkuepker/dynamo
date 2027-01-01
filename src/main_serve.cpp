@@ -21,6 +21,7 @@
 #include "dynamo/metal_ctx.hpp"
 #include "dynamo/model_registry.hpp"
 #include "dynamo/tokenizer.hpp"
+#include "server/cli_parse.hpp"
 #include "server/server_internal.hpp"
 
 #include <fmt/format.h>
@@ -107,34 +108,11 @@ void print_usage(const char* argv0) {
         argv0);
 }
 
-bool parse_u32(std::string_view sv, uint32_t* out) {
-    try {
-        unsigned long v = std::stoul(std::string(sv));
-        if (v > UINT32_MAX) return false;
-        *out = static_cast<uint32_t>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool parse_u64(std::string_view sv, uint64_t* out) {
-    try {
-        *out = std::stoull(std::string(sv));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool parse_f32(std::string_view sv, float* out) {
-    try {
-        *out = std::stof(std::string(sv));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
+using dynamo::cli::parse_f32;
+using dynamo::cli::parse_gib_to_bytes;
+using dynamo::cli::parse_spec_cut;
+using dynamo::cli::parse_u32;
+using dynamo::cli::parse_u64;
 
 // Flags whose value must NOT be overwritten by ModelBackend defaults (§8.1 step 3).
 struct ExplicitFlags {
@@ -459,16 +437,9 @@ int main(int argc, char** argv) {
         } else if (flag == "--spec-cut") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             launch_meta.spec_cut = val;
-            if (val == "adaptive") {
-                engine_cfg.spec.adaptive_cut = true;
-            } else {
-                float c = 0.5f;
-                if (!parse_f32(val, &c) || c < 0.0f || c > 1.0f) {
-                    fmt::print(stderr, "Error: invalid --spec-cut: {}\n", val);
-                    return 2;
-                }
-                engine_cfg.spec.adaptive_cut = false;
-                engine_cfg.spec.fixed_cut = c;
+            if (!parse_spec_cut(val, &engine_cfg.spec.adaptive_cut, &engine_cfg.spec.fixed_cut)) {
+                fmt::print(stderr, "Error: invalid --spec-cut: {}\n", val);
+                return 2;
             }
         } else if (flag == "--kv-dtype") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
@@ -489,19 +460,19 @@ int main(int argc, char** argv) {
             if (!next_val(i, flag, eq_val, &engine_cfg.ssd_cache_dir)) return 2;
             launch_meta.ssd_cache_dir = engine_cfg.ssd_cache_dir;
         } else if (flag == "--ssd-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gib_to_bytes(val, &bytes)) {
                 fmt::print(stderr, "Error: invalid --ssd-cache-gb: {}\n", val);
                 return 2;
             }
-            engine_cfg.ssd_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ssd_cache_max_bytes = bytes;
         } else if (flag == "--ram-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gib_to_bytes(val, &bytes)) {
                 fmt::print(stderr, "Error: invalid --ram-cache-gb: {}\n", val);
                 return 2;
             }
-            engine_cfg.ram_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ram_cache_max_bytes = bytes;
             explicit_flags.ram_cache_gb = true;
         } else if (flag == "--max-model-len") {
             if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.max_model_len)) {

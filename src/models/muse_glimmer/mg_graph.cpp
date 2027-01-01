@@ -2073,6 +2073,10 @@ struct MuseGlimmerEngine::Impl {
         s += line;
         return s;
     }
+
+    Status check_vocab(std::span<const int32_t> ids, const char* ctx) const {
+        return mg_check_vocab(ids, mc.vocab, ctx);
+    }
 };
 
 // =====================================================================================================================
@@ -2216,9 +2220,7 @@ Status MuseGlimmerEngine::eval_prompt_logprobs(const std::vector<int32_t>& promp
     if (out == nullptr) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: null out");
     const uint32_t P = static_cast<uint32_t>(prompt.size());
     if (P == 0 || P >= I.max_len) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty / oversized prompt");
-    for (int32_t t : prompt) {
-        if (t < 0 || static_cast<uint32_t>(t) >= I.mc.vocab) return err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: token outside vocab");
-    }
+    MG_TRY(I.check_vocab(prompt, "eval_prompt_logprobs"));
     const auto t0 = Clock::now();
     std::lock_guard<std::mutex> ex(I.exec_mu);
     const uint32_t seq = I.next_seq.fetch_add(1);
@@ -2305,6 +2307,8 @@ Status MuseGlimmerEngine::debug_forward(const std::vector<int32_t>& ids, const M
     *out = MgDebugResult{};
     const uint32_t P = static_cast<uint32_t>(ids.size());
     if (P == 0 || P >= I.max_len) return err(ErrorCode::InvalidArgument, "debug_forward: bad prompt");
+    MG_TRY(I.check_vocab(ids, "debug_forward"));
+    if (!o.oracle.empty()) MG_TRY(I.check_vocab(o.oracle, "debug_forward(oracle)"));
     std::lock_guard<std::mutex> ex(I.exec_mu);
     Impl::Active a;
     a.seq_id = I.next_seq.fetch_add(1);
@@ -2408,9 +2412,11 @@ Status MuseGlimmerEngine::debug_eval_rows(const std::vector<int32_t>& prefix, co
                                           bool as_verify, std::vector<float>* logits) {
     Impl& I = *impl_;
     const uint32_t P = static_cast<uint32_t>(prefix.size()), R = static_cast<uint32_t>(rows.size());
-    if (logits == nullptr || P == 0 || R == 0 || R > kMaxStepRows || P + R > I.max_len) {
+    if (logits == nullptr || P == 0 || R == 0 || R > kMaxStepRows || uint64_t(P) + R > I.max_len) {
         return err(ErrorCode::InvalidArgument, "debug_eval_rows: bad arguments");
     }
+    MG_TRY(I.check_vocab(prefix, "debug_eval_rows(prefix)"));
+    MG_TRY(I.check_vocab(rows, "debug_eval_rows(rows)"));
     logits->clear();
     std::lock_guard<std::mutex> ex(I.exec_mu);
     Impl::Active a;
@@ -2462,7 +2468,9 @@ Status MuseGlimmerEngine::debug_draft(const std::vector<int32_t>& ctx, int32_t a
     Impl& I = *impl_;
     if (out == nullptr || I.df == nullptr) return err(ErrorCode::InvalidArgument, "debug_draft: no drafter loaded");
     const uint32_t P = static_cast<uint32_t>(ctx.size());
-    if (P == 0 || P + I.df->block() > I.max_len) return err(ErrorCode::InvalidArgument, "debug_draft: bad context");
+    if (P == 0 || uint64_t(P) + I.df->block() > I.max_len) return err(ErrorCode::InvalidArgument, "debug_draft: bad context");
+    MG_TRY(I.check_vocab(ctx, "debug_draft(ctx)"));
+    MG_TRY(I.check_vocab(std::span<const int32_t>(&anchor_tok, 1), "debug_draft(anchor_tok)"));
     std::lock_guard<std::mutex> ex(I.exec_mu);
     Impl::Active a;
     a.seq_id = I.next_seq.fetch_add(1);
@@ -2507,6 +2515,13 @@ Status MuseGlimmerEngine::debug_decode_batch(const std::vector<std::vector<int32
     const uint32_t B = static_cast<uint32_t>(prompts.size());
     if (out == nullptr || B == 0 || B > kMaxBatch || B > I.cfg.max_num_seqs) {
         return err(ErrorCode::InvalidArgument, "debug_decode_batch: 1..16 prompts");
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint64_t Pb = prompts[b].size();
+        if (Pb == 0 || Pb + uint64_t(steps) + 1u > I.max_len) {
+            return err(ErrorCode::InvalidArgument, "debug_decode_batch: prompt length");
+        }
+        MG_TRY(I.check_vocab(prompts[b], "debug_decode_batch"));
     }
     out->assign(B, MgDebugResult{});
     std::lock_guard<std::mutex> ex(I.exec_mu);
@@ -2564,6 +2579,16 @@ Status MuseGlimmerEngine::debug_spec_batch(const std::vector<std::vector<int32_t
     }
     if (oracle_truth != nullptr && oracle_truth->size() != B) {
         return err(ErrorCode::InvalidArgument, "debug_spec_batch: one oracle sequence per prompt");
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+        const uint64_t Pb = prompts[b].size();
+        if (Pb == 0 || Pb + uint64_t(n_tokens) > I.max_len) {
+            return err(ErrorCode::InvalidArgument, "debug_spec_batch: prompt length");
+        }
+        MG_TRY(I.check_vocab(prompts[b], "debug_spec_batch"));
+        if (oracle_truth != nullptr) {
+            MG_TRY(I.check_vocab((*oracle_truth)[b], "debug_spec_batch(oracle)"));
+        }
     }
     uint32_t step = 0;
     out->assign(B, {});
@@ -2665,6 +2690,7 @@ Status MuseGlimmerEngine::debug_df_ring(const std::vector<int32_t>& ids, MgDraft
     if (out == nullptr || I.df == nullptr) return err(ErrorCode::InvalidArgument, "debug_df_ring: no drafter loaded");
     const uint32_t P = static_cast<uint32_t>(ids.size());
     if (P == 0 || P >= I.max_len) return err(ErrorCode::InvalidArgument, "debug_df_ring: bad context");
+    MG_TRY(I.check_vocab(ids, "debug_df_ring"));
     *out = MgDraftRingDebug{};
     std::lock_guard<std::mutex> ex(I.exec_mu);
     Impl::Active a;

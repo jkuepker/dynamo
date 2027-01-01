@@ -411,6 +411,18 @@ Status NcStatePool::export_prefix_snapshot_from_locked(uint32_t slot, uint32_t n
     if (s.pages.size() < n_pages) {
         return Status::Err(ErrorCode::InvalidArgument, "NcStatePool::export_prefix_snapshot: insufficient slot pages");
     }
+    if (num_dsa_total_ > 0u) {
+        if (!k_slab_buf_.valid() || !v_slab_buf_.valid() || !ik_slab_buf_.valid() ||
+            k_slab_buf_.host_ptr == nullptr || v_slab_buf_.host_ptr == nullptr || ik_slab_buf_.host_ptr == nullptr) {
+            return Status::Err(ErrorCode::BackendError, "NcStatePool::export_prefix_snapshot: invalid DSA slab");
+        }
+        for (uint32_t p = 0; p < n_pages; ++p) {
+            if (s.pages[p] < 0 || static_cast<size_t>(s.pages[p]) >= num_pages_) {
+                return Status::Err(ErrorCode::BackendError,
+                                   "NcStatePool::export_prefix_snapshot: corrupt page id");
+            }
+        }
+    }
 
     uint8_t* dst = out.data();
     copy_state_records_out(ssm_rec, conv_rec, dst);
@@ -762,11 +774,16 @@ void NcStatePool::clear_dsa_layer_range(uint32_t slot,
                                         uint32_t dsa_ordinal,
                                         uint32_t pos_begin,
                                         uint32_t pos_end) noexcept {
-    if (slot >= max_slots_ || !slots_[slot].active || dsa_ordinal >= num_dsa_total_ ||
-        pos_begin >= pos_end || !k_slab_buf_.valid()) {
+    if (slot >= max_slots_ || dsa_ordinal >= num_dsa_total_ || pos_begin >= pos_end ||
+        !k_slab_buf_.valid() || !v_slab_buf_.valid() || !ik_slab_buf_.valid() ||
+        k_slab_buf_.host_ptr == nullptr || v_slab_buf_.host_ptr == nullptr || ik_slab_buf_.host_ptr == nullptr) {
         return;
     }
-    const Slot&  s      = slots_[slot];
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    Slot& s = slots_[slot];
+    if (!s.active) {
+        return;
+    }
     const size_t k_row  = size_t(dsa_head_dim_) * sizeof(uint16_t);
     const size_t ik_row = size_t(idx_head_dim_) * sizeof(uint16_t);
     uint8_t*     kl     = static_cast<uint8_t*>(k_slab_buf_.host_ptr) + uint64_t(dsa_ordinal) * k_layer_bytes_;
@@ -778,11 +795,26 @@ void NcStatePool::clear_dsa_layer_range(uint32_t slot,
         const uint32_t pidx = pos / page_tokens_;
         const uint32_t poff = pos % page_tokens_;
         const uint32_t span = std::min<uint32_t>(page_tokens_ - poff, pos_end - pos);
-        if (pidx < s.pages.size() && s.pages[pidx] >= 0) {
-            const size_t row0 = size_t(static_cast<uint32_t>(s.pages[pidx])) * page_tokens_ + poff;
-            std::memset(kl + row0 * k_row, 0, size_t(span) * k_row);
-            std::memset(vl + row0 * k_row, 0, size_t(span) * k_row);
-            std::memset(ikl + row0 * ik_row, 0, size_t(span) * ik_row);
+        if (pidx < s.pages.size()) {
+            int32_t pid = s.pages[pidx];
+            if (pid >= 0 && static_cast<size_t>(pid) < num_pages_) {
+                if (page_refs_[static_cast<size_t>(pid)] > 1u) {
+                    const int32_t cow_pid = alloc_page_locked();
+                    if (cow_pid >= 0 && static_cast<size_t>(cow_pid) < num_pages_) {
+                        copy_page(pid, cow_pid);
+                        s.pages[pidx]        = cow_pid;
+                        page_row(slot)[pidx] = cow_pid;
+                        release_page_locked(pid);
+                        pid = cow_pid;
+                    }
+                }
+                if (page_refs_[static_cast<size_t>(pid)] == 1u) {
+                    const size_t row0 = size_t(static_cast<uint32_t>(pid)) * page_tokens_ + poff;
+                    std::memset(kl + row0 * k_row, 0, size_t(span) * k_row);
+                    std::memset(vl + row0 * k_row, 0, size_t(span) * k_row);
+                    std::memset(ikl + row0 * ik_row, 0, size_t(span) * ik_row);
+                }
+            }
         }
         pos += span;
     }

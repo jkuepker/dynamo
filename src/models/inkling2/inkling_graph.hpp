@@ -24,11 +24,46 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace dynamo::inkling2 {
+
+// Upfront vocab & length validation helpers shared by InklingEngine and InklingGraph.
+inline Status inkling_validate_tokens(std::span<const int32_t> tokens, uint32_t vocab_size_real) {
+    for (int32_t t : tokens) {
+        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size_real) {
+            return Status::Err(ErrorCode::InvalidArgument, "inkling2: token id out of vocab range");
+        }
+    }
+    return Status::Ok();
+}
+
+inline Status inkling_validate_submit_prompt(std::span<const int32_t> prompt_tokens,
+                                             uint32_t vocab_size_real,
+                                             uint32_t max_model_len) {
+    if (prompt_tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "Empty prompt_tokens");
+    }
+    if (prompt_tokens.size() >= max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "Prompt length exceeds max_model_len");
+    }
+    return inkling_validate_tokens(prompt_tokens, vocab_size_real);
+}
+
+inline Status inkling_validate_prompt_logprobs(std::span<const int32_t> prompt_tokens,
+                                               uint32_t vocab_size_real,
+                                               uint32_t max_model_len) {
+    if (prompt_tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty prompt");
+    }
+    if (prompt_tokens.size() > max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "eval_prompt_logprobs: prompt exceeds max_model_len");
+    }
+    return inkling_validate_tokens(prompt_tokens, vocab_size_real);
+}
 
 struct BatchAttnDecodeDispatch;
 struct BatchAttnPrefillDispatch;

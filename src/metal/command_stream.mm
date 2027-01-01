@@ -52,8 +52,9 @@ public:
                 }
                 in_frame_ = false;
             }
-            if (next_signal_value_ > 0 && frame_event_ != nil) {
-                (void)[frame_event_ waitUntilSignaledValue:next_signal_value_ timeoutMS:5000];
+            const uint64_t last_sig = next_signal_value_.load(std::memory_order_acquire);
+            if (last_sig > 0 && frame_event_ != nil) {
+                (void)[frame_event_ waitUntilSignaledValue:last_sig timeoutMS:5000];
             }
             for (auto& s : ring_) {
                 s.overflow_slabs.clear();
@@ -188,6 +189,8 @@ public:
 
             enc_ = [slot.cmd_buf computeCommandEncoder];
             if (enc_ == nil) {
+                [slot.cmd_buf endCommandBuffer];
+                [slot.allocator reset];
                 return Status::Err(ErrorCode::BackendError,
                                    "MTL4CommandBuffer computeCommandEncoder returned nil");
             }
@@ -368,7 +371,7 @@ public:
                 pending_io_wait_value_ = 0;
             }
 
-            const uint64_t sig = ++next_signal_value_;
+            const uint64_t sig = next_signal_value_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
             slot.inflight_event_value = sig;
             ++frame_index_;
 
@@ -440,15 +443,16 @@ public:
 
     uint64_t completed_event_value() const noexcept override {
         if (frame_event_ == nil) return 0;
-        const uint64_t cached = cached_completed_val_.load(std::memory_order_relaxed);
-        if (cached >= next_signal_value_) {
-            return cached;
+        uint64_t cur = cached_completed_val_.load(std::memory_order_acquire);
+        const uint64_t next_sig = next_signal_value_.load(std::memory_order_acquire);
+        if (cur >= next_sig) {
+            return cur;
         }
         const uint64_t live = static_cast<uint64_t>(frame_event_.signaledValue);
-        if (live > cached) {
-            cached_completed_val_.store(live, std::memory_order_relaxed);
-        }
-        return live;
+        while (live > cur &&
+               !cached_completed_val_.compare_exchange_weak(
+                   cur, live, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        return std::max(cur, live);
     }
 
     double last_gpu_duration_us() const noexcept override {
@@ -564,7 +568,7 @@ private:
     uint32_t                                          attached_shard_mask_  = 0;
     uint32_t                                          active_slot_          = 0;
     uint64_t                                          frame_index_          = 0;
-    uint64_t                                          next_signal_value_    = 0;
+    std::atomic<uint64_t>                             next_signal_value_{0};
     mutable std::atomic<uint64_t>                     cached_completed_val_{0};
     uint32_t                                          dispatches_in_frame_  = 0;
     bool                                              in_frame_             = false;
