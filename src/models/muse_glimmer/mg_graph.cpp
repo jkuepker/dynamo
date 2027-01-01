@@ -1173,7 +1173,7 @@ struct MuseGlimmerEngine::Impl {
         uint32_t                        pos0 = 0, row0 = 0, k = 0;
         std::array<int32_t, kMaxDraftK> chain{};
         std::array<int32_t, kMaxDraftK> alt{};
-        bool                            from_suffix = false, from_df = false, from_oracle = false, has_alt = false;
+        bool                            from_suffix = false, from_df = false, has_alt = false;
         bool                            need_df = false;  // a drafter block is still to be run for this step
         uint32_t                        max_k = 0;
         MgTreePlan                      plan{};
@@ -1275,7 +1275,7 @@ struct MuseGlimmerEngine::Impl {
         const bool greedy = !(sp.temperature > 0.0f);
         j.pos0 = a.pos;
         j.k = 0;
-        j.from_suffix = j.from_df = j.from_oracle = j.has_alt = j.need_df = false;
+        j.from_suffix = j.from_df = j.has_alt = j.need_df = false;
         j.alt.fill(-1);
         if (!greedy && !cfg.spec.sampled_spec) return Status::Ok();
         const uint32_t pos0 = a.pos;
@@ -1302,7 +1302,6 @@ struct MuseGlimmerEngine::Impl {
                 ++k;
             }
             from_df = true;
-            j.from_oracle = true;
             j.has_alt = can_use_alt;
         } else {
             if (has_suffix_mode(spec_mode)) {
@@ -1436,7 +1435,7 @@ struct MuseGlimmerEngine::Impl {
                                    std::max(max_rows, j.k + 1u), &j.plan));
             // MorphSpec branches fill the rows the comb left free. Greedy only (Mode B consumes its random stream by
             // tree shape); no deeper than the chain, so a step never emits more than the chain allows.
-            if (multi_graft && greedy && !j.from_oracle && a.morph != nullptr && j.plan.rows < max_rows) {
+            if (multi_graft && greedy && a.morph != nullptr && j.plan.rows < max_rows) {
                 std::array<armature::cache::MorphGraft, 4> branches{};
                 const std::array<int32_t, 1> first{j.chain[0]};
                 const uint32_t nb = a.morph->propose_multi_grafts(branches, std::min<uint32_t>(j.k, 8u), first);

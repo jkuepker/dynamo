@@ -488,7 +488,7 @@ int main() {
                         bad += t_or != t_off;
                         if (f >= 3u) CHECK(ro.spec_accepted > 0);
                         if (tooth != 0 && f < 15u) CHECK(ro.tooth_accepts > 0);
-                        if (f == 15u) CHECK(ro.max_verify_rows == 16);
+                        if (f == 15u) CHECK(ro.max_verify_rows >= 16 && ro.max_verify_rows <= 32);
                     }
                 }
             }
