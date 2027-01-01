@@ -1315,7 +1315,7 @@ void test_gqa_attn() {
     K().set_gqa_attn(true);
     K().set_gqa_ht_cap(0);
     report(K().attn_heads_per_tg(1, 32, 2) == 4 && K().attn_heads_per_tg(8, 32, 2) == 8 &&
-               K().attn_heads_per_tg(32, 32, 2) == 16 && K().attn_heads_per_tg(32, 32, 8) == 4 &&
+               K().attn_heads_per_tg(32, 32, 2) == 8 && K().attn_heads_per_tg(32, 32, 8) == 4 &&
                K().attn_heads_per_tg(1, 4, 2) == 2 && K().attn_heads_per_tg(1, 2, 2) == 1,
            "heads-per-threadgroup policy");
     std::mt19937_64 rng(0xC26A0ULL);

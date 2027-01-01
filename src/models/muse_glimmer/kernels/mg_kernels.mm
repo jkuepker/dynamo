@@ -557,7 +557,9 @@ uint32_t MgKernels::attn_heads_per_tg(uint32_t rows, uint32_t hq, uint32_t hkv) 
         return 1u;
     }
     const uint32_t group = hq / hkv;
-    const uint32_t cap = gqa_ht_cap_ != 0u ? gqa_ht_cap_ : (rows <= 1u ? 4u : (rows <= 8u ? 8u : 16u));
+    // Silicon-tuned on M5 Max (#21622): HT=8 beats HT=16 on 4K verify (55.1 vs 50.0-53.5 tok/s, +11.8% vs R0)
+    // by avoiding 128-reg/thread pressure while still cutting KV reads 8x; DYNAMO_MG_C2R1_GQA_HT=16 overrides.
+    const uint32_t cap = gqa_ht_cap_ != 0u ? gqa_ht_cap_ : (rows <= 1u ? 4u : 8u);
     for (uint32_t ht : {16u, 8u, 4u, 2u}) {
         if (ht <= cap && group != 0u && (group % ht) == 0u) {
             return ht;
