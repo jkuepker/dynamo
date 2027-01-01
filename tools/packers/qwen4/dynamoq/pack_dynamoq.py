@@ -30,6 +30,7 @@ import json
 import os
 import struct
 import sys
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
@@ -664,11 +665,74 @@ class NpyHessianDir:
         pre = ("M" if role.is_mtp else "L") + str(role.layer)
         return f"{pre}.e{role.expert}.{role.act_group}" if role.expert is not None else f"{pre}.{role.act_group}"
 
-    def get(self, role: al.TensorRole) -> np.ndarray | None:
+    def path(self, role: al.TensorRole) -> Path | None:
         p = self.root / f"{self.key(role)}.npy"
         if not p.exists() and role.expert is not None:  # cold expert: fall back to the layer pool
             p = self.root / f"{('M' if role.is_mtp else 'L')}{role.layer}.{role.act_group}.npy"
-        return np.load(p) if p.exists() else None
+        return p if p.exists() else None
+
+    def get(self, role: al.TensorRole) -> np.ndarray | None:
+        p = self.path(role)
+        return None if p is None else np.load(p)
+
+
+class _FactorCache:
+    """LRU of `(H, factor)` per Hessian *file*: all experts of a layer share one pooled Hessian, so one Cholesky serves
+    512 gate/up tensors.  Providers without `path()` are queried per tensor.  Bit-identical to the uncached path."""
+
+    def __init__(self, provider: Any, backend: str | None, device: str, size: int = 8):
+        self.provider, self.backend, self.device, self.size = provider, backend, device, size
+        self.lru: OrderedDict[Path, tuple[np.ndarray, gq.HessianFactor]] = OrderedDict()
+
+    def get(self, role: al.TensorRole) -> tuple[np.ndarray | None, gq.HessianFactor | None]:
+        if self.provider is None:
+            return None, None
+        if not hasattr(self.provider, "path"):
+            return self.provider.get(role), None
+        p = self.provider.path(role)
+        if p is None:
+            return None, None
+        hit = self.lru.get(p)
+        if hit is None:
+            H = self.provider.get(role)
+            hit = self.lru[p] = (H, gq.prepare_hessian(H, backend=self.backend or gq.default_backend(),
+                                                       device=self.device))
+            if len(self.lru) > self.size:
+                self.lru.popitem(last=False)
+        self.lru.move_to_end(p)
+        return hit
+
+
+def check_hessian_coverage(source_dir: str | os.PathLike[str], hessians: NpyHessianDir, *, base_seed: int,
+                           formats: Mapping[str, al.Fmt] | None = None, shards_dir: str | os.PathLike[str] | None = None,
+                           routed_bits: int = 4, profile: str = "v1", lm_head_bits: int = 8,
+                           int2_layers: Sequence[int] | None = None,
+                           down_i4_layers: Sequence[int] | None = None) -> list[str]:
+    """Header-only preflight of `--hessians`: sorted keys of the *trunk* Hessians that are missing (the packer would
+    silently fall back to RTN for them).  MTP is never captured, and shard tensors need none.  Raises `ValueError` when
+    the capture's `progress.json` records another `base_seed` (the Hessians would be in the wrong rotated basis)."""
+    progress = hessians.root.parent / "progress.json"
+    if progress.exists():
+        seed = json.loads(progress.read_text()).get("base_seed")
+        if seed is not None and int(seed) != base_seed:
+            raise ValueError(f"Hessians in {hessians.root} were captured with base_seed=0x{int(seed):016x}, "
+                             f"packing with 0x{base_seed:016x}")
+    t = expand_stacked_experts(pq.scan_checkpoint(source_dir).tensors)  # type: ignore[arg-type]
+    shapes = {n: tuple(s.shape) for n, s in t.items()
+              if not n.startswith(pq.VISUAL_PREFIX) and not ple_pack.PLE_SHARD_RE.match(n)}
+    fmts = al.plan_formats(shapes, routed_bits=routed_bits, overrides=formats, profile=profile,
+                           lm_head_bits=lm_head_bits, int2_layers=int2_layers, down_i4_layers=down_i4_layers)
+    prepared: set[str] = set()
+    if shards_dir is not None:
+        for tag in list_shards(shards_dir):
+            prepared.update(x.name for x in load_shard(shards_dir, tag))
+    missing = set()
+    for n, f in fmts.items():
+        role = al.classify(n)
+        if f.rotated and role.quantizable and not role.is_mtp and n not in prepared and hessians.path(role) is None:
+            pooled = al.TensorRole(n, role.role, role.layer, False, None, role.act_group)
+            missing.add(hessians.key(pooled))
+    return sorted(missing, key=pq.natural_key)
 
 
 # ---------------------------------------------------------------------------
@@ -695,6 +759,8 @@ class PackReport:
     counts: dict[str, int] = field(default_factory=dict)
     bytes: dict[str, int] = field(default_factory=dict)
     h_error_sum: float = 0.0
+    ldlq: int = 0                   # WHT tensors solved against a Hessian (packed here or in a shard)
+    rtn: int = 0                    # WHT tensors that fell back to RTN + clip
     header: df.DynamoHeader | None = None
 
     def add(self, kind: str, nbytes: int) -> None:
@@ -746,6 +812,7 @@ def build_dynamoq_tensors(
                            routed_bits=routed_bits, overrides=formats, profile=profile, lm_head_bits=lm_head_bits,
                            int2_layers=int2_layers, down_i4_layers=down_i4_layers)
     rep = PackReport()
+    cache = _FactorCache(hessians, backend, device)
     out: list[DqTensor] = []
     mtp_meta: dict[str, Any] = {"included": False, "source": None}
     consumed: set[str] = set()
@@ -765,6 +832,8 @@ def build_dynamoq_tensors(
         fmt = fmts.get(n, al.FMT_BF16)
         if n in prepared:
             t = prepared[n]
+            if t.stats.get("profile", profile) != profile:
+                raise ValueError(f"{n}: shard was captured for profile={t.stats['profile']!r}, not {profile!r}")
             if (profile != "v1" or lm_head_bits != 8) and t.stats.get("fmt") and al.FORMATS[t.stats["fmt"]] != fmt:
                 # capture_hessians plans v1 formats: never let a shard silently contradict the requested preset.
                 raise ValueError(f"{n}: pre-quantised shard is {t.stats['fmt']} but profile={profile!r} / "
@@ -779,9 +848,9 @@ def build_dynamoq_tensors(
             continue
         if fmt.rotated and role.quantizable:
             N, K = shapes[n]
-            H = hessians.get(role) if hessians is not None else None
+            H, factor = cache.get(role)
             ql = quantize_linear(source_rows_fn(reader, n), (N, K), fmt, seed=seed_for(role, base_seed), H=H,
-                                 backend=backend, device=device, row_batch=row_batch)
+                                 factor=factor, backend=backend, device=device, row_batch=row_batch)
             t = dq_tensor_for(n, ql, role, base_seed=base_seed, tensor_flags=tflags,
                               num_layers=int(tc["num_hidden_layers"]))
             out.append(t)
@@ -824,9 +893,9 @@ def build_dynamoq_tensors(
                 r = al.classify(cur.name)
                 fmt = (al.FORMATS[cur.stats["fmt"]] if cur.stats.get("fmt") in al.FORMATS
                        else fmt_by_shape[(m["bits"], cur.group_size)])
-                H = hessians.get(r) if hessians is not None else None
+                H, factor = cache.get(r)
                 ql = quantize_linear(source_rows_fn(reader, cur.name), cur.shape, fmt,
-                                     seed=seed_for(r, base_seed), H=H, backend=backend,
+                                     seed=seed_for(r, base_seed), H=H, factor=factor, backend=backend,
                                      device=device, row_batch=row_batch, scale_dtype=gq.SCALE_BF16)
                 out[ti] = dq_tensor_for(cur.name, ql, r, base_seed=base_seed,
                                         tensor_flags=cur.tensor_flags, num_layers=num_layers)
@@ -885,6 +954,12 @@ def build_dynamoq_tensors(
         if len(t.name.encode()) >= df.DYNAMO_NAME_MAX:
             raise AssertionError(f"tensor name too long: {t.name}")
     rep.tensors = len(out)
+    for t in out:
+        if t.quant_kind in (QK_INT8, QK_INT4, QK_INT2) and t.meta is not None:
+            if t.stats.get("h_error") is None:
+                rep.rtn += 1
+            else:
+                rep.ldlq += 1
     extra = {"mtp": mtp_meta, "ple": ple_meta, "geom": geom}
     return out, ck, rep, extra
 
@@ -1039,13 +1114,15 @@ def v2_byte_lines(tc: Mapping[str, Any] | None, rep: PackReport | None, *, lm_he
 
 
 PACK_EPILOG = """\
-DynamoQ-v2 (hybrid down) pack of the BF16 35B checkpoint (RTN WHT-128; add --hessians DIR for LDLQ):
+DynamoQ-v2 (hybrid down) pack of the BF16 35B checkpoint (RTN WHT-128; add --hessians OUT/hessians for LDLQ):
   python -m tools.packers.qwen4.dynamoq.pack_dynamoq \\
       --source-dir .worktrees/weights/Qwen4-35B-A3B \\
       --output .worktrees/weights/qwen4-35b-a3b-dynamoq-v2.dynamo \\
       --profile v2 --down-i4-range 4:35 --lm-head-bits 8 --ple-format row_int4
-Add --mtp-sidecar <FP8 dir> only when the BF16 dir carries no mtp.* tensors.  capture_hessians --shards are planned
-as v1 and are rejected for v2 (format mismatch): use --hessians instead.
+Add --mtp-sidecar <FP8 dir> only when the BF16 dir carries no mtp.* tensors.
+LDLQ with per-expert Hessians: capture_hessians --quantize-inline --profile v2 --down-i4-range 4:35 --shards DIR, then
+add --shards DIR --hessians OUT/hessians here (the latter covers MTP-free tensors the shards lack).  Shards captured
+for another profile are rejected.  --hessians fails when a trunk Hessian is missing (--allow-missing-hessians: RTN).
 """
 
 
@@ -1073,6 +1150,8 @@ def main(argv: list[str] | None = None) -> int:
                          "WHT-INT8-g128")
     ap.add_argument("--shards", help="capture_hessians --quantize-inline shard dir (pre-quantised layers)")
     ap.add_argument("--hessians", help="dir of rotated Hessians (<key>.npy) for on-the-fly LDLQ; omit -> RTN+clip")
+    ap.add_argument("--allow-missing-hessians", action="store_true",
+                    help="with --hessians: fall back to RTN for trunk tensors without a Hessian instead of failing")
     ap.add_argument("--mtp-sidecar", help="FP8 checkpoint dir whose mtp.* tensors are copied verbatim")
     ap.add_argument("--allow-fp8-source", action="store_true", help="tests only: dequantise an FP8 source")
     ap.add_argument("--no-mtp", action="store_true")
@@ -1099,15 +1178,28 @@ def main(argv: list[str] | None = None) -> int:
     formats = None
     if args.formats_json:
         formats = {k: al.FORMATS[v] for k, v in json.loads(Path(args.formats_json).read_text()).items()}
+    hessians = NpyHessianDir(args.hessians) if args.hessians else None
+    if hessians is not None:
+        try:
+            missing = check_hessian_coverage(
+                source, hessians, base_seed=args.base_seed, formats=formats, shards_dir=args.shards,
+                routed_bits=args.routed_bits, profile=args.profile, lm_head_bits=args.lm_head_bits,
+                int2_layers=args.q3_int2_range, down_i4_layers=args.down_i4_range)
+        except ValueError as e:
+            ap.error(str(e))
+        if missing and not args.allow_missing_hessians:
+            ap.error(f"--hessians {args.hessians}: {len(missing)} trunk Hessians missing (e.g. {', '.join(missing[:4])}); "
+                     "point at <capture OUT>/hessians of a complete capture, or pass --allow-missing-hessians")
     header, rep = pack_dynamoq(
         source, output, calib_sha256=args.calib_sha256, revision=args.revision, formats=formats,
-        shards_dir=args.shards, hessians=NpyHessianDir(args.hessians) if args.hessians else None,
+        shards_dir=args.shards, hessians=hessians,
         allow_fp8_source=args.allow_fp8_source, include_mtp=not args.no_mtp, mtp_sidecar_dir=args.mtp_sidecar,
         routed_bits=args.routed_bits, ple_format=args.ple_format, base_seed=args.base_seed, backend=args.backend,
         device=args.device, progress=True, profile=args.profile, lm_head_bits=args.lm_head_bits,
         int2_layers=args.q3_int2_range, down_i4_layers=args.down_i4_range)
     print(f"wrote {output}: {header.total_file_bytes:,} B  wired {header.data_bytes:,}  "
           f"unwired {header.unwired_data_bytes:,}  tensors {header.num_tensors}")
+    print(f"  WHT solver: {rep.ldlq} LDLQ, {rep.rtn} RTN")
     for k in sorted(rep.counts):
         print(f"  {k:24s} n={rep.counts[k]:6d}  {rep.bytes[k]:>18,d} B")
     if args.profile == "v2":

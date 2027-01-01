@@ -154,6 +154,8 @@ def prepare_hessian(H: np.ndarray, *, damp_frac: float = 0.01, backend: str = "n
     K = H.shape[0]
     if H.shape != (K, K):
         raise ValueError("H must be square")
+    if not np.all(np.isfinite(H)):  # a NaN diagonal would otherwise pass as a "dead" column and zero the weights
+        raise ValueError("H contains non-finite values (corrupt or overflowed Hessian)")
     H = (H + H.T) * 0.5
     diag = np.diag(H).copy()
     dead = ~(diag > 0)
@@ -349,6 +351,9 @@ def quantize_weight(
         raise ValueError(f"K={K} must be a multiple of group_size={group_size} (and block {block} of the group)")
     if not np.all(np.isfinite(W)):
         raise ValueError("W contains non-finite values")
+    for what, n in (("H", None if H is None else np.shape(H)), ("factor", None if factor is None else factor.U.shape)):
+        if n is not None and tuple(n) != (K, K):
+            raise ValueError(f"{what} shape {tuple(n)} does not match W with K={K}")
     backend = backend or default_backend()
     sdt = choose_scale_dtype(W, bits, group_size, scale_dtype)
     fac = factor

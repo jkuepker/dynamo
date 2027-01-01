@@ -15,6 +15,7 @@ from tools.common import dynamo_format as df
 from tools.packers.inkling2 import pack_weights as pw
 
 HPP = Path(__file__).resolve().parents[2] / "include" / "dynamo" / "format.hpp"
+ARMATURE_HPP = Path(__file__).resolve().parents[2] / "third_party" / "armature" / "include" / "armature" / "format.hpp"
 
 
 class _CDims(ctypes.LittleEndianStructure):
@@ -108,12 +109,14 @@ class TestSizesAndOffsets(unittest.TestCase):
         """Every `offsetof(...) == N` in format.hpp must equal the ctypes mirror."""
         if not HPP.exists():
             self.skipTest("format.hpp not present")
-        text = HPP.read_text()
-        pat = re.compile(r"offsetof\((DynamoHeader|DynamoTensorDesc),\s*(\w+)\)\s*==\s*(\d+)")
+        if not ARMATURE_HPP.exists():
+            self.skipTest("third_party/armature not checked out")
+        text = ARMATURE_HPP.read_text()  # the byte-frozen structs and their static_asserts live in armature
+        pat = re.compile(r"offsetof\((BundleHeader|BundleTensorDesc),\s*(\w+)\)\s*==\s*(\d+)")
         found = pat.findall(text)
         self.assertGreater(len(found), 30)
         for cls, field, off in found:
-            ctype = _CHeader if cls == "DynamoHeader" else _CDesc
+            ctype = _CHeader if cls == "BundleHeader" else _CDesc
             self.assertEqual(getattr(ctype, field).offset, int(off), f"{cls}.{field}")
 
     def test_enums_match_hpp(self):
@@ -141,8 +144,9 @@ class TestSizesAndOffsets(unittest.TestCase):
             ),
             (13, 14, 15, 16, 17, 18, 19),
         )
-        if HPP.exists():
-            text = HPP.read_text()
+        if ARMATURE_HPP.exists():
+            text = ARMATURE_HPP.read_text()
+            text = text[text.index("enum class DynamoQuantKind"):]
             for name in (
                 "FP8_Block128", "FP8_Embedding", "P12_Lossless",
                 "DynamoQ_WHT_Int8", "DynamoQ_WHT_Int4", "DynamoQ_WHT_Int2", "DynamoQ_Row_Int4",

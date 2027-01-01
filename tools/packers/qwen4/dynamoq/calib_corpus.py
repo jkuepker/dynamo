@@ -121,6 +121,9 @@ def load_tokenizer(model_dir: str | os.PathLike[str] | None = None, eos_id: int 
                 return TiktokenTokenizer(tm, eos, vocab_size or 248320)
             except ImportError:
                 pass
+        if tj.exists() or tm.exists():  # never calibrate a real model on byte ids just because a package is missing
+            raise ImportError(f"{md} ships a tokenizer but neither `tokenizers` nor `tiktoken` can load it; "
+                              "pip install tokenizers")
     if eos_id is not None and vocab_size is not None and not 256 <= int(eos_id) < int(vocab_size):
         raise ValueError("eos_id outside the vocabulary")
     return ByteTokenizer(eos_id if eos_id is not None else 256)

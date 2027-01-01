@@ -15,6 +15,7 @@
 #include "armature/spec_sampling.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -321,6 +322,71 @@ void bench_sketch() {
     }
 }
 
+// ---- 5. Long context: 2-bit sketch -> seeded CertHead --------------------------------------------------------
+// N = 16,384 keys, prefilter keeps 25%. The sketch's candidates only SEED the certified argmax, so the result must
+// stay 0-ULP exact however good or bad the sketch (or an adversarial seed set) is.
+void check_long_context_sketch_seeded_certhead() {
+    constexpr uint32_t N = 16384, D = 128, K = 64, kQueries = 32;
+    std::mt19937_64 rng(0x10C7E57);
+    std::vector<float> keys(size_t(N) * D), centers(size_t(64) * D);
+    fill_normal(centers, rng);
+    fill_normal(keys, rng, 0.5f);
+    for (uint32_t i = 0; i < N; ++i) {
+        const size_t c = rng() % 64;
+        for (uint32_t j = 0; j < D; ++j) keys[size_t(i) * D + j] += centers[c * D + j];
+    }
+    WhtQjlConfig qcfg{};
+    qcfg.bits_per_dim = 2;
+    WhtQjlSketch sketch;
+    CHECK(sketch.encode(keys, N, D, qcfg).ok());
+    CHECK(sketch.num_keys() == N && sketch.bytes_per_key() == D / 4 + 4);
+    CertHeadIndex idx;
+    CertHeadConfig hcfg{};
+    hcfg.principal_dim = 64;
+    CHECK(idx.build_f32(keys, N, D, hcfg).ok());
+
+    double recall = 0.0, pruned = 0.0;
+    std::vector<float> q(D);
+    for (uint32_t t = 0; t < kQueries; ++t) {
+        const size_t src = rng() % N;
+        fill_normal(q, rng, 0.25f);
+        for (uint32_t j = 0; j < D; ++j) q[j] += keys[src * D + j];
+        auto exact = [&](int32_t i) {
+            float sum = 0.0f;
+            for (uint32_t j = 0; j < D; ++j) sum += q[j] * keys[size_t(i) * D + j];
+            return sum;
+        };
+        const std::vector<int32_t> cand = sketch.prefilter_topk(q, N / 4, K, exact);
+        CHECK(cand.size() == K);
+        recall += compute_recall_at_k(cand, exact_topk_indices(N, K, exact));
+
+        float want_logit       = 0.0f;
+        const int32_t want     = CertHeadIndex::brute_force_argmax_f32(q, keys, N, D, &want_logit);
+        const int32_t junk[]   = {int32_t(rng() % N), int32_t(rng() % N), 0, int32_t(N - 1), 0};
+        const std::span<const int32_t> seed_sets[] = {cand, junk, {}};
+        for (const std::span<const int32_t> seeds : seed_sets) {
+            CertHeadStats st{};
+            CHECK(idx.certified_argmax_f32(q, keys, seeds, &st) == want);
+            CHECK(std::bit_cast<uint32_t>(st.winner_logit) == std::bit_cast<uint32_t>(want_logit));
+            CHECK(st.total_exact_dots + st.pruned_rows == N);
+            if (seeds.data() == cand.data()) pruned += st.pruned_fraction;
+        }
+    }
+    recall /= kQueries;
+    pruned /= kQueries;
+    CHECK(recall >= 0.95);
+
+    // Exact tie between two rows: the lowest id must win even when only the higher one is seeded.
+    std::copy_n(keys.begin() + ptrdiff_t(100) * D, D, keys.begin() + ptrdiff_t(9000) * D);
+    CHECK(idx.build_f32(keys, N, D, hcfg).ok());
+    for (uint32_t j = 0; j < D; ++j) q[j] = 10.0f * keys[size_t(100) * D + j];
+    const int32_t tie_seed = 9000;
+    CHECK(CertHeadIndex::brute_force_argmax_f32(q, keys, N, D) == 100);
+    CHECK(idx.certified_argmax_f32(q, keys, std::span<const int32_t>(&tie_seed, 1)) == 100);
+    std::printf("[check] long-context N=%u 2-bit qjl M=N/4: recall@%u %.3f, seeded certhead pruned %.1f%%, exact\n",
+                N, K, recall, 100.0 * pruned);
+}
+
 } // namespace
 
 int main() {
@@ -328,6 +394,7 @@ int main() {
     bench_early_reject();
     bench_drafters();
     bench_sketch();
+    check_long_context_sketch_seeded_certhead();
     std::printf("ALL test_wave6_research CHECKS PASSED\n");
     return 0;
 }

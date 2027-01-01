@@ -38,6 +38,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -446,7 +447,14 @@ class HessianCapture:
         pool_expert_hessian: bool = False,
         corpus_sha256: str | None = None,
         log: Any = None,
+        profile: str = "v1",
+        lm_head_bits: int = 8,
+        down_i4_layers: Sequence[int] | None = None,
     ):
+        al.check_profile(profile, lm_head_bits, routed_bits, None, down_i4_layers)
+        self.profile = profile
+        self.plan_key = [profile, int(lm_head_bits), al.resolve_down_i4_layers(profile, down_i4_layers)]
+        self.plan_key = json.loads(json.dumps(self.plan_key))  # JSON shape, comparable with progress.json
         if not HAVE_TORCH:
             raise RuntimeError("capture_hessians needs torch (the HF-eager reference math)")
         torch.set_grad_enabled(False)
@@ -479,7 +487,8 @@ class HessianCapture:
         names = [n for n in self.weights.t if not n.startswith(pq.VISUAL_PREFIX) and not n.startswith(pq.MTP_PREFIX)
                  and not ple_pack.PLE_SHARD_RE.match(n)]
         self.fmts = al.plan_formats({n: tuple(self.weights.t[n].shape) for n in names}, routed_bits=routed_bits,
-                                    overrides=formats)
+                                    overrides=formats, profile=profile, lm_head_bits=lm_head_bits,
+                                    down_i4_layers=down_i4_layers)
         self.D, self.hc, self.k = self.cfg.hidden_size, self.cfg.hc_count, self.cfg.top_k
         self._check_disk()
         self.res = [Scratch(self.scratch / f"resid{i}.bin", self.n_seq, (self.T, self.hc, self.D), np.uint16)
@@ -504,8 +513,40 @@ class HessianCapture:
         tmp = self._progress_path().with_suffix(".tmp")
         tmp.write_text(json.dumps({"layers_done": layers_done, "n_seq": self.n_seq, "seq_len": self.T,
                                    "corpus_sha256": self.corpus_sha256, "base_seed": self.base_seed,
-                                   "stats": self.stats}))
+                                   "plan": self.plan_key, "stats": self.stats}))
         os.replace(tmp, self._progress_path())
+
+    def _write_shard(self, tag: str, tensors: Sequence["pd.DqTensor"]) -> None:
+        if self.profile != "v1":  # lets the packer reject a shard planned for another profile
+            for t in tensors:
+                t.stats["profile"] = self.profile
+        pd.write_shard(self.shards_dir, tag, tensors)
+        self.shard_tags.append(tag)
+
+    def _quantize_expert(self, prefix: str, e: int, solve: Mapping[str, tuple[Any, Any]]) -> list["pd.DqTensor"]:
+        """LDLQ of one routed expert (`solve[proj] = (H, factor)`).  The loader requires gate and up to share the scale
+        dtype, so a disagreeing pair is re-solved in BF16 here, while the Hessian is still at hand (the packer could
+        only do it from `--hessians`, or by RTN)."""
+        done: dict[str, pd.DqTensor] = {}
+
+        def one(proj: str, scale_dtype: str = "auto") -> None:
+            n = f"{prefix}{e}.{proj}_proj.weight"
+            role = al.classify(n)
+            fmt = self.fmts.get(n, al.FMT_BF16)
+            if not fmt.rotated:
+                return
+            H, factor = solve[proj]
+            ql = pd.quantize_linear(pd.source_rows_fn(self.reader, n), tuple(self.weights.t[n].shape), fmt,
+                                    seed=pd.seed_for(role, self.base_seed), H=H, factor=factor,
+                                    backend=self.backend, device=self.device, scale_dtype=scale_dtype)
+            done[proj] = pd.dq_tensor_for(n, ql, role, base_seed=self.base_seed, num_layers=self.cfg.num_layers)
+
+        for proj in ("gate", "up", "down"):
+            one(proj)
+        g, u = done.get("gate"), done.get("up")
+        if g and u and g.quant_kind == u.quant_kind and g.stats["scale_dtype"] != u.stats["scale_dtype"]:
+            one("gate" if g.stats["scale_dtype"] != gq.SCALE_BF16 else "up", gq.SCALE_BF16)
+        return list(done.values())
 
     def _tag(self, layer: int) -> str:
         return f"L{layer:02d}"
@@ -546,8 +587,7 @@ class HessianCapture:
             self._save_dense(layer, ctx)
         tensors += self._expert_phase(layer, ctx)
         if self.quantize_inline:
-            pd.write_shard(self.shards_dir, self._tag(layer), tensors)
-            self.shard_tags.append(self._tag(layer))
+            self._write_shard(self._tag(layer), tensors)
         n_active = int((ctx.counts > 0).sum())
         self.stats["layers"][str(layer)] = {
             "seconds": round(time.time() - t0, 1), "peak_rss_gib": round(max(self.guard.peak, peak_rss_bytes()) / GIB, 3),
@@ -610,29 +650,15 @@ class HessianCapture:
             fac_in = gq.prepare_hessian(Hin_pool, backend=self.backend or gq.default_backend(), device=self.device)
             fac_dn = gq.prepare_hessian(Hdn_pool, backend=self.backend or gq.default_backend(), device=self.device)
 
-            def _quant_expert(e: int) -> list["pd.DqTensor"]:
-                loc: list["pd.DqTensor"] = []
-                for proj in ("gate", "up", "down"):
-                    n_ = f"{prefix}{e}.{proj}_proj.weight"
-                    role = al.classify(n_)
-                    fmt = self.fmts.get(n_, al.FMT_BF16)
-                    if not fmt.rotated:
-                        continue
-                    H = Hdn_pool if proj == "down" else Hin_pool
-                    fac = fac_dn if proj == "down" else fac_in
-                    ql = pd.quantize_linear(pd.source_rows_fn(self.reader, n_), tuple(self.weights.t[n_].shape), fmt,
-                                            seed=pd.seed_for(role, self.base_seed), H=H, factor=fac,
-                                            backend=self.backend, device=self.device)
-                    loc.append(pd.dq_tensor_for(n_, ql, role, base_seed=self.base_seed,
-                                                num_layers=self.cfg.num_layers))
-                return loc
+            solve = {"gate": (Hin_pool, fac_in), "up": (Hin_pool, fac_in), "down": (Hdn_pool, fac_dn)}
+            _quant_expert = partial(self._quantize_expert, prefix, solve=solve)
 
             workers = min(8, os.cpu_count() or 4)
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for loc in pool.map(_quant_expert, range(E)):
                     out.extend(loc)
             self.guard.check(f"L{layer} pool experts done")
-            del fac_in, fac_dn, Hin_pool, Hdn_pool
+            del solve, _quant_expert, fac_in, fac_dn, Hin_pool, Hdn_pool
             gc.collect()
             self.guard.check(f"L{layer} pool experts free")
             return out
@@ -667,19 +693,8 @@ class HessianCapture:
                     H_in = blend_hessian(Hin[e - g0], ne, Hin_pool, self.tau)
                     H_dn = blend_hessian(Hdn[e - g0], ne, Hdn_pool, self.tau)
                     fac_in = gq.prepare_hessian(H_in, backend=self.backend or gq.default_backend(), device=self.device)
-                    for proj in ("gate", "up", "down"):
-                        n_ = f"{prefix}{e}.{proj}_proj.weight"
-                        role = al.classify(n_)
-                        fmt = self.fmts.get(n_, al.FMT_BF16)
-                        if not fmt.rotated:
-                            continue
-                        H = H_dn if proj == "down" else H_in
-                        ql = pd.quantize_linear(pd.source_rows_fn(self.reader, n_), tuple(self.weights.t[n_].shape), fmt,
-                                                seed=pd.seed_for(role, self.base_seed), H=H,
-                                                factor=None if proj == "down" else fac_in,
-                                                backend=self.backend, device=self.device)
-                        out.append(pd.dq_tensor_for(n_, ql, role, base_seed=self.base_seed,
-                                                    num_layers=self.cfg.num_layers))
+                    out.extend(self._quantize_expert(
+                        prefix, e, {"gate": (H_in, fac_in), "up": (H_in, fac_in), "down": (H_dn, None)}))
             del Hin, Hdn, W
             gc.collect()
             self.guard.check(f"L{layer} experts {g0}:{g1}")
@@ -710,8 +725,7 @@ class HessianCapture:
                                         device=self.device)
                 t = pd.dq_tensor_for("lm_head.weight", ql, role, base_seed=self.base_seed,
                                      num_layers=self.cfg.num_layers)
-                pd.write_shard(self.shards_dir, "lm_head", [t])
-                self.shard_tags.append("lm_head")
+                self._write_shard("lm_head", [t])
                 self.stats["lm_head"] = {"h_error": ql.h_error, "damp": ql.damp}
         self.log(f"lm_head done  rss peak {self.guard.peak / GIB:.2f} GiB")
 
@@ -722,7 +736,8 @@ class HessianCapture:
         if resume and pp.exists():
             st = json.loads(pp.read_text())
             if (st.get("corpus_sha256") == self.corpus_sha256 and st.get("n_seq") == self.n_seq
-                    and st.get("seq_len") == self.T and st.get("base_seed") == self.base_seed):
+                    and st.get("seq_len") == self.T and st.get("base_seed") == self.base_seed
+                    and st.get("plan", ["v1", 8, None]) == self.plan_key):
                 start = int(st["layers_done"])
                 self.stats = st.get("stats", self.stats)
         if start == 0:
@@ -758,6 +773,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shards", help="shard dir for --quantize-inline (default OUT/shards)")
     ap.add_argument("--formats-json")
     ap.add_argument("--routed-bits", type=int, default=4, choices=(2, 4, 8))
+    ap.add_argument("--profile", default="v1", choices=al.PROFILES, help="format plan of --quantize-inline shards")
+    ap.add_argument("--lm-head-bits", type=int, default=8, choices=al.LM_HEAD_BITS)
+    ap.add_argument("--down-i4-range", type=al.parse_down_i4_range, metavar="LO:HI", help="v2 only (default 4:35)")
     ap.add_argument("--tau", type=float, default=DEFAULT_TAU)
     ap.add_argument("--pool-expert-hessian", action="store_true")
     ap.add_argument("--expert-group", default="auto")
@@ -782,7 +800,8 @@ def main(argv: list[str] | None = None) -> int:
         routed_bits=a.routed_bits, tau=a.tau, pool_expert_hessian=a.pool_expert_hessian,
         expert_group=a.expert_group if a.expert_group == "auto" else int(a.expert_group),
         ram_gib=a.ram_gib, enforce_ram=not a.no_enforce_ram, base_seed=a.base_seed, backend=a.backend, device=a.device,
-        allow_fp8_source=a.allow_fp8_source, corpus_sha256=corpus.sha256())
+        allow_fp8_source=a.allow_fp8_source, corpus_sha256=corpus.sha256(), profile=a.profile,
+        lm_head_bits=a.lm_head_bits, down_i4_layers=a.down_i4_range)
     try:
         stats = cap.run(stop_after_layer=a.stop_after_layer, resume=a.resume)
     finally:
