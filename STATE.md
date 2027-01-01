@@ -510,6 +510,7 @@ Prior milestones: Phase E (`qwen4-v0.8.0`, `974d04c`); Phase D (`NAX-Draft-16`, 
 - Merged swarm `dyn-w11-armature` (`b9dbfc0`): Retry Unanimis and Keep Pushing
 - Merged swarm `dyn-followups` (`1ae6db6`): Follow up on all pending tasks
 - Merged swarm `dyn-v2-check` (`8986b51`): Tweet each verified engine with stats and graphics
+- Merged swarm `dyn-c2-r1` (`d3e2773`): Conduct three round performance and security reviews
 
 ## Verification Gates (`main` @ `bb1bf06`)
 
