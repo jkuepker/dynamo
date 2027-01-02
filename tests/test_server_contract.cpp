@@ -20,6 +20,9 @@
 #include "server/server_internal.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
+#include "armature/cache_handles.hpp"
+#include "armature/morph_spec.hpp"
+
 #include <fmt/format.h>
 #include <simdjson.h>
 
@@ -344,7 +347,7 @@ RawHttpResponse http_request(uint16_t port, std::string_view method, std::string
 // ============================================================================
 // MockEngine
 // ============================================================================
-class MockEngine final : public dynamo::Engine {
+class MockEngine : public dynamo::Engine {
 public:
     dynamo::ModelFamily family() const noexcept override { return dynamo::ModelFamily::Inkling2; }
     dynamo::Status start() override { return dynamo::Status::Ok(); }
@@ -376,6 +379,10 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         info_.model_family = std::move(fam);
         info_.bundle_format_version = ver;
+    }
+    void set_auto_tune_json(std::string json) {
+        std::lock_guard<std::mutex> lock(mu_);
+        info_.auto_tune_json = std::move(json);
     }
     // Never produce tokens; finish only once the server raises the request's cancel flag.
     void set_hang_until_cancel(bool v) { hang_.store(v); }
@@ -519,6 +526,78 @@ private:
         i.ssd_cache_on = false;
         return i;
     }();
+};
+
+// A backend with every optional hook: full A/B flag state, a MorphSessionCorpus and (optionally) its own
+// cache-handle registry.
+class WowEngine final : public MockEngine {
+public:
+    dynamo::Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override {
+        {
+            std::lock_guard<std::mutex> lock(flags_mu_);
+            flags_ = {spec_enabled, head_screen_enabled, cut_override};
+            sets_.push_back(flags_);
+        }
+        set_spec_enabled(spec_enabled);
+        // Fails after applying, like a partial multi-replica update.
+        if (spec_enabled && fail_next_enable_.exchange(false)) {
+            return dynamo::Status::Err(dynamo::ErrorCode::BackendError, "injected enable failure");
+        }
+        return dynamo::Status::Ok();
+    }
+    armature::RuntimeAbFlags runtime_ab_flags() const override {
+        std::lock_guard<std::mutex> lock(flags_mu_);
+        return flags_;
+    }
+    armature::cache::MorphSessionCorpus*  morph_corpus() noexcept override { return &corpus_; }
+    armature::cache::CacheHandleRegistry* cache_handles() noexcept override { return own_handles_; }
+
+    void use_own_handles(armature::cache::CacheHandleRegistry* reg) { own_handles_ = reg; }
+    void fail_next_enable() { fail_next_enable_.store(true); }
+    std::vector<armature::RuntimeAbFlags> take_sets() {
+        std::lock_guard<std::mutex> lock(flags_mu_);
+        return std::exchange(sets_, {});
+    }
+
+private:
+    mutable std::mutex                    flags_mu_;
+    armature::RuntimeAbFlags              flags_{false, true, -1.0f};
+    std::vector<armature::RuntimeAbFlags> sets_;
+    std::atomic<bool>                     fail_next_enable_{false};
+    armature::cache::MorphSessionCorpus   corpus_;
+    armature::cache::CacheHandleRegistry* own_handles_ = nullptr;
+};
+
+// A handler + live server over `engine`; members are destroyed server-first.
+struct LiveApi {
+    MockTokenizer                    tok;
+    MockChatTemplate                 tmpl{tok};
+    dynamo::server::OpenAiApiHandler api;
+    dynamo::server::HttpServer       server;
+
+    static dynamo::server::ServerLaunchMeta meta(const std::string& ssd_dir) {
+        dynamo::server::ServerLaunchMeta m;
+        m.ssd_cache_dir = ssd_dir;
+        return m;
+    }
+    static dynamo::server::HttpServerConfig any_port() {
+        dynamo::server::HttpServerConfig c;
+        c.port = 0;
+        return c;
+    }
+    explicit LiveApi(dynamo::Engine& engine, const std::string& ssd_dir = {})
+        : api(engine, tok, tmpl, dynamo::server::ParserFactory{}, meta(ssd_dir)),
+          server(any_port(), [this](const dynamo::server::HttpRequest& req, dynamo::server::SseWriter* writer,
+                                    dynamo::server::HttpResponse* resp,
+                                    bool* handled) { api.handle(req, writer, resp, handled); }) {
+        CHECK(server.start().ok());
+    }
+    ~LiveApi() { server.stop(); }
+
+    RawHttpResponse operator()(std::string_view method, std::string_view path, std::string_view body = "",
+                               std::string_view headers = "") {
+        return http_request(server.bound_port(), method, path, body, headers);
+    }
 };
 
 // ============================================================================
@@ -1289,6 +1368,240 @@ void test_wave6_bridge() {
     server.stop();
 }
 
+// ============================================================================
+// Wow Moments through the bridge (X-Ray, auto-tune, trace, corpus, cache handles, verify-parity)
+// ============================================================================
+bool contains(const std::string& hay, std::string_view needle) { return hay.find(needle) != std::string::npos; }
+
+void test_wow_observability() {
+    fmt::print("[TEST] Wow bridge: /xray, /server_info auto_tune, x-armature-trace, thinking_budget...\n");
+    WowEngine engine;
+    LiveApi   http(engine);
+    simdjson::dom::parser  jp;
+    simdjson::dom::element el;
+
+    {
+        const auto r = http("GET", "/xray");
+        CHECK_EQ(r.status, 200);
+        CHECK(contains(r.headers_raw, "Content-Type: text/html; charset=utf-8"));
+        CHECK(contains(r.headers_raw, "Cache-Control: no-store"));
+        CHECK(contains(r.body, "<!DOCTYPE html>"));
+        CHECK(!contains(r.body, "http://"));
+        CHECK(!contains(r.body, "https://"));
+    }
+
+    // Planned by the bridge: host memory is real, unknown model sizes are reported rather than guessed.
+    {
+        const auto r = http("GET", "/server_info");
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        CHECK(el["auto_tune"]["os_reserve_bytes"].get_uint64().value() > 0u);
+        CHECK(!el["auto_tune"]["zero_swap_safe"].get_bool().value());
+        CHECK_EQ(el["auto_tune"]["kv_budget_bytes"].get_uint64().value(), 0u);
+        CHECK(!el["auto_tune"]["warning"].get_string().value().empty());
+        CHECK(el["dflash_tree"].error() == simdjson::SUCCESS);
+        CHECK(el["metal_toolchain"].error() == simdjson::SUCCESS);
+    }
+    // An engine-provided plan wins.
+    engine.set_auto_tune_json(R"({"max_num_seqs":3})");
+    {
+        const auto r = http("GET", "/server_info");
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        CHECK_EQ(el["auto_tune"]["max_num_seqs"].get_uint64().value(), 3u);
+        CHECK(el["auto_tune"]["os_reserve_bytes"].error() != simdjson::SUCCESS);
+        CHECK(el["metal_toolchain"].error() == simdjson::SUCCESS);
+    }
+
+    engine.set_next_output_tokens({kContentText, 'c', kEos}, dynamo::FinishReason::Stop);
+    constexpr std::string_view kTrace = "x-armature-trace: live\r\n";
+    for (const bool spec : {false, true}) {
+        engine.set_spec_enabled(spec);
+        for (const bool stream : {false, true}) {
+            const std::string body = fmt::format(
+                R"({{"model":"m","messages":[{{"role":"user","content":"q"}}],"stream":{}}})", stream);
+            const auto plain = http("POST", "/v1/chat/completions", body);
+            CHECK_EQ(plain.status, 200);
+            CHECK(!contains(plain.body, "armature_trace"));
+
+            const auto r = http("POST", "/v1/chat/completions", body, kTrace);
+            CHECK_EQ(r.status, 200);
+            CHECK(contains(r.body, "\"armature_trace\":{"));
+            if (stream) CHECK(!r.sse_events.empty() && r.sse_events.back() == "[DONE]");
+            for (const char* key : {"\"spec_proposed\"", "\"spec_accepted\"", "\"spec_steps\"", "\"spec_accept_rate\""}) {
+                CHECK_EQ(contains(r.body, key), spec);
+            }
+        }
+    }
+
+    auto chat = [&](std::string_view extra) {
+        return http("POST", "/v1/chat/completions",
+                    fmt::format(R"({{"model":"m","messages":[{{"role":"user","content":"q"}}]{}}})", extra));
+    };
+    CHECK_EQ(chat(R"(,"thinking_budget":64)").status, 200);
+    CHECK(engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(engine.last_request().sampling.thinking_budget, 64u);
+    CHECK_EQ(chat(R"(,"thinking_budget":0)").status, 200);
+    CHECK(engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(engine.last_request().sampling.thinking_budget, 0u);
+    CHECK_EQ(chat(R"(,"thinking_budget":-1)").status, 200);
+    CHECK(!engine.last_request().sampling.has_thinking_budget);
+    CHECK_EQ(chat(R"(,"thinking_budget":-2)").status, 400);
+    CHECK_EQ(chat(R"(,"thinking_budget":1000001)").status, 400);
+}
+
+void test_wow_corpus() {
+    fmt::print("[TEST] Wow bridge: /v1/corpus/* into the engine's live MorphSessionCorpus...\n");
+    WowEngine engine;
+    LiveApi   http(engine);
+    armature::cache::MorphSessionCorpus& corpus = *engine.morph_corpus();
+    simdjson::dom::parser  jp;
+    simdjson::dom::element el;
+
+    auto stats = http("GET", "/v1/corpus/stats");
+    CHECK(jp.parse(stats.body).get(el) == simdjson::SUCCESS);
+    CHECK(el["enabled"].get_bool().value());
+    CHECK_EQ(el["published_sequences"].get_uint64().value(), 0u);
+
+    const std::string texts = R"({"texts":["int main() { return 0; }","def f(x): return x"]})";
+    CHECK_EQ(http("POST", "/v1/corpus/ingest", texts).status, 200);
+    CHECK_EQ(corpus.published_sequences(), 2u);
+    const uint64_t tokens = corpus.published_tokens();
+    CHECK(tokens > 0u);
+
+    const auto capsule = http("POST", "/v1/corpus/capsule/export", texts);
+    CHECK_EQ(capsule.status, 200);
+    CHECK(contains(capsule.headers_raw, "application/octet-stream"));
+    CHECK_EQ(corpus.published_sequences(), 2u);  // export publishes nothing
+    CHECK_EQ(http("POST", "/v1/corpus/capsule/import", capsule.body).status, 200);
+    CHECK_EQ(corpus.published_sequences(), 4u);
+    CHECK_EQ(corpus.published_tokens(), 2u * tokens);
+
+    std::string corrupt = capsule.body;
+    CHECK(!corrupt.empty());
+    if (!corrupt.empty()) corrupt.back() = static_cast<char>(corrupt.back() ^ 1);
+    CHECK_EQ(http("POST", "/v1/corpus/capsule/import", corrupt).status, 400);
+    stats = http("GET", "/v1/corpus/stats");
+    CHECK(jp.parse(stats.body).get(el) == simdjson::SUCCESS);
+    CHECK_EQ(el["published_sequences"].get_uint64().value(), 4u);
+
+    // Default hooks: a backend without a corpus.
+    MockEngine bare;
+    LiveApi    none(bare);
+    stats = none("GET", "/v1/corpus/stats");
+    CHECK(jp.parse(stats.body).get(el) == simdjson::SUCCESS);
+    CHECK(!el["enabled"].get_bool().value());
+    CHECK_EQ(none("POST", "/v1/corpus/ingest", texts).status, 501);
+}
+
+void test_wow_cache_handles() {
+    fmt::print("[TEST] Wow bridge: /v1/cache/* (bridge registry, persistence, engine override)...\n");
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / fmt::format("dynamo_wow_handles_{}", ::getpid());
+    fs::remove_all(dir);
+
+    WowEngine engine;
+    const std::string pin = R"({"name":"agents/repo@v1","prompt":"hello world","note":"n"})";
+    auto names = [](LiveApi& http) {
+        simdjson::dom::parser    jp;
+        simdjson::dom::element   el;
+        std::vector<std::string> out;
+        const auto r = http("GET", "/v1/cache/handles");
+        CHECK_EQ(r.status, 200);
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        for (simdjson::dom::element h : el["handles"].get_array()) {
+            out.emplace_back(h["name"].get_string().value());
+        }
+        return out;
+    };
+    const std::vector<std::string> pinned{"agents/repo@v1"};
+
+    {
+        LiveApi http(engine, dir.string());
+        CHECK(names(http).empty());
+        CHECK_EQ(http("POST", "/v1/cache/pin", pin).status, 200);
+        CHECK(names(http) == pinned);
+        CHECK_EQ(http("POST", "/v1/cache/pin", R"({"name":"../x","prompt":"p"})").status, 400);
+    }
+    CHECK(fs::exists(dir / "handles.manifest"));
+    {
+        LiveApi http(engine, dir.string());  // reload
+        CHECK(names(http) == pinned);
+        CHECK_EQ(http("DELETE", "/v1/cache/agents/repo@v1").status, 200);
+        CHECK_EQ(http("DELETE", "/v1/cache/agents/repo@v1").status, 404);
+    }
+    {
+        LiveApi http(engine, dir.string());
+        CHECK(names(http).empty());
+    }
+    // A corrupt manifest is quarantined and serving continues.
+    if (std::FILE* f = std::fopen((dir / "handles.manifest").c_str(), "wb")) {
+        std::fputs("not a manifest", f);
+        std::fclose(f);
+    }
+    {
+        LiveApi http(engine, dir.string());
+        CHECK(names(http).empty());
+        CHECK(fs::exists(dir / "handles.manifest.corrupt"));
+        CHECK_EQ(http("POST", "/v1/cache/pin", pin).status, 200);
+    }
+    // An unusable directory (a regular file) leaves the registry in memory.
+    {
+        LiveApi http(engine, (dir / "handles.manifest").string());
+        CHECK_EQ(http("POST", "/v1/cache/pin", pin).status, 200);
+        CHECK(names(http) == pinned);
+    }
+    // An engine-owned registry takes precedence over the bridge's.
+    {
+        armature::cache::CacheHandleRegistry own;
+        engine.use_own_handles(&own);
+        LiveApi http(engine);
+        CHECK_EQ(http("POST", "/v1/cache/pin", pin).status, 200);
+        CHECK(own.get("agents/repo@v1").has_value());
+        engine.use_own_handles(nullptr);
+        CHECK(names(http).empty());
+    }
+    fs::remove_all(dir);
+}
+
+void test_wow_verify_parity() {
+    fmt::print("[TEST] Wow bridge: /v1/debug/verify-parity restores the exact A/B flags...\n");
+    WowEngine engine;
+    LiveApi   http(engine);
+    engine.set_next_output_tokens({kContentText, 'c', kEos}, dynamo::FinishReason::Stop);
+    const std::string body = R"({"messages":[{"role":"user","content":"q"}],"max_tokens":8})";
+    auto is = [](const armature::RuntimeAbFlags& f, bool spec) {
+        return f.spec_enabled == spec && !f.head_screen_enabled && f.cut_override == 0.42f;
+    };
+    for (const bool prior_spec : {false, true}) {
+        for (const bool fail : {false, true}) {
+            CHECK(engine.set_runtime_ab_flags(prior_spec, false, 0.42f).ok());
+            (void)engine.take_sets();
+            if (fail) engine.fail_next_enable();
+            const auto r = http("POST", "/v1/debug/verify-parity", body);
+            if (fail) {
+                CHECK(r.status >= 500);
+            } else {
+                CHECK_EQ(r.status, 200);
+                CHECK(contains(r.body, "\"parity\":true"));
+                CHECK(contains(r.body, "\"ab_toggle_supported\":true"));
+            }
+            const auto sets = engine.take_sets();
+            CHECK_EQ(sets.size(), 3u);  // off, on, restore
+            if (sets.size() == 3u) {
+                CHECK(is(sets[0], false));
+                CHECK(is(sets[1], true));
+                CHECK(is(sets[2], prior_spec));
+            }
+            CHECK(is(engine.runtime_ab_flags(), prior_spec));
+        }
+    }
+
+    // Default hook: spec state follows the metrics snapshot.
+    MockEngine bare;
+    bare.set_spec_enabled(true);
+    CHECK(bare.runtime_ab_flags().spec_enabled);
+    CHECK(bare.runtime_ab_flags().head_screen_enabled);
+}
+
 } // namespace
 
 int main(int /*argc*/, char** argv) {
@@ -1297,6 +1610,10 @@ int main(int /*argc*/, char** argv) {
     test_http_server_contract();
     test_empty_parser_factory();
     test_wave6_bridge();
+    test_wow_observability();
+    test_wow_corpus();
+    test_wow_cache_handles();
+    test_wow_verify_parity();
     if (g_failures == 0) {
         fmt::print("ALL SERVER CONTRACT TESTS PASSED!\n");
         return 0;

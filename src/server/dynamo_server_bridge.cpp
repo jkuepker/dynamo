@@ -4,6 +4,12 @@
 
 #include "server_internal.hpp"
 
+#include "armature/auto_tune.hpp"
+#include "armature/cache_handles.hpp"
+
+#include <sys/sysctl.h>
+
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -71,10 +77,25 @@ armature::PrometheusSnapshot to_armature_metrics(const PrometheusSnapshot& s) {
     return out;
 }
 
+// Physical unified memory; 0 when the OS will not say (no plan is made up in that case).
+uint64_t host_memory_bytes() noexcept {
+    uint64_t bytes = 0;
+    size_t   len   = sizeof(bytes);
+    return ::sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0) == 0 ? bytes : 0;
+}
+
 class DynamoEngineAdapter final : public armature::Engine {
 public:
     DynamoEngineAdapter(dynamo::Engine& eng, ServerLaunchMeta meta)
-        : eng_(eng), meta_(std::move(meta)) {}
+        : eng_(eng), meta_(std::move(meta)), host_mem_bytes_(host_memory_bytes()) {
+        if (!meta_.ssd_cache_dir.empty()) {
+            // A corrupt manifest is quarantined and the registry stays open; any other error leaves it in memory.
+            const Status st = server_cache_handles_.open(meta_.ssd_cache_dir);
+            if (!st.ok()) {
+                std::fprintf(stderr, "dynamo: warning: cache handles: %s\n", st.message.c_str());
+            }
+        }
+    }
 
     std::string family() const override { return family_to_string(eng_.family()); }
     Status      start() override { return eng_.start(); }
@@ -95,6 +116,15 @@ public:
                                 bool head_screen_enabled,
                                 float cut_override) override {
         return eng_.set_runtime_ab_flags(spec_enabled, head_screen_enabled, cut_override);
+    }
+
+    armature::RuntimeAbFlags runtime_ab_flags() const override { return eng_.runtime_ab_flags(); }
+
+    armature::cache::MorphSessionCorpus* morph_corpus() noexcept override { return eng_.morph_corpus(); }
+
+    armature::cache::CacheHandleRegistry* cache_handles() noexcept override {
+        armature::cache::CacheHandleRegistry* own = eng_.cache_handles();
+        return own != nullptr ? own : &server_cache_handles_;
     }
 
     armature::PrometheusSnapshot metrics_snapshot() const override {
@@ -173,6 +203,16 @@ public:
         out.dp_size               = 1;
         out.ep_size               = 1;
         out.ssd_cache_on          = src.ssd_cache_on;
+        out.auto_tune_json        = src.auto_tune_json;
+        if (out.auto_tune_json.empty() && src.max_model_len > 0 && host_mem_bytes_ > 0) {
+            // The engine contract carries no weight or per-token KV sizes, so those stay 0 (unknown): the plan
+            // reports the OS reserve, `zero_swap_safe: false` and a warning instead of guessed budgets.
+            armature::AutoTuneProbe probe;
+            probe.device_kind             = armature::AutoTuneDeviceKind::MetalUma;
+            probe.total_mem_bytes         = host_mem_bytes_;
+            probe.requested_max_model_len = src.max_model_len;
+            out.auto_tune_json = armature::format_auto_tune_json(armature::plan_auto_tune(probe));
+        }
 
         // Dynamo-specific fields emitted verbatim on `/server_info` (pre-adoption keys preserved).
         if (!dflash_dir.empty()) {
@@ -189,6 +229,8 @@ public:
 private:
     dynamo::Engine&  eng_;
     ServerLaunchMeta meta_;
+    const uint64_t   host_mem_bytes_;
+    armature::cache::CacheHandleRegistry server_cache_handles_;
 };
 
 armature::ServerLaunchMeta to_armature_meta(const ServerLaunchMeta& m) {

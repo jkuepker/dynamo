@@ -3213,6 +3213,14 @@ Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool /*head_scre
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags NemoChonkEngine::runtime_ab_flags() const {
+    // No head screen and no draft cut in this backend (set_runtime_ab_flags ignores both).
+    return {impl_->runtime_spec.load(std::memory_order_relaxed), /*head_screen_enabled=*/false,
+            /*cut_override=*/-1.0f};
+}
+
+armature::cache::MorphSessionCorpus* NemoChonkEngine::morph_corpus() noexcept { return impl_->morph_corpus.get(); }
+
 PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {
     PrometheusSnapshot s{};
     s.requests_running = impl_->active_cnt.load(std::memory_order_acquire);

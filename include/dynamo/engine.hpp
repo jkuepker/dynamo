@@ -89,6 +89,7 @@ struct ServerInfo {
     uint32_t    busy_chunk     = 2048;
     uint32_t    spec_max_k     = 7;
     bool        ssd_cache_on   = false;
+    std::string auto_tune_json;             // `/server_info` "auto_tune" object, verbatim; empty => bridge plans one
 };
 
 // Stage-0 <5 us CPU Suffix-Automaton / Context-Copy Prompt-Lookup Drafter.
@@ -144,9 +145,20 @@ public:
                                         bool head_screen_enabled,
                                         float cut_override) = 0;
 
+    // Current A/B flags, so a caller of set_runtime_ab_flags (`/v1/debug/verify-parity`) can restore them.
+    virtual armature::RuntimeAbFlags runtime_ab_flags() const {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled = metrics_snapshot().spec_enabled;
+        return f;
+    }
+
     virtual PrometheusSnapshot      metrics_snapshot() const = 0;
     virtual std::vector<SlotStatus> slots_status() const = 0;
     virtual ServerInfo              server_info() const = 0;
+
+    // Optional server-facing caches (`/v1/corpus/*`, `/v1/cache/*`); owned by the engine, nullptr when absent.
+    virtual armature::cache::MorphSessionCorpus*  morph_corpus() noexcept { return nullptr; }
+    virtual armature::cache::CacheHandleRegistry* cache_handles() noexcept { return nullptr; }
 };
 
 } // namespace dynamo

@@ -10727,6 +10727,13 @@ Status Qwen4Engine::set_runtime_ab_flags(bool spec_enabled, bool head_screen_ena
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags Qwen4Engine::runtime_ab_flags() const {
+    const Impl& I = *impl_;
+    return {I.rt_spec.load(), I.rt_screen.load(), I.rt_cut.load()};
+}
+
+armature::cache::MorphSessionCorpus* Qwen4Engine::morph_corpus() noexcept { return impl_->morph_corpus.get(); }
+
 PrometheusSnapshot Qwen4Engine::metrics_snapshot() const {
     const Impl& I = *impl_;
     PrometheusSnapshot s;

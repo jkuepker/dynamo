@@ -776,6 +776,11 @@ public:
     Status set_runtime_ab_flags(bool spec_enabled,
                                 bool head_screen_enabled,
                                 float cut_override) override;
+    armature::RuntimeAbFlags runtime_ab_flags() const override {
+        return {ab_spec_enabled_.load(std::memory_order_relaxed),
+                ab_head_screen_enabled_.load(std::memory_order_relaxed),
+                ab_cut_override_.load(std::memory_order_relaxed)};
+    }
 
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;

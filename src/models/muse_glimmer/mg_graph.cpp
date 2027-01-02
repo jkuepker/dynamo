@@ -2300,6 +2300,13 @@ Status MuseGlimmerEngine::set_runtime_ab_flags(bool spec_enabled, bool head_scre
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags MuseGlimmerEngine::runtime_ab_flags() const {
+    // No head screen and no draft cut in this backend (set_runtime_ab_flags ignores both).
+    return {impl_->spec_runtime.load(), /*head_screen_enabled=*/false, /*cut_override=*/-1.0f};
+}
+
+armature::cache::MorphSessionCorpus* MuseGlimmerEngine::morph_corpus() noexcept { return impl_->morph_corpus.get(); }
+
 PrometheusSnapshot MuseGlimmerEngine::metrics_snapshot() const {
     const Impl& I = *impl_;
     std::lock_guard<std::mutex> lk(I.state_mu);

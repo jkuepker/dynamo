@@ -197,7 +197,7 @@ dynamo_add_module(dynamo_models src/models
 # Server depends on tokenizer + public engine/model_registry headers; it does NOT link model libraries.
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via the thin `dynamo_server_bridge.cpp`.
 dynamo_add_module(dynamo_server src/server
-    DEPS dynamo_tokenizer armature::server dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
+    DEPS dynamo_tokenizer armature::server armature::cache armature::runtime dynamo::LLHTTP dynamo::FMT dynamo::SIMDJSON)
 
 # -----------------------------------------------------------------------------
 # Executables (link only targets that exist; depend on every family metallib)

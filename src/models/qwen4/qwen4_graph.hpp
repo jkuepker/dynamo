@@ -269,6 +269,8 @@ public:
                                 PromptLogprobsResult* out) override;
     Status dump_taps(const std::vector<int32_t>& prompt_tokens, uint32_t top_k, const std::string& out_dir) override;
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override;
+    armature::RuntimeAbFlags             runtime_ab_flags() const override;
+    armature::cache::MorphSessionCorpus* morph_corpus() noexcept override;
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;
     ServerInfo              server_info() const override;
