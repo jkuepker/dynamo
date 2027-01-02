@@ -168,6 +168,32 @@ inline uint32_t nc_deliverable_count(std::span<const int32_t> toks,
     return n;
 }
 
+// MTP catch-up queue: one contiguous run of rows [pos0, pos0 + toks.size()) with one trunk hidden row each.
+// Appending a run that does not continue it restarts the queue; only the newest `max_rows` rows are kept.
+inline void nc_append_mtp_catchup(uint32_t& q_pos0,
+                                  std::vector<int32_t>& q_toks,
+                                  std::vector<uint8_t>& q_h,
+                                  uint32_t pos0,
+                                  std::span<const int32_t> toks,
+                                  std::span<const uint8_t> h_rows,
+                                  size_t row_bytes,
+                                  size_t max_rows) {
+    if (toks.empty() || h_rows.size() != toks.size() * row_bytes) return;
+    if (!q_toks.empty() && q_pos0 + static_cast<uint32_t>(q_toks.size()) != pos0) {
+        q_toks.clear();
+        q_h.clear();
+    }
+    if (q_toks.empty()) q_pos0 = pos0;
+    q_toks.insert(q_toks.end(), toks.begin(), toks.end());
+    q_h.insert(q_h.end(), h_rows.begin(), h_rows.end());
+    if (q_toks.size() > max_rows) {
+        const size_t drop = q_toks.size() - max_rows;
+        q_toks.erase(q_toks.begin(), q_toks.begin() + static_cast<std::ptrdiff_t>(drop));
+        q_h.erase(q_h.begin(), q_h.begin() + static_cast<std::ptrdiff_t>(drop * row_bytes));
+        q_pos0 += static_cast<uint32_t>(drop);
+    }
+}
+
 class NemoChonkGraph final {
 public:
     static Status create(const EngineConfig& cfg,

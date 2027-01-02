@@ -1213,6 +1213,10 @@ void test_backend(const fs::path& fx) {
     CHECK(eng->family() == ModelFamily::Qwen4);
     auto* q = static_cast<Qwen4Engine*>(eng.get());
 
+    // Cross-branch MTP reuse is only safe when no earlier page boundary can differ.
+    CHECK(qwen4_mtp_resume_safe(0u, 64u) && qwen4_mtp_resume_safe(64u, 64u));
+    CHECK(!qwen4_mtp_resume_safe(128u, 64u) && !qwen4_mtp_resume_safe(320u, 64u));
+
     // Teacher-forced prompt_logprobs vs the golden (main prompt).
     const auto main_ids = read_bin<int32_t>(fx / "golden" / "main_ids.i32");
     const auto main_ref = read_bin<float>(fx / "golden" / "main_logits.f32");
@@ -1237,6 +1241,17 @@ void test_backend(const fs::path& fx) {
 
     CHECK_OK(eng->start());
     CHECK(eng->is_ready());
+    // max_tokens == 0 finishes with Length and no tokens.
+    {
+        Collector z;
+        GenerationRequest r;
+        r.request_id = 900u;
+        r.prompt_tokens = {1, 2, 3};
+        r.sampling.max_tokens = 0u;
+        CHECK_OK(eng->submit(r, z.cb()));
+        CHECK(z.wait());
+        CHECK(z.fr == FinishReason::Length && z.toks.empty());
+    }
     auto run = [&](const SamplingParams& sp, uint64_t id, Collector* col) {
         GenerationRequest req;
         req.request_id = id;

@@ -7100,6 +7100,7 @@ struct Qwen4Engine::Impl {
             const uint32_t max_k = std::min<uint32_t>(kMaxTreeRows - 1u, cfg.max_model_len - kv->seq_len - 1u);
             *tier_out = DraftTier::NaxDraft16;
             Q4_TRY(p6_solospec_step(kv, st, t0, sp, seed, max_k, out, dbg_logits, fz));
+            clamp_to_delivery(fz, out);
             std::lock_guard<std::mutex> lk(state_mu);
             p6c.dflash2_steps += 1; p6c.dflash2_drafted += out->k; p6c.dflash2_accepted += out->accepted;
             return Status::Ok();
@@ -7116,6 +7117,7 @@ struct Qwen4Engine::Impl {
                 DraftQ q[kMaxSpecK];
                 for (uint32_t j = 0; j < kk; ++j) q[j].kind = DraftQ::Kind::PointMass;
                 Q4_TRY(p6_verify_step(kv, st, t0, sp, seed, d.drafts, kk, q, out, p6_df_warm, dbg_logits));
+                clamp_to_delivery(fz, out);
                 cas.record_outcome(d, out->accepted);
                 std::lock_guard<std::mutex> lk(state_mu);
                 p6c.suffix_steps += 1; p6c.suffix_drafted += kk; p6c.suffix_accepted += out->accepted;
@@ -7125,6 +7127,7 @@ struct Qwen4Engine::Impl {
             const uint32_t max_k = std::min<uint32_t>(cap, cfg.max_model_len - kv->seq_len - 1u);
             *tier_out = DraftTier::NaxDraft16;
             Q4_TRY(p6_nd16_step(kv, st, t0, sp, seed, max_k, out, dbg_logits, fz));
+            clamp_to_delivery(fz, out);
             cas.record_outcome(d, 0);
             std::lock_guard<std::mutex> lk(state_mu);
             p6c.dflash2_steps += 1; p6c.dflash2_drafted += out->k; p6c.dflash2_accepted += out->accepted;
@@ -7139,6 +7142,7 @@ struct Qwen4Engine::Impl {
             DraftQ q[kMaxSpecK];
             for (uint32_t j = 0; j < kk; ++j) q[j].kind = DraftQ::Kind::PointMass;  // copy drafts: q = point mass
             Q4_TRY(p6_verify_step(kv, st, t0, sp, seed, d.drafts, kk, q, out, p6_df_warm, dbg_logits));
+            clamp_to_delivery(fz, out);
             cas.record_outcome(d, out->accepted);
             std::lock_guard<std::mutex> lk(state_mu);
             p6c.suffix_steps += 1; p6c.suffix_drafted += kk; p6c.suffix_accepted += out->accepted;
@@ -7146,6 +7150,7 @@ struct Qwen4Engine::Impl {
         }
         if (d.tier == DraftTier::DFlash2) {
             Q4_TRY(p6_dflash2_step(kv, st, t0, sp, seed, max_k, out, dbg_logits, fz));
+            clamp_to_delivery(fz, out);
             cas.record_outcome(d, out->accepted);
             cas.note_dflash2(out->k, out->accepted);
             std::lock_guard<std::mutex> lk(state_mu);
@@ -7198,7 +7203,9 @@ struct Qwen4Engine::Impl {
         if (depth > 0) {
             *tier_out = DraftTier::Suffix;
             Q4_TRY(p6_verify_step(kv, st, t0, sp, seed, toks, depth, nullptr, out, p6_df_warm, dbg_logits));
-            cas.record_train_free(depth, out->accepted);
+            clamp_to_delivery(fz, out);
+            // Positions past the end of the request were never observable: not proposals for the drafter.
+            cas.record_train_free(std::min<uint32_t>(depth, static_cast<uint32_t>(out->toks.size())), out->accepted);
             c_r2_morph_bypass.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(state_mu);
             p6c.suffix_steps += 1; p6c.suffix_drafted += depth; p6c.suffix_accepted += out->accepted;
@@ -7477,7 +7484,10 @@ struct Qwen4Engine::Impl {
         if (Rt == B) return Status::Ok();
         *rows_out = Rt;
         // ---- verify frame ------------------------------------------------------------------------------------
-        for (uint32_t b = 0; b < B; ++b) Q4_TRY(ensure_cap(*vs[b].kv, vs[b].pos + vs[b].rows, vs[b].pos));
+        for (uint32_t b = 0; b < B; ++b) {
+            // Pool too tight for the draft rows: nothing is committed yet, so the caller runs 1-row steps instead.
+            if (!ensure_cap(*vs[b].kv, vs[b].pos + vs[b].rows, vs[b].pos).ok()) return Status::Ok();
+        }
         refresh_kv_views(*vs[0].kv);  // pool planes are shared; page tables come from each slot
         auto* ids = static_cast<int32_t*>(sc.ids.host_ptr);
         for (uint32_t b = 0; b < B; ++b) {
@@ -7680,6 +7690,14 @@ struct Qwen4Engine::Impl {
             *wasted_ms = ms;
             return false;
         }
+        emitted = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            const Active& a = *dec[b];
+            SpecFuse fz{};
+            fz.sp = &a.req.sampling; fz.prompt_len = a.prompt_len; fz.gen = a.gen;
+            clamp_to_delivery(&fz, &outs[b]);
+            emitted += static_cast<uint32_t>(outs[b].toks.size());
+        }
         bs_curve.observe(B, rows, ms);
         if (bs_gate.record_spec(B, ms, emitted)) c_r2_bs_closed.fetch_add(1, std::memory_order_relaxed);
         c_r2_bs_steps.fetch_add(1, std::memory_order_relaxed);
@@ -7688,8 +7706,9 @@ struct Qwen4Engine::Impl {
             Active& a = *dec[b];
             const SpecOut& so = outs[b];
             const bool tf = dr[b].train_free && so.k > 0;
-            a.cas->record_train_free(tf ? so.k : 0u, tf ? so.accepted : 0u);
-            if (!tf && so.k > 0) a.cas->note_neural(so.k, so.accepted);
+            const uint32_t seen_k = std::min<uint32_t>(so.k, static_cast<uint32_t>(so.toks.size()));
+            a.cas->record_train_free(tf ? seen_k : 0u, tf ? so.accepted : 0u);
+            if (!tf && so.k > 0) a.cas->note_neural(seen_k, so.accepted);
             c_r2_bs_drafted.fetch_add(so.k, std::memory_order_relaxed);
             c_r2_bs_accepted.fetch_add(so.accepted, std::memory_order_relaxed);
             if (so.k > 0) {
@@ -7836,7 +7855,10 @@ struct Qwen4Engine::Impl {
             Q4_TRY(check_ids(plan.token_ids, plan.R));
             Q4_TRY(p6_verify_tree16_step(kv, st, plan, nullptr, 0, nullptr, out, dbg_logits, /*restore_mtail=*/false, fz));
             nc.carry_m = static_cast<uint32_t>(out->toks.size());
-            if (cas != nullptr) cas->note_neural(plan_depth, out->accepted);
+            clamp_to_delivery(fz, out);
+            if (cas != nullptr) {
+                cas->note_neural(std::min<uint32_t>(plan_depth, static_cast<uint32_t>(out->toks.size())), out->accepted);
+            }
             return Status::Ok();
         }
 
@@ -8316,6 +8338,17 @@ struct Qwen4Engine::Impl {
         uint32_t                 budget     = UINT32_MAX; // debug: generated-token target (stop once reached)
         const std::atomic<bool>* cancel     = nullptr;
     };
+
+    // Serving only (fz->sp != nullptr): drop verified tokens past the first one that finishes the request, before
+    // anything counts them as accepted or learns from them. The debug loops keep every token.
+    void clamp_to_delivery(const SpecFuse* fz, SpecOut* out) const {
+        if (fz == nullptr || fz->sp == nullptr) return;
+        const uint32_t n = dynamo::cache::deliverable_count(
+            out->toks, fz->gen, fz->sp->max_tokens, fz->prompt_len, cfg.max_model_len,
+            [&](int32_t tok, uint32_t gen_after) { return is_stop(tok, *fz->sp, gen_after); });
+        out->toks.resize(n);
+        out->accepted = std::min(out->accepted, n);
+    }
 
     // True when emitting `toks` finishes the request (mirrors emit(): stop token, cancel, max_tokens, context).
     bool spec_finishes(const SpecFuse& fz, const std::vector<int32_t>& toks) const {
@@ -9108,6 +9141,7 @@ struct Qwen4Engine::Impl {
             n_q = (s / pt + 1u) * pt - 1u;     // > s (s is on the 64 grid, pt a multiple of 64); strictly shrinks
             if (requeries != nullptr) *requeries += 1;
         }
+        if (!qwen4_mtp_resume_safe(m->matched_tokens, pt)) (*st)->mtp_ready = false;
         std::lock_guard<std::mutex> lk(state_mu);
         metrics.prefix_cache_queries_tot += 1;
         if (m->matched_tokens > 0) metrics.prefix_cache_hits_total += 1;
@@ -9477,6 +9511,10 @@ struct Qwen4Engine::Impl {
             finish(a, FinishReason::Error, {}, P == 0 ? "qwen4: empty prompt" : "qwen4: prompt exceeds max_model_len");
             return;
         }
+        if (a.req.sampling.max_tokens == 0) {
+            finish(a, FinishReason::Length, {});
+            return;
+        }
         a.seq_id = next_seq_id++;
         Status st = acquire(a.seq_id, &a.kv, &a.st, &a.state_idx);
         if (!st.ok()) {
@@ -9576,6 +9614,7 @@ struct Qwen4Engine::Impl {
             finish(a, FinishReason::Error, {}, st.message);
             return;
         }
+        clamp_to_delivery(&fz, &so);
         a.m.spec_steps += 1;
         a.m.spec_proposed += so.k;
         a.m.spec_accepted += so.accepted;
@@ -9633,11 +9672,33 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
+    // Reserve every decoding request's next KV row one by one, so an exhausted page pool fails only the request that
+    // could not grow instead of the whole batch.
+    void drop_unreservable(std::vector<Active*>& dec) {
+        std::erase_if(dec, [&](Active* a) {
+            const uint32_t pos = a->kv->seq_len;
+            if (pos + 1u > cfg.max_model_len) return false;  // decode_batch reports the overflow
+            const Status s = ensure_cap(*a->kv, pos + 1u, pos);
+            if (s.ok()) return false;
+            finish(*a, FinishReason::Error, {}, s.message);
+            return true;
+        });
+    }
+
+    // Solo drafting paths verify up to a whole tree of rows; without that headroom the request takes 1-row steps.
+    bool spec_rows_available(SequenceKVState& kv) {
+        const uint32_t pos = kv.seq_len;
+        const uint32_t end = std::min<uint32_t>(pos + kMaxTreeRows, cfg.max_model_len);
+        return end <= pos || ensure_cap(kv, end, pos).ok();
+    }
+
     void decode_step(std::vector<Active*>& dec) {
+        drop_unreservable(dec);
         if (dec.empty()) return;
-        if (dec.size() == 1 && dec[0]->cas && p6_feasible(*dec[0]->kv, &dec[0]->req.sampling)) {
+        const bool solo_spec = dec.size() == 1 && spec_rows_available(*dec[0]->kv);
+        if (solo_spec && dec[0]->cas && p6_feasible(*dec[0]->kv, &dec[0]->req.sampling)) {
             if (p6_decode(*dec[0])) return;
-        } else if (dec.size() == 1 && spec_feasible(*dec[0]->kv, *dec[0]->st, &dec[0]->req.sampling)) {
+        } else if (solo_spec && spec_feasible(*dec[0]->kv, *dec[0]->st, &dec[0]->req.sampling)) {
             spec_decode(*dec[0]);
             return;
         }
@@ -9747,23 +9808,60 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    // FIFO admission gate: true while the KV pool can take `prompt_len` rows next to the running requests.
+    bool kv_headroom_for(size_t prompt_len) {
+        dynamo::cache::KvAdmissionLoad load;
+        for (const Active& a : active) {
+            if (a.done || a.kv == nullptr) continue;
+            const uint64_t rows = uint64_t(a.prompt_len) + (a.prefilling ? 0u : a.gen) + 1u;
+            load.add(a.kv->full_page_ids.size(), dynamo::cache::kv_pages_for(rows, pt));
+        }
+        const uint64_t need = dynamo::cache::kv_pages_for(uint64_t(prompt_len) + 1u, pt);
+        const auto fits = [&] {
+            const uint32_t total = mgr->pages_total(), used = mgr->pages_used();
+            return dynamo::cache::kv_admission_allowed(need, load, total, total > used ? total - used : 0u);
+        };
+        // Finished requests still waiting for their snapshot export hold pages too.
+        while (!fits() && !deferred.empty()) flush_one_deferred();
+        return fits();
+    }
+
+    // Admits waiting requests in arrival order; the head blocks the queue while the pool is too tight for it.
+    void admit_waiting() {
+        const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
+        for (;;) {
+            size_t live = 0;
+            for (const Active& a : active) live += a.done ? 0u : 1u;
+            Pending pd;
+            size_t head_prompt = 0;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu);
+                if (pending.empty() || live >= cap) break;
+                head_prompt = pending.front().req.prompt_tokens.size();
+            }
+            // Only this thread pops `pending`, so the head is still the same request below.
+            if (!kv_headroom_for(head_prompt)) break;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu);
+                pd = std::move(pending.front());
+                pending.pop_front();
+            }
+            admit(std::move(pd));
+        }
+        std::lock_guard<std::mutex> lk(queue_mu);
+        std::lock_guard<std::mutex> sl(state_mu);
+        metrics.requests_waiting = pending.size();
+    }
+
     void worker_loop() {
         for (;;) {
-            std::vector<Pending> admit_now;
             {
                 std::unique_lock<std::mutex> lk(queue_mu);
                 queue_cv.wait(lk, [&] { return stop_req || !pending.empty() || !active.empty(); });
                 if (stop_req) break;
-                const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
-                while (!pending.empty() && active.size() + admit_now.size() < cap) {
-                    admit_now.push_back(std::move(pending.front()));
-                    pending.pop_front();
-                }
-                std::lock_guard<std::mutex> sl(state_mu);
-                metrics.requests_waiting = pending.size();
             }
             std::lock_guard<std::mutex> ex(exec_mu);
-            for (Pending& pd : admit_now) admit(std::move(pd));
+            admit_waiting();
             // Cancellation of decoding requests.
             std::vector<Active*> dec;
             Active* pre = nullptr;

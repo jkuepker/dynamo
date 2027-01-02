@@ -2791,6 +2791,22 @@ int test_continuous_batching_and_macro_r8(const std::string& tmp_dir) {
         }
         CHECK(reg_raw->max_lm_head_rows >= 2u); // Proves multi-sequence continuous batching ran!
 
+        // max_tokens == 0 finishes with Length and no tokens.
+        {
+            GenerationRequest zreq{};
+            zreq.request_id    = 199u;
+            zreq.prompt_tokens = {1, 2, 3};
+            zreq.sampling.max_tokens = 0u;
+            std::atomic<int> zreason{-1};
+            std::atomic<uint32_t> ztoks{0};
+            CHECK(eng.submit(zreq, [&](const TokenStreamEvent& ev) {
+                ztoks.fetch_add(static_cast<uint32_t>(ev.token_ids.size()));
+                if (ev.finish_reason != FinishReason::None) zreason.store(static_cast<int>(ev.finish_reason));
+            }).ok());
+            while (zreason.load() < 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(zreason.load() == static_cast<int>(FinishReason::Length) && ztoks.load() == 0u);
+        }
+
         // Verify cancel_flag terminates cleanly and releases all slots
         std::atomic<bool> cancel_done{false};
         FinishReason cancel_reason = FinishReason::None;

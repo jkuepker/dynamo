@@ -1497,6 +1497,9 @@ struct NemoChonkEngine::Impl {
     std::thread                     worker;
 
     std::deque<PendingReq>              queue;
+    std::vector<ActiveSeq*>             dec_who;       // per-step scratch (worker thread only)
+    std::vector<NcSeqInput>             dec_in;
+    std::vector<uint32_t>               dec_base_len;
     std::deque<std::shared_ptr<PlpJob>> plp_jobs;
     std::vector<ActiveSeq>              seqs;
     std::vector<SlotStatus>             slot_view;
@@ -1649,35 +1652,67 @@ struct NemoChonkEngine::Impl {
         s.think.start(s.req.prompt_tokens);
     }
 
+    struct MtpJob {
+        ActiveSeq*           s            = nullptr;
+        uint32_t             pos0         = 0;
+        std::vector<int32_t> toks;
+        int32_t              h_row        = 0;
+        bool                 want         = true;
+        uint32_t             catchup_pos0 = 0;
+        std::vector<int32_t> catchup_toks;
+        std::vector<uint8_t> catchup_h;
+    };
+
+    size_t mtp_catchup_cap() const noexcept {
+        const uint32_t max_mt = graph->max_tokens();
+        return std::min<uint32_t>(kMaxMtpCatchupRows, (max_mt > kExactMaxRows) ? (max_mt - kExactMaxRows) : 1u);
+    }
+
+    // Moves the session's queued catch-up rows into `j`.
+    static void take_mtp_catchup(ActiveSeq& s, MtpJob& j) {
+        j.catchup_pos0 = s.mtp_catchup_pos0;
+        j.catchup_toks = std::move(s.mtp_catchup_toks);
+        j.catchup_h    = std::move(s.mtp_catchup_h);
+        s.mtp_catchup_toks.clear();
+        s.mtp_catchup_h.clear();
+    }
+
+    // A job that did not run still owes the MTP layer its rows: queue them again (catch-up first, then the job's
+    // own rows, whose trunk hidden states are still resident) so the MTP KV gets no zero-filled hole.
+    void restore_mtp_job(MtpJob& j) {
+        if (j.s == nullptr || !j.s->active) return;
+        const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+        append_mtp_catchup(*j.s, j.catchup_pos0, j.catchup_toks, j.catchup_h);
+        if (!j.toks.empty() && j.h_row >= 0) {
+            const auto first = graph->trunk_hidden_row_bytes(static_cast<uint32_t>(j.h_row));
+            if (!first.empty()) {
+                append_mtp_catchup(*j.s, j.pos0, j.toks, {first.data(), j.toks.size() * row_bytes});
+            }
+        }
+        j.s->ndraft                 = 0;
+        j.s->round_used_sampled_win = false;
+        j.s->last_draft_ms          = 0.0;
+    }
+
+    // Reserves the MTP KV rows of one job, dropping its draft first if only the draft rows do not fit.
+    bool reserve_mtp_job(MtpJob& j) {
+        auto&          pool  = graph->state_pool();
+        const bool     catch_up = !j.catchup_toks.empty();
+        const uint32_t begin = catch_up ? j.catchup_pos0 : j.pos0;
+        const uint32_t end   = j.toks.empty() ? j.catchup_pos0 + static_cast<uint32_t>(j.catchup_toks.size())
+                                              : j.pos0 + static_cast<uint32_t>(j.toks.size());
+        if (j.want && !j.toks.empty() && pool.ensure_writable(j.s->slot, begin, end + spec_k - 1u).ok()) return true;
+        if (!pool.ensure_writable(j.s->slot, begin, end).ok()) return false;
+        j.want = false;
+        return true;
+    }
+
     void append_mtp_catchup(ActiveSeq& s,
                             uint32_t pos0,
                             std::span<const int32_t> toks,
                             std::span<const uint8_t> h_rows) {
-        const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
-        if (toks.empty() || h_rows.size() != toks.size() * row_bytes) return;
-
-        if (!s.mtp_catchup_toks.empty() &&
-            s.mtp_catchup_pos0 + static_cast<uint32_t>(s.mtp_catchup_toks.size()) != pos0) {
-            s.mtp_catchup_toks.clear();
-            s.mtp_catchup_h.clear();
-        }
-        if (s.mtp_catchup_toks.empty()) {
-            s.mtp_catchup_pos0 = pos0;
-        }
-        s.mtp_catchup_toks.insert(s.mtp_catchup_toks.end(), toks.begin(), toks.end());
-        s.mtp_catchup_h.insert(s.mtp_catchup_h.end(), h_rows.begin(), h_rows.end());
-
-        const uint32_t max_mt = graph->max_tokens();
-        const uint32_t max_cap = std::min<uint32_t>(
-            kMaxMtpCatchupRows, (max_mt > kExactMaxRows) ? (max_mt - kExactMaxRows) : 1u);
-        if (s.mtp_catchup_toks.size() > max_cap) {
-            const size_t drop = s.mtp_catchup_toks.size() - max_cap;
-            s.mtp_catchup_toks.erase(s.mtp_catchup_toks.begin(),
-                                     s.mtp_catchup_toks.begin() + static_cast<std::ptrdiff_t>(drop));
-            s.mtp_catchup_h.erase(s.mtp_catchup_h.begin(),
-                                  s.mtp_catchup_h.begin() + static_cast<std::ptrdiff_t>(drop * row_bytes));
-            s.mtp_catchup_pos0 += static_cast<uint32_t>(drop);
-        }
+        nc_append_mtp_catchup(s.mtp_catchup_pos0, s.mtp_catchup_toks, s.mtp_catchup_h, pos0, toks, h_rows,
+                              size_t(graph->config().dim) * sizeof(uint16_t), mtp_catchup_cap());
     }
 
     // Fills `s.vin[1..]` from a train-free drafter (MorphSpec with neural-EMA cost gate, ContextCopy fallback,
@@ -1902,22 +1937,20 @@ struct NemoChonkEngine::Impl {
         }
     }
 
-    struct MtpJob {
-        ActiveSeq*           s            = nullptr;
-        uint32_t             pos0         = 0;
-        std::vector<int32_t> toks;
-        int32_t              h_row        = 0;
-        bool                 want         = true;
-        uint32_t             catchup_pos0 = 0;
-        std::vector<int32_t> catchup_toks;
-        std::vector<uint8_t> catchup_h;
-    };
 
     void run_mtp(std::vector<MtpJob>& jobs) {
         if (jobs.empty() || !graph->mtp_enabled()) return;
         const bool can_draft = spec_k > 0u && runtime_spec.load(std::memory_order_relaxed);
         const auto t_mtp0    = Clock::now();
         const size_t row_bytes = size_t(graph->config().dim) * sizeof(uint16_t);
+
+        // An exhausted page pool skips only the job that cannot grow, not the whole MTP batch.
+        std::erase_if(jobs, [&](MtpJob& j) {
+            if (!can_draft) j.want = false;
+            if (reserve_mtp_job(j)) return false;
+            restore_mtp_job(j);
+            return true;
+        });
 
         uint32_t total_cur_toks = 0u;
         for (const auto& j : jobs) total_cur_toks += static_cast<uint32_t>(j.toks.size());
@@ -1931,7 +1964,6 @@ struct NemoChonkEngine::Impl {
 
         for (size_t i = 0; i < jobs.size(); ++i) {
             MtpJob& j = jobs[i];
-            if (!can_draft) j.want = false;
 
             if (!j.catchup_toks.empty()) {
                 if (j.catchup_toks.size() > staged_budget) {
@@ -1996,11 +2028,7 @@ struct NemoChonkEngine::Impl {
         std::vector<int32_t> drafts(size_t(n_want) * depth_now, 0);
         Status st = graph->mtp_forward(req, drafts, depth_now);
         if (!st.ok()) {
-            for (auto& j : jobs) {
-                j.s->ndraft                 = 0;
-                j.s->round_used_sampled_win = false;
-                j.s->last_draft_ms          = 0.0;
-            }
+            for (auto& j : jobs) restore_mtp_job(j);
             return;
         }
 
@@ -2329,12 +2357,33 @@ struct NemoChonkEngine::Impl {
                (!f.batch_nax || ecfg.strict_rows_exact || n < kNcBatchNaxMinSeqs);
     }
 
+    bool kv_headroom_for(size_t prompt_len) const {
+        const NcStatePool& pool = graph->state_pool();
+        const uint64_t     pt   = pool.page_tokens();
+        dynamo::cache::KvAdmissionLoad load;
+        for (const ActiveSeq& s : seqs) {
+            if (!s.active) continue;
+            const uint64_t rows = uint64_t(s.req.prompt_tokens.size()) + s.completion + 1u;
+            load.add(dynamo::cache::kv_pages_for(pool.seq_len(s.slot), pt), dynamo::cache::kv_pages_for(rows, pt));
+        }
+        return dynamo::cache::kv_admission_allowed(dynamo::cache::kv_pages_for(uint64_t(prompt_len) + 1u, pt), load,
+                                                   pool.num_pages(), pool.free_pages());
+    }
+
     void step_once() {
         // 1. Drain cancellations & admit waiting requests
-        std::vector<uint32_t> newly_admitted;
+        std::vector<uint32_t>   newly_admitted;
+        std::vector<PendingReq> empty_budget;  // max_tokens == 0: finished without a slot
         {
             std::lock_guard<std::mutex> lk(mu);
             while (!queue.empty()) {
+                if (queue.front().req.sampling.max_tokens == 0) {
+                    empty_budget.push_back(std::move(queue.front()));
+                    queue.pop_front();
+                    continue;
+                }
+                // Strict FIFO: a request the page pool cannot hold next to the running ones keeps waiting.
+                if (!kv_headroom_for(queue.front().req.prompt_tokens.size())) break;
                 uint32_t slot = 0;
                 if (!graph->state_pool().acquire_any_slot(&slot).ok()) break;
                 PendingReq pr = std::move(queue.front());
@@ -2354,6 +2403,13 @@ struct NemoChonkEngine::Impl {
                 prompt_tokens_total.fetch_add(s.req.prompt_tokens.size(), std::memory_order_relaxed);
                 newly_admitted.push_back(slot);
             }
+        }
+        for (PendingReq& pr : empty_budget) {
+            prompt_tokens_total.fetch_add(pr.req.prompt_tokens.size(), std::memory_order_relaxed);
+            TokenStreamEvent ev;
+            ev.finish_reason         = FinishReason::Length;
+            ev.metrics.prompt_tokens = static_cast<uint32_t>(pr.req.prompt_tokens.size());
+            if (pr.cb) pr.cb(ev);
         }
         for (uint32_t slot : newly_admitted) {
             if (seqs[slot].active) {
@@ -2376,9 +2432,9 @@ struct NemoChonkEngine::Impl {
         const bool     batch_allows_mtp  = nc_batch_allows_mtp(
             runtime_spec.load(std::memory_order_relaxed), spec_k, active_batch_seqs, guard_on);
 
-        std::vector<ActiveSeq*> dec_who;
-        std::vector<NcSeqInput> dec_in;
-        std::vector<uint32_t>   dec_base_len;
+        dec_who.clear();
+        dec_in.clear();
+        dec_base_len.clear();
         bool                    all_greedy = true;
 
         for (ActiveSeq& s : seqs) {
@@ -2626,11 +2682,7 @@ struct NemoChonkEngine::Impl {
                                 mj.toks         = std::move(emitted);
                                 mj.h_row        = static_cast<int32_t>(h_cursor);
                                 mj.want         = true;
-                                mj.catchup_pos0 = s.mtp_catchup_pos0;
-                                mj.catchup_toks = std::move(s.mtp_catchup_toks);
-                                mj.catchup_h    = std::move(s.mtp_catchup_h);
-                                s.mtp_catchup_toks.clear();
-                                s.mtp_catchup_h.clear();
+                                take_mtp_catchup(s, mj);
                                 mtp_jobs.push_back(std::move(mj));
                             } else {
                                 append_mtp_catchup(s, dec_base_len[i], emitted, h_span);
@@ -2667,11 +2719,7 @@ struct NemoChonkEngine::Impl {
                                 mj.toks         = {tok};
                                 mj.h_row        = static_cast<int32_t>(h_cursor);
                                 mj.want         = true;
-                                mj.catchup_pos0 = s.mtp_catchup_pos0;
-                                mj.catchup_toks = std::move(s.mtp_catchup_toks);
-                                mj.catchup_h    = std::move(s.mtp_catchup_h);
-                                s.mtp_catchup_toks.clear();
-                                s.mtp_catchup_h.clear();
+                                take_mtp_catchup(s, mj);
                                 mtp_jobs.push_back(std::move(mj));
                             } else {
                                 append_mtp_catchup(s, dec_base_len[i], std::span<const int32_t>(&tok, 1u), h_span);
@@ -2692,6 +2740,8 @@ struct NemoChonkEngine::Impl {
                 if (!mtp_jobs.empty() &&
                     nc_batch_allows_mtp(runtime_spec.load(std::memory_order_relaxed), spec_k, rem_batch_seqs, guard_on)) {
                     run_mtp(mtp_jobs);
+                } else {
+                    for (MtpJob& j : mtp_jobs) restore_mtp_job(j);
                 }
             }
             publish_slots();
@@ -2781,10 +2831,11 @@ struct NemoChonkEngine::Impl {
                         mj.h_row = 0;
                         mj.want  = false;
                         if (pf->has_pending_mtp_h && pos0 > 0u) {
-                            mj.catchup_pos0 = pos0 - 1u;
-                            mj.catchup_toks.push_back(pf->req.prompt_tokens[pos0]);
-                            mj.catchup_h = std::move(pf->pending_mtp_h);
+                            append_mtp_catchup(*pf, pos0 - 1u,
+                                               std::span<const int32_t>(&pf->req.prompt_tokens[pos0], 1u),
+                                               pf->pending_mtp_h);
                         }
+                        take_mtp_catchup(*pf, mj);
                         if (chunk > 1u) {
                             mj.toks.reserve(chunk - 1u);
                             for (uint32_t j = 0; j + 1u < chunk; ++j) {
@@ -2821,12 +2872,13 @@ struct NemoChonkEngine::Impl {
                             mj.h_row = 0;
                             mj.want  = false;
                             if (pf->has_pending_mtp_h && pos0 > 0u) {
-                                mj.catchup_pos0 = pos0 - 1u;
-                                mj.catchup_toks.push_back(pf->req.prompt_tokens[pos0]);
-                                mj.catchup_h = std::move(pf->pending_mtp_h);
+                                append_mtp_catchup(*pf, pos0 - 1u,
+                                                   std::span<const int32_t>(&pf->req.prompt_tokens[pos0], 1u),
+                                                   pf->pending_mtp_h);
                                 pf->has_pending_mtp_h = false;
                                 pf->pending_mtp_h.clear();
                             }
+                            take_mtp_catchup(*pf, mj);
                             for (uint32_t j = 0u; pos0 + j + 1u < mid_snap_target; ++j) {
                                 mj.toks.push_back(pf->req.prompt_tokens[pos0 + j + 1u]);
                             }
@@ -2875,11 +2927,7 @@ struct NemoChonkEngine::Impl {
                             mj.h_row        = 0;
                             mj.want         = tf_hit ? false : want_draft;
                             mj.toks         = std::move(pf_mtp_toks);
-                            mj.catchup_pos0 = pf->mtp_catchup_pos0;
-                            mj.catchup_toks = std::move(pf->mtp_catchup_toks);
-                            mj.catchup_h    = std::move(pf->mtp_catchup_h);
-                            pf->mtp_catchup_toks.clear();
-                            pf->mtp_catchup_h.clear();
+                            take_mtp_catchup(*pf, mj);
                             if (!mj.catchup_toks.empty() || !mj.toks.empty()) {
                                 std::vector<MtpJob> jobs;
                                 jobs.push_back(std::move(mj));

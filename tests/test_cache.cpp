@@ -27,6 +27,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <random>
 #include <string>
@@ -2907,6 +2908,54 @@ void test_ssd_evicted_page_is_repersisted(const std::string& ssd_base) {
     std::printf("  -> PASS\n");
 }
 
+// RAM pressure while a page's NVMe write is in flight must wait for the write, never evict the radix node
+// out from under it (which would lose the on-SSD mark).
+void test_ssd_write_outlives_ram_pressure(const std::string& ssd_base) {
+    std::printf("[TEST 21] delayed async SSD write holds its radix page against RAM eviction...\n");
+    pool_prop::Rng rng{0x5EED0021ULL};
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    for (uint32_t round = 0; round < 4; ++round) {
+        const std::string dir = ssd_base + "_r2_inflight_" + std::to_string(round);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        const std::vector<int32_t> a = pool_prop::pool_prompt(9000u + rng.uniform_u32(0, 500), 1);
+        {
+            std::promise<void> gate;
+            std::shared_future<void> open = gate.get_future().share();
+            auto mgr = pool_prop::make_pool_mgr(dev, 4, dir);
+            TEST_ASSERT(mgr != nullptr, "create writer");
+            set_kv_cache_ssd_write_hook(*mgr, [open] { open.wait(); });
+            SequenceKVState* s = nullptr;
+            TEST_ASSERT(mgr->acquire_slot(1, &s).ok(), "acquire");
+            TEST_ASSERT(pool_prop::prefill_cold(*mgr, stream, *s, a).ok(), "prefill");
+            mgr->release_slot(1);
+
+            SequenceKVState* big = nullptr;
+            TEST_ASSERT(mgr->acquire_slot(2, &big).ok(), "acquire big");
+            auto grow = std::async(std::launch::async, [&] {
+                return mgr->ensure_capacity(*big, mgr->pages_total() * pool_prop::kPoolPageTokens);
+            });
+            const bool blocked = grow.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+            gate.set_value();
+            TEST_ASSERT(blocked, "the in-flight page is not reclaimable before its write lands");
+            TEST_ASSERT(grow.get().ok(), "allocation succeeds once the writers drain");
+            mgr->release_slot(2);
+            flush_kv_cache_async_writes(*mgr);
+        }
+        auto reader = pool_prop::make_pool_mgr(dev, 4, dir);
+        TEST_ASSERT(reader != nullptr, "create reader");
+        SequenceKVState* r = nullptr;
+        PrefixMatch m{};
+        TEST_ASSERT(reader->acquire_slot(1, &r).ok(), "acquire reader");
+        TEST_ASSERT(reader->lookup_and_restore(*r, stream, a.data(), static_cast<uint32_t>(a.size()), &m).ok(), "lookup");
+        TEST_ASSERT(m.from_ssd && m.matched_tokens == pool_prop::kPoolPageTokens, "delayed page reached the SSD");
+        reader->release_slot(1);
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::printf("  -> PASS\n");
+}
+
 // A resume that fails after pages were pinned must leave the slot empty and the pool unpinned.
 void test_failed_restore_rolls_back_slot() {
     std::printf("[TEST 20] Failed codec restore rolls back pins and page ids...\n");
@@ -2990,7 +3039,8 @@ int main() {
     test_kv_pool_concurrent_prefill_evict(ssd_dir);
     test_ssd_evicted_page_is_repersisted(ssd_dir);
     test_failed_restore_rolls_back_slot();
+    test_ssd_write_outlives_ram_pressure(ssd_dir);
 
-    std::printf("=== ALL 19 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 20 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }

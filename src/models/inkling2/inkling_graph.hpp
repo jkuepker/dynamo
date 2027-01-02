@@ -438,6 +438,7 @@ private:
                                 uint32_t num_rows,
                                 uint32_t pos0,
                                 const SamplingParams& sp,
+                                uint32_t seq_id,
                                 const BufferView& grammar_mask,
                                 uint32_t generated_so_far,
                                 bool is_verify_step,
