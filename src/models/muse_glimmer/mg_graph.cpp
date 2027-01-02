@@ -12,6 +12,7 @@
 
 #include "cache/cache_internal.hpp"
 #include "cache/kv_pool_views.hpp"
+#include "cache/serving_guards.hpp"
 #include "cache/spec_host_sampling.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "format/hash.hpp"
@@ -1887,9 +1888,13 @@ struct MuseGlimmerEngine::Impl {
             a->seed = dynamo::cache::resolve_engine_request_seed(a->req.sampling, seed_id);
             bool bad_tok = false;
             for (int32_t t : a->req.prompt_tokens) bad_tok |= t < 0 || static_cast<uint32_t>(t) >= mc.vocab;
-            if (a->P == 0 || bad_tok || a->P >= max_len || a->req.sampling.max_tokens == 0) {
+            if (a->P == 0 || bad_tok || a->P >= max_len) {
                 finish(*a, FinishReason::Error, a->P == 0 ? "empty prompt" : (bad_tok ? "token id outside the vocabulary"
-                                                          : (a->P >= max_len ? "prompt exceeds max_model_len" : "max_tokens == 0")));
+                                                          : "prompt exceeds max_model_len"));
+                continue;
+            }
+            if (a->req.sampling.max_tokens == 0) {
+                finish(*a, FinishReason::Length);
                 continue;
             }
             Status st = acquire(a->seq_id, &a->kv, &a->st, &a->state_idx);
@@ -1951,10 +1956,19 @@ struct MuseGlimmerEngine::Impl {
             have = true;
         }
         if (!have) return false;
+        uint64_t min_waiting = UINT64_MAX;
         for (const auto& a : active) {
-            if (!a->done && !a->decoding && a->t_admit <= first) return true;
+            if (!a->done && a->decoding) min_waiting = std::min<uint64_t>(min_waiting, a->P - a->start);
         }
-        return false;
+        uint64_t total = 0, largest = 0;
+        bool     pending_earlier = false;
+        for (const auto& a : active) {
+            if (a->done || a->decoding || a->t_admit > first) continue;
+            pending_earlier = true;
+            total += a->P - a->pos;
+            largest = std::max<uint64_t>(largest, a->P - a->start);
+        }
+        return pending_earlier && dynamo::cache::burst_hold_allowed(total, largest, min_waiting, C);
     }
 
     void step() {
@@ -2150,6 +2164,8 @@ bool MuseGlimmerEngine::is_ready() const noexcept {
 Status MuseGlimmerEngine::submit(GenerationRequest req, TokenCallback on_event) {
     Impl& I = *impl_;
     if (!I.running.load()) return err(ErrorCode::InvalidArgument, "submit: engine not started");
+    if (const Status js = dynamo::cache::reject_unsupported_json_schema(req); !js.ok()) return js;
+    req.sampling.temperature = dynamo::cache::sanitize_temperature(req.sampling.temperature);
     if (req.request_id == 0u) req.request_id = I.next_req_id.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(I.q_mu);

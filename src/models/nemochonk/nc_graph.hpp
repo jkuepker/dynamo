@@ -130,6 +130,44 @@ inline Status nc_validate_forward_seq(const NcSeqInput& s,
     return Status::Ok();
 }
 
+// Stop test for one sampled token. `min_tokens` suppresses EOS and `stop_token_ids` alike; `ignore_eos`
+// applies to the model's EOS ids only.
+inline bool nc_is_stop_token(int32_t tok,
+                             uint32_t generated,
+                             uint32_t min_tokens,
+                             bool ignore_eos,
+                             std::span<const int32_t> eos_ids,
+                             std::span<const int32_t> stop_ids) noexcept {
+    if (generated < min_tokens) return false;
+    if (!ignore_eos) {
+        for (int32_t e : eos_ids) {
+            if (e == tok) return true;
+        }
+    }
+    for (int32_t e : stop_ids) {
+        if (e == tok) return true;
+    }
+    return false;
+}
+
+// Leading tokens of a verified run that will actually be delivered: through the first stop token, and never
+// past the remaining `max_tokens` budget.
+inline uint32_t nc_deliverable_count(std::span<const int32_t> toks,
+                                     uint32_t generated,
+                                     uint32_t max_tokens,
+                                     uint32_t min_tokens,
+                                     bool ignore_eos,
+                                     std::span<const int32_t> eos_ids,
+                                     std::span<const int32_t> stop_ids) noexcept {
+    uint32_t n = 0u;
+    for (int32_t tok : toks) {
+        const uint32_t done = generated + n;
+        ++n;
+        if (nc_is_stop_token(tok, done, min_tokens, ignore_eos, eos_ids, stop_ids) || done + 1u >= max_tokens) break;
+    }
+    return n;
+}
+
 class NemoChonkGraph final {
 public:
     static Status create(const EngineConfig& cfg,

@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "cache/serving_guards.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -262,7 +263,7 @@ void GpuSampler::encode_prepare_and_pick(MetalCommandStream& s,
                                          uint32_t row_ignore_eos_mask,
                                          bool need_softmax_stats) {
     const bool is_sampled = (p.temperature > 0.0f);
-    const float inv_temp  = is_sampled ? (1.0f / p.temperature) : 1.0f;
+    const float inv_temp  = is_sampled ? dynamo::cache::safe_inv_temperature(p.temperature) : 1.0f;
     // Enforce mandatory 30.0f softcap whenever temperature > 0 (or caller specified softcap > 0).
     const float softcap   = (p.softcap > 0.0f) ? p.softcap
                                                : (is_sampled ? kFinalLogitSoftcap : 0.0f);
@@ -397,7 +398,7 @@ void GpuSampler::encode_sample_or_verify_mode_b(MetalCommandStream& s,
 
     const uint32_t R = std::min(p.num_rows, max_verify_rows_);
     const bool is_sampled = (p.temperature > 0.0f);
-    const float inv_temp  = is_sampled ? (1.0f / p.temperature) : 1.0f;
+    const float inv_temp  = is_sampled ? dynamo::cache::safe_inv_temperature(p.temperature) : 1.0f;
     const bool use_prob_reject = is_sampled && p.is_verify_step && (R > 1u) && p.draft_probs.valid();
 
     encode_prepare_and_pick(s, p, R, row_ignore_eos_mask, use_prob_reject);
@@ -475,7 +476,7 @@ void GpuSampler::encode_verify_tree(MetalCommandStream& s,
 
     const uint32_t R = std::clamp<uint32_t>(p.num_rows, 1u, std::min<uint32_t>(max_verify_rows_, 16u));
     const bool is_sampled = (p.temperature > 0.0f);
-    const float inv_temp  = is_sampled ? (1.0f / p.temperature) : 1.0f;
+    const float inv_temp  = is_sampled ? dynamo::cache::safe_inv_temperature(p.temperature) : 1.0f;
 
     encode_prepare_and_pick(s, p, R, row_ignore_eos_mask, is_sampled && (R > 1u));
 
@@ -665,7 +666,7 @@ void GpuSampler::encode_batched_mode_b_verify(MetalCommandStream& s,
         bp.row_count[b]    = st.row_count;
         bp.pos0[b]         = st.pos0;
         bp.cand_row_off[b] = st.cand_row_off;
-        bp.inv_temp[b]     = is_samp ? (1.0f / st.temperature) : 1.0f;
+        bp.inv_temp[b]     = is_samp ? dynamo::cache::safe_inv_temperature(st.temperature) : 1.0f;
         bp.is_sampled[b]   = is_samp ? 1u : 0u;
         bp.min_p[b]        = st.min_p;
         bp.top_p[b]        = st.top_p;

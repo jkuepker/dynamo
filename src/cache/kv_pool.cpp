@@ -748,12 +748,29 @@ public:
         }
         slot.seq_len = r.effective_resume;
         // Allocate the (partial) resume page BEFORE the codec restores family partial-page rows into it.
+        // A failed resume must leave the slot empty: no radix pins, no stale page ids.
+        auto rollback_slot = [&]() {
+            std::lock_guard<std::mutex> lock(mu_);
+            SlotInternal* s_int = find_slot_locked(slot.seq_id);
+            if (s_int != nullptr) release_slot_pages_locked(*s_int);
+            slot.seq_len      = 0;
+            slot.snapshot_len = 0;
+            sync_page_table_to_gpu_locked(slot);
+            *out_match = PrefixMatch{};
+        };
+
         Status cap_st = ensure_capacity(slot, r.effective_resume);
-        if (!cap_st.ok()) return cap_st;
+        if (!cap_st.ok()) {
+            rollback_slot();
+            return cap_st;
+        }
 
         if (snap_ptr != nullptr) {
             Status st = codec_->restore(slot, stream, *snap_ptr, r.effective_resume);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                rollback_slot();
+                return st;
+            }
             slot.snapshot_len            = snap_ptr->prompt_len;
             out_match->has_leaf_snapshot = true;
             out_match->snapshot_len      = snap_ptr->prompt_len;
@@ -860,9 +877,9 @@ public:
                 if (!ssd_.try_enqueue_async_write(snap_bytes, [this, snap, eh]() {
                         if (ssd_.write_leaf_tail(*snap).ok()) {
                             radix_.mark_leaf_on_ssd(eh);
-                        } else {
-                            ssd_.release_async_write_claim(eh);
                         }
+                        // Released either way: a tail later evicted by the SSD quota must be writable again.
+                        ssd_.release_async_write_claim(eh);
                     })) {
                     ssd_.release_async_write_claim(eh);
                 }
@@ -1128,9 +1145,9 @@ private:
                 }
                 if (alloc_st.ok() && ssd_.write_global_page(ph, ptoks, dt, page_copy.ptr, pbytes).ok()) {
                     radix_.mark_page_on_ssd(ph);
-                } else {
-                    ssd_.release_async_write_claim(ph);
                 }
+                // Released either way: a page later evicted by the SSD quota must be writable again.
+                ssd_.release_async_write_claim(ph);
             });
             if (!queued) {
                 {

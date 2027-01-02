@@ -24,6 +24,7 @@
 #include "kernels/fitq_nax_p6v.hpp"
 
 #include "cache/kv_pool_views.hpp"
+#include "cache/serving_guards.hpp"
 #include "cache/spec_host_sampling.hpp"
 #include "format/fitq_container.hpp"
 #include "format/hash.hpp"
@@ -9687,14 +9688,21 @@ struct Qwen4Engine::Impl {
     bool hold_decode_for_burst(const std::vector<Active*>& dec) const {
         if (no_q4_c2r2_busy2k || dec.empty()) return false;
         Clock::time_point first = dec[0]->t_dec;
+        uint64_t          min_waiting = UINT64_MAX;
         for (const Active* a : dec) {
             if (!a->done && a->gen > 1u) return false;
             first = std::min(first, a->t_dec);
+            min_waiting = std::min<uint64_t>(min_waiting, a->pj.P - a->pj.start);
         }
+        uint64_t total = 0, largest = 0;
+        bool     pending_earlier = false;
         for (const Active& a : active) {
-            if (!a.done && a.prefilling && a.t0 <= first) return true;
+            if (a.done || !a.prefilling || a.t0 > first) continue;
+            pending_earlier = true;
+            total += a.pj.P - a.pj.pos;
+            largest = std::max<uint64_t>(largest, a.pj.P - a.pj.start);
         }
-        return false;
+        return pending_earlier && dynamo::cache::burst_hold_allowed(total, largest, min_waiting, cfg.busy_chunk);
     }
 
     // R2 MorphSpec state (create, ND16 mode only). Without a loadable tokenizer the drafters run without a vocab table.
@@ -10395,6 +10403,8 @@ Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
     for (int32_t t : req.prompt_tokens) {
         if (t < 0 || static_cast<uint32_t>(t) >= I.V) return Status::Err(ErrorCode::InvalidArgument, "qwen4: token id out of range");
     }
+    if (const Status js = dynamo::cache::reject_unsupported_json_schema(req); !js.ok()) return js;
+    req.sampling.temperature = dynamo::cache::sanitize_temperature(req.sampling.temperature);
     if (req.request_id == 0u) req.request_id = I.next_req_id.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(I.queue_mu);

@@ -159,6 +159,20 @@ struct SpecStepOutcome {
     double               step_ms        = 0.0;
 };
 
+// Per-slot `logit_bias` capacity; matches the server's 1024-entry request cap.
+inline constexpr uint32_t kLogitBiasSlotEntries = 1024u;
+
+inline uint32_t inkling_copy_logit_bias(const std::vector<std::pair<int32_t, float>>& bias,
+                                        int32_t* ids,
+                                        float* vals) noexcept {
+    const uint32_t n = static_cast<uint32_t>(bias.size() < kLogitBiasSlotEntries ? bias.size() : kLogitBiasSlotEntries);
+    for (uint32_t i = 0u; i < n; ++i) {
+        ids[i]  = bias[i].first;
+        vals[i] = bias[i].second;
+    }
+    return n;
+}
+
 // Exact 48-visit `inkling2_loop` graph executor driving all 5 serving modes:
 //   (a) chunked prefill (chunk=2048), (b) 1-row macro-fused decode,
 //   (c) K+1 speculative verify with open_verify/commit_open zero-rollback cursor,
@@ -703,8 +717,8 @@ private:
     BufferView head_screen_cands_;    // [65] I32
     BufferView head_screen_out_id_;   // [1] I32
     BufferView head_screen_out_max_;  // [1] F32
-    BufferView bias_ids_buf_;         // [256] I32
-    BufferView bias_vals_buf_;        // [256] F32
+    BufferView bias_ids_buf_;         // [slots x kLogitBiasSlotEntries] I32
+    BufferView bias_vals_buf_;        // [slots x kLogitBiasSlotEntries] F32
     BufferView draft_ids_buf_;        // [16] I32
     BufferView draft_probs_buf_;      // [16] F32
     BufferView draft_k_buf_;          // [16] U32

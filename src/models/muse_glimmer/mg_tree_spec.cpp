@@ -304,7 +304,7 @@ void MgSampler::build(const float* logits, uint32_t vocab, const SamplingParams&
         for (uint32_t i = 0; i < c; ++i) pmax = std::max(pmax, prob[i]);
         uint32_t o = 0;
         for (uint32_t i = 0; i < c; ++i) {
-            if (prob[i] >= double(sp.min_p) * pmax) {
+            if (prob[i] >= std::min(double(sp.min_p), 1.0) * pmax) {
                 ids[o] = ids[i];
                 prob[o] = prob[i];
                 ++o;

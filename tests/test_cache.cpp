@@ -2568,7 +2568,8 @@ struct Rng {
 };
 
 std::unique_ptr<KVCacheManager> make_pool_mgr(TestMetalDevice& dev, uint32_t pool_pages,
-                                              const std::string& ssd_dir = std::string()) {
+                                              const std::string& ssd_dir = std::string(),
+                                              uint64_t ssd_max_bytes = 64ULL * 1024 * 1024) {
     KVGeometrySpec gs{};
     gs.num_full_layers = 1;
     gs.num_kv_heads    = 2;
@@ -2585,7 +2586,7 @@ std::unique_ptr<KVCacheManager> make_pool_mgr(TestMetalDevice& dev, uint32_t poo
     cfg.enable_prefix_cache   = true;
     cfg.enable_ring_snapshots = false;
     cfg.ssd_cache_dir         = ssd_dir;
-    cfg.ssd_cache_max_bytes   = 64ULL * 1024 * 1024;
+    cfg.ssd_cache_max_bytes   = ssd_max_bytes;
     cfg.ssd_io_threads        = 4;
     std::unique_ptr<KVCacheManager> mgr;
     if (!KVCacheManager::create(dev, cfg, geom, nullptr, blake3_hash("prop-kv-pool", 12), &mgr).ok()) return nullptr;
@@ -2867,6 +2868,96 @@ void test_kv_pool_concurrent_prefill_evict(const std::string& ssd_base) {
     std::printf("  -> PASS (3 threads x 40 prefills, %u transient OOMs)\n", ooms.load());
 }
 
+// A page evicted by the SSD quota must be persisted again by a later capture (write claim released on success).
+void test_ssd_evicted_page_is_repersisted(const std::string& ssd_base) {
+    std::printf("[TEST 19] SSD-quota-evicted pages are re-persisted on recapture...\n");
+    const std::string dir = ssd_base + "_r1_repersist";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    pool_prop::Rng rng{0x5EED0019ULL};
+    constexpr uint64_t kQuota = 48ULL * 1024;  // two page files
+    const std::vector<int32_t> a = pool_prop::pool_prompt(7001, 1);
+    {
+        auto mgr = pool_prop::make_pool_mgr(dev, 2, dir, kQuota);
+        TEST_ASSERT(mgr != nullptr, "create writer");
+        uint32_t seq = 0;
+        auto run = [&](const std::vector<int32_t>& toks) {
+            SequenceKVState* s = nullptr;
+            TEST_ASSERT(mgr->acquire_slot(++seq, &s).ok(), "acquire");
+            TEST_ASSERT(pool_prop::prefill_cold(*mgr, stream, *s, toks).ok(), "prefill");
+            mgr->release_slot(seq);
+            flush_kv_cache_async_writes(*mgr);
+        };
+        run(a);
+        const uint32_t others = rng.uniform_u32(4, 8);
+        for (uint32_t i = 0; i < others; ++i) run(pool_prop::pool_prompt(8000 + i, 1));
+        run(a);
+    }
+    auto reader = pool_prop::make_pool_mgr(dev, 2, dir, kQuota);
+    TEST_ASSERT(reader != nullptr, "create reader");
+    SequenceKVState* s = nullptr;
+    PrefixMatch m{};
+    TEST_ASSERT(reader->acquire_slot(1, &s).ok(), "acquire reader");
+    TEST_ASSERT(reader->lookup_and_restore(*s, stream, a.data(), static_cast<uint32_t>(a.size()), &m).ok(), "lookup");
+    TEST_ASSERT(m.from_ssd && m.matched_tokens == pool_prop::kPoolPageTokens, "evicted page was written again");
+    reader->release_slot(1);
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS\n");
+}
+
+// A resume that fails after pages were pinned must leave the slot empty and the pool unpinned.
+void test_failed_restore_rolls_back_slot() {
+    std::printf("[TEST 20] Failed codec restore rolls back pins and page ids...\n");
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    pool_prop::Rng rng{0x5EED0020ULL};
+    for (uint32_t round = 0; round < 32; ++round) {
+        const uint32_t pages = rng.uniform_u32(1, 3);
+        KVGeometrySpec gs{};
+        gs.num_full_layers = 1;
+        gs.num_kv_heads    = 2;
+        gs.head_dim        = 32;
+        KVPoolGeometry geom{};
+        TEST_ASSERT(KVPoolGeometry::compute(gs, KVDtype::BF16, 64, &geom).ok(), "geometry");
+        EngineConfig cfg{};
+        cfg.max_num_seqs          = 4;
+        cfg.max_model_len         = 64 * 16;
+        cfg.kv_page_tokens        = 64;
+        cfg.ram_cache_max_bytes   = geom.page_bytes * 16;
+        cfg.kv_dtype              = KVDtype::BF16;
+        cfg.enable_prefix_cache   = true;
+        cfg.enable_ring_snapshots = true;
+        MockCodec codec = MockCodec::qwen4();
+        std::vector<std::unique_ptr<MockSlotState>> states;
+        std::unique_ptr<KVCacheManager> mgr;
+        TEST_ASSERT(KVCacheManager::create(dev, cfg, geom, &codec, blake3_hash("r1-rollback", 11), &mgr).ok(), "create");
+        const std::vector<int32_t> toks = pool_prop::pool_prompt(100 + round, pages);
+        const uint32_t len = pages * 64;
+
+        SequenceKVState* w = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(1, &w).ok(), "acquire writer");
+        bind_state(w, states);
+        TEST_ASSERT(mgr->ensure_capacity(*w, len).ok(), "capacity");
+        w->seq_len = len;
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*w, stream, toks.data(), len).ok(), "capture");
+        mgr->release_slot(1);
+
+        SequenceKVState* r = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(2, &r).ok(), "acquire reader");
+        r->family = nullptr;  // makes the codec restore fail
+        PrefixMatch m{};
+        TEST_ASSERT(!mgr->lookup_and_restore(*r, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m).ok(),
+                    "restore must fail");
+        TEST_ASSERT(r->seq_len == 0 && r->snapshot_len == 0 && r->full_page_ids.empty(), "slot left empty");
+        TEST_ASSERT(m.matched_tokens == 0, "no match reported");
+        TEST_ASSERT(pool_prop::pool_idle_consistent(*mgr), "no leaked pins");
+        mgr->release_slot(2);
+    }
+    std::printf("  -> PASS (32 rounds)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2897,6 +2988,8 @@ int main() {
     test_kv_pool_randomized_churn();
     test_kv_pool_concurrent_ssd_restore(ssd_dir);
     test_kv_pool_concurrent_prefill_evict(ssd_dir);
+    test_ssd_evicted_page_is_repersisted(ssd_dir);
+    test_failed_restore_rolls_back_slot();
 
     std::printf("=== ALL 19 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
