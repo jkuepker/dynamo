@@ -539,4 +539,13 @@ inline constexpr DeferredSnapDecision qwen4_finish_deferred_policy(bool cap_pend
     return d;
 }
 
+// MTP row `k * page_tokens - 1` is paired with token `k * page_tokens`, which the hash of the page holding that row
+// does not cover: a radix page may carry the row written by a branch that continued differently. A resume at `start`
+// rewrites only row `start - 1`, so MTP rows restored from the cache are trustworthy only when no other page boundary
+// lies below `start`. Past that the sequence runs without the MTP layer (T = 0 output is unaffected: the trunk
+// verifies every token).
+inline constexpr bool qwen4_mtp_resume_safe(uint32_t start, uint32_t page_tokens) noexcept {
+    return start <= page_tokens;
+}
+
 } // namespace dynamo::qwen4

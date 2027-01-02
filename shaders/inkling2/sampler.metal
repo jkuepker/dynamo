@@ -389,9 +389,96 @@ kernel void dynamo_samp_softmax_stats_s2(
 }
 
 // ============================================================================
-// 3. Exact GPU Filtering (min_p, top_k, top_p) via SLC-Resident Binary Search
+// 3. Exact GPU Filtering (top_k -> top_p -> min_p) via SLC-Resident Order-Key Bit Descent
 //    Masks excluded tokens in `work_logits` to -INFINITY, preserving lowest-id tie order.
 // ============================================================================
+// IEEE-754 monotone order key: float order == unsigned key order (negatives reversed, positives above them).
+static inline float dyn_samp_from_order_key(uint key) {
+    return as_type<float>((key & 0x80000000u) != 0u ? (key & 0x7FFFFFFFu) : ~key);
+}
+constant constexpr uint kDynSampKeyNegInf = 0x007FFFFFu;  // order key of -inf; lower keys are NaNs
+constant constexpr uint kDynSampKeyPosInf = 0xFF800000u;  // order key of +inf; higher keys are NaNs
+
+// Threadgroup reductions over the 256-thread (8 x 32) filter group.
+static inline float dyn_samp_tg_sum(float v, threadgroup float* tg, uint tid, uint sg_id, uint lane) {
+    v = simd_sum(v);
+    if (lane == 0u) tg[sg_id] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = (tid < 8u) ? tg[tid] : 0.0f;
+    t = simd_sum(t);
+    if (tid == 0u) tg[0] = t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    t = tg[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
+static inline uint dyn_samp_tg_sum_u(uint v, threadgroup uint* tg, uint tid, uint sg_id, uint lane) {
+    v = simd_sum(v);
+    if (lane == 0u) tg[sg_id] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint t = (tid < 8u) ? tg[tid] : 0u;
+    t = simd_sum(t);
+    if (tid == 0u) tg[0] = t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    t = tg[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
+// Mask everything strictly below `tau` (scaled), keeping of the exact ties at `tau` only the `allow_eq` lowest ids.
+static inline void dyn_samp_cut_row(
+    device float*      row,
+    uint               vocab_size,
+    float              inv_temp,
+    float              tau,
+    uint               allow_eq,
+    threadgroup uint*  tg_u,
+    threadgroup uint*  tg_eq_cutoff,
+    uint               tid,
+    uint               sg_id,
+    uint               lane) {
+
+    // Parallel 256-thread scan for the id bound of the `allow_eq`-th tie.
+    if (tid == 0u) tg_eq_cutoff[0] = (allow_eq == 0u) ? 0u : vocab_size;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (allow_eq != 0u) {
+        uint running = 0u;
+        for (uint base = 0u; base < vocab_size; base += 256u) {
+            const uint i = base + tid;
+            const uint eq = (i < vocab_size && isfinite(row[i]) && (row[i] * inv_temp) == tau) ? 1u : 0u;
+            const uint sg_inc = simd_prefix_inclusive_sum(eq);
+            const uint sg_tot = simd_broadcast(sg_inc, 31u);
+            if (lane == 0u) tg_u[sg_id] = sg_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint sg_off = 0u;
+            for (uint s = 0u; s < sg_id; ++s) sg_off += tg_u[s];
+            uint blk_tot = 0u;
+            for (uint s = 0u; s < 8u; ++s) blk_tot += tg_u[s];
+            if (eq != 0u && (running + sg_off + sg_inc) == allow_eq) {
+                tg_eq_cutoff[0] = i + 1u;
+            }
+            running += blk_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (running >= allow_eq) break;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint eq_cutoff = tg_eq_cutoff[0];
+    for (uint i = tid; i < vocab_size; i += 256u) {
+        float v = row[i];
+        if (isfinite(v)) {
+            float vs = v * inv_temp;
+            if (vs < tau || (vs == tau && i >= eq_cutoff)) {
+                row[i] = -INFINITY;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Stage order matches `armature::cache::build_target_dist`: top_k, then top_p against the mass that survives top_k,
+// then min_p (clamped to [0, 1], so the maximum always survives).
 static inline void dyn_samp_filter_row(
     device float*       row,
     uint                vocab_size,
@@ -410,203 +497,112 @@ static inline void dyn_samp_filter_row(
 
     if (!isfinite(m_scaled) || s_tot <= 0.0f) return;
 
-    // Step 1: min_p threshold (exact in scaled logit space) + find min finite scaled logit
-    const float min_p_cut = (min_p > 0.0f) ? (m_scaled + precise::log(min_p)) : -INFINITY;
-    float local_min = INFINITY;
-    for (uint i = tid; i < vocab_size; i += 256u) {
-        float v = row[i];
-        if (isfinite(v)) {
-            float vs = v * inv_temp;
-            if (vs < min_p_cut) {
-                row[i] = -INFINITY;
-            } else {
-                local_min = min(local_min, vs);
-            }
-        }
-    }
-    local_min = simd_min(local_min);
-    if (lane == 0u) tg_f[sg_id] = local_min;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float lo_init = (tid < 8u) ? tg_f[tid] : INFINITY;
-    lo_init = simd_min(lo_init);
-    if (tid == 0u) tg_f[0] = lo_init;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    lo_init = tg_f[0];
-    if (!isfinite(lo_init)) return;
-
-    // Step 2: Exact top_k threshold (masks to exact top_k highest logits, ties -> lowest id)
+    // Step 1: exact top_k. tau_k = the largest value with at least top_k entries >= it (32-step order-key descent).
     if (top_k > 0 && uint(top_k) < vocab_size) {
-        float lo = lo_init;
-        float hi = m_scaled;
-        for (int it = 0; it < 28; ++it) {
-            float mid = 0.5f * (lo + hi);
-            if (mid == lo || mid == hi) break;
-            uint cnt = 0u;
+        uint n_finite = 0u;
+        for (uint i = tid; i < vocab_size; i += 256u) {
+            if (isfinite(row[i])) ++n_finite;
+        }
+        n_finite = dyn_samp_tg_sum_u(n_finite, tg_u, tid, sg_id, lane);
+        if (n_finite > uint(top_k)) {
+            uint key = 0u;
+            for (int bit = 31; bit >= 0; --bit) {
+                const uint cand = key | (1u << uint(bit));
+                if (cand > kDynSampKeyPosInf) continue;
+                if (cand > kDynSampKeyNegInf) {
+                    const float t = dyn_samp_from_order_key(cand);
+                    uint cnt = 0u;
+                    for (uint i = tid; i < vocab_size; i += 256u) {
+                        float v = row[i];
+                        if (isfinite(v) && (v * inv_temp) >= t) ++cnt;
+                    }
+                    if (dyn_samp_tg_sum_u(cnt, tg_u, tid, sg_id, lane) < uint(top_k)) continue;
+                }
+                key = cand;
+            }
+            const float tau_k = dyn_samp_from_order_key(key);
+            uint gt_cnt = 0u;
             for (uint i = tid; i < vocab_size; i += 256u) {
                 float v = row[i];
-                if (isfinite(v) && (v * inv_temp) >= mid) ++cnt;
+                if (isfinite(v) && (v * inv_temp) > tau_k) ++gt_cnt;
             }
-            cnt = simd_sum(cnt);
-            if (lane == 0u) tg_u[sg_id] = cnt;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint tot = (tid < 8u) ? tg_u[tid] : 0u;
-            tot = simd_sum(tot);
-            if (tid == 0u) tg_u[0] = tot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg_u[0] >= uint(top_k)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+            gt_cnt = dyn_samp_tg_sum_u(gt_cnt, tg_u, tid, sg_id, lane);
+            const uint allow_eq = (uint(top_k) > gt_cnt) ? (uint(top_k) - gt_cnt) : 0u;
+            dyn_samp_cut_row(row, vocab_size, inv_temp, tau_k, allow_eq, tg_u, tg_eq_cutoff, tid, sg_id, lane);
         }
-        // Snap tau_k to the EXACT surviving float value (eliminates 1-ULP binary search gap on ties!).
-        uint cnt_hi = 0u;
-        float min_ge_lo = INFINITY;
-        for (uint i = tid; i < vocab_size; i += 256u) {
-            float v = row[i];
-            if (isfinite(v)) {
-                float vs = v * inv_temp;
-                if (vs >= hi) ++cnt_hi;
-                if (vs >= lo) min_ge_lo = min(min_ge_lo, vs);
-            }
-        }
-        cnt_hi    = simd_sum(cnt_hi);
-        min_ge_lo = simd_min(min_ge_lo);
-        if (lane == 0u) {
-            tg_u[sg_id] = cnt_hi;
-            tg_f[sg_id] = min_ge_lo;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tot_hi = (tid < 8u) ? tg_u[tid] : 0u;
-        tot_hi = simd_sum(tot_hi);
-        float snapped_lo = (tid < 8u) ? tg_f[tid] : INFINITY;
-        snapped_lo = simd_min(snapped_lo);
-        if (tid == 0u) {
-            tg_f[0] = (tot_hi >= uint(top_k)) ? hi : snapped_lo;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float tau_k = tg_f[0];
-        // Count strictly greater than tau_k to break ties by lowest token id
-        uint gt_cnt = 0u;
-        for (uint i = tid; i < vocab_size; i += 256u) {
-            float v = row[i];
-            if (isfinite(v) && (v * inv_temp) > tau_k) ++gt_cnt;
-        }
-        gt_cnt = simd_sum(gt_cnt);
-        if (lane == 0u) tg_u[sg_id] = gt_cnt;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tot_gt = (tid < 8u) ? tg_u[tid] : 0u;
-        tot_gt = simd_sum(tot_gt);
-        if (tid == 0u) tg_u[0] = tot_gt;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint allow_eq = (uint(top_k) > tg_u[0]) ? (uint(top_k) - tg_u[0]) : 0u;
-
-        // Mask strictly below tau_k; for exact ties at tau_k keep strictly the lowest `allow_eq` token IDs.
-        // Parallel 256-thread scan (replaces 1-thread serial 200K loop, 0-bit-diff!).
-        if (allow_eq == 0u) {
-            if (tid == 0u) tg_eq_cutoff[0] = 0u;
-        } else {
-            uint running = 0u;
-            if (tid == 0u) tg_eq_cutoff[0] = vocab_size;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint base = 0u; base < vocab_size; base += 256u) {
-                const uint i = base + tid;
-                const uint eq = (i < vocab_size && isfinite(row[i]) && (row[i] * inv_temp) == tau_k) ? 1u : 0u;
-                const uint sg_inc = simd_prefix_inclusive_sum(eq);
-                const uint sg_tot = simd_broadcast(sg_inc, 31u);
-                if (lane == 0u) tg_u[sg_id] = sg_tot;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                uint sg_off = 0u;
-                for (uint s = 0u; s < sg_id; ++s) sg_off += tg_u[s];
-                uint blk_tot = 0u;
-                for (uint s = 0u; s < 8u; ++s) blk_tot += tg_u[s];
-                if (eq != 0u && (running + sg_off + sg_inc) == allow_eq) {
-                    tg_eq_cutoff[0] = i + 1u;
-                }
-                running += blk_tot;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (running >= allow_eq) break;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint eq_cutoff = tg_eq_cutoff[0];
-        for (uint i = tid; i < vocab_size; i += 256u) {
-            float v = row[i];
-            if (isfinite(v)) {
-                float vs = v * inv_temp;
-                if (vs < tau_k || (vs == tau_k && i >= eq_cutoff)) {
-                    row[i] = -INFINITY;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Step 3: Exact top_p (nucleus) threshold over surviving tokens
+    // Step 2: exact top_p (nucleus) over the top_k survivors, before any min_p masking.
     if (top_p > 0.0f && top_p < 1.0f) {
-        // Recompute surviving mass Z
         float z_part = 0.0f;
-        float min_s  = INFINITY;
         for (uint i = tid; i < vocab_size; i += 256u) {
             float v = row[i];
             if (isfinite(v)) {
-                float vs = v * inv_temp;
-                z_part += precise::exp(vs - m_scaled);
-                min_s = min(min_s, vs);
+                const float vs = v * inv_temp;
+                z_part += (vs >= m_scaled) ? 1.0f : precise::exp(vs - m_scaled);
             }
         }
-        z_part = simd_sum(z_part);
-        min_s  = simd_min(min_s);
-        if (lane == 0u) { tg_f[sg_id] = z_part; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float z_tot = (tid < 8u) ? tg_f[tid] : 0.0f;
-        z_tot = simd_sum(z_tot);
-        if (tid == 0u) tg_f[0] = z_tot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        z_tot = tg_f[0];
-
-        if (lane == 0u) tg_f[sg_id] = min_s;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float lo = (tid < 8u) ? tg_f[tid] : INFINITY;
-        lo = simd_min(lo);
-        if (tid == 0u) tg_f[0] = lo;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        lo = tg_f[0];
-
-        if (z_tot > 0.0f && isfinite(lo)) {
-            const float target_mass = top_p * z_tot;
-            float hi = m_scaled;
-            for (int it = 0; it < 24; ++it) {
-                float mid = 0.5f * (lo + hi);
-                float mass = 0.0f;
-                for (uint i = tid; i < vocab_size; i += 256u) {
-                    float v = row[i];
-                    if (isfinite(v)) {
-                        float vs = v * inv_temp;
-                        if (vs >= mid) mass += precise::exp(vs - m_scaled);
+        const float z_tot = dyn_samp_tg_sum(z_part, tg_f, tid, sg_id, lane);
+        if (z_tot > 0.0f) {
+            // Error-free product top_p * z_tot = tm_hi + tm_lo so tie counts match double-precision CPU.
+            const float tm_hi = top_p * z_tot;
+            const float tm_lo = fma(top_p, z_tot, -tm_hi);
+            uint key = 0u;
+            for (int bit = 31; bit >= 0; --bit) {
+                const uint cand = key | (1u << uint(bit));
+                if (cand > kDynSampKeyPosInf) continue;
+                if (cand > kDynSampKeyNegInf) {
+                    const float t = dyn_samp_from_order_key(cand);
+                    float mass = 0.0f;
+                    for (uint i = tid; i < vocab_size; i += 256u) {
+                        float v = row[i];
+                        if (isfinite(v)) {
+                            const float vs = v * inv_temp;
+                            if (vs >= t) mass += (vs >= m_scaled) ? 1.0f : precise::exp(vs - m_scaled);
+                        }
                     }
+                    const float m_sum = dyn_samp_tg_sum(mass, tg_f, tid, sg_id, lane);
+                    if (!((m_sum > tm_hi) || (m_sum == tm_hi && tm_lo <= 0.0f))) continue;
                 }
-                mass = simd_sum(mass);
-                if (lane == 0u) tg_f[sg_id] = mass;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                float tot_m = (tid < 8u) ? tg_f[tid] : 0.0f;
-                tot_m = simd_sum(tot_m);
-                if (tid == 0u) tg_f[0] = tot_m;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tg_f[0] >= target_mass) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
+                key = cand;
             }
-            // Keep everything >= lo (guarantees cumulative mass >= top_p AND keeps top-1 token!)
-            const float tau_p = min(lo, m_scaled);
+            // The nucleus ends inside the ties at tau_p: keep just enough of them (lowest ids) to reach the target.
+            const float tau_p = min(dyn_samp_from_order_key(key), m_scaled);
+            float above = 0.0f;
+            uint  n_eq  = 0u;
             for (uint i = tid; i < vocab_size; i += 256u) {
                 float v = row[i];
-                if (isfinite(v) && (v * inv_temp) < tau_p) {
-                    row[i] = -INFINITY;
+                if (isfinite(v)) {
+                    const float vs = v * inv_temp;
+                    if (vs > tau_p) above += (vs >= m_scaled) ? 1.0f : precise::exp(vs - m_scaled);
+                    else if (vs == tau_p) ++n_eq;
                 }
             }
+            above = dyn_samp_tg_sum(above, tg_f, tid, sg_id, lane);
+            n_eq  = dyn_samp_tg_sum_u(n_eq, tg_u, tid, sg_id, lane);
+            const float w_tau = (tau_p >= m_scaled) ? 1.0f : precise::exp(tau_p - m_scaled);
+            uint allow_eq = n_eq;
+            if (w_tau > 0.0f) {
+                const float diff_hi = tm_hi - above;
+                if (diff_hi < 0.0f || (diff_hi == 0.0f && tm_lo <= 0.0f)) {
+                    allow_eq = 1u;
+                } else {
+                    const float q = floor(diff_hi / w_tau);
+                    const float r = fma(-q, w_tau, diff_hi) + tm_lo;
+                    const float need = q + ((r > 0.0f) ? 1.0f : 0.0f);
+                    allow_eq = (need >= float(n_eq)) ? n_eq : uint(max(need, 1.0f));
+                }
+            }
+            dyn_samp_cut_row(row, vocab_size, inv_temp, tau_p, allow_eq, tg_u, tg_eq_cutoff, tid, sg_id, lane);
+        }
+    }
+
+    // Step 3: min_p, relative to the maximum (which every earlier stage keeps).
+    if (min_p > 0.0f) {
+        const float min_p_cut = m_scaled + precise::log(min(min_p, 1.0f));
+        for (uint i = tid; i < vocab_size; i += 256u) {
+            float v = row[i];
+            if (isfinite(v) && (v * inv_temp) < min_p_cut) row[i] = -INFINITY;
         }
     }
 }

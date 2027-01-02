@@ -433,6 +433,9 @@ void suite_mtp_and_engine(const fs::path& repo_root, const fs::path& work) {
          189, 198, 207, 216, 225, 234, 243, 252, 6, 15, 24, 33, 42, 51, 60, 69, 78, 87, 96, 105},
     };
 
+    NC_CHECK(run_engine_gen(*eng_off, prompts[1], 0).empty(), "max_tokens == 0 emits nothing (spec off)");
+    NC_CHECK(run_engine_gen(*eng_mtp, prompts[1], 0).empty(), "max_tokens == 0 emits nothing (MTP)");
+
     for (size_t i = 0; i < prompts.size(); ++i) {
         const auto out_off = run_engine_gen(*eng_off, prompts[i], 24);
         const auto out_mtp = run_engine_gen(*eng_mtp, prompts[i], 24);

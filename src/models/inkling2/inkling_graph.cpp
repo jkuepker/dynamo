@@ -2140,6 +2140,7 @@ void InklingGraph::encode_head_and_sample(const BufferView& h_rows,
                                           uint32_t num_rows,
                                           uint32_t pos0,
                                           const SamplingParams& sp,
+                                          uint32_t seq_id,
                                           const BufferView& grammar_mask,
                                           uint32_t generated_so_far,
                                           bool is_verify_step,
@@ -2220,7 +2221,7 @@ void InklingGraph::encode_head_and_sample(const BufferView& h_rows,
     sd.top_k             = sp.top_k;
     sd.min_p             = sp.min_p;
     sd.softcap           = weights_.config().dims.final_logit_softcap; // MANDATORY 30.0f!
-    sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
+    sd.philox_seed       = dynamo::cache::resolve_slot_request_seed(sp, seq_id);
     sd.ignore_eos        = sp.ignore_eos || (is_verify_step ? ((generated_so_far + num_rows) <= sp.min_tokens) : (generated_so_far < sp.min_tokens));
     sd.is_verify_step    = is_verify_step;
     if (is_verify_step && use_dflash_ && draft_probs_view.valid() && (sp.temperature > 0.0f)) {
@@ -2319,7 +2320,7 @@ Status InklingGraph::run_prefill_step(SequenceKVState& slot,
         const uint64_t last_row_off = static_cast<uint64_t>(chunk - 1u) * D * 2ULL;
         const BufferView h_last = h_final_buf_.slice(last_row_off, static_cast<uint64_t>(D) * 2ULL);
         used_head_screen = can_use_head_screen(sampling, grammar_mask, generated_so_far);
-        encode_head_and_sample(h_last, 1u, total_len - 1u, sampling, grammar_mask,
+        encode_head_and_sample(h_last, 1u, total_len - 1u, sampling, slot.seq_id, grammar_mask,
                                generated_so_far, /*is_verify_step=*/false,
                                BufferView{}, BufferView{}, out_trace);
     }
@@ -4074,7 +4075,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
         const BufferView h_last = h_final_buf_.slice(static_cast<uint64_t>(last_row) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL);
         used_single_hs = can_use_head_screen(*samplings[b], BufferView{}, gen_b);
         fb_cursors[0] = feedback_cursor_;
-        encode_head_and_sample(h_last, 1u, total_lens[b] - 1u, *samplings[b], BufferView{},
+        encode_head_and_sample(h_last, 1u, total_lens[b] - 1u, *samplings[b], slots[b]->seq_id, BufferView{},
                                gen_b, /*is_verify_step=*/false, BufferView{}, BufferView{}, out_trace);
         if (!used_single_hs) ++feedback_cursor_;
     } else if (n_fin >= 2u) {
@@ -4169,7 +4170,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 sd.top_k             = sp.top_k;
                 sd.min_p             = sp.min_p;
                 sd.softcap           = mcfg.dims.final_logit_softcap;
-                sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
+                sd.philox_seed       = dynamo::cache::resolve_slot_request_seed(sp, slots[b]->seq_id);
                 sd.ignore_eos        = sp.ignore_eos || (gen_b < sp.min_tokens);
                 sd.is_verify_step    = false;
                 if (comp_fb != nullptr) {
@@ -4285,7 +4286,7 @@ Status InklingGraph::run_decode_step(SequenceKVState& slot,
     }
 
     const bool used_head_screen = can_use_head_screen(sampling, grammar_mask, generated_so_far);
-    encode_head_and_sample(h_final_buf_, 1u, pos, sampling, grammar_mask,
+    encode_head_and_sample(h_final_buf_, 1u, pos, sampling, slot.seq_id, grammar_mask,
                            generated_so_far, /*is_verify_step=*/false,
                            BufferView{}, BufferView{}, out_trace);
 
@@ -4439,7 +4440,7 @@ Status InklingGraph::run_spec_verify_step(SequenceKVState& slot,
     const bool verify_used_hs = !kNoMultiRowHs && !is_nvfp4_kind(weights_.globals().unembed.quant_kind) &&
                                 (R >= 2u && R <= 8u) &&
                                 can_use_head_screen(sampling, grammar_mask, generated_so_far);
-    encode_head_and_sample(h_final_buf_, R, pos0, sampling, grammar_mask,
+    encode_head_and_sample(h_final_buf_, R, pos0, sampling, slot.seq_id, grammar_mask,
                            generated_so_far, /*is_verify_step=*/true,
                            draft_ids_buf_, probs_view, out_trace);
 
@@ -4684,7 +4685,7 @@ Status InklingGraph::run_tree_verify_step(SequenceKVState& slot,
         sd.top_k           = sampling.top_k;
         sd.min_p           = sampling.min_p;
         sd.softcap         = weights_.config().dims.final_logit_softcap;
-        sd.philox_seed     = dynamo::cache::resolve_engine_request_seed(sampling, 0u);
+        sd.philox_seed     = dynamo::cache::resolve_slot_request_seed(sampling, slot.seq_id);
         sd.ignore_eos      = sampling.ignore_eos;
         sd.is_verify_step  = true;
 
@@ -6938,7 +6939,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                 bstreams[b].min_p        = sp.min_p;
                 bstreams[b].top_p        = sp.top_p;
                 bstreams[b].top_k        = sp.top_k;
-                bstreams[b].philox_seed  = dynamo::cache::resolve_engine_request_seed(sp, 0u);
+                bstreams[b].philox_seed  = dynamo::cache::resolve_slot_request_seed(sp, slots[b]->seq_id);
                 bstreams[b].ignore_eos   = sp.ignore_eos || ((gen_b + row_counts[b]) <= sp.min_tokens);
                 for (uint32_t l = 0u; l < row_counts[b]; ++l) {
                     const uint32_t gr = row_offsets[b] + l;
@@ -7018,7 +7019,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             sd.top_k             = sp.top_k;
             sd.min_p             = sp.min_p;
             sd.softcap           = mcfg.dims.final_logit_softcap;
-            sd.philox_seed       = dynamo::cache::resolve_engine_request_seed(sp, 0u);
+            sd.philox_seed       = dynamo::cache::resolve_slot_request_seed(sp, slots[b]->seq_id);
             sd.ignore_eos        = sp.ignore_eos || (is_verify ? ((gen_b + rcnt) <= sp.min_tokens) : (gen_b < sp.min_tokens));
             sd.is_verify_step    = is_verify;
             const uint32_t c_off = cand_row_offsets ? cand_row_offsets[b] : UINT32_MAX;
@@ -8196,6 +8197,16 @@ void InklingEngine::admit_requests(std::vector<ActiveSequence>& active,
             if (qr.cb) {
                 TokenStreamEvent ev{};
                 ev.finish_reason = FinishReason::Cancelled;
+                ev.metrics.prompt_tokens = static_cast<uint32_t>(qr.req.prompt_tokens.size());
+                qr.cb(ev);
+            }
+            continue;
+        }
+
+        if (qr.req.sampling.max_tokens == 0) {
+            if (qr.cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Length;
                 ev.metrics.prompt_tokens = static_cast<uint32_t>(qr.req.prompt_tokens.size());
                 qr.cb(ev);
             }

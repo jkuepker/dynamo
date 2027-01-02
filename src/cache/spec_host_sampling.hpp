@@ -47,6 +47,13 @@ inline uint64_t resolve_engine_request_seed(const SamplingParams& sp, uint64_t r
     return armature::resolve_request_seed(sp, effective_id);
 }
 
+// Seed for graph-level callers that pass an unseeded request: keyed by the KV slot's sequence id, so every step of a
+// sequence (drafter and verifier alike) draws from one stream and sequences differ. Engines materialize a per-request
+// seed (`has_seed`) at admission, which is preserved verbatim.
+inline uint64_t resolve_slot_request_seed(const SamplingParams& sp, uint32_t seq_id) noexcept {
+    return resolve_engine_request_seed(sp, uint64_t(seq_id) + 1u);  // +1: 0 would draw a fresh id on every call
+}
+
 enum class HostSpecSamplingMode : uint8_t {
     // Default (`DYNAMO_SPEC_GUMBEL_KEYED=0`): independent draws + zero-bias `spec_reject_step`.
     Rejection = 0,

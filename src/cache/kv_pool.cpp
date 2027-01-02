@@ -523,7 +523,7 @@ public:
                 }
                 int32_t cow_pid = -1;
                 Status st = alloc_physical_page_locked(&cow_pid);
-                if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+                if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                     lock.unlock();
                     ssd_.flush_pending();
                     lock.lock();
@@ -549,7 +549,7 @@ public:
         while (slot.full_page_ids.size() < needed_pages) {
             int32_t pid = -1;
             Status st = alloc_physical_page_locked(&pid);
-            if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+            if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                 lock.unlock();
                 ssd_.flush_pending();
                 lock.lock();
@@ -612,7 +612,7 @@ public:
                 } else {
                     int32_t new_pid = -1;
                     Status st = alloc_physical_page_locked(&new_pid);
-                    if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+                    if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                         lock.unlock();
                         ssd_.flush_pending();
                         lock.lock();
@@ -967,6 +967,7 @@ public:
     double   ssd_read_seconds_total() const noexcept override { return ssd_.read_seconds_total(); }
 
     SsdStore&             ssd_store() noexcept { return ssd_; }
+    void set_ssd_write_hook(std::function<void()> hook) { ssd_write_hook_ = std::move(hook); }
     RadixPrefixTree&      radix_tree() noexcept { return radix_; }
     const KVPoolGeometry& geometry() const noexcept { return geom_; }
     const KVPlaneLayout&  plane_layout() const noexcept { return layout_; }
@@ -1139,13 +1140,17 @@ private:
                     gather_physical_page_to_contiguous(pid, page_copy.ptr);
                 }
                 {
+                    // The page is copied out: its slot reference can go now.
                     std::lock_guard<std::mutex> lock(mu_);
-                    radix_.release_page_ref(ph);
                     decrement_page_ref_locked(pid);
                 }
+                if (ssd_write_hook_) ssd_write_hook_();
                 if (alloc_st.ok() && ssd_.write_global_page(ph, ptoks, dt, page_copy.ptr, pbytes).ok()) {
                     radix_.mark_page_on_ssd(ph);
                 }
+                // The radix reference outlives the write: until the node is marked on SSD, evicting its RAM copy
+                // would orphan it and the mark would be lost. Callers that run out of pages flush the writers.
+                radix_.release_page_ref(ph);
                 // Released either way: a page later evicted by the SSD quota must be writable again.
                 ssd_.release_async_write_claim(ph);
             });
@@ -1230,8 +1235,15 @@ private:
     std::unordered_map<Hash256, int32_t, Hash256Hasher>   radix_owner_;
 
     RadixPrefixTree                                       radix_;
+    std::function<void()>                                 ssd_write_hook_;  // test fault injection
     SsdStore                                              ssd_;
 };
+
+SsdStore& kv_cache_ssd_store(KVCacheManager& mgr) { return static_cast<KVCacheManagerImpl&>(mgr).ssd_store(); }
+
+void set_kv_cache_ssd_write_hook(KVCacheManager& mgr, std::function<void()> hook) {
+    static_cast<KVCacheManagerImpl&>(mgr).set_ssd_write_hook(std::move(hook));
+}
 
 void flush_kv_cache_async_writes(KVCacheManager& mgr) {
     static_cast<KVCacheManagerImpl&>(mgr).ssd_store().flush_async_writes();
