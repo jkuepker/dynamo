@@ -84,6 +84,11 @@ public:
 
     uint32_t pages_used() const noexcept override { return kv_.pages_used(); }
     uint32_t pages_total() const noexcept override { return kv_.pages_total(); }
+    uint32_t pages_free() const noexcept override {
+        const uint32_t total = kv_.pages_total();
+        const uint32_t used  = kv_.pages_used();
+        return total > used ? total - used : 0u;
+    }
     uint64_t ssd_hits_total() const noexcept override { return kv_.ssd_hits_total(); }
     uint64_t ssd_read_bytes_total() const noexcept override { return kv_.ssd_read_bytes_total(); }
     double   ssd_read_seconds_total() const noexcept override { return kv_.ssd_read_seconds_total(); }
@@ -111,6 +116,7 @@ namespace {
     a.max_num_seqs        = cfg.max_num_seqs;
     a.prefill_chunk       = cfg.prefill_chunk;
     a.busy_chunk          = cfg.busy_chunk;
+    a.kv_page_tokens      = cfg.kv_page_tokens;
     a.enable_prefix_cache = cfg.enable_prefix_cache;
     // armature only tests `spec.mode != Off` (-> `spec_enabled` in the Prometheus snapshot).
     a.spec.mode = (cfg.spec.mode != SpecMode::Off) ? ::armature::SpecMode::Custom : ::armature::SpecMode::Off;
