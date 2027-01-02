@@ -14,6 +14,7 @@
 #include "armature/hash.hpp"
 #include "armature/recurrent_cache.hpp"
 #include "armature/spec_sampling.hpp"
+#include "cache/serving_guards.hpp"
 #include "cache/spec_host_sampling.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
@@ -462,8 +463,20 @@ void NemoChonkGraph::encode_dsa_block(const NcBlockWeights& bw,
     const float ascale = 1.0f / std::sqrt(float(cfg_.dsa_head_dim));
     const float wscale = 1.0f / std::sqrt(float(IH * IHD));
 
-    const bool nax = !exact_rows && w7_.dsa_nax && nc_prefill_nax_enabled() && T >= kNcDsaNaxMinRows &&
-                     NcKernels::dsa_nax_supported(cfg_.dsa_head_dim, IHD, pool_->page_tokens());
+    bool nax = !exact_rows && w7_.dsa_nax && nc_prefill_nax_enabled() && T >= kNcDsaNaxMinRows &&
+               NcKernels::dsa_nax_supported(cfg_.dsa_head_dim, IHD, pool_->page_tokens());
+    if (nax) {
+        const auto* p_slot = static_cast<const int32_t*>(desc_tok_slot_.host_ptr) + desc_off_;
+        bool        any_long = false;
+        for (uint32_t a = 0u; a < T && !any_long;) {
+            uint32_t b = a + 1u;
+            while (b < T && p_slot[b] == p_slot[a] && p_pos[b] == p_pos[b - 1u] + 1) ++b;
+            const uint32_t run = b - a;
+            any_long = nc_dsa_should_use_nax(std::span<const uint32_t>(&run, 1u), kNcDsaNaxMinRows);
+            a = b;
+        }
+        nax = any_long;
+    }
     prof_.mark(st, NcPhase::DsaProj);
 
     if (r_sparse0 > 0u && !nax) {
@@ -1757,15 +1770,8 @@ struct NemoChonkEngine::Impl {
     }
 
     bool is_stop(const ActiveSeq& s, int32_t tok) const noexcept {
-        if (!s.req.sampling.ignore_eos && s.completion >= s.req.sampling.min_tokens) {
-            for (int32_t e : eos_ids) {
-                if (e == tok) return true;
-            }
-        }
-        for (int32_t e : s.req.sampling.stop_token_ids) {
-            if (e == tok) return true;
-        }
-        return false;
+        return nc_is_stop_token(tok, s.completion, s.req.sampling.min_tokens, s.req.sampling.ignore_eos,
+                                eos_ids, s.req.sampling.stop_token_ids);
     }
 
     bool seq_is_sampled(const ActiveSeq& s) const noexcept {
@@ -2266,6 +2272,8 @@ struct NemoChonkEngine::Impl {
             ssd_hits.fetch_add(1u, std::memory_order_relaxed);
             ssd_read_bytes.fetch_add(match.ssd_bytes, std::memory_order_relaxed);
             ssd_read_ns.fetch_add(static_cast<uint64_t>(match.ssd_secs * 1e9), std::memory_order_relaxed);
+            s.m.ssd_read_bytes = match.ssd_bytes;
+            s.m.ssd_load_ms    = match.ssd_secs * 1e3;
         }
     }
 
@@ -2380,7 +2388,20 @@ struct NemoChonkEngine::Impl {
                                       (s.draft_from_context_copy || s.draft_from_recycler || s.draft_from_morph)));
             const bool     do_spec  = can_spec && s.ndraft > 0u;
             const uint32_t base_len = graph->state_pool().seq_len(s.slot);
-            if (do_spec && base_len + 1u + s.ndraft <= ecfg.max_model_len) {
+            // Reserve this slot's KV rows before joining the batch, so an exhausted page pool fails only this
+            // request instead of the whole `forward`. A draft that does not fit falls back to a 1-row step.
+            bool spec_fits = do_spec && base_len + 1u + s.ndraft <= ecfg.max_model_len;
+            if (spec_fits) {
+                spec_fits = graph->state_pool().ensure_writable(s.slot, base_len, base_len + 1u + s.ndraft).ok();
+            }
+            if (!spec_fits && base_len < ecfg.max_model_len) {
+                const Status cap = graph->state_pool().ensure_writable(s.slot, base_len, base_len + 1u);
+                if (!cap.ok()) {
+                    finish_seq(s, FinishReason::Error, nullptr, 0u, cap.message);
+                    continue;
+                }
+            }
+            if (spec_fits) {
                 s.vin[0] = s.anchor;
                 NcSeqInput in{};
                 in.slot       = s.slot;
@@ -2493,6 +2514,13 @@ struct NemoChonkEngine::Impl {
                                 s.round_used_sampled_win = false;
                             }
                         }
+
+                        // Nothing past the first stop token / token budget counts as accepted or enters history.
+                        accepted = nc_deliverable_count(
+                            std::span<const int32_t>(emitted.data(), accepted), s.completion,
+                            s.req.sampling.max_tokens, s.req.sampling.min_tokens, s.req.sampling.ignore_eos,
+                            eos_ids, s.req.sampling.stop_token_ids);
+                        emitted.resize(accepted);
 
                         if (!seq_is_sampled(s) && s.morph != nullptr) {
                             const uint64_t learned_before = s.morph->stats().verify_rows_learned;
@@ -3090,6 +3118,8 @@ Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
             return Status::Err(ErrorCode::InvalidArgument, "prompt token id out of vocab range");
         }
     }
+    if (const Status js = dynamo::cache::reject_unsupported_json_schema(req); !js.ok()) return js;
+    req.sampling.temperature = dynamo::cache::sanitize_temperature(req.sampling.temperature);
     if (req.request_id == 0) req.request_id = impl_->next_id.fetch_add(1u, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(impl_->mu);

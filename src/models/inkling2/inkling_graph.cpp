@@ -8,6 +8,7 @@
 
 #include "inkling_graph.hpp"
 
+#include "cache/serving_guards.hpp"
 #include "cache/spec_host_sampling.hpp"
 #include "cache/suffix_automaton.hpp"
 #include "inkling2_state_codec.hpp"
@@ -878,8 +879,8 @@ Status InklingGraph::init() {
     if (!(st = a(16ULL * sizeof(int32_t), &head_screen_out_id_)).ok()) return st;
     if (!(st = a(16ULL * sizeof(float), &head_screen_out_max_)).ok()) return st;
     const uint32_t bias_slots = std::max<uint32_t>(cfg_.max_num_seqs, 32u);
-    if (!(st = a(static_cast<uint64_t>(bias_slots) * 256ULL * sizeof(int32_t), &bias_ids_buf_)).ok()) return st;
-    if (!(st = a(static_cast<uint64_t>(bias_slots) * 256ULL * sizeof(float), &bias_vals_buf_)).ok()) return st;
+    if (!(st = a(static_cast<uint64_t>(bias_slots) * kLogitBiasSlotEntries * sizeof(int32_t), &bias_ids_buf_)).ok()) return st;
+    if (!(st = a(static_cast<uint64_t>(bias_slots) * kLogitBiasSlotEntries * sizeof(float), &bias_vals_buf_)).ok()) return st;
     if (!(st = a(128ULL * sizeof(int32_t), &draft_ids_buf_)).ok()) return st;
     if (!(st = a(128ULL * sizeof(float), &draft_probs_buf_)).ok()) return st;
     if (!(st = a(16ULL * sizeof(uint32_t), &draft_k_buf_)).ok()) return st;
@@ -2126,14 +2127,10 @@ static uint32_t upload_logit_bias_slot(uint32_t slot_idx,
     if (sp.logit_bias.empty() || slot_idx >= bias_slots || !bias_ids_buf.host_ptr || !bias_vals_buf.host_ptr) {
         return 0u;
     }
-    const uint32_t bias_cnt = static_cast<uint32_t>(std::min<size_t>(sp.logit_bias.size(), 256u));
-    const uint64_t elem_off = static_cast<uint64_t>(slot_idx) * 256ULL;
-    auto* ids  = static_cast<int32_t*>(bias_ids_buf.host_ptr) + elem_off;
-    auto* vals = static_cast<float*>(bias_vals_buf.host_ptr) + elem_off;
-    for (uint32_t i = 0u; i < bias_cnt; ++i) {
-        ids[i]  = sp.logit_bias[i].first;
-        vals[i] = sp.logit_bias[i].second;
-    }
+    const uint64_t elem_off = static_cast<uint64_t>(slot_idx) * kLogitBiasSlotEntries;
+    const uint32_t bias_cnt = inkling_copy_logit_bias(sp.logit_bias,
+                                                      static_cast<int32_t*>(bias_ids_buf.host_ptr) + elem_off,
+                                                      static_cast<float*>(bias_vals_buf.host_ptr) + elem_off);
     *out_ids  = bias_ids_buf.slice(elem_off * sizeof(int32_t), bias_cnt * sizeof(int32_t));
     *out_vals = bias_vals_buf.slice(elem_off * sizeof(float), bias_cnt * sizeof(float));
     return bias_cnt;
@@ -7988,6 +7985,8 @@ Status InklingEngine::submit(GenerationRequest req, TokenCallback on_event) {
     const uint32_t vocab_real = deps_.weights ? deps_.weights->config().dims.vocab_size_real : 0u;
     Status val_st = inkling_validate_submit_prompt(req.prompt_tokens, vocab_real, cfg_.max_model_len);
     if (!val_st.ok()) return val_st;
+    if (const Status js = dynamo::cache::reject_unsupported_json_schema(req); !js.ok()) return js;
+    req.sampling.temperature = dynamo::cache::sanitize_temperature(req.sampling.temperature);
     if (req.request_id == 0u) {
         req.request_id = next_req_id_.fetch_add(1u, std::memory_order_relaxed);
     }

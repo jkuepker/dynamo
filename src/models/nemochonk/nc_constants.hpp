@@ -4,6 +4,7 @@
 // and rollback env helpers (namespace dynamo::nemochonk). Pure C++20.
 
 #include <cstdint>
+#include <span>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
@@ -286,6 +287,15 @@ inline constexpr uint32_t kNcMoeChunkRowsW7     = 1024u;
 inline constexpr uint32_t kNcMoeChunkRowsW9     = 4096u;
 inline constexpr uint64_t kNcMoeInterWindowBytes = 64ull << 20;  // F32 stage-1 output bound
 inline constexpr uint32_t kNcDsaNaxMinRows      = 16u;   // shorter runs stay on the SIMT kernels
+
+// NAX DSA pays off only when at least one sequence contributes a long run; a batch of 1-row decodes with
+// T >= `min_rows` must stay on the batched SIMT chunk instead of one dispatch + barrier per sequence.
+inline constexpr bool nc_dsa_should_use_nax(std::span<const uint32_t> run_lengths, uint32_t min_rows) noexcept {
+    for (uint32_t n : run_lengths) {
+        if (n >= min_rows) return true;
+    }
+    return false;
+}
 inline constexpr uint32_t kNcBatchNaxMinSeqs    = 8u;
 inline constexpr uint32_t kNcDsaNaxChunkRows    = 256u;  // rows per top-K select dispatch
 

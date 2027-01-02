@@ -3,6 +3,7 @@
 // See qwen4_kernels.hpp for the encoding / hazard rules. Every dispatcher validates its arguments (cheap
 // integer checks, no allocation on success) and encodes with stack-resident buffer arrays + inline params.
 
+#include "cache/serving_guards.hpp"
 #include "qwen4_kernels.hpp"
 
 #include "models/qwen4/qwen4_mtp_tree.hpp"
@@ -2048,7 +2049,7 @@ Status Qwen4Kernels::sample(MetalCommandStream& s, const SampleArgs& a) const {
     QW4_REQUIRE(has(a.logits, span(a.rows, st, a.vocab, 4)) && has(a.ids, uint64_t(a.rows) * 4u),
                 "sample: view too small");
     Qw4SampleParams p{a.rows, a.vocab, st, uint32_t(a.seed), uint32_t(a.seed >> 32), a.pos0,
-                      1.0f / a.temperature, a.softcap};
+                      cache::safe_inv_temperature(a.temperature), a.softcap};
     const std::array<BufferView, 2> bufs = {a.logits, a.ids};
     encode(s, pipeline(Kernel::Sample), a.rows, 1, 1, 1024, bufs, p);
     return Status::Ok();
@@ -2090,7 +2091,7 @@ Status Qwen4Kernels::sample_and_probs(MetalCommandStream& s, const SampleAndProb
                 "sample_and_probs: outputs must not overlap the logits / each other");
     // inv_temp exactly as Qwen4Kernels::sample computes it (the ids must match qw4_sample bit for bit).
     Qw4ModeBParams p{a.rows, a.vocab, ls, qs, uint32_t(a.seed), uint32_t(a.seed >> 32), a.pos0,
-                     1.0f / a.temperature, a.softcap, 1u, 0, 0};
+                     cache::safe_inv_temperature(a.temperature), a.softcap, 1u, 0, 0};
     if (mtg) {
         QW4_REQUIRE(!overlaps(a.scratch, a.logits) && !overlaps(a.scratch, a.q_probs) && !overlaps(a.scratch, a.ids),
                     "sample_and_probs: scratch must not overlap the logits / outputs");
@@ -2124,7 +2125,7 @@ Status Qwen4Kernels::spec_verify_mode_b(MetalCommandStream& s, const ModeBArgs& 
     QW4_REQUIRE(has(a.tokens, uint64_t(a.n_seq) * a.rows * 4u) && has(a.count, uint64_t(a.n_seq) * 4u),
                 "spec_verify_mode_b: output views too small");
     Qw4ModeBParams p{a.rows, a.vocab, ls, qs, uint32_t(a.seed), uint32_t(a.seed >> 32), a.pos0,
-                     1.0f / a.temperature, a.softcap, a.n_seq, 0, 0};
+                     cache::safe_inv_temperature(a.temperature), a.softcap, a.n_seq, 0, 0};
     const BufferView qv = K > 0 ? a.q_probs : BufferView{}, dv = K > 0 ? a.drafts : BufferView{};
     if (sampler_mtg_eligible(a.rows, a.vocab, a.n_seq, a.scratch)) {
         QW4_REQUIRE(!overlaps(a.scratch, a.logits) && !overlaps(a.scratch, a.tokens) && !overlaps(a.scratch, a.count) &&
